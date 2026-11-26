@@ -2103,9 +2103,9 @@ export type AgentDefinition = {
   /**
    * Tools
    *
-   * List of allowed tools for this agent
+   * List of allowed tools for this agent. None inherits the delegating agent's tools; an empty list declares no tools.
    */
-  tools?: Array<string>;
+  tools?: Array<string> | null;
   /**
    * When To Use Examples
    *
@@ -15670,7 +15670,7 @@ export type SubAgentInfo = {
   /**
    * Tools
    */
-  tools?: Array<string>;
+  tools?: Array<string> | null;
   /**
    * When To Use Examples
    */
@@ -19881,9 +19881,9 @@ export type AgentDefinitionWritable = {
   /**
    * Tools
    *
-   * List of allowed tools for this agent
+   * List of allowed tools for this agent. None inherits the delegating agent's tools; an empty list declares no tools.
    */
-  tools?: Array<string>;
+  tools?: Array<string> | null;
   /**
    * When To Use Examples
    *
@@ -24222,7 +24222,7 @@ export type SubAgentInfoWritable = {
   /**
    * Tools
    */
-  tools?: Array<string>;
+  tools?: Array<string> | null;
   /**
    * When To Use Examples
    */
