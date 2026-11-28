@@ -335,6 +335,7 @@ async def set_canvas_extension_enabled_endpoint(
                 name=extension_name, enabled=False
             )
         manifest = get_installed_canvas_extension_manifest(extension_name)
+        backend_started = False
         # Legacy toggle-only clients must not implicitly download or execute code.
         if (
             manifest
@@ -375,6 +376,7 @@ async def set_canvas_extension_enabled_endpoint(
                         status.detail
                         or "Backend failed; check its artifact and required secrets"
                     )
+                backend_started = True
             except (ValueError, RuntimeError, OSError) as exc:
                 await _revoke_and_stop_backend(http_request, extension_name)
                 await asyncio.to_thread(disable_canvas_extension, name=extension_name)
@@ -383,8 +385,18 @@ async def set_canvas_extension_enabled_endpoint(
                 await _revoke_and_stop_backend(http_request, extension_name)
                 await asyncio.to_thread(disable_canvas_extension, name=extension_name)
                 raise
-        if not await asyncio.to_thread(enable_canvas_extension, name=extension_name):
-            raise NotFound("Canvas App is not installed")
+        # Recording the enable takes the metadata lock and can time out after
+        # the backend is already running; stop it rather than leave it serving
+        # an app that stays disabled.
+        try:
+            if not await asyncio.to_thread(
+                enable_canvas_extension, name=extension_name
+            ):
+                raise NotFound("Canvas App is not installed")
+        except BaseException:
+            if backend_started:
+                await _revoke_and_stop_backend(http_request, extension_name)
+            raise
         return UpdateCanvasExtensionStateResponse(name=extension_name, enabled=True)
 
 
@@ -589,6 +601,9 @@ async def revoke_canvas_extension_backend_secrets_endpoint(
 ) -> BackendStatus:
     """Revoke consent, terminate the process group and invalidate bridge sessions."""
     async with _lifecycle_lock(request, extension_name):
-        await asyncio.to_thread(disable_canvas_extension, name=extension_name)
         await _backend_manager(request).revoke_secrets(extension_name)
-        return await _revoke_and_stop_backend(request, extension_name)
+        status = await _revoke_and_stop_backend(request, extension_name)
+        # Last: disabling takes the metadata lock and can time out, and the
+        # secrets and the process must be gone even then.
+        await asyncio.to_thread(disable_canvas_extension, name=extension_name)
+        return status
