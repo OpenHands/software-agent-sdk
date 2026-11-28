@@ -484,6 +484,40 @@ def test_previous_version_is_deleted_after_the_lock_is_released(
     assert probes == [[]]
 
 
+def test_uninstall_right_after_a_swap_does_not_look_like_a_failed_rollback(
+    manager: InstallationManager[MockExtension],
+    source_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    """An uninstall that runs once the swap's session releases the lock leaves
+    the install path missing and the previous version in staging. That must
+    not be read as a failed rollback: the previous version is still deleted.
+    """
+    _install_disabled_with_new_version(manager, source_dir)
+    real_exit = MetadataSession.__exit__
+    exits: list[MetadataSession] = []
+    uninstalled: list[bool] = []
+
+    def exit_then_uninstall(self: MetadataSession, *exc_info) -> None:
+        real_exit(self, *exc_info)
+        exits.append(self)
+        if len(exits) == 1:
+            uninstalled.append(manager.uninstall("magic-test"))
+
+    monkeypatch.setattr(MetadataSession, "__exit__", exit_then_uninstall)
+
+    with caplog.at_level(
+        "ERROR", logger="openhands.sdk.extensions.installation.manager"
+    ):
+        manager.update("magic-test")
+
+    assert uninstalled == [True]
+    assert "Could not restore" not in caplog.text
+    assert _staging_dirs(manager) == []
+    assert not (manager.installation_dir / "magic-test").exists()
+
+
 def test_install_does_not_replace_a_directory_that_appeared_meanwhile(
     manager: InstallationManager[MockExtension],
     source_dir: Path,

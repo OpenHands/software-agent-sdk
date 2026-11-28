@@ -409,6 +409,9 @@ def apply_canvas_extension_update(
         tempfile.mkdtemp(prefix=f"{name}.previous-", dir=_staging_root(installed_dir))
     )
     backup_path = backup_root / name
+    # Set under the lock, and only when the rollback rename fails: then
+    # backup_path holds the only copy of the previous bundle.
+    previous_kept = False
     try:
         # The swap and the metadata write share one session, so a concurrent
         # list can't see the install path missing between the two renames
@@ -425,7 +428,11 @@ def apply_canvas_extension_update(
             try:
                 os.replace(staged_path, install_path)
             except OSError:
-                os.replace(backup_path, install_path)
+                try:
+                    os.replace(backup_path, install_path)
+                except OSError:
+                    previous_kept = True
+                    raise
                 raise
 
             info = InstallationInfo.from_extension(
@@ -439,7 +446,7 @@ def apply_canvas_extension_update(
             info.enabled = enabled
             session.extensions[name] = info
     finally:
-        if backup_path.exists() and not install_path.exists():
+        if previous_kept:
             logger.error(
                 f"Could not restore {install_path} after a failed update;"
                 f" the previous version was kept at {backup_path}"

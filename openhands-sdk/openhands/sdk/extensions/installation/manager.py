@@ -32,24 +32,6 @@ logger = get_logger(__name__)
 DEFAULT_CACHE_DIR = get_user_persistence_dir() / "cache" / "extensions"
 
 
-def _swap_directory(staged_path: Path, install_path: Path, backup_path: Path) -> None:
-    """Move ``staged_path`` to ``install_path``.
-
-    POSIX ``rename`` can't replace a non-empty directory, so an existing
-    ``install_path`` is first moved to ``backup_path``. If the second rename
-    fails, the first is undone and the error is re-raised.
-    """
-    replacing = install_path.exists()
-    if replacing:
-        os.replace(install_path, backup_path)
-    try:
-        os.replace(staged_path, install_path)
-    except OSError:
-        if replacing:
-            os.replace(backup_path, install_path)
-        raise
-
-
 @dataclass
 class InstallationManager[T: ExtensionProtocol]:
     """Generic manager for installing, tracking, and loading extensions.
@@ -174,6 +156,9 @@ class InstallationManager[T: ExtensionProtocol]:
             )
         )
         backup_path = staging_dir / "previous"
+        # Set under the lock, and only when the rollback rename fails: then
+        # backup_path holds the only copy of the previous version.
+        previous_kept = False
         try:
             staged_path = staging_dir / "new"
             shutil.copytree(fetched_path, staged_path)
@@ -192,11 +177,26 @@ class InstallationManager[T: ExtensionProtocol]:
                     info.enabled = existing.enabled
                 else:
                     info.enabled = self.new_extensions_enabled
-                _swap_directory(staged_path, install_path, backup_path)
+                # POSIX rename() can't replace a non-empty directory, so the
+                # installed version moves aside first; roll back if the second
+                # rename fails.
+                replacing = install_path.exists()
+                if replacing:
+                    os.replace(install_path, backup_path)
+                try:
+                    os.replace(staged_path, install_path)
+                except OSError:
+                    if replacing:
+                        try:
+                            os.replace(backup_path, install_path)
+                        except OSError:
+                            previous_kept = True
+                            raise
+                    raise
                 session.extensions[extension.name] = info
         finally:
             # The previous version is deleted after the lock is released.
-            if backup_path.exists() and not install_path.exists():
+            if previous_kept:
                 logger.error(
                     f"Could not restore {install_path} after a failed install;"
                     f" the previous version was kept at {backup_path}"

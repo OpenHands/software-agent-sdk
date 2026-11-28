@@ -21,7 +21,10 @@ from openhands.agent_server.canvas_extensions.installed import (
 )
 from openhands.agent_server.canvas_extensions.manifest import MANIFEST_FILENAME
 from openhands.sdk.extensions.fetch import ExtensionFetchError
-from openhands.sdk.extensions.installation import InstallationMetadata
+from openhands.sdk.extensions.installation import (
+    InstallationMetadata,
+    MetadataSession,
+)
 
 from .conftest import write_extension as _write_extension
 
@@ -709,6 +712,49 @@ def test_apply_keeps_the_previous_bundle_when_the_rollback_fails(
     assert not install_path.exists()
     [backup_root] = (installed / ".staging").glob("my-extension.previous-*")
     assert _active_version(backup_root) == "1.0.0"
+
+
+def test_uninstall_right_after_apply_does_not_look_like_a_failed_rollback(
+    extension_dir: Path,
+    installed: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    """An uninstall that runs once apply's session releases the lock leaves the
+    install path missing and the previous bundle in its backup directory. That
+    must not be read as a failed rollback: the previous bundle is still deleted.
+    """
+    _write_extension(extension_dir, version="2.0.0")
+    check = check_canvas_extension_update("my-extension", installed_dir=installed)
+    assert check is not None
+    real_exit = MetadataSession.__exit__
+    exits: list[MetadataSession] = []
+    uninstalled: list[bool] = []
+
+    def exit_then_uninstall(self: MetadataSession, *exc_info) -> None:
+        real_exit(self, *exc_info)
+        exits.append(self)
+        if len(exits) == 1:
+            uninstalled.append(
+                uninstall_canvas_extension("my-extension", installed_dir=installed)
+            )
+
+    monkeypatch.setattr(MetadataSession, "__exit__", exit_then_uninstall)
+
+    with caplog.at_level(
+        "ERROR", logger="openhands.agent_server.canvas_extensions.installed"
+    ):
+        apply_canvas_extension_update(
+            "my-extension",
+            resolved_ref=check.resolved_ref,
+            enabled=True,
+            installed_dir=installed,
+        )
+
+    assert uninstalled == [True]
+    assert "Could not restore" not in caplog.text
+    assert list((installed / ".staging").glob("my-extension.previous-*")) == []
+    assert not (installed / "my-extension").exists()
 
 
 def test_list_cannot_run_between_the_apply_renames(
