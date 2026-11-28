@@ -7,7 +7,7 @@ The save-after-swap probe documents a follow-up and only reports the state.
 Run from the repository root on Linux (the Canvas backend probes start a real
 backend process):
 
-    uv run python .pr/5690/repro_review_nov23.py
+    uv run python .pr/5690/repro_review.py
 """
 
 import asyncio

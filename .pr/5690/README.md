@@ -6,14 +6,14 @@ Documents").
 
 | File | What it does |
 |---|---|
-| `repro_review_nov23.py` | At least one probe per inline comment, plus one for the toggle path. Prints PASS when the finding is fixed and FAIL with what happened otherwise. The save-after-swap probe only reports the state (follow-up issue). |
+| `repro_review.py` | At least one probe per inline comment, plus one for the toggle path. Prints PASS when the finding is fixed and FAIL with what happened otherwise. The save-after-swap probe only reports the state (follow-up issue). |
 | `repro_load_path_http.py` | The load-path comment over HTTP: a real uvicorn server, lock timeout 3 s, another process holding the skills lock, `POST /api/conversations` with `load_user_skills` while `/health` is timed every 100 ms. |
 
 Run both from the repository root on Linux or macOS (the Canvas backend probes
 start a real backend process):
 
 ```
-uv run python .pr/5690/repro_review_nov23.py
+uv run python .pr/5690/repro_review.py
 uv run python .pr/5690/repro_load_path_http.py
 ```
 
