@@ -585,6 +585,22 @@ def test_load_installed_with_corrupt_metadata_loads_directories_without_writing(
     assert metadata_path.read_text() == "{invalid json"
 
 
+def test_get_leaves_corrupt_metadata_in_place(
+    manager: InstallationManager[MockExtension],
+    mock_extension_dir: Path,
+    installation_dir: Path,
+):
+    """Only a write session moves a corrupt file aside, never a lock-free read."""
+    manager.install(str(mock_extension_dir))
+    metadata_path = InstallationMetadata.get_metadata_path(installation_dir)
+    metadata_path.write_text("{invalid json")
+
+    assert manager.get("mock-extension") is None
+
+    assert metadata_path.read_text() == "{invalid json"
+    assert list(installation_dir.glob(".installed.json.corrupt-*")) == []
+
+
 def test_strict_load_installed_raises_on_corrupt_metadata_without_writing(
     manager: InstallationManager[MockExtension],
     mock_extension_dir: Path,

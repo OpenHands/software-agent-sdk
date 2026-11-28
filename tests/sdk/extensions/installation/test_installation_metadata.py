@@ -13,6 +13,7 @@ from openhands.sdk.extensions.installation import (
     InstallationInterface,
     InstallationMetadata,
     InstallationMetadataLoadError,
+    metadata as metadata_module,
 )
 
 
@@ -321,31 +322,68 @@ def test_open_does_not_save_on_exception(tmp_path: Path):
     assert loaded.extensions == {}
 
 
-@pytest.mark.parametrize(
-    "content",
-    [
-        pytest.param(b"invalid json {", id="invalid-json"),
-        pytest.param(b'{"extensions": []}', id="wrong-field-type"),
-        pytest.param(b"[]", id="wrong-top-level-type"),
-        pytest.param(b"\xff\xfe not utf-8", id="not-utf-8"),
-    ],
-)
-def test_open_refuses_metadata_it_cannot_load(tmp_path: Path, content: bytes):
-    """A write session must not save its empty fallback over a broken file."""
+_UNPARSEABLE_METADATA = [
+    pytest.param(b"invalid json {", id="invalid-json"),
+    pytest.param(b"", id="empty"),
+    pytest.param(b'{"extensions": []}', id="wrong-field-type"),
+    pytest.param(b"[]", id="wrong-top-level-type"),
+    pytest.param(b"\xff\xfe not utf-8", id="not-utf-8"),
+]
+
+
+def _corrupt_backups(installation_dir: Path) -> list[Path]:
+    return sorted(installation_dir.glob(".installed.json.corrupt-*"))
+
+
+@pytest.mark.parametrize("content", _UNPARSEABLE_METADATA)
+def test_open_moves_unparseable_metadata_aside_and_rebuilds_it(
+    tmp_path: Path, content: bytes, caplog: pytest.LogCaptureFixture
+):
+    """A write session keeps the broken file as a backup instead of saving its
+    empty fallback over it, and the next save rebuilds the metadata from the
+    directories on disk.
+    """
     installation_dir = tmp_path / "installed"
     _write_mock_extension(installation_dir / "mock-extension")
     metadata_path = InstallationMetadata.get_metadata_path(installation_dir)
     metadata_path.write_bytes(content)
 
-    with pytest.raises(InstallationMetadataLoadError) as exc_info:
+    with caplog.at_level(
+        logging.ERROR, logger="openhands.sdk.extensions.installation.metadata"
+    ):
         with InstallationMetadata.open(
             installation_dir, interface=MockExtensionInstallationInterface()
         ) as session:
+            assert session.extensions == {}
             session.sync()
 
+    backups = _corrupt_backups(installation_dir)
+    assert [backup.read_bytes() for backup in backups] == [content]
+    assert backups[0].name in caplog.text
+    rebuilt = InstallationMetadata.load_from_dir(installation_dir, strict=True)
+    assert rebuilt.extensions["mock-extension"].source == "local"
+
+
+def test_open_refuses_unparseable_metadata_it_cannot_move_aside(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    installation_dir = tmp_path / "installed"
+    _write_mock_extension(installation_dir / "mock-extension")
+    metadata_path = InstallationMetadata.get_metadata_path(installation_dir)
+    content = b"invalid json {"
+    metadata_path.write_bytes(content)
+
+    def fail_to_rename(*args: object) -> None:
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(metadata_module, "replace_retrying", fail_to_rename)
+
+    with pytest.raises(InstallationMetadataLoadError) as exc_info:
+        InstallationMetadata.open(installation_dir)
+
     assert exc_info.value.metadata_path == metadata_path
-    assert str(metadata_path) in str(exc_info.value)
     assert metadata_path.read_bytes() == content
+    assert _corrupt_backups(installation_dir) == []
 
 
 def test_open_without_metadata_file_starts_empty(tmp_path: Path):

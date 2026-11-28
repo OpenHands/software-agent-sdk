@@ -358,7 +358,10 @@ def install_plugin_endpoint(request: InstallPluginRequest) -> InstalledPluginRes
     "/installed",
     response_model=InstalledPluginsListResponse,
     responses=error_responses(
-        {LockTimeout: "Another extension operation is in progress"}
+        {
+            Conflict: "Installation metadata file could not be loaded",
+            LockTimeout: "Another extension operation is in progress",
+        }
     ),
 )
 def list_installed_plugins_endpoint() -> InstalledPluginsListResponse:
@@ -390,6 +393,7 @@ def get_installed_plugin_endpoint(
     responses=error_responses(
         {
             NotFound: "Plugin not installed",
+            Conflict: "Installation metadata file could not be loaded",
             LockTimeout: "Another extension operation is in progress",
         }
     ),
@@ -410,6 +414,7 @@ def set_plugin_enabled_endpoint(
     responses=error_responses(
         {
             NotFound: "Plugin not installed",
+            Conflict: "Installation metadata file could not be loaded",
             LockTimeout: "Another extension operation is in progress",
         }
     ),
@@ -428,6 +433,7 @@ def uninstall_plugin_endpoint(plugin_name: PluginNamePath) -> UninstallPluginRes
         {
             Invalid: "Failed to fetch the plugin's recorded source",
             NotFound: "Plugin not installed",
+            Conflict: "Installation metadata file could not be loaded",
             LockTimeout: "Another extension operation is in progress",
         }
     ),
@@ -461,7 +467,10 @@ def refresh_plugin_endpoint(plugin_name: PluginNamePath) -> UpdatePluginResponse
     "/marketplace",
     response_model=MarketplaceCatalogResponse,
     responses=error_responses(
-        {LockTimeout: "Another extension operation is in progress"}
+        {
+            Conflict: "Installation metadata file could not be loaded",
+            LockTimeout: "Another extension operation is in progress",
+        }
     ),
 )
 def get_marketplace_catalog() -> MarketplaceCatalogResponse:

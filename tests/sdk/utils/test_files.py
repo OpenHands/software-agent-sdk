@@ -2,6 +2,7 @@ import logging
 import os
 import stat
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,7 @@ from openhands.sdk.utils.files import (
     atomic_write_text,
     is_temp_file,
     read_text_retrying,
+    replace_retrying,
 )
 
 
@@ -286,3 +288,66 @@ def test_read_text_retrying_retries_a_read_blocked_by_a_replace(
             read_text_retrying(path)
 
     assert calls == [path] * reads
+
+
+@pytest.mark.parametrize(
+    ("retry_enabled", "failures", "attempts", "succeeds"),
+    [
+        (True, 1, 2, True),
+        (True, _MAX_RETRIES, _MAX_RETRIES + 1, True),
+        (True, _MAX_RETRIES + 1, _MAX_RETRIES + 1, False),
+        (False, 1, 1, False),
+    ],
+    ids=["one_failure", "max_failures", "too_many_failures", "off_windows"],
+)
+def test_replace_retrying_retries_a_rename_blocked_by_a_reader(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    retry_enabled: bool,
+    failures: int,
+    attempts: int,
+    succeeds: bool,
+) -> None:
+    """On Windows, renaming a file that a lock-free reader has open fails with
+    ``PermissionError`` and is retried, up to the last delay.
+    """
+    source = tmp_path / "data.json"
+    source.write_text("content", encoding="utf-8")
+    destination = tmp_path / "data.json.moved"
+    calls: list[Path] = []
+    monkeypatch.setattr(files, "_RETRY_ON_PERMISSION_ERROR", retry_enabled)
+    monkeypatch.setattr(files.time, "sleep", lambda delay: None)
+    monkeypatch.setattr(
+        files.os,
+        "replace",
+        _replace_failing(failures, PermissionError(13, "x"), calls),
+    )
+
+    if succeeds:
+        replace_retrying(source, destination)
+        assert destination.read_text(encoding="utf-8") == "content"
+        assert not source.exists()
+    else:
+        with pytest.raises(PermissionError):
+            replace_retrying(source, destination)
+        assert source.read_text(encoding="utf-8") == "content"
+
+    assert calls == [destination] * attempts
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Only Windows blocks renaming an open file")
+def test_replace_retrying_waits_for_a_reader_to_close_the_file(tmp_path: Path) -> None:
+    source = tmp_path / "data.json"
+    source.write_text("content", encoding="utf-8")
+    destination = tmp_path / "data.json.moved"
+    reader = source.open(encoding="utf-8")
+    closer = threading.Timer(0.05, reader.close)
+    closer.start()
+    try:
+        replace_retrying(source, destination)
+    finally:
+        closer.join()
+        reader.close()
+
+    assert destination.read_text(encoding="utf-8") == "content"
+    assert not source.exists()

@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import stat
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
 from typing import Any, ClassVar, Final
@@ -10,14 +11,18 @@ from typing import Any, ClassVar, Final
 from filelock import BaseFileLock, FileLock, Timeout
 from pydantic import BaseModel, Field, model_validator
 
-from openhands.sdk.errors import LockTimeout
+from openhands.sdk.errors import Conflict, LockTimeout
 from openhands.sdk.extensions.installation.info import InstallationInfo
 from openhands.sdk.extensions.installation.interface import (
     InstallationInterface,
 )
 from openhands.sdk.extensions.installation.utils import validate_extension_name
 from openhands.sdk.logger import get_logger
-from openhands.sdk.utils.files import atomic_write_text, read_text_retrying
+from openhands.sdk.utils.files import (
+    atomic_write_text,
+    read_text_retrying,
+    replace_retrying,
+)
 
 
 logger = get_logger(__name__)
@@ -59,18 +64,22 @@ def _give_lock_file_to_directory_owner(lock_path: Path) -> None:
         logger.warning(f"Could not give {lock_path} to its directory's owner: {e}")
 
 
-class InstallationMetadataLoadError(Exception):
-    """An existing metadata file could not be read or parsed.
+class InstallationMetadataLoadError(Conflict):
+    """An existing metadata file could not be read, or could not be moved aside.
 
     A write session raises this instead of starting from empty metadata,
     because saving that fallback would overwrite every recorded source and
-    enabled state. The file is left unchanged.
+    enabled state. The file is left unchanged. The agent server answers 409.
+    The client sees a generic message; the local path is only logged.
     """
 
     def __init__(self, metadata_path: Path, cause: BaseException) -> None:
         super().__init__(
-            f"Could not load installation metadata at {metadata_path} "
-            f"({type(cause).__name__}); the file was left unchanged"
+            "Installation metadata file could not be loaded",
+            message=(
+                f"Could not load installation metadata at {metadata_path} "
+                f"({type(cause).__name__}); the file was left unchanged"
+            ),
         )
         self.metadata_path = metadata_path
 
@@ -236,8 +245,8 @@ class InstallationMetadata(BaseModel):
             InstallationMetadataLockTimeoutError: Another session held the
                 lock for the whole timeout.
             InstallationMetadataLoadError: The metadata file exists but cannot
-                be read or parsed. The lock is released and the file is left
-                unchanged.
+                be read, or cannot be parsed and moved aside. The lock is
+                released and the file is left unchanged.
         """
         installed_dir.mkdir(parents=True, exist_ok=True)
         lock = cls._acquire_lock(installed_dir)
@@ -302,21 +311,50 @@ class InstallationMetadata(BaseModel):
     def _load_for_session(cls, installed_dir: Path) -> InstallationMetadata:
         """Load metadata for a write session.
 
-        Unlike ``load_from_dir``, a file that exists but cannot be read or
-        parsed raises instead of loading as empty, since the session would
-        save that empty fallback over it. A missing file still loads as empty.
+        A missing file loads as empty. A file that cannot be read raises
+        instead of loading as empty, since the session would save that empty
+        fallback over it. A file that is read but cannot be parsed is moved
+        aside to ``.installed.json.corrupt-<UTC time>`` and loads as empty, so
+        the session's save rebuilds it from the directories on disk.
         """
         metadata_path = cls.get_metadata_path(installed_dir)
         try:
             text = metadata_path.read_text(encoding="utf-8")
         except FileNotFoundError:
             return cls()
-        except (OSError, UnicodeDecodeError) as e:
-            raise InstallationMetadataLoadError(metadata_path, e) from e
+        except OSError as e:
+            raise cls._load_error(metadata_path, e) from e
+        except UnicodeDecodeError as e:
+            return cls._move_aside(metadata_path, e)
         try:
             return cls.model_validate_json(text)
         except Exception as e:
-            raise InstallationMetadataLoadError(metadata_path, e) from e
+            return cls._move_aside(metadata_path, e)
+
+    @classmethod
+    def _move_aside(cls, metadata_path: Path, cause: Exception) -> InstallationMetadata:
+        timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+        backup_path = metadata_path.with_name(
+            f"{metadata_path.name}.corrupt-{timestamp}"
+        )
+        try:
+            replace_retrying(metadata_path, backup_path)
+        except OSError as e:
+            raise cls._load_error(metadata_path, e) from e
+        logger.error(
+            f"Installation metadata at {metadata_path} could not be parsed "
+            f"({type(cause).__name__}: {cause}); moved it to {backup_path.name} "
+            "and rebuilding it from the installed directories"
+        )
+        return cls()
+
+    @staticmethod
+    def _load_error(
+        metadata_path: Path, cause: BaseException
+    ) -> InstallationMetadataLoadError:
+        error = InstallationMetadataLoadError(metadata_path, cause)
+        logger.error(f"{error}: {cause}")
+        return error
 
     def save_to_dir(self, installed_dir: Path) -> None:
         """Save metadata to the installed extensions directory.

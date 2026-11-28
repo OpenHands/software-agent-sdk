@@ -271,7 +271,10 @@ async def install_canvas_extension_endpoint(
     "/installed",
     response_model=InstalledCanvasExtensionsListResponse,
     responses=error_responses(
-        {LockTimeout: "Another extension operation is in progress"}
+        {
+            Conflict: "Installation metadata file could not be loaded",
+            LockTimeout: "Another extension operation is in progress",
+        }
     ),
 )
 def list_installed_canvas_extensions_endpoint() -> (
@@ -312,6 +315,10 @@ def get_installed_canvas_extension_endpoint(
     responses=error_responses(
         {
             NotFound: "Canvas extension not installed",
+            Conflict: (
+                "Backend could not be approved or started, or the installation "
+                "metadata file could not be loaded"
+            ),
             LockTimeout: "Another extension operation is in progress",
         }
     ),
@@ -406,6 +413,7 @@ async def set_canvas_extension_enabled_endpoint(
     responses=error_responses(
         {
             NotFound: "Canvas extension not installed",
+            Conflict: "Installation metadata file could not be loaded",
             LockTimeout: "Another extension operation is in progress",
         }
     ),
@@ -592,7 +600,10 @@ async def grant_canvas_extension_backend_secrets_endpoint(
     "/installed/{extension_name}/backend/secret-grant",
     response_model=BackendStatus,
     responses=error_responses(
-        {LockTimeout: "Another extension operation is in progress"}
+        {
+            Conflict: "Installation metadata file could not be loaded",
+            LockTimeout: "Another extension operation is in progress",
+        }
     ),
 )
 async def revoke_canvas_extension_backend_secrets_endpoint(

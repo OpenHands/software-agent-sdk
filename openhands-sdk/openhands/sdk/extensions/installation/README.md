@@ -84,6 +84,11 @@ with what is actually on disk:
   in metadata, it is discovered and added with `source="local"`, enabled
   unless the manager was created with `new_extensions_enabled=False` (as
   Canvas extensions are, which also makes new installs land disabled).
+- **Unparseable metadata** — a list or any other write moves a
+  `.installed.json` it can read but not parse to
+  `.installed.json.corrupt-<UTC time>` and rebuilds it from the directories on
+  disk, so every entry comes back with `source="local"`. A file it cannot read
+  at all is left unchanged, and `InstallationMetadataLoadError` is raised.
 
 This means the metadata file is always the single source of truth *after* a
 list call, even if the filesystem was modified externally.

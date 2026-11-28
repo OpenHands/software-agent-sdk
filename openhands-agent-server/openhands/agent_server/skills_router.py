@@ -451,7 +451,10 @@ def install_skill_endpoint(request: InstallSkillRequest) -> InstalledSkillRespon
     "/installed",
     response_model=InstalledSkillsListResponse,
     responses=error_responses(
-        {LockTimeout: "Another extension operation is in progress"}
+        {
+            Conflict: "Installation metadata file could not be loaded",
+            LockTimeout: "Another extension operation is in progress",
+        }
     ),
 )
 def list_installed_skills_endpoint() -> InstalledSkillsListResponse:
@@ -498,6 +501,7 @@ def get_installed_skill_endpoint(skill_name: SkillNamePath) -> InstalledSkillRes
     responses=error_responses(
         {
             NotFound: "Skill not installed",
+            Conflict: "Installation metadata file could not be loaded",
             LockTimeout: "Another extension operation is in progress",
         }
     ),
@@ -533,6 +537,7 @@ def set_skill_enabled_endpoint(
     responses=error_responses(
         {
             NotFound: "Skill not installed",
+            Conflict: "Installation metadata file could not be loaded",
             LockTimeout: "Another extension operation is in progress",
         }
     ),
@@ -566,6 +571,7 @@ def uninstall_skill_endpoint(skill_name: SkillNamePath) -> UninstallSkillRespons
         {
             Invalid: "Failed to fetch the skill's recorded source",
             NotFound: "Skill not installed",
+            Conflict: "Installation metadata file could not be loaded",
             LockTimeout: "Another extension operation is in progress",
         }
     ),
@@ -611,7 +617,10 @@ def refresh_skill_endpoint(skill_name: SkillNamePath) -> UpdateSkillResponse:
     "/marketplace",
     response_model=MarketplaceCatalogResponse,
     responses=error_responses(
-        {LockTimeout: "Another extension operation is in progress"}
+        {
+            Conflict: "Installation metadata file could not be loaded",
+            LockTimeout: "Another extension operation is in progress",
+        }
     ),
 )
 def get_marketplace_catalog() -> MarketplaceCatalogResponse:

@@ -58,6 +58,16 @@ def read_text_retrying(path: Path) -> str:
     return _retry_on_permission_error(lambda: path.read_text(encoding="utf-8"))
 
 
+def replace_retrying(source: Path, destination: Path) -> None:
+    """``os.replace`` ``source`` onto ``destination``, retried while a read or
+    replace is in progress.
+
+    For moving a file that lock-free readers (``read_text_retrying``) may have
+    open at any moment.
+    """
+    _retry_on_permission_error(lambda: os.replace(source, destination))
+
+
 # ``tempfile.mkstemp``'s flags, for a temp file it can't create: one whose mode
 # the umask decides. Windows has no ``O_NOFOLLOW`` and needs ``O_BINARY`` to
 # keep the C runtime from translating newlines a second time.
@@ -128,7 +138,7 @@ def atomic_write_text(
             file.write(value)
             file.flush()
             os.fsync(file.fileno())
-        _retry_on_permission_error(lambda: os.replace(temporary_path, path))
+        replace_retrying(temporary_path, path)
     except BaseException:
         if fd >= 0:
             try:
