@@ -355,6 +355,31 @@ def test_list_while_update_copies_keeps_the_entry(
     assert _staging_dirs(manager) == []
 
 
+def test_update_does_not_reinstall_an_extension_uninstalled_while_it_fetched(
+    manager: InstallationManager[MockExtension],
+    source_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """update() looks the extension up before fetching. If it is uninstalled
+    meanwhile, the update must not bring it back (enabled, as a new install).
+    """
+    _install_disabled_with_new_version(manager, source_dir)
+    real_fetch = manager_module.fetch_with_resolution
+
+    def fetch_then_uninstall(*args, **kwargs):
+        fetched = real_fetch(*args, **kwargs)
+        assert manager.uninstall("magic-test")
+        return fetched
+
+    monkeypatch.setattr(manager_module, "fetch_with_resolution", fetch_then_uninstall)
+
+    assert manager.update("magic-test") is None
+
+    assert manager.get("magic-test") is None
+    assert not (manager.installation_dir / "magic-test").exists()
+    assert _staging_dirs(manager) == []
+
+
 def test_list_cannot_run_between_the_swap_renames(
     manager: InstallationManager[MockExtension],
     source_dir: Path,

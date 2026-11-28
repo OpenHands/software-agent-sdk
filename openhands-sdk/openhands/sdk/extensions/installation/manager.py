@@ -96,7 +96,9 @@ class InstallationManager[T: ExtensionProtocol]:
             FileExistsError: If extension is already installed and force=False.
             ValueError: If the extension name is invalid.
         """
-        return self._install(source, ref=ref, repo_path=repo_path, force=force)
+        info = self._install(source, ref=ref, repo_path=repo_path, force=force)
+        assert info is not None, "only an update can find its extension gone"
+        return info
 
     def _install(
         self,
@@ -105,13 +107,15 @@ class InstallationManager[T: ExtensionProtocol]:
         repo_path: str | None = None,
         force: bool = False,
         root_name: str | None = None,
-    ) -> InstallationInfo:
-        """Install as ``install`` does; ``root_name`` names a repository root.
+    ) -> InstallationInfo | None:
+        """Install as ``install`` does; ``root_name`` marks an update.
 
-        ``root_name`` replaces the repository's name as the directory name a
-        remote source without ``repo_path`` is loaded from (see
-        ``_load_fetched``).  ``update`` passes the installed name, so an
-        extension installed under another name keeps it.
+        Only ``update`` passes ``root_name``: the installed name. It replaces
+        the repository's name as the directory name a remote source without
+        ``repo_path`` is loaded from (see ``_load_fetched``), so an extension
+        installed under another name keeps it. If that name is no longer
+        tracked once the lock is taken (it was uninstalled while the update
+        fetched), nothing is installed and ``None`` is returned.
         """
         if isinstance(source, Path):
             source = str(source)
@@ -165,6 +169,12 @@ class InstallationManager[T: ExtensionProtocol]:
             shutil.copytree(fetched_path, staged_path)
 
             with self.metadata_session() as session:
+                if root_name is not None and root_name not in session.extensions:
+                    logger.warning(
+                        f"Extension '{root_name}' was uninstalled during its"
+                        " update; not reinstalling it"
+                    )
+                    return None
                 if install_path.exists() and not force:
                     raise FileExistsError(
                         f"Extension '{extension.name}' is already installed"
@@ -456,7 +466,7 @@ class InstallationManager[T: ExtensionProtocol]:
 
         Returns:
             Updated InstallationInfo if successful, None if the extension is
-            not installed.
+            not installed, or was uninstalled while the update fetched.
 
         Raises:
             ExtensionFetchError: If fetching the updated extension fails.

@@ -166,6 +166,38 @@ def test_refresh_with_a_concurrent_list_keeps_a_disabled_plugin_disabled(
     assert (plugin["enabled"], plugin["source"]) == (False, str(src))
 
 
+def test_refresh_of_a_plugin_uninstalled_meanwhile_is_404(
+    client: TestClient, tmp_path: Path, monkeypatch
+):
+    """A DELETE that lands while a refresh copies the new version wins: the
+    refresh answers 404 instead of reinstalling the plugin as enabled."""
+    src = _make_installable_plugin(tmp_path / "src", "demo-plugin")
+    client.post("/plugins/install", json={"source": str(src)})
+    client.patch("/plugins/installed/demo-plugin", json={"enabled": False})
+    store = (tmp_path / "installed-store").resolve()
+    real_copytree = shutil.copytree
+    deleted = []
+
+    def copytree(source, destination, *args, **kwargs):
+        if Path(destination).is_relative_to(store) and not deleted:
+            thread = threading.Thread(
+                target=lambda: deleted.append(
+                    client.delete("/plugins/installed/demo-plugin")
+                )
+            )
+            thread.start()
+            thread.join(10)
+        return real_copytree(source, destination, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "copytree", copytree)
+
+    refreshed = client.post("/plugins/installed/demo-plugin/refresh")
+
+    assert [response.status_code for response in deleted] == [200]
+    assert refreshed.status_code == 404
+    assert client.get("/plugins/installed/demo-plugin").status_code == 404
+
+
 def test_refresh_vanished_source_is_400_and_keeps_plugin(
     client: TestClient, tmp_path: Path
 ):
