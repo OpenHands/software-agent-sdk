@@ -75,8 +75,8 @@ manager.uninstall("my-widget")
 
 ## Self-healing metadata
 
-`list_installed()` (and by extension `load_installed()`) automatically
-reconciles the `.installed.json` metadata with what is actually on disk:
+`list_installed()` automatically reconciles the `.installed.json` metadata
+with what is actually on disk:
 
 - **Stale entries** — if a tracked extension's directory has been manually
   deleted, the metadata entry is pruned.
@@ -86,7 +86,12 @@ reconciles the `.installed.json` metadata with what is actually on disk:
   Canvas extensions are, which also makes new installs land disabled).
 
 This means the metadata file is always the single source of truth *after* a
-list/load call, even if the filesystem was modified externally.
+list call, even if the filesystem was modified externally.
+
+`load_installed()` applies the same rules in memory only. It takes no lock and
+never writes the file, so loading never waits on an install or toggle in
+progress. A directory copied in by hand is loaded right away, but it is recorded
+in the metadata file only on the next `list_installed()`.
 
 ## Extension naming
 

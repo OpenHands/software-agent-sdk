@@ -210,6 +210,30 @@ def test_get_does_not_wait_for_an_open_session(
     assert results[0].source == str(source_dir)
 
 
+def test_load_installed_does_not_wait_for_an_open_session(
+    manager: InstallationManager[MockExtension],
+    installation_dir: Path,
+    source_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Conversation start loads installed extensions; a session held open by
+    an install or toggle must not block it or make it time out.
+    """
+    manager.install(str(source_dir))
+    monkeypatch.setattr(metadata_module, "_LOCK_TIMEOUT_SECONDS", 0.2)
+    results: list[list[MockExtension]] = []
+
+    with InstallationMetadata.open(installation_dir):
+        errors = _run_threads(
+            ("load", lambda: results.append(manager.load_installed()))
+        )
+
+    assert errors == []
+    assert [[extension.name for extension in loaded] for loaded in results] == [
+        ["magic-test"]
+    ]
+
+
 def test_session_lock_times_out_instead_of_blocking_forever(
     installation_dir: Path, monkeypatch: pytest.MonkeyPatch
 ):

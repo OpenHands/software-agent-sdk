@@ -348,11 +348,12 @@ class InstallationManager[T: ExtensionProtocol]:
     def load_installed(self, *, strict: bool = False) -> list[T]:
         """Load all enabled extensions as ``T`` objects.
 
-        Calls ``list_installed()`` first (which syncs metadata), then loads
-        each enabled extension via the installation interface.  Disabled
+        Reconciles metadata with the disk like ``list_installed()``, but only
+        in memory: it takes no lock and never writes the metadata file. Then
+        loads each enabled extension via the installation interface. Disabled
         extensions are skipped, and so is an extension that fails to load, so
         that one broken installation does not hide the others. Strict callers
-        receive load failures instead of a partial result.
+        receive metadata and load failures instead of a partial result.
 
         Returns:
             List of loaded extension objects of type ``T``.
@@ -360,9 +361,19 @@ class InstallationManager[T: ExtensionProtocol]:
         if not self.installation_dir.exists():
             return []
 
+        metadata = InstallationMetadata.load_from_dir(
+            self.installation_dir, strict=strict
+        )
+        installed = metadata.validate_tracked(self.installation_dir)
+        installed += metadata.discover_untracked(
+            self.installation_dir,
+            self.installation_interface,
+            strict=strict,
+            enabled=self.new_extensions_enabled,
+        )
         extensions: list[T] = []
 
-        for info in self.list_installed(strict=strict):
+        for info in installed:
             if not info.enabled:
                 continue
 

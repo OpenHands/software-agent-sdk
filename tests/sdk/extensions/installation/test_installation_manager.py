@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from openhands.sdk.extensions.fetch import ExtensionFetchError
 from openhands.sdk.extensions.installation import (
@@ -548,6 +548,56 @@ def test_load_installed_skips_extension_that_fails_to_load(
 
     assert [extension.name for extension in extensions] == ["working"]
     assert "Failed to load installed extension 'broken'" in caplog.text
+
+
+def test_load_installed_reconciles_without_writing_metadata(
+    manager: InstallationManager[MockExtension],
+    installation_dir: Path,
+    tmp_path: Path,
+):
+    """A deleted directory is skipped and a copied-in one is loaded, but only
+    ``list_installed()`` records either change."""
+    manager.install(str(_write_mock_extension(tmp_path / "kept", name="kept")))
+    manager.install(str(_write_mock_extension(tmp_path / "deleted", name="deleted")))
+    shutil.rmtree(installation_dir / "deleted")
+    _write_mock_extension(installation_dir / "copied-in", name="copied-in")
+    metadata_path = InstallationMetadata.get_metadata_path(installation_dir)
+    before = metadata_path.read_bytes()
+
+    extensions = manager.load_installed()
+
+    assert [extension.name for extension in extensions] == ["kept", "copied-in"]
+    assert metadata_path.read_bytes() == before
+
+
+def test_load_installed_with_corrupt_metadata_loads_directories_without_writing(
+    manager: InstallationManager[MockExtension],
+    mock_extension_dir: Path,
+    installation_dir: Path,
+):
+    manager.install(str(mock_extension_dir))
+    metadata_path = InstallationMetadata.get_metadata_path(installation_dir)
+    metadata_path.write_text("{invalid json")
+
+    extensions = manager.load_installed()
+
+    assert [extension.name for extension in extensions] == ["mock-extension"]
+    assert metadata_path.read_text() == "{invalid json"
+
+
+def test_strict_load_installed_raises_on_corrupt_metadata_without_writing(
+    manager: InstallationManager[MockExtension],
+    mock_extension_dir: Path,
+    installation_dir: Path,
+):
+    manager.install(str(mock_extension_dir))
+    metadata_path = InstallationMetadata.get_metadata_path(installation_dir)
+    metadata_path.write_text("{invalid json")
+
+    with pytest.raises(ValidationError):
+        manager.load_installed(strict=True)
+
+    assert metadata_path.read_text() == "{invalid json"
 
 
 def test_disable_extension_filters_load(
