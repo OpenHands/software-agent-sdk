@@ -31,6 +31,7 @@ from openhands.agent_server.canvas_extensions.installed import (
 from openhands.agent_server.canvas_extensions.manifest import MANIFEST_FILENAME
 from openhands.sdk.extensions.installation import (
     InstallationMetadata,
+    InstallationMetadataLockTimeoutError,
     manager as installation_manager,
 )
 
@@ -149,6 +150,65 @@ def test_manually_placed_directory_discovered_disabled_excludes_from_load(
     assert loaded == []
     on_disk = InstallationMetadata.load_from_dir(installed_dir)
     assert on_disk.extensions["manual-ext"].enabled is False
+
+
+@pytest.fixture
+def lock_busy_after_first_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every metadata lock acquisition after the first times out, as when
+    another request takes the lock the moment the first session releases it."""
+    acquire = InstallationMetadata._acquire_lock
+    acquisitions: list[Path] = []
+
+    def acquire_first_only(directory: Path):
+        acquisitions.append(directory)
+        if len(acquisitions) > 1:
+            raise InstallationMetadataLockTimeoutError(directory, 0.3)
+        return acquire(directory)
+
+    monkeypatch.setattr(
+        InstallationMetadata, "_acquire_lock", staticmethod(acquire_first_only)
+    )
+
+
+@pytest.mark.usefixtures("lock_busy_after_first_session")
+def test_new_install_is_recorded_disabled_by_the_install_itself(
+    extension_dir: Path, installed_dir: Path
+):
+    """The disabled state must be written by the session that records the
+    install, not by a later one that may not get the lock."""
+    info = install_canvas_extension(str(extension_dir), installed_dir=installed_dir)
+
+    assert info.enabled is False
+    on_disk = InstallationMetadata.load_from_dir(installed_dir)
+    assert on_disk.extensions["my-extension"].enabled is False
+
+
+@pytest.mark.usefixtures("lock_busy_after_first_session")
+def test_discovered_directory_is_recorded_disabled_by_the_listing_itself(
+    installed_dir: Path,
+):
+    _write_extension(installed_dir / "manual-ext", name="manual-ext")
+
+    infos = list_installed_canvas_extensions(installed_dir=installed_dir)
+
+    assert [(i.name, i.enabled) for i in infos] == [("manual-ext", False)]
+    on_disk = InstallationMetadata.load_from_dir(installed_dir)
+    assert on_disk.extensions["manual-ext"].enabled is False
+
+
+def test_toggling_an_extension_records_a_discovered_directory_disabled(
+    extension_dir: Path, installed_dir: Path
+):
+    """Enable/disable reconcile the metadata first and so discover untracked
+    directories too; those must land disabled like any other discovery."""
+    install_canvas_extension(str(extension_dir), installed_dir=installed_dir)
+    _write_extension(installed_dir / "manual-ext", name="manual-ext")
+
+    assert disable_canvas_extension("my-extension", installed_dir=installed_dir)
+
+    on_disk = InstallationMetadata.load_from_dir(installed_dir)
+    assert on_disk.extensions["manual-ext"].enabled is False
+    assert load_installed_canvas_extensions(installed_dir=installed_dir) == []
 
 
 def test_previously_enabled_tracked_extension_not_reset_by_listing(

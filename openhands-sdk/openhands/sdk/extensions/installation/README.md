@@ -81,7 +81,9 @@ reconciles the `.installed.json` metadata with what is actually on disk:
 - **Stale entries** — if a tracked extension's directory has been manually
   deleted, the metadata entry is pruned.
 - **Untracked directories** — if a valid extension directory exists but is not
-  in metadata, it is discovered and added with `source="local"`.
+  in metadata, it is discovered and added with `source="local"`, enabled
+  unless the manager was created with `new_extensions_enabled=False` (as
+  Canvas extensions are, which also makes new installs land disabled).
 
 This means the metadata file is always the single source of truth *after* a
 list/load call, even if the filesystem was modified externally.

@@ -125,12 +125,15 @@ class MetadataSession:
     def extensions(self) -> dict[str, InstallationInfo]:
         return self.metadata.extensions
 
-    def sync(self, *, strict: bool = False) -> list[InstallationInfo]:
+    def sync(
+        self, *, strict: bool = False, discovered_enabled: bool = True
+    ) -> list[InstallationInfo]:
         """Reconcile metadata with what is actually on disk.
 
         Prunes stale tracked entries whose directories are missing and
-        discovers untracked extension directories.  Does **not** save —
-        the enclosing ``with`` block handles persistence on exit.
+        discovers untracked extension directories, recording them with
+        ``discovered_enabled``.  Does **not** save — the enclosing ``with``
+        block handles persistence on exit.
 
         Requires that an ``InstallationInterface`` was provided when the
         session was created (via ``InstallationMetadata.open(..., interface=...)``).
@@ -144,7 +147,10 @@ class MetadataSession:
         )
         valid = self.metadata.validate_tracked(self.installed_dir)
         discovered = self.metadata.discover_untracked(
-            self.installed_dir, self.interface, strict=strict
+            self.installed_dir,
+            self.interface,
+            strict=strict,
+            enabled=discovered_enabled,
         )
         return valid + discovered
 
@@ -374,10 +380,12 @@ class InstallationMetadata(BaseModel):
         installation_interface: InstallationInterface,
         *,
         strict: bool = False,
+        enabled: bool = True,
     ) -> list[InstallationInfo]:
         """Discover extension directories not tracked by the metadata.
 
-        Adds newly found extensions to ``self.extensions`` in place.
+        Adds newly found extensions to ``self.extensions`` in place, with the
+        given ``enabled`` state.
 
         Returns:
             List of newly discovered extensions.
@@ -416,6 +424,7 @@ class InstallationMetadata(BaseModel):
             info = InstallationInfo.from_extension(
                 extension, source="local", install_path=item
             )
+            info.enabled = enabled
 
             discovered.append(info)
             self.extensions[item.name] = info

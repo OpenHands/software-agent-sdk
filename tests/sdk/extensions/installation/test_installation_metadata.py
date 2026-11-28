@@ -442,6 +442,22 @@ def test_discover_untracked_skips_mismatched_manifest_name(tmp_path: Path):
     assert "some-ext" not in metadata.extensions
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_discover_untracked_records_the_given_enabled_state(
+    tmp_path: Path, enabled: bool
+):
+    installation_dir = tmp_path / "installed"
+    _write_mock_extension(installation_dir / "some-ext", name="some-ext")
+    metadata = InstallationMetadata()
+
+    [discovered] = metadata.discover_untracked(
+        installation_dir, MockExtensionInstallationInterface(), enabled=enabled
+    )
+
+    assert discovered.enabled is enabled
+    assert metadata.extensions["some-ext"].enabled is enabled
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
 @pytest.mark.parametrize("existing_mode", [0o600, 0o644], ids=oct)
 def test_save_to_dir_keeps_existing_file_mode(tmp_path: Path, existing_mode: int):

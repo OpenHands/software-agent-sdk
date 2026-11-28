@@ -32,17 +32,6 @@ logger = get_logger(__name__)
 DEFAULT_CACHE_DIR = get_user_persistence_dir() / "cache" / "extensions"
 
 
-@dataclass(frozen=True)
-class InstallationOutcome:
-    """Result of ``InstallationManager.install_with_outcome``."""
-
-    info: InstallationInfo
-    was_installed: bool
-    """Whether an extension of this name was installed (tracked, with its
-    directory present) when this install replaced it. Decided inside the
-    metadata session that records the install."""
-
-
 def _swap_directory(staged_path: Path, install_path: Path, backup_path: Path) -> None:
     """Move ``staged_path`` to ``install_path``.
 
@@ -73,10 +62,14 @@ class InstallationManager[T: ExtensionProtocol]:
     Attributes:
         installation_dir: Root directory where extensions are installed.
         installation_interface: Knows how to load ``T`` from a directory.
+        new_extensions_enabled: Enabled state recorded for an extension the
+            manager starts tracking: a new install, or a directory found by
+            discovery. A reinstall over an installed extension keeps its state.
     """
 
     installation_dir: Path
     installation_interface: InstallationInterface[T]
+    new_extensions_enabled: bool = True
 
     def __post_init__(self) -> None:
         self.installation_dir = self.installation_dir.resolve()
@@ -120,22 +113,6 @@ class InstallationManager[T: ExtensionProtocol]:
             FileExistsError: If extension is already installed and force=False.
             ValueError: If the extension name is invalid.
         """
-        return self._install(source, ref=ref, repo_path=repo_path, force=force).info
-
-    def install_with_outcome(
-        self,
-        source: str | Path,
-        ref: str | None = None,
-        repo_path: str | None = None,
-        force: bool = False,
-    ) -> InstallationOutcome:
-        """Install as ``install`` does, and report whether it replaced an
-        installed extension.
-
-        For callers whose handling of the result depends on that. Checking
-        with ``get()`` before calling ``install`` can be out of date by the
-        time the install is recorded; this is decided while it is recorded.
-        """
         return self._install(source, ref=ref, repo_path=repo_path, force=force)
 
     def _install(
@@ -145,7 +122,7 @@ class InstallationManager[T: ExtensionProtocol]:
         repo_path: str | None = None,
         force: bool = False,
         root_name: str | None = None,
-    ) -> InstallationOutcome:
+    ) -> InstallationInfo:
         """Install as ``install`` does; ``root_name`` names a repository root.
 
         ``root_name`` replaces the repository's name as the directory name a
@@ -209,8 +186,12 @@ class InstallationManager[T: ExtensionProtocol]:
                     )
                 existing = session.extensions.get(extension.name)
                 was_installed = existing is not None and install_path.exists()
-                if existing is not None:
+                if existing is not None and (
+                    was_installed or self.new_extensions_enabled
+                ):
                     info.enabled = existing.enabled
+                else:
+                    info.enabled = self.new_extensions_enabled
                 _swap_directory(staged_path, install_path, backup_path)
                 session.extensions[extension.name] = info
         finally:
@@ -226,7 +207,7 @@ class InstallationManager[T: ExtensionProtocol]:
         logger.info(
             f"Successfully installed extension '{extension.name}' v{info.version}"
         )
-        return InstallationOutcome(info=info, was_installed=was_installed)
+        return info
 
     def _load_fetched(
         self,
@@ -314,7 +295,7 @@ class InstallationManager[T: ExtensionProtocol]:
             return False
 
         with self.metadata_session() as session:
-            session.sync()
+            session.sync(discovered_enabled=self.new_extensions_enabled)
 
             info = session.extensions.get(name)
             if info is None:
@@ -360,7 +341,9 @@ class InstallationManager[T: ExtensionProtocol]:
             return []
 
         with self.metadata_session() as session:
-            return session.sync(strict=strict)
+            return session.sync(
+                strict=strict, discovered_enabled=self.new_extensions_enabled
+            )
 
     def load_installed(self, *, strict: bool = False) -> list[T]:
         """Load all enabled extensions as ``T`` objects.
@@ -463,4 +446,4 @@ class InstallationManager[T: ExtensionProtocol]:
             repo_path=current_info.repo_path,
             force=True,
             root_name=name,
-        ).info
+        )

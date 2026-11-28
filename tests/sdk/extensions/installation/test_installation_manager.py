@@ -10,6 +10,7 @@ from pydantic import BaseModel
 
 from openhands.sdk.extensions.fetch import ExtensionFetchError
 from openhands.sdk.extensions.installation import (
+    InstallationInfo,
     InstallationInterface,
     InstallationManager,
     InstallationMetadata,
@@ -258,6 +259,99 @@ def test_install_force_preserves_enabled_state(
     info = manager.install(mock_extension_dir, force=True)
 
     assert info.enabled is False
+
+
+def _write_stale_entry(installation_dir: Path, *, enabled: bool) -> None:
+    """Track ``mock-extension`` without its directory, as after a manual delete."""
+    with InstallationMetadata.open(installation_dir) as session:
+        session.extensions["mock-extension"] = InstallationInfo(
+            name="mock-extension",
+            source="local",
+            install_path=installation_dir / "mock-extension",
+            enabled=enabled,
+        )
+
+
+def test_install_keeps_a_stale_entrys_enabled_state_by_default(
+    manager: InstallationManager[MockExtension],
+    mock_extension_dir: Path,
+    installation_dir: Path,
+):
+    """A tracked entry whose directory went missing still decides ``enabled``."""
+    _write_stale_entry(installation_dir, enabled=False)
+
+    info = manager.install(str(mock_extension_dir))
+
+    assert info.enabled is False
+
+
+@pytest.fixture
+def disabled_by_default_manager(
+    installation_dir: Path,
+) -> InstallationManager[MockExtension]:
+    return InstallationManager(
+        installation_dir=installation_dir,
+        installation_interface=MockExtensionInstallationInterface(),
+        new_extensions_enabled=False,
+    )
+
+
+def test_new_extensions_disabled_records_a_new_install_disabled(
+    disabled_by_default_manager: InstallationManager[MockExtension],
+    mock_extension_dir: Path,
+    installation_dir: Path,
+):
+    info = disabled_by_default_manager.install(str(mock_extension_dir))
+
+    assert info.enabled is False
+    on_disk = InstallationMetadata.load_from_dir(installation_dir)
+    assert on_disk.extensions["mock-extension"].enabled is False
+
+
+def test_new_extensions_disabled_ignores_a_stale_entrys_enabled_state(
+    disabled_by_default_manager: InstallationManager[MockExtension],
+    mock_extension_dir: Path,
+    installation_dir: Path,
+):
+    """Without its directory the extension is not installed, so a leftover
+    ``enabled: true`` must not carry over to a new install."""
+    _write_stale_entry(installation_dir, enabled=True)
+
+    info = disabled_by_default_manager.install(str(mock_extension_dir))
+
+    assert info.enabled is False
+
+
+def test_new_extensions_disabled_keeps_state_on_force_reinstall(
+    disabled_by_default_manager: InstallationManager[MockExtension],
+    mock_extension_dir: Path,
+):
+    disabled_by_default_manager.install(str(mock_extension_dir))
+    assert disabled_by_default_manager.enable("mock-extension")
+
+    info = disabled_by_default_manager.install(str(mock_extension_dir), force=True)
+
+    assert info.enabled is True
+
+
+def test_new_extensions_disabled_records_discovered_directories_disabled(
+    disabled_by_default_manager: InstallationManager[MockExtension],
+    mock_extension_dir: Path,
+    installation_dir: Path,
+):
+    """Both listing and enable/disable discover untracked directories."""
+    disabled_by_default_manager.install(str(mock_extension_dir))
+    _write_mock_extension(installation_dir / "listed-ext", name="listed-ext")
+
+    listed = disabled_by_default_manager.list_installed()
+    _write_mock_extension(installation_dir / "toggled-ext", name="toggled-ext")
+    assert disabled_by_default_manager.enable("mock-extension")
+
+    assert {i.name: i.enabled for i in listed}["listed-ext"] is False
+    on_disk = InstallationMetadata.load_from_dir(installation_dir).extensions
+    assert on_disk["listed-ext"].enabled is False
+    assert on_disk["toggled-ext"].enabled is False
+    assert on_disk["mock-extension"].enabled is True
 
 
 # ============================================================================

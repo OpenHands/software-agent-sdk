@@ -3,10 +3,10 @@
 Built on ``openhands.sdk.extensions.installation``, shared with Plugins/
 Skills, with two behaviors specific to this module:
 
-Disabled by default -- ``InstallationInfo.enabled`` defaults to ``True``
-and neither ``InstallationManager.install()`` nor its directory discovery
-override that for a new entry, so every write path that can create one
-forces ``enabled=False`` as an explicit post-write step.
+Disabled by default -- the manager is built with
+``new_extensions_enabled=False``, so the write that starts tracking an
+extension (an install, or a listing or toggle that discovers a directory)
+records it disabled. A reinstall over an installed extension keeps its state.
 
 Staged refresh -- ``check``/``apply`` replace ``update()``/
 ``install(force=True)``, which fetch and swap in one step, with nothing to
@@ -78,24 +78,8 @@ def _manager(installed_dir: Path) -> InstallationManager[CanvasExtensionManifest
     return InstallationManager(
         installation_dir=installed_dir,
         installation_interface=CanvasExtensionInstallationInterface(),
+        new_extensions_enabled=False,
     )
-
-
-def _force_disable_new(
-    manager: InstallationManager[CanvasExtensionManifest],
-    info: InstallationInfo,
-    pre_existing: set[str],
-) -> InstallationInfo:
-    """Force a newly created tracked entry to ``enabled=False``.
-
-    ``pre_existing`` distinguishes a genuinely new entry from a
-    force-reinstall, whose prior enabled state is already preserved.
-    """
-    if info.name in pre_existing or not info.enabled:
-        return info
-    manager.disable(info.name)
-    info.enabled = False
-    return info
 
 
 def install_canvas_extension(
@@ -120,16 +104,9 @@ def install_canvas_extension(
     Returns:
         InstalledCanvasExtensionInfo for the installed extension.
     """
-    installed_dir = _resolve_installed_dir(installed_dir)
-    manager = _manager(installed_dir)
-    # Whether this replaced an installed extension is decided inside the
-    # install's own metadata session: a snapshot taken before the install
-    # can be made stale by a concurrent uninstall.
-    outcome = manager.install_with_outcome(
+    return _manager(_resolve_installed_dir(installed_dir)).install(
         source, ref=ref, repo_path=repo_path, force=force
     )
-    pre_existing = {outcome.info.name} if outcome.was_installed else set()
-    return _force_disable_new(manager, outcome.info, pre_existing)
 
 
 def uninstall_canvas_extension(name: str, installed_dir: Path | None = None) -> bool:
@@ -166,18 +143,7 @@ def list_installed_canvas_extensions(
     Self-healing like ``InstallationManager.list_installed()``; directories
     discovered this way also land disabled.
     """
-    installed_dir = _resolve_installed_dir(installed_dir)
-    if not installed_dir.exists():
-        return []
-    manager = _manager(installed_dir)
-    # Decided under the lock the listing takes: a reinstall swapping the
-    # directory in can't make an installed extension look new meanwhile.
-    with manager.metadata_session() as session:
-        pre_existing = {
-            info.name for info in session.metadata.validate_tracked(installed_dir)
-        }
-        infos = session.sync()
-    return [_force_disable_new(manager, info, pre_existing) for info in infos]
+    return _manager(_resolve_installed_dir(installed_dir)).list_installed()
 
 
 def load_installed_canvas_extensions(
@@ -185,10 +151,10 @@ def load_installed_canvas_extensions(
 ) -> list[CanvasExtensionManifest]:
     """Load all enabled canvas extensions' manifests.
 
-    Runs through ``list_installed_canvas_extensions`` first so discovery
-    is force-disabled before anything is loaded -- see the module
-    docstring. Mirrors ``InstallationManager.load_installed()``'s own
-    enabled-filter/load logic on top of the corrected info list.
+    Runs through ``list_installed_canvas_extensions`` first so a discovered
+    directory is recorded disabled before anything is loaded -- see the
+    module docstring. Mirrors ``InstallationManager.load_installed()``'s own
+    enabled-filter/load logic on top of that info list.
     """
     installed_dir = _resolve_installed_dir(installed_dir)
     manager = _manager(installed_dir)
