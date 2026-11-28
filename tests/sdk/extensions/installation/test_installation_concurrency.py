@@ -484,6 +484,92 @@ def test_previous_version_is_deleted_after_the_lock_is_released(
     assert probes == [[]]
 
 
+def test_uninstalled_directory_is_deleted_after_the_lock_is_released(
+    manager: InstallationManager[MockExtension],
+    source_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Deleting an extension takes time proportional to its size, so it must
+    happen outside the lock: another session can open meanwhile.
+    """
+    manager.install(str(source_dir))
+    monkeypatch.setattr(metadata_module, "_LOCK_TIMEOUT_SECONDS", 0.2)
+    real_rmtree = shutil.rmtree
+    probes: list[list[BaseException]] = []
+
+    def rmtree(path, *args, **kwargs):
+        if Path(path).is_relative_to(manager.installation_dir):
+            probes.append(
+                _run_threads(
+                    (
+                        "probe",
+                        lambda: InstallationMetadata.open(
+                            manager.installation_dir
+                        ).__exit__(None, None, None),
+                    )
+                )
+            )
+        return real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(manager_module.shutil, "rmtree", rmtree)
+
+    assert manager.uninstall("magic-test")
+
+    assert probes == [[]]
+    assert manager.get("magic-test") is None
+    left = [p.name for p in manager.installation_dir.iterdir()]
+    assert sorted(set(left) - {".metadata.lock"}) == [".installed.json"]
+
+
+def test_uninstall_keeps_the_extension_when_its_directory_cannot_be_moved(
+    manager: InstallationManager[MockExtension],
+    source_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """On Windows a file open inside the directory makes the rename fail. The
+    extension must then stay installed and tracked, not be half deleted."""
+    manager.install(str(source_dir))
+    install_path = manager.installation_dir / "magic-test"
+    real_replace = os.replace
+
+    def replace(src, dst) -> None:
+        if Path(src) == install_path:
+            raise OSError(16, "simulated busy directory")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(manager_module.os, "replace", replace)
+
+    with pytest.raises(OSError, match="simulated busy directory"):
+        manager.uninstall("magic-test")
+
+    assert (install_path / "extension.json").exists()
+    info = manager.get("magic-test")
+    assert info is not None
+    assert info.source == str(source_dir)
+    assert list(manager.installation_dir.glob(".magic-test.uninstalling-*")) == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Only Windows blocks moving open files")
+def test_uninstall_keeps_a_directory_with_an_open_file_intact(
+    manager: InstallationManager[MockExtension],
+    source_dir: Path,
+):
+    (source_dir / "data.txt").write_text("data")
+    manager.install(str(source_dir))
+    install_path = manager.installation_dir / "magic-test"
+
+    # Held open: the file a deletion in name order reaches last.
+    with (install_path / "extension.json").open():
+        with pytest.raises(PermissionError):
+            manager.uninstall("magic-test")
+
+    assert sorted(p.name for p in install_path.iterdir()) == [
+        "data.txt",
+        "extension.json",
+    ]
+    assert manager.get("magic-test") is not None
+
+
 def test_uninstall_right_after_a_swap_does_not_look_like_a_failed_rollback(
     manager: InstallationManager[MockExtension],
     source_dir: Path,

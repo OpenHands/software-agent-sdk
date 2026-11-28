@@ -23,6 +23,7 @@ from openhands.sdk.extensions.installation.metadata import (
 from openhands.sdk.extensions.installation.utils import validate_extension_name
 from openhands.sdk.git.utils import extract_repo_name
 from openhands.sdk.logger import get_logger
+from openhands.sdk.utils.files import replace_retrying
 from openhands.sdk.utils.path import get_user_persistence_dir
 from openhands.sdk.utils.redact import redact_url_credentials
 
@@ -245,6 +246,12 @@ class InstallationManager[T: ExtensionProtocol]:
         exist inside the installation directory.  If the extension's directory
         has already been removed, the metadata entry is still cleaned up.
 
+        Under the lock, the directory is only moved into a dot-prefixed
+        directory, which discovery skips; it is deleted after the lock is
+        released, so lock time doesn't grow with the extension's size. If the
+        move fails (on Windows: a file in the directory is open), the extension
+        stays installed and tracked.
+
         Args:
             name: Name of the extension to uninstall.
 
@@ -256,21 +263,34 @@ class InstallationManager[T: ExtensionProtocol]:
         """
         validate_extension_name(name)
 
-        with self.metadata_session() as session:
-            if name not in session.extensions:
-                logger.warning(f"Extension '{name}' is not installed")
-                return False
+        trash_dir: Path | None = None
+        try:
+            with self.metadata_session() as session:
+                if name not in session.extensions:
+                    logger.warning(f"Extension '{name}' is not installed")
+                    return False
 
-            extension_path = self.installation_dir / name
-            if extension_path.exists():
-                logger.info(f"Uninstalling extension '{name}' from {extension_path}")
-                shutil.rmtree(extension_path)
-            else:
-                logger.warning(
-                    f"Extension '{name}' was tracked but {extension_path} is missing"
-                )
+                extension_path = self.installation_dir / name
+                if extension_path.exists():
+                    logger.info(
+                        f"Uninstalling extension '{name}' from {extension_path}"
+                    )
+                    trash_dir = Path(
+                        tempfile.mkdtemp(
+                            prefix=f".{name}.uninstalling-", dir=self.installation_dir
+                        )
+                    )
+                    replace_retrying(extension_path, trash_dir / name)
+                else:
+                    logger.warning(
+                        f"Extension '{name}' was tracked but {extension_path}"
+                        " is missing"
+                    )
 
-            del session.extensions[name]
+                del session.extensions[name]
+        finally:
+            if trash_dir is not None:
+                shutil.rmtree(trash_dir, ignore_errors=True)
 
         logger.info(f"Successfully uninstalled extension '{name}'")
         return True
