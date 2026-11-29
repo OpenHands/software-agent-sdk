@@ -188,7 +188,6 @@ def test_a_sub_agent_uses_exactly_the_parent_mcp_tools(
     _assert_no_rogue_server_started(tmp_path)
 
 
-
 def test_a_grandchild_inherits_the_same_mcp_tools(tmp_path: Path) -> None:
     _register_declarer(tmp_path, tools=[TaskToolSet.name])
     llm = _llm(
