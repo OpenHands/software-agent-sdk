@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import stat
 import sys
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
@@ -341,6 +342,14 @@ class InstallationMetadata(BaseModel):
             replace_retrying(metadata_path, backup_path)
         except OSError as e:
             raise cls._load_error(metadata_path, e) from e
+        try:
+            # Only the content is rebuilt: the file keeps its mode, and its
+            # owner when root saves, as a save over the old file would.
+            cls()._write(metadata_path, like=backup_path)
+        except OSError as e:
+            with suppress(OSError):
+                replace_retrying(backup_path, metadata_path)
+            raise cls._load_error(metadata_path, e) from e
         logger.error(
             f"Installation metadata at {metadata_path} could not be parsed "
             f"({type(cause).__name__}: {cause}); moved it to {backup_path.name} "
@@ -364,10 +373,15 @@ class InstallationMetadata(BaseModel):
         """
         metadata_path = self.get_metadata_path(installed_dir)
         metadata_path.parent.mkdir(parents=True, exist_ok=True)
+        self._write(metadata_path, like=metadata_path)
+
+    def _write(self, metadata_path: Path, *, like: Path) -> None:
+        """Atomically write to ``metadata_path``, keeping ``like``'s mode (and
+        its owner when root writes) if ``like`` is a regular file."""
         mode: int | None = None
         owner: tuple[int, int] | None = None
         try:
-            existing = metadata_path.lstat()
+            existing = like.lstat()
         except FileNotFoundError:
             pass
         else:

@@ -87,8 +87,10 @@ with what is actually on disk:
 - **Unparseable metadata** — a list or any other write moves a
   `.installed.json` it can read but not parse to
   `.installed.json.corrupt-<UTC time>` and rebuilds it from the directories on
-  disk, so every entry comes back with `source="local"`. A file it cannot read
-  at all is left unchanged, and `InstallationMetadataLoadError` is raised.
+  disk, so every entry comes back with `source="local"`. The rebuilt file keeps
+  the old file's permissions (and its owner when root rebuilds it). A file it
+  cannot read at all is left unchanged, and `InstallationMetadataLoadError` is
+  raised.
 
 This means the metadata file is always the single source of truth *after* a
 list call, even if the filesystem was modified externally.

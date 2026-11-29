@@ -537,6 +537,53 @@ def test_save_to_dir_creates_new_file_with_umask_mode(
     assert stat.S_IMODE(metadata_path.stat().st_mode) == expected
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+def test_rebuilt_metadata_keeps_the_unparseable_files_mode(tmp_path: Path):
+    """Rebuilding replaces the content, not the file: an owner-only file stays
+    owner-only, as a save over it would keep it, so sources recorded later
+    (which can carry URL credentials) don't land in a wider file."""
+    installation_dir = tmp_path / "installed"
+    _write_mock_extension(installation_dir / "mock-extension")
+    metadata_path = InstallationMetadata.get_metadata_path(installation_dir)
+    metadata_path.write_text("invalid json {")
+    metadata_path.chmod(0o600)
+    previous_umask = os.umask(0o022)
+    try:
+        with InstallationMetadata.open(
+            installation_dir, interface=MockExtensionInstallationInterface()
+        ) as session:
+            session.sync()
+    finally:
+        os.umask(previous_umask)
+
+    assert stat.S_IMODE(metadata_path.stat().st_mode) == 0o600
+    [backup] = _corrupt_backups(installation_dir)
+    assert stat.S_IMODE(backup.stat().st_mode) == 0o600
+    rebuilt = InstallationMetadata.load_from_dir(installation_dir, strict=True)
+    assert "mock-extension" in rebuilt.extensions
+
+
+def test_open_puts_unparseable_metadata_back_when_it_cannot_rebuild_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    installation_dir = tmp_path / "installed"
+    _write_mock_extension(installation_dir / "mock-extension")
+    metadata_path = InstallationMetadata.get_metadata_path(installation_dir)
+    content = b"invalid json {"
+    metadata_path.write_bytes(content)
+
+    def fail_to_write(*args: object, **kwargs: object) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(metadata_module, "atomic_write_text", fail_to_write)
+
+    with pytest.raises(InstallationMetadataLoadError):
+        InstallationMetadata.open(installation_dir)
+
+    assert metadata_path.read_bytes() == content
+    assert _corrupt_backups(installation_dir) == []
+
+
 # A uid and gid that are not root's: the user a root process (an agent-server
 # container) shares an installation directory with.
 _USER = 65534
@@ -547,14 +594,21 @@ _requires_root = pytest.mark.skipif(
 
 
 @_requires_root
-def test_root_session_keeps_the_directory_users_ownership(tmp_path: Path):
+@pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param('{"extensions": {}}', id="valid"),
+        pytest.param("invalid json {", id="rebuilt-after-move-aside"),
+    ],
+)
+def test_root_session_keeps_the_directory_users_ownership(tmp_path: Path, content: str):
     """When root saves in a user's installation directory, that user can still
     read the metadata file and take the lock afterwards."""
     installation_dir = tmp_path / "installed"
     _write_mock_extension(installation_dir / "mock-extension")
     shutil.chown(installation_dir, _USER, _USER)
     metadata_path = InstallationMetadata.get_metadata_path(installation_dir)
-    metadata_path.write_text('{"extensions": {}}')
+    metadata_path.write_text(content)
     metadata_path.chmod(0o600)
     shutil.chown(metadata_path, _USER, _USER)
 
