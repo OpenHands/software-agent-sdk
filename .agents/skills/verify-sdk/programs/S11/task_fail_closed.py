@@ -3,7 +3,10 @@ analyzer.
 
 1. task tool, no handler: `careful` (permission_mode: always_confirm) runs
    `touch closed-task.txt`.
-2. task tool with a recording handler that rejects: the parent has
+2. DelegateExecutor, no handler (wrapped in a small `delegate` tool, as in
+   S11/delegate.py): `careful_worker` (permission_mode: always_confirm) runs
+   `touch closed-delegate.txt`.
+3. task tool with a recording handler that rejects: the parent has
    ConfirmRisky and a recording analyzer (LOW for `task`, HIGH for anything
    else); `inheritor` (no permission_mode) runs `touch risky.txt`.
 
@@ -19,7 +22,9 @@ from openhands.sdk.security.analyzer import SecurityAnalyzerBase
 from openhands.sdk.security.confirmation_policy import ConfirmRisky
 from openhands.sdk.security.risk import SecurityRisk
 from openhands.sdk.subagent import AgentDefinition, register_agent
-from openhands.sdk.tool import register_tool
+from openhands.sdk.tool import ToolDefinition, register_tool
+from openhands.tools.delegate.definition import DelegateAction, DelegateObservation
+from openhands.tools.delegate.impl import DelegateExecutor
 from openhands.tools.task import TaskToolSet
 from openhands.tools.terminal import TerminalTool
 
@@ -47,7 +52,21 @@ class RejectingTaskToolSet(TaskToolSet):
         return TaskToolSet.create(conv_state, confirmation_handler=reject, **params)
 
 
+class DelegateTool(ToolDefinition[DelegateAction, DelegateObservation]):
+    @classmethod
+    def create(cls, conv_state):  # type: ignore[override]  # noqa: ARG003
+        return [
+            cls(
+                action_type=DelegateAction,
+                observation_type=DelegateObservation,
+                description="Spawn named sub-agents, then delegate tasks to them.",
+                executor=DelegateExecutor(max_children=2),
+            )
+        ]
+
+
 register_tool("rejecting_task_tool_set", RejectingTaskToolSet)
+register_tool("delegate", DelegateTool)
 
 
 def toucher(name: str, file: str, permission_mode: str | None):
@@ -73,6 +92,7 @@ def toucher(name: str, file: str, permission_mode: str | None):
 
 
 toucher("careful", "closed-task.txt", "always_confirm")
+toucher("careful_worker", "closed-delegate.txt", "always_confirm")
 toucher("inheritor", "risky.txt", None)
 
 
@@ -97,7 +117,35 @@ plain.run()
 task_obs = task_observations(plain.state.events)
 plain.close()
 
-# 2. The parent's ConfirmRisky and analyzer; a handler that rejects.
+# 2. DelegateExecutor without a handler.
+delegating = conversation_for(
+    "delegate",
+    [
+        {
+            "tool": "delegate",
+            "args": {
+                "command": "spawn",
+                "ids": ["w"],
+                "agent_types": ["careful_worker"],
+            },
+        },
+        {
+            "tool": "delegate",
+            "args": {"command": "delegate", "tasks": {"w": "touch the file"}},
+        },
+        {"finish": "delegated"},
+    ],
+)
+delegating.send_message("Delegate to a careful worker.")
+delegating.run()
+delegate_texts = [
+    e.observation.text[:300]
+    for e in delegating.state.events
+    if type(getattr(e, "observation", None)).__name__ == "DelegateObservation"
+]
+delegating.close()
+
+# 3. The parent's ConfirmRisky and analyzer; a handler that rejects.
 risky = conversation_for(
     "rejecting_task_tool_set",
     [
@@ -117,6 +165,8 @@ emit(
         "ok": True,
         "task_file": (ws / "closed-task.txt").exists(),
         "task_observations": task_obs,
+        "delegate_file": (ws / "closed-delegate.txt").exists(),
+        "delegate_observations": delegate_texts,
         "risky_status": risky_status,
         "analyzed_tools": [a["tool"] for a in ANALYZED],
         "sub_action_analyzed": any(a["tool"] == "terminal" for a in ANALYZED),
