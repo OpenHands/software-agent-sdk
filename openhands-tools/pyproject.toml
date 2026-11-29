@@ -12,7 +12,7 @@ dependencies = [
     "binaryornot>=0.6.0",
     "cachetools",
     "filelock>=4.2.12",
-    "libtmux>=0.62.0",
+    "libtmux>=0.63.0",
     "psutil>=7.2.2",
     "pydantic>=2.14.4",
     "browser-use>=0.8.0",
