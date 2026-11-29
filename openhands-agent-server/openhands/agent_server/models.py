@@ -440,7 +440,7 @@ class ContentSearchHit(BaseModel):
     timestamp: str | None = Field(default=None, description="Event timestamp")
     snippet: str = Field(
         description="Short text around the best match; matched words are "
-        "wrapped in [ ] markers for clients to highlight"
+        "wrapped in U+E000/U+E001 sentinel markers for clients to highlight"
     )
 
 

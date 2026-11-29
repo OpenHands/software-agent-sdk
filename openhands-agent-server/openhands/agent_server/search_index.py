@@ -123,11 +123,13 @@ _FUZZY_SUBSEQUENCE_GAP = 2
 _STEM_TRUNC_MIN_TOKEN_LEN = 5
 _STEM_TRUNC_MIN_REMOVED = 3
 
-# Snippet shaping for search results. The bracket markers are an API
-# contract with clients: the UI splits the snippet on them to bold the
-# matched words, so they must not collide with ordinary prose.
-_SNIPPET_MARKER_START = "["
-_SNIPPET_MARKER_END = "]"
+# Snippet shaping for search results. Matched words are wrapped in
+# private-use sentinels (U+E000/U+E001) so they cannot collide with
+# ordinary prose the way [ ] brackets do — a literal "[docs]" in a
+# message would otherwise be falsely emphasized by clients. The markers
+# are an API contract with the UI, which splits the snippet on them.
+_SNIPPET_MARKER_START = "\ue000"
+_SNIPPET_MARKER_END = "\ue001"
 _SNIPPET_ELLIPSIS = "…"
 _SNIPPET_MAX_TOKENS = 12
 

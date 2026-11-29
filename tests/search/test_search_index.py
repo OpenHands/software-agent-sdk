@@ -161,8 +161,8 @@ def test_overmatch_guard_hub_not_highlighted(index, conv_root):
     hits = index.search("huing")
     assert {h.title for h in hits} == {"ML platform"}
     snippet = hits[0].snippet
-    assert "[Hugging]" in snippet
-    assert "[Hub]" not in snippet
+    assert "\ue000Hugging\ue001" in snippet
+    assert "\ue000Hub\ue001" not in snippet
 
 
 def test_overmatch_guard_door_not_highlighted_for_doing(index, conv_root):
@@ -171,7 +171,7 @@ def test_overmatch_guard_door_not_highlighted_for_doing(index, conv_root):
     hits = index.search("doing")
     assert hits, "'doing' is a real indexed word and must keep matching"
     assert {h.title for h in hits} == {"Household chores"}
-    assert "[door]" not in hits[0].snippet
+    assert "\ue000door\ue001" not in hits[0].snippet
     # ...while a search for the word 'door' itself still finds it
     assert index.search("door")[0].title == "Garage door sensor"
 
@@ -340,12 +340,12 @@ def test_multiconversation_ranking_and_limit(index, conv_root):
 
 
 def test_snippet_marks_matched_words(conv_root):
-    """The snippet wraps matched words in [ ] so the UI can emphasize them."""
+    """The snippet wraps matched words in sentinel markers so the UI can emphasize them."""
     idx = SearchIndex(conv_root.parent / "s.db")
     backfill(idx, conv_root)
     hits = idx.search("alarms")
     assert hits
-    assert any("[alarms]" in h.snippet for h in hits)
+    assert any("\ue000alarms\ue001" in h.snippet for h in hits)
 
 
 def test_dropped_last_letter_still_matches(tmp_path, conv_root):
