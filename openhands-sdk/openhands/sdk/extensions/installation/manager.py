@@ -370,7 +370,11 @@ class InstallationManager[T: ExtensionProtocol]:
         if not self.installation_dir.exists():
             return []
 
-        with self.metadata_session() as session:
+        with InstallationMetadata.open(
+            self.installation_dir,
+            interface=self.installation_interface,
+            strict=strict,
+        ) as session:
             return session.sync(
                 strict=strict, discovered_enabled=self.new_extensions_enabled
             )

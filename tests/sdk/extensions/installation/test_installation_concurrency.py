@@ -111,14 +111,14 @@ def test_list_cannot_load_metadata_while_another_session_is_open(
     writer_loading = threading.Event()
     list_loaded = threading.Event()
 
-    def load(cls: type[InstallationMetadata], directory: Path):
+    def load(cls: type[InstallationMetadata], directory: Path, **kwargs: bool):
         me = threading.current_thread().name
         if me == "writer":
             writer_loading.set()
             assert not list_loaded.wait(0.5), (
                 "list_installed loaded metadata while another session was open"
             )
-        result = original_load(cls, directory)
+        result = original_load(cls, directory, **kwargs)
         if me == "list":
             list_loaded.set()
         return result
@@ -393,8 +393,8 @@ def test_list_cannot_run_between_the_swap_renames(
     original_load = InstallationMetadata._load_for_session.__func__
     list_loaded = threading.Event()
 
-    def load(cls: type[InstallationMetadata], directory: Path):
-        result = original_load(cls, directory)
+    def load(cls: type[InstallationMetadata], directory: Path, **kwargs: bool):
+        result = original_load(cls, directory, **kwargs)
         if threading.current_thread().name == "list":
             list_loaded.set()
         return result

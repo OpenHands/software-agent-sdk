@@ -229,6 +229,7 @@ class InstallationMetadata(BaseModel):
         installed_dir: Path,
         *,
         interface: InstallationInterface | None = None,
+        strict: bool = False,
     ) -> MetadataSession:
         """Load metadata and return a session that auto-saves on exit.
 
@@ -241,6 +242,8 @@ class InstallationMetadata(BaseModel):
             installed_dir: Root directory where extensions are installed.
             interface: Optional installation interface, required if the
                 session will call ``sync()``.
+            strict: Raise on metadata that cannot be parsed instead of moving
+                it aside.
 
         Raises:
             InstallationMetadataLockTimeoutError: Another session held the
@@ -248,13 +251,15 @@ class InstallationMetadata(BaseModel):
             InstallationMetadataLoadError: The metadata file exists but cannot
                 be read, or cannot be parsed and moved aside. The lock is
                 released and the file is left unchanged.
+            ValueError: With ``strict``, the metadata file cannot be parsed.
+                The lock is released and the file is left unchanged.
         """
         installed_dir.mkdir(parents=True, exist_ok=True)
         lock = cls._acquire_lock(installed_dir)
         try:
             return MetadataSession(
                 installed_dir,
-                cls._load_for_session(installed_dir),
+                cls._load_for_session(installed_dir, strict=strict),
                 interface,
                 lock=lock,
             )
@@ -309,14 +314,17 @@ class InstallationMetadata(BaseModel):
             return cls()
 
     @classmethod
-    def _load_for_session(cls, installed_dir: Path) -> InstallationMetadata:
+    def _load_for_session(
+        cls, installed_dir: Path, *, strict: bool = False
+    ) -> InstallationMetadata:
         """Load metadata for a write session.
 
         A missing file loads as empty. A file that cannot be read raises
         instead of loading as empty, since the session would save that empty
         fallback over it. A file that is read but cannot be parsed is moved
         aside to ``.installed.json.corrupt-<UTC time>`` and loads as empty, so
-        the session's save rebuilds it from the directories on disk.
+        the session's save rebuilds it from the directories on disk. With
+        ``strict``, it raises the parser's error instead.
         """
         metadata_path = cls.get_metadata_path(installed_dir)
         try:
@@ -326,10 +334,14 @@ class InstallationMetadata(BaseModel):
         except OSError as e:
             raise cls._load_error(metadata_path, e) from e
         except UnicodeDecodeError as e:
+            if strict:
+                raise
             return cls._move_aside(metadata_path, e)
         try:
             return cls.model_validate_json(text)
         except Exception as e:
+            if strict:
+                raise
             return cls._move_aside(metadata_path, e)
 
     @classmethod

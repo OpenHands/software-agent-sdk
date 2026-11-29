@@ -386,6 +386,25 @@ def test_open_refuses_unparseable_metadata_it_cannot_move_aside(
     assert _corrupt_backups(installation_dir) == []
 
 
+@pytest.mark.parametrize("content", _UNPARSEABLE_METADATA)
+def test_strict_open_raises_on_unparseable_metadata_and_leaves_it(
+    tmp_path: Path, content: bytes
+):
+    """With ``strict``, a session raises the parser's error instead of moving
+    the file aside.
+    """
+    installation_dir = tmp_path / "installed"
+    _write_mock_extension(installation_dir / "mock-extension")
+    metadata_path = InstallationMetadata.get_metadata_path(installation_dir)
+    metadata_path.write_bytes(content)
+
+    with pytest.raises(ValueError):
+        InstallationMetadata.open(installation_dir, strict=True)
+
+    assert metadata_path.read_bytes() == content
+    assert _corrupt_backups(installation_dir) == []
+
+
 def test_open_without_metadata_file_starts_empty(tmp_path: Path):
     """A missing file is a fresh install, not an error."""
     installation_dir = tmp_path / "installed"

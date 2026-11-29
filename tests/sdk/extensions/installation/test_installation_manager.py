@@ -616,6 +616,22 @@ def test_strict_load_installed_raises_on_corrupt_metadata_without_writing(
     assert metadata_path.read_text() == "{invalid json"
 
 
+def test_strict_list_installed_raises_on_corrupt_metadata_without_moving_it(
+    manager: InstallationManager[MockExtension],
+    mock_extension_dir: Path,
+    installation_dir: Path,
+):
+    manager.install(str(mock_extension_dir))
+    metadata_path = InstallationMetadata.get_metadata_path(installation_dir)
+    metadata_path.write_text("{invalid json")
+
+    with pytest.raises(ValidationError):
+        manager.list_installed(strict=True)
+
+    assert metadata_path.read_text() == "{invalid json"
+    assert list(installation_dir.glob(".installed.json.corrupt-*")) == []
+
+
 def test_disable_extension_filters_load(
     manager: InstallationManager[MockExtension],
     mock_extension_dir: Path,

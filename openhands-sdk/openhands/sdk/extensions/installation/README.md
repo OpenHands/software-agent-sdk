@@ -90,7 +90,8 @@ with what is actually on disk:
   disk, so every entry comes back with `source="local"`. The rebuilt file keeps
   the old file's permissions (and its owner when root rebuilds it). A file it
   cannot read at all is left unchanged, and `InstallationMetadataLoadError` is
-  raised.
+  raised. `list_installed(strict=True)` raises the parser's error instead of
+  moving the file aside.
 
 This means the metadata file is always the single source of truth *after* a
 list call, even if the filesystem was modified externally.

@@ -771,8 +771,8 @@ def test_list_cannot_run_between_the_apply_renames(
     original_load = InstallationMetadata._load_for_session.__func__
     list_loaded = threading.Event()
 
-    def load(cls: type[InstallationMetadata], directory: Path):
-        result = original_load(cls, directory)
+    def load(cls: type[InstallationMetadata], directory: Path, **kwargs: bool):
+        result = original_load(cls, directory, **kwargs)
         if threading.current_thread().name == "list":
             list_loaded.set()
         return result
