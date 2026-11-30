@@ -95,15 +95,20 @@ class ActivateMetaProfileResponse(BaseModel):
 
 
 def _set_active_meta_profile_if_matches(
-    settings_store: FileSettingsStore,
-    settings: PersistedSettings,
-    old_name: str,
-    new_name: str | None,
+    settings_store: FileSettingsStore, old_name: str, new_name: str | None
 ) -> bool:
+    settings = settings_store.load_existing() or PersistedSettings()
     if settings.active_meta_profile != old_name:
         return False
+    matched = False
 
     def update_active(settings: PersistedSettings) -> PersistedSettings:
+        nonlocal matched
+        # Re-check under the settings lock: another request may have activated
+        # a different meta-profile since the read above.
+        if settings.active_meta_profile != old_name:
+            return settings
+        matched = True
         # Route through PersistedSettings.update() so the change also
         # propagates into agent_settings (active_meta_profile +
         # enable_classify_and_switch_llm_tool); a direct field assignment
@@ -118,7 +123,7 @@ def _set_active_meta_profile_if_matches(
         return settings
 
     settings_store.update(update_active)
-    return True
+    return matched
 
 
 @meta_profiles_router.get(
@@ -196,12 +201,14 @@ def delete_meta_profile(
     If the deleted meta-profile is the active one, ``active_meta_profile`` is
     cleared.
     """
-    # Read before deleting so corrupt settings fail the request while the
-    # meta-profile still exists, instead of after the deletion already happened.
-    settings = settings_store.load_existing() or PersistedSettings()
     store = _get_meta_profile_store()
+    existed = name in store.list()
+    if existed:
+        # Read before deleting so corrupt settings fail the request while the
+        # meta-profile still exists, instead of after the deletion happened.
+        settings_store.load_existing()
     store.delete(name)
-    if _set_active_meta_profile_if_matches(settings_store, settings, name, None):
+    if existed and _set_active_meta_profile_if_matches(settings_store, name, None):
         logger.info(f"Cleared active_meta_profile for deleted meta-profile '{name}'")
     logger.info(f"Deleted meta-profile '{name}'")
     return MetaProfileMutationResponse(

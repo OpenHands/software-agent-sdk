@@ -422,7 +422,7 @@ class FileSettingsStore(SettingsStore):
             logger.error("Failed to load settings", exc_info=True)
             return None
 
-    def load_existing(self) -> PersistedSettings | None:
+    def load_existing(self, *, strict: bool = False) -> PersistedSettings | None:
         """Load settings, failing when the file exists but cannot be read.
 
         ``load()`` reports every unreadable state as ``None``, which is
@@ -430,12 +430,19 @@ class FileSettingsStore(SettingsStore):
         conversations use this method so a present-but-unreadable file cannot
         quietly turn into permissive defaults.
 
+        A secret the cipher cannot decrypt loads as ``None`` and the rest of the
+        file is returned, as with ``load()``: non-secret fields such as
+        ``confirmation_mode`` are stored in plaintext and stay intact. With
+        ``strict=True`` (read-modify-write paths) it raises instead, so the
+        caller refuses to overwrite the file.
+
         Returns:
             The stored settings, or ``None`` when ``settings.json`` is absent.
 
         Raises:
-            SettingsFileUnreadableError: The file exists but cannot be parsed,
-                validated, or decrypted with the configured keys.
+            SettingsFileUnreadableError: The file exists but cannot be parsed
+                or validated, or (with ``strict=True``) decrypted with the
+                configured keys.
             PermissionError: The file exists but cannot be opened.
             OSError: Any other filesystem error.
         """
@@ -444,12 +451,12 @@ class FileSettingsStore(SettingsStore):
             return None
 
         try:
-            return self._read(strict=True)
+            return self._read(strict=strict)
         except (PermissionError, OSError):
             raise
         except SecretDecryptionError as e:
             raise _settings_unreadable(self._path, "decryption") from e
-        except json.JSONDecodeError as e:
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
             raise _settings_unreadable(self._path, "parse") from e
         except Exception as e:
             raise _settings_unreadable(self._path, "validation") from e
@@ -511,7 +518,7 @@ class FileSettingsStore(SettingsStore):
         """
         with _file_lock(self._lock_path):
             try:
-                settings = self.load_existing()
+                settings = self.load_existing(strict=True)
             except SettingsFileUnreadableError as e:
                 raise RuntimeError(
                     f"Cannot load settings from {self._path}. "

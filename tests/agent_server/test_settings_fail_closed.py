@@ -22,6 +22,9 @@ from openhands.agent_server.persistence import (
 )
 from openhands.agent_server.persistence.models import SettingsUpdatePayload
 from openhands.sdk import LLM
+from openhands.sdk.llm.meta_profile_store import MetaProfileStore
+from openhands.sdk.profiles.agent_profile_store import AgentProfileStore
+from openhands.sdk.settings import OpenHandsAgentSettings
 from openhands.sdk.utils.cipher import Cipher
 
 
@@ -98,15 +101,38 @@ def test_load_existing_raises_for_unreadable_payloads(settings_dir, raw, reason)
     assert store.load() is None
 
 
-def test_load_existing_refuses_secrets_under_another_key(settings_dir):
+def test_load_existing_keeps_plaintext_fields_under_another_key(settings_dir):
+    _seed_secret(settings_dir, KEY_A)
+    FileSettingsStore(settings_dir, cipher=Cipher(KEY_A)).update(
+        lambda s: _apply(s, {"conversation_settings_diff": {"confirmation_mode": True}})
+    )
+    reader = FileSettingsStore(settings_dir, cipher=Cipher(KEY_B))
+
+    settings = reader.load_existing()
+
+    assert settings is not None
+    assert settings.conversation_settings.confirmation_mode is True
+    assert isinstance(settings.agent_settings, OpenHandsAgentSettings)
+    assert settings.agent_settings.llm.api_key is None
+
+
+def test_strict_load_existing_refuses_secrets_under_another_key(settings_dir):
     _seed_secret(settings_dir, KEY_A)
     reader = FileSettingsStore(settings_dir, cipher=Cipher(KEY_B))
 
     with pytest.raises(SettingsFileUnreadableError) as excinfo:
-        reader.load_existing()
+        reader.load_existing(strict=True)
 
     assert excinfo.value.reason == "decryption"
-    assert reader.load() is not None
+
+
+def test_load_existing_reports_non_utf8_as_parse(settings_dir):
+    (settings_dir / "settings.json").write_bytes(b'{"misc": "caf\xe9"}')
+
+    with pytest.raises(SettingsFileUnreadableError) as excinfo:
+        FileSettingsStore(settings_dir).load_existing()
+
+    assert excinfo.value.reason == "parse"
 
 
 def test_update_still_refuses_to_overwrite_an_unreadable_file(settings_dir):
@@ -176,7 +202,8 @@ def test_profile_listing_fails_closed(client, settings_dir, route):
 
 
 def test_delete_fails_before_removing_an_agent_profile(client, settings_dir):
-    client.post("/api/agent-profiles/keep", json={"llm_profile_ref": "base"})
+    response = client.post("/api/agent-profiles/keep", json={"llm_profile_ref": "base"})
+    assert response.status_code == 201
     _write(settings_dir, TRUNCATED)
 
     response = client.delete("/api/agent-profiles/keep")
@@ -197,6 +224,61 @@ def test_delete_fails_before_removing_a_meta_profile(client, settings_dir):
 
     assert response.status_code == 409
     assert client.get("/api/meta-profiles/keep").status_code == 200
+
+
+@pytest.mark.parametrize("route", ["/api/agent-profiles", "/api/meta-profiles"])
+def test_deleting_a_missing_profile_stays_idempotent(client, settings_dir, route):
+    _write(settings_dir, TRUNCATED)
+
+    assert client.delete(f"{route}/gone").status_code == 200
+
+
+def test_meta_delete_keeps_an_activation_made_during_the_delete(
+    client, settings_dir, monkeypatch
+):
+    body = {
+        "classifier_model": "minimax",
+        "classes": [{"description": "UI", "model": "deepseek"}],
+    }
+    for name in ("old", "new"):
+        assert client.post(f"/api/meta-profiles/{name}", json=body).status_code == 201
+    assert client.post("/api/meta-profiles/old/activate").status_code == 200
+    real_delete = MetaProfileStore.delete
+
+    def delete_while_another_request_activates(self, name):
+        assert client.post("/api/meta-profiles/new/activate").status_code == 200
+        real_delete(self, name)
+
+    monkeypatch.setattr(
+        MetaProfileStore, "delete", delete_while_another_request_activates
+    )
+
+    assert client.delete("/api/meta-profiles/old").status_code == 200
+    assert client.get("/api/meta-profiles").json()["active_meta_profile"] == "new"
+
+
+def test_agent_delete_clears_a_pointer_set_during_the_delete(
+    client, settings_dir, monkeypatch
+):
+    response = client.post("/api/agent-profiles/gone", json={"llm_profile_ref": "base"})
+    assert response.status_code == 201
+    profiles = client.get("/api/agent-profiles").json()["profiles"]
+    gone_id = next(p["id"] for p in profiles if p["name"] == "gone")
+    real_delete = AgentProfileStore.delete
+
+    def delete_while_another_request_activates(self, name):
+        activate = client.post(f"/api/agent-profiles/{gone_id}/activate")
+        assert activate.status_code == 200
+        real_delete(self, name)
+
+    monkeypatch.setattr(
+        AgentProfileStore, "delete", delete_while_another_request_activates
+    )
+
+    assert client.delete("/api/agent-profiles/gone").status_code == 200
+    settings = FileSettingsStore(settings_dir).load()
+    assert settings is not None
+    assert settings.active_agent_profile_id not in (None, gone_id)
 
 
 def test_unreadable_settings_log_names_the_file_and_reason(settings_dir, caplog):

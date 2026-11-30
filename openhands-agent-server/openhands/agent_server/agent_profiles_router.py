@@ -463,17 +463,26 @@ def delete_agent_profile(
     deleted_id = _summary_id_for_name(store, name)
 
     settings_store = stores.settings
-    # Read before deleting so corrupt settings fail the request while the
-    # profile still exists, instead of after the deletion already happened.
-    settings = settings_store.load_existing() or PersistedSettings()
+    if deleted_id is not None:
+        # Read before deleting so corrupt settings fail the request while the
+        # profile still exists, instead of after the deletion already happened.
+        settings_store.load_existing()
 
     store.delete(name)
 
-    if deleted_id is not None and settings.active_agent_profile_id == deleted_id:
+    settings = settings_store.load_existing() if deleted_id is not None else None
+    if settings is not None and settings.active_agent_profile_id == deleted_id:
+        cleared = False
 
         def clear_pointer_and_reset_settings(
             s: PersistedSettings,
         ) -> PersistedSettings:
+            nonlocal cleared
+            # Re-check under the settings lock: another request may have moved
+            # the pointer since the read above.
+            if s.active_agent_profile_id != deleted_id:
+                return s
+            cleared = True
             s.active_agent_profile_id = None
             prior_kind = s.agent_settings.agent_kind
             if prior_kind != "openhands":
@@ -487,8 +496,9 @@ def delete_agent_profile(
             return s
 
         settings_store.update(clear_pointer_and_reset_settings)
-        logger.info(f"Cleared active pointer for deleted profile '{name}'")
-        _ensure_active_profile(stores, cipher)
+        if cleared:
+            logger.info(f"Cleared active pointer for deleted profile '{name}'")
+            _ensure_active_profile(stores, cipher)
 
     logger.info(f"Deleted agent profile '{name}'")
     return AgentProfileMutationResponse(
@@ -570,6 +580,7 @@ def activate_agent_profile(
 @agent_profiles_router.post(
     "/{name}/materialize",
     response_model=AgentProfileDiagnostics,
+    responses={409: {"description": "settings.json exists but cannot be read"}},
 )
 async def materialize_agent_profile(
     name: ProfileName,
@@ -584,7 +595,8 @@ async def materialize_agent_profile(
     editor can preview before saving), with the same resolve and finalize as a
     launch, against the runtime this server launches into. Dangling references
     are reported in the body (valid=False) rather than raising — the only error
-    statuses are 404 (unknown stored profile) and 422 (invalid draft).
+    statuses are 404 (unknown stored profile), 409 (settings.json exists but
+    cannot be read) and 422 (invalid draft).
     resolved_settings is redacted (no raw secrets).
     """
     if body is not None and body.profile is not None:
