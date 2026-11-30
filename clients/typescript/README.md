@@ -535,7 +535,7 @@ Integration tests require a running agent-server in Docker with a mounted worksp
 
    ```bash
    export LLM_API_KEY="your-api-key"
-   export LLM_MODEL="anthropic/claude-sonnet-4-5-20250929"
+   export LLM_MODEL="anthropic/claude-sonnet-5-5"
    npm run test:integration
    ```
 
@@ -549,7 +549,7 @@ Integration tests require a running agent-server in Docker with a mounted worksp
 | Variable              | Required | Default                 | Description                                                   |
 | --------------------- | -------- | ----------------------- | ------------------------------------------------------------- |
 | `LLM_API_KEY`         | Yes      | -                       | API key for the LLM provider                                  |
-| `LLM_MODEL`           | Yes      | -                       | LLM model name (e.g., `anthropic/claude-sonnet-4-5-20250929`) |
+| `LLM_MODEL`           | Yes      | -                       | LLM model name (e.g., `anthropic/claude-sonnet-5-5`) |
 | `LLM_BASE_URL`        | No       | -                       | Custom base URL for LLM API                                   |
 | `AGENT_SERVER_URL`    | No       | `http://localhost:8010` | URL of the agent server                                       |
 | `HOST_WORKSPACE_DIR`  | No       | `/tmp/agent-workspace`  | Path to workspace on host                                     |
