@@ -426,10 +426,12 @@ async def reprovision_runtime(
 
 
 async def _set_archive_state(
-    conversation_id: UUID, request: Request, *, archived: bool
+    conversation_id: UUID,
+    registry: DockerConversationRegistry,
+    conversation_service: ConversationService,
+    *,
+    archived: bool,
 ) -> ConversationInfo:
-    registry = get_registry(request)
-    conversation_service = get_conversation_service(request)
     if archived:
         # The inner service may still hold an older copy of meta.json and write it
         # during graceful shutdown. Stop it before persisting the archive marker
@@ -451,18 +453,28 @@ async def _set_archive_state(
     "/{conversation_id}/archive", response_model=ConversationInfo
 )
 async def archive_conversation(
-    conversation_id: UUID, request: Request
+    conversation_id: UUID,
+    conversation_registry: ConversationRegistry = Depends(get_conversation_registry),
+    conversation_service: ConversationService = Depends(get_conversation_service),
 ) -> ConversationInfo:
-    return await _set_archive_state(conversation_id, request, archived=True)
+    registry = get_registry(conversation_registry)
+    return await _set_archive_state(
+        conversation_id, registry, conversation_service, archived=True
+    )
 
 
 @docker_conversation_router.post(
     "/{conversation_id}/unarchive", response_model=ConversationInfo
 )
 async def unarchive_conversation(
-    conversation_id: UUID, request: Request
+    conversation_id: UUID,
+    conversation_registry: ConversationRegistry = Depends(get_conversation_registry),
+    conversation_service: ConversationService = Depends(get_conversation_service),
 ) -> ConversationInfo:
-    return await _set_archive_state(conversation_id, request, archived=False)
+    registry = get_registry(conversation_registry)
+    return await _set_archive_state(
+        conversation_id, registry, conversation_service, archived=False
+    )
 
 
 @docker_conversation_router.delete("/{conversation_id}")

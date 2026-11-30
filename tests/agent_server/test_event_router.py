@@ -27,6 +27,7 @@ from openhands.agent_server.event_router import (
 )
 from openhands.agent_server.event_service import EventService
 from openhands.agent_server.models import SendMessageRequest, StartConversationRequest
+from openhands.agent_server.persistence import ServerStores
 from openhands.sdk import LLM, Agent, Message
 from openhands.sdk.conversation.event_store import EventLog
 from openhands.sdk.conversation.types import CONVERSATION_SENDER_PREFIX
@@ -1013,7 +1014,9 @@ class TestReadEventServiceSeam:
                 )
             )
             app = FastAPI()
-            app.state.conversation_registry = ConversationRegistry(Config())
+            app.state.conversation_registry = ConversationRegistry(
+                Config(), ServerStores.from_config(Config())
+            )
             request = Request({"type": "http", "app": app})
             resolved = await get_read_event_service(info.id, request, service)
             assert resolved is await service.get_event_service(info.id)
@@ -1074,6 +1077,7 @@ def test_unknown_event_id_is_404_and_null_in_batch(client, sample_conversation_i
     conversation._state.events = event_log
     event_service._conversation = conversation
     client.app.dependency_overrides[get_read_event_service] = lambda: event_service
+    client.app.dependency_overrides[get_event_service] = lambda: event_service
     url = f"/api/conversations/{sample_conversation_id}/events"
 
     try:

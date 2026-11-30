@@ -368,7 +368,9 @@ def test_archive_stops_runtime_and_unarchive_stays_cold(tmp_path, monkeypatch):
         secret_key=SecretStr("outer-key"),
     )
     conversation_id = uuid4()
-    registry = DockerConversationRegistry(config)
+    registry = DockerConversationRegistry(
+        config, ServerStores.from_config(config)
+    )
     registry.provisioning.create(conversation_id)
     transitions = []
     registry.stop = AsyncMock(side_effect=lambda _: transitions.append("stop"))
@@ -392,8 +394,9 @@ def test_archive_stops_runtime_and_unarchive_stays_cold(tmp_path, monkeypatch):
 
     app = FastAPI()
     add_domain_error_handler(app)
-    app.state.conversation_registry = registry
-    app.state.conversation_service = service
+    install_test_context(
+        app, conversation_registry=registry, conversation_service=service
+    )
     app.include_router(docker_conversation_router, prefix="/api")
     with TestClient(app) as client:
         archived = client.post(f"/api/conversations/{conversation_id}/archive")
@@ -425,7 +428,9 @@ async def test_archive_keeps_metadata_written_by_stopping_runtime(
         secret_key=SecretStr("outer-key"),
     )
     conversation_id = uuid4()
-    registry = DockerConversationRegistry(config)
+    registry = DockerConversationRegistry(
+        config, ServerStores.from_config(config)
+    )
     registry.provisioning.create(conversation_id)
     directory = registry.conversation_dir(conversation_id)
     directory.mkdir(parents=True)
@@ -452,12 +457,13 @@ async def test_archive_keeps_metadata_written_by_stopping_runtime(
 
     app = FastAPI()
     add_domain_error_handler(app)
-    app.state.conversation_registry = registry
     app.include_router(docker_conversation_router, prefix="/api")
     async with ConversationService(
         conversations_dir=config.conversations_path
     ) as service:
-        app.state.conversation_service = service
+        install_test_context(
+            app, conversation_registry=registry, conversation_service=service
+        )
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://test"
         ) as client:
@@ -479,7 +485,9 @@ def test_archived_conversation_cannot_start_a_runtime(tmp_path, monkeypatch):
         secret_key=SecretStr("outer-key"),
     )
     conversation_id = uuid4()
-    registry = DockerConversationRegistry(config)
+    registry = DockerConversationRegistry(
+        config, ServerStores.from_config(config)
+    )
     registry.provisioning.create(conversation_id)
     directory = registry.conversation_dir(conversation_id)
     directory.mkdir(parents=True)
@@ -487,8 +495,9 @@ def test_archived_conversation_cannot_start_a_runtime(tmp_path, monkeypatch):
 
     app = FastAPI()
     add_domain_error_handler(app)
-    app.state.conversation_registry = registry
-    app.state.conversation_service = AsyncMock()
+    install_test_context(
+        app, conversation_registry=registry, conversation_service=AsyncMock()
+    )
     app.include_router(docker_conversation_router, prefix="/api")
     with TestClient(app) as client:
         start = client.post(
@@ -1048,7 +1057,9 @@ async def test_expiration_is_independent_of_archive_and_unarchive(
         secret_key=SecretStr("outer-key"),
         conversation_storage_retention_days=1,
     )
-    registry = DockerConversationRegistry(config)
+    registry = DockerConversationRegistry(
+        config, ServerStores.from_config(config)
+    )
     conversation_id = uuid4()
     identity = registry.provisioning.create(conversation_id)
     workspace = identity.workspace_path
@@ -1079,7 +1090,6 @@ async def test_expiration_is_independent_of_archive_and_unarchive(
     monkeypatch.setattr(registry, "_build_container", reject_container_start)
     app = FastAPI()
     add_domain_error_handler(app)
-    app.state.conversation_registry = registry
     app.include_router(conversation_catalog_router, prefix="/api")
     app.add_api_route("/api/conversations/{conversation_id}", get_conversation)
     app.include_router(event_read_router, prefix="/api")
@@ -1087,7 +1097,9 @@ async def test_expiration_is_independent_of_archive_and_unarchive(
     service = ConversationService(conversations_dir=config.conversations_path)
     registry.configure_service(service)
     async with service:
-        app.state.conversation_service = service
+        install_test_context(
+            app, conversation_registry=registry, conversation_service=service
+        )
         await registry.reclaimer.run_pass()
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://test"
