@@ -46,7 +46,7 @@ Routes: `POST /api/conversations/{conversation_id}/events/respond_to_confirmatio
 - `F08.secrets-override`: a runtime secret replaces a start-time secret of the same name for the next command.
 - `F08.secrets-lookup`: a runtime `LookupSecret` is fetched from its URL with its headers only when a command names it; the command gets the fetched text, the observation and the model see `<secret-hidden>`, and GET hides the `Authorization` header that `base_state.json` keeps encrypted.
 - `F08.secrets-lookup-self`: a runtime `LookupSecret` whose URL is the server's own `/api/settings/secrets/<name>` (hostless, made absolute from `OH_INTERNAL_SERVER_URL`, or absolute on the run's address) is answered in process from the secrets store with no HTTP request and no session key; a name the store lacks falls through to HTTP (401 without a key) and the command gets no value.
-- `F08.secrets-profile-scope`: for a conversation launched from an Agent Profile with `secret_refs`, names outside the list are silently dropped (200).
+- `F08.secrets-profile-scope`: for a conversation launched from an Agent Profile with `secret_refs`, start and resume secrets still obey the launch-time allow-list, while explicit runtime secret grants are accepted and extend only the conversation's launched-profile snapshot.
 - `F08.secrets-no-cipher`: on a server with no cipher (no `OH_SECRET_KEY`, no session key) a runtime secret reaches commands while the conversation lives, is persisted only as the redaction placeholder (the server warns at startup), and is empty after a restart although GET still lists the name.
 - `F08.secrets-restart`: a runtime secret that reached `base_state.json` is still injected into commands after a server restart.
 - `F08.secrets-unsaved-restart`: a runtime secret survives a restart even when nothing else changed in the conversation after it was posted.
@@ -687,7 +687,9 @@ KID=$(control-agent-server api POST /api/conversations \
   conversation's state never holds the stored value; the bullet deletes
   the stored secret.
 - **Agent Profile secret scope (`F08.secrets-profile-scope`).** An Agent
-  Profile that allows only `QA_F08_ALLOWED`.
+  Profile that launches with only `QA_F08_ALLOWED`; an explicit runtime grant
+  then adds `QA_F08_OTHER` to this conversation without editing the saved
+  profile.
   ```sh
   control-agent-server api POST /api/agent-profiles/qa-f08-scoped \
     --json '{"llm_profile_ref": "deepseek-flash", "tools": [], "secret_refs": ["QA_F08_ALLOWED"]}' --expect 201
@@ -699,11 +701,16 @@ KID=$(control-agent-server api POST /api/conversations \
     --json '{"secrets": {"QA_F08_ALLOWED": "qa-f08-allowed-value", "QA_F08_OTHER": "qa-f08-other-value"}}' --expect 200 --check success eq true
   control-agent-server api PATCH "/api/conversations/$PSC" --json '{"tags": {"qa": "f08-scope"}}' --expect 200
   control-agent-server api GET "/api/conversations/$PSC" --check secret_registry.secret_sources.QA_F08_ALLOWED.kind eq StaticSecret \
-    --check secret_registry.secret_sources.QA_F08_OTHER missing --save F08.secrets-profile-scope/get
+    --check secret_registry.secret_sources.QA_F08_OTHER.kind eq StaticSecret \
+    --check launched_agent_profile.secret_refs contains QA_F08_ALLOWED \
+    --check launched_agent_profile.secret_refs contains QA_F08_OTHER --save F08.secrets-profile-scope/get
+  control-agent-server api GET /api/agent-profiles/qa-f08-scoped --check profile.secret_refs contains QA_F08_ALLOWED \
+    --check profile.secret_refs not-contains QA_F08_OTHER --save F08.secrets-profile-scope/profile
   control-agent-server api DELETE /api/agent-profiles/qa-f08-scoped --expect 200
   ```
-  The POST is 200 for both names, but only `QA_F08_ALLOWED` is stored: the
-  launched profile's `secret_refs` filter runtime secrets without an error.
+  The POST stores both runtime secrets and extends the conversation's launched
+  profile snapshot with `QA_F08_OTHER`; the saved Agent Profile still carries
+  its original scoped list.
 - **No cipher (`F08.secrets-no-cipher`).** A second server with neither
   `OH_SECRET_KEY` nor a session key, so it has no cipher. Its stub's key is
   also passed as `OPENAI_API_KEY`: without a cipher the agent's own
