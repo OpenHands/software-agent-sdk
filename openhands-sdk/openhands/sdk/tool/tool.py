@@ -5,6 +5,7 @@ import re
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
@@ -544,6 +545,20 @@ class ToolDefinition[ActionT, ObservationT](DiscriminatedUnionMixin, ABC):
         """
         return DeclaredResources(keys=(), declared=False)
 
+    def prepare(
+        self,
+        action: ActionT,  # noqa: ARG002
+        conversation: "LocalConversation | None" = None,  # noqa: ARG002
+        *,
+        tool_call_id: str | None = None,  # noqa: ARG002
+    ) -> AbstractContextManager[Self]:
+        """Prepare a call on the state-owning thread before tool dispatch.
+
+        The context owns any prepared resources until execution completes or
+        is cancelled. The default uses the original executable and schema.
+        """
+        return nullcontext(self)
+
     def action_from_arguments(self, arguments: dict[str, Any]) -> Action:
         """Create an action from parsed arguments."""
         action_arguments, structured_output = self._split_response_arguments(arguments)
@@ -679,7 +694,8 @@ class ToolDefinition[ActionT, ObservationT](DiscriminatedUnionMixin, ABC):
         dispatches through :meth:`__call__` directly from its own executor.
         """
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, self, action, conversation)
+        with self.prepare(action, conversation) as prepared:
+            return await loop.run_in_executor(None, prepared, action, conversation)
 
     def to_mcp_tool(
         self,

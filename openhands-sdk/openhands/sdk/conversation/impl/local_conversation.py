@@ -282,6 +282,7 @@ class LocalConversation(BaseConversation):
     _late_mcp_lock: threading.Lock
     _late_mcp_ready: list[threading.Event]
     _mcp_config_from_parent: bool
+    _inherit_runtime: bool
     _llm_call_context: LLMCallContext
 
     def __init__(
@@ -323,6 +324,7 @@ class LocalConversation(BaseConversation):
         mcp_startup_budget: float | None = None,
         _parent_llm_call_context: LLMCallContext | None = None,
         _mcp_config_from_parent: bool = False,
+        _inherit_runtime: bool = False,
         **_: object,
     ):
         """Initialize the conversation.
@@ -411,6 +413,7 @@ class LocalConversation(BaseConversation):
         # when called (see _start_running).
         self._pause_requests = 0
         self._step_holds_state_lock = False
+        self._inherit_runtime = _inherit_runtime
 
         # Store plugin specs for lazy loading (no IO in constructor)
         # Plugins will be loaded on first run() or send_message() call
@@ -1024,6 +1027,13 @@ class LocalConversation(BaseConversation):
         reset_metrics: bool = True,
         from_event_id: EventID | None = None,
         prompt_cache_key: str | None = None,
+        persistence_dir: str | Path | None = None,
+        visualizer: (
+            type[ConversationVisualizerBase] | ConversationVisualizerBase | None
+        ) = None,
+        observability_metadata: dict[str, TraceMetadataValue] | None = None,
+        observability_tags: list[str] | None = None,
+        _inherit_runtime: bool = False,
     ) -> "LocalConversation":
         """Deep-copy this conversation with a new ID.
 
@@ -1049,6 +1059,12 @@ class LocalConversation(BaseConversation):
             prompt_cache_key: Override for the fork's prompt-cache shard key.
                 Defaults to the fork's own conversation ID. Pass the source's
                 call-context key to opt into sharing its cache shard.
+            persistence_dir: Optional base directory for the fork. Defaults
+                to the source's base directory.
+            visualizer: Optional visualizer for the fork. Defaults to the
+                source's visualizer type.
+            observability_metadata: Metadata for the fork's trace.
+            observability_tags: Tags for the fork's trace.
 
         Returns:
             A new ``LocalConversation`` that shares the same event history
@@ -1088,6 +1104,8 @@ class LocalConversation(BaseConversation):
             if source_persistence is not None:
                 source_path = Path(source_persistence)
                 fork_persistence = str(source_path.parent)
+            if persistence_dir is not None:
+                fork_persistence = str(persistence_dir)
 
             # Build the fork conversation (empty – no events yet)
             fork_conv = LocalConversation(
@@ -1099,13 +1117,25 @@ class LocalConversation(BaseConversation):
                 max_iteration_per_run=self.max_iteration_per_run,
                 max_budget_per_run=self.max_budget_per_run,
                 stuck_detection=self._stuck_detector is not None,
-                visualizer=type(self._visualizer) if self._visualizer else None,
+                visualizer=visualizer
+                or (type(self._visualizer) if self._visualizer else None),
                 delete_on_close=self.delete_on_close,
                 tags=tags,
                 # Same cipher as the source, so the fork's base_state.json keeps
                 # secrets encrypted rather than redacted (#5465).
                 cipher=self._cipher,
                 prompt_cache_key=prompt_cache_key,
+                _parent_llm_call_context=(
+                    self._llm_call_context if _inherit_runtime else None
+                ),
+                observability_metadata=observability_metadata,
+                observability_tags=observability_tags,
+                mcp_tool_provider=self._mcp_tool_provider if _inherit_runtime else None,
+                _mcp_config_from_parent=_inherit_runtime,
+                _inherit_runtime=_inherit_runtime,
+                profile_store_dir=(
+                    self._profile_store.base_dir if _inherit_runtime else None
+                ),
             )
 
             # Branch slice copies path_to_root(event) (root-first, re-rootable);
@@ -1154,6 +1184,21 @@ class LocalConversation(BaseConversation):
                 self._state.activated_path_rules
             )
             fork_conv._state.agent_state = copy.deepcopy(self._state.agent_state)
+            if _inherit_runtime:
+                fork_conv._state.confirmation_policy = (
+                    self._state.confirmation_policy.model_copy()
+                )
+                fork_conv._state.security_analyzer = (
+                    self._state.security_analyzer.model_copy()
+                    if self._state.security_analyzer is not None
+                    else None
+                )
+                fork_conv._state.hook_config = (
+                    self._state.hook_config.model_copy(deep=True)
+                    if self._state.hook_config is not None
+                    else None
+                )
+                fork_conv._resolved_plugins = copy.copy(self._resolved_plugins)
             # Conversation secrets (``secrets=`` / update_secrets) live in the
             # registry, not the agent. Assigning the field (rather than
             # mutating the registry) autosaves them, encrypted with the cipher.
@@ -1223,6 +1268,10 @@ class LocalConversation(BaseConversation):
         6. Runs session_start hooks
         """
         if self._plugins_loaded:
+            return
+        if self._inherit_runtime:
+            self._initialize_hook_processor(self._state.hook_config)
+            self._plugins_loaded = True
             return
 
         all_plugin_hooks: list[HookConfig] = []
@@ -1594,7 +1643,10 @@ class LocalConversation(BaseConversation):
                 else:
                     final_hook_config = plugin_hooks
 
-        # Set up hook processor with the combined config
+        self._initialize_hook_processor(final_hook_config)
+        self._plugins_loaded = True
+
+    def _initialize_hook_processor(self, final_hook_config: HookConfig | None) -> None:
         if final_hook_config is not None:
             # Store final hook_config in state for observability
             self._state.hook_config = final_hook_config
@@ -1620,8 +1672,6 @@ class LocalConversation(BaseConversation):
             self._on_event = self._tree_stamping(self._rules_injecting(raw_on_event))
             self._hook_processor.set_conversation_state(self._state)
             self._hook_processor.run_session_start()
-
-        self._plugins_loaded = True
 
     def _previous_ambient_contributions(self) -> tuple[set[str], set[str]]:
         # Legacy conversations have no ownership record. Matching names alone
@@ -1689,31 +1739,13 @@ class LocalConversation(BaseConversation):
         if merged_config is None:
             return
 
-        hook_persistence_dir = (
-            str(Path(self._state.persistence_dir).parent)
-            if self._state.persistence_dir is not None
-            else None
-        )
         previous_processor = self._hook_processor
         if previous_processor is not None:
             previous_processor.run_session_end()
 
         self._state.hook_config = merged_config
         self._pending_hook_config = merged_config
-        self._hook_processor, raw_on_event = create_hook_callback(
-            hook_config=merged_config,
-            working_dir=str(self.workspace.working_dir),
-            session_id=str(self._state.id),
-            original_callback=self._base_callback,
-            llm_getter=lambda: self.agent.llm,
-            llm_call_context=self._llm_call_context,
-            persistence_dir=hook_persistence_dir,
-            visualizer=self._visualizer,
-            conversation_stats=self._state.stats,
-        )
-        self._on_event = self._tree_stamping(self._rules_injecting(raw_on_event))
-        self._hook_processor.set_conversation_state(self._state)
-        self._hook_processor.run_session_start()
+        self._initialize_hook_processor(merged_config)
 
     def _runtime_mcp_tools(
         self,
