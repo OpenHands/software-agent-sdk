@@ -641,6 +641,11 @@ class ConversationService:
     )
     _lease_renewal_task: asyncio.Task | None = field(default=None, init=False)
     _eviction_task: asyncio.Task | None = field(default=None, init=False)
+    # The event loop holds only weak references to tasks; keep fire-and-forget
+    # webhook notifications alive until they finish.
+    _webhook_notification_tasks: set[asyncio.Task] = field(
+        default_factory=set, init=False
+    )
     # Set by get_instance(), once the projects store has its config: catch up
     # on coordinator updates a restart left undelivered.
     reconcile_projects_on_start: bool = False
@@ -1458,8 +1463,9 @@ class ConversationService:
                         exc_info=result,
                     )
 
-        # Create task to run in background without awaiting
-        asyncio.create_task(_notify_and_log_errors())
+        task = asyncio.create_task(_notify_and_log_errors())
+        self._webhook_notification_tasks.add(task)
+        task.add_done_callback(self._webhook_notification_tasks.discard)
 
     # Write Methods
 
@@ -2643,6 +2649,11 @@ class ConversationService:
                 await self._lease_renewal_task
             self._lease_renewal_task = None
 
+        if self._webhook_notification_tasks:
+            await asyncio.gather(
+                *self._webhook_notification_tasks, return_exceptions=True
+            )
+
         async with self._exclusive_lifecycle():
             event_services = self._event_services
             if event_services is None:
@@ -2990,6 +3001,14 @@ class AutoTitleSubscriber(Subscriber):
     # Where ``title_llm_profile`` is looked up; ``None`` leaves titling to the
     # agent's own LLM.
     llm_profile_store: LLMProfileStore | None = None
+    # Keeps title tasks alive; the event loop holds only weak references.
+    _title_tasks: set[asyncio.Task] = field(default_factory=set, init=False)
+
+    async def close(self) -> None:
+        # The title is saved through ``service``, which is closing with us.
+        for task in tuple(self._title_tasks):
+            task.cancel()
+        await asyncio.gather(*self._title_tasks, return_exceptions=True)
 
     async def __call__(self, event: Event) -> None:
         # Only act on incoming user messages
@@ -3045,7 +3064,9 @@ class AutoTitleSubscriber(Subscriber):
                     exc_info=True,
                 )
 
-        asyncio.create_task(_generate_and_save())
+        task = asyncio.create_task(_generate_and_save())
+        self._title_tasks.add(task)
+        task.add_done_callback(self._title_tasks.discard)
 
     def _load_title_llm(self) -> LLM | None:
         """Load the LLM for title generation from profile store.
