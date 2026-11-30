@@ -59,7 +59,13 @@ from openhands.sdk.event.llm_completion_log import LLMCompletionLogEvent
 from openhands.sdk.event.streaming_delta import StreamingDeltaEvent
 from openhands.sdk.event.types import EventID
 from openhands.sdk.hooks import HookConfig
-from openhands.sdk.llm import LLM, Message, TextContent
+from openhands.sdk.llm import (
+    LLM,
+    Message,
+    ModelRouterSelection,
+    ModelRouterStatus,
+    TextContent,
+)
 from openhands.sdk.logger import DEBUG, get_logger
 from openhands.sdk.observability.laminar import (
     OPERATION_METADATA_KEY,
@@ -985,12 +991,15 @@ class RemoteConversation(BaseConversation):
                     "Invalid response from server: missing conversation id"
                 )
             conversation_id = uuid.UUID(cid)
+            # The server may add tools the client never imported (for example
+            # an experimental feature's tool), so restore what it reports.
+            attached_tool_module_qualnames = info.get("tool_module_qualnames") or {}
 
             workspace.register_conversation(str(conversation_id))
 
         assert conversation_id is not None
-        # Register the persisted tools before connecting so that events synced
-        # during ``_initialize_connection`` can be deserialized. ``_from_info``
+        # Register the conversation's tools before connecting so that events
+        # synced during ``_initialize_connection`` can be deserialized. ``_from_info``
         # does the same for the ``attach``/``create`` entry points.
         _restore_tool_registrations(attached_tool_module_qualnames)
         self._initialize_connection(
@@ -1741,6 +1750,53 @@ class RemoteConversation(BaseConversation):
             f"{CONVERSATIONS_PATH}/{self._id}/load_plugin",
             json={"plugin_ref": plugin_ref},
         )
+
+    def get_model_router(self) -> ModelRouterStatus:
+        resp = _send_request(
+            self._client,
+            "GET",
+            f"{CONVERSATIONS_PATH}/{self._id}/model_router",
+        )
+        return ModelRouterStatus.model_validate(resp.json())
+
+    def add_model_router_route(
+        self,
+        profile_name: str,
+        *,
+        route_name: str | None = None,
+        base_route_name: str = "default",
+    ) -> ModelRouterStatus:
+        payload = {
+            "profile_name": profile_name,
+            "route_name": route_name,
+            "base_route_name": base_route_name,
+        }
+        resp = _send_request(
+            self._client,
+            "POST",
+            f"{CONVERSATIONS_PATH}/{self._id}/model_router/routes",
+            json=payload,
+        )
+        return ModelRouterStatus.model_validate(resp.json())
+
+    def update_model_router_selection(
+        self, selection: ModelRouterSelection
+    ) -> ModelRouterStatus:
+        resp = _send_request(
+            self._client,
+            "PATCH",
+            f"{CONVERSATIONS_PATH}/{self._id}/model_router",
+            json={"selection": selection.model_dump(mode="json")},
+        )
+        return ModelRouterStatus.model_validate(resp.json())
+
+    def switch_routed_llm(self, route_name: str) -> ModelRouterStatus:
+        return self.update_model_router_selection(
+            ModelRouterSelection(mode="manual", manual_route_name=route_name)
+        )
+
+    def resume_auto_llm_routing(self) -> ModelRouterStatus:
+        return self.update_model_router_selection(ModelRouterSelection(mode="auto"))
 
     def update_secrets(self, secrets: Mapping[str, SecretValue]) -> None:
         from openhands.sdk.secret.secrets import SecretSource
