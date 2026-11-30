@@ -23,6 +23,9 @@ from openhands.sdk.security.confirmation_policy import (
     NeverConfirm,
 )
 from openhands.sdk.security.risk import SecurityRisk
+from openhands.sdk.security.toolshield_llm_analyzer import (
+    ToolShieldLLMSecurityAnalyzer,
+)
 from openhands.sdk.subagent import AgentDefinition
 from openhands.sdk.subagent.registry import (
     _reset_registry_for_tests,
@@ -34,7 +37,8 @@ from openhands.sdk.tool import register_tool
 from openhands.tools.preset import register_builtins_agents
 from openhands.tools.preset.default import register_default_tools
 from openhands.tools.task import TaskToolSet
-from openhands.tools.task.definition import TaskAction
+from openhands.tools.task.definition import TaskAction, TaskObservation
+from openhands.tools.task.impl import TaskExecutor
 
 
 class CommandKeywordAnalyzer(SecurityAnalyzerBase):
@@ -118,7 +122,9 @@ def test_task_toolset_fails_closed_under_always_confirm_without_handler(
     parent.close()
 
     assert not canary.exists(), "Sub-agent executed command despite AlwaysConfirm!"
+    assert isinstance(obs, TaskObservation)
     assert obs.status == "completed"
+    assert "1 sub-agent action(s) needed confirmation and were rejected" in obs.text
 
     rejections = [ev for ev in events if isinstance(ev, UserRejectObservation)]
     assert len(rejections) == 1
@@ -159,6 +165,7 @@ def test_confirm_risky_inherits_parent_security_analyzer_on_create_and_resume(
     parent.set_confirmation_policy(ConfirmRisky(threshold=SecurityRisk.HIGH))
 
     task_tool = TaskToolSet.create(conv_state=parent.state)[0]
+    assert isinstance(task_tool.executor, TaskExecutor)
     manager = task_tool.executor._manager
 
     # Inspect analyzer equality directly on created and resumed sub-conversations
@@ -167,9 +174,9 @@ def test_confirm_risky_inherits_parent_security_analyzer_on_create_and_resume(
 
     def wrapped_run_until_finished(
         task_id: str, conversation: LocalConversation
-    ) -> None:
+    ) -> int:
         seen_analyzers.append(conversation.state.security_analyzer)
-        orig_run_until_finished(task_id, conversation)
+        return orig_run_until_finished(task_id, conversation)
 
     manager._run_until_finished = wrapped_run_until_finished  # type: ignore[method-assign]
 
@@ -179,6 +186,7 @@ def test_confirm_risky_inherits_parent_security_analyzer_on_create_and_resume(
     )
     assert safe_file.exists()
     assert not danger_create.exists()
+    assert isinstance(obs1, TaskObservation)
     assert obs1.task_id == "task_00000001"
 
     obs2 = task_tool(
@@ -194,8 +202,11 @@ def test_confirm_risky_inherits_parent_security_analyzer_on_create_and_resume(
     parent.close()
 
     assert not danger_resume.exists()
+    assert isinstance(obs2, TaskObservation)
     assert obs2.status == "completed"
     assert len(seen_analyzers) == 2
+    # Same configuration, but each sub-conversation has its own instance.
+    assert all(a is not expected_analyzer for a in seen_analyzers)
     assert seen_analyzers[0] == expected_analyzer
     assert seen_analyzers[1] == expected_analyzer
 
@@ -209,6 +220,34 @@ def test_confirm_risky_inherits_parent_security_analyzer_on_create_and_resume(
     ]
     rejections = [ev for ev in events if isinstance(ev, UserRejectObservation)]
     assert len(rejections) == 2
+
+
+def test_subagent_actions_stay_out_of_parent_toolshield_history(
+    tmp_path: Path,
+) -> None:
+    """ToolShield keeps per-conversation action history; a sub-agent's actions
+    must not land in the parent analyzer's history."""
+    guard = TestLLM.from_messages([_text_msg("RISK: LOW") for _ in range(3)])
+    analyzer = ToolShieldLLMSecurityAnalyzer(llm=guard)
+    analyzer._action_history.append("parent action")
+    llm = TestLLM.from_messages(
+        [_cmd_msg("call_sub", "echo SUBAGENT_ONLY"), _text_msg("Done.")]
+    )
+    parent = LocalConversation(
+        agent=Agent(llm=llm, tools=[Tool(name="TaskToolSet"), Tool(name="terminal")]),
+        workspace=str(tmp_path),
+        visualizer=None,
+    )
+    parent.set_security_analyzer(analyzer)
+    parent.set_confirmation_policy(ConfirmRisky(threshold=SecurityRisk.HIGH))
+
+    task_tool = TaskToolSet.create(conv_state=parent.state)[0]
+    obs = task_tool(TaskAction(prompt="Run", subagent_type="bash-runner"), parent)
+    parent.close()
+
+    assert isinstance(obs, TaskObservation)
+    assert obs.status == "completed"
+    assert list(analyzer._action_history) == ["parent action"]
 
 
 def test_explicit_always_confirm_subagent_fails_closed_when_parent_never_confirm(
