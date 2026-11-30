@@ -548,8 +548,9 @@ ARG CODE_SERVER_ARM64_SHA256=425d3bc5167c85dc070427d2aa93760083b02aec852ea9ce75c
 # bumps do not churn the image build.
 ARG CODE_SERVER_NODE_MIN_VERSION=24.22.3
 # Official Node builds used to replace the editor's bundled Node while the
-# bundled copy is below the floor above; code-server 4.145.0 ships 24.22.1.
-# Digests are the linux 64-bit tarballs listed in
+# bundled copy is below the floor above. Raise the floor and its digests
+# together, and keep it at or above the node-runtime stage pin (a guard
+# test checks both). Digests are the linux 64-bit tarballs listed in
 # nodejs.org/dist/v${CODE_SERVER_NODE_MIN_VERSION}/SHASUMS256.txt.
 ARG CODE_SERVER_NODE_AMD64_SHA256=061ec3e3062115705b56b51fa9cc330ab50d34b6969387d4e4b1a50c6809acc2
 ARG CODE_SERVER_NODE_ARM64_SHA256=261af2af250dfd7e9f25cf151d1b2713a0adf8f10a9ad116c4947f68627affe8
@@ -567,8 +568,10 @@ RUN set -eux; \
     esac; \
     CODE_SERVER_NODE="${CODE_SERVER_ROOT}/lib/node"; \
     case "$(uname -m)" in \
-      x86_64) arch=amd64; sha256="${CODE_SERVER_AMD64_SHA256}";; \
-      aarch64) arch=arm64; sha256="${CODE_SERVER_ARM64_SHA256}";; \
+      x86_64) arch=amd64; sha256="${CODE_SERVER_AMD64_SHA256}"; \
+              node_arch=x64; node_sha256="${CODE_SERVER_NODE_AMD64_SHA256}";; \
+      aarch64) arch=arm64; sha256="${CODE_SERVER_ARM64_SHA256}"; \
+               node_arch=arm64; node_sha256="${CODE_SERVER_NODE_ARM64_SHA256}";; \
       *) echo "Unsupported code-server architecture" >&2; exit 1;; \
     esac; \
     curl -fsSL --retry 5 --retry-delay 2 --retry-connrefused \
@@ -584,17 +587,24 @@ RUN set -eux; \
     # replaces a vulnerable bundled copy. Once code-server ships at or above
     # the floor, the download is skipped and only the check remains.
     if [ "$(printf '%s\n%s\n' "${CODE_SERVER_NODE_MIN_VERSION}" "${BUNDLED_NODE_VERSION}" | sort -V | head -n1)" != "${CODE_SERVER_NODE_MIN_VERSION}" ]; then \
-        case "${arch}" in \
-          amd64) NODE_ARCH=x64; NODE_SHA256="${CODE_SERVER_NODE_AMD64_SHA256}";; \
-          arm64) NODE_ARCH=arm64; NODE_SHA256="${CODE_SERVER_NODE_ARM64_SHA256}";; \
-          *) echo "Unsupported architecture for the code-server Node replacement" >&2; exit 1;; \
-        esac; \
         NODE_TMP=$(mktemp -d); \
         curl -fsSL --retry 5 --retry-delay 2 --retry-connrefused \
-            -o "${NODE_TMP}/node.tar.gz" "https://nodejs.org/dist/v${CODE_SERVER_NODE_MIN_VERSION}/node-v${CODE_SERVER_NODE_MIN_VERSION}-linux-${NODE_ARCH}.tar.gz"; \
-        echo "${NODE_SHA256}  ${NODE_TMP}/node.tar.gz" | sha256sum -c -; \
-        tar -xzf "${NODE_TMP}/node.tar.gz" -C "${NODE_TMP}" --strip-components=1; \
-        cp "${NODE_TMP}/bin/node" "${CODE_SERVER_NODE}"; \
+            -o "${NODE_TMP}/node.tar.gz" "https://nodejs.org/dist/v${CODE_SERVER_NODE_MIN_VERSION}/node-v${CODE_SERVER_NODE_MIN_VERSION}-linux-${node_arch}.tar.gz"; \
+        echo "${node_sha256}  ${NODE_TMP}/node.tar.gz" | sha256sum -c -; \
+        tar -xzf "${NODE_TMP}/node.tar.gz" -C "${NODE_TMP}" --strip-components=2 \
+            "node-v${CODE_SERVER_NODE_MIN_VERSION}-linux-${node_arch}/bin/node"; \
+        # The editor's native add-ons (node-pty, @parcel/watcher, ...) load
+        # only under the Node ABI they were compiled for. A replacement from
+        # another major would pass the floor check and break VS Code
+        # terminals at runtime, so refuse it here; move CODE_SERVER_VERSION
+        # to a release built on that major instead.
+        BUNDLED_NODE_ABI=$("${CODE_SERVER_NODE}" -p process.versions.modules); \
+        REPLACEMENT_NODE_ABI=$("${NODE_TMP}/node" -p process.versions.modules); \
+        if [ "${BUNDLED_NODE_ABI}" != "${REPLACEMENT_NODE_ABI}" ]; then \
+            echo "Node ${CODE_SERVER_NODE_MIN_VERSION} (ABI ${REPLACEMENT_NODE_ABI}) cannot replace code-server's bundled Node ${BUNDLED_NODE_VERSION} (ABI ${BUNDLED_NODE_ABI})" >&2; \
+            exit 1; \
+        fi; \
+        cp "${NODE_TMP}/node" "${CODE_SERVER_NODE}"; \
         rm -rf "${NODE_TMP}"; \
         BUNDLED_NODE_VERSION=$("${CODE_SERVER_NODE}" --version | sed 's/^v//'); \
     fi; \
