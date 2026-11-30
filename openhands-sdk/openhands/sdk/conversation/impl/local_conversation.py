@@ -29,6 +29,7 @@ from openhands.sdk.conversation.state import (
 )
 from openhands.sdk.conversation.stuck_detector import StuckDetector
 from openhands.sdk.conversation.title_utils import generate_conversation_title
+from openhands.sdk.conversation.turn_snapshot import TurnSnapshotter
 from openhands.sdk.conversation.types import (
     ConversationCallbackType,
     ConversationID,
@@ -69,6 +70,7 @@ from openhands.sdk.event.reaction import (
     find_reaction_target,
     reaction_target_text,
 )
+from openhands.sdk.event.turn_snapshot import TurnSnapshotEvent
 from openhands.sdk.hooks import (
     HookConfig,
     HookEventProcessor,
@@ -610,6 +612,8 @@ class LocalConversation(BaseConversation):
         # This runs on first run()/send_message() call and handles both
         # explicit hooks and plugin hooks in one place
         self._hook_processor = None
+        self._turn_snapshotter = TurnSnapshotter.from_env()
+        self._turn_snapshot_from: int | None = None
         self._on_event = self._tree_stamping(self._rules_injecting(base_callback))
         self._on_token = (
             BaseConversation.compose_callbacks(token_callbacks)
@@ -2693,6 +2697,38 @@ class LocalConversation(BaseConversation):
             self._step_holds_state_lock = held_flag
 
     @observe(name="conversation.run")
+    def _unsnapshotted_user_messages(self) -> list[MessageEvent]:
+        if self._turn_snapshotter is None:
+            return []
+        events = self._state.events
+        if self._turn_snapshot_from is None:
+            self._turn_snapshot_from = next(
+                (
+                    i + 1
+                    for i in range(len(events) - 1, -1, -1)
+                    if isinstance(events[i], TurnSnapshotEvent)
+                ),
+                0,
+            )
+        new = [
+            e
+            for e in events[self._turn_snapshot_from :]
+            if isinstance(e, MessageEvent) and e.source == "user"
+        ]
+        self._turn_snapshot_from = len(events)
+        return new
+
+    def _take_turn_snapshot(self, messages: list[MessageEvent]) -> TurnSnapshotEvent:
+        assert self._turn_snapshotter is not None
+        text = "".join(
+            c.text
+            for c in messages[-1].llm_message.content
+            if isinstance(c, TextContent)
+        )
+        ids = [m.id for m in messages]
+        capture = self._turn_snapshotter.capture(str(self._state.id), ids, text)
+        return TurnSnapshotEvent(message_ids=ids, capture=capture)
+
     def run(self) -> None:
         """Runs the conversation until the agent finishes.
 
@@ -2792,6 +2828,9 @@ class LocalConversation(BaseConversation):
                     # Mark the step as holding the state lock so state-mutating
                     # tools (e.g. switch_llm) running on worker threads skip
                     # re-acquiring it instead of deadlocking (#3485).
+                    if new_messages := self._unsnapshotted_user_messages():
+                        self._on_event(self._take_turn_snapshot(new_messages))
+                        self._turn_snapshot_from = len(self._state.events)
                     self._step_holds_state_lock = True
                     try:
                         self.agent.step(
@@ -3088,6 +3127,12 @@ class LocalConversation(BaseConversation):
                         # state-mutating tools (e.g. switch_llm) running on
                         # worker threads skip re-acquiring it instead of
                         # deadlocking while this await holds it (#3485).
+                        if new_messages := self._unsnapshotted_user_messages():
+                            snapshot = await asyncio.to_thread(
+                                self._take_turn_snapshot, new_messages
+                            )
+                            self._on_event(snapshot)
+                            self._turn_snapshot_from = len(self._state.events)
                         self._step_holds_state_lock = True
                         last_user_message_id = self._state.last_user_message_id
                         try:
