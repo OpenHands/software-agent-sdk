@@ -98,7 +98,11 @@ ARG APT_OPTS="-o Acquire::Retries=5 -o Acquire::http::Timeout=120 -o Acquire::ht
 # 20261114 skips the three-day window to pick up linux-libc-dev 6.12.117-1
 # (DSA-6628-1: CVE-2026-98466, CVE-2026-98715, CVE-2026-98853, CVE-2026-99109,
 # CVE-2026-99281, CVE-2026-99288), first published in snapshot 20261113T212035Z.
-ARG DEBIAN_SNAPSHOT=20261114T000000Z
+# 20261123 picks up krb5 1.21.3-5+deb13u2 and linux-libc-dev 6.12.118-1, first
+# published in trixie-security snapshots 20261122T195129Z and 20261122T200302Z.
+# 20261124 picks up chromium 156.0.8078.108-1~deb13u1, first published in
+# trixie-security snapshot 20261123T041347Z.
+ARG DEBIAN_SNAPSHOT=20261124T000000Z
 
 COPY --from=python-runtime /usr/local /usr/local
 COPY --from=node-runtime /usr/local/bin/node /usr/local/bin/node
@@ -560,7 +564,8 @@ RUN set -eux; \
       aarch64) arch=arm64; sha256="${CODE_SERVER_ARM64_SHA256}";; \
       *) echo "Unsupported code-server architecture" >&2; exit 1;; \
     esac; \
-    wget -O /tmp/code-server.tar.gz "https://github.com/coder/code-server/releases/download/v${CODE_SERVER_VERSION}/code-server-${CODE_SERVER_VERSION}-linux-${arch}.tar.gz"; \
+    curl -fsSL --retry 5 --retry-delay 2 --retry-connrefused \
+        -o /tmp/code-server.tar.gz "https://github.com/coder/code-server/releases/download/v${CODE_SERVER_VERSION}/code-server-${CODE_SERVER_VERSION}-linux-${arch}.tar.gz"; \
     echo "${sha256}  /tmp/code-server.tar.gz" | sha256sum -c -; \
     mkdir -p "${CODE_SERVER_ROOT}"; \
     tar -xzf /tmp/code-server.tar.gz -C "${CODE_SERVER_ROOT}" --strip-components=1; \
