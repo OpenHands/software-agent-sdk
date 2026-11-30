@@ -781,6 +781,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         on_event: ConversationCallbackType,
     ) -> None:
         """Prepare a batch, emit results, and handle finish."""
+        conversation._wait_for_turn_snapshots()
         state = conversation.state
         batch = _ActionBatch.prepare(
             action_events,
@@ -812,6 +813,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         :meth:`ParallelToolExecutor.aexecute_batch`, giving the event
         loop an ``await`` boundary between every tool invocation.
         """
+        await conversation._await_turn_snapshots()
         state = conversation.state
         # Each tool masks its observation in a worker thread while arun() holds
         # the state lock. A lookup made there may call a server on this event

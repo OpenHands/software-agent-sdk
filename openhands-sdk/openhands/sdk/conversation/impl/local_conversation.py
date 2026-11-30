@@ -9,7 +9,7 @@ from collections.abc import Collection, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from datetime import datetime
 from pathlib import Path, PurePath
-from typing import Any, Final, TypeGuard, cast
+from typing import Any, Final, NamedTuple, TypeGuard, cast
 
 from openhands.sdk.agent.acp_agent import ACPAgent
 from openhands.sdk.agent.base import AgentBase
@@ -29,7 +29,7 @@ from openhands.sdk.conversation.state import (
 )
 from openhands.sdk.conversation.stuck_detector import StuckDetector
 from openhands.sdk.conversation.title_utils import generate_conversation_title
-from openhands.sdk.conversation.turn_snapshot import TurnSnapshotter
+from openhands.sdk.conversation.turn_snapshot import SnapshotTrigger, TurnSnapshotter
 from openhands.sdk.conversation.types import (
     ConversationCallbackType,
     ConversationID,
@@ -197,6 +197,25 @@ def _latest_conversation_error(
         if isinstance(event, ConversationErrorEvent):
             return event
     return None
+
+
+class _PendingTurnSnapshot(NamedTuple):
+    trigger: SnapshotTrigger
+    message_ids: list[str]
+    future: Future[dict[str, Any]]
+
+
+def _turn_snapshot_resume_index(events: EventLog) -> int:
+    """Index after the last user message the latest pickup capture covers."""
+    covered: set[str] | None = None
+    for i in range(len(events) - 1, -1, -1):
+        event = events[i]
+        if covered is None:
+            if isinstance(event, TurnSnapshotEvent) and event.trigger == "message":
+                covered = set(event.message_ids)
+        elif event.id in covered:
+            return i + 1
+    return 0
 
 
 def _is_acp_prompt_message(event: Event) -> TypeGuard[MessageEvent]:
@@ -614,6 +633,7 @@ class LocalConversation(BaseConversation):
         self._hook_processor = None
         self._turn_snapshotter = TurnSnapshotter.from_env()
         self._turn_snapshot_from: int | None = None
+        self._turn_snapshots: list[_PendingTurnSnapshot] = []
         self._on_event = self._tree_stamping(self._rules_injecting(base_callback))
         self._on_token = (
             BaseConversation.compose_callbacks(token_callbacks)
@@ -2696,20 +2716,10 @@ class LocalConversation(BaseConversation):
             state._save_depth = save_depth
             self._step_holds_state_lock = held_flag
 
-    @observe(name="conversation.run")
     def _unsnapshotted_user_messages(self) -> list[MessageEvent]:
-        if self._turn_snapshotter is None:
-            return []
         events = self._state.events
         if self._turn_snapshot_from is None:
-            self._turn_snapshot_from = next(
-                (
-                    i + 1
-                    for i in range(len(events) - 1, -1, -1)
-                    if isinstance(events[i], TurnSnapshotEvent)
-                ),
-                0,
-            )
+            self._turn_snapshot_from = _turn_snapshot_resume_index(events)
         new = [
             e
             for e in events[self._turn_snapshot_from :]
@@ -2718,17 +2728,96 @@ class LocalConversation(BaseConversation):
         self._turn_snapshot_from = len(events)
         return new
 
-    def _take_turn_snapshot(self, messages: list[MessageEvent]) -> TurnSnapshotEvent:
-        assert self._turn_snapshotter is not None
-        text = "".join(
-            c.text
-            for c in messages[-1].llm_message.content
-            if isinstance(c, TextContent)
-        )
-        ids = [m.id for m in messages]
-        capture = self._turn_snapshotter.capture(str(self._state.id), ids, text)
-        return TurnSnapshotEvent(message_ids=ids, capture=capture)
+    def _start_turn_snapshot(self, trigger: SnapshotTrigger) -> None:
+        """Start a background capture; the caller holds the state lock."""
+        if self._turn_snapshotter is None:
+            return
+        try:
+            message_ids: list[str] = []
+            text = ""
+            if trigger == "message":
+                messages = self._unsnapshotted_user_messages()
+                if not messages:
+                    return
+                message_ids = [m.id for m in messages]
+                text = "".join(
+                    c.text
+                    for c in messages[-1].llm_message.content
+                    if isinstance(c, TextContent)
+                )
+            future = self._turn_snapshotter.start(
+                str(self._state.id), message_ids, text, trigger
+            )
+            self._turn_snapshots.append(
+                _PendingTurnSnapshot(trigger, message_ids, future)
+            )
+            future.add_done_callback(self._on_turn_snapshot_done)
+        except Exception:
+            logger.warning("Could not start a %s turn snapshot", trigger, exc_info=True)
 
+    def _start_idle_turn_snapshot(self) -> None:
+        try:
+            with self._state:
+                self._start_turn_snapshot("idle")
+        except Exception:
+            logger.warning("Could not start the idle turn snapshot", exc_info=True)
+
+    def _on_turn_snapshot_done(self, _future: Future[dict[str, Any]]) -> None:
+        with self._state:
+            self._record_turn_snapshots(block=False)
+
+    def _record_turn_snapshots(self, block: bool) -> None:
+        """Record captures in start order; the caller holds the state lock."""
+        while self._turn_snapshots:
+            pending = self._turn_snapshots[0]
+            if not (block or pending.future.done()):
+                return
+            capture = pending.future.result()
+            self._turn_snapshots.pop(0)
+            self._on_event(
+                TurnSnapshotEvent(
+                    trigger=pending.trigger,
+                    message_ids=pending.message_ids,
+                    capture=capture,
+                )
+            )
+
+    def _wait_for_turn_snapshots(self) -> None:
+        """Block until every capture started so far is recorded."""
+        if self._turn_snapshots:
+            with self._state:
+                self._record_turn_snapshots(block=True)
+
+    async def _await_turn_snapshots(self) -> None:
+        """Async :meth:`_wait_for_turn_snapshots`; waits with the lock released."""
+        while self._turn_snapshots:
+            with self._state:
+                self._record_turn_snapshots(block=False)
+                if not self._turn_snapshots:
+                    return
+                future = self._turn_snapshots[0].future
+            async with self._released_state_lock_during_io():
+                await asyncio.wrap_future(future)
+
+    def _agent_waits_for_turn_snapshots(self) -> bool:
+        from openhands.sdk.agent.agent import Agent
+
+        return isinstance(self.agent, Agent)
+
+    def _run_cancelled(self) -> bool:
+        token = self._cancel_token
+        return token is not None and token.is_cancelled
+
+    def _close_turn_snapshots(self) -> None:
+        pending = list(self._turn_snapshots)
+        if not pending or self._turn_snapshotter is None:
+            return
+        wait([p.future for p in pending], timeout=self._turn_snapshotter.timeout)
+        with self._state:
+            self._record_turn_snapshots(block=False)
+            self._turn_snapshots.clear()
+
+    @observe(name="conversation.run")
     def run(self) -> None:
         """Runs the conversation until the agent finishes.
 
@@ -2825,12 +2914,12 @@ class LocalConversation(BaseConversation):
                             "pending actions confirmed",
                         )
 
+                    self._start_turn_snapshot("message")
+                    if not self._agent_waits_for_turn_snapshots():
+                        self._wait_for_turn_snapshots()
                     # Mark the step as holding the state lock so state-mutating
                     # tools (e.g. switch_llm) running on worker threads skip
                     # re-acquiring it instead of deadlocking (#3485).
-                    if new_messages := self._unsnapshotted_user_messages():
-                        self._on_event(self._take_turn_snapshot(new_messages))
-                        self._turn_snapshot_from = len(self._state.events)
                     self._step_holds_state_lock = True
                     try:
                         self.agent.step(
@@ -2838,6 +2927,7 @@ class LocalConversation(BaseConversation):
                         )
                     finally:
                         self._step_holds_state_lock = False
+                    self._wait_for_turn_snapshots()
                     iteration += 1
 
                     # Check for non-finished terminal conditions
@@ -2888,6 +2978,8 @@ class LocalConversation(BaseConversation):
                             )
                         )
                         break
+            if iteration and not self._run_cancelled():
+                self._start_idle_turn_snapshot()
         except LLMAuthenticationError as e:
             with self._state:
                 self._state.transition(
@@ -3123,16 +3215,13 @@ class LocalConversation(BaseConversation):
                         # silently re-enter the lock and corrupt history. Such
                         # unrelated mutators must be dispatched via
                         # run_in_executor onto a worker thread.
+                        self._start_turn_snapshot("message")
+                        if not self._agent_waits_for_turn_snapshots():
+                            await self._await_turn_snapshots()
                         # Mark the step as holding the state lock so
                         # state-mutating tools (e.g. switch_llm) running on
                         # worker threads skip re-acquiring it instead of
                         # deadlocking while this await holds it (#3485).
-                        if new_messages := self._unsnapshotted_user_messages():
-                            snapshot = await asyncio.to_thread(
-                                self._take_turn_snapshot, new_messages
-                            )
-                            self._on_event(snapshot)
-                            self._turn_snapshot_from = len(self._state.events)
                         self._step_holds_state_lock = True
                         last_user_message_id = self._state.last_user_message_id
                         try:
@@ -3143,6 +3232,7 @@ class LocalConversation(BaseConversation):
                             )
                         finally:
                             self._step_holds_state_lock = False
+                        await self._await_turn_snapshots()
                         iteration += 1
 
                         # astep releases the state lock for the LLM call, so a
@@ -3293,7 +3383,9 @@ class LocalConversation(BaseConversation):
                                 acp_step_user_message_id
                             ),
                         }
+                    self._start_turn_snapshot("message")
 
+                await self._await_turn_snapshots()
                 await self.agent.astep(
                     self,
                     on_event=self._on_event_with_state_lock,
@@ -3407,6 +3499,8 @@ class LocalConversation(BaseConversation):
                             )
                         )
                         break
+            if iteration and not self._run_cancelled():
+                self._start_idle_turn_snapshot()
         except asyncio.CancelledError:
             # CancelledError is intentionally NOT re-raised.  ``interrupt()``
             # uses ``asyncio.Task.cancel()`` to break out of ``arun()`` and
@@ -3717,6 +3811,10 @@ class LocalConversation(BaseConversation):
             hook_processor = self._hook_processor
             if hook_processor is not None:
                 hook_processor.run_session_end()
+            try:
+                self._close_turn_snapshots()
+            except Exception as e:
+                logger.warning(f"Could not record pending turn snapshots: {e}")
             try:
                 self._end_observability_span()
             except AttributeError:
