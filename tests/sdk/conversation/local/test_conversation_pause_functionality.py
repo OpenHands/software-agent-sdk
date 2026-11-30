@@ -20,8 +20,18 @@ from pydantic import PrivateAttr, SecretStr
 from openhands.sdk.agent import Agent
 from openhands.sdk.conversation import Conversation, LocalConversation
 from openhands.sdk.conversation.base import BaseConversation
-from openhands.sdk.conversation.state import ConversationExecutionStatus
-from openhands.sdk.event import ActionEvent, MessageEvent, ObservationEvent, PauseEvent
+from openhands.sdk.conversation.exceptions import ConversationRunError
+from openhands.sdk.conversation.state import (
+    ConversationExecutionStatus,
+    ConversationState,
+)
+from openhands.sdk.event import (
+    ActionEvent,
+    InterruptEvent,
+    MessageEvent,
+    ObservationEvent,
+    PauseEvent,
+)
 from openhands.sdk.llm import (
     LLM,
     ImageContent,
@@ -523,10 +533,15 @@ class TestPauseFunctionality:
     @pytest.mark.timeout(5)
     @pytest.mark.asyncio
     @pytest.mark.parametrize("paused_before_run", [False, True])
-    async def test_pause_during_arun_startup_is_not_resumed(
-        self, monkeypatch: pytest.MonkeyPatch, paused_before_run: bool
+    @pytest.mark.parametrize("stop", ["pause", "interrupt"])
+    async def test_stop_during_arun_startup_is_not_resumed(
+        self, monkeypatch: pytest.MonkeyPatch, stop: str, paused_before_run: bool
     ):
-        """Same for arun(): agent startup runs in a worker thread there."""
+        """Same for arun(): agent startup runs in a worker thread there.
+
+        interrupt() cancels the arun() task while it awaits that worker, before
+        the run loop's CancelledError handler is in place.
+        """
         self._use_scripted_llm(
             [Message(role="assistant", content=[TextContent(text="Task completed")])]
         )
@@ -541,9 +556,156 @@ class TestPauseFunctionality:
         assert await asyncio.to_thread(entered.wait, 3.0), (
             "arun() never reached agent startup"
         )
-        self.conversation.pause()
+        getattr(self.conversation, stop)()
         release.set()
         await asyncio.wait_for(task, timeout=3.0)
+
+        assert (
+            self.conversation.state.execution_status
+            == ConversationExecutionStatus.PAUSED
+        )
+        assert isinstance(self.llm, TestLLM)
+        assert self.llm.call_count == 0, "the LLM was called after the stop"
+        if stop == "interrupt" and not paused_before_run:
+            assert any(
+                isinstance(e, InterruptEvent) for e in self.conversation.state.events
+            )
+
+    @pytest.mark.timeout(5)
+    @pytest.mark.parametrize("stop", ["pause", "interrupt"])
+    def test_stop_during_run_startup_from_error_keeps_error(
+        self, monkeypatch: pytest.MonkeyPatch, stop: str
+    ):
+        """pause() changes only IDLE/RUNNING, so a stop during startup from ERROR
+        must still keep run() from moving ERROR to RUNNING and calling the LLM."""
+        self._use_scripted_llm(
+            [
+                RuntimeError("provider error"),
+                Message(role="assistant", content=[TextContent(text="Task completed")]),
+            ]
+        )
+        self.conversation.send_message(
+            Message(role="user", content=[TextContent(text="Hello")])
+        )
+        with pytest.raises(ConversationRunError):
+            self.conversation.run()
+        self.conversation.send_message(
+            Message(role="user", content=[TextContent(text="Try again")])
+        )
+        assert (
+            self.conversation.state.execution_status
+            == ConversationExecutionStatus.ERROR
+        )
+        assert isinstance(self.llm, TestLLM)
+        assert self.llm.call_count == 1
+        entered, release = self._hold_agent_startup(monkeypatch)
+
+        t = threading.Thread(target=self.conversation.run, daemon=True)
+        t.start()
+        assert entered.wait(timeout=3.0), "run() never reached agent startup"
+        getattr(self.conversation, stop)()
+        release.set()
+        t.join(timeout=3.0)
+
+        assert not t.is_alive(), "run() did not return"
+        assert (
+            self.conversation.state.execution_status
+            == ConversationExecutionStatus.ERROR
+        )
+        assert self.llm.call_count == 1, "the LLM was called after the stop"
+
+        self.conversation.run()
+        assert (
+            self.conversation.state.execution_status
+            == ConversationExecutionStatus.FINISHED
+        )
+        assert self.llm.call_count == 2
+
+    @pytest.mark.timeout(5)
+    @pytest.mark.parametrize("stop", ["pause", "interrupt"])
+    def test_stop_during_run_startup_does_not_confirm_pending_actions(
+        self, monkeypatch: pytest.MonkeyPatch, stop: str
+    ):
+        """In confirmation mode run() confirms pending actions; a stop during its
+        startup must leave them pending instead."""
+        tool_call = MessageToolCall(
+            id="call_1",
+            name="test_tool",
+            arguments='{"command": "test_command"}',
+            origin="completion",
+        )
+        self._use_scripted_llm(
+            [
+                Message(role="assistant", content=[], tool_calls=[tool_call]),
+                Message(role="assistant", content=[TextContent(text="Task completed")]),
+            ]
+        )
+        self.conversation.set_confirmation_policy(AlwaysConfirm())
+        self.conversation.send_message(
+            Message(role="user", content=[TextContent(text="Execute command")])
+        )
+        self.conversation.run()
+        assert (
+            self.conversation.state.execution_status
+            == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+        )
+        entered, release = self._hold_agent_startup(monkeypatch)
+
+        t = threading.Thread(target=self.conversation.run, daemon=True)
+        t.start()
+        assert entered.wait(timeout=3.0), "run() never reached agent startup"
+        getattr(self.conversation, stop)()
+        release.set()
+        t.join(timeout=3.0)
+
+        assert not t.is_alive(), "run() did not return"
+        assert (
+            self.conversation.state.execution_status
+            == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+        )
+        assert not any(
+            isinstance(e, ObservationEvent) for e in self.conversation.state.events
+        ), "a pending action ran after the stop"
+
+        self.conversation.run()
+        assert any(
+            isinstance(e, ObservationEvent) for e in self.conversation.state.events
+        )
+
+    @pytest.mark.timeout(5)
+    def test_pause_racing_resume_of_paused_conversation_is_kept(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A pause() on a PAUSED conversation that lands while run() is moving it
+        to RUNNING (after the pause count was read) must still stop the run.
+
+        The pause is injected from another thread right before that transition.
+        """
+        self._use_scripted_llm(
+            [Message(role="assistant", content=[TextContent(text="Task completed")])]
+        )
+        self.conversation.send_message(
+            Message(role="user", content=[TextContent(text="Hello")])
+        )
+        self.conversation.pause()
+        pauses: list[threading.Thread] = []
+        transition = ConversationState.transition
+
+        def transition_with_racing_pause(
+            state: ConversationState, to: ConversationExecutionStatus, reason: str
+        ) -> None:
+            if to == ConversationExecutionStatus.RUNNING and not pauses:
+                pauses.append(threading.Thread(target=self.conversation.pause))
+                pauses[0].start()
+                # Give a pause() that skips the state lock time to return.
+                pauses[0].join(timeout=0.2)
+            transition(state, to, reason)
+
+        monkeypatch.setattr(
+            ConversationState, "transition", transition_with_racing_pause
+        )
+        self.conversation.run()
+        pauses[0].join(timeout=3.0)
 
         assert (
             self.conversation.state.execution_status

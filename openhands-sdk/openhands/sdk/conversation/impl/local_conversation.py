@@ -908,25 +908,24 @@ class LocalConversation(BaseConversation):
         ):
             self._stuck_detector.mark_resumed()
 
-    def _start_running(self, pause_requests_at_call: int) -> None:
+    def _start_running(self, pause_requests_at_call: int) -> bool:
         """Move the conversation to RUNNING as :meth:`run`/:meth:`arun` starts.
 
         Caller holds the state lock, after the agent is ready.
         ``pause_requests_at_call`` is ``self._pause_requests`` as the run was
-        called. ``PAUSED`` is resumed only when no :meth:`pause` (or
-        :meth:`interrupt` falling back to it) came after that. A stop that lands
+        called. Returns ``False``, changing nothing, when a :meth:`pause` (or
+        :meth:`interrupt` falling back to it) came after that: a stop that lands
         while the agent is being made ready (plugins, MCP servers, an ACP
-        subprocess) stops this run instead of being taken for a resume, whether it
-        found the conversation ``IDLE`` or already ``PAUSED`` (a resumed or
-        restored conversation); the run loop returns before the first step.
+        subprocess) stops this run instead of being taken for a resume, whatever
+        status it found (``IDLE``, already ``PAUSED``, ``ERROR``, ``STUCK``,
+        ``WAITING_FOR_CONFIRMATION``); the run loop returns before the first step,
+        so pending actions are not confirmed.
         """
+        if self._pause_requests != pause_requests_at_call:
+            logger.info("Pause requested while the run was starting; not starting")
+            return False
+        self._resume_if_stuck()
         status = self._state.execution_status
-        if (
-            status == ConversationExecutionStatus.PAUSED
-            and self._pause_requests != pause_requests_at_call
-        ):
-            logger.info("Pause requested while the run was starting; not resuming")
-            return
         if status in [
             ConversationExecutionStatus.IDLE,
             ConversationExecutionStatus.PAUSED,
@@ -934,6 +933,24 @@ class LocalConversation(BaseConversation):
             ConversationExecutionStatus.STUCK,
         ]:
             self._state.transition(ConversationExecutionStatus.RUNNING, "run started")
+        return True
+
+    def _pause_interrupted_startup(self) -> None:
+        """Pause after :meth:`interrupt` cancelled :meth:`arun` during startup.
+
+        Like :meth:`pause`, only an ``IDLE`` or ``RUNNING`` conversation moves to
+        ``PAUSED``; any other status is left as it was, as when a pause lands
+        during startup (see :meth:`_start_running`).
+        """
+        with self._state:
+            if self._state.execution_status in (
+                ConversationExecutionStatus.IDLE,
+                ConversationExecutionStatus.RUNNING,
+            ):
+                self._state.transition(
+                    ConversationExecutionStatus.PAUSED, "run interrupted"
+                )
+                self._on_event(InterruptEvent())
 
     @property
     def stuck_detector(self) -> StuckDetector | None:
@@ -2383,8 +2400,7 @@ class LocalConversation(BaseConversation):
         self._cancel_token = CancellationToken()
 
         with self._state:
-            self._resume_if_stuck()
-            self._start_running(pause_requests_at_call)
+            started = self._start_running(pause_requests_at_call)
 
         iteration = 0
         _run_start_event_count = len(self._state.events)
@@ -2395,7 +2411,7 @@ class LocalConversation(BaseConversation):
                     # Pause attempts to acquire the state lock
                     # Before value can be modified step can be taken
                     # Ensure step conditions are checked when lock is already acquired
-                    if self._state.execution_status in [
+                    if not started or self._state.execution_status in [
                         ConversationExecutionStatus.PAUSED,
                         ConversationExecutionStatus.STUCK,
                     ]:
@@ -2590,7 +2606,18 @@ class LocalConversation(BaseConversation):
         # inline freezes the loop so the lookup can never be served — a
         # self-deadlock that ReadTimeouts after 30s (agent-canvas#1072).
         # _ensure_agent_ready is thread-safe and already runs off-loop in run().
-        await asyncio.to_thread(self._ensure_agent_ready)
+        try:
+            await asyncio.to_thread(self._ensure_agent_ready)
+        except asyncio.CancelledError:
+            # interrupt() landed while the agent was starting, before the run
+            # loop's handler below is in place. Stop like that handler does (not
+            # re-raised); no action is in flight yet. The worker thread finishes
+            # the startup on its own and holds the state lock meanwhile, so wait
+            # for the lock off the loop too.
+            logger.info("arun() interrupted while the agent was starting")
+            self._arun_task = None
+            await asyncio.to_thread(self._pause_interrupted_startup)
+            return
 
         with self._state:
             if isinstance(self.agent, ACPAgent) and self._state.execution_status in (
@@ -2608,8 +2635,7 @@ class LocalConversation(BaseConversation):
                     updated_agent_state.pop(ACP_INFLIGHT_PROMPT_USER_MESSAGE_ID, None)
                     self._state.agent_state = updated_agent_state
 
-            self._resume_if_stuck()
-            self._start_running(pause_requests_at_call)
+            started = self._start_running(pause_requests_at_call)
             last_acp_prompt_user_message_id = self._state.agent_state.get(
                 ACP_LAST_PROMPT_USER_MESSAGE_ID
             )
@@ -2622,7 +2648,7 @@ class LocalConversation(BaseConversation):
                 acp_step_user_message_id: str | None = None
                 acp_step_user_message: MessageEvent | None = None
                 with self._state:
-                    if self._state.execution_status in [
+                    if not started or self._state.execution_status in [
                         ConversationExecutionStatus.PAUSED,
                         ConversationExecutionStatus.STUCK,
                     ]:
@@ -3212,16 +3238,15 @@ class LocalConversation(BaseConversation):
         Note: If called during an LLM completion, the pause will not take
         effect until the current LLM call completes.
         """
-        # Counted before the early return: a pause on an already-PAUSED
-        # conversation while run()/arun() is starting must still stop that run.
-        # Callers only check whether the count changed, so a lost update between
-        # two concurrent pauses does not matter.
-        self._pause_requests += 1
-
-        if self._state.execution_status == ConversationExecutionStatus.PAUSED:
-            return
-
         with self._state:
+            # Counted under the lock, before the early return: a pause on an
+            # already-PAUSED conversation while run()/arun() is starting must still
+            # stop that run, and _start_running() reads the count under the same
+            # lock, so the pause cannot land between that read and RUNNING.
+            self._pause_requests += 1
+            if self._state.execution_status == ConversationExecutionStatus.PAUSED:
+                return
+
             # Only pause when running or idle
             if (
                 self._state.execution_status == ConversationExecutionStatus.IDLE
