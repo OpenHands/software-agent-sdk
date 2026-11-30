@@ -17,6 +17,7 @@ from openhands.sdk.agent.stream_context import StreamProgressCallbackType
 from openhands.sdk.context.condenser import CondenserBase, LLMSummarizingCondenser
 from openhands.sdk.context.memory import load_memory
 from openhands.sdk.context.prompts.prompt import render_template
+from openhands.sdk.context.view import View
 from openhands.sdk.conversation.base import BaseConversation
 from openhands.sdk.conversation.cancellation import CancellationToken
 from openhands.sdk.conversation.event_store import ROOT_PARENT_ID, EventLog
@@ -3818,9 +3819,27 @@ class LocalConversation(BaseConversation):
         # still awaiting confirmation.
         with self._state:
             self._on_event(CondensationRequest())
-            condensation = self.agent.condenser.condense(
-                self._state.view, agent_llm=self.agent.llm
+            view = self._state.view
+            # Only condense history before the actions awaiting confirmation, cut at
+            # a safe boundary, so their eventual results still follow their calls.
+            pending_ids = {
+                action.id
+                for action in ConversationState.get_unmatched_actions(
+                    self._state.active_branch()
+                )
+            }
+            first_pending = next(
+                (i for i, e in enumerate(view.events) if e.id in pending_ids), None
             )
+            if first_pending is not None:
+                cut = max(i for i in view.manipulation_indices if i <= first_pending)
+                view = View(
+                    events=view.events[:cut], unhandled_condensation_request=True
+                )
+            # Match Agent._step: resolve the routed context window before the
+            # condenser picks a token target.
+            self.agent.llm.resolve_runtime_metadata()
+            condensation = self.agent.condenser.condense(view, agent_llm=self.agent.llm)
             if isinstance(condensation, Condensation):
                 self._on_event(condensation)
 
