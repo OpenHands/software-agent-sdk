@@ -19,12 +19,10 @@ rest of the catalog is still returned; a source that cannot be fetched gives a
 catalog with no entries and one error.
 """
 
-from __future__ import annotations
-
 import json
 import re
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal
+from typing import Any, Final, Literal
 
 from pydantic import BaseModel, Field, computed_field
 
@@ -44,18 +42,20 @@ logger = get_logger(__name__)
 
 CatalogKind = Literal["skill", "plugin", "mcp", "app", "automation"]
 
-INTEGRATIONS_CATALOG_DIR = "integrations/catalog"
-APPS_CATALOG_FILE = "apps/catalog.json"
-AUTOMATIONS_CATALOG_DIR = "automations/catalog"
-AUTOMATION_MANIFEST_FILE = "manifest.json"
+INTEGRATIONS_CATALOG_DIR: Final[str] = "integrations/catalog"
+APPS_CATALOG_FILE: Final[str] = "apps/catalog.json"
+AUTOMATIONS_CATALOG_DIR: Final[str] = "automations/catalog"
+AUTOMATION_MANIFEST_FILE: Final[str] = "manifest.json"
 
-_PLUGINS_SOURCE_PREFIX = "./plugins/"
-_PLUGINS_SUBPATH_PREFIX = "plugins/"
+_PLUGINS_SOURCE_PREFIX: Final[str] = "./plugins/"
+_PLUGINS_SUBPATH_PREFIX: Final[str] = "plugins/"
 # Sources that name another repository; anything else is a path in this one.
-_REMOTE_SOURCE = re.compile(r"^(github:|git@|(https?|ssh|git)://)")
+_REMOTE_SOURCE: Final[re.Pattern[str]] = re.compile(
+    r"^(github:|git@|(https?|ssh|git)://)"
+)
 # Files that make a marketplace folder run code when it is loaded as a plugin.
 # A plugin manifest alone does not: OpenHands/extensions skills carry one too.
-_CODE_MARKERS = ("hooks", "hooks.json", ".mcp.json")
+_CODE_MARKERS: Final[tuple[str, ...]] = ("hooks", "hooks.json", ".mcp.json")
 
 
 class CatalogInstallSource(BaseModel):
@@ -293,8 +293,8 @@ class _CatalogReader:
             if not self._inside(file):
                 self._error("mcp", file.name, "File is outside the repo")
                 continue
-            data = self._read_json(file, "mcp")
-            if not isinstance(data, dict):
+            data = self._read_object(file, "mcp", file.name)
+            if data is None:
                 continue
             entry_id = data.get("id")
             if not isinstance(entry_id, str) or not entry_id:
@@ -377,8 +377,8 @@ class _CatalogReader:
             if not self._inside(file):
                 self._error("automation", folder.name, "File is outside the repo")
                 continue
-            data = self._read_json(file, "automation")
-            if not isinstance(data, dict):
+            data = self._read_object(file, "automation", folder.name)
+            if data is None:
                 continue
             entry_id = data.get("id")
             if not isinstance(entry_id, str) or not entry_id:
@@ -418,6 +418,16 @@ class _CatalogReader:
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
             self._error(kind, file.name, f"Cannot read JSON: {error}")
             return None
+
+    def _read_object(
+        self, file: Path, kind: CatalogKind, entry: str
+    ) -> dict[str, Any] | None:
+        """The file's JSON object, or None after reporting why it is not one."""
+        data = self._read_json(file, kind)
+        if data is not None and not isinstance(data, dict):
+            self._error(kind, entry, "Expected a JSON object")
+            return None
+        return data
 
     def _error(self, kind: CatalogKind | None, entry: str | None, message: str) -> None:
         self.errors.append(

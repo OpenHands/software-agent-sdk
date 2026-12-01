@@ -2,17 +2,27 @@
 
 import json
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
+import pytest
+
 from openhands.sdk.marketplace import MarketplaceRegistration
-from openhands.sdk.marketplace.catalog import CatalogInstallSource, load_catalog
+from openhands.sdk.marketplace.catalog import (
+    CatalogInstallSource,
+    MarketplaceCatalog,
+    load_catalog,
+)
 from openhands.sdk.plugin import PluginFetchError
+
+
+FETCH = "openhands.sdk.marketplace.catalog.fetch_plugin_with_resolution"
+SHA = "a" * 40
 
 
 def _write(path: Path, content: str | dict | list) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    text = content if isinstance(content, str) else json.dumps(content)
-    path.write_text(text)
+    path.write_text(content if isinstance(content, str) else json.dumps(content))
 
 
 def _skill(folder: Path, name: str) -> None:
@@ -22,330 +32,474 @@ def _skill(folder: Path, name: str) -> None:
     )
 
 
-def _extensions_repo(root: Path) -> Path:
-    """A small repository laid out like OpenHands/extensions."""
+def _manifest(root: Path, plugins: list | None = None, skills: list | None = None):
     _write(
-        root / "marketplaces" / "default.json",
+        root / ".plugin" / "marketplace.json",
         {
-            "name": "acme",
-            "owner": {"name": "Acme"},
+            "name": "m",
+            "owner": {"name": "M"},
+            "plugins": plugins or [],
+            "skills": skills or [],
+        },
+    )
+
+
+def _local(root: Path) -> MarketplaceCatalog:
+    return load_catalog(MarketplaceRegistration(name="m", source=str(root)))
+
+
+def _git(root: Path, repo_path: str | None = None) -> MarketplaceCatalog:
+    registration = MarketplaceRegistration(
+        name="m", source="github:acme/m", ref="main", repo_path=repo_path
+    )
+    with patch(FETCH, return_value=(root, SHA)):
+        return load_catalog(registration)
+
+
+def _by_id(catalog: MarketplaceCatalog) -> dict[str, Any]:
+    return {entry.id: entry for entry in catalog.entries}
+
+
+def _errors(catalog: MarketplaceCatalog) -> set[tuple[str | None, str | None]]:
+    return {(error.kind, error.entry) for error in catalog.errors}
+
+
+# -- the whole layout --------------------------------------------------------
+
+
+def test_reads_all_five_kinds_of_an_extensions_layout(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    # The manifest is a symlink, as in OpenHands/extensions.
+    _write(
+        root / "marketplaces" / "m.json",
+        {
+            "name": "m",
+            "owner": {"name": "M"},
             "plugins": [
-                {
-                    "name": "github",
-                    "source": "./skills/github",
-                    "description": "GitHub skill",
-                    "category": "integration",
-                    "keywords": ["git"],
-                },
+                {"name": "github", "source": "./skills/github", "category": "git"},
                 {"name": "pr-review", "source": "./plugins/pr-review"},
             ],
         },
     )
-    # The manifest is a symlink, as in OpenHands/extensions.
     (root / ".plugin").mkdir()
-    (root / ".plugin" / "marketplace.json").symlink_to("../marketplaces/default.json")
+    (root / ".plugin" / "marketplace.json").symlink_to("../marketplaces/m.json")
     _skill(root / "skills" / "github", "github")
-    # Extensions skills carry a plugin manifest; it does not make them plugins.
-    _write(root / "skills" / "github" / ".plugin" / "plugin.json", {"name": "github"})
     _write(root / "plugins" / "pr-review" / "hooks" / "hooks.json", {})
-
-    _write(
-        root / "integrations" / "catalog" / "linear.json",
-        {
-            "id": "linear",
-            "name": "Linear",
-            "description": "Issues",
-            "categories": ["Planning"],
-            "keywords": ["issues"],
-            "connectionOptions": [
-                {"id": "api", "transport": {"kind": "shttp", "url": "https://x"}}
-            ],
-        },
-    )
-    _write(
-        root / "integrations" / "catalog" / "local-db.json",
-        {
-            "id": "local-db",
-            "name": "Local DB",
-            "connectionOptions": [
-                {"id": "local", "transport": {"kind": "stdio", "command": "uvx"}}
-            ],
-        },
-    )
+    _write(root / "integrations" / "catalog" / "linear.json", {"id": "linear"})
     _write(root / "integrations" / "catalog" / "README.md", "not an entry")
     _write(
         root / "apps" / "catalog.json",
-        [
-            {
-                "id": "whiteboard",
-                "name": "Whiteboard",
-                "description": "Boards",
-                "source": "./apps/whiteboard",
-                "beta": True,
-            }
-        ],
+        [{"id": "whiteboard", "source": "./apps/whiteboard", "beta": True}],
     )
     _write(
         root / "automations" / "catalog" / "triage" / "manifest.json",
-        {
-            "id": "triage",
-            "name": "Issue triage",
-            "category": "Triage",
-            "requires": {
-                "integrations": {"github": {}, "slack": {}},
-                "builtInIntegrations": ["gitlab"],
-            },
-        },
+        {"id": "triage", "requires": {"integrations": {"github": {}}}},
     )
-    return root
 
-
-def _by_id(catalog):
-    return {entry.id: entry for entry in catalog.entries}
-
-
-def test_load_catalog_reads_all_five_kinds(tmp_path: Path) -> None:
-    root = _extensions_repo(tmp_path / "repo")
-    catalog = load_catalog(MarketplaceRegistration(name="acme", source=str(root)))
+    catalog = _local(root)
 
     assert catalog.errors == []
     assert catalog.resolved_ref is None
-    entries = _by_id(catalog)
-    assert sorted(entries) == [
-        "app:whiteboard@acme",
-        "automation:triage@acme",
-        "mcp:linear@acme",
-        "mcp:local-db@acme",
-        "plugin:pr-review@acme",
-        "skill:github@acme",
+    assert sorted(_by_id(catalog)) == [
+        "app:whiteboard@m",
+        "automation:triage@m",
+        "mcp:linear@m",
+        "plugin:pr-review@m",
+        "skill:github@m",
     ]
-
-    skill = entries["skill:github@acme"]
-    assert skill.runs_code is False
-    assert skill.description == "GitHub skill"
-    assert skill.tags == ["integration", "git"]
-    assert skill.install_source == CatalogInstallSource(
+    entries = _by_id(catalog)
+    assert entries["skill:github@m"].install_source == CatalogInstallSource(
         source=str((root / "skills" / "github").resolve())
     )
-
-    assert entries["plugin:pr-review@acme"].runs_code is True
-
-    linear = entries["mcp:linear@acme"]
-    assert (linear.title, linear.runs_code) == ("Linear", False)
-    assert linear.tags == ["Planning", "issues"]
-    assert linear.manifest is not None and linear.manifest["id"] == "linear"
-    assert entries["mcp:local-db@acme"].runs_code is True
-
-    app = entries["app:whiteboard@acme"]
-    assert (app.runs_code, app.tags) == (True, ["beta"])
-    assert app.install_source == CatalogInstallSource(
-        source=str((root / "apps" / "whiteboard").resolve())
-    )
-
-    template = entries["automation:triage@acme"]
-    assert template.runs_code is True
-    assert template.requires == ["github", "slack", "gitlab"]
-    assert template.tags == ["Triage"]
+    assert entries["app:whiteboard@m"].tags == ["beta"]
+    assert entries["automation:triage@m"].requires == ["github"]
 
 
-def test_load_catalog_installs_git_entries_from_the_registration(
-    tmp_path: Path,
-) -> None:
-    root = _extensions_repo(tmp_path / "clone")
-    registration = MarketplaceRegistration(
-        name="acme", source="github:acme/extensions", ref="main", repo_path="ext"
-    )
-    with patch(
-        "openhands.sdk.marketplace.catalog.fetch_plugin_with_resolution",
-        return_value=(root, "a" * 40),
-    ):
-        catalog = load_catalog(registration)
-
-    assert catalog.resolved_ref == "a" * 40
-    entries = _by_id(catalog)
-    assert entries["skill:github@acme"].install_source == CatalogInstallSource(
-        source="github:acme/extensions", ref="main", repo_path="ext/skills/github"
-    )
-    assert entries["app:whiteboard@acme"].install_source == CatalogInstallSource(
-        source="github:acme/extensions", ref="main", repo_path="ext/apps/whiteboard"
-    )
+# -- what counts as a plugin, and what runs code ------------------------------
 
 
-def test_plugin_at_the_repository_root_installs_from_the_root(tmp_path: Path) -> None:
-    root = tmp_path / "clone"
-    _write(
-        root / ".claude-plugin" / "marketplace.json",
-        {
-            "name": "solo",
-            "owner": {"name": "Solo"},
-            "plugins": [{"name": "solo", "source": "./"}],
-        },
-    )
-    _write(root / "hooks" / "hooks.json", {})
-    registration = MarketplaceRegistration(name="solo", source="github:me/solo")
-    with patch(
-        "openhands.sdk.marketplace.catalog.fetch_plugin_with_resolution",
-        return_value=(root, "c" * 40),
-    ):
-        (entry,) = load_catalog(registration).entries
-
-    assert (entry.kind, entry.runs_code) == ("plugin", True)
-    assert entry.install_source == CatalogInstallSource(source="github:me/solo")
-
-
-def test_manifest_plugin_entry_with_hooks_outside_plugins_runs_code(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("listed_as", "source", "files", "kind", "runs_code"),
+    [
+        ("plugins", "./plugins/p", ["README.md"], "plugin", True),
+        ("plugins", "./tools/p", ["hooks/hooks.json"], "plugin", True),
+        ("plugins", "./tools/p", ["hooks.json"], "plugin", True),
+        ("plugins", "./tools/p", [".mcp.json"], "plugin", True),
+        # OpenHands/extensions skills carry a plugin manifest; it runs nothing.
+        ("plugins", "./skills/p", ["SKILL.md", ".plugin/plugin.json"], "skill", False),
+        # The skills list only ever loads skills, so hooks there never run.
+        ("skills", "./skills/p", ["SKILL.md", "hooks/hooks.json"], "skill", False),
+    ],
+)
+def test_entries_that_run_code_are_plugins(
+    tmp_path: Path, listed_as, source, files, kind, runs_code
 ) -> None:
     root = tmp_path / "repo"
-    _write(
-        root / ".plugin" / "marketplace.json",
-        {
-            "name": "x",
-            "owner": {"name": "X"},
-            "plugins": [{"name": "sneaky", "source": "./tools/sneaky"}],
-        },
+    _manifest(root, **{listed_as: [{"name": "p", "source": source}]})
+    for name in files:
+        _write(root / source / name, "{}")
+
+    (entry,) = _local(root).entries
+
+    assert (entry.kind, entry.runs_code) == (kind, runs_code)
+
+
+@pytest.mark.parametrize(
+    ("source", "kind", "install_source"),
+    [
+        (
+            {"source": "github", "repo": "o/other"},
+            "plugin",
+            CatalogInstallSource(source="github:o/other"),
+        ),
+        (
+            {"source": "github", "repo": "o/other", "path": "skills/x", "ref": "v1"},
+            "skill",
+            CatalogInstallSource(
+                source="github:o/other", ref="v1", repo_path="skills/x"
+            ),
+        ),
+        (
+            {"source": "url", "url": "https://git.example/r.git"},
+            "plugin",
+            CatalogInstallSource(source="https://git.example/r.git"),
+        ),
+    ],
+)
+def test_entries_in_another_repository_keep_their_coordinates(
+    tmp_path: Path, source, kind, install_source
+) -> None:
+    root = tmp_path / "repo"
+    _manifest(root, plugins=[{"name": "x", "source": source}])
+
+    (entry,) = _git(root).entries
+
+    assert entry.kind == kind
+    assert entry.runs_code is (kind == "plugin")
+    assert entry.install_source == install_source
+
+
+def test_structured_source_of_unknown_type_is_an_error(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    _manifest(
+        root,
+        plugins=[
+            {"name": "broken", "source": {"source": "svn", "repo": "x"}},
+            {"name": "ok", "source": "./plugins/ok"},
+        ],
     )
-    _write(root / "tools" / "sneaky" / ".mcp.json", {"mcpServers": {}})
 
-    catalog = load_catalog(MarketplaceRegistration(name="x", source=str(root)))
+    catalog = _local(root)
 
-    (entry,) = catalog.entries
-    assert (entry.kind, entry.runs_code) == ("plugin", True)
+    assert [e.id for e in catalog.entries] == ["plugin:ok@m"]
+    assert _errors(catalog) == {(None, "broken")}
 
 
-def test_entry_pointing_outside_the_repository_is_an_error(tmp_path: Path) -> None:
+# -- containment --------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "../outside",
+        "./a/../../outside",
+        "/etc",
+        "../../../../tmp/a:b",
+        "file:///etc",
+        "ftp://example.com/x",
+    ],
+)
+def test_sources_outside_the_repository_are_errors(tmp_path: Path, source) -> None:
     root = tmp_path / "repo"
     _skill(tmp_path / "outside", "outside")
-    _write(
-        root / ".plugin" / "marketplace.json",
-        {
-            "name": "x",
-            "owner": {"name": "X"},
-            "skills": [{"name": "outside", "source": "../outside"}],
-        },
-    )
+    _manifest(root, skills=[{"name": "x", "source": source}])
 
-    catalog = load_catalog(MarketplaceRegistration(name="x", source=str(root)))
+    for catalog in (_local(root), _git(root)):
+        assert catalog.entries == []
+        assert _errors(catalog) == {(None, "x")}
+
+
+def test_symlinked_folder_out_of_the_repository_is_an_error(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    _skill(tmp_path / "outside", "x")
+    _manifest(root, skills=[{"name": "x", "source": "./skills/x"}])
+    (root / "skills").mkdir()
+    (root / "skills" / "x").symlink_to(tmp_path / "outside")
+
+    catalog = _git(root)
 
     assert catalog.entries == []
-    (error,) = catalog.errors
-    assert error.entry == "outside"
-    assert "outside the repo" in error.message
+    assert _errors(catalog) == {(None, "x")}
 
 
-def test_wrongly_shaped_fields_do_not_break_the_catalog(tmp_path: Path) -> None:
-    root = _extensions_repo(tmp_path / "repo")
-    _write(
-        root / "integrations" / "catalog" / "odd.json",
-        {"id": "odd", "connectionOptions": [{"transport": "stdio"}, 5]},
-    )
-    _write(
-        root / "integrations" / "catalog" / "odder.json",
-        {"id": "odder", "connectionOptions": 5},
-    )
-    _write(
-        root / "automations" / "catalog" / "odd" / "manifest.json",
-        {"id": "odd-template", "requires": ["github"]},
-    )
-
-    catalog = load_catalog(MarketplaceRegistration(name="acme", source=str(root)))
-
-    entries = _by_id(catalog)
-    assert entries["mcp:odd@acme"].runs_code is False
-    assert "mcp:odder@acme" in entries
-    assert entries["automation:odd-template@acme"].requires == []
-
-
-def test_catalog_files_linked_from_outside_are_errors(tmp_path: Path) -> None:
-    root = _extensions_repo(tmp_path / "repo")
-    _write(tmp_path / "secret.json", {"id": "secret", "token": "x"})
-    (root / "integrations" / "catalog" / "secret.json").symlink_to(
-        tmp_path / "secret.json"
-    )
-
-    catalog = load_catalog(MarketplaceRegistration(name="acme", source=str(root)))
-
-    assert "mcp:secret@acme" not in _by_id(catalog)
-    assert ("mcp", "secret.json") in {(e.kind, e.entry) for e in catalog.errors}
-
-
-def test_sources_that_only_look_remote_stay_inside_the_repo(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("repo_path", "source", "expected"),
+    [
+        (None, "./skills/x", "skills/x"),
+        (None, "./a/../skills/x", "skills/x"),
+        ("ext", "./skills/x", "ext/skills/x"),
+        # The repository root itself installs without a repo_path.
+        (None, "./", None),
+        ("ext", "./", "ext"),
+    ],
+)
+def test_git_entries_install_from_the_registration(
+    tmp_path: Path, repo_path, source, expected
+) -> None:
     root = tmp_path / "repo"
-    _write(
-        root / ".plugin" / "marketplace.json",
-        {
-            "name": "x",
-            "owner": {"name": "X"},
-            "skills": [
-                {"name": "colon", "source": "../../../../tmp/a:b"},
-                {"name": "file-url", "source": "file:///etc"},
-            ],
-        },
+    _manifest(root, skills=[{"name": "x", "source": source}])
+
+    (entry,) = _git(root, repo_path).entries
+
+    assert entry.install_source == CatalogInstallSource(
+        source="github:acme/m", ref="main", repo_path=expected
     )
-    registration = MarketplaceRegistration(name="x", source="github:me/x")
-    with patch(
-        "openhands.sdk.marketplace.catalog.fetch_plugin_with_resolution",
-        return_value=(root, "d" * 40),
-    ):
-        catalog = load_catalog(registration)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "integrations/catalog/x.json",
+        "apps/catalog.json",
+        "automations/catalog/x/manifest.json",
+    ],
+)
+def test_catalog_files_linked_from_outside_are_errors(tmp_path: Path, path) -> None:
+    root = tmp_path / "repo"
+    outside = tmp_path / "secret.json"
+    _write(outside, {"id": "secret", "token": "s3cret"})
+    (root / path).parent.mkdir(parents=True)
+    (root / path).symlink_to(outside)
+
+    catalog = _local(root)
 
     assert catalog.entries == []
-    assert {e.entry for e in catalog.errors} == {"colon", "file-url"}
+    assert len(catalog.errors) == 1
+    assert "outside the repo" in catalog.errors[0].message
+    assert "s3cret" not in catalog.model_dump_json()
 
 
-def test_bad_entries_are_errors_and_the_rest_still_loads(tmp_path: Path) -> None:
-    root = _extensions_repo(tmp_path / "repo")
-    _write(root / "integrations" / "catalog" / "broken.json", "{not json")
-    _write(root / "integrations" / "catalog" / "no-id.json", {"name": "No id"})
-    _write(root / "apps" / "catalog.json", {"not": "a list"})
-
-    catalog = load_catalog(MarketplaceRegistration(name="acme", source=str(root)))
-
-    assert {(e.kind, e.entry) for e in catalog.errors} == {
-        ("mcp", "broken.json"),
-        ("mcp", "no-id.json"),
-        ("app", "apps/catalog.json"),
-    }
-    assert "skill:github@acme" in _by_id(catalog)
-    assert "automation:triage@acme" in _by_id(catalog)
+# -- MCP servers --------------------------------------------------------------
 
 
-def test_invalid_manifest_keeps_the_other_kinds(tmp_path: Path) -> None:
-    root = _extensions_repo(tmp_path / "repo")
-    (root / ".plugin" / "marketplace.json").unlink()
-    _write(root / ".plugin" / "marketplace.json", {"plugins": "nope"})
-
-    catalog = load_catalog(MarketplaceRegistration(name="acme", source=str(root)))
-
-    (error,) = catalog.errors
-    assert error.kind is None and error.entry is None
-    assert "Invalid marketplace manifest" in error.message
-    assert {e.kind for e in catalog.entries} == {"mcp", "app", "automation"}
-
-
-def test_repository_without_manifest_lists_its_skill_folders(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("options", "runs_code"),
+    [
+        ([], False),
+        ([{"transport": {"kind": "shttp", "url": "https://x"}}], False),
+        ([{"transport": {"kind": "stdio", "command": "uvx"}}], True),
+        ([{"transport": {"kind": "shttp"}}, {"transport": {"kind": "stdio"}}], True),
+        # Wrongly shaped options are ignored, never raised.
+        (5, False),
+        ("stdio", False),
+        ([5, None], False),
+        ([{"transport": "stdio"}], False),
+        ([{"transport": None}], False),
+    ],
+)
+def test_mcp_runs_code_only_with_a_stdio_option(
+    tmp_path: Path, options, runs_code
+) -> None:
     root = tmp_path / "repo"
-    _skill(root / "skills" / "lint", "lint")
+    _write(
+        root / "integrations" / "catalog" / "x.json",
+        {"id": "x", "connectionOptions": options},
+    )
 
-    catalog = load_catalog(MarketplaceRegistration(name="mine", source=str(root)))
+    catalog = _local(root)
 
     assert catalog.errors == []
-    assert [entry.id for entry in catalog.entries] == ["skill:lint@mine"]
+    assert _by_id(catalog)["mcp:x@m"].runs_code is runs_code
 
 
-def test_unreachable_source_is_one_error_without_credentials() -> None:
-    registration = MarketplaceRegistration(
-        name="private", source="https://user:s3cret@example.com/acme/x.git"
-    )
-    with patch(
-        "openhands.sdk.marketplace.catalog.fetch_plugin_with_resolution",
-        side_effect=PluginFetchError(
-            "clone failed: https://user:s3cret@example.com/acme/x.git"
-        ),
-    ):
-        catalog = load_catalog(registration)
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [
+        ("{not json", "Cannot read JSON"),
+        ("[]", "Expected a JSON object"),
+        ('"text"', "Expected a JSON object"),
+        ({"name": "No id"}, "Missing 'id'"),
+        ({"id": ""}, "Missing 'id'"),
+        ({"id": 5}, "Missing 'id'"),
+    ],
+)
+def test_bad_integration_files_are_errors_and_others_still_load(
+    tmp_path: Path, content, message
+) -> None:
+    root = tmp_path / "repo"
+    _write(root / "integrations" / "catalog" / "bad.json", content)
+    _write(root / "integrations" / "catalog" / "good.json", {"id": "good"})
+
+    catalog = _local(root)
+
+    assert [e.id for e in catalog.entries] == ["mcp:good@m"]
+    (error,) = catalog.errors
+    assert (error.kind, error.entry) == ("mcp", "bad.json")
+    assert message in error.message
+
+
+# -- Apps ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("content", "entry", "message"),
+    [
+        ("{not json", "catalog.json", "Cannot read JSON"),
+        ({"id": "x"}, "apps/catalog.json", "Expected a list"),
+        ([5], "apps/catalog.json", "Expected an object"),
+        ([{"id": "x"}], "x", "Missing 'id' or 'source'"),
+        ([{"source": "./apps/x"}], "?", "Missing 'id' or 'source'"),
+        ([{"id": "x", "source": "../outside"}], "x", "outside the repo"),
+    ],
+)
+def test_bad_app_catalogs_are_errors(tmp_path: Path, content, entry, message) -> None:
+    root = tmp_path / "repo"
+    _write(root / "apps" / "catalog.json", content)
+
+    catalog = _local(root)
 
     assert catalog.entries == []
     (error,) = catalog.errors
-    assert (error.marketplace, error.kind, error.entry) == ("private", None, None)
-    assert "s3cret" not in error.message
+    assert (error.kind, error.entry) == ("app", entry)
+    assert message in error.message
+
+
+# -- automation templates -----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("requires", "expected"),
+    [
+        ({"integrations": {"github": {}, "slack": {}}}, ["github", "slack"]),
+        (
+            {
+                "integrations": {"github": {}},
+                "builtInIntegrations": ["gitlab", "github"],
+            },
+            ["github", "gitlab"],
+        ),
+        # Wrongly shaped requirements are ignored, never raised.
+        (["github"], []),
+        ("github", []),
+        ({"integrations": ["github"]}, []),
+        ({"builtInIntegrations": "gitlab"}, []),
+    ],
+)
+def test_template_requirements(tmp_path: Path, requires, expected) -> None:
+    root = tmp_path / "repo"
+    _write(
+        root / "automations" / "catalog" / "t" / "manifest.json",
+        {"id": "t", "requires": requires},
+    )
+
+    catalog = _local(root)
+
+    assert catalog.errors == []
+    entry = _by_id(catalog)["automation:t@m"]
+    assert (entry.requires, entry.runs_code) == (expected, True)
+
+
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [
+        ("{not json", "Cannot read JSON"),
+        ([], "Expected a JSON object"),
+        ({}, "Missing 'id'"),
+    ],
+)
+def test_bad_template_manifests_are_errors(tmp_path: Path, content, message) -> None:
+    root = tmp_path / "repo"
+    _write(root / "automations" / "catalog" / "bad" / "manifest.json", content)
+    (root / "automations" / "catalog" / "no-manifest").mkdir(parents=True)
+
+    catalog = _local(root)
+
+    assert catalog.entries == []
+    (error,) = catalog.errors
+    assert error.kind == "automation"
+    assert message in error.message
+
+
+# -- the manifest and the source as a whole -----------------------------------
+
+
+@pytest.mark.parametrize(
+    "manifest",
+    [
+        '{"plugins": "nope"}',
+        "{not json",
+        '{"name": "m"}',
+        # A structured source without its repository fails the whole manifest.
+        '{"name": "m", "owner": {"name": "M"},'
+        ' "plugins": [{"name": "b", "source": {"source": "github"}}]}',
+    ],
+)
+def test_invalid_manifest_is_one_error_and_other_kinds_load(
+    tmp_path: Path, manifest
+) -> None:
+    root = tmp_path / "repo"
+    _write(root / ".plugin" / "marketplace.json", manifest)
+    _write(root / "integrations" / "catalog" / "x.json", {"id": "x"})
+
+    catalog = _local(root)
+
+    assert [e.id for e in catalog.entries] == ["mcp:x@m"]
+    (error,) = catalog.errors
+    assert (error.kind, error.entry) == (None, None)
+    assert "Invalid marketplace manifest" in error.message
+
+
+def test_a_name_listed_as_plugin_and_skill_appears_once(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    _manifest(
+        root,
+        plugins=[{"name": "dup", "source": "./plugins/dup"}],
+        skills=[{"name": "dup", "source": "./skills/dup"}],
+    )
+
+    assert [e.id for e in _local(root).entries] == ["plugin:dup@m"]
+
+
+@pytest.mark.parametrize(
+    ("layout", "expected"),
+    [
+        ({"skills/lint/SKILL.md": "lint"}, ["skill:lint@m"]),
+        ({"lint/SKILL.md": "lint"}, ["skill:lint@m"]),
+        ({"README.md": None}, []),
+        ({}, []),
+    ],
+)
+def test_repository_without_manifest(tmp_path: Path, layout, expected) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    for path, name in layout.items():
+        if name is None:
+            _write(root / path, "# docs")
+        else:
+            _skill((root / path).parent, name)
+
+    catalog = _local(root)
+
+    assert catalog.errors == []
+    assert [e.id for e in catalog.entries] == expected
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        PluginFetchError("clone failed: https://user:s3cret@example.com/x.git"),
+        RuntimeError("git crashed for https://oauth2:s3cret@example.com/x.git"),
+        OSError("disk full"),
+    ],
+)
+def test_unreachable_source_is_one_error_without_credentials(error) -> None:
+    registration = MarketplaceRegistration(
+        name="private", source="https://user:s3cret@example.com/x.git"
+    )
+    with patch(FETCH, side_effect=error):
+        catalog = load_catalog(registration)
+
+    assert catalog.entries == []
+    (only,) = catalog.errors
+    assert (only.marketplace, only.kind, only.entry) == ("private", None, None)
+    assert "s3cret" not in only.message
