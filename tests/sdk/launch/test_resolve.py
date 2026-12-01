@@ -1,3 +1,4 @@
+from dataclasses import replace
 from uuid import uuid4
 
 import pytest
@@ -12,6 +13,7 @@ from openhands.sdk.launch import (
 )
 from openhands.sdk.llm.meta_profile_store import MetaProfile, MetaProfileClass
 from openhands.sdk.llm.provider_connection_store import ProviderConnectionNotFound
+from openhands.sdk.marketplace import MarketplaceRegistration
 from openhands.sdk.mcp.config import MCPServer
 from openhands.sdk.profiles.agent_profile import (
     ACPAgentProfile,
@@ -63,6 +65,19 @@ def test_sandbox_metadata_does_not_change_the_resolved_settings():
         return settings
 
     assert dump(with_sandbox) == dump(plain)
+
+
+def test_registered_marketplaces_reach_an_openhands_profile_context():
+    marketplace = MarketplaceRegistration(
+        name="mine", source="github:me/skills", auto_load=True
+    )
+    stores = replace(fakes.stores(), registered_marketplaces=lambda: [marketplace])
+
+    with_marketplaces = _openhands(resolve(_profile(), stores))
+    without = _openhands(resolve(_profile(), fakes.stores()))
+
+    assert with_marketplaces.agent_context.registered_marketplaces == [marketplace]
+    assert without.agent_context.registered_marketplaces == []
 
 
 def test_an_unknown_profile_id_is_not_found():

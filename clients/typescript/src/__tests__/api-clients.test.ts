@@ -30,6 +30,7 @@ import {
   isAgentServerVersionError,
   isOpenHandsCloudHost,
   LLMMetadataClient,
+  MarketplacesClient,
   MCPClient,
   MetaProfilesClient,
   PluginsClient,
@@ -285,6 +286,81 @@ describe('Auxiliary API clients', () => {
       expect(isOpenHandsCloudHost('https://app.all-hands.dev')).toBe(true);
       expect(isOpenHandsCloudHost('https://all-hands.dev.evil.example')).toBe(false);
       expect(new DeviceFlowError('denied', 'access_denied').code).toBe('access_denied');
+    });
+  });
+
+  describe('MarketplacesClient', () => {
+    const jsonResponse = (payload: unknown, status = 200) =>
+      new Response(JSON.stringify(payload), {
+        status,
+        headers: { 'content-type': 'application/json' },
+      });
+
+    it('getCatalog reads every marketplace, or one by name', async () => {
+      const catalog = { marketplaces: [], entries: [], errors: [] };
+      global.fetch = vi
+        .fn()
+        .mockResolvedValueOnce(jsonResponse(catalog))
+        .mockResolvedValueOnce(jsonResponse(catalog)) as typeof fetch;
+
+      const client = new MarketplacesClient({ host: 'http://example.com/' });
+      await client.getCatalog();
+      await client.getCatalog('acme tools');
+
+      const calls = (global.fetch as Mock).mock.calls;
+      expect(calls[0][0]).toBe('http://example.com/api/marketplaces/catalog');
+      expect(calls[1][0]).toBe(
+        'http://example.com/api/marketplaces/catalog?marketplace=acme%20tools'
+      );
+    });
+
+    it('adds, trusts, refreshes and removes a marketplace by name', async () => {
+      const source = { name: 'acme', trusted: true };
+      global.fetch = vi
+        .fn()
+        .mockResolvedValueOnce(jsonResponse(source, 201))
+        .mockResolvedValueOnce(jsonResponse(source))
+        .mockResolvedValueOnce(jsonResponse(source))
+        .mockResolvedValueOnce(new Response(null, { status: 204 })) as typeof fetch;
+
+      const client = new MarketplacesClient({ host: 'http://example.com', apiKey: 'k' });
+      await client.addMarketplace({ source: 'github:acme/tools', trusted: false });
+      await client.updateMarketplace('acme', { trusted: true });
+      await client.refreshMarketplace('acme');
+      await client.removeMarketplace('acme');
+
+      const calls = (global.fetch as Mock).mock.calls.map(([url, init]) => [
+        url,
+        init?.method,
+        init?.body,
+      ]);
+      expect(calls).toEqual([
+        [
+          'http://example.com/api/marketplaces',
+          'POST',
+          JSON.stringify({ source: 'github:acme/tools', trusted: false }),
+        ],
+        ['http://example.com/api/marketplaces/acme', 'PATCH', JSON.stringify({ trusted: true })],
+        ['http://example.com/api/marketplaces/acme/refresh', 'POST', undefined],
+        ['http://example.com/api/marketplaces/acme', 'DELETE', undefined],
+      ]);
+    });
+
+    it('installEntry posts the kind and name to the marketplace', async () => {
+      const installed = { kind: 'skill', skill: { name: 'lint' }, plugin: null, app: null };
+      global.fetch = vi.fn().mockResolvedValue(jsonResponse(installed)) as typeof fetch;
+
+      const client = new MarketplacesClient({ host: 'http://example.com' });
+      const result = await client.installEntry('acme', { kind: 'skill', name: 'lint' });
+
+      expect(result.skill?.name).toBe('lint');
+      expect(global.fetch).toHaveBeenCalledWith(
+        'http://example.com/api/marketplaces/acme/install',
+        expect.objectContaining({
+          method: 'POST',
+          body: JSON.stringify({ kind: 'skill', name: 'lint' }),
+        })
+      );
     });
   });
 

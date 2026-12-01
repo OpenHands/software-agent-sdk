@@ -19,6 +19,7 @@ from openhands.agent_server.config import (
     Config,
 )
 from openhands.agent_server.docker_runtime.mediation import materialize_secrets
+from openhands.agent_server.marketplaces_service import conversation_marketplaces
 from openhands.agent_server.persistence import PersistedSettings, ServerStores
 from openhands.agent_server.skills_service import (
     discover_profile_skills,
@@ -83,6 +84,7 @@ def server_launch_stores(
         agent_profiles=stores.agent_profiles,
         meta_profiles=MetaProfileStore(base_dir=default_meta_profile_dir()),
         cipher=cipher,
+        registered_marketplaces=lambda: conversation_marketplaces(settings),
     )
 
 

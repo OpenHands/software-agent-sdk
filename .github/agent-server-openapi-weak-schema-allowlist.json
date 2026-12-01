@@ -352,5 +352,11 @@
     "kind": "unrestricted-additional-properties",
     "reason": "Per-action analyzer detail (probabilities, confidence, rationale) is analyzer-specific by design; the shape belongs to each SecurityAnalyzer implementation.",
     "owner": "OpenHands OSS"
+  },
+  {
+    "pointer": "/components/schemas/CatalogEntry/properties/manifest/anyOf/0/additionalProperties",
+    "kind": "unrestricted-additional-properties",
+    "reason": "Raw catalog JSON of an MCP server, App or automation template; its schema is owned by the OpenHands/extensions catalogs and clients pass it to their install forms unchanged.",
+    "owner": "OpenHands OSS"
   }
 ]

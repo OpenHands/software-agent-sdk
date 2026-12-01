@@ -226,6 +226,112 @@ export interface MarketplaceCatalogResponse {
   plugins: MarketplacePlugin[];
 }
 
+/** Who registered a marketplace; narrower scopes only add names. */
+export type MarketplaceScope = 'instance' | 'org' | 'personal';
+
+export type MarketplaceCatalogKind = 'skill' | 'plugin' | 'mcp' | 'app' | 'automation';
+
+/** A marketplace as `GET /api/marketplaces` lists it. */
+export interface MarketplaceSource {
+  name: string;
+  source: string;
+  ref: string | null;
+  repo_path: string | null;
+  scope: MarketplaceScope;
+  /** Entries that run code may only be installed from a trusted source. */
+  trusted: boolean;
+  auto_load: boolean | string[];
+  /** Name of the secret holding the repository token; never its value. */
+  token_secret: string | null;
+  is_default: boolean;
+  resolved_ref: string | null;
+  last_refreshed_at: string | null;
+  /** Entries per kind in the last fetched catalog; empty before the first fetch. */
+  counts: Partial<Record<MarketplaceCatalogKind, number>>;
+  error_count: number;
+}
+
+export interface MarketplaceInstallSource {
+  source: string;
+  ref: string | null;
+  repo_path: string | null;
+}
+
+export interface MarketplaceCatalogEntry {
+  /** `kind:name@marketplace` */
+  id: string;
+  kind: MarketplaceCatalogKind;
+  name: string;
+  marketplace: string;
+  title: string;
+  description: string | null;
+  tags: string[];
+  version: string | null;
+  /** Installing or loading it brings content that runs on the host. */
+  runs_code: boolean;
+  install_source: MarketplaceInstallSource | null;
+  /** Automation templates: integration ids they need connected. */
+  requires: string[];
+  /** MCP servers, Apps and templates: their catalog JSON, unchanged. */
+  manifest: Record<string, unknown> | null;
+}
+
+export interface MarketplaceCatalogError {
+  marketplace: string;
+  kind: MarketplaceCatalogKind | null;
+  /** Entry name or file; null when the whole marketplace failed. */
+  entry: string | null;
+  message: string;
+}
+
+export interface CombinedMarketplaceCatalog {
+  marketplaces: MarketplaceSource[];
+  entries: MarketplaceCatalogEntry[];
+  errors: MarketplaceCatalogError[];
+}
+
+export interface AddMarketplaceRequest {
+  name?: string;
+  source: string;
+  ref?: string | null;
+  repo_path?: string | null;
+  trusted?: boolean;
+  auto_load?: boolean | string[];
+  token_secret?: string | null;
+}
+
+export interface UpdateMarketplaceRequest {
+  trusted?: boolean;
+  auto_load?: boolean | string[];
+}
+
+export interface InstallMarketplaceEntryRequest {
+  kind: 'skill' | 'plugin' | 'app';
+  name: string;
+  force?: boolean;
+}
+
+export interface InstalledAppInfo {
+  name: string;
+  version: string;
+  description: string;
+  enabled: boolean;
+  source: string;
+  requested_ref: string | null;
+  resolved_ref: string | null;
+  repo_path: string | null;
+  installed_at: string;
+  install_path: string;
+}
+
+/** Exactly one of `skill`, `plugin` or `app` is set, matching `kind`. */
+export interface InstallMarketplaceEntryResponse {
+  kind: 'skill' | 'plugin' | 'app';
+  skill: InstalledSkillInfo | null;
+  plugin: InstalledPluginInfo | null;
+  app: InstalledAppInfo | null;
+}
+
 export interface PluginsRequest {
   load_user?: boolean;
   load_project?: boolean;
