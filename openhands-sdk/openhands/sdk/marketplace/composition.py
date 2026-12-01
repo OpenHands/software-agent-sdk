@@ -13,8 +13,6 @@ Moved from OpenHands Enterprise (``app_server/settings/marketplace_composition``
 so every host follows the same rule.
 """
 
-from __future__ import annotations
-
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -67,7 +65,9 @@ def duplicate_marketplace_names(
     For a personal write, ``reserved_names`` are the instance and org names the
     user cannot shadow. Returned in first-seen order.
     """
-    reserved = {name.strip() for name in reserved_names if name and name.strip()}
+    reserved: set[str] = {
+        name.strip() for name in reserved_names if name and name.strip()
+    }
     seen: set[str] = set()
     conflicts: list[str] = []
     for marketplace in marketplaces or []:
