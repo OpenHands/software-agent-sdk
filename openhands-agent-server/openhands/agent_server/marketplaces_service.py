@@ -11,8 +11,6 @@ Catalogs are fetched with :func:`openhands.sdk.marketplace.catalog.load_catalog`
 and kept in memory until the source is refreshed or changed.
 """
 
-from __future__ import annotations
-
 import os
 import threading
 from collections import Counter
@@ -20,6 +18,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Final
 
 from pydantic import BaseModel, Field
 
@@ -58,9 +57,15 @@ from openhands.sdk.utils.datetime import utc_now
 
 logger = get_logger(__name__)
 
-DEFAULT_MARKETPLACE_NAME = "openhands-extensions"
+DEFAULT_MARKETPLACE_NAME: Final[str] = "openhands-extensions"
 
-CATALOG_KINDS: tuple[CatalogKind, ...] = ("skill", "plugin", "mcp", "app", "automation")
+CATALOG_KINDS: Final[tuple[CatalogKind, ...]] = (
+    "skill",
+    "plugin",
+    "mcp",
+    "app",
+    "automation",
+)
 
 SecretLookup = Callable[[str], str | None]
 
@@ -118,10 +123,10 @@ class _CachedCatalog:
     refreshed_at: datetime
 
 
-_cache: dict[str, _CachedCatalog] = {}
+_cache: Final[dict[str, _CachedCatalog]] = {}
 # A source that could not be fetched is tried again after this long.
-FAILED_FETCH_RETRY = timedelta(minutes=1)
-_cache_lock = threading.Lock()
+FAILED_FETCH_RETRY: Final[timedelta] = timedelta(minutes=1)
+_cache_lock: Final = threading.Lock()
 
 
 def default_marketplace() -> MarketplaceRegistration | None:

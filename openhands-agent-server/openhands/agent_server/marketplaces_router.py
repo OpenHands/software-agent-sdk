@@ -6,14 +6,12 @@ stored in the agent-server settings. Entries that run code can be installed
 through this router only from a trusted source.
 """
 
-from __future__ import annotations
-
 import re
 from collections.abc import Callable
-from typing import Literal
+from typing import Final, Literal
 
 from fastapi import APIRouter, Depends, Request, Response, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from openhands.agent_server.canvas_extensions_router import (
     InstallCanvasExtensionRequest,
@@ -65,8 +63,10 @@ from openhands.sdk.marketplace import (
 
 marketplaces_router = APIRouter(prefix="/marketplaces", tags=["Marketplaces"])
 
-_CORRUPT_SETTINGS = "Settings file is corrupted or encrypted with a different key"
-MARKETPLACE_NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+_CORRUPT_SETTINGS: Final[str] = (
+    "Settings file is corrupted or encrypted with a different key"
+)
+MARKETPLACE_NAME_PATTERN: Final[str] = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
 
 
 class AddMarketplaceRequest(BaseModel):
@@ -161,15 +161,19 @@ def add_marketplace(
     lookup = _secret_lookup(secrets_store)
     if request.token_secret is not None and lookup(request.token_secret) is None:
         raise Unprocessable(f"Secret '{request.token_secret}' is not set")
-    stored = MarketplaceSourceSettings(
-        name=name,
-        source=request.source,
-        ref=request.ref,
-        repo_path=request.repo_path,
-        auto_load=request.auto_load,
-        trusted=request.trusted,
-        token_secret=request.token_secret,
-    )
+    try:
+        stored = MarketplaceSourceSettings(
+            name=name,
+            source=request.source,
+            ref=request.ref,
+            repo_path=request.repo_path,
+            auto_load=request.auto_load,
+            trusted=request.trusted,
+            token_secret=request.token_secret,
+        )
+    except ValidationError as error:
+        # repo_path must stay inside the repository (no absolute path, no "..").
+        raise Unprocessable(str(error.errors()[0]["msg"]))
 
     def apply(settings: PersistedSettings) -> PersistedSettings:
         taken = [source.name for source in list_sources(config, settings)]
