@@ -435,7 +435,7 @@ class RootSpan:
         if session_id or user_id or metadata or tags:
             # These trace/span helpers require an active span; briefly enter
             # the span context to apply conversation-level observability data.
-            with contextlib.suppress(Exception):
+            try:
                 with Laminar.use_span(
                     self.span,
                     # Don't mark the span ERROR if a helper raises.
@@ -452,6 +452,10 @@ class RootSpan:
                         Laminar.set_trace_metadata(cast(dict[str, Any], metadata))
                     if tags:
                         Laminar.set_span_tags(tags)
+            except Exception:
+                logger.debug(
+                    "Error applying observability root span context", exc_info=True
+                )
         self._ended = False
 
     def end(self) -> None:
