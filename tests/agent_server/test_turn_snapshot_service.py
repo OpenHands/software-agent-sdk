@@ -31,7 +31,10 @@ def on_term(*_):
 
 signal.signal(signal.SIGTERM, on_term)
 path = sys.argv[sys.argv.index("--socket") + 1]
-note(f"start argv={{sys.argv[1:]}} key={{os.environ.get('TURN_CAPTURE_API_KEY')}}")
+note(
+    f"start argv={{sys.argv[1:]}} exclude={{os.environ.get('TURN_CAPTURE_EXCLUDE')}}"
+    f" key={{os.environ.get('TURN_CAPTURE_API_KEY')}}"
+)
 if os.path.exists(path):
     os.unlink(path)
 server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -76,6 +79,8 @@ def sandbox(monkeypatch):
     monkeypatch.setenv("FAKE_DAEMON_LOG", str(root / "daemon.log"))
     monkeypatch.delenv(SOCKET_ENV, raising=False)
     monkeypatch.delenv(service_module.API_KEY_ENV, raising=False)
+    monkeypatch.delenv(service_module.EXCLUDE_ENV, raising=False)
+    monkeypatch.delenv("OH_PERSISTENCE_DIR", raising=False)
     monkeypatch.setattr(service_module.os, "geteuid", lambda: 0)
     yield SimpleNamespace(
         root=root,
@@ -110,7 +115,8 @@ async def test_daemon_starts_and_conversations_are_pointed_at_it(sandbox):
         assert os.environ[SOCKET_ENV] == sandbox.socket
         assert _ping(sandbox)["status"] == "ok"
         assert _log(sandbox) == [
-            f"start argv={['daemon', '--socket', sandbox.socket]} key=sk-test"
+            f"start argv={['daemon', '--socket', sandbox.socket]} exclude=None "
+            "key=sk-test"
         ]
     finally:
         await service.stop()
@@ -210,3 +216,88 @@ async def test_lifespan_runs_the_daemon_for_the_server_lifetime(sandbox):
             assert _ping(sandbox)["status"] == "ok"
     assert _log(sandbox)[-2:] == ["flush", "terminated"]
     assert SOCKET_ENV not in os.environ
+
+
+def _saas_config(**overrides) -> Config:
+    return Config(
+        conversations_path=Path("/workspace/conversations"),
+        bash_events_dir=Path("/workspace/bash_events"),
+        workspace_path=Path("/workspace/project"),
+        **overrides,
+    )
+
+
+def test_server_state_is_excluded_from_captures(sandbox, monkeypatch):
+    monkeypatch.setenv("OH_PERSISTENCE_DIR", "/workspace/.openhands")
+    service = TurnSnapshotService.from_config(
+        _saas_config(turn_snapshot_binary=sandbox.daemon)
+    )
+    assert service is not None
+    assert service.exclude_paths == [
+        "/workspace/conversations",
+        "/workspace/bash_events",
+        "/workspace/.openhands",
+    ]
+    assert not any("project" in p for p in service.exclude_paths)
+
+
+def test_relative_config_paths_are_excluded_as_absolute_paths(
+    sandbox, monkeypatch, tmp_path
+):
+    monkeypatch.chdir(tmp_path)
+    base = Path(os.path.realpath(tmp_path))
+    paths = service_module.server_state_paths(Config())
+    assert paths[:2] == [
+        str(base / "workspace/conversations"),
+        str(base / "workspace/bash_events"),
+    ]
+    assert str(base / "workspace/.openhands") in paths
+    assert all(os.path.isabs(p) for p in paths)
+
+
+def test_default_persistence_dir_is_excluded(sandbox, monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    assert str(home / ".openhands") in service_module.server_state_paths(_saas_config())
+
+
+def test_a_state_dir_that_contains_the_workspace_is_not_excluded(sandbox):
+    config = Config(
+        conversations_path=Path("/workspace"),
+        bash_events_dir=Path("/workspace/bash_events"),
+        workspace_path=Path("/workspace/project"),
+    )
+    paths = service_module.server_state_paths(config)
+    assert "/workspace" not in paths
+    assert "/workspace/bash_events" in paths
+
+
+def test_exclude_env_keeps_an_existing_value(sandbox, monkeypatch):
+    monkeypatch.setenv(service_module.EXCLUDE_ENV, "/data/cache*")
+    service = TurnSnapshotService(
+        binary=str(sandbox.daemon), exclude_paths=["/a", "/b"]
+    )
+    assert service._env()[service_module.EXCLUDE_ENV] == "/data/cache*:/a:/b"
+
+
+def test_exclude_env_is_left_alone_without_server_state(sandbox, monkeypatch):
+    service = TurnSnapshotService(binary=str(sandbox.daemon))
+    assert service_module.EXCLUDE_ENV not in service._env()
+    monkeypatch.setenv(service_module.EXCLUDE_ENV, "/x")
+    assert service._env()[service_module.EXCLUDE_ENV] == "/x"
+
+
+async def test_daemon_receives_the_exclude_list(sandbox, monkeypatch):
+    monkeypatch.setenv(service_module.EXCLUDE_ENV, "/keep")
+    service = TurnSnapshotService(
+        binary=str(sandbox.daemon),
+        socket_path=sandbox.socket,
+        exclude_paths=["/workspace/conversations", "/workspace/bash_events"],
+    )
+    assert await service.start()
+    await service.stop()
+    assert (
+        "exclude=/keep:/workspace/conversations:/workspace/bash_events key="
+        in (_log(sandbox)[0])
+    )

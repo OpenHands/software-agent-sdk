@@ -4,8 +4,10 @@ import asyncio
 import contextlib
 import os
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from openhands.agent_server.config import Config
+from openhands.agent_server.persistence import ServerStores
 from openhands.sdk.conversation.turn_snapshot import SOCKET_ENV, TurnSnapshotter
 from openhands.sdk.logger import get_logger
 
@@ -14,6 +16,28 @@ logger = get_logger(__name__)
 
 DEFAULT_SOCKET = "/var/openhands/turn-capture.sock"
 API_KEY_ENV = "TURN_CAPTURE_API_KEY"
+EXCLUDE_ENV = "TURN_CAPTURE_EXCLUDE"
+
+
+def server_state_paths(config: Config) -> list[str]:
+    """Absolute directories the server writes its own state to."""
+    stores = ServerStores.from_config(config)
+    workspace = Path(os.path.abspath(config.workspace_path))
+    paths: list[str] = []
+    for directory in (
+        config.conversations_path,
+        config.bash_events_dir,
+        stores.profile_dir,
+        stores.workspace_dir,
+    ):
+        absolute = Path(os.path.abspath(directory))
+        if workspace.is_relative_to(absolute):
+            logger.warning("Not excluding %s: it contains the workspace", absolute)
+            continue
+        for candidate in (absolute, absolute.resolve()):
+            if str(candidate) not in paths:
+                paths.append(str(candidate))
+    return paths
 
 
 @dataclass
@@ -21,6 +45,7 @@ class TurnSnapshotService:
     binary: str
     socket_path: str = DEFAULT_SOCKET
     api_key: str | None = field(default=None, repr=False)
+    exclude_paths: list[str] = field(default_factory=list)
     start_timeout: float = 10.0
     flush_timeout: float = 10.0
     restart_delay: float = 1.0
@@ -42,6 +67,7 @@ class TurnSnapshotService:
             binary=str(binary),
             socket_path=config.turn_snapshot_socket or DEFAULT_SOCKET,
             api_key=config.session_api_keys[0] if config.session_api_keys else None,
+            exclude_paths=server_state_paths(config),
         )
 
     @property
@@ -99,6 +125,10 @@ class TurnSnapshotService:
         env = dict(os.environ)
         if self.api_key and not env.get(API_KEY_ENV):
             env[API_KEY_ENV] = self.api_key
+        if self.exclude_paths:
+            env[EXCLUDE_ENV] = ":".join(
+                [*filter(None, [env.get(EXCLUDE_ENV)]), *self.exclude_paths]
+            )
         return env
 
     async def _launch(self) -> bool:

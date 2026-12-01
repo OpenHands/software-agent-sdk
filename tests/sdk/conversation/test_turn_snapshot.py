@@ -12,10 +12,15 @@ from typing import ClassVar
 import pytest
 
 from openhands.sdk.agent import Agent
+from openhands.sdk.conversation import turn_snapshot as turn_snapshot_module
 from openhands.sdk.conversation.exceptions import ConversationRunError
 from openhands.sdk.conversation.impl.local_conversation import LocalConversation
 from openhands.sdk.conversation.state import ConversationExecutionStatus
-from openhands.sdk.conversation.turn_snapshot import SOCKET_ENV, TurnSnapshotter
+from openhands.sdk.conversation.turn_snapshot import (
+    SOCKET_ENV,
+    TIMEOUT_ENV,
+    TurnSnapshotter,
+)
 from openhands.sdk.event import (
     ActionEvent,
     Event,
@@ -118,6 +123,13 @@ class FakeDaemon:
     def close(self):
         self.server.close()
         shutil.rmtree(self.dir, ignore_errors=True)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_daemon_health():
+    turn_snapshot_module._HEALTH.clear()
+    yield
+    turn_snapshot_module._HEALTH.clear()
 
 
 @pytest.fixture
@@ -319,7 +331,8 @@ def test_unchanged_reply_is_recorded_verbatim(tmp_path, daemon):
 
 
 def test_unreachable_daemon_records_error_and_agent_continues(tmp_path, monkeypatch):
-    monkeypatch.setenv(SOCKET_ENV, str(tmp_path / "missing.sock"))
+    short = Path(tempfile.mkdtemp(prefix="ts"))
+    monkeypatch.setenv(SOCKET_ENV, str(short / "missing.sock"))
     conversation = _conversation(tmp_path, _tool_call(), _reply("done"))
     try:
         conversation.send_message("first")
@@ -328,7 +341,7 @@ def test_unreachable_daemon_records_error_and_agent_continues(tmp_path, monkeypa
         snapshots = _snapshots(conversation, "message") + _snapshots(
             conversation, "idle"
         )
-        assert [s.capture["status"] for s in snapshots] == ["error", "error"]
+        assert [s.capture["status"] for s in snapshots] == ["error", "skipped"]
         assert any(isinstance(e, ObservationEvent) for e in _events(conversation))
         assert (
             conversation.state.execution_status == ConversationExecutionStatus.FINISHED
@@ -471,3 +484,207 @@ def test_snapshotter_helpers_speak_the_daemon_protocol():
         server.close()
     assert TurnSnapshotter(path, timeout=1).ping()["status"] == "error"
     shutil.rmtree(tmp, ignore_errors=True)
+
+
+class ScriptedDaemon:
+    """Answers per mode: ok, error, hang (never replies) or close (no reply)."""
+
+    def __init__(self, mode: str = "ok"):
+        self.dir = tempfile.mkdtemp(prefix="ts")
+        self.path = f"{self.dir}/d.sock"
+        self.mode = mode
+        self.ops: list[str] = []
+        self.release = threading.Event()
+        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.server.bind(self.path)
+        self.server.listen()
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while True:
+            try:
+                conn, _ = self.server.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+
+    def _handle(self, conn):
+        with conn:
+            buf = b""
+            while not buf.endswith(b"\n"):
+                chunk = conn.recv(65536)
+                if not chunk:
+                    return
+                buf += chunk
+            op = json.loads(buf)["op"]
+            self.ops.append(op)
+            if self.mode == "hang":
+                self.release.wait(10)
+                return
+            if self.mode == "close":
+                return
+            status = "error" if self.mode == "error" and op == "capture" else "ok"
+            reply = {"status": status, "capture_id": "c1"}
+            if status == "error":
+                reply["error"] = "disk full"
+            conn.sendall(json.dumps(reply).encode() + b"\n")
+
+    def close(self):
+        self.release.set()
+        self.server.close()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+@pytest.fixture
+def scripted(monkeypatch):
+    daemons: list[ScriptedDaemon] = []
+
+    def make(mode: str = "ok") -> ScriptedDaemon:
+        d = ScriptedDaemon(mode)
+        daemons.append(d)
+        return d
+
+    monkeypatch.setattr(turn_snapshot_module, "PING_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(turn_snapshot_module, "PROBE_INTERVAL_SECONDS", 0.5)
+    yield make
+    for d in daemons:
+        d.close()
+
+
+def _capture(snapshotter: TurnSnapshotter) -> dict:
+    return snapshotter.capture("conv", [], "", "idle")
+
+
+def test_daemon_closing_the_connection_is_an_empty_reply_error(scripted):
+    d = scripted("close")
+    reply = _capture(TurnSnapshotter(d.path, timeout=2))
+    assert reply == {"status": "error", "error": "ValueError: empty reply"}
+    assert TurnSnapshotter(d.path, timeout=2).ping()["error"].endswith("empty reply")
+
+
+def test_timeout_degrades_and_later_captures_skip_without_waiting(scripted):
+    d = scripted("hang")
+    snapshotter = TurnSnapshotter(d.path, timeout=0.3)
+    assert _capture(snapshotter)["status"] == "error"
+    began = time.monotonic()
+    replies = [_capture(snapshotter) for _ in range(20)]
+    assert time.monotonic() - began < 0.2
+    assert {r["status"] for r in replies} == {"skipped"}
+    assert replies[0]["error"].startswith("daemon unavailable since ")
+    assert "TimeoutError" in replies[0]["error"]
+    assert d.ops == ["capture"]
+
+
+def test_degraded_state_is_shared_by_every_snapshotter_of_the_daemon(scripted):
+    d = scripted("hang")
+    assert _capture(TurnSnapshotter(d.path, timeout=0.3))["status"] == "error"
+    assert _capture(TurnSnapshotter(d.path, timeout=0.3))["status"] == "skipped"
+
+
+def test_unreachable_socket_degrades():
+    snapshotter = TurnSnapshotter("/nonexistent-dir/gone.sock", timeout=1)
+    assert [_capture(snapshotter)["status"] for _ in range(2)] == ["error", "skipped"]
+
+
+def test_probe_that_fails_keeps_degraded_and_costs_at_most_the_ping_timeout(scripted):
+    d = scripted("hang")
+    snapshotter = TurnSnapshotter(d.path, timeout=0.3)
+    _capture(snapshotter)
+    time.sleep(0.6)
+    began = time.monotonic()
+    assert _capture(snapshotter)["status"] == "skipped"
+    assert 0.15 < time.monotonic() - began < 0.6
+    assert d.ops == ["capture", "ping"]
+    began = time.monotonic()
+    assert _capture(snapshotter)["status"] == "skipped"
+    assert time.monotonic() - began < 0.1
+    assert d.ops == ["capture", "ping"]
+
+
+def test_concurrent_captures_share_one_probe(scripted):
+    d = scripted("hang")
+    snapshotter = TurnSnapshotter(d.path, timeout=0.3)
+    _capture(snapshotter)
+    time.sleep(0.6)
+    results: list[dict] = []
+    threads = [
+        threading.Thread(target=lambda: results.append(_capture(snapshotter)))
+        for _ in range(8)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert [r["status"] for r in results] == ["skipped"] * 8
+    assert d.ops.count("ping") == 1
+
+
+def test_capture_resumes_once_the_daemon_answers_again(scripted):
+    d = scripted("hang")
+    snapshotter = TurnSnapshotter(d.path, timeout=0.3)
+    _capture(snapshotter)
+    assert _capture(snapshotter)["status"] == "skipped"
+    d.mode = "ok"
+    assert _capture(snapshotter)["status"] == "skipped"
+    time.sleep(0.6)
+    assert _capture(snapshotter) == {"status": "ok", "capture_id": "c1"}
+    assert _capture(snapshotter)["status"] == "ok"
+
+
+def test_a_daemon_that_answers_with_an_error_is_healthy(scripted):
+    d = scripted("error")
+    snapshotter = TurnSnapshotter(d.path, timeout=1)
+    replies = [_capture(snapshotter) for _ in range(3)]
+    assert [r["error"] for r in replies] == ["disk full"] * 3
+    assert d.ops == ["capture"] * 3
+
+
+def test_a_closed_connection_alone_does_not_degrade(scripted):
+    d = scripted("close")
+    snapshotter = TurnSnapshotter(d.path, timeout=1)
+    assert [_capture(snapshotter)["error"] for _ in range(3)] == [
+        "ValueError: empty reply"
+    ] * 3
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_tools_never_wait_more_than_a_ping_once_degraded_and_recover(
+    tmp_path, monkeypatch, scripted, mode
+):
+    d = scripted("hang")
+    monkeypatch.setenv(SOCKET_ENV, d.path)
+    monkeypatch.setenv(TIMEOUT_ENV, "3")
+    monkeypatch.setattr(turn_snapshot_module, "PROBE_INTERVAL_SECONDS", 0.0)
+    conversation = _conversation(
+        tmp_path,
+        _tool_call("c1"),
+        _reply("one"),
+        _tool_call("c2"),
+        _reply("two"),
+        _tool_call("c3"),
+        _reply("three"),
+        delete_on_close=False,
+    )
+    try:
+        conversation.send_message("first")
+        began = time.monotonic()
+        _run(conversation, mode)
+        assert time.monotonic() - began >= 3
+        assert _snapshots(conversation, "message")[0].capture["status"] == "error"
+
+        conversation.send_message("second")
+        began = time.monotonic()
+        _run(conversation, mode)
+        assert time.monotonic() - began < 1.5
+        degraded = _snapshots(conversation, "message")[1]
+        assert degraded.capture["status"] == "skipped"
+        assert "daemon unavailable since" in degraded.capture["error"]
+        assert any(isinstance(e, ObservationEvent) for e in _events(conversation)[-8:])
+
+        _wait_for_idle(conversation, 2)
+        d.mode = "ok"
+        conversation.send_message("third")
+        _run(conversation, mode)
+        assert _snapshots(conversation, "message")[2].capture["status"] == "ok"
+    finally:
+        conversation.close()
