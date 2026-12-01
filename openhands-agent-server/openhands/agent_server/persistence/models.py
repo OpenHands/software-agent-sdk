@@ -454,6 +454,8 @@ class PersistedSettings(BaseModel):
         ``experimental_features`` was added within v7 without a bump: it is
         additive and defaults to empty. An older server ignores it and drops
         it on its next save, so after a downgrade every feature is off again.
+        ``marketplaces`` was added the same way: an older server drops the
+        user's added marketplaces on its next save.
         """
         if not isinstance(data, dict):
             return cls.model_validate(data, context=context)

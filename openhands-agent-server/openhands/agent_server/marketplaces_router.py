@@ -28,13 +28,12 @@ from openhands.agent_server.dependencies import (
 )
 from openhands.agent_server.errors import error_responses
 from openhands.agent_server.marketplaces_service import (
-    MarketplaceCatalogResponse,
+    CombinedMarketplaceCatalog,
     MarketplaceSource,
     ScopedSource,
     SecretLookup,
     combined_catalog,
     describe,
-    find_source,
     forget,
     get_catalog,
     list_sources,
@@ -90,7 +89,10 @@ class AddMarketplaceRequest(BaseModel):
     )
     auto_load: bool | list[str] = Field(
         default=False,
-        description="Load plugins and skills at conversation start (trusted only)",
+        description=(
+            "Load plugins and skills at conversation start; takes effect while "
+            "the source is trusted and has no token"
+        ),
     )
     token_secret: str | None = Field(
         default=None,
@@ -202,7 +204,7 @@ def update_marketplace(
     """Mark a personal marketplace trusted or not, or change ``auto_load``."""
 
     def apply(settings: PersistedSettings) -> PersistedSettings:
-        _require_personal(list_sources(config, settings), name)
+        _require_personal(config, settings, name)
         settings.marketplaces = [
             source.model_copy(update=request.model_dump(exclude_none=True))
             if source.name == name
@@ -212,7 +214,8 @@ def update_marketplace(
         return settings
 
     settings = _update_settings(store, apply)
-    return describe(_require(list_sources(config, settings), name))
+    source = next(s for s in list_sources(config, settings) if s.name == name)
+    return describe(source)
 
 
 @marketplaces_router.delete(
@@ -233,7 +236,7 @@ def remove_marketplace(
     """Remove a personal marketplace. Installed items stay installed."""
 
     def apply(settings: PersistedSettings) -> PersistedSettings:
-        _require_personal(list_sources(config, settings), name)
+        _require_personal(config, settings, name)
         settings.marketplaces = [m for m in settings.marketplaces if m.name != name]
         return settings
 
@@ -261,7 +264,7 @@ def refresh_marketplace(
 
 @marketplaces_router.get(
     "/catalog",
-    response_model=MarketplaceCatalogResponse,
+    response_model=CombinedMarketplaceCatalog,
     responses=error_responses({NotFound: "No marketplace with this name"}),
 )
 def get_marketplace_catalog(
@@ -269,7 +272,7 @@ def get_marketplace_catalog(
     config: Config = Depends(get_config),
     settings_store: FileSettingsStore = Depends(get_settings_store),
     secrets_store: FileSecretsStore = Depends(get_secrets_store),
-) -> MarketplaceCatalogResponse:
+) -> CombinedMarketplaceCatalog:
     """Entries of one marketplace, or of all when ``marketplace`` is omitted.
 
     A marketplace that cannot be fetched contributes an error and no entries;
@@ -374,15 +377,18 @@ def _update_settings(
 
 
 def _require(sources: list[ScopedSource], name: str) -> ScopedSource:
-    source = find_source(sources, name)
+    source = next((s for s in sources if s.name == name), None)
     if source is None:
         raise NotFound(f"No marketplace named '{name}'")
     return source
 
 
-def _require_personal(sources: list[ScopedSource], name: str) -> None:
-    if _require(sources, name).scope != "personal":
-        raise Forbidden(f"Marketplace '{name}' is set by the instance")
+def _require_personal(config: Config, settings: PersistedSettings, name: str) -> None:
+    """A marketplace the user stored, even one an instance entry now hides."""
+    if any(m.name == name for m in settings.marketplaces):
+        return
+    _require(list_sources(config, settings), name)
+    raise Forbidden(f"Marketplace '{name}' is set by the instance")
 
 
 def _secret_lookup(store: FileSecretsStore) -> SecretLookup:

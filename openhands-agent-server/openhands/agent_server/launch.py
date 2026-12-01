@@ -8,7 +8,7 @@ conversation container to finalize.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from pydantic import TypeAdapter
@@ -49,6 +49,7 @@ from openhands.sdk.llm.meta_profile_store import (
     MetaProfileStore,
     default_meta_profile_dir,
 )
+from openhands.sdk.marketplace import MarketplaceRegistration
 from openhands.sdk.profiles.resolver import ProfileNotFound
 from openhands.sdk.secret import SecretSource
 from openhands.sdk.settings.model import (
@@ -70,7 +71,10 @@ _SECRETS_ADAPTER: TypeAdapter[dict[str, SecretSource]] = TypeAdapter(
 
 
 def server_launch_stores(
-    settings: PersistedSettings, stores: ServerStores, cipher: Cipher | None
+    settings: PersistedSettings,
+    stores: ServerStores,
+    cipher: Cipher | None,
+    registered_marketplaces: Sequence[MarketplaceRegistration] = (),
 ) -> LaunchStores:
     llm_store = stores.llm_profiles
     verification = getattr(settings.agent_settings, "verification", None)
@@ -84,7 +88,9 @@ def server_launch_stores(
         agent_profiles=stores.agent_profiles,
         meta_profiles=MetaProfileStore(base_dir=default_meta_profile_dir()),
         cipher=cipher,
-        registered_marketplaces=lambda: conversation_marketplaces(settings),
+        registered_marketplaces=lambda: conversation_marketplaces(
+            settings, registered_marketplaces
+        ),
     )
 
 

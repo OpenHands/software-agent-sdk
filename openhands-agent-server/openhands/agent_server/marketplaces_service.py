@@ -18,7 +18,7 @@ import threading
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from pydantic import BaseModel, Field
@@ -27,7 +27,11 @@ from openhands.agent_server.config import Config
 from openhands.agent_server.persistence import (
     PersistedSettings,
 )
-from openhands.sdk.extensions.fetch import SourceType, parse_extension_source
+from openhands.sdk.extensions.fetch import (
+    ExtensionFetchError,
+    SourceType,
+    parse_extension_source,
+)
 from openhands.sdk.logger import get_logger
 from openhands.sdk.marketplace import (
     MarketplaceRegistration,
@@ -84,7 +88,7 @@ class MarketplaceSource(BaseModel):
     error_count: int = 0
 
 
-class MarketplaceCatalogResponse(BaseModel):
+class CombinedMarketplaceCatalog(BaseModel):
     """Entries and errors of one or all marketplaces."""
 
     marketplaces: list[MarketplaceSource]
@@ -118,6 +122,8 @@ class _CachedCatalog:
 
 
 _cache: dict[str, _CachedCatalog] = {}
+# A source that could not be fetched is tried again after this long.
+FAILED_FETCH_RETRY = timedelta(minutes=1)
 _cache_lock = threading.Lock()
 
 
@@ -135,9 +141,12 @@ def default_marketplace() -> MarketplaceRegistration | None:
     )
 
 
-def instance_marketplaces(config: Config) -> list[MarketplaceRegistration]:
+def instance_marketplaces(
+    registered: Sequence[MarketplaceRegistration],
+) -> list[MarketplaceRegistration]:
+    """The default marketplace and the operator's ``OH_REGISTERED_MARKETPLACES``."""
     default = default_marketplace()
-    return [*([default] if default else []), *config.registered_marketplaces]
+    return [*([default] if default else []), *registered]
 
 
 def list_sources(config: Config, settings: PersistedSettings) -> list[ScopedSource]:
@@ -145,7 +154,9 @@ def list_sources(config: Config, settings: PersistedSettings) -> list[ScopedSour
     personal = {m.name: m for m in settings.marketplaces}
     sources: list[ScopedSource] = []
     for scoped in compose_marketplaces(
-        instance_marketplaces(config), None, list(personal.values())
+        instance_marketplaces(config.registered_marketplaces),
+        None,
+        list(personal.values()),
     ):
         stored = personal.get(scoped.name) if scoped.scope == "personal" else None
         sources.append(
@@ -159,10 +170,6 @@ def list_sources(config: Config, settings: PersistedSettings) -> list[ScopedSour
             )
         )
     return sources
-
-
-def find_source(sources: Sequence[ScopedSource], name: str) -> ScopedSource | None:
-    return next((source for source in sources if source.name == name), None)
 
 
 def describe(source: ScopedSource) -> MarketplaceSource:
@@ -198,13 +205,27 @@ def get_catalog(
     """The source's catalog, fetched on first use or when ``refresh`` is set."""
     with _cache_lock:
         cached = _cache.get(source.name)
-    if cached is not None and cached.fingerprint == source.fingerprint and not refresh:
+    if (
+        cached is not None
+        and cached.fingerprint == source.fingerprint
+        and not refresh
+        and not (
+            _fetch_failed(cached.catalog)
+            and utc_now() - cached.refreshed_at > FAILED_FETCH_RETRY
+        )
+    ):
         return cached.catalog
 
     catalog = _fetch(source, lookup)
     with _cache_lock:
         _cache[source.name] = _CachedCatalog(source.fingerprint, catalog, utc_now())
     return catalog
+
+
+def _fetch_failed(catalog: MarketplaceCatalog) -> bool:
+    return not catalog.entries and any(
+        error.kind is None and error.entry is None for error in catalog.errors
+    )
 
 
 def forget(name: str) -> None:
@@ -215,7 +236,7 @@ def forget(name: str) -> None:
 
 def combined_catalog(
     sources: Sequence[ScopedSource], lookup: SecretLookup
-) -> MarketplaceCatalogResponse:
+) -> CombinedMarketplaceCatalog:
     """Entries and errors of every source; one failing source spoils nothing."""
     entries: list[CatalogEntry] = []
     errors: list[CatalogError] = []
@@ -223,7 +244,7 @@ def combined_catalog(
         catalog = get_catalog(source, lookup)
         entries.extend(catalog.entries)
         errors.extend(catalog.errors)
-    return MarketplaceCatalogResponse(
+    return CombinedMarketplaceCatalog(
         marketplaces=[describe(source) for source in sources],
         entries=entries,
         errors=errors,
@@ -232,13 +253,16 @@ def combined_catalog(
 
 def conversation_marketplaces(
     settings: PersistedSettings,
+    registered: Sequence[MarketplaceRegistration],
 ) -> list[MarketplaceRegistration]:
     """The user's marketplaces a conversation auto-loads from.
 
-    Only trusted sources without a token: a fetch URL with a token would be
-    stored in the conversation's state. The instance default is not included,
-    because public skills already come from it.
+    Only personal sources the listing shows (an instance marketplace of the
+    same name wins), and only trusted ones without a token: a fetch URL with a
+    token would be stored in the conversation's state. Instance marketplaces
+    are not added here; public skills already come from the default one.
     """
+    stored = {m.name: m for m in settings.marketplaces}
     return [
         MarketplaceRegistration(
             name=m.name,
@@ -247,8 +271,13 @@ def conversation_marketplaces(
             repo_path=m.repo_path,
             auto_load=m.auto_load,
         )
-        for m in settings.marketplaces
-        if m.trusted and m.token_secret is None and m.auto_load
+        for scoped in compose_marketplaces(
+            instance_marketplaces(registered), None, settings.marketplaces
+        )
+        if scoped.scope == "personal"
+        and (m := stored[scoped.name]).trusted
+        and m.token_secret is None
+        and m.auto_load
     ]
 
 
@@ -287,9 +316,11 @@ def _fetch(source: ScopedSource, lookup: SecretLookup) -> MarketplaceCatalog:
 def _token_url(source: str, secret_name: str) -> str | None:
     try:
         kind, url = parse_extension_source(source)
-    except Exception:
+    except ExtensionFetchError:
         return None
     if kind == SourceType.LOCAL or not url.startswith("https://"):
+        return None
+    if "@" in url.split("/")[2]:  # the URL already carries credentials
         return None
     user = "x-access-token" if url.startswith("https://github.com/") else "oauth2"
     return url.replace("https://", f"https://{user}:${{{secret_name}}}@", 1)

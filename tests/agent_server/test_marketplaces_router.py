@@ -308,15 +308,87 @@ def test_conversations_load_trusted_auto_load_marketplaces_without_tokens():
         ]
     )
 
-    assert conversation_marketplaces(settings) == [
+    assert conversation_marketplaces(settings, []) == [
         MarketplaceRegistration(
             name="loaded", source="github:acme/loaded", auto_load=True
         )
     ]
+    # An instance marketplace of the same name hides the personal one.
+    hidden_by = [MarketplaceRegistration(name="loaded", source="github:ops/loaded")]
+    assert conversation_marketplaces(settings, hidden_by) == []
 
 
-def test_settings_without_marketplaces_still_load():
-    payload = PersistedSettings().model_dump(mode="json")
-    payload.pop("marketplaces")
+@pytest.mark.asyncio
+async def test_hidden_personal_marketplace_can_still_be_removed(server_stores):
+    server_stores.settings.update(
+        lambda s: s.model_copy(
+            update={
+                "marketplaces": [
+                    MarketplaceSourceSettings(name="acme", source="github:me/acme")
+                ]
+            }
+        )
+    )
+    app = FastAPI()
+    add_domain_error_handler(app)
+    app.dependency_overrides[get_settings_store] = lambda: server_stores.settings
+    app.dependency_overrides[get_secrets_store] = lambda: server_stores.secrets
+    app.dependency_overrides[get_config] = lambda: Config(
+        registered_marketplaces=[
+            MarketplaceRegistration(name="acme", source="github:ops/acme")
+        ]
+    )
+    app.include_router(marketplaces_router.marketplaces_router, prefix="/api")
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+        listed = (await c.get("/api/marketplaces")).json()
+        removed = await c.delete("/api/marketplaces/acme")
+        default = await c.delete("/api/marketplaces/openhands-extensions")
 
-    assert PersistedSettings.model_validate(payload).marketplaces == []
+    assert [(m["name"], m["scope"]) for m in listed] == [
+        ("openhands-extensions", "instance"),
+        ("acme", "instance"),
+    ]
+    assert removed.status_code == 204
+    assert default.status_code == 403
+    stored = server_stores.settings.load()
+    assert stored is not None and stored.marketplaces == []
+
+
+def test_failed_fetch_is_retried_after_a_minute(monkeypatch):
+    calls: list[str] = []
+
+    def failing_fetch(*, source, **_kwargs):
+        calls.append(source)
+        raise PluginFetchError("network down")
+
+    source = marketplaces_service.ScopedSource(
+        registration=MarketplaceRegistration(name="x", source="github:acme/x"),
+        scope="personal",
+        trusted=False,
+        token_secret=None,
+        is_default=False,
+    )
+    now = marketplaces_service.utc_now()
+    with patch(
+        "openhands.sdk.marketplace.catalog.fetch_plugin_with_resolution",
+        side_effect=failing_fetch,
+    ):
+        monkeypatch.setattr(marketplaces_service, "utc_now", lambda: now)
+        marketplaces_service.get_catalog(source, lambda _: None)
+        marketplaces_service.get_catalog(source, lambda _: None)
+        later = now + marketplaces_service.FAILED_FETCH_RETRY * 2
+        monkeypatch.setattr(marketplaces_service, "utc_now", lambda: later)
+        marketplaces_service.get_catalog(source, lambda _: None)
+
+    assert len(calls) == 2
+
+
+def test_token_is_not_added_to_a_url_with_credentials():
+    assert (
+        marketplaces_service._token_url("https://u:p@example.com/a/b.git", "T") is None
+    )
+    assert (
+        marketplaces_service._token_url("github:acme/x", "T")
+        == "https://x-access-token:${T}@github.com/acme/x.git"
+    )
