@@ -4443,7 +4443,10 @@ class TestConversationWebhookNotificationTasks:
         await conversation_service.__aexit__(None, None, None)
 
         assert len(healthy.delivered) == 1
-        assert "http://bad.test" in caplog.text
+        assert (
+            f"Failed to notify conversation webhook {failing.spec.base_url}: boom"
+            in caplog.text
+        )
 
 
 class TestACPActivityHeartbeatWiring:
