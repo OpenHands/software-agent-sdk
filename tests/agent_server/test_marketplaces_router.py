@@ -3,6 +3,7 @@
 import json
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
@@ -16,6 +17,7 @@ from openhands.agent_server.dependencies import (
     get_config,
     get_secrets_store,
     get_settings_store,
+    get_stores,
 )
 from openhands.agent_server.marketplaces_service import (
     FAILED_FETCH_RETRY,
@@ -29,6 +31,7 @@ from openhands.agent_server.persistence import (
     ServerStores,
 )
 from openhands.sdk.marketplace import MarketplaceRegistration
+from openhands.sdk.mcp.config import MCPServer
 from openhands.sdk.plugin import PluginFetchError
 
 
@@ -80,19 +83,46 @@ def default_marketplace(tmp_path: Path, monkeypatch) -> Path:
     return root
 
 
+@pytest.fixture(autouse=True)
+def installed(monkeypatch) -> dict[str, list[SimpleNamespace]]:
+    """Installed skills, plugins and Apps, kept in memory instead of on disk."""
+    records: dict[str, list[SimpleNamespace]] = {"skill": [], "plugin": [], "app": []}
+    for kind, endpoint, field in [
+        ("skill", "list_installed_skills_endpoint", "skills"),
+        ("plugin", "list_installed_plugins_endpoint", "plugins"),
+        ("app", "list_installed_canvas_extensions_endpoint", "canvas_extensions"),
+    ]:
+        monkeypatch.setattr(
+            marketplaces_router,
+            endpoint,
+            lambda kind=kind, field=field: SimpleNamespace(**{field: records[kind]}),
+        )
+    return records
+
+
+def _record(name: str, source: str, repo_path: str | None = None) -> SimpleNamespace:
+    return SimpleNamespace(name=name, source=source, repo_path=repo_path)
+
+
 @pytest.fixture
-def installs(monkeypatch) -> list[tuple[str, dict]]:
+def installs(monkeypatch, installed) -> list[tuple[str, dict]]:
     """Record installs instead of writing to ~/.openhands."""
     calls: list[tuple[str, dict]] = []
 
+    def add(kind: str, request) -> None:
+        calls.append((kind, request.model_dump()))
+        name = Path(request.repo_path or request.source).name
+        installed[kind] = [r for r in installed[kind] if r.name != name]
+        installed[kind].append(_record(name, request.source, request.repo_path))
+
     def fake(kind: str):
         def install(request, *_args):
-            calls.append((kind, request.model_dump()))
+            add(kind, request)
 
         return install
 
     async def fake_app(request, _http_request):
-        calls.append(("app", request.model_dump()))
+        add("app", request)
 
     monkeypatch.setattr(marketplaces_router, "install_skill_endpoint", fake("skill"))
     monkeypatch.setattr(marketplaces_router, "install_plugin_endpoint", fake("plugin"))
@@ -111,6 +141,7 @@ def make_client(
         add_domain_error_handler(app)
         app.dependency_overrides[get_settings_store] = lambda: server_stores.settings
         app.dependency_overrides[get_secrets_store] = lambda: server_stores.secrets
+        app.dependency_overrides[get_stores] = lambda: server_stores
         app.dependency_overrides[get_config] = lambda: Config(
             registered_marketplaces=registered or []
         )
@@ -561,3 +592,275 @@ def test_conversations_load_only_shown_trusted_token_free_auto_load(
     assert [m.name for m in result] == ([stored.name] if loaded else [])
     if loaded:
         assert result[0].source == stored.source
+
+
+# -- one repository, one marketplace -------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "status"),
+    [
+        ("github:acme/x", "github:acme/x", 409),
+        ("github:acme/x", "https://github.com/acme/x.git", 409),
+        ("github:acme/x", "https://GitHub.com/Acme/X/", 409),
+        ("github:acme/x", "git@github.com:acme/x.git", 409),
+        ("github:acme/x", "github:acme/y", 201),
+        ("github:acme/x", "https://gitlab.com/acme/x", 201),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_repository_is_added_once(
+    client, tmp_path, server_stores, first, second, status
+):
+    root = _repo(tmp_path / "x", "x")
+    with patch(FETCH, return_value=(root, "d" * 40)):
+        await client.post("/api/marketplaces", json={"source": first, "name": "one"})
+        response = await client.post(
+            "/api/marketplaces", json={"source": second, "name": "two"}
+        )
+
+    assert response.status_code == status
+    stored = server_stores.settings.load()
+    assert stored is not None
+    assert [m.name for m in stored.marketplaces] == (
+        ["one", "two"] if status == 201 else ["one"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("repo_path", "status"), [(None, 409), ("./", 409), ("skills", 201)]
+)
+@pytest.mark.asyncio
+async def test_the_default_repository_cannot_be_added_again(
+    client, default_marketplace, repo_path, status
+):
+    body = {"name": "again"} | ({"repo_path": repo_path} if repo_path else {})
+    response = await _add(client, default_marketplace, **body)
+
+    assert response.status_code == status
+
+
+@pytest.mark.parametrize(
+    ("left", "right", "same"),
+    [
+        (("github:a/b", None), ("https://github.com/a/b.git", ""), True),
+        (("github:a/b", "plugins/x"), ("github:a/b", "./plugins/x/"), True),
+        (("github:a/b", "plugins/x"), ("github:a/b", "plugins/y"), False),
+        (("https://user:pw@github.com/a/b", None), ("github:a/b", None), True),
+        (("/srv/repo/", None), ("/srv/repo", None), True),
+        (("/srv/repo", None), ("/srv/other", None), False),
+        (("/srv/repo", "plugins/x"), ("/srv/repo/plugins/x", None), True),
+    ],
+)
+def test_source_location(left, right, same):
+    assert (
+        marketplaces_service.source_location(*left)
+        == marketplaces_service.source_location(*right)
+    ) is same
+
+
+# -- install state --------------------------------------------------------------
+
+
+async def _states(client, marketplace: str) -> dict[str, tuple]:
+    response = await client.get(f"/api/marketplaces/catalog?marketplace={marketplace}")
+    return {
+        f"{e['kind']}:{e['name']}": (e["install_state"], e["installed_from"])
+        for e in response.json()["entries"]
+    }
+
+
+@pytest.mark.parametrize(
+    ("kind", "name", "record_source", "record_path", "expected"),
+    [
+        ("plugin", "acme-plugin", None, None, ("not_installed", None)),
+        ("plugin", "acme-plugin", "ROOT", "plugins/acme-plugin", ("installed", None)),
+        (
+            "plugin",
+            "acme-plugin",
+            "github:other/repo",
+            "plugins/acme-plugin",
+            ("other_source", "github:other/repo"),
+        ),
+        ("skill", "acme-skill", "ROOT", "skills/acme-skill", ("installed", None)),
+        (
+            "app",
+            "acme-app",
+            "github:other/apps",
+            None,
+            ("other_source", "github:other/apps"),
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_catalog_says_what_is_installed_from_where(
+    client, tmp_path, installed, kind, name, record_source, record_path, expected
+):
+    root = _repo(tmp_path / "acme", "acme")
+    await _add(client, root, name="acme")
+    if record_source is not None:
+        source = str(root) if record_source == "ROOT" else record_source
+        installed[kind].append(_record(name, source, record_path))
+
+    states = await _states(client, "acme")
+
+    assert states[f"{kind}:{name}"] == expected
+
+
+@pytest.mark.asyncio
+async def test_public_skills_count_as_installed_and_templates_have_no_state(
+    client, default_marketplace
+):
+    _write(
+        default_marketplace / "automations" / "catalog" / "nightly" / "manifest.json",
+        {"id": "nightly", "name": "Nightly"},
+    )
+
+    states = await _states(client, DEFAULT)
+
+    assert states["skill:default-skill"] == ("installed", None)
+    assert states["automation:nightly"] == (None, None)
+
+
+@pytest.mark.asyncio
+async def test_installing_flips_the_catalog_state(client, tmp_path, installs):
+    root = _repo(tmp_path / "acme", "acme")
+    await _add(client, root, name="acme", trusted=True)
+    before = await _states(client, "acme")
+
+    await client.post(
+        "/api/marketplaces/acme/install",
+        json={"kind": "plugin", "name": "acme-plugin"},
+    )
+
+    assert before["plugin:acme-plugin"][0] == "not_installed"
+    assert (await _states(client, "acme"))["plugin:acme-plugin"][0] == "installed"
+
+
+# -- MCP servers ------------------------------------------------------------------
+
+HTTP = {"kind": "shttp", "url": "https://mcp.acme.test/v1"}
+SSE = {"kind": "sse", "url": "https://mcp.acme.test/v1"}
+STDIO = {"kind": "stdio", "command": "npx", "args": ["-y", "@acme/mcp"]}
+HTTP_SERVER = {"url": HTTP["url"]}
+STDIO_SERVER = {"command": "npx", "args": STDIO["args"]}
+
+
+def _mcp_repo(root: Path, transport: dict | None) -> Path:
+    _repo(root, "acme")
+    options = (
+        []
+        if transport is None
+        else [{"provider": "mcp", "transport": transport, "auth": {"strategy": "none"}}]
+    )
+    _write(
+        root / "integrations" / "catalog" / "acme-mcp.json",
+        {"id": "acme-mcp", "name": "Acme", "connectionOptions": options},
+    )
+    return root
+
+
+@pytest.mark.parametrize(
+    ("transport", "server", "state"),
+    [
+        (HTTP, {"url": "https://mcp.acme.test/v1/"}, "installed"),
+        ({**HTTP, "url": HTTP["url"] + "/"}, HTTP_SERVER, "installed"),
+        (HTTP, {"url": HTTP["url"], "transport": "sse"}, "not_installed"),
+        (SSE, {"url": HTTP["url"], "transport": "sse"}, "installed"),
+        (HTTP, {"url": "https://mcp.other.test/v1"}, "not_installed"),
+        (
+            STDIO,
+            {"command": "npx", "args": [*STDIO["args"], "--repo", "/r"]},
+            "installed",
+        ),
+        (STDIO, {"command": "npx", "args": ["-y"]}, "not_installed"),
+        (STDIO, {"command": "uvx", "args": STDIO["args"]}, "not_installed"),
+        (None, HTTP_SERVER, "not_installed"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_mcp_state_matches_what_the_server_runs(
+    client, tmp_path, server_stores, transport, server, state
+):
+    await _add(client, _mcp_repo(tmp_path / "acme", transport), name="acme")
+
+    def configure(settings: PersistedSettings) -> PersistedSettings:
+        settings.agent_settings.mcp_config = {"renamed": MCPServer(**server)}
+        return settings
+
+    server_stores.settings.update(configure)
+
+    states = await _states(client, "acme")
+
+    assert states["mcp:acme-mcp"] == (state, None)
+
+
+@pytest.mark.parametrize(
+    ("transport", "trusted", "body", "status"),
+    [
+        (HTTP, False, {"settings_key": "acme", "mcp_server": HTTP_SERVER}, 200),
+        (STDIO, True, {"settings_key": "acme", "mcp_server": STDIO_SERVER}, 200),
+        # A local server runs code on this machine.
+        (STDIO, False, {"settings_key": "acme", "mcp_server": STDIO_SERVER}, 403),
+        (HTTP, True, {"settings_key": "acme"}, 422),
+        (HTTP, True, {"mcp_server": HTTP_SERVER}, 422),
+    ],
+)
+@pytest.mark.asyncio
+async def test_mcp_servers_install_through_the_marketplace(
+    client, tmp_path, server_stores, transport, trusted, body, status
+):
+    root = _mcp_repo(tmp_path / "acme", transport)
+    await _add(client, root, name="acme", trusted=trusted)
+
+    response = await client.post(
+        "/api/marketplaces/acme/install",
+        json={"kind": "mcp", "name": "acme-mcp", **body},
+    )
+
+    assert response.status_code == status
+    stored = server_stores.settings.load()
+    config = stored.agent_settings.mcp_config if stored else {}
+    assert list(config) == (["acme"] if status == 200 else [])
+    if status == 200:
+        assert (await _states(client, "acme"))["mcp:acme-mcp"][0] == "installed"
+
+
+@pytest.mark.asyncio
+async def test_an_mcp_key_is_not_overwritten(client, tmp_path):
+    await _add(client, _mcp_repo(tmp_path / "acme", HTTP), name="acme")
+    body = {
+        "kind": "mcp",
+        "name": "acme-mcp",
+        "settings_key": "acme",
+        "mcp_server": HTTP_SERVER,
+    }
+
+    first = await client.post("/api/marketplaces/acme/install", json=body)
+    second = await client.post("/api/marketplaces/acme/install", json=body)
+
+    assert (first.status_code, second.status_code) == (200, 409)
+
+
+@pytest.mark.asyncio
+async def test_mcp_servers_install_from_a_marketplace_with_a_token(
+    client, tmp_path, server_stores
+):
+    root = _mcp_repo(tmp_path / "private", HTTP)
+    server_stores.secrets.set_secret("ACME_TOKEN", TOKEN)
+    with patch(FETCH, return_value=(root, "e" * 40)):
+        await client.post(
+            "/api/marketplaces",
+            json={"source": "github:acme/private", "token_secret": "ACME_TOKEN"},
+        )
+        response = await client.post(
+            "/api/marketplaces/private/install",
+            json={
+                "kind": "mcp",
+                "name": "acme-mcp",
+                "settings_key": "acme",
+                "mcp_server": HTTP_SERVER,
+            },
+        )
+
+    assert response.status_code == 200

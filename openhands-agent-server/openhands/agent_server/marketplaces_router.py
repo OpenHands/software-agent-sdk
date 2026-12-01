@@ -17,16 +17,20 @@ from openhands.agent_server.canvas_extensions_router import (
     InstallCanvasExtensionRequest,
     InstalledCanvasExtensionResponse,
     install_canvas_extension_endpoint,
+    list_installed_canvas_extensions_endpoint,
 )
 from openhands.agent_server.config import Config
 from openhands.agent_server.dependencies import (
     get_config,
     get_secrets_store,
     get_settings_store,
+    get_stores,
 )
 from openhands.agent_server.errors import error_responses
 from openhands.agent_server.marketplaces_service import (
     CombinedMarketplaceCatalog,
+    InstalledItem,
+    Installs,
     MarketplaceSource,
     ScopedSource,
     SecretLookup,
@@ -35,6 +39,7 @@ from openhands.agent_server.marketplaces_service import (
     forget,
     get_catalog,
     list_sources,
+    source_location,
 )
 from openhands.agent_server.persistence import (
     SECRET_NAME_PATTERN,
@@ -42,23 +47,28 @@ from openhands.agent_server.persistence import (
     FileSettingsStore,
     MarketplaceSourceSettings,
     PersistedSettings,
+    ServerStores,
     run_store,
 )
 from openhands.agent_server.plugins_router import (
     InstalledPluginResponse,
     InstallPluginRequest,
     install_plugin_endpoint,
+    list_installed_plugins_endpoint,
 )
+from openhands.agent_server.settings_router import create_mcp_server
 from openhands.agent_server.skills_router import (
     InstalledSkillResponse,
     InstallSkillRequest,
     install_skill_endpoint,
+    list_installed_skills_endpoint,
 )
 from openhands.sdk.errors import Conflict, Forbidden, NotFound, Unprocessable
 from openhands.sdk.marketplace import (
     derive_marketplace_name,
     duplicate_marketplace_names,
 )
+from openhands.sdk.mcp.config import MCPServer
 
 
 marketplaces_router = APIRouter(prefix="/marketplaces", tags=["Marketplaces"])
@@ -109,22 +119,39 @@ class UpdateMarketplaceRequest(BaseModel):
 
 
 class InstallMarketplaceEntryRequest(BaseModel):
-    """A catalog entry to install from a marketplace."""
+    """A catalog entry to install from a marketplace.
 
-    kind: Literal["skill", "plugin", "app"] = Field(
-        description="Kinds installed by the agent-server itself"
-    )
+    Automation templates are set up through the automation service instead.
+    """
+
+    kind: Literal["skill", "plugin", "app", "mcp"]
     name: str = Field(min_length=1)
-    force: bool = Field(default=False, description="Replace an existing install")
+    force: bool = Field(
+        default=False,
+        description="Replace a skill, plugin or App installed under the same name",
+    )
+    settings_key: str | None = Field(
+        default=None,
+        min_length=1,
+        description="MCP only: the key to store the server under in mcp_config",
+    )
+    mcp_server: MCPServer | None = Field(
+        default=None,
+        description=(
+            "MCP only: the server the client configured from the entry's "
+            "connection options, with credentials and OAuth state"
+        ),
+    )
 
 
 class InstallMarketplaceEntryResponse(BaseModel):
-    """The installed item; exactly one of the kind fields is set."""
+    """The installed item; the field of its kind is set."""
 
-    kind: Literal["skill", "plugin", "app"]
+    kind: Literal["skill", "plugin", "app", "mcp"]
     skill: InstalledSkillResponse | None = None
     plugin: InstalledPluginResponse | None = None
     app: InstalledCanvasExtensionResponse | None = None
+    settings_key: str | None = None
 
 
 @marketplaces_router.get("", response_model=list[MarketplaceSource])
@@ -143,7 +170,7 @@ async def list_marketplaces(
     status_code=status.HTTP_201_CREATED,
     responses=error_responses(
         {
-            Conflict: "A marketplace with this name already exists",
+            Conflict: "A marketplace with this name or repository exists",
             Unprocessable: "The token secret is not set",
         }
     ),
@@ -175,10 +202,17 @@ def add_marketplace(
         # repo_path must stay inside the repository (no absolute path, no "..").
         raise Unprocessable(str(error.errors()[0]["msg"]))
 
+    location = source_location(stored.source, stored.repo_path)
+
     def apply(settings: PersistedSettings) -> PersistedSettings:
-        taken = [source.name for source in list_sources(config, settings)]
+        sources = list_sources(config, settings)
+        taken = [source.name for source in sources]
         if duplicate_marketplace_names([stored], reserved_names=taken):
             raise Conflict(f"A marketplace named '{name}' already exists")
+        for source in sources:
+            r = source.registration
+            if source_location(r.source, r.repo_path) == location:
+                raise Conflict(f"Marketplace '{r.name}' already lists this repository")
         settings.marketplaces = [*settings.marketplaces, stored]
         return settings
 
@@ -282,10 +316,11 @@ def get_marketplace_catalog(
     A marketplace that cannot be fetched contributes an error and no entries;
     the others are still returned.
     """
-    sources = list_sources(config, _load_settings(settings_store))
+    settings = _load_settings(settings_store)
+    sources = list_sources(config, settings)
     if marketplace is not None:
         sources = [_require(sources, marketplace)]
-    return combined_catalog(sources, _secret_lookup(secrets_store))
+    return combined_catalog(sources, _secret_lookup(secrets_store), _installs(settings))
 
 
 @marketplaces_router.post(
@@ -295,7 +330,10 @@ def get_marketplace_catalog(
         {
             NotFound: "No marketplace or entry with this name",
             Forbidden: "The entry runs code and the marketplace is not trusted",
-            Unprocessable: "Installing from a marketplace with a token",
+            Unprocessable: (
+                "Installing files from a marketplace with a token, or an MCP "
+                "server without its configuration"
+            ),
             Conflict: "Already installed (use force=true)",
         }
     ),
@@ -307,15 +345,21 @@ async def install_marketplace_entry(
     config: Config = Depends(get_config),
     settings_store: FileSettingsStore = Depends(get_settings_store),
     secrets_store: FileSecretsStore = Depends(get_secrets_store),
+    stores: ServerStores = Depends(get_stores),
 ) -> InstallMarketplaceEntryResponse:
-    """Install a skill, plugin or App listed by a marketplace.
+    """Install any entry a marketplace lists, behind the same trust check.
 
-    MCP servers and automation templates are configured by the client, which
-    reads their catalog entries.
+    Skills, plugins and Apps are installed from the entry's coordinates. An
+    MCP server is stored as the client configured it from the entry, since
+    credentials and OAuth are entered in the client.
     """
     settings = await run_store(_load_settings, settings_store)
     source = _require(list_sources(config, settings), name)
-    if source.token_secret is not None:
+    if request.kind == "mcp":
+        if request.settings_key is None or request.mcp_server is None:
+            raise Unprocessable("An MCP server needs settings_key and mcp_server")
+    elif source.token_secret is not None:
+        # Install records keep the source URL, which would need the token.
         raise Unprocessable(
             "Installing from a marketplace that needs a token is not supported yet"
         )
@@ -328,13 +372,22 @@ async def install_marketplace_entry(
         ),
         None,
     )
-    if entry is None or entry.install_source is None:
+    if entry is None or (request.kind != "mcp" and entry.install_source is None):
         raise NotFound(f"No {request.kind} '{request.name}' in marketplace '{name}'")
     if entry.runs_code and not source.trusted:
         raise Forbidden(
             f"'{entry.name}' runs code; trust marketplace '{name}' to install it"
         )
 
+    if request.kind == "mcp":
+        assert request.settings_key is not None and request.mcp_server is not None
+        await create_mcp_server(
+            http_request, request.settings_key, request.mcp_server, config, stores
+        )
+        return InstallMarketplaceEntryResponse(
+            kind="mcp", settings_key=request.settings_key
+        )
+    assert entry.install_source is not None
     coordinates = entry.install_source.model_dump()
     if request.kind == "skill":
         skill = await run_store(
@@ -353,6 +406,20 @@ async def install_marketplace_entry(
         http_request,
     )
     return InstallMarketplaceEntryResponse(kind="app", app=app)
+
+
+def _installs(settings: PersistedSettings) -> Installs:
+    """What is installed, read the way the per-kind pages read it."""
+
+    def items(records) -> list[InstalledItem]:
+        return [InstalledItem(r.name, r.source, r.repo_path) for r in records]
+
+    return Installs(
+        skills=items(list_installed_skills_endpoint().skills),
+        plugins=items(list_installed_plugins_endpoint().plugins),
+        apps=items(list_installed_canvas_extensions_endpoint().canvas_extensions),
+        mcp_servers=settings.agent_settings.mcp_config,
+    )
 
 
 def _load_settings(store: FileSettingsStore) -> PersistedSettings:

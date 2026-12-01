@@ -362,6 +362,26 @@ describe('Auxiliary API clients', () => {
         })
       );
     });
+
+    it('installEntry sends an MCP server with its settings key', async () => {
+      const installed = { kind: 'mcp', skill: null, plugin: null, app: null, settings_key: 'acme' };
+      global.fetch = vi.fn().mockResolvedValue(jsonResponse(installed)) as typeof fetch;
+      const request = {
+        kind: 'mcp' as const,
+        name: 'acme',
+        settings_key: 'acme',
+        mcp_server: { url: 'https://mcp.acme.test' },
+      };
+
+      const client = new MarketplacesClient({ host: 'http://example.com' });
+      const result = await client.installEntry('acme', request);
+
+      expect(result.settings_key).toBe('acme');
+      expect(global.fetch).toHaveBeenCalledWith(
+        'http://example.com/api/marketplaces/acme/install',
+        expect.objectContaining({ method: 'POST', body: JSON.stringify(request) })
+      );
+    });
   });
 
   describe('AgentProfilesClient', () => {

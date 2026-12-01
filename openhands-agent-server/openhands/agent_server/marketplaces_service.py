@@ -14,11 +14,12 @@ and kept in memory until the source is refreshed or changed.
 import os
 import threading
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Final
+from typing import Any, Final, Literal
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field
 
@@ -45,6 +46,7 @@ from openhands.sdk.marketplace.catalog import (
     MarketplaceCatalog,
     load_catalog,
 )
+from openhands.sdk.mcp.config import MCPServer
 from openhands.sdk.plugin.strict_fetch import expand_plugin_source
 from openhands.sdk.skills.skill import (
     PUBLIC_SKILLS_PATH_ENV,
@@ -94,12 +96,51 @@ class MarketplaceSource(BaseModel):
     error_count: int = 0
 
 
+InstallState = Literal["installed", "other_source", "not_installed"]
+
+
+class MarketplaceCatalogEntry(CatalogEntry):
+    """A catalog entry and what this server has installed under its name."""
+
+    install_state: InstallState | None = Field(
+        default=None,
+        description=(
+            "'other_source' when something of the same kind and name was "
+            "installed from another repository. None for automation templates, "
+            "which the automation service sets up."
+        ),
+    )
+    installed_from: str | None = Field(
+        default=None,
+        description="Source of the installed copy when it is 'other_source'",
+    )
+
+
 class CombinedMarketplaceCatalog(BaseModel):
     """Entries and errors of one or all marketplaces."""
 
     marketplaces: list[MarketplaceSource]
-    entries: list[CatalogEntry]
+    entries: list[MarketplaceCatalogEntry]
     errors: list[CatalogError]
+
+
+@dataclass(frozen=True, slots=True)
+class InstalledItem:
+    """A skill, plugin or App installed on this server, and where it came from."""
+
+    name: str
+    source: str
+    repo_path: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class Installs:
+    """What this server has installed, read once per catalog request."""
+
+    skills: Sequence[InstalledItem]
+    plugins: Sequence[InstalledItem]
+    apps: Sequence[InstalledItem]
+    mcp_servers: Mapping[str, MCPServer]
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,14 +278,14 @@ def forget(name: str) -> None:
 
 
 def combined_catalog(
-    sources: Sequence[ScopedSource], lookup: SecretLookup
+    sources: Sequence[ScopedSource], lookup: SecretLookup, installs: Installs
 ) -> CombinedMarketplaceCatalog:
     """Entries and errors of every source; one failing source spoils nothing."""
-    entries: list[CatalogEntry] = []
+    entries: list[MarketplaceCatalogEntry] = []
     errors: list[CatalogError] = []
     for source in sources:
         catalog = get_catalog(source, lookup)
-        entries.extend(catalog.entries)
+        entries.extend(with_install_state(e, installs) for e in catalog.entries)
         errors.extend(catalog.errors)
     return CombinedMarketplaceCatalog(
         marketplaces=[describe(source) for source in sources],
@@ -331,4 +372,121 @@ def _token_url(source: str, secret_name: str) -> str | None:
 def _error_catalog(name: str, message: str) -> MarketplaceCatalog:
     return MarketplaceCatalog(
         marketplace=name, errors=[CatalogError(marketplace=name, message=message)]
+    )
+
+
+def with_install_state(
+    entry: CatalogEntry, installs: Installs
+) -> MarketplaceCatalogEntry:
+    """The entry with whether it, or something of the same name, is installed."""
+    state, installed_from = _install_state(entry, installs)
+    return MarketplaceCatalogEntry.model_validate(
+        {**entry.model_dump(), "install_state": state, "installed_from": installed_from}
+    )
+
+
+def _install_state(
+    entry: CatalogEntry, installs: Installs
+) -> tuple[InstallState | None, str | None]:
+    if entry.kind == "automation":
+        return None, None
+    if entry.kind == "mcp":
+        found = _mcp_installed(entry.manifest, installs.mcp_servers.values())
+        return ("installed" if found else "not_installed"), None
+    if entry.kind == "skill" and entry.marketplace == DEFAULT_MARKETPLACE_NAME:
+        # Public skills are loaded into every conversation already.
+        return "installed", None
+    items = {"skill": installs.skills, "plugin": installs.plugins}.get(
+        entry.kind, installs.apps
+    )
+    item = next((i for i in items if i.name == entry.name), None)
+    if item is None:
+        return "not_installed", None
+    origin = entry.install_source
+    if origin is not None and source_location(
+        item.source, item.repo_path
+    ) == source_location(origin.source, origin.repo_path):
+        return "installed", None
+    return "other_source", item.source
+
+
+def source_location(source: str, repo_path: str | None) -> tuple[str, str]:
+    """A repository and folder, spelled the same however the source was written.
+
+    ``github:owner/repo``, ``https://github.com/owner/repo.git`` and
+    ``git@github.com:owner/repo`` are the same repository.
+    """
+    text = source.strip()
+    if text.startswith("github:"):
+        location = "github.com/" + text.removeprefix("github:")
+    elif "://" in text:
+        parts = urlsplit(text)
+        location = (parts.hostname or "") + parts.path
+    elif text.startswith("git@"):
+        host, _, path = text.removeprefix("git@").partition(":")
+        location = f"{host}/{path}"
+    else:
+        # A local folder: the repository and the folder inside it are one path.
+        folder = Path(text).expanduser() / _folder(repo_path)
+        return str(folder.resolve()), ""
+    return location.rstrip("/").removesuffix(".git").lower(), _folder(repo_path)
+
+
+def _folder(repo_path: str | None) -> str:
+    return (repo_path or "").strip().removeprefix("./").strip("/")
+
+
+def _mcp_installed(
+    manifest: dict[str, Any] | None, servers: Iterable[MCPServer]
+) -> bool:
+    """Whether a configured server runs one of the entry's MCP transports.
+
+    Matches the way Canvas's MCP page does: hosted servers by URL, local ones
+    by command and leading arguments, never by the settings key.
+    """
+    options = (manifest or {}).get("connectionOptions")
+    transports = [
+        option["transport"]
+        for option in (options if isinstance(options, list) else [])
+        if isinstance(option, dict)
+        and option.get("provider") == "mcp"
+        and isinstance(option.get("transport"), dict)
+    ]
+    servers = list(servers)
+    return any(
+        _runs(transport, server) for transport in transports for server in servers
+    )
+
+
+def _runs(transport: dict[str, Any], server: MCPServer) -> bool:
+    kind = transport.get("kind")
+    if kind in ("shttp", "sse"):
+        server_kind = "sse" if server.transport == "sse" else "shttp"
+        return (
+            server.command is None
+            and server.url is not None
+            and server_kind == kind
+            and _urls_match(server.url, transport.get("url"))
+        )
+    if kind == "stdio":
+        args = transport.get("args")
+        args = args if isinstance(args, list) else []
+        return (
+            server.command is not None
+            and server.command == transport.get("command")
+            and (server.args or [])[: len(args)] == args
+        )
+    return False
+
+
+def _urls_match(left: str, right: object) -> bool:
+    if not isinstance(right, str) or not left or not right:
+        return False
+    a, b = urlsplit(left), urlsplit(right)
+    if not (a.scheme and a.netloc and b.scheme and b.netloc):
+        return left.rstrip("/") == right.rstrip("/")
+    return (a.scheme, a.netloc, a.path.rstrip("/")) == (
+        b.scheme,
+        b.netloc,
+        b.path.rstrip("/"),
     )

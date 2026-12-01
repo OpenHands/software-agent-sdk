@@ -4,6 +4,7 @@
 
 import type { HookConfig } from '../hooks';
 import type { LLM } from '../types/base';
+import type { MCPServer as McpSettingsServer } from './mcp-settings';
 
 export interface AliveStatus {
   status: string;
@@ -274,7 +275,17 @@ export interface MarketplaceCatalogEntry {
   requires: string[];
   /** MCP servers, Apps and templates: their catalog JSON, unchanged. */
   manifest: Record<string, unknown> | null;
+  /**
+   * Whether it is installed on this server. `other_source`: something of the
+   * same kind and name was installed from another repository. `null` for
+   * automation templates, which the automation service sets up.
+   */
+  install_state: MarketplaceInstallState | null;
+  /** Source of the installed copy when `install_state` is `other_source`. */
+  installed_from: string | null;
 }
+
+export type MarketplaceInstallState = 'installed' | 'other_source' | 'not_installed';
 
 export interface MarketplaceCatalogError {
   marketplace: string;
@@ -305,10 +316,18 @@ export interface UpdateMarketplaceRequest {
   auto_load?: boolean | string[];
 }
 
+/** Automation templates are set up through the automation service instead. */
+export type MarketplaceInstallKind = 'skill' | 'plugin' | 'app' | 'mcp';
+
 export interface InstallMarketplaceEntryRequest {
-  kind: 'skill' | 'plugin' | 'app';
+  kind: MarketplaceInstallKind;
   name: string;
+  /** Replace a skill, plugin or App installed under the same name. */
   force?: boolean;
+  /** MCP only: the key to store the server under. */
+  settings_key?: string;
+  /** MCP only: the server configured from the entry's connection options. */
+  mcp_server?: McpSettingsServer;
 }
 
 export interface InstalledAppInfo {
@@ -324,12 +343,13 @@ export interface InstalledAppInfo {
   install_path: string;
 }
 
-/** Exactly one of `skill`, `plugin` or `app` is set, matching `kind`. */
+/** The field matching `kind` is set: `settings_key` for an MCP server. */
 export interface InstallMarketplaceEntryResponse {
-  kind: 'skill' | 'plugin' | 'app';
+  kind: MarketplaceInstallKind;
   skill: InstalledSkillInfo | null;
   plugin: InstalledPluginInfo | null;
   app: InstalledAppInfo | null;
+  settings_key: string | null;
 }
 
 export interface PluginsRequest {
