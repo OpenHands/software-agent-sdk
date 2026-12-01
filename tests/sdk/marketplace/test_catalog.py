@@ -171,6 +171,28 @@ def test_load_catalog_installs_git_entries_from_the_registration(
     )
 
 
+def test_plugin_at_the_repository_root_installs_from_the_root(tmp_path: Path) -> None:
+    root = tmp_path / "clone"
+    _write(
+        root / ".claude-plugin" / "marketplace.json",
+        {
+            "name": "solo",
+            "owner": {"name": "Solo"},
+            "plugins": [{"name": "solo", "source": "./"}],
+        },
+    )
+    _write(root / "hooks" / "hooks.json", {})
+    registration = MarketplaceRegistration(name="solo", source="github:me/solo")
+    with patch(
+        "openhands.sdk.marketplace.catalog.fetch_plugin_with_resolution",
+        return_value=(root, "c" * 40),
+    ):
+        (entry,) = load_catalog(registration).entries
+
+    assert (entry.kind, entry.runs_code) == ("plugin", True)
+    assert entry.install_source == CatalogInstallSource(source="github:me/solo")
+
+
 def test_manifest_plugin_entry_with_hooks_outside_plugins_runs_code(
     tmp_path: Path,
 ) -> None:

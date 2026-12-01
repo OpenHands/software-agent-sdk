@@ -429,8 +429,10 @@ def _is_skills_subpath(repo_path: str | None) -> bool:
     return (repo_path or "").startswith("skills/")
 
 
-def _join(base: str | None, relative: str) -> str:
-    return str(PurePosixPath(base, relative)) if base else relative
+def _join(base: str | None, relative: str) -> str | None:
+    """``repo_path`` of an entry; None when it is the repository root itself."""
+    joined = str(PurePosixPath(base or ".", relative))
+    return None if joined == "." else joined
 
 
 def _text(value: object) -> str | None:
