@@ -40,6 +40,7 @@ from openhands.agent_server.marketplaces_service import (
     get_catalog,
     list_sources,
     source_location,
+    source_locations,
 )
 from openhands.agent_server.persistence import (
     SECRET_NAME_PATTERN,
@@ -210,9 +211,11 @@ def add_marketplace(
         if duplicate_marketplace_names([stored], reserved_names=taken):
             raise Conflict(f"A marketplace named '{name}' already exists")
         for source in sources:
-            r = source.registration
-            if source_location(r.source, r.repo_path) == location:
-                raise Conflict(f"Marketplace '{r.name}' already lists this repository")
+            if location in source_locations(source):
+                raise Conflict(
+                    f"Marketplace '{source.registration.name}' already lists "
+                    "this repository"
+                )
         settings.marketplaces = [*settings.marketplaces, stored]
         return settings
 

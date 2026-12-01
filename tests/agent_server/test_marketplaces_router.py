@@ -628,14 +628,30 @@ async def test_a_repository_is_added_once(
 
 
 @pytest.mark.parametrize(
-    ("repo_path", "status"), [(None, 409), ("./", 409), ("skills", 201)]
+    ("source", "repo_path", "status"),
+    [
+        ("LOCAL", None, 409),
+        ("LOCAL", "./", 409),
+        ("LOCAL", "skills", 201),
+        # A local copy of the default marketplace is still the public repository.
+        ("github:OpenHands/extensions", None, 409),
+        ("https://github.com/openhands/extensions.git", None, 409),
+        ("github:OpenHands/extensions", "plugins", 201),
+    ],
 )
 @pytest.mark.asyncio
 async def test_the_default_repository_cannot_be_added_again(
-    client, default_marketplace, repo_path, status
+    client, default_marketplace, source, repo_path, status
 ):
     body = {"name": "again"} | ({"repo_path": repo_path} if repo_path else {})
-    response = await _add(client, default_marketplace, **body)
+    with patch(FETCH, return_value=(default_marketplace, "f" * 40)):
+        response = await client.post(
+            "/api/marketplaces",
+            json={
+                "source": str(default_marketplace) if source == "LOCAL" else source,
+                **body,
+            },
+        )
 
     assert response.status_code == status
 

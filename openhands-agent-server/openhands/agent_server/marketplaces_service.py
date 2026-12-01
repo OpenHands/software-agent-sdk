@@ -410,6 +410,19 @@ def _install_state(
     return "other_source", item.source
 
 
+def source_locations(source: ScopedSource) -> set[tuple[str, str]]:
+    """Every location a marketplace stands for.
+
+    The default marketplace is the public extensions repository even when it
+    is read from a local copy.
+    """
+    r = source.registration
+    locations = {source_location(r.source, r.repo_path)}
+    if source.is_default:
+        locations.add(source_location(PUBLIC_SKILLS_REPO, None))
+    return locations
+
+
 def source_location(source: str, repo_path: str | None) -> tuple[str, str]:
     """A repository and folder, spelled the same however the source was written.
 
