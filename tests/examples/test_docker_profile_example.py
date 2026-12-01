@@ -10,7 +10,7 @@ _EXAMPLE = (
     Path(__file__).resolve().parents[2]
     / "examples"
     / "02_remote_agent_server"
-    / "18_docker_agent_profile_spec.py"
+    / "20_docker_agent_profile_spec.py"
 )
 
 
