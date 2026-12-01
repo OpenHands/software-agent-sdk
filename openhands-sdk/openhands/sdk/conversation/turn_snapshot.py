@@ -112,7 +112,11 @@ class TurnSnapshotter:
                 return health.skipped()
             health.probing = True
         try:
-            alive = self.ping(PING_TIMEOUT_SECONDS).get("status") == "ok"
+            reply = self.ping(PING_TIMEOUT_SECONDS)
+            alive = (
+                reply.get("status") == "ok"
+                and reply.get("busy_ms", 0) < self.timeout * 1000
+            )
         finally:
             with health.lock:
                 health.probing = False

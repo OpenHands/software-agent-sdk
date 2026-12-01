@@ -487,7 +487,7 @@ def test_snapshotter_helpers_speak_the_daemon_protocol():
 
 
 class ScriptedDaemon:
-    """Answers per mode: ok, error, hang (never replies) or close (no reply)."""
+    """Answers per mode: ok, error, hang, stuck (pings say busy) or close."""
 
     def __init__(self, mode: str = "ok"):
         self.dir = tempfile.mkdtemp(prefix="ts")
@@ -518,7 +518,11 @@ class ScriptedDaemon:
                 buf += chunk
             op = json.loads(buf)["op"]
             self.ops.append(op)
-            if self.mode == "hang":
+            if self.mode == "stuck" and op == "ping":
+                reply = {"status": "ok", "busy_ms": 60_000}
+                conn.sendall(json.dumps(reply).encode() + b"\n")
+                return
+            if self.mode in ("hang", "stuck"):
                 self.release.wait(10)
                 return
             if self.mode == "close":
@@ -599,6 +603,18 @@ def test_probe_that_fails_keeps_degraded_and_costs_at_most_the_ping_timeout(scri
     assert _capture(snapshotter)["status"] == "skipped"
     assert time.monotonic() - began < 0.1
     assert d.ops == ["capture", "ping"]
+
+
+def test_daemon_stuck_mid_capture_stays_degraded_though_it_pings(scripted):
+    d = scripted("stuck")
+    snapshotter = TurnSnapshotter(d.path, timeout=0.3)
+    assert _capture(snapshotter)["status"] == "error"
+    time.sleep(0.6)
+    assert _capture(snapshotter)["status"] == "skipped"
+    assert d.ops == ["capture", "ping"]
+    d.mode = "ok"
+    time.sleep(0.6)
+    assert _capture(snapshotter)["status"] == "ok"
 
 
 def test_concurrent_captures_share_one_probe(scripted):
