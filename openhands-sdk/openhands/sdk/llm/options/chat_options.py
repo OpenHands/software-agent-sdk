@@ -112,4 +112,14 @@ def select_chat_options(
         gateway_provider=gateway_provider,
     )
 
+    declared = [
+        param
+        for param in model_features.declared_openai_params
+        if out.get(param) is not None
+    ]
+    if declared:
+        allowed = list(out.get("allowed_openai_params") or [])
+        allowed.extend(param for param in declared if param not in allowed)
+        out["allowed_openai_params"] = allowed
+
     return out

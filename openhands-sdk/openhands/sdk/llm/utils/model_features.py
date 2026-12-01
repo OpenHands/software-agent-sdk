@@ -51,6 +51,7 @@ class ModelFeatures:
     # Effective capability from LiteLLM metadata plus SDK overrides.
     supports_vision: bool
     sources: Mapping[str, str] = field(default_factory=dict)
+    declared_openai_params: tuple[str, ...] = ()
 
 
 LITELLM_PROXY_PREFIX = "litellm_proxy/"
@@ -339,6 +340,8 @@ def get_features(
     model: str | None,
     model_info: Mapping[str, Any] | None = None,
     overrides: Mapping[str, Any] | None = None,
+    *,
+    allowed_openai_params: list[str] | None = None,
 ) -> ModelFeatures:
     """Resolve caller > endpoint > SDK defaults > discovered capabilities.
 
@@ -350,10 +353,20 @@ def get_features(
     sources: dict[str, str] = {}
     endpoint = metadata.get("_capability_source") != "litellm"
     supported_params = _normalized_supported_openai_params(model)
+    direct_request_params = {
+        capability: param
+        for capability, param in _REQUEST_PARAM_CAPABILITIES.items()
+        if allowed_openai_params
+        and param in allowed_openai_params
+        and _optional_bool(overrides, capability) is not False
+    }
 
     def resolve(key: str, fallback: bool, metadata_key: str | None = None) -> bool:
+        caller = (
+            True if key in direct_request_params else _optional_bool(overrides, key)
+        )
         entries = [
-            ("caller", _optional_bool(overrides, key)),
+            ("caller", caller),
             (
                 "endpoint" if endpoint else "litellm",
                 _optional_bool(metadata, metadata_key or key),
@@ -449,4 +462,5 @@ def get_features(
         requires_inline_image_data=resolve("requires_inline_image_data", False),
         supports_vision=resolve("supports_vision", _model_supports_vision(model)),
         sources=sources,
+        declared_openai_params=tuple(direct_request_params.values()),
     )
