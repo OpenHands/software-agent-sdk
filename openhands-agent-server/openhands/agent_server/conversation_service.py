@@ -4,7 +4,7 @@ import importlib
 import json
 import logging
 import os
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
@@ -641,6 +641,8 @@ class ConversationService:
     )
     _lease_renewal_task: asyncio.Task | None = field(default=None, init=False)
     _eviction_task: asyncio.Task | None = field(default=None, init=False)
+    # Tasks nobody awaits, held until they finish: see _spawn_background.
+    _background_tasks: set[asyncio.Task] = field(default_factory=set, init=False)
     # Set by get_instance(), once the projects store has its config: catch up
     # on coordinator updates a restart left undelivered.
     reconcile_projects_on_start: bool = False
@@ -653,6 +655,21 @@ class ConversationService:
 
     def __post_init__(self) -> None:
         self.projects = ProjectService(self)
+
+    def _spawn_background(self, coro: Coroutine[Any, Any, None]) -> None:
+        """Run ``coro`` in the background and keep a reference until it finishes.
+
+        ``asyncio`` holds only a weak reference to a task, and a task nobody
+        awaits can be collected mid-flight or still be pending when the loop or
+        the process goes away. Neither raises and neither logs: the work just
+        never happens. The reference lives in ``_background_tasks`` until the
+        task is done, and :meth:`__aexit__` waits for what is left, so
+        fire-and-forget work -- a webhook notification whose caller has already
+        been answered -- still reaches its destination.
+        """
+        task = asyncio.create_task(coro)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
 
     def ensure_active(self) -> None:
         """Raise :class:`ServiceInactive` unless the service is running."""
@@ -1459,7 +1476,7 @@ class ConversationService:
                     )
 
         # Create task to run in background without awaiting
-        asyncio.create_task(_notify_and_log_errors())
+        self._spawn_background(_notify_and_log_errors())
 
     # Write Methods
 
@@ -2643,6 +2660,15 @@ class ConversationService:
                 await self._lease_renewal_task
             self._lease_renewal_task = None
 
+        # Work that was handed off rather than awaited -- a webhook
+        # notification, a title -- is still owed to whoever asked for it.
+        # Swap the set before awaiting: the done callback that drops a finished
+        # task only runs on a later loop tick, so gathering the live set can be
+        # handed an already-done task, return without ever yielding, and spin.
+        while self._background_tasks:
+            pending, self._background_tasks = self._background_tasks, set()
+            await asyncio.gather(*pending, return_exceptions=True)
+
         async with self._exclusive_lifecycle():
             event_services = self._event_services
             if event_services is None:
@@ -2792,6 +2818,7 @@ class ConversationService:
                         llm_profile_store=(
                             self.stores.llm_profiles if self.stores else None
                         ),
+                        tracker=self,
                     )
                 )
             await self._maybe_subscribe_telemetry(
@@ -2990,6 +3017,9 @@ class AutoTitleSubscriber(Subscriber):
     # Where ``title_llm_profile`` is looked up; ``None`` leaves titling to the
     # agent's own LLM.
     llm_profile_store: LLMProfileStore | None = None
+    # Owner that keeps the title task alive and drains it on shutdown. ``None``
+    # (standalone use) falls back to a bare task, matching the old behaviour.
+    tracker: ConversationService | None = None
 
     async def __call__(self, event: Event) -> None:
         # Only act on incoming user messages
@@ -3045,7 +3075,11 @@ class AutoTitleSubscriber(Subscriber):
                     exc_info=True,
                 )
 
-        asyncio.create_task(_generate_and_save())
+        coro = _generate_and_save()
+        if self.tracker is not None:
+            self.tracker._spawn_background(coro)
+        else:
+            asyncio.create_task(coro)
 
     def _load_title_llm(self) -> LLM | None:
         """Load the LLM for title generation from profile store.
