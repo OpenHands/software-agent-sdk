@@ -130,6 +130,6 @@ def _coerce(raw: RawMarketplace) -> MarketplaceRegistration | None:
         return raw
     try:
         return MarketplaceRegistration.model_validate(raw)
-    except (ValidationError, ValueError) as error:
+    except ValidationError as error:
         logger.warning("Skipping invalid marketplace entry: %s", error)
         return None

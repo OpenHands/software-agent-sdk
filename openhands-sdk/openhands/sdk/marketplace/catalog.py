@@ -22,6 +22,7 @@ catalog with no entries and one error.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
@@ -50,6 +51,8 @@ AUTOMATION_MANIFEST_FILE = "manifest.json"
 
 _PLUGINS_SOURCE_PREFIX = "./plugins/"
 _PLUGINS_SUBPATH_PREFIX = "plugins/"
+# Sources that name another repository; anything else is a path in this one.
+_REMOTE_SOURCE = re.compile(r"^(github:|git@|(https?|ssh|git)://)")
 # Files that make a marketplace folder run code when it is loaded as a plugin.
 # A plugin manifest alone does not: OpenHands/extensions skills carry one too.
 _CODE_MARKERS = ("hooks", "hooks.json", ".mcp.json")
@@ -260,9 +263,11 @@ class _CatalogReader:
         path = Path(source)
         if not path.is_absolute():
             path = self.root / source
-        if ref is None and repo_path is None and _is_local_reference(source):
+        if ref is None and repo_path is None and not _REMOTE_SOURCE.match(source):
+            if "://" in source:  # file:// and other schemes point outside
+                return None, None
             folder = path.resolve()
-            if not folder.is_relative_to(self.root.resolve()):
+            if not self._inside(folder):
                 return None, None
             if self.is_local:
                 return CatalogInstallSource(source=str(folder)), folder
@@ -285,6 +290,9 @@ class _CatalogReader:
         if not directory.is_dir():
             return
         for file in sorted(directory.glob("*.json")):
+            if not self._inside(file):
+                self._error("mcp", file.name, "File is outside the repo")
+                continue
             data = self._read_json(file, "mcp")
             if not isinstance(data, dict):
                 continue
@@ -292,11 +300,9 @@ class _CatalogReader:
             if not isinstance(entry_id, str) or not entry_id:
                 self._error("mcp", file.name, "Missing 'id'")
                 continue
-            options = data.get("connectionOptions") or []
             stdio = any(
-                isinstance(option, dict)
-                and (option.get("transport") or {}).get("kind") == "stdio"
-                for option in options
+                _dict(_dict(option).get("transport")).get("kind") == "stdio"
+                for option in _list(data.get("connectionOptions"))
             )
             self.entries.append(
                 CatalogEntry(
@@ -321,6 +327,9 @@ class _CatalogReader:
     def read_apps(self) -> None:
         file = self.root / APPS_CATALOG_FILE
         if not file.is_file():
+            return
+        if not self._inside(file):
+            self._error("app", APPS_CATALOG_FILE, "File is outside the repo")
             return
         data = self._read_json(file, "app")
         if data is None:
@@ -365,6 +374,9 @@ class _CatalogReader:
             file = folder / AUTOMATION_MANIFEST_FILE
             if not file.is_file():
                 continue
+            if not self._inside(file):
+                self._error("automation", folder.name, "File is outside the repo")
+                continue
             data = self._read_json(file, "automation")
             if not isinstance(data, dict):
                 continue
@@ -372,8 +384,7 @@ class _CatalogReader:
             if not isinstance(entry_id, str) or not entry_id:
                 self._error("automation", folder.name, "Missing 'id'")
                 continue
-            requires = data.get("requires") or {}
-            integrations = requires.get("integrations") or {}
+            requires = _dict(data.get("requires"))
             self.entries.append(
                 CatalogEntry(
                     kind="automation",
@@ -387,7 +398,7 @@ class _CatalogReader:
                     runs_code=True,
                     requires=_unique(
                         [
-                            *(integrations if isinstance(integrations, dict) else []),
+                            *_dict(requires.get("integrations")),
                             *_strings(requires.get("builtInIntegrations")),
                         ]
                     ),
@@ -396,6 +407,10 @@ class _CatalogReader:
             )
 
     # -- helpers ------------------------------------------------------------
+
+    def _inside(self, path: Path) -> bool:
+        """Whether ``path`` resolves (symlinks included) inside this copy."""
+        return path.resolve().is_relative_to(self.root.resolve())
 
     def _read_json(self, file: Path, kind: CatalogKind) -> Any:
         try:
@@ -421,10 +436,6 @@ def _folder_runs_code(folder: Path) -> bool:
     )
 
 
-def _is_local_reference(source: str) -> bool:
-    return ":" not in source or Path(source).is_absolute()
-
-
 def _is_skills_subpath(repo_path: str | None) -> bool:
     return (repo_path or "").startswith("skills/")
 
@@ -437,6 +448,14 @@ def _join(base: str | None, relative: str) -> str | None:
 
 def _text(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
+
+
+def _dict(value: object) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _list(value: object) -> list[Any]:
+    return value if isinstance(value, list) else []
 
 
 def _strings(value: object) -> list[str]:
