@@ -62,6 +62,7 @@ from openhands.sdk.event.ask_user import (
     find_pending_ask_back,
 )
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
+from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.event.error_classification import AGENT_OUTCOME
 from openhands.sdk.event.message_edit import message_text
 from openhands.sdk.event.reaction import (
@@ -957,7 +958,13 @@ class LocalConversation(BaseConversation):
             return False
         self._resume_if_stuck()
         status = self._state.execution_status
-        if status in [
+        if status == ConversationExecutionStatus.RUNNING:
+            self._recover_stale_running_actions()
+        elif status == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION:
+            self._state.transition(
+                ConversationExecutionStatus.RUNNING, "pending actions confirmed"
+            )
+        elif status in [
             ConversationExecutionStatus.IDLE,
             ConversationExecutionStatus.PAUSED,
             ConversationExecutionStatus.ERROR,
@@ -3528,6 +3535,44 @@ class LocalConversation(BaseConversation):
                 )
                 self._on_event(rejection_event)
                 logger.info(f"Rejected pending action: {action_event} - {reason}")
+
+    def _recover_stale_running_actions(self) -> None:
+        """Pair interrupted actions with errors while holding the state lock."""
+        branch = self._state.active_branch()
+        if not branch:
+            return
+
+        # HEAD can lag event files saved during a step. Only follow descendants
+        # of HEAD; descendants of its ancestors can be abandoned branches.
+        reachable = {branch[-1].id}
+        recovery_leaf = branch[-1].id
+        for event in self._state.events:
+            if isinstance(event, ConversationStateUpdateEvent):
+                continue
+            if event.parent_id in reachable:
+                reachable.add(event.id)
+                recovery_leaf = event.id
+        branch = self._state.events.path_to_root(recovery_leaf)
+        orphans = ConversationState.get_unmatched_actions(branch)
+        if not orphans:
+            return
+
+        # Preserve the whole batch by attaching its results after its last action.
+        parent_id = recovery_leaf
+        for action in orphans:
+            error_event = AgentErrorEvent(
+                parent_id=parent_id,
+                tool_name=action.tool_name,
+                tool_call_id=action.tool_call_id,
+                error=(
+                    "A restart or crash occurred while this tool was in progress. "
+                    "Its external effect status is unknown; "
+                    "verify state before retrying."
+                ),
+                classification=AGENT_OUTCOME,
+            )
+            self._on_event(error_event)
+            parent_id = error_event.id
 
     def _emit_orphaned_action_errors(self) -> None:
         """Emit ``AgentErrorEvent`` for actions that have no observation.
