@@ -26,6 +26,13 @@ Example marketplace.json:
 from importlib import import_module
 from typing import Any
 
+from openhands.sdk.marketplace.composition import (
+    MarketplaceScope as MarketplaceScope,
+    ScopedMarketplace as ScopedMarketplace,
+    compose_marketplaces as compose_marketplaces,
+    derive_marketplace_name as derive_marketplace_name,
+    duplicate_marketplace_names as duplicate_marketplace_names,
+)
 from openhands.sdk.marketplace.registration import (
     MarketplaceRegistration as MarketplaceRegistration,
 )
@@ -49,9 +56,21 @@ _REGISTRY_EXPORTS = {
     "PluginNotFoundError",
     "PluginResolutionError",
 }
+_COMPOSITION_EXPORTS = {
+    "MarketplaceScope",
+    "ScopedMarketplace",
+    "compose_marketplaces",
+    "derive_marketplace_name",
+    "duplicate_marketplace_names",
+}
 
 
-__all__ = sorted(_TYPE_EXPORTS | _REGISTRY_EXPORTS | {"MarketplaceRegistration"})
+__all__ = sorted(
+    _TYPE_EXPORTS
+    | _REGISTRY_EXPORTS
+    | _COMPOSITION_EXPORTS
+    | {"MarketplaceRegistration"}
+)
 
 
 def __getattr__(name: str) -> Any:
