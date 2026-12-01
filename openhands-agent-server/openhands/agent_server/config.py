@@ -323,16 +323,15 @@ class Config(BaseModel):
     turn_snapshot_binary: Path | None = Field(
         default=None,
         description=(
-            "Path to the `turn-snapshot` capture daemon. If specified and the file "
-            "exists, the server runs `<binary> daemon` as root and conversations "
-            "record sandbox snapshots at turn boundaries."
+            "Path to the `turn-snapshot` daemon. When configured, the server "
+            "supervises the daemon as root to capture user-message pickups."
         ),
     )
     turn_snapshot_socket: str | None = Field(
         default=None,
         description=(
-            "Unix socket the capture daemon listens on. Defaults to "
-            "/var/openhands/turn-capture.sock when the server runs the daemon."
+            "Unix socket for the capture daemon. Defaults to a per-server socket "
+            "in /run/openhands-turn-snapshot."
         ),
     )
     webhooks: list[WebhookSpec] = Field(

@@ -339,11 +339,11 @@ def test_step_resolves_runtime_metadata_before_condensation(monkeypatch):
     observed = {}
     original = agent_mod.prepare_llm_messages
 
-    def spy(view, *, condenser=None, llm=None):
+    def spy(view, *, condenser=None, llm=None, **kwargs):
         assert llm is not None
         observed["resolved"] = llm.resolved_runtime_metadata is not None
         observed["limit"] = llm.effective_max_input_tokens
-        return original(view, condenser=condenser, llm=llm)
+        return original(view, condenser=condenser, llm=llm, **kwargs)
 
     monkeypatch.setattr(agent_mod, "prepare_llm_messages", spy)
 
@@ -365,11 +365,11 @@ async def test_astep_resolves_runtime_metadata_before_condensation(monkeypatch):
     observed = {}
     original = agent_mod.aprepare_llm_messages
 
-    async def spy(view, *, condenser=None, llm=None):
+    async def spy(view, *, condenser=None, llm=None, **kwargs):
         assert llm is not None
         observed["resolved"] = llm.resolved_runtime_metadata is not None
         observed["limit"] = llm.effective_max_input_tokens
-        return await original(view, condenser=condenser, llm=llm)
+        return await original(view, condenser=condenser, llm=llm, **kwargs)
 
     monkeypatch.setattr(agent_mod, "aprepare_llm_messages", spy)
 

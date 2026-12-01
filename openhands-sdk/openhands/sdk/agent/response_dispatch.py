@@ -162,6 +162,7 @@ class ResponseDispatchMixin:
         stream: StreamContext | None = None,
     ) -> None:
         """Handle LLM response containing tool calls."""
+        conversation._wait_for_turn_snapshot()
         if not all(isinstance(c, TextContent) for c in message.content):
             logger.warning(
                 "LLM returned tool calls but message content is not all "
@@ -216,6 +217,7 @@ class ResponseDispatchMixin:
         tool call runs in its own thread and multiple calls are scheduled
         concurrently via :func:`asyncio.gather`.
         """
+        await conversation._await_turn_snapshot()
         if not all(isinstance(c, TextContent) for c in message.content):
             logger.warning(
                 "LLM returned tool calls but message content is not all "

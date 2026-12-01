@@ -781,7 +781,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         on_event: ConversationCallbackType,
     ) -> None:
         """Prepare a batch, emit results, and handle finish."""
-        conversation._wait_for_turn_snapshots()
+        conversation._wait_for_turn_snapshot()
         state = conversation.state
         batch = _ActionBatch.prepare(
             action_events,
@@ -813,7 +813,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         :meth:`ParallelToolExecutor.aexecute_batch`, giving the event
         loop an ``await`` boundary between every tool invocation.
         """
-        await conversation._await_turn_snapshots()
+        await conversation._await_turn_snapshot()
         state = conversation.state
         # Each tool masks its observation in a worker thread while arun() holds
         # the state lock. A lookup made there may call a server on this event
@@ -904,7 +904,10 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         # Prepare LLM messages from the cached, incrementally-maintained view.
         # See https://github.com/OpenHands/software-agent-sdk/issues/3053.
         _messages_or_condensation = prepare_llm_messages(
-            state.view, condenser=self.condenser, llm=self.llm
+            state.view,
+            condenser=self.condenser,
+            llm=self.llm,
+            on_pickup=conversation._snapshot_native_pickup,
         )
 
         # Process condensation event before agent sampels another action
@@ -1122,7 +1125,10 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         # Prepare LLM messages from the cached, incrementally-maintained view.
         # See https://github.com/OpenHands/software-agent-sdk/issues/3053.
         _messages_or_condensation = await aprepare_llm_messages(
-            state.view, condenser=self.condenser, llm=self.llm
+            state.view,
+            condenser=self.condenser,
+            llm=self.llm,
+            on_pickup=conversation._snapshot_native_pickup,
         )
 
         if isinstance(_messages_or_condensation, Condensation):

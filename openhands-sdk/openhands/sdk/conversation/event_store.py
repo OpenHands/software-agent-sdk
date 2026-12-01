@@ -2,8 +2,9 @@
 import bisect
 import itertools
 import operator
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, nullcontext
+from pathlib import Path
 from typing import Final, SupportsIndex, overload
 
 from pydantic import ValidationError
@@ -16,9 +17,11 @@ from openhands.sdk.conversation.persistence_const import (
 )
 from openhands.sdk.event import Event, EventID
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
+from openhands.sdk.event.turn_snapshot import TurnSnapshotEvent
 from openhands.sdk.event.types import ROOT_PARENT_ID
-from openhands.sdk.io import FileStore
+from openhands.sdk.io import FileStore, LocalFileStore
 from openhands.sdk.logger import get_logger
+from openhands.sdk.utils.files import atomic_write_text
 from openhands.sdk.utils.path import posix_path_name
 
 
@@ -36,6 +39,7 @@ LENGTH_MARKER_PATTERN: Final[str] = ".eventlog-len-{length}.marker"
 
 # Holes listed by name in the lost-files warning; the rest are only counted.
 MAX_REPORTED_HOLES: Final[int] = 5
+TURN_SNAPSHOT_DIR: Final[str] = "turn-snapshots"
 
 # ROOT_PARENT_ID now lives in event.types (single source of truth); it is used
 # below in _effective_parent_id and re-exported here so existing
@@ -378,6 +382,44 @@ class EventLog(EventsListBase):
             )
             raise
 
+    def record_turn_snapshot(self, pickup_seq: int, event: TurnSnapshotEvent) -> None:
+        path = f"{self._dir}/{TURN_SNAPSHOT_DIR}/{pickup_seq:05d}-{event.id}.json"
+        payload = event.model_dump_json(exclude_none=True)
+        if isinstance(self._fs, LocalFileStore):
+            target = Path(self._fs.get_absolute_path(path))
+            # A late receipt must not recreate a deleted conversation.
+            target.parent.mkdir(exist_ok=True)
+            atomic_write_text(target, payload)
+        else:
+            self._fs.write(path, payload)
+
+    def with_turn_snapshots(self) -> "EventLog | _EventLogWithSnapshots":
+        snapshots: list[tuple[int, TurnSnapshotEvent]] = []
+        length = len(self)
+        try:
+            paths = self._fs.list(f"{self._dir}/{TURN_SNAPSHOT_DIR}")
+        except Exception:
+            return self
+        for path in paths:
+            try:
+                seq_text, _, _ = posix_path_name(path).partition("-")
+                seq = int(seq_text)
+                after = self.index_after_seq(seq)
+                if after == 0 or after > length or self.get_seq(after - 1) != seq:
+                    continue
+                event = TurnSnapshotEvent.model_validate_json(self._fs.read(path))
+                if event.parent_id not in self or any(
+                    message_id not in self for message_id in event.message_ids
+                ):
+                    continue
+                snapshots.append((after, event))
+            except Exception:
+                continue
+        if not snapshots:
+            return self
+        snapshots.sort(key=lambda item: (item[0], item[1].timestamp, item[1].id))
+        return _EventLogWithSnapshots(self, length, snapshots)
+
     def _marker_path(self, length: int) -> str:
         return f"{self._dir}/{LENGTH_MARKER_PATTERN.format(length=length)}"
 
@@ -472,7 +514,7 @@ class EventLog(EventsListBase):
             m = EVENT_NAME_RE.match(name)
             if m:
                 found.append((int(m.group("idx")), m.group("event_id")))
-            elif name.startswith("."):
+            elif name.startswith(".") or name == TURN_SNAPSHOT_DIR:
                 # Our own sidecars (lock file, count marker), not event files.
                 continue
             else:
@@ -517,3 +559,47 @@ class EventLog(EventsListBase):
                     len(found),
                 )
         return len(found)
+
+
+class _EventLogWithSnapshots(Sequence[Event]):
+    def __init__(
+        self,
+        events: EventLog,
+        length: int,
+        snapshots: list[tuple[int, TurnSnapshotEvent]],
+    ) -> None:
+        self._events = events
+        self._length = length + len(snapshots)
+        self._anchors = [after for after, _ in snapshots]
+        self._positions = [after + i for i, (after, _) in enumerate(snapshots)]
+        self._snapshots = dict(
+            zip(self._positions, (event for _, event in snapshots), strict=True)
+        )
+        self._ids = {event.id: index for index, event in self._snapshots.items()}
+
+    def __len__(self) -> int:
+        return self._length
+
+    def get_index(self, event_id: EventID) -> int:
+        if event_id in self._ids:
+            return self._ids[event_id]
+        index = self._events.get_index(event_id)
+        return index + bisect.bisect_right(self._anchors, index)
+
+    @overload
+    def __getitem__(self, index: int) -> Event: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> Sequence[Event]: ...
+
+    def __getitem__(self, index: int | slice) -> Event | Sequence[Event]:
+        if isinstance(index, slice):
+            return [self[i] for i in range(*index.indices(len(self)))]
+        if index < 0:
+            index += len(self)
+        if not 0 <= index < len(self):
+            raise IndexError(index)
+        event = self._snapshots.get(index)
+        if event is not None:
+            return event
+        return self._events[index - bisect.bisect_left(self._positions, index)]

@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import textwrap
 import types
-from collections.abc import Collection
+from collections.abc import Callable, Collection, Sequence
 from typing import (
     Annotated,
     Any,
@@ -585,6 +585,8 @@ def prepare_llm_messages(
     condenser: None = None,
     additional_messages: list[Message] | None = None,
     llm: LLM | None = None,
+    *,
+    on_pickup: Callable[[Sequence[LLMConvertibleEvent]], None] | None = None,
 ) -> list[Message]: ...
 
 
@@ -594,6 +596,8 @@ def prepare_llm_messages(
     condenser: CondenserBase,
     additional_messages: list[Message] | None = None,
     llm: LLM | None = None,
+    *,
+    on_pickup: Callable[[Sequence[LLMConvertibleEvent]], None] | None = None,
 ) -> list[Message] | Condensation: ...
 
 
@@ -602,6 +606,8 @@ def prepare_llm_messages(
     condenser: CondenserBase | None = None,
     additional_messages: list[Message] | None = None,
     llm: LLM | None = None,
+    *,
+    on_pickup: Callable[[Sequence[LLMConvertibleEvent]], None] | None = None,
 ) -> list[Message] | Condensation:
     """Prepare LLM messages from a conversation view.
 
@@ -642,7 +648,8 @@ def prepare_llm_messages(
             case Condensation():
                 return condensation_result
 
-    # Convert events to messages
+    if on_pickup is not None:
+        on_pickup(llm_convertible_events)
     messages = LLMConvertibleEvent.events_to_messages(llm_convertible_events)
 
     # Add any additional messages (e.g., user question for ask_agent)
@@ -663,6 +670,8 @@ async def aprepare_llm_messages(
     condenser: CondenserBase | None = None,
     additional_messages: list[Message] | None = None,
     llm: LLM | None = None,
+    *,
+    on_pickup: Callable[[Sequence[LLMConvertibleEvent]], None] | None = None,
 ) -> list[Message] | Condensation:
     """Async variant of :func:`prepare_llm_messages`.
 
@@ -680,6 +689,8 @@ async def aprepare_llm_messages(
             case Condensation():
                 return condensation_result
 
+    if on_pickup is not None:
+        on_pickup(llm_convertible_events)
     messages = LLMConvertibleEvent.events_to_messages(llm_convertible_events)
 
     if additional_messages:

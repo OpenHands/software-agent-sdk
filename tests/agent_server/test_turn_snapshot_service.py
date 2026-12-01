@@ -7,60 +7,50 @@ import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
+from uuid import uuid4
 
+import httpx
 import pytest
+from fastapi import FastAPI
 
 from openhands.agent_server import turn_snapshot_service as service_module
 from openhands.agent_server.api import api_lifespan
 from openhands.agent_server.config import Config
+from openhands.agent_server.dependencies import get_event_service
+from openhands.agent_server.event_router import event_read_router
+from openhands.agent_server.event_service import EventService
+from openhands.agent_server.models import StoredConversation
 from openhands.agent_server.server_context import build_server_context
 from openhands.agent_server.turn_snapshot_service import TurnSnapshotService
-from openhands.sdk.conversation.turn_snapshot import SOCKET_ENV, TurnSnapshotter
+from openhands.sdk.conversation.event_store import EventLog
+from openhands.sdk.conversation.turn_snapshot import SOCKET_ENV
+from openhands.sdk.event import MessageEvent, TurnSnapshotEvent
+from openhands.sdk.io import LocalFileStore
+from openhands.sdk.llm import Message, TextContent
+from openhands.sdk.workspace import LocalWorkspace
 
 
 FAKE_DAEMON = f"""#!{sys.executable}
-import json, os, signal, socket, sys
+import json, os, signal, sys, time
 
-def note(line):
+def note(data):
     with open(os.environ["FAKE_DAEMON_LOG"], "a") as f:
-        f.write(line + "\\n")
+        f.write(json.dumps(data) + "\\n")
 
 def on_term(*_):
-    note("terminated")
+    note({{"terminated": os.getpid()}})
     sys.exit(0)
 
 signal.signal(signal.SIGTERM, on_term)
-path = sys.argv[sys.argv.index("--socket") + 1]
-note(
-    f"start argv={{sys.argv[1:]}} exclude={{os.environ.get('TURN_CAPTURE_EXCLUDE')}}"
-    f" key={{os.environ.get('TURN_CAPTURE_API_KEY')}}"
-)
-if os.path.exists(path):
-    os.unlink(path)
-server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-server.bind(path)
-server.listen()
-while True:
-    conn, _ = server.accept()
-    with conn:
-        request = json.loads(conn.makefile().readline())
-        if request["op"] == "ping":
-            reply = {{"status": "ok", "pid": os.getpid(), "version": "fake"}}
-        elif request["op"] == "flush":
-            note("flush")
-            reply = {{"status": "ok", "pending_blobs": 0, "pending_manifests": 0}}
-        else:
-            reply = {{"status": "ready", "capture_id": "c1"}}
-        conn.sendall(json.dumps(reply).encode() + b"\\n")
-"""
-
-SILENT_DAEMON = f"""#!{sys.executable}
-import time
+note({{
+    "pid": os.getpid(), "args": sys.argv[1:],
+    "exclude": os.environ.get("TURN_CAPTURE_EXCLUDE"),
+    "key": os.environ.get("TURN_CAPTURE_API_KEY"),
+}})
 time.sleep(60)
 """
 
 FAKE_SUDO = """#!/bin/sh
-echo "$@" >> "$FAKE_SUDO_LOG"
 shift 2
 exec "$@"
 """
@@ -74,7 +64,6 @@ def _script(path: Path, body: str) -> Path:
 
 @pytest.fixture
 def sandbox(monkeypatch):
-    # AF_UNIX paths are capped near 104 bytes; pytest tmp paths can exceed that.
     root = Path(tempfile.mkdtemp(prefix="tss"))
     monkeypatch.setenv("FAKE_DAEMON_LOG", str(root / "daemon.log"))
     monkeypatch.delenv(SOCKET_ENV, raising=False)
@@ -91,119 +80,115 @@ def sandbox(monkeypatch):
     shutil.rmtree(root, ignore_errors=True)
 
 
-def _log(sandbox) -> list[str]:
-    return sandbox.log.read_text().splitlines() if sandbox.log.exists() else []
+def _log(sandbox) -> list[dict]:
+    import json
+
+    return (
+        [json.loads(line) for line in sandbox.log.read_text().splitlines()]
+        if sandbox.log.exists()
+        else []
+    )
 
 
-def _ping(sandbox) -> dict:
-    return TurnSnapshotter(sandbox.socket, 1).ping()
-
-
-async def _eventually(predicate, timeout: float = 5.0) -> None:
+async def _eventually(predicate, timeout: float = 3.0) -> None:
     deadline = asyncio.get_running_loop().time() + timeout
     while not predicate():
         assert asyncio.get_running_loop().time() < deadline, "timed out"
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.01)
 
 
-async def test_daemon_starts_and_conversations_are_pointed_at_it(sandbox):
+async def test_start_and_stop_do_not_wait_for_daemon_io(sandbox):
     service = TurnSnapshotService(
         binary=str(sandbox.daemon), socket_path=sandbox.socket, api_key="sk-test"
     )
-    assert await service.start()
+    began = asyncio.get_running_loop().time()
+    await service.start()
+    assert asyncio.get_running_loop().time() - began < 0.3
     try:
         assert os.environ[SOCKET_ENV] == sandbox.socket
-        assert _ping(sandbox)["status"] == "ok"
-        assert _log(sandbox) == [
-            f"start argv={['daemon', '--socket', sandbox.socket]} exclude=None "
-            "key=sk-test"
+        await _eventually(lambda: len(_log(sandbox)) == 1)
+        assert _log(sandbox)[0]["key"] == "sk-test"
+        assert _log(sandbox)[0]["args"] == [
+            "daemon",
+            "--socket",
+            sandbox.socket,
+            "--client-uid",
+            "0",
+            "--parent-pid",
+            str(os.getpid()),
         ]
+        began = asyncio.get_running_loop().time()
     finally:
         await service.stop()
-    assert _log(sandbox)[1:] == ["flush", "terminated"]
+    assert asyncio.get_running_loop().time() - began < 0.3
+    await _eventually(lambda: service._process is None)
+    assert _log(sandbox)[-1] == {"terminated": _log(sandbox)[0]["pid"]}
     assert SOCKET_ENV not in os.environ
 
 
-async def test_daemon_is_restarted_after_it_dies(sandbox):
+async def test_daemon_restarts_after_initial_exec_failure_and_exit(sandbox):
+    missing = sandbox.root / "not-here-yet"
     service = TurnSnapshotService(
-        binary=str(sandbox.daemon), socket_path=sandbox.socket, restart_delay=0.05
+        binary=str(missing),
+        socket_path=sandbox.socket,
+        restart_delay=0.01,
+        max_restart_delay=0.05,
     )
-    assert await service.start()
+    await service.start()
     try:
-        first_pid = _ping(sandbox)["pid"]
+        await asyncio.sleep(0.05)
+        assert service._process is None
+        sandbox.daemon.rename(missing)
+        await _eventually(lambda: bool(_log(sandbox)))
+        first_pid = _log(sandbox)[0]["pid"]
         os.kill(first_pid, signal.SIGKILL)
-        await _eventually(lambda: _ping(sandbox).get("pid") not in (None, first_pid))
-        assert len([line for line in _log(sandbox) if line.startswith("start")]) == 2
+        await _eventually(lambda: len(_log(sandbox)) == 2)
+        assert _log(sandbox)[1]["pid"] != first_pid
+        await service.start()
+        assert len(_log(sandbox)) == 2
     finally:
         await service.stop()
+        await _eventually(lambda: service._process is None)
 
 
-async def test_unresponsive_daemon_disables_snapshots_within_the_bound(
+async def test_non_root_launches_through_sudo_preserving_existing_key(
     sandbox, monkeypatch
 ):
-    monkeypatch.setenv(SOCKET_ENV, sandbox.socket)
-    silent = _script(sandbox.root / "silent", SILENT_DAEMON)
-    service = TurnSnapshotService(
-        binary=str(silent), socket_path=sandbox.socket, start_timeout=0.5
-    )
-    loop = asyncio.get_running_loop()
-    began = loop.time()
-    assert not await service.start()
-    assert loop.time() - began < 3
-    assert SOCKET_ENV not in os.environ
-    await service.stop()
-    assert os.environ[SOCKET_ENV] == sandbox.socket
-
-
-async def test_non_root_server_launches_through_sudo_keeping_a_preset_key(
-    sandbox, monkeypatch
-):
-    bin_dir = sandbox.root / "bin"
-    bin_dir.mkdir()
-    _script(bin_dir / "sudo", FAKE_SUDO)
-    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
-    monkeypatch.setenv("FAKE_SUDO_LOG", str(sandbox.root / "sudo.log"))
+    _script(sandbox.root / "sudo", FAKE_SUDO)
+    monkeypatch.setenv("PATH", f"{sandbox.root}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv(service_module.API_KEY_ENV, "preset")
     monkeypatch.setattr(service_module.os, "geteuid", lambda: 10001)
     service = TurnSnapshotService(
         binary=str(sandbox.daemon), socket_path=sandbox.socket, api_key="sk-test"
     )
-    assert await service.start()
-    await service.stop()
-    assert (sandbox.root / "sudo.log").read_text().split() == [
-        "-n",
-        "-E",
-        str(sandbox.daemon),
-        "daemon",
-        "--socket",
-        sandbox.socket,
-    ]
-    assert _log(sandbox)[0].endswith("key=preset")
+    await service.start()
+    try:
+        await _eventually(lambda: bool(_log(sandbox)))
+        assert service._command()[:3] == ["sudo", "-n", "-E"]
+        assert _log(sandbox)[0]["key"] == "preset"
+        assert _log(sandbox)[0]["args"][4] == "10001"
+    finally:
+        await service.stop()
+        await _eventually(lambda: service._process is None)
 
 
-def test_missing_or_unset_binary_disables_snapshots(tmp_path):
+def test_configuration_leaves_external_socket_and_retries_missing_binary(tmp_path):
     assert TurnSnapshotService.from_config(Config()) is None
     missing = Config(turn_snapshot_binary=tmp_path / "turn-snapshot")
-    assert TurnSnapshotService.from_config(missing) is None
+    one = TurnSnapshotService.from_config(missing)
+    two = TurnSnapshotService.from_config(missing)
+    assert one is not None and two is not None
+    assert one.socket_path != two.socket_path
+    assert Path(one.socket_path).parent == service_module.SOCKET_DIR
 
 
-def test_service_takes_socket_and_session_key_from_config(sandbox):
-    config = Config(
-        turn_snapshot_binary=sandbox.daemon,
-        session_api_keys=["sk-session"],
-    )
-    service = TurnSnapshotService.from_config(config)
-    assert service is not None
-    assert service.socket_path == service_module.DEFAULT_SOCKET
-    assert service.api_key == "sk-session"
-
-
-async def test_lifespan_runs_the_daemon_for_the_server_lifetime(sandbox):
+async def test_lifespan_runs_with_daemon_that_never_opens_socket(sandbox):
     config = Config(
         enable_vscode=False,
         preload_tools=False,
         turn_snapshot_binary=sandbox.daemon,
         turn_snapshot_socket=sandbox.socket,
+        session_api_keys=["key-for-daemon"],
     )
     app = AsyncMock()
     app.state = SimpleNamespace(server_context=build_server_context(config))
@@ -213,91 +198,101 @@ async def test_lifespan_runs_the_daemon_for_the_server_lifetime(sandbox):
     ):
         async with api_lifespan(app):
             assert os.environ[SOCKET_ENV] == sandbox.socket
-            assert _ping(sandbox)["status"] == "ok"
-    assert _log(sandbox)[-2:] == ["flush", "terminated"]
+            await _eventually(lambda: bool(_log(sandbox)))
+            assert _log(sandbox)[0]["key"] == "key-for-daemon"
+    await _eventually(lambda: len(_log(sandbox)) == 2)
     assert SOCKET_ENV not in os.environ
 
 
-def _saas_config(**overrides) -> Config:
-    return Config(
+def test_excludes_server_state_without_excluding_user_configuration(
+    sandbox, monkeypatch
+):
+    monkeypatch.setenv("OH_PERSISTENCE_DIR", "/workspace/.openhands")
+    monkeypatch.setenv(service_module.EXCLUDE_ENV, "/keep*")
+    config = Config(
         conversations_path=Path("/workspace/conversations"),
         bash_events_dir=Path("/workspace/bash_events"),
         workspace_path=Path("/workspace/project"),
-        **overrides,
+        turn_snapshot_binary=sandbox.daemon,
     )
-
-
-def test_server_state_is_excluded_from_captures(sandbox, monkeypatch):
-    monkeypatch.setenv("OH_PERSISTENCE_DIR", "/workspace/.openhands")
-    service = TurnSnapshotService.from_config(
-        _saas_config(turn_snapshot_binary=sandbox.daemon)
-    )
+    service = TurnSnapshotService.from_config(config)
     assert service is not None
-    assert service.exclude_paths == [
-        "/workspace/conversations",
-        "/workspace/bash_events",
-        "/workspace/.openhands",
-    ]
-    assert not any("project" in p for p in service.exclude_paths)
-
-
-def test_relative_config_paths_are_excluded_as_absolute_paths(
-    sandbox, monkeypatch, tmp_path
-):
-    monkeypatch.chdir(tmp_path)
-    base = Path(os.path.realpath(tmp_path))
-    paths = service_module.server_state_paths(Config())
-    assert paths[:2] == [
-        str(base / "workspace/conversations"),
-        str(base / "workspace/bash_events"),
-    ]
-    assert str(base / "workspace/.openhands") in paths
-    assert all(os.path.isabs(p) for p in paths)
-
-
-def test_default_persistence_dir_is_excluded(sandbox, monkeypatch, tmp_path):
-    home = tmp_path / "home"
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("USERPROFILE", str(home))
-    assert str(home / ".openhands") in service_module.server_state_paths(_saas_config())
-
-
-def test_a_state_dir_that_contains_the_workspace_is_not_excluded(sandbox):
-    config = Config(
-        conversations_path=Path("/workspace"),
-        bash_events_dir=Path("/workspace/bash_events"),
-        workspace_path=Path("/workspace/project"),
-    )
     paths = service_module.server_state_paths(config)
-    assert "/workspace" not in paths
-    assert "/workspace/bash_events" in paths
+    assert paths[:2] == ["/workspace/conversations", "/workspace/bash_events"]
+    assert "/workspace/.openhands/settings.json" in paths
+    assert "/workspace/.openhands/secrets.tmp.*" in paths
+    assert "/workspace/.openhands" not in paths
+    assert "/workspace/.openhands/skills" not in paths
+    assert "/workspace/.openhands/agents" not in paths
+    assert service._env()[service_module.EXCLUDE_ENV].split(":") == ["/keep*", *paths]
 
 
-def test_exclude_env_keeps_an_existing_value(sandbox, monkeypatch):
-    monkeypatch.setenv(service_module.EXCLUDE_ENV, "/data/cache*")
-    service = TurnSnapshotService(
-        binary=str(sandbox.daemon), exclude_paths=["/a", "/b"]
+def test_does_not_exclude_workspace_via_a_symlink(sandbox):
+    project = sandbox.root / "project"
+    project.mkdir()
+    alias = sandbox.root / "alias"
+    alias.symlink_to(sandbox.root, target_is_directory=True)
+    paths = service_module.server_state_paths(
+        Config(
+            conversations_path=alias,
+            workspace_path=project,
+        )
     )
-    assert service._env()[service_module.EXCLUDE_ENV] == "/data/cache*:/a:/b"
+    assert str(sandbox.root.resolve()) not in paths
 
 
-def test_exclude_env_is_left_alone_without_server_state(sandbox, monkeypatch):
-    service = TurnSnapshotService(binary=str(sandbox.daemon))
-    assert service_module.EXCLUDE_ENV not in service._env()
-    monkeypatch.setenv(service_module.EXCLUDE_ENV, "/x")
-    assert service._env()[service_module.EXCLUDE_ENV] == "/x"
-
-
-async def test_daemon_receives_the_exclude_list(sandbox, monkeypatch):
-    monkeypatch.setenv(service_module.EXCLUDE_ENV, "/keep")
-    service = TurnSnapshotService(
-        binary=str(sandbox.daemon),
-        socket_path=sandbox.socket,
-        exclude_paths=["/workspace/conversations", "/workspace/bash_events"],
+async def test_http_history_search_paginates_snapshot_metadata_after_reopen(tmp_path):
+    stored = StoredConversation(
+        id=uuid4(),
+        workspace=LocalWorkspace(working_dir=str(tmp_path)),
     )
-    assert await service.start()
-    await service.stop()
-    assert (
-        "exclude=/keep:/workspace/conversations:/workspace/bash_events key="
-        in (_log(sandbox)[0])
+    events = EventLog(LocalFileStore(str(tmp_path / stored.id.hex)))
+    user = MessageEvent(
+        source="user",
+        llm_message=Message(
+            role="user",
+            content=[TextContent(text="started")],
+        ),
     )
+    events.append(user)
+    snapshot = TurnSnapshotEvent(
+        capture_id=uuid4().hex,
+        parent_id=user.id,
+        message_ids=[user.id],
+        capture={"status": "pending"},
+    )
+    reply = MessageEvent(
+        source="agent",
+        llm_message=Message(
+            role="assistant",
+            content=[TextContent(text="done")],
+        ),
+        parent_id=user.id,
+    )
+    events.append(reply)
+    events.record_turn_snapshot(0, snapshot)
+    app = FastAPI()
+    app.include_router(event_read_router, prefix="/api")
+    service = EventService.for_persisted_events(stored, tmp_path)
+    app.dependency_overrides[get_event_service] = lambda: service
+    path = f"/api/conversations/{stored.id}/events"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://local"
+    ) as client:
+        response = await client.get(f"{path}/search", params={"limit": 1})
+        assert response.status_code == 200
+        assert [e["id"] for e in response.json()["items"]] == [user.id]
+        response = await client.get(
+            f"{path}/search",
+            params={
+                "page_id": response.json()["next_page_id"],
+            },
+        )
+        assert [e["id"] for e in response.json()["items"]] == [snapshot.id, reply.id]
+        response = await client.get(
+            f"{path}/search", params={"kind": "TurnSnapshotEvent"}
+        )
+        assert [e["message_ids"] for e in response.json()["items"]] == [[user.id]]
+        assert await service.get_event(snapshot.id) == snapshot
+        assert await service.count_events() == 3
+    assert len(service._events_for_read()) == 2

@@ -1,181 +1,293 @@
-"""Request a filesystem snapshot from the sandbox capture daemon."""
-
+import asyncio
+import contextlib
 import json
+import math
 import os
 import socket
 import threading
 import time
-from concurrent.futures import Future
-from datetime import UTC, datetime
-from typing import Any, Literal
+import uuid
+from collections.abc import Callable
+from concurrent.futures import Future, wait
+from queue import Full, Queue
+from typing import TypedDict
+
+from openhands.sdk.logger import get_logger
 
 
+logger = get_logger(__name__)
 SOCKET_ENV = "OH_TURN_SNAPSHOT_SOCKET"
 TIMEOUT_ENV = "OH_TURN_SNAPSHOT_TIMEOUT"
+MAX_CAPTURE_SECONDS = 2.0
+MAX_GATE_SECONDS = 0.05
+RETRY_SECONDS = 10.0
+MAX_REPLY_SIZE = 4096
+_WORKERS = threading.BoundedSemaphore(4)
+_DAEMONS: dict[str, "_Daemon"] = {}
+_DAEMONS_LOCK = threading.Lock()
+_STATUSES = {"pending", "partial", "skipped", "error"}
 
-SnapshotTrigger = Literal["idle", "message"]
 
-PING_TIMEOUT_SECONDS = 1.0
-PROBE_INTERVAL_SECONDS = 10.0
+class CaptureResult(TypedDict):
+    capture_id: str
+    status: str
+    reason: str
 
-_UNAVAILABLE = (TimeoutError, ConnectionError, FileNotFoundError)
+
+_ResultCallback = Callable[[CaptureResult], None]
+_METADATA: Queue[tuple[_ResultCallback, CaptureResult]] = Queue(maxsize=64)
+_METADATA_LOCK = threading.Lock()
+_metadata_started = False
 
 
-class _DaemonHealth:
-    """Per-daemon circuit breaker shared by every conversation in the process."""
+def _write_metadata() -> None:
+    while True:
+        callback, result = _METADATA.get()
+        try:
+            callback(result)
+        except Exception:
+            logger.debug("Could not record turn snapshot", exc_info=True)
+        finally:
+            _METADATA.task_done()
+            del callback, result
 
+
+def _ensure_metadata_writer() -> None:
+    global _metadata_started
+    if _metadata_started:
+        return
+    with _METADATA_LOCK:
+        if not _metadata_started:
+            threading.Thread(
+                target=_write_metadata, name="turn-snapshot-metadata", daemon=True
+            ).start()
+            _metadata_started = True
+
+
+def _submit_metadata(callback: _ResultCallback, result: CaptureResult) -> None:
+    try:
+        _METADATA.put_nowait((callback, result))
+    except Full:
+        pass
+
+
+class _Daemon:
     def __init__(self) -> None:
         self.lock = threading.Lock()
-        self.since: str | None = None
-        self.cause = ""
-        self.next_probe = 0.0
-        self.probing = False
+        self.active = False
+        self.retry_at = 0.0
 
-    def trip(self, cause: str) -> None:
-        with self.lock:
-            if self.since is None:
-                self.since = datetime.now(UTC).isoformat(timespec="seconds")
-                self.cause = cause
-            self.next_probe = time.monotonic() + PROBE_INTERVAL_SECONDS
 
-    def recover(self) -> None:
-        with self.lock:
-            self.since = None
-            self.cause = ""
+class TurnCapture:
+    def __init__(
+        self,
+        capture_id: str,
+        timeout: float,
+        daemon: _Daemon,
+        recovering: bool,
+        on_result: _ResultCallback,
+    ) -> None:
+        self.id = capture_id
+        self.deadline = time.monotonic() + timeout
+        self._gate_deadline: float | None = None
+        self._daemon = daemon
+        self._recovering = recovering
+        self._on_result = on_result
+        self._lock = threading.Lock()
+        self._done: Future[None] = Future()
+        self._socket: socket.socket | None = None
 
-    def skipped(self) -> dict[str, Any]:
-        return {
-            "status": "skipped",
-            "error": f"daemon unavailable since {self.since} ({self.cause})",
+    @property
+    def pending(self) -> bool:
+        return not self._done.done()
+
+    def _time_left(self) -> float:
+        remaining = (self._gate_deadline or self.deadline) - time.monotonic()
+        if remaining <= 0 or self._done.done():
+            raise TimeoutError("capture deadline exceeded")
+        return remaining
+
+    def _gate_budget(self) -> float:
+        with self._lock:
+            now = time.monotonic()
+            budget = 0 if self._recovering else MAX_GATE_SECONDS
+            self._gate_deadline = min(self.deadline, now + budget)
+            return max(0, self._gate_deadline - now)
+
+    def wait_before_mutation(self) -> None:
+        if self.pending:
+            wait([self._done], timeout=self._gate_budget())
+            self.abandon("mutation gate expired")
+
+    async def await_before_mutation(self) -> None:
+        if not self.pending:
+            return
+        try:
+            budget = self._gate_budget()
+            if budget > 0:
+                await asyncio.wait([asyncio.wrap_future(self._done)], timeout=budget)
+        finally:
+            self.abandon("mutation gate expired")
+
+    def abandon(self, reason: str) -> None:
+        with self._lock:
+            if self._done.done():
+                return
+            self._degrade()
+            self._done.set_result(None)
+            connection = self._socket
+        if connection is not None:
+            with contextlib.suppress(OSError):
+                connection.shutdown(socket.SHUT_RDWR)
+        self._record("skipped", reason)
+
+    def _record(self, status: str, reason: str) -> None:
+        _submit_metadata(
+            self._on_result, {"capture_id": self.id, "status": status, "reason": reason}
+        )
+
+    def _degrade(self) -> None:
+        with self._daemon.lock:
+            self._daemon.retry_at = time.monotonic() + RETRY_SECONDS
+
+    def _settle(self, status: str, reason: str) -> None:
+        with self._lock:
+            if self._done.done():
+                return
+            now = time.monotonic()
+            in_time = now < (self._gate_deadline or self.deadline)
+            if status in {"pending", "partial"} and in_time:
+                with self._daemon.lock:
+                    self._daemon.retry_at = 0
+            else:
+                self._degrade()
+            self._done.set_result(None)
+        if not in_time:
+            if now >= self.deadline:
+                status, reason = "error", "capture deadline exceeded"
+            else:
+                status, reason = "skipped", "mutation gate expired"
+        self._record(status, reason)
+
+    def _exchange(self, socket_path: str, conversation_id: str) -> CaptureResult:
+        request = {
+            "op": "capture",
+            "conversation_id": conversation_id,
+            "capture_id": self.id,
         }
-
-
-_HEALTH: dict[str, _DaemonHealth] = {}
-_HEALTH_LOCK = threading.Lock()
-
-
-def _health_for(socket_path: str) -> _DaemonHealth:
-    with _HEALTH_LOCK:
-        return _HEALTH.setdefault(socket_path, _DaemonHealth())
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            try:
+                with self._lock:
+                    self._time_left()
+                    self._socket = connection
+                connection.settimeout(self._time_left())
+                connection.connect(socket_path)
+                connection.settimeout(self._time_left())
+                connection.sendall(json.dumps(request).encode() + b"\n")
+                buf = bytearray()
+                while b"\n" not in buf:
+                    connection.settimeout(self._time_left())
+                    chunk = connection.recv(MAX_REPLY_SIZE - len(buf))
+                    if not chunk:
+                        raise ValueError("incomplete capture reply")
+                    buf.extend(chunk)
+                self._time_left()
+            finally:
+                with self._lock:
+                    self._socket = None
+        reply = json.loads(buf)
+        if not isinstance(reply, dict) or reply.get("capture_id") != self.id:
+            raise ValueError("unexpected capture reply")
+        status = reply.get("status")
+        reason = reply.get("reason", "")
+        if not isinstance(status, str) or status not in _STATUSES:
+            raise ValueError("invalid capture status")
+        if not isinstance(reason, str):
+            raise ValueError("invalid capture reason")
+        return {"capture_id": self.id, "status": status, "reason": reason}
 
 
 class TurnSnapshotter:
-    def __init__(self, socket_path: str, timeout: float):
+    def __init__(self, socket_path: str, timeout: float = MAX_CAPTURE_SECONDS) -> None:
         self.socket_path = socket_path
-        self.timeout = timeout
-        self._health = _health_for(socket_path)
+        self.timeout = min(timeout, MAX_CAPTURE_SECONDS)
+        with _DAEMONS_LOCK:
+            self._daemon = _DAEMONS.setdefault(socket_path, _Daemon())
+        with contextlib.suppress(Exception):
+            _ensure_metadata_writer()
 
     @classmethod
     def from_env(cls) -> "TurnSnapshotter | None":
         path = os.environ.get(SOCKET_ENV)
-        if not path:
+        if not path or not hasattr(socket, "AF_UNIX"):
             return None
-        return cls(path, float(os.environ.get(TIMEOUT_ENV, "30")))
-
-    def capture(
-        self,
-        conversation_id: str,
-        message_ids: list[str],
-        message: str,
-        trigger: SnapshotTrigger = "message",
-    ) -> dict[str, Any]:
-        health = self._health
-        skipped = self._gate()
-        if skipped is not None:
-            return skipped
         try:
-            reply = self._exchange(
-                {
-                    "op": "capture",
-                    "conversation_id": conversation_id,
-                    "trigger": trigger,
-                    "message_ids": message_ids,
-                    "message": message,
-                },
-                self.timeout,
-            )
-        except _UNAVAILABLE as e:
-            health.trip(f"{type(e).__name__}: {e}")
-            return _error(e)
-        except Exception as e:
-            return _error(e)
-        health.recover()
-        return reply
-
-    def _gate(self) -> dict[str, Any] | None:
-        """Return a skipped reply while degraded, probing the daemon when due."""
-        health = self._health
-        with health.lock:
-            if health.since is None:
+            timeout = float(os.environ.get(TIMEOUT_ENV, str(MAX_CAPTURE_SECONDS)))
+            if not math.isfinite(timeout) or timeout <= 0:
                 return None
-            if health.probing or time.monotonic() < health.next_probe:
-                return health.skipped()
-            health.probing = True
-        try:
-            reply = self.ping(PING_TIMEOUT_SECONDS)
-            alive = (
-                reply.get("status") == "ok"
-                and reply.get("busy_ms", 0) < self.timeout * 1000
-            )
-        finally:
-            with health.lock:
-                health.probing = False
-                health.next_probe = time.monotonic() + PROBE_INTERVAL_SECONDS
-        if not alive:
-            with health.lock:
-                return health.skipped()
-        health.recover()
-        return None
+            return cls(path, timeout)
+        except (ValueError, OSError):
+            return None
 
     def start(
-        self,
-        conversation_id: str,
-        message_ids: list[str],
-        message: str,
-        trigger: SnapshotTrigger = "message",
-    ) -> Future[dict[str, Any]]:
-        """Run :meth:`capture` on a daemon thread; the future never raises."""
-        future: Future[dict[str, Any]] = Future()
-        future.set_running_or_notify_cancel()
-        threading.Thread(
-            target=lambda: future.set_result(
-                self.capture(conversation_id, message_ids, message, trigger)
-            ),
-            name="turn-snapshot",
-            daemon=True,
-        ).start()
-        return future
+        self, conversation_id: str, on_result: _ResultCallback
+    ) -> TurnCapture | None:
+        capture_id = uuid.uuid4().hex
+        daemon = self._daemon
+        with daemon.lock:
+            recovering = daemon.retry_at != 0
+            if daemon.active:
+                reason = "capture already in flight"
+            elif time.monotonic() < daemon.retry_at:
+                reason = "capture daemon cooling down"
+            elif not _WORKERS.acquire(blocking=False):
+                reason = "capture worker capacity reached"
+            else:
+                reason = ""
+                daemon.active = True
+        if reason:
+            _submit_metadata(
+                on_result,
+                {"capture_id": capture_id, "status": "skipped", "reason": reason},
+            )
+            return None
 
-    def flush(self, timeout: float) -> dict[str, Any]:
-        return self._request({"op": "flush", "timeout": timeout}, timeout + 5)
-
-    def ping(self, timeout: float = 1.0) -> dict[str, Any]:
-        return self._request({"op": "ping"}, timeout)
-
-    def _request(self, request: dict[str, Any], timeout: float) -> dict[str, Any]:
         try:
-            return self._exchange(request, timeout)
-        except Exception as e:
-            return _error(e)
+            capture = TurnCapture(
+                capture_id, self.timeout, daemon, recovering, on_result
+            )
+            threading.Thread(
+                target=self._capture,
+                args=(capture, conversation_id),
+                name="turn-snapshot",
+                daemon=True,
+            ).start()
+            return capture
+        except Exception:
+            with daemon.lock:
+                daemon.active = False
+                daemon.retry_at = time.monotonic() + RETRY_SECONDS
+            _WORKERS.release()
+            _submit_metadata(
+                on_result,
+                {
+                    "capture_id": capture_id,
+                    "status": "error",
+                    "reason": "capture worker unavailable",
+                },
+            )
+            return None
 
-    def _exchange(self, request: dict[str, Any], timeout: float) -> dict[str, Any]:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-            s.settimeout(timeout)
-            s.connect(self.socket_path)
-            s.sendall(json.dumps(request).encode() + b"\n")
-            buf = b""
-            while not buf.endswith(b"\n"):
-                chunk = s.recv(65536)
-                if not chunk:
-                    break
-                buf += chunk
-        if not buf.strip():
-            raise ValueError("empty reply")
-        reply = json.loads(buf)
-        if not isinstance(reply, dict):
-            raise ValueError(f"reply is not an object: {reply!r}")
-        return reply
-
-
-def _error(e: Exception) -> dict[str, Any]:
-    return {"status": "error", "error": f"{type(e).__name__}: {e}"}
+    def _capture(self, capture: TurnCapture, conversation_id: str) -> None:
+        try:
+            try:
+                result = capture._exchange(self.socket_path, conversation_id)
+            except Exception:
+                capture._settle("error", "capture request failed")
+            else:
+                capture._settle(result["status"], result["reason"])
+        finally:
+            capture.abandon("capture worker interrupted")
+            with self._daemon.lock:
+                self._daemon.active = False
+            _WORKERS.release()
