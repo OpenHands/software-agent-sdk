@@ -133,7 +133,7 @@ async def list_marketplaces(
     store: FileSettingsStore = Depends(get_settings_store),
 ) -> list[MarketplaceSource]:
     """List the instance and personal marketplaces, default first."""
-    settings = await _load_settings(store)
+    settings = await run_store(_load_settings, store)
     return [describe(source) for source in list_sources(config, settings)]
 
 
@@ -257,7 +257,7 @@ def refresh_marketplace(
     secrets_store: FileSecretsStore = Depends(get_secrets_store),
 ) -> MarketplaceSource:
     """Fetch the marketplace again and return its new state."""
-    source = _require(_sources(config, settings_store), name)
+    source = _require(list_sources(config, _load_settings(settings_store)), name)
     get_catalog(source, _secret_lookup(secrets_store), refresh=True)
     return describe(source)
 
@@ -278,7 +278,7 @@ def get_marketplace_catalog(
     A marketplace that cannot be fetched contributes an error and no entries;
     the others are still returned.
     """
-    sources = _sources(config, settings_store)
+    sources = list_sources(config, _load_settings(settings_store))
     if marketplace is not None:
         sources = [_require(sources, marketplace)]
     return combined_catalog(sources, _secret_lookup(secrets_store))
@@ -309,7 +309,7 @@ async def install_marketplace_entry(
     MCP servers and automation templates are configured by the client, which
     reads their catalog entries.
     """
-    settings = await _load_settings(settings_store)
+    settings = await run_store(_load_settings, settings_store)
     source = _require(list_sources(config, settings), name)
     if source.token_secret is not None:
         raise Unprocessable(
@@ -351,17 +351,9 @@ async def install_marketplace_entry(
     return InstallMarketplaceEntryResponse(kind="app", app=app)
 
 
-def _sources(config: Config, store: FileSettingsStore) -> list[ScopedSource]:
+def _load_settings(store: FileSettingsStore) -> PersistedSettings:
     try:
-        settings = store.load() or PersistedSettings()
-    except RuntimeError:
-        raise Conflict(_CORRUPT_SETTINGS)
-    return list_sources(config, settings)
-
-
-async def _load_settings(store: FileSettingsStore) -> PersistedSettings:
-    try:
-        return await run_store(store.load) or PersistedSettings()
+        return store.load() or PersistedSettings()
     except RuntimeError:
         raise Conflict(_CORRUPT_SETTINGS)
 

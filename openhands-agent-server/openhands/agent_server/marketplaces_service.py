@@ -36,6 +36,7 @@ from openhands.sdk.logger import get_logger
 from openhands.sdk.marketplace import (
     MarketplaceRegistration,
     MarketplaceScope,
+    ScopedMarketplace,
     compose_marketplaces,
 )
 from openhands.sdk.marketplace.catalog import (
@@ -97,16 +98,12 @@ class CombinedMarketplaceCatalog(BaseModel):
 
 
 @dataclass(frozen=True, slots=True)
-class ScopedSource:
-    registration: MarketplaceRegistration
-    scope: MarketplaceScope
+class ScopedSource(ScopedMarketplace):
+    """A combined marketplace and what this server stores about it."""
+
     trusted: bool
     token_secret: str | None
     is_default: bool
-
-    @property
-    def name(self) -> str:
-        return self.registration.name
 
     @property
     def fingerprint(self) -> tuple[object, ...]:
