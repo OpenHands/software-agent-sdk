@@ -233,6 +233,66 @@ def test_entry_pointing_outside_the_repository_is_an_error(tmp_path: Path) -> No
     assert "outside the repo" in error.message
 
 
+def test_wrongly_shaped_fields_do_not_break_the_catalog(tmp_path: Path) -> None:
+    root = _extensions_repo(tmp_path / "repo")
+    _write(
+        root / "integrations" / "catalog" / "odd.json",
+        {"id": "odd", "connectionOptions": [{"transport": "stdio"}, 5]},
+    )
+    _write(
+        root / "integrations" / "catalog" / "odder.json",
+        {"id": "odder", "connectionOptions": 5},
+    )
+    _write(
+        root / "automations" / "catalog" / "odd" / "manifest.json",
+        {"id": "odd-template", "requires": ["github"]},
+    )
+
+    catalog = load_catalog(MarketplaceRegistration(name="acme", source=str(root)))
+
+    entries = _by_id(catalog)
+    assert entries["mcp:odd@acme"].runs_code is False
+    assert "mcp:odder@acme" in entries
+    assert entries["automation:odd-template@acme"].requires == []
+
+
+def test_catalog_files_linked_from_outside_are_errors(tmp_path: Path) -> None:
+    root = _extensions_repo(tmp_path / "repo")
+    _write(tmp_path / "secret.json", {"id": "secret", "token": "x"})
+    (root / "integrations" / "catalog" / "secret.json").symlink_to(
+        tmp_path / "secret.json"
+    )
+
+    catalog = load_catalog(MarketplaceRegistration(name="acme", source=str(root)))
+
+    assert "mcp:secret@acme" not in _by_id(catalog)
+    assert ("mcp", "secret.json") in {(e.kind, e.entry) for e in catalog.errors}
+
+
+def test_sources_that_only_look_remote_stay_inside_the_repo(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    _write(
+        root / ".plugin" / "marketplace.json",
+        {
+            "name": "x",
+            "owner": {"name": "X"},
+            "skills": [
+                {"name": "colon", "source": "../../../../tmp/a:b"},
+                {"name": "file-url", "source": "file:///etc"},
+            ],
+        },
+    )
+    registration = MarketplaceRegistration(name="x", source="github:me/x")
+    with patch(
+        "openhands.sdk.marketplace.catalog.fetch_plugin_with_resolution",
+        return_value=(root, "d" * 40),
+    ):
+        catalog = load_catalog(registration)
+
+    assert catalog.entries == []
+    assert {e.entry for e in catalog.errors} == {"colon", "file-url"}
+
+
 def test_bad_entries_are_errors_and_the_rest_still_loads(tmp_path: Path) -> None:
     root = _extensions_repo(tmp_path / "repo")
     _write(root / "integrations" / "catalog" / "broken.json", "{not json")
