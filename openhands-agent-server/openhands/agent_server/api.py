@@ -58,6 +58,7 @@ from openhands.agent_server.dependencies import (
     check_workspace_session,
 )
 from openhands.agent_server.errors import GatewayTimeout, status_for
+from openhands.agent_server.epic_poem_router import epic_poem_router
 from openhands.agent_server.experimental_features_router import (
     experimental_features_router,
 )
@@ -683,6 +684,7 @@ def _add_api_routes(app: FastAPI) -> None:
     api_router.include_router(provider_connections_router)
     api_router.include_router(mcp_router)
     api_router.include_router(experimental_features_router)
+    api_router.include_router(epic_poem_router)
     api_router.include_router(settings_router)
     api_router.include_router(workspaces_router)
     api_router.include_router(projects_router)
