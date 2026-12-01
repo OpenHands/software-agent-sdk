@@ -560,6 +560,7 @@ def test_root_span_logs_context_failure_and_remains_endable(caplog):
         )
         root.end()
 
+    backend.set_span_tags.assert_called_once_with(["private-tag"])
     backend.start_span.return_value.end.assert_called_once_with()
     records = [r for r in caplog.records if r.name == laminar.logger.name]
     assert len(records) == 1
