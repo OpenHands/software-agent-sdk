@@ -14,7 +14,7 @@ persistence directory and workspace) with this directory on PYTHONPATH:
 
 `make_llm()` without a script returns the run's real model (`control-sdk new
 --llm deepseek-flash`), reading the key from DEEPSEEK_API_KEY at call time, or,
-with $LLM_BASE_URL and $LLM_API_KEY set, deepseek-flash through that LiteLLM
+with $LLM_BASE_URL and $LLM_API_KEY set, the same model through that LiteLLM
 proxy (as `control-agent-server llm preset deepseek` does). A missing key exits
 3, which `control-sdk` and `sdk-map run` report as blocked.
 Keys are never printed or written.
@@ -49,6 +49,7 @@ MODELS: dict[str, dict[str, str]] = {
 # proxy instead, with the model name it serves.
 PROXY_MODELS: dict[str, str] = {
     "deepseek-flash": "litellm_proxy/deepseek-v4.1-flash",
+    "deepseek-pro": "litellm_proxy/deepseek-v4-pro",
 }
 PROXY_ENVS = (
     ("SDK_VERIFY_LLM_BASE_URL", "SDK_VERIFY_LLM_API_KEY"),

@@ -337,7 +337,8 @@ Every model in the scripted bullets is a real `LLM` answering from its own local
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --llm deepseek-flash --field run)
   control-sdk program S03/live_switch \
-    --check first_model eq deepseek/deepseek-flash --check second_model eq deepseek/deepseek-v4-pro \
+    --check first_model matches '^(deepseek/deepseek-flash|litellm_proxy/deepseek-v4\.1-flash)$' \
+    --check second_model matches '^(deepseek/deepseek-v4-pro|litellm_proxy/deepseek-v4-pro)$' \
     --check status eq finished --check usage_ids contains profile:pro --check calls.agent ge 1 --check calls.profile:pro ge 1
   ```
 - **Examples 05, 37 and 39 (`S03.registry-crud`, `S03.profile-save-load`, `S03.fallback-transient`).** Live (37 makes no model call but runs with the others).
