@@ -13,30 +13,6 @@ process.stdin.on("data", (chunk) => {
 });
 process.stdin.on("end", () => start(JSON.parse(input)));
 
-function builtinExtensionArgs(root, directory) {
-  const builtins = path.join(root, "lib", "vscode", "extensions");
-  const name = "openhands-chat-defaults";
-  if (fs.existsSync(path.join(builtins, name, "package.json"))) return [];
-
-  // A stock CODE_SERVER_ROOT may be read-only. code-server accepts one
-  // built-in directory, so include its original extensions in the override.
-  const combined = path.join(directory, "extensions");
-  try {
-    fs.mkdirSync(combined);
-    for (const entry of fs.readdirSync(builtins)) {
-      fs.symlinkSync(path.resolve(builtins, entry), path.join(combined, entry));
-    }
-    fs.symlinkSync(
-      path.join(__dirname, "vscode_extensions", name),
-      path.join(combined, name),
-    );
-    return ["--builtin-extensions-dir", combined];
-  } catch (error) {
-    console.warn("Could not load OpenHands editor defaults:", error.message);
-    return [];
-  }
-}
-
 function start(config) {
   const prefix = config.basePath
     ? "/" + config.basePath.replace(/^\/+|\/+$/g, "")
@@ -242,7 +218,6 @@ function start(config) {
         ".local/share/openhands-code-server",
         String(config.port),
       ),
-      ...builtinExtensionArgs(config.root, directory),
     ],
     { env, stdio: ["ignore", "pipe", "pipe"] },
   );
