@@ -2,6 +2,7 @@
 
 import math
 import re
+import threading
 import time
 import uuid
 from enum import Enum
@@ -193,6 +194,9 @@ class TerminalSession(TerminalSessionBase):
         # Store the last command for interactive input handling
         self.prev_status = None
         self.prev_output = ""
+        self._interrupt_lock = threading.Lock()
+        self._command_active = False
+        self._executor_signal_sent: str | None = None
         # Completion suffix for a heredoc script. Keep it on the session so a
         # timeout or follow-up poll can recognize and strip it too.
         self._boundary_marker: re.Pattern[str] | None = None
@@ -233,7 +237,18 @@ class TerminalSession(TerminalSessionBase):
 
     def interrupt(self) -> bool:
         """Interrupt the currently running command (equivalent to Ctrl+C)."""
-        return self.terminal.interrupt()
+        with self._interrupt_lock:
+            sent = self.terminal.interrupt()
+            if sent and self._command_active:
+                self._executor_signal_sent = self.terminal.interrupt_signal
+            return sent
+
+    def _record_interrupt(self, metadata: CmdOutputMetadata, *, finished: bool) -> None:
+        with self._interrupt_lock:
+            metadata.executor_signal_sent = self._executor_signal_sent
+            if finished:
+                self._command_active = False
+                self._executor_signal_sent = None
 
     def is_running(self) -> bool:
         """Check if a command is currently running."""
@@ -277,6 +292,7 @@ class TerminalSession(TerminalSessionBase):
             continue_prefix: Prefix for continuation output
             is_final: If True, flush any pending filter state (command completed)
         """
+        self._record_interrupt(metadata, finished=is_final)
         # remove the previous command output from the new output if any
         if self.prev_output:
             command_output = raw_command_output.removeprefix(self.prev_output)
@@ -586,6 +602,8 @@ class TerminalSession(TerminalSessionBase):
 
     def _closed_observation(self, command: str) -> TerminalObservation:
         self.prev_status = TerminalCommandStatus.INTERRUPTED
+        metadata = CmdOutputMetadata()
+        self._record_interrupt(metadata, finished=True)
         output = ""
         if not self._closed:
             try:
@@ -601,6 +619,7 @@ class TerminalSession(TerminalSessionBase):
             "The result is unknown. "
             "Use reset=True to start a new session; the command was not retried.]",
             command=command,
+            metadata=metadata,
             exit_code=-1,
             is_error=True,
         )
@@ -816,10 +835,11 @@ class TerminalSession(TerminalSessionBase):
                 logger.debug(
                     "Sending command (command_length=%s)", len(command_to_send)
                 )
-                self.terminal.send_keys(
-                    command_to_send,
-                    enter=not is_special_key,
-                )
+                with self._interrupt_lock:
+                    self.terminal.send_keys(command_to_send, enter=not is_special_key)
+                    if not is_special_key:
+                        self._command_active = True
+                        self._executor_signal_sent = None
                 if boundary_command is not None:
                     self.terminal.send_keys(boundary_command)
 
