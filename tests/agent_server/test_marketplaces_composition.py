@@ -2,12 +2,12 @@
 
 import pytest
 
-from openhands.sdk.marketplace import (
-    MarketplaceRegistration,
+from openhands.agent_server.marketplaces_composition import (
     compose_marketplaces,
     derive_marketplace_name,
     duplicate_marketplace_names,
 )
+from openhands.sdk.marketplace import MarketplaceRegistration
 
 
 def _reg(name: str, owner: str = "acme", **extra) -> dict:

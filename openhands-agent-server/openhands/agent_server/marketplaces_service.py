@@ -24,6 +24,11 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, Field
 
 from openhands.agent_server.config import Config
+from openhands.agent_server.marketplaces_composition import (
+    MarketplaceScope,
+    ScopedMarketplace,
+    compose_marketplaces,
+)
 from openhands.agent_server.persistence import (
     PersistedSettings,
 )
@@ -33,12 +38,7 @@ from openhands.sdk.extensions.fetch import (
     parse_extension_source,
 )
 from openhands.sdk.logger import get_logger
-from openhands.sdk.marketplace import (
-    MarketplaceRegistration,
-    MarketplaceScope,
-    ScopedMarketplace,
-    compose_marketplaces,
-)
+from openhands.sdk.marketplace import MarketplaceRegistration
 from openhands.sdk.marketplace.catalog import (
     CatalogEntry,
     CatalogError,

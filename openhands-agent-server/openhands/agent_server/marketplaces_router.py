@@ -27,6 +27,10 @@ from openhands.agent_server.dependencies import (
     get_stores,
 )
 from openhands.agent_server.errors import error_responses
+from openhands.agent_server.marketplaces_composition import (
+    derive_marketplace_name,
+    duplicate_marketplace_names,
+)
 from openhands.agent_server.marketplaces_service import (
     CombinedMarketplaceCatalog,
     InstalledItem,
@@ -65,10 +69,6 @@ from openhands.agent_server.skills_router import (
     list_installed_skills_endpoint,
 )
 from openhands.sdk.errors import Conflict, Forbidden, NotFound, Unprocessable
-from openhands.sdk.marketplace import (
-    derive_marketplace_name,
-    duplicate_marketplace_names,
-)
 from openhands.sdk.mcp.config import MCPServer
 
 
