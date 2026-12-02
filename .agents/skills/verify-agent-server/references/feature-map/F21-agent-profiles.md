@@ -40,6 +40,7 @@ Routes: `GET /api/agent-profiles`, `GET /api/agent-profiles/{name}`,
 - `F21.not-found`: GET, rename and stored materialize of an unknown name are 404 `Agent profile '<name>' not found`, activate of an unknown id or of a name is 404, and DELETE of an unknown name is 200.
 - `F21.activate`: `POST /api/agent-profiles/{profile_id}/activate` sets only `active_agent_profile_id` (`agent_settings_applied` false): the list and settings show the id and `agent_settings` is unchanged.
 - `F21.activate-corrupt-settings`: with an unparsable `settings.json`, activate answers 500 `Failed to activate agent profile` (where LLM and meta-profile activation answer 409) and leaves the file as it was; the same activation works again once the file is restored.
+- `F21.corrupt-settings-fail-closed`: with an unparsable `settings.json`, the list and a stored materialize answer 409 `Settings file is corrupted or encrypted with a different key` instead of building from defaults, and DELETE of a stored profile is 409 with the profile file still there; GET by name (which reads only the profile file) stays 200, and DELETE works again once the file is restored.
 - `F21.rename`: rename moves the profile to the new name with the same `id` and `revision`, keeps the active pointer, frees the old name (404), answers 200 "unchanged" for the same name and 409 when the target exists.
 - `F21.delete`: DELETE removes the profile file; deleting another profile leaves the pointer alone, deleting the active one selects the existing default, or reseeds it when absent.
 - `F21.delete-active-acp-reset`: deleting the active profile while `agent_settings` are ACP resets them to OpenHands defaults, keeps the server's `mcp_config`, and selects the default profile.
@@ -130,8 +131,9 @@ Preconditions:
   ACP reset bullet leaves the MCP server `qa-f21-mcp` for the materialize
   bullets; the draft bullet deletes it. The two seed bullets each launch
   and stop a server of their own.
-- `F21.activate-corrupt-settings` overwrites the run's `settings.json` and
-  puts the original back (also on failure). `F21.acp-skill-sourcing`
+- `F21.activate-corrupt-settings` and `F21.corrupt-settings-fail-closed`
+  overwrite the run's `settings.json` and put the original back (also on
+  failure). `F21.acp-skill-sourcing`
   restarts the run twice (with `OH_ACP_SKILL_SOURCING=openhands_managed`,
   then with `--reset-config`). `F21.store-busy`, `F21.launch-store-busy`
   and `F21.busy-blocks-server` hold the store lock for about 30 seconds
@@ -399,6 +401,39 @@ printf -- '---\nname: qa-f21-skill\ndescription: QA F21 user skill\n---\nQA_F21_
   and the file still holds the corrupt text: the server refused to replace
   it with defaults. With the original file back, activation is 200 again
   and the settings, key included, are intact.
+- **Reads and delete over a corrupt settings file (`F21.corrupt-settings-fail-closed`).**
+  The same unparsable `settings.json` as the activation bullet, with a
+  throwaway profile to try to delete; the original file comes back on exit.
+
+  Requires: `F21.save-create`
+  ```sh
+  SETTINGS="$AGENT_SERVER_VERIFY_RUN/home/.openhands/settings.json"
+  KEEP="$AGENT_SERVER_VERIFY_RUN/private/qa-f21-settings-reads.json"
+  cp "$SETTINGS" "$KEEP"
+  trap 'cp "$KEEP" "$SETTINGS" && rm -f "$KEEP"; control-agent-server api DELETE /api/agent-profiles/qa-f21-doomed --expect 200,409 >/dev/null || true' EXIT
+  control-agent-server api POST /api/agent-profiles/qa-f21-doomed --json '{"llm_profile_ref": "deepseek-flash"}' --expect 201
+  control-agent-server api GET /api/agent-profiles --expect 200 --quiet
+  printf '{not json' > "$SETTINGS"
+  control-agent-server api GET /api/agent-profiles --expect 409 \
+    --check detail eq 'Settings file is corrupted or encrypted with a different key' --save F21.corrupt-settings-fail-closed/list
+  control-agent-server api POST /api/agent-profiles/qa-f21-coder/materialize --json '{}' --expect 409 \
+    --check detail eq 'Settings file is corrupted or encrypted with a different key' --save F21.corrupt-settings-fail-closed/materialize
+  control-agent-server api GET /api/agent-profiles/qa-f21-coder --expect 200 --check profile.id eq "$CODER"
+  control-agent-server api DELETE /api/agent-profiles/qa-f21-doomed --expect 409 \
+    --check detail eq 'Settings file is corrupted or encrypted with a different key' --save F21.corrupt-settings-fail-closed/delete
+  control-agent-server state ls 'home/.openhands/agent-profiles/qa-f21-doomed.json' --expect-count 1
+  test "$(cat "$SETTINGS")" = '{not json'
+  cp "$KEEP" "$SETTINGS"
+  control-agent-server api GET /api/agent-profiles --expect 200 --field profiles | jq -e 'map(.name) | index("qa-f21-doomed") != null'
+  control-agent-server api DELETE /api/agent-profiles/qa-f21-doomed --expect 200
+  control-agent-server state ls 'home/.openhands/agent-profiles/qa-f21-doomed.json' --expect-count 0
+  ```
+  Over the corrupt file the list and the stored materialize are 409 rather
+  than answers built from default settings; reading one profile by name
+  does not touch the settings and stays 200. DELETE reads the settings
+  before removing anything, so it is 409 and `qa-f21-doomed.json` is still
+  on disk. The corrupt text is left as written; with the original file
+  back the list shows the profile and DELETE removes it.
 - **Rename (`F21.rename`).** Rename the active profile, then the edge cases.
 
   Requires: `F21.save-create`, `F21.acp-kind`
