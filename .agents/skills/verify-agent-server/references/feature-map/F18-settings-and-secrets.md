@@ -1156,10 +1156,12 @@ Preconditions:
   later `--rotate-secret-key` into a no-op.
 - The Fernet key is the SHA-256 of the cipher key string, URL-safe base64
   encoded, so any `OH_SECRET_KEY` string is valid (`F18.secret-key-any-value`).
-  `cryptography` 51 and later refuse a Fernet key text with standard-base64
-  `+` or `/`, so that recipe is the one that breaks if the derivation ever
-  stops being URL-safe; `cryptography` 50 (what `uv sync` installs here)
-  accepts either encoding.
+  Newer `cryptography` releases refuse a Fernet key text with
+  standard-base64 `+` or `/`, so that recipe is the one that breaks if the
+  derivation ever stops being URL-safe. Agent Canvas pins an Agent Server
+  release that still derives with standard base64, so a Canvas key of that
+  kind needs the pin bump or Canvas's own key check
+  (OpenHands/OpenHands#20220).
 - `**********` (and an empty string) posted as a secret means "no secret"
   in a settings PATCH, where it clears the key; a secrets PUT refuses it (and
   a blank value) with a validation 422 on `value` (`F18.secret-empty-value`).
