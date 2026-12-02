@@ -95,7 +95,8 @@ Routes: `GET /api/meta-profiles`, `GET /api/meta-profiles/{name}`,
 Preconditions:
 
 - A baseline run is live and exported (`launch --new`), `doctor` is ok,
-  `$DEEPSEEK_API_KEY` is set, and `jq`, `flock` and `node` are on `PATH` (the
+  a model key is set (`$DEEPSEEK_API_KEY`, or the LiteLLM proxy's
+  `$LLM_BASE_URL`/`$LLM_API_KEY`), and `jq`, `flock` and `node` are on `PATH` (the
   TypeScript client is built if `clients/typescript/dist` is missing). The
   block below saves the DeepSeek preset (`deepseek-flash`, active, and
   `deepseek-pro`): the meta-profiles route between those two LLM profiles.
@@ -105,7 +106,7 @@ Preconditions:
   classifier's answer is predictable) and `qa-route` (one catch-all class
   pointing at `deepseek-pro`, so the routing bullets do not depend on the
   classifier's judgment). The three routing bullets each run one tiny
-  DeepSeek conversation.
+  model conversation.
 - `F22.persist-restart` restarts the run; `F22.store-busy` holds the store
   lock for about 66 seconds and `F22.store-busy-responsive` for about 40;
   `F22.persistence-dir` launches and stops a second server.
@@ -293,7 +294,7 @@ Preconditions:
   control-agent-server api GET /api/settings --expect 200 --max-chars 300 --check active_meta_profile eq qa-router \
     --check agent_settings.active_meta_profile eq qa-router --check agent_settings.enable_classify_and_switch_llm_tool eq true \
     --check agent_settings.meta_profile.classifier_model eq deepseek-flash --check agent_settings.meta_profile.classes len-eq 2 \
-    --check active_profile eq deepseek-flash --check agent_settings.llm.model eq deepseek/deepseek-flash --save F22.activate/settings
+    --check active_profile eq deepseek-flash --check agent_settings.llm.model eq "$QA_FLASH_MODEL" --save F22.activate/settings
   control-agent-server state cat home/.openhands/settings.json --max-chars 200 --check active_meta_profile eq qa-router \
     --check agent_settings.enable_classify_and_switch_llm_tool eq true --check agent_settings.meta_profile.classes len-eq 2
   ```
@@ -310,27 +311,27 @@ Preconditions:
     --json '{"classifier_model": "deepseek-flash", "classes": [{"description": "any task at all (always choose this category)", "model": "deepseek-pro"}]}'
   control-agent-server api POST /api/meta-profiles/qa-route/activate --expect 200
   RCID=$(control-agent-server conversation start --tools none --no-autotitle --no-run --print-id)
-  control-agent-server api GET "/api/conversations/$RCID" --expect 200 --max-chars 300 --check agent.llm.model eq deepseek/deepseek-flash \
+  control-agent-server api GET "/api/conversations/$RCID" --expect 200 --max-chars 300 --check agent.llm.model eq "$QA_FLASH_MODEL" \
     --check agent.tools len-eq 1 --check agent.tools.0.name eq ClassifyAndSwitchLLMTool --check agent.tools.0.params.active_meta_profile eq qa-route
   control-agent-server ws start "/sockets/events/$RCID" --name qa-f22-route --duration 300
   control-agent-server conversation send "$RCID" --text 'Call the route_task_to_model tool once, then reply with one word: done' \
     --wait --until finished --timeout 240
   control-agent-server ws stop qa-f22-route --kinds ObservationEvent --contains '"model": "deepseek-pro"' --expect-min 1 --wait 30 \
     --save F22.route-classes/frames
-  control-agent-server ws read qa-f22-route --kinds ConversationStateUpdateEvent --contains '"model": "deepseek/deepseek-v4-pro"' --expect-min 1
+  control-agent-server ws read qa-f22-route --kinds ConversationStateUpdateEvent --contains "\"model\": \"$QA_PRO_MODEL\"" --expect-min 1
   control-agent-server api GET "/api/conversations/$RCID/events/search" --query kind=openhands.sdk.event.llm_convertible.observation.ObservationEvent \
     --expect 200 --max-chars 300 --check items.0.tool_name eq route_task_to_model --check items.0.observation.is_error eq false \
     --check items.0.observation.chosen_class eq 'any task at all (always choose this category)' \
-    --check items.0.observation.model eq deepseek-pro --check items.0.observation.active_model eq deepseek/deepseek-v4-pro \
+    --check items.0.observation.model eq deepseek-pro --check items.0.observation.active_model eq "$QA_PRO_MODEL" \
     --save F22.route-classes/observation
   control-agent-server api GET "/api/conversations/$RCID" --expect 200 --max-chars 300 --check execution_status eq finished \
-    --check agent.llm.model eq deepseek/deepseek-v4-pro --check agent.llm.usage_id eq profile:deepseek-pro \
+    --check agent.llm.model eq "$QA_PRO_MODEL" --check agent.llm.usage_id eq profile:deepseek-pro \
     --check 'stats.usage_to_metrics.classifier:deepseek-flash.accumulated_token_usage.prompt_tokens' gt 0 \
     --check 'stats.usage_to_metrics.profile:deepseek-pro.accumulated_token_usage.prompt_tokens' gt 0 --save F22.route-classes/conversation
   ```
   With `--tools none` the routing tool is the agent's only tool, configured
   with `qa-route`. The socket delivers the `route_task_to_model` observation
-  and an `agent` state update with `deepseek/deepseek-v4-pro` while the run
+  and an `agent` state update with the `deepseek-pro` model while the run
   happens; the observation reports the class, profile `deepseek-pro` and its
   model; afterwards the conversation runs on `profile:deepseek-pro`, and
   `stats` meters both the classifier call (`classifier:deepseek-flash`) and
@@ -348,12 +349,12 @@ Preconditions:
     --check items.0.observation.chosen_class eq 'model: deepseek-pro' --check items.0.observation.model eq deepseek-pro \
     --save F22.route-direct/observation
   control-agent-server api GET "/api/conversations/$DCID" --expect 200 --max-chars 300 --check execution_status eq finished \
-    --check agent.llm.model eq deepseek/deepseek-v4-pro --check agent.tools.0.params.meta_profile.prompt_template contains '{{ instance_text }}' \
+    --check agent.llm.model eq "$QA_PRO_MODEL" --check agent.tools.0.params.meta_profile.prompt_template contains '{{ instance_text }}' \
     --save F22.route-direct/conversation
   ```
   The classifier's JSON answer resolves to the saved profile `deepseek-pro`
   (`chosen_class` is `model: deepseek-pro`) and the conversation finishes on
-  `deepseek/deepseek-v4-pro`.
+  that profile's model.
 - **Missing LLM profile (`F22.route-missing-profile`).** Activate `qa-route`
   (its inline copy names `deepseek-flash`), then overwrite it so the
   classifier names a profile that does not exist, without re-activating.
@@ -365,7 +366,7 @@ Preconditions:
     --check meta_profiles contains '"name": "qa-route", "classifier_model": "qa-missing-llm", "num_classes": 1'
   MCID=$(control-agent-server conversation start --tools none --no-autotitle --max-iterations 6 \
     --prompt 'Call the route_task_to_model tool once, then reply with one word: done' --wait --until finished,error,stuck --timeout 240 --print-id)
-  control-agent-server api GET "/api/conversations/$MCID" --expect 200 --max-chars 300 --check agent.llm.model eq deepseek/deepseek-flash \
+  control-agent-server api GET "/api/conversations/$MCID" --expect 200 --max-chars 300 --check agent.llm.model eq "$QA_FLASH_MODEL" \
     --check agent.tools.0.params.meta_profile.classifier_model eq deepseek-flash \
     --check 'stats.usage_to_metrics.classifier:qa-missing-llm' missing --save F22.route-missing-profile/conversation
   control-agent-server api GET "/api/conversations/$MCID/events/search" --query kind=openhands.sdk.event.llm_convertible.observation.ObservationEvent \
@@ -391,7 +392,7 @@ Preconditions:
   control-agent-server api GET /api/meta-profiles/qa-direct --expect 200 --check config.model_table matches '^deepseek-pro: '
   control-agent-server api GET /api/settings --max-chars 200 --check active_meta_profile eq qa-route \
     --check agent_settings.active_meta_profile eq qa-route --check agent_settings.enable_classify_and_switch_llm_tool eq true
-  control-agent-server api GET "/api/conversations/$RCID" --expect 200 --max-chars 300 --check agent.llm.model eq deepseek/deepseek-v4-pro \
+  control-agent-server api GET "/api/conversations/$RCID" --expect 200 --max-chars 300 --check agent.llm.model eq "$QA_PRO_MODEL" \
     --check agent.llm.usage_id eq profile:deepseek-pro --save F22.persist-restart/routed-conversation
   ```
   The three meta-profiles, `qa-route` as the active one, the enabled tool in
@@ -419,7 +420,7 @@ Preconditions:
     --save F22.delete-active-clears/list
   control-agent-server api GET /api/settings --max-chars 200 --check active_meta_profile eq null --check agent_settings.active_meta_profile eq null \
     --check agent_settings.enable_classify_and_switch_llm_tool eq false --check agent_settings.meta_profile eq null \
-    --check agent_settings.llm.model eq deepseek/deepseek-flash --save F22.delete-active-clears/settings
+    --check agent_settings.llm.model eq "$QA_FLASH_MODEL" --save F22.delete-active-clears/settings
   XCID=$(control-agent-server conversation start --tools none --no-autotitle --no-run --print-id)
   control-agent-server api GET "/api/conversations/$XCID" --expect 200 --max-chars 200 --check agent.tools len-eq 0
   control-agent-server api DELETE "/api/conversations/$XCID" --expect 200
@@ -440,7 +441,7 @@ Preconditions:
   control-agent-server api POST /api/profiles/deepseek-flash/activate --expect 200 --check llm_applied eq true
   control-agent-server api POST /api/meta-profiles/qa-direct/activate --expect 200
   control-agent-server api GET /api/settings --max-chars 200 --check active_meta_profile eq qa-direct \
-    --check agent_settings.enable_classify_and_switch_llm_tool eq true --check agent_settings.llm.model eq deepseek/deepseek-flash \
+    --check agent_settings.enable_classify_and_switch_llm_tool eq true --check agent_settings.llm.model eq "$QA_FLASH_MODEL" \
     --save F22.acp-clears-pointer/reactivated
   ```
   Switching to ACP clears `active_meta_profile` (an ACP agent cannot carry

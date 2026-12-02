@@ -120,7 +120,8 @@ Preconditions:
 - A run is live and exported (`launch --new`) and `doctor` is ok. Nothing
   has called `GET /api/agent-profiles` yet (`doctor` does not), so the
   profile store is empty.
-- `$DEEPSEEK_API_KEY` is set; the block below saves `deepseek-flash`
+- A model key: `$DEEPSEEK_API_KEY`, or the LiteLLM proxy's
+  `$LLM_BASE_URL`/`$LLM_API_KEY`; the block below saves `deepseek-flash`
   (active) and `deepseek-pro`, and writes one user skill `qa-f21-skill`
   under the run's private `HOME` for the materialize bullets. `jq`,
   `flock` (util-linux) and `node` are on `PATH` (`F21.ts-client` builds
@@ -369,7 +370,7 @@ printf -- '---\nname: qa-f21-skill\ndescription: QA F21 user skill\n---\nQA_F21_
     --check agent_settings_applied eq false --save F21.activate/activate
   control-agent-server api GET /api/agent-profiles --check active_agent_profile_id eq "$CODER"
   control-agent-server api GET /api/settings --check active_agent_profile_id eq "$CODER" --check active_profile eq deepseek-flash \
-    --check agent_settings.llm.model eq deepseek/deepseek-flash --save F21.activate/settings
+    --check agent_settings.llm.model eq "$QA_FLASH_MODEL" --save F21.activate/settings
   AFTER=$(control-agent-server api GET /api/settings --field agent_settings | jq -S -c .)
   test "$BEFORE" = "$AFTER"
   ```
@@ -393,7 +394,7 @@ printf -- '---\nname: qa-f21-skill\ndescription: QA F21 user skill\n---\nQA_F21_
   cp "$KEEP" "$SETTINGS"
   control-agent-server api POST "/api/agent-profiles/$CODER/activate" --expect 200 --check id eq "$CODER"
   control-agent-server api GET /api/settings --check active_agent_profile_id eq "$CODER" --check llm_api_key_is_set eq true \
-    --check agent_settings.llm.model eq deepseek/deepseek-flash
+    --check agent_settings.llm.model eq "$QA_FLASH_MODEL"
   ```
   With a readable file the activation is 200. Over the corrupt file it is a
   deliberate 500 (`exception` `500: Failed to activate agent profile`; the
@@ -477,7 +478,7 @@ printf -- '---\nname: qa-f21-skill\ndescription: QA F21 user skill\n---\nQA_F21_
   control-agent-server api GET /api/agent-profiles --check active_agent_profile_id eq "$DEFAULT_ID" --save F21.delete/list-after-active \
     --field profiles | jq -e 'map(.name) | (index("qa-f21-doomed") == null) and (map(select(. == "default")) | length == 1)'
   control-agent-server api GET /api/settings --check active_agent_profile_id eq "$DEFAULT_ID" --check agent_settings.agent_kind eq openhands \
-    --check agent_settings.llm.model eq deepseek/deepseek-flash
+    --check agent_settings.llm.model eq "$QA_FLASH_MODEL"
   control-agent-server api POST "/api/agent-profiles/$CODER/activate" --expect 200
   ```
   The inactive delete removes the file and keeps the pointer; deleting the
@@ -505,7 +506,7 @@ printf -- '---\nname: qa-f21-skill\ndescription: QA F21 user skill\n---\nQA_F21_
     --save F21.delete-active-acp-reset/settings
   control-agent-server api POST /api/profiles/deepseek-flash/activate --expect 200
   control-agent-server api POST "/api/agent-profiles/$CODER/activate" --expect 200
-  control-agent-server api GET /api/settings --check agent_settings.llm.model eq deepseek/deepseek-flash \
+  control-agent-server api GET /api/settings --check agent_settings.llm.model eq "$QA_FLASH_MODEL" \
     --check llm_api_key_is_set eq true --check active_agent_profile_id eq "$CODER"
   ```
   After the delete the pointer selects `default` and `agent_settings` are fresh
@@ -523,13 +524,13 @@ printf -- '---\nname: qa-f21-skill\ndescription: QA F21 user skill\n---\nQA_F21_
     --check agent_kind eq openhands --check valid eq true --check errors len-eq 0 --check llm_profile_ref eq deepseek-flash \
     --check llm_profile_resolved eq true --check llm_api_key_set eq true --check resolved_mcp_config_keys contains qa-f21-mcp \
     --check dangling_mcp_server_refs len-eq 0 --check resolved_skills contains qa-f21-skill --check secret_refs contains QA_F21_ALLOWED \
-    --check resolved_settings.llm.model eq deepseek/deepseek-flash --check resolved_settings.llm.api_key eq '**********' \
+    --check resolved_settings.llm.model eq "$QA_FLASH_MODEL" --check resolved_settings.llm.api_key eq '**********' \
     --check resolved_settings.tools len-eq 0 --check resolved_settings.mcp_config.qa-f21-mcp.url eq https://example.invalid/mcp \
     --check resolved_settings.agent_context.system_message_suffix eq 'QA F21 suffix' --save F21.materialize-valid/stored
   RAW="$AGENT_SERVER_VERIFY_RUN/private/qa-f21-materialize.json"
   control-agent-server api POST /api/agent-profiles/qa-f21-preview/materialize --expect 200 --quiet --raw-out "$RAW"
-  grep -q deepseek/deepseek-flash "$RAW"
-  if grep -qF "$DEEPSEEK_API_KEY" "$RAW"; then false; fi
+  grep -qF "$QA_FLASH_MODEL" "$RAW"
+  if grep -qF "$QA_LLM_API_KEY" "$RAW"; then false; fi
   rm -f "$RAW"
   control-agent-server api GET /api/agent-profiles/qa-f21-preview --check profile.revision eq 0
   control-agent-server api GET /api/conversations/count --check . eq "$N_CONV"
@@ -636,30 +637,30 @@ printf -- '---\nname: qa-f21-skill\ndescription: QA F21 user skill\n---\nQA_F21_
   The list skips the file and still answers; reading, previewing or
   renaming it is 400 with the JSON error; DELETE removes it.
 - **Start a conversation from a profile (`F21.conversation-start`).** One
-  tiny DeepSeek run on a profile that names `deepseek-pro`, while
+  tiny model run on a profile that names `deepseek-pro`, while
   `deepseek-flash` stays the active LLM.
   ```sh
   control-agent-server api POST /api/agent-profiles/qa-f21-runner --json '{"llm_profile_ref": "deepseek-pro", "tools": [], "mcp_server_refs": []}' --expect 201
   RUNNER=$(control-agent-server api GET /api/agent-profiles/qa-f21-runner --field profile.id)
-  control-agent-server api GET /api/settings --check active_profile eq deepseek-flash --check agent_settings.llm.model eq deepseek/deepseek-flash \
+  control-agent-server api GET /api/settings --check active_profile eq deepseek-flash --check agent_settings.llm.model eq "$QA_FLASH_MODEL" \
     --check agent_settings.tools missing
   RCID=$(control-agent-server conversation start --agent-profile qa-f21-runner --no-autotitle --prompt 'Reply with exactly: ok' \
     --wait --until finished,error,stuck --timeout 240 --print-id --save F21.conversation-start/start)
   control-agent-server api GET "/api/conversations/$RCID" --quiet --check execution_status eq finished \
     --check launched_agent_profile.agent_profile_id eq "$RUNNER" --check launched_agent_profile.revision eq 0 \
-    --check agent.llm.model eq deepseek/deepseek-v4-pro --check agent.tools len-eq 0 \
-    --check stats.usage_to_metrics.default.model_name eq deepseek/deepseek-v4-pro \
+    --check agent.llm.model eq "$QA_PRO_MODEL" --check agent.tools len-eq 0 \
+    --check stats.usage_to_metrics.default.model_name eq "$QA_PRO_MODEL" \
     --check stats.usage_to_metrics.default.accumulated_token_usage.prompt_tokens gt 0 --save F21.conversation-start/get
-  control-agent-server conversation events "$RCID" --key stats --contains deepseek/deepseek-v4-pro --expect-min 1
+  control-agent-server conversation events "$RCID" --key stats --contains "$QA_PRO_MODEL" --expect-min 1
   control-agent-server ws listen "/sockets/events/$RCID" --query resend_mode=all --expect-kind SystemPromptEvent \
     --expect-kind MessageEvent --duration 5 --save F21.conversation-start/ws-replay
   control-agent-server api POST /api/agent-profiles/qa-f21-runner --json '{"llm_profile_ref": "deepseek-flash", "tools": [], "mcp_server_refs": []}' --expect 201
   control-agent-server api GET /api/agent-profiles/qa-f21-runner --check profile.revision eq 1 --check profile.id eq "$RUNNER"
   control-agent-server api GET "/api/conversations/$RCID" --quiet --check launched_agent_profile.revision eq 0 \
-    --check agent.llm.model eq deepseek/deepseek-v4-pro
+    --check agent.llm.model eq "$QA_PRO_MODEL"
   ```
-  The conversation finishes on `deepseek/deepseek-v4-pro` (the profile's
-  LLM, not the active `deepseek-flash`): the agent, the stats, the `stats`
+  The conversation finishes on the `deepseek-pro` profile's model (the
+  profile's LLM, not the active `deepseek-flash`): the agent, the stats, the `stats`
   state event and the WebSocket replay agree. Its agent has the profile's
   empty tool list, where the live settings (`tools` null) would give the
   server's standard tools, and `launched_agent_profile`
@@ -829,10 +830,10 @@ printf -- '---\nname: qa-f21-skill\ndescription: QA F21 user skill\n---\nQA_F21_
   const draft = await client.materializeAgentProfile('qa-f21-ts2', { ...body, llm_profile_ref: 'deepseek-pro' });
   assert.equal(draft.valid, true);
   assert.equal(draft.llm_profile_ref, 'deepseek-pro');
-  assert.equal(draft.resolved_settings.llm.model, 'deepseek/deepseek-v4-pro');
+  assert.equal(draft.resolved_settings.llm.model, process.env.QA_PRO_MODEL);
   const stored = await client.materializeAgentProfile('qa-f21-ts2');
   assert.equal(stored.valid, true);
-  assert.equal(stored.resolved_settings.llm.model, 'deepseek/deepseek-flash');
+  assert.equal(stored.resolved_settings.llm.model, process.env.QA_FLASH_MODEL);
   assert.equal((await client.getAgentProfile('qa-f21-ts2')).profile.revision, 0);
   assert.equal((await client.deleteAgentProfile('qa-f21-ts2')).message, "Agent profile 'qa-f21-ts2' deleted");
   assert.equal((await client.listAgentProfiles()).active_agent_profile_id, before.profiles.find((p) => p.name === 'default').id);
