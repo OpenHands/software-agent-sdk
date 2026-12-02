@@ -162,7 +162,7 @@ ACP_FIELDS: dict[str, Any] = {
 PROFILE_IDENTITY = {"schema_version", "id", "name", "revision", "agent_kind"}
 PROFILE_SCOPE = {"secret_refs", "integration_refs"}
 # Read by the host that provisions the sandbox; never resolved into settings.
-PROFILE_HOST = {"sandbox"}
+PROFILE_HOST = {"sandbox", "sandbox_grouping_strategy"}
 
 SETTINGS_MODELS: dict[type[BaseModel], dict[str, Any]] = {
     OpenHandsAgentSettings: OPENHANDS_FIELDS,

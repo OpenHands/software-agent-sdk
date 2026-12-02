@@ -203,6 +203,19 @@ class AgentProfileBase(BaseModel):
             "default selection."
         ),
     )
+    # Host-defined and never resolved into ``AgentSettings``, like ``sandbox``.
+    # It sits beside ``sandbox`` rather than inside it: the strategy decides
+    # whether a new sandbox is started at all, so a profile can set it without
+    # naming a spec.
+    sandbox_grouping_strategy: str | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "How the host places a new conversation among the user's running "
+            "sandboxes: in a new sandbox or in an existing one. The values are "
+            "the host's own. null = the host's default strategy."
+        ),
+    )
 
 
 class OpenHandsAgentProfile(AgentProfileBase):
