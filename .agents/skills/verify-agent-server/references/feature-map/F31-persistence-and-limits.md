@@ -90,7 +90,9 @@ Routes: none
 Preconditions:
 
 - A baseline run is live and exported (`launch --new`), `doctor` is ok,
-  `$DEEPSEEK_API_KEY` is set (one real model run in `F31.no-plaintext-at-rest`),
+  a model key is available (`$DEEPSEEK_API_KEY`, or the LiteLLM proxy's
+  `$LLM_BASE_URL`/`$LLM_API_KEY`; one real model run in
+  `F31.no-plaintext-at-rest`),
   `tmux` is installed (the terminal tool in `F31.crash-tool-call`), and `jq`
   is on `PATH`.
 - Many bullets restart this run (`restart`, `restart --hard`,
@@ -102,7 +104,7 @@ Preconditions:
 - The server's pid comes from the run's `run.json` (no verb prints it), and
   `kill -STOP`/`kill -CONT` freeze and resume this run's own server in
   `F31.lease-expiry-fencing`.
-- The block below sets up DeepSeek flash, two secret values, the event kinds,
+- The block below activates the `deepseek-flash` profile, two secret values, the event kinds,
   two `llm-stub` providers (`qa-f31-tool` asks for `terminal` `sleep 300`;
   `qa-f31-hang` hangs every call for 600 s) with an inline agent for each, a
   workspace directory, and `T`, a conversation on the tool stub.
@@ -269,7 +271,7 @@ Preconditions:
   and `classification` `{"kind": "internal", "retryable": false}`. The resumed model request carries that error as the tool
   result, and `T` finishes.
 - **State survives restarts (`F31.state-survives-restarts`).** One
-  conversation, a settings field, a stored secret and the two DeepSeek
+  conversation, a settings field, a stored secret and the two `deepseek-*`
   profiles, read back after a graceful restart and again after a SIGKILL.
   ```sh
   ST=$(control-agent-server conversation start --tools none --no-autotitle --title 'QA F31 state' --tag env=qa-f31 --prompt 'qa-f31-state-marker' --no-run --print-id)
@@ -282,7 +284,7 @@ Preconditions:
       --check execution_status eq idle --quiet --save "F31.state-survives-restarts/conversation-$MODE"
     control-agent-server api GET "/api/conversations/$ST/events/count" --check . eq "$NS"
     control-agent-server conversation events "$ST" --kinds MessageEvent --contains qa-f31-state-marker --expect-count 1
-    control-agent-server api GET /api/settings --check misc_settings.qa_f31 eq kept --check agent_settings.llm.model eq deepseek/deepseek-flash --quiet
+    control-agent-server api GET /api/settings --check misc_settings.qa_f31 eq kept --check agent_settings.llm.model eq "$QA_FLASH_MODEL" --quiet
     control-agent-server api GET /api/settings/secrets/QA_F31_STORED --check . eq "$QA_F31_STORED"
     control-agent-server api GET /api/profiles --check active_profile eq deepseek-flash --check profiles len-eq 2 --save "F31.state-survives-restarts/profiles-$MODE"
   done
@@ -291,7 +293,7 @@ Preconditions:
   the misc setting and the active model, the secret's value and both
   profiles read back unchanged.
 - **Nothing secret in plaintext (`F31.no-plaintext-at-rest`).** A real
-  DeepSeek run with a conversation secret, then a search of every file the
+  `deepseek-flash` run with a conversation secret, then a search of every file the
   server wrote (`home/`, which holds `OH_PERSISTENCE_DIR`, and `server/`, which
   holds the conversations) and of the server log.
   ```sh
@@ -302,20 +304,20 @@ Preconditions:
   control-agent-server state cat base_state.json --conversation "$M" --check secret_registry.secret_sources.QA_F31_CONV.value exists \
     --not-contains "$QA_F31_CONV"
   control-agent-server state grep QA_F31_CONV --glob 'server/workspace/conversations/**/*'
-  control-agent-server api GET /api/settings --header 'X-Expose-Secrets: plaintext' --check agent_settings.llm.api_key eq "$DEEPSEEK_API_KEY" --quiet
+  control-agent-server api GET /api/settings --header 'X-Expose-Secrets: plaintext' --check agent_settings.llm.api_key eq "$QA_LLM_API_KEY" --quiet
   control-agent-server api GET /api/settings/secrets/QA_F31_STORED --check . eq "$QA_F31_STORED"
-  for NAME in DEEPSEEK_API_KEY QA_F31_STORED QA_F31_CONV; do
+  for NAME in QA_LLM_API_KEY QA_F31_STORED QA_F31_CONV; do
     control-agent-server state grep --env-value "$NAME" --glob 'home/**/*' --expect-none
     control-agent-server state grep --env-value "$NAME" --glob 'server/**/*' --expect-none
   done
-  control-agent-server logs --grep "$DEEPSEEK_API_KEY" --expect-none
+  control-agent-server logs --grep "$QA_LLM_API_KEY" --expect-none
   control-agent-server logs --grep "$QA_F31_STORED" --expect-none
   control-agent-server logs --grep "$QA_F31_CONV" --expect-none
   ```
-  The run finished on DeepSeek flash. The secret registry stores the
+  The run finished on the `deepseek-flash` profile. The secret registry stores the
   conversation secret's value (encrypted), the secret's name is found in the
   conversation files (the search works), and the server still hands out the
-  provider key and the stored secret. None of the three values appears in
+  model key and the stored secret. None of the three values appears in
   any persisted file (settings, secrets, profiles, `meta.json`,
   `base_state.json`, events) or in the server log. No route reads a
   conversation secret back, so its decryption is not observed here.

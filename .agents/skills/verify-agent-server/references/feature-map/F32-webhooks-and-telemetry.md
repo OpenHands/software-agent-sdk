@@ -101,7 +101,8 @@ Preconditions:
 - A fresh run launched with `--webhook-sink` is live and exported: the CLI
   started a recording sink named `webhooks` and wrote it into
   `config.webhooks` with `flush_delay` 1 (default `event_buffer_size` 5,
-  `num_retries` 3). `$DEEPSEEK_API_KEY` is set. The block below activates
+  `num_retries` 3). A model key is available (`$DEEPSEEK_API_KEY`, or the
+  LiteLLM proxy's `$LLM_BASE_URL`/`$LLM_API_KEY`). The block below activates
   deepseek-flash and keeps the sink's URL in `$WH` for the bullets that
   rewrite `webhooks`.
   ```sh
@@ -166,8 +167,8 @@ Preconditions:
   ```sh
   control-agent-server sink read --path "/events/$HEX" --contains '"key": "full_state"' --expect-min 2 --expect-max 2 --wait 15
   control-agent-server sink read --path "/events/$HEX" --contains '"api_key": "**********"' --expect-min 1
-  test -n "$DEEPSEEK_API_KEY"
-  control-agent-server sink read --contains "$DEEPSEEK_API_KEY" --expect-max 0
+  test -n "$QA_LLM_API_KEY"
+  control-agent-server sink read --contains "$QA_LLM_API_KEY" --expect-max 0
   control-agent-server conversation events "$CID" --key full_state --expect-count 0
   control-agent-server restart
   control-agent-server api GET "/api/conversations/$CID/events/search" --query limit=1 --expect 200 --quiet
@@ -175,7 +176,7 @@ Preconditions:
   ```
   Two snapshots arrived during the run (one when the webhook attached at
   creation, one with the final state); they carry the agent's LLM config
-  with `api_key` masked, and the real DeepSeek key appears in no delivery.
+  with `api_key` masked, and the real model key appears in no delivery.
   None is in the stored events, and the events search after the restart
   produced a third.
 - **Conversation lifecycle posts (`F32.conversation-lifecycle`).** Pause,
@@ -466,9 +467,10 @@ Preconditions:
   control-agent-server sink read --name qa-f32-telemetry --contains '"event": "agent_server.conversation_created", "distinct_id": "qa-f32-user"' --expect-min 1 --expect-max 1 --save F32.telemetry-conversation/created
   REF=$(python3 -c 'import json, sys; print(next(e["properties"]["conversation_ref"] for line in sys.stdin for e in json.loads(line)["body"]["events"] if e["distinct_id"] == "qa-f32-user"))' < "$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f32-telemetry.jsonl")
   test "${#REF}" -eq 32
-  control-agent-server sink read --name qa-f32-telemetry --contains "\"conversation_ref\": \"$REF\", \"llm_model_family\": \"deepseek\", \"agent_kind\"" --expect-min 1 --expect-max 1
+  case "$QA_LLM_VIA" in provider) FAMILY=deepseek ;; proxy) FAMILY=litellm_proxy ;; *) false ;; esac
+  control-agent-server sink read --name qa-f32-telemetry --contains "\"conversation_ref\": \"$REF\", \"llm_model_family\": \"$FAMILY\", \"agent_kind\"" --expect-min 1 --expect-max 1
   control-agent-server sink read --name qa-f32-telemetry --contains "\"conversation_ref\": \"$REF\", \"terminal_status\": \"finished\"" --expect-min 1 --expect-max 1
-  control-agent-server sink read --name qa-f32-telemetry --contains '"llm_model_family": "deepseek"}' --expect-min 1
+  control-agent-server sink read --name qa-f32-telemetry --contains "\"llm_model_family\": \"$FAMILY\"}" --expect-min 1
   control-agent-server sink read --name qa-f32-telemetry --contains '"is_automation": true' --expect-min 1
   control-agent-server sink read --name qa-f32-telemetry --contains QA_F32_PRIVATE --expect-max 0
   control-agent-server sink read --name qa-f32-telemetry --contains "$UCID" --expect-max 0
@@ -478,6 +480,8 @@ Preconditions:
   `conversation_ref` instead of the conversation id: `conversation_created`
   with the model family (and the automation flag), `conversation_finished`
   with `terminal_status` `finished` and the family as its last property.
+  The family is the model's provider prefix: `deepseek` on DeepSeek's own
+  API, `litellm_proxy` through the LiteLLM proxy.
   Neither the prompt nor the id (dashed or not) appears anywhere in what the
   endpoint received. The checks match each event's own property order, so
   they hold whether the two events arrive in one batch or two.

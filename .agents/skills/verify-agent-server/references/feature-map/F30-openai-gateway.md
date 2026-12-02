@@ -96,13 +96,14 @@ Routes: `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/responses`, `PO
   X-OpenHands-ServerConversation-ID` to capture the conversation, `--sse` for
   the stream, `exec --openai` for the OpenAI SDK, `fixture llm-stub` only for
   exact usage numbers, a provider error, a hang and a scripted tool call;
-  every happy path runs on DeepSeek flash.
+  every happy path runs on the `deepseek-flash` profile.
 
 ## Driving it with control-agent-server
 
 Preconditions:
 
-- A run of this checkout, `doctor` ok, `$DEEPSEEK_API_KEY` set, `tmux`
+- A run of this checkout, `doctor` ok, a model key (`$DEEPSEEK_API_KEY`,
+  or the LiteLLM proxy's `$LLM_BASE_URL`/`$LLM_API_KEY`), `tmux`
   installed (the agent's terminal tool). The block below saves the DeepSeek
   profiles (`openhands_deepseek-flash` and `openhands_deepseek-pro`) and makes
   a scratch folder `$F30`. Every gateway call that runs a model passes
@@ -209,7 +210,7 @@ control-agent-server api GET /api/settings --check conversation_settings.confirm
     --check usage.prompt_tokens gt 0 --check usage.completion_tokens gt 0 \
     --raw-out "$F30/chat-basic.json" --save F30.chat-basic/completion --print-header X-OpenHands-ServerConversation-ID)
   control-agent-server api GET "/api/conversations/$CID" --check execution_status eq finished --check title missing \
-    --check agent.llm.model eq deepseek/deepseek-flash --check workspace.working_dir eq "$AGENT_SERVER_VERIFY_RUN/server/workspace/project" \
+    --check agent.llm.model eq "$QA_FLASH_MODEL" --check workspace.working_dir eq "$AGENT_SERVER_VERIFY_RUN/server/workspace/project" \
     --quiet --save F30.chat-basic/conversation
   control-agent-server api GET "/api/conversations/$CID/agent_final_response" --raw-out "$F30/chat-basic-final.json" --quiet
   python3 - "$F30/chat-basic.json" "$F30/chat-basic-final.json" <<'PY'
@@ -256,7 +257,7 @@ control-agent-server api GET /api/settings --check conversation_settings.confirm
     --print-header X-OpenHands-ServerConversation-ID)
   control-agent-server api GET "/api/conversations/$GCID" --expect 200 --quiet \
     --check execution_status eq finished --check launched_agent_profile.agent_profile_id eq "$GATEWAY_PROFILE" \
-    --check launched_agent_profile.revision eq 0 --check agent.llm.model eq deepseek/deepseek-flash \
+    --check launched_agent_profile.revision eq 0 --check agent.llm.model eq "$QA_FLASH_MODEL" \
     --check agent.tools len-eq 0 \
     --check agent.agent_context.system_message_suffix eq "$(printf 'QA_F30_PROFILE: answer briefly and do not use tools.\n\nQA_F30_GATEWAY: use plain text.')" \
     --save F30.active-agent-profile/conversation
@@ -275,7 +276,7 @@ control-agent-server api GET /api/settings --check conversation_settings.confirm
     --save F30.active-agent-profile/default-fallback --print-header X-OpenHands-ServerConversation-ID)
   control-agent-server api GET "/api/conversations/$GCID_FALLBACK" --expect 200 --quiet \
     --check execution_status eq finished --check launched_agent_profile.agent_profile_id eq "$GATEWAY_SEED" \
-    --check agent.llm.model eq deepseek/deepseek-flash \
+    --check agent.llm.model eq "$QA_FLASH_MODEL" \
     --check agent.agent_context.system_message_suffix not-contains QA_F30_PROFILE
   control-agent-server api GET /api/settings --expect 200 --check active_agent_profile_id eq "$GATEWAY_SEED" --quiet
   ```
@@ -448,7 +449,7 @@ control-agent-server api GET /api/settings --check conversation_settings.confirm
     --save F30.chat-reuse-keeps-llm/other-model --print-header X-OpenHands-ServerConversation-ID)
   test "$R" = "$CID"
   control-agent-server sink read --name qa-f30-unused --expect-max 0
-  control-agent-server api GET "/api/conversations/$CID" --check agent.llm.model eq deepseek/deepseek-flash \
+  control-agent-server api GET "/api/conversations/$CID" --check agent.llm.model eq "$QA_FLASH_MODEL" \
     --check agent.agent_context.system_message_suffix not-contains QA_F30_LATE_SYS --quiet
   control-agent-server api POST /v1/chat/completions --auth bearer --header "X-OpenHands-ServerConversation-ID: $CID" \
     --json '{"model": "gpt-4o", "messages": [{"role": "user", "content": "QA_F30_UNKNOWN_MODEL"}]}' \
@@ -460,7 +461,7 @@ control-agent-server api GET /api/settings --check conversation_settings.confirm
     --check choices.0.message.content eq QA_F30_UNUSED_REPLY
   control-agent-server sink read --name qa-f30-unused --contains QA_F30_FRESH_STUB --expect-min 1 --expect-max 1
   ```
-  The continued turn is answered by the conversation's own DeepSeek LLM: the
+  The continued turn is answered by the conversation's own `deepseek-flash` LLM: the
   stub got no request and the stored LLM and suffix are unchanged, although
   the response echoes the requested model. An unknown model is still 404 and
   appends nothing. The last call is the positive control: a new conversation

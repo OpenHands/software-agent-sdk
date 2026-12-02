@@ -114,8 +114,9 @@ Preconditions:
 - A fresh warm-pool run, launched dormant and without boot session keys, is
   live and exported: `control-agent-server launch --new --no-auth
   --deferred-init`. `doctor` is ok (a deferred run's `doctor` uses `/alive`,
-  since `/ready` is 200 even while dormant). `$DEEPSEEK_API_KEY` is needed
-  only for the child-launcher bullet; capacity checks use an `llm-stub` that
+  since `/ready` is 200 even while dormant). A model key (`$DEEPSEEK_API_KEY`, or the
+  LiteLLM proxy's `$LLM_BASE_URL`/`$LLM_API_KEY`) is needed only for the
+  child-launcher bullet; capacity checks use an `llm-stub` that
   hangs (the one way to hold a run slot on demand). `git` is needed for the
   worktree fixture.
 - The following `sh` block runs first: it reads the run's dormant
@@ -474,7 +475,8 @@ Preconditions:
   CHILD_BODY=$(python3 - "$CHILD_RUN" <<'PY'
   import json, os, sys
   print(json.dumps({
-      "agent": {"llm": {"model": "deepseek/deepseek-flash", "api_key": os.environ["DEEPSEEK_API_KEY"]},
+      "agent": {"llm": {"model": os.environ["QA_FLASH_MODEL"], "api_key": os.environ["QA_LLM_API_KEY"],
+                        "base_url": json.loads(os.environ["QA_LLM_BASE_URL_JSON"])},
                 "tools": [{"name": "start_child_conversation"}]},
       "workspace": {"working_dir": sys.argv[1] + "/fixtures/child-workspace"},
       "autotitle": False, "max_iterations": 5,
