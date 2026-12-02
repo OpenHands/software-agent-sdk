@@ -10,7 +10,9 @@ resolution. Narrower scopes cannot override broader ones:
   dropped, because users can only add. A new personal name is added.
 
 Moved from OpenHands Enterprise (``app_server/settings/marketplace_composition``)
-so every host follows the same rule.
+so every host follows the same rule. It lives in the agent server rather than
+the SDK because scopes are a hosting policy: an agent built directly on the SDK
+registers its marketplaces itself.
 """
 
 from collections.abc import Iterable, Mapping, Sequence
