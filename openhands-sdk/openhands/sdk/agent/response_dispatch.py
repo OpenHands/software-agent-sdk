@@ -95,7 +95,7 @@ class ResponseDispatchMixin:
     if TYPE_CHECKING:
         critic: CriticBase | None
 
-        def _can_dispatch_before_turn_snapshot(
+        def _can_dispatch_before_turn_pickup(
             self,
             conversation: LocalConversation,
             message: Message,
@@ -131,7 +131,7 @@ class ResponseDispatchMixin:
             action_events: list[ActionEvent],
             on_event: ConversationCallbackType,
             *,
-            before_snapshot: bool = False,
+            before_pickup: bool = False,
         ) -> None: ...
 
         def _requires_user_confirmation(
@@ -171,11 +171,11 @@ class ResponseDispatchMixin:
         stream: StreamContext | None = None,
     ) -> None:
         """Handle LLM response containing tool calls."""
-        before_snapshot = self._can_dispatch_before_turn_snapshot(
+        before_pickup = self._can_dispatch_before_turn_pickup(
             conversation, message, on_event
         )
-        if not before_snapshot:
-            conversation._wait_for_turn_snapshot()
+        if not before_pickup:
+            conversation._wait_for_turn_pickup()
         if not all(isinstance(c, TextContent) for c in message.content):
             logger.warning(
                 "LLM returned tool calls but message content is not all "
@@ -230,11 +230,11 @@ class ResponseDispatchMixin:
         tool call runs in its own thread and multiple calls are scheduled
         concurrently via :func:`asyncio.gather`.
         """
-        before_snapshot = self._can_dispatch_before_turn_snapshot(
+        before_pickup = self._can_dispatch_before_turn_pickup(
             conversation, message, on_event
         )
-        if not before_snapshot:
-            await conversation._await_turn_snapshot()
+        if not before_pickup:
+            await conversation._await_turn_pickup()
         if not all(isinstance(c, TextContent) for c in message.content):
             logger.warning(
                 "LLM returned tool calls but message content is not all "
@@ -272,9 +272,9 @@ class ResponseDispatchMixin:
             return
 
         if action_events:
-            if before_snapshot:
+            if before_pickup:
                 await self._aexecute_actions(
-                    conversation, action_events, on_event, before_snapshot=True
+                    conversation, action_events, on_event, before_pickup=True
                 )
             else:
                 await self._aexecute_actions(conversation, action_events, on_event)

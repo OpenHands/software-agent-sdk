@@ -121,7 +121,6 @@ from openhands.agent_server.telemetry.models import (
 from openhands.agent_server.telemetry.sanitizer import normalize_exception
 from openhands.agent_server.tool_preload_service import ToolPreloadService
 from openhands.agent_server.tool_router import tool_router
-from openhands.agent_server.turn_snapshot_service import TurnSnapshotService
 from openhands.agent_server.vscode_router import vscode_router
 from openhands.agent_server.workspaces_router import workspaces_router
 from openhands.sdk.errors import DomainError
@@ -315,7 +314,6 @@ async def api_lifespan(api: FastAPI) -> AsyncIterator[None]:
     # Stale-session cleanup below queries tmux before any terminal exists.
     locale_override = ensure_utf8_locale() if os.name == "posix" else None
     secret_resolution: local_secret_resolution | None = None
-    turn_snapshot_service: TurnSnapshotService | None = None
     try:
         # Clean up stale tmux sessions from previous server runs
         _cleanup_stale_tmux_sessions()
@@ -348,7 +346,6 @@ async def api_lifespan(api: FastAPI) -> AsyncIterator[None]:
 
         vscode_service = context.vscode_service
         tool_preload_service = ToolPreloadService() if config.preload_tools else None
-        turn_snapshot_service = TurnSnapshotService.from_config(config)
 
         # Define async functions for starting each service
         async def start_vscode_service():
@@ -373,15 +370,10 @@ async def api_lifespan(api: FastAPI) -> AsyncIterator[None]:
             else:
                 logger.info("Tool preload service is disabled")
 
-        async def start_turn_snapshot_service():
-            if turn_snapshot_service is not None:
-                await turn_snapshot_service.start()
-
         # Start all services concurrently
         results = await asyncio.gather(
             start_vscode_service(),
             start_tool_preload_service(),
-            start_turn_snapshot_service(),
             return_exceptions=True,
         )
 
@@ -489,8 +481,6 @@ async def api_lifespan(api: FastAPI) -> AsyncIterator[None]:
     finally:
         # Outer finally so a startup failure cannot leak the drain task, and
         # after `async with service` so terminal events are still accepted.
-        if turn_snapshot_service is not None:
-            await turn_snapshot_service.stop()
         if secret_resolution is not None:
             secret_resolution.__exit__(None, None, None)
         unseal_tool_catalog()

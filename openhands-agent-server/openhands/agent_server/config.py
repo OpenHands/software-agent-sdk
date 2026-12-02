@@ -320,20 +320,6 @@ class Config(BaseModel):
             "at the /static/ endpoint."
         ),
     )
-    turn_snapshot_binary: Path | None = Field(
-        default=None,
-        description=(
-            "Path to the `turn-snapshot` daemon. When configured, the server "
-            "supervises the daemon as root to capture user-message pickups."
-        ),
-    )
-    turn_snapshot_socket: str | None = Field(
-        default=None,
-        description=(
-            "Unix socket for the capture daemon. Defaults to a per-server socket "
-            "in /run/openhands-turn-snapshot."
-        ),
-    )
     webhooks: list[WebhookSpec] = Field(
         default_factory=list,
         description="Webhooks to invoke in response to events",

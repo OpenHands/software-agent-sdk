@@ -4331,7 +4331,7 @@ class ACPAgent(AgentBase):
             if isinstance(event, MessageEvent) and event.source == "user":
                 prompt_blocks = self._build_acp_prompt(event)
                 if prompt_blocks:
-                    conversation._snapshot_acp_pickup(event)
+                    conversation._on_acp_pickup(event)
                     break
         if prompt_blocks is None:
             logger.warning("No user message found; finishing conversation")
@@ -4368,7 +4368,7 @@ class ACPAgent(AgentBase):
 
             for attempt in range(max_retries + 1):
                 try:
-                    conversation._wait_for_turn_snapshot()
+                    conversation._wait_for_turn_pickup()
                     response = self._executor.run_async(_prompt)
                     break
                 except TimeoutError:
@@ -4509,13 +4509,13 @@ class ACPAgent(AgentBase):
         if prompt_message is not None:
             prompt_blocks = self._build_acp_prompt(prompt_message)
             if prompt_blocks:
-                conversation._snapshot_acp_pickup(prompt_message)
+                conversation._on_acp_pickup(prompt_message)
         else:
             for event in reversed(list(state.events)):
                 if isinstance(event, MessageEvent) and event.source == "user":
                     prompt_blocks = self._build_acp_prompt(event)
                     if prompt_blocks:
-                        conversation._snapshot_acp_pickup(event)
+                        conversation._on_acp_pickup(event)
                         break
         if prompt_blocks is None:
             logger.warning("No user message found; finishing conversation")
@@ -4545,7 +4545,7 @@ class ACPAgent(AgentBase):
             max_retries = _ACP_PROMPT_MAX_RETRIES
             for attempt in range(max_retries + 1):
                 try:
-                    await conversation._await_turn_snapshot()
+                    await conversation._await_turn_pickup()
                     # Schedule the ACP prompt on the portal loop (where the
                     # connection lives); await the future back on the caller
                     # loop.  Shield the portal task from wait_for timeout so

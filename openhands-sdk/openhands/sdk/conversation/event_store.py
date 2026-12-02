@@ -17,6 +17,7 @@ from openhands.sdk.conversation.persistence_const import (
 )
 from openhands.sdk.event import Event, EventID
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
+from openhands.sdk.event.turn_pickup import TurnPickupEvent
 from openhands.sdk.event.turn_snapshot import TurnSnapshotEvent
 from openhands.sdk.event.types import ROOT_PARENT_ID
 from openhands.sdk.io import FileStore, LocalFileStore
@@ -39,6 +40,7 @@ LENGTH_MARKER_PATTERN: Final[str] = ".eventlog-len-{length}.marker"
 
 # Holes listed by name in the lost-files warning; the rest are only counted.
 MAX_REPORTED_HOLES: Final[int] = 5
+TURN_PICKUP_DIR: Final[str] = "turn-pickups"
 TURN_SNAPSHOT_DIR: Final[str] = "turn-snapshots"
 
 # ROOT_PARENT_ID now lives in event.types (single source of truth); it is used
@@ -382,8 +384,8 @@ class EventLog(EventsListBase):
             )
             raise
 
-    def record_turn_snapshot(self, pickup_seq: int, event: TurnSnapshotEvent) -> None:
-        path = f"{self._dir}/{TURN_SNAPSHOT_DIR}/{pickup_seq:05d}-{event.id}.json"
+    def record_turn_pickup(self, pickup_seq: int, event: TurnPickupEvent) -> None:
+        path = f"{self._dir}/{TURN_PICKUP_DIR}/{pickup_seq:05d}-{event.id}.json"
         payload = event.model_dump_json(exclude_none=True)
         if isinstance(self._fs, LocalFileStore):
             target = Path(self._fs.get_absolute_path(path))
@@ -393,32 +395,36 @@ class EventLog(EventsListBase):
         else:
             self._fs.write(path, payload)
 
-    def with_turn_snapshots(self) -> "EventLog | _EventLogWithSnapshots":
-        snapshots: list[tuple[int, TurnSnapshotEvent]] = []
+    def with_turn_pickups(self) -> "EventLog | _EventLogWithPickups":
+        pickups: list[tuple[int, TurnPickupEvent | TurnSnapshotEvent]] = []
         length = len(self)
-        try:
-            paths = self._fs.list(f"{self._dir}/{TURN_SNAPSHOT_DIR}")
-        except Exception:
-            return self
-        for path in paths:
+        for directory, event_type in (
+            (TURN_PICKUP_DIR, TurnPickupEvent),
+            (TURN_SNAPSHOT_DIR, TurnSnapshotEvent),
+        ):
             try:
-                seq_text, _, _ = posix_path_name(path).partition("-")
-                seq = int(seq_text)
-                after = self.index_after_seq(seq)
-                if after == 0 or after > length or self.get_seq(after - 1) != seq:
-                    continue
-                event = TurnSnapshotEvent.model_validate_json(self._fs.read(path))
-                if event.parent_id not in self or any(
-                    message_id not in self for message_id in event.message_ids
-                ):
-                    continue
-                snapshots.append((after, event))
+                paths = self._fs.list(f"{self._dir}/{directory}")
             except Exception:
                 continue
-        if not snapshots:
+            for path in paths:
+                try:
+                    seq_text, _, _ = posix_path_name(path).partition("-")
+                    seq = int(seq_text)
+                    after = self.index_after_seq(seq)
+                    if after == 0 or after > length or self.get_seq(after - 1) != seq:
+                        continue
+                    event = event_type.model_validate_json(self._fs.read(path))
+                    if event.parent_id not in self or any(
+                        message_id not in self for message_id in event.message_ids
+                    ):
+                        continue
+                    pickups.append((after, event))
+                except Exception:
+                    continue
+        if not pickups:
             return self
-        snapshots.sort(key=lambda item: (item[0], item[1].timestamp, item[1].id))
-        return _EventLogWithSnapshots(self, length, snapshots)
+        pickups.sort(key=lambda item: (item[0], item[1].timestamp, item[1].id))
+        return _EventLogWithPickups(self, length, pickups)
 
     def _marker_path(self, length: int) -> str:
         return f"{self._dir}/{LENGTH_MARKER_PATTERN.format(length=length)}"
@@ -514,7 +520,7 @@ class EventLog(EventsListBase):
             m = EVENT_NAME_RE.match(name)
             if m:
                 found.append((int(m.group("idx")), m.group("event_id")))
-            elif name.startswith(".") or name == TURN_SNAPSHOT_DIR:
+            elif name.startswith(".") or name in {TURN_PICKUP_DIR, TURN_SNAPSHOT_DIR}:
                 # Our own sidecars (lock file, count marker), not event files.
                 continue
             else:
@@ -561,21 +567,21 @@ class EventLog(EventsListBase):
         return len(found)
 
 
-class _EventLogWithSnapshots(Sequence[Event]):
+class _EventLogWithPickups(Sequence[Event]):
     def __init__(
         self,
         events: EventLog,
         length: int,
-        snapshots: list[tuple[int, TurnSnapshotEvent]],
+        pickups: list[tuple[int, TurnPickupEvent | TurnSnapshotEvent]],
     ) -> None:
         self._events = events
-        self._length = length + len(snapshots)
-        self._anchors = [after for after, _ in snapshots]
-        self._positions = [after + i for i, (after, _) in enumerate(snapshots)]
-        self._snapshots = dict(
-            zip(self._positions, (event for _, event in snapshots), strict=True)
+        self._length = length + len(pickups)
+        self._anchors = [after for after, _ in pickups]
+        self._positions = [after + i for i, (after, _) in enumerate(pickups)]
+        self._pickups = dict(
+            zip(self._positions, (event for _, event in pickups), strict=True)
         )
-        self._ids = {event.id: index for index, event in self._snapshots.items()}
+        self._ids = {event.id: index for index, event in self._pickups.items()}
 
     def __len__(self) -> int:
         return self._length
@@ -599,7 +605,7 @@ class _EventLogWithSnapshots(Sequence[Event]):
             index += len(self)
         if not 0 <= index < len(self):
             raise IndexError(index)
-        event = self._snapshots.get(index)
+        event = self._pickups.get(index)
         if event is not None:
             return event
         return self._events[index - bisect.bisect_left(self._positions, index)]

@@ -7,10 +7,10 @@ import pytest
 from openhands.agent_server.event_service import EventService
 from openhands.agent_server.models import StoredConversation
 from openhands.sdk import LLM, Agent, Tool
-from openhands.sdk.conversation.turn_snapshot import (
-    GATE_MS_ENV,
+from openhands.sdk.conversation.turn_pickup import (
     SOCKET_ENV,
-    TurnCapture,
+    WAIT_MS_ENV,
+    TurnPickup,
 )
 from openhands.sdk.event import ActionEvent, ObservationEvent
 from openhands.sdk.hooks import HookConfig
@@ -19,7 +19,7 @@ from openhands.sdk.testing import TestLLM
 from openhands.sdk.tool.builtins import ThinkExecutor, ThinkTool
 from openhands.sdk.workspace import LocalWorkspace
 from openhands.tools.file_editor import FileEditorTool
-from tests.sdk.conversation.test_turn_snapshot import FakeDaemon
+from tests.sdk.conversation.test_turn_pickup import FakeEndpoint
 
 
 def _call(name: str, **arguments: str) -> MessageToolCall:
@@ -35,13 +35,13 @@ def _call(name: str, **arguments: str) -> MessageToolCall:
 @pytest.mark.parametrize(
     "scenario", ["safe", "mixed", "PreToolUse", "PostToolUse", "replacement", "timeout"]
 )
-async def test_server_turn_snapshot_gate_precedes_potential_mutation(
+async def test_server_turn_pickup_gate_precedes_potential_mutation(
     tmp_path, monkeypatch, mode, scenario
 ):
-    daemon = FakeDaemon()
-    daemon.release.clear()
-    monkeypatch.setenv(SOCKET_ENV, daemon.path)
-    monkeypatch.setenv(GATE_MS_ENV, "50")
+    endpoint = FakeEndpoint()
+    endpoint.release.clear()
+    monkeypatch.setenv(SOCKET_ENV, endpoint.path)
+    monkeypatch.setenv(WAIT_MS_ENV, "50")
     workspace = tmp_path / "workspace"
     marker = workspace / "marker"
     side_effect = workspace / "side-effect"
@@ -102,11 +102,11 @@ async def test_server_turn_snapshot_gate_precedes_potential_mutation(
         conversation.switch_llm(TestLLM.from_messages(replies, stream=True))
         gate_events = []
         before_ack = []
-        daemon.before_ack = lambda: before_ack.append(
+        endpoint.before_ack = lambda: before_ack.append(
             (marker.exists(), side_effect.exists())
         )
-        sync_wait = TurnCapture.wait_before_mutation
-        async_wait = TurnCapture.await_before_mutation
+        sync_wait = TurnPickup.wait_before_mutation
+        async_wait = TurnPickup.await_before_mutation
 
         def entered_gate():
             gate_events.append(
@@ -117,7 +117,7 @@ async def test_server_turn_snapshot_gate_precedes_potential_mutation(
                 ]
             )
             if scenario != "timeout":
-                daemon.release.set()
+                endpoint.release.set()
 
         def wait(capture):
             entered_gate()
@@ -127,8 +127,8 @@ async def test_server_turn_snapshot_gate_precedes_potential_mutation(
             entered_gate()
             await async_wait(capture)
 
-        monkeypatch.setattr(TurnCapture, "wait_before_mutation", wait)
-        monkeypatch.setattr(TurnCapture, "await_before_mutation", await_gate)
+        monkeypatch.setattr(TurnPickup, "wait_before_mutation", wait)
+        monkeypatch.setattr(TurnPickup, "await_before_mutation", await_gate)
         await asyncio.to_thread(conversation.send_message, "Think, then write a file")
         if mode == "sync":
             await asyncio.to_thread(conversation.run)
@@ -148,4 +148,4 @@ async def test_server_turn_snapshot_gate_precedes_potential_mutation(
         )
     finally:
         await service.close()
-        daemon.close()
+        endpoint.close()

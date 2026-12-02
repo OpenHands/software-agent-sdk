@@ -626,9 +626,9 @@ class EventService:
         try:
             index = events.get_index(event_id)
         except KeyError:
-            events_with_snapshots = events.with_turn_snapshots()
+            events_with_pickups = events.with_turn_pickups()
             try:
-                return events_with_snapshots[events_with_snapshots.get_index(event_id)]
+                return events_with_pickups[events_with_pickups.get_index(event_id)]
             except KeyError:
                 return None
         return events[index]
@@ -716,7 +716,7 @@ class EventService:
         """
         base_events = self._events_for_read()
         events = (
-            base_events.with_turn_snapshots()
+            base_events.with_turn_pickups()
             if isinstance(base_events, EventLog)
             else base_events
         )
@@ -838,7 +838,7 @@ class EventService:
         """
         base_events = self._events_for_read()
         events = (
-            base_events.with_turn_snapshots()
+            base_events.with_turn_pickups()
             if isinstance(base_events, EventLog)
             else base_events
         )
@@ -1545,8 +1545,7 @@ class EventService:
             observability_parent_span_context=self.stored.observability_parent_span_context,
             mcp_tool_provider=self.mcp_tool_provider,
             mcp_startup_budget=MCP_STARTUP_BUDGET_SECONDS,
-            # The callback pipeline publishes events and persists excluded server state.
-            _snapshot_allow_audited_tools=True,
+            _allow_tools_before_pickup=True,
         )
 
         conversation.set_confirmation_policy(self.stored.confirmation_policy)

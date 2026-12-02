@@ -778,18 +778,18 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
     def _mark_conversation_finished(state: ConversationState) -> None:
         state.transition(ConversationExecutionStatus.FINISHED, "agent finished")
 
-    def _can_dispatch_before_turn_snapshot(
+    def _can_dispatch_before_turn_pickup(
         self,
         conversation: LocalConversation,
         message: Message,
         on_event: ConversationCallbackType,
     ) -> bool:
-        capture = conversation._turn_capture
+        pickup = conversation._turn_pickup
         if (
             type(self) is not Agent
-            or not conversation._snapshot_allow_audited_tools
-            or capture is None
-            or not capture.pending
+            or not conversation._allow_tools_before_pickup
+            or pickup is None
+            or not pickup.pending
             or not conversation._step_holds_state_lock
             or on_event is not conversation._on_event
             or conversation._hook_processor is not None
@@ -844,7 +844,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         action_events: list[ActionEvent],
         on_event: ConversationCallbackType,
         *,
-        before_snapshot: bool = False,
+        before_pickup: bool = False,
     ) -> None:
         """Async variant of :meth:`_execute_actions`.
 
@@ -853,7 +853,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         loop an ``await`` boundary between every tool invocation.
         """
         state = conversation.state
-        if before_snapshot:
+        if before_pickup:
             # Keep the checked static sources stable until the tool exits.
             state.secret_registry.resolve_uncached_values()
         else:
@@ -913,7 +913,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                 "Confirmation mode: Executing %d pending action(s)",
                 len(pending_actions),
             )
-            conversation._wait_for_turn_snapshot()
+            conversation._wait_for_turn_pickup()
             self._execute_actions(conversation, pending_actions, on_event)
             return
 
@@ -948,7 +948,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             state.view,
             condenser=self.condenser,
             llm=self.llm,
-            on_pickup=conversation._snapshot_native_pickup,
+            on_pickup=conversation._on_native_pickup,
         )
 
         # Process condensation event before agent sampels another action
@@ -1139,7 +1139,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                 "Confirmation mode: Executing %d pending action(s)",
                 len(pending_actions),
             )
-            await conversation._await_turn_snapshot()
+            await conversation._await_turn_pickup()
             await self._aexecute_actions(conversation, pending_actions, on_event)
             return
 
@@ -1170,7 +1170,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             state.view,
             condenser=self.condenser,
             llm=self.llm,
-            on_pickup=conversation._snapshot_native_pickup,
+            on_pickup=conversation._on_native_pickup,
         )
 
         if isinstance(_messages_or_condensation, Condensation):
