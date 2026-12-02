@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import Sequence
+from typing import ClassVar
 from unittest.mock import Mock, patch
 
 import pytest
@@ -10,8 +11,11 @@ from pydantic import SecretStr
 
 from openhands.sdk.agent import Agent
 from openhands.sdk.context.condenser import LLMSummarizingCondenser
+from openhands.sdk.context.view import View
 from openhands.sdk.conversation import Conversation
 from openhands.sdk.conversation.impl.remote_conversation import RemoteConversation
+from openhands.sdk.conversation.state import ConversationExecutionStatus
+from openhands.sdk.event import LLMConvertibleEvent
 from openhands.sdk.event.llm_convertible import (
     ActionEvent,
     MessageEvent,
@@ -25,8 +29,18 @@ from openhands.sdk.llm import (
     MessageToolCall,
     MetricsSnapshot,
     TextContent,
+    ThinkingBlock,
 )
-from openhands.sdk.tool import Action, Observation
+from openhands.sdk.security.confirmation_policy import AlwaysConfirm
+from openhands.sdk.testing import TestLLM
+from openhands.sdk.tool import (
+    Action,
+    Observation,
+    Tool,
+    ToolDefinition,
+    ToolExecutor,
+    register_tool,
+)
 from openhands.sdk.workspace import RemoteWorkspace
 from tests.sdk.conversation.conftest import create_mock_http_client
 
@@ -46,6 +60,34 @@ class CondenseTestMockObservation(Observation):
     @property
     def to_llm_content(self) -> Sequence[TextContent | ImageContent]:
         return [TextContent(text=self.result)]
+
+
+class CondenseTestExecutor(
+    ToolExecutor[CondenseTestMockAction, CondenseTestMockObservation]
+):
+    def __call__(
+        self,
+        action: CondenseTestMockAction,
+        conversation=None,  # noqa: ARG002
+    ) -> CondenseTestMockObservation:
+        return CondenseTestMockObservation(result=f"Executed: {action.command}")
+
+
+class CondenseTestTool(
+    ToolDefinition[CondenseTestMockAction, CondenseTestMockObservation]
+):
+    name: ClassVar[str] = "condense_test_tool"
+
+    @classmethod
+    def create(cls, conv_state=None, **params) -> Sequence["CondenseTestTool"]:  # noqa: ARG003
+        return [
+            cls(
+                description="Runs a command",
+                action_type=CondenseTestMockAction,
+                observation_type=CondenseTestMockObservation,
+                executor=CondenseTestExecutor(),
+            )
+        ]
 
 
 def create_test_agent() -> Agent:
@@ -142,7 +184,7 @@ def test_local_conversation_condense_without_condenser(tmp_path, agent):
 def test_local_conversation_condense_with_condenser(
     mock_condense, tmp_path, agent_with_condenser
 ):
-    """condense adds CondensationRequest and calls agent.step() when condenser is configured."""  # noqa: E501
+    """condense adds CondensationRequest and runs the condenser when one is configured."""  # noqa: E501
     # Mock the condenser to avoid actual LLM calls
     from openhands.sdk.event.condenser import Condensation
 
@@ -307,6 +349,148 @@ def test_local_conversation_condense_force_condenser_bypasses_window(tmp_path, a
         ValueError, match="Cannot condense conversation: No condenser configured"
     ):
         conv.condense()
+
+
+def test_local_conversation_condense_does_not_run_pending_actions(tmp_path):
+    """condense leaves an action that awaits confirmation unexecuted."""
+    register_tool(CondenseTestTool.name, CondenseTestTool)
+    tool_call = MessageToolCall(
+        id="call_1",
+        name=CondenseTestTool.name,
+        arguments=json.dumps({"command": "rm -rf build"}),
+        origin="completion",
+    )
+    llm = TestLLM.from_messages(
+        [
+            Message(
+                role="assistant",
+                content=[TextContent(text="Cleaning up.")],
+                tool_calls=[tool_call],
+            ),
+            Message(role="assistant", content=[TextContent(text="Done.")]),
+        ]
+    )
+    condenser = LLMSummarizingCondenser(
+        llm=TestLLM.from_messages(
+            [Message(role="assistant", content=[TextContent(text="Summary.")])],
+            usage_id="test-condenser-llm",
+        ),
+        max_size=100,
+        keep_first=1,
+    )
+    conv = Conversation(
+        agent=Agent(
+            llm=llm, condenser=condenser, tools=[Tool(name=CondenseTestTool.name)]
+        ),
+        persistence_dir=str(tmp_path),
+        workspace=str(tmp_path),
+    )
+    conv.set_confirmation_policy(AlwaysConfirm())
+    conv.send_message("Clean up the build folder.")
+    conv.run()
+    assert (
+        conv.state.execution_status
+        == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+    )
+
+    conv.condense()
+
+    assert not any(isinstance(e, ObservationEvent) for e in conv.state.events)
+    assert (
+        conv.state.execution_status
+        == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+    )
+    assert [a.tool_call_id for a in conv.state.waiting_actions()] == ["call_1"]
+    pending_id = conv.state.waiting_actions()[0].id
+    assert pending_id in {e.id for e in conv.state.view.events}
+
+    conv.run()
+
+    observations = [e for e in conv.state.events if isinstance(e, ObservationEvent)]
+    assert [o.tool_call_id for o in observations] == ["call_1"]
+    _assert_tool_results_follow_calls(conv)
+
+
+def test_local_conversation_condense_keeps_tool_loop_with_pending_action(tmp_path):
+    """condense keeps a thinking tool loop whole when its last call awaits
+    confirmation."""
+    register_tool(CondenseTestTool.name, CondenseTestTool)
+
+    def call(call_id: str) -> MessageToolCall:
+        return MessageToolCall(
+            id=call_id,
+            name=CondenseTestTool.name,
+            arguments=json.dumps({"command": "ls"}),
+            origin="completion",
+        )
+
+    llm = TestLLM.from_messages(
+        [
+            Message(
+                role="assistant",
+                content=[TextContent(text="Looking.")],
+                thinking_blocks=[ThinkingBlock(thinking="Plan.", signature="sig")],
+                tool_calls=[call("call_0")],
+            ),
+            Message(
+                role="assistant",
+                content=[TextContent(text="Again.")],
+                tool_calls=[call("call_1")],
+            ),
+            Message(role="assistant", content=[TextContent(text="Done.")]),
+        ]
+    )
+    condenser = LLMSummarizingCondenser(
+        llm=TestLLM.from_messages(
+            [Message(role="assistant", content=[TextContent(text="Summary.")])],
+            usage_id="test-condenser-llm",
+        ),
+        max_size=100,
+        keep_first=1,
+    )
+    conv = Conversation(
+        agent=Agent(
+            llm=llm, condenser=condenser, tools=[Tool(name=CondenseTestTool.name)]
+        ),
+        persistence_dir=str(tmp_path),
+        workspace=str(tmp_path),
+    )
+    conv.set_confirmation_policy(AlwaysConfirm())
+    conv.send_message("List the files twice.")
+    conv.run()
+    conv.run()
+    assert [a.tool_call_id for a in conv.state.waiting_actions()] == ["call_1"]
+    loop_ids = {
+        e.id
+        for e in conv.state.events
+        if isinstance(e, (ActionEvent, ObservationEvent))
+    }
+
+    conv.condense()
+
+    assert loop_ids <= {e.id for e in conv.state.view.events}
+
+    conv.run()
+
+    _assert_tool_results_follow_calls(conv)
+
+
+def _assert_tool_results_follow_calls(conv) -> None:
+    """Each tool result answers a call of the assistant message right before it,
+    in the live view and in the view rebuilt from the event log."""
+    for view in (conv.state.view, View.from_events(conv.state.events)):
+        messages = LLMConvertibleEvent.events_to_messages(view.events)
+        open_calls: set[str] = set()
+        for message in messages:
+            if message.role == "tool":
+                assert message.tool_call_id in open_calls
+            else:
+                open_calls = {tc.id for tc in message.tool_calls or []}
+        tool_call_ids = {m.tool_call_id for m in messages if m.role == "tool"}
+        result_ids = {
+            e.tool_call_id for e in conv.state.events if isinstance(e, ObservationEvent)
+        }
+        assert tool_call_ids == result_ids
 
 
 # ---------------------------------------------------------------------------
