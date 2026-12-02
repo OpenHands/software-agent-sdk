@@ -2732,7 +2732,10 @@ class LocalConversation(BaseConversation):
         ):
             return
         messages: list[EventID] = []
+        consumed: set[EventID] = set()
         for event in state.walk_back():
+            if isinstance(event, TurnPickupEvent):
+                consumed.update(event.message_ids)
             if isinstance(event, ActionEvent):
                 break
             if isinstance(event, MessageEvent):
@@ -2741,8 +2744,13 @@ class LocalConversation(BaseConversation):
                 if event.source == "user":
                     messages.append(event.id)
         if messages and messages[0] == state.last_user_message_id:
+            events = state.events
+            oldest_seq = events.get_seq(events.get_index(messages[-1]))
+            for _, pickup in events._read_pickups(oldest_seq):
+                consumed.update(pickup.message_ids)
             for message_id in reversed(messages):
-                self._queue_pickup_message(message_id)
+                if message_id not in consumed:
+                    self._queue_pickup_message(message_id)
 
     def _on_native_pickup(self, prompt_events: Sequence[Event]) -> None:
         if not self._pickup_messages:

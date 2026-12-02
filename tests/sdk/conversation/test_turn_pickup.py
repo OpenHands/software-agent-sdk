@@ -14,15 +14,13 @@ from unittest.mock import MagicMock
 from uuid import UUID, uuid4
 
 import pytest
-from pydantic import StrictInt, TypeAdapter, ValidationError, with_config
-from typing_extensions import TypedDict
+from pydantic import ValidationError
 
 from openhands.sdk.agent import ACPAgent, Agent
 from openhands.sdk.agent.acp_agent import _OpenHandsACPBridge
 from openhands.sdk.conversation import turn_pickup as turn_pickup_module
 from openhands.sdk.conversation.event_store import EventLog
 from openhands.sdk.conversation.impl.local_conversation import LocalConversation
-from openhands.sdk.conversation.secret_registry import SecretRegistry
 from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.conversation.turn_pickup import (
     SOCKET_ENV,
@@ -35,7 +33,6 @@ from openhands.sdk.event import (
     MessageEvent,
     ObservationEvent,
     TurnPickupEvent,
-    TurnSnapshotEvent,
 )
 from openhands.sdk.llm import Message, MessageToolCall, TextContent
 from openhands.sdk.testing import TestLLM
@@ -387,7 +384,7 @@ def test_late_ack_records_release_before_response(
         _wait_until(lambda: bool(_pickups(conversation)))
         assert sampled == ["B"]
         pickup = _pickups(conversation)[0]
-        assert pickup.pickup_realtime_ns > 0
+        assert pickup.pickup_realtime_ns is not None and pickup.pickup_realtime_ns > 0
         assert pickup.pickup_id == endpoint.requests[0]["pickup_id"]
         assert pickup.status == "acknowledged"
         assert pickup.receipt == {**endpoint.receipt, "detail": ""}
@@ -995,75 +992,76 @@ def test_pickup_gate_config_does_not_enable_pickup_without_socket(monkeypatch):
     assert TurnPickupHook.from_env() is None
 
 
-@pytest.mark.parametrize(
-    "capture",
-    [
-        {},
-        {"status": "error", "error": "daemon unavailable"},
-        {
-            "capture_id": "00001-123456789abc",
-            "status": "ready",
-            "trigger": "idle",
-            "unchanged": True,
-            "request_seq": 2,
-            "walk_ms": 4,
-        },
-    ],
-)
-def test_legacy_snapshot_receipt_round_trip(capture):
-    event = TurnSnapshotEvent.model_validate_json(
-        json.dumps({"kind": "TurnSnapshotEvent", "trigger": "idle", "capture": capture})
+@pytest.mark.parametrize("archive", ["current", "legacy-sidecar", "legacy-numbered"])
+def test_resume_only_notifies_unrecorded_queued_pickups(tmp_path, endpoint, archive):
+    conversation_id = uuid4()
+    conversation = _conversation(
+        tmp_path, conversation_id=conversation_id, delete_on_close=False
     )
-    serialized = json.loads(event.model_dump_json(exclude_none=True))
-    assert event.capture == serialized["capture"] == capture
-    assert serialized["trigger"] == "idle"
-    assert "capture_id" not in serialized
-
-
-@pytest.mark.parametrize("ordering", [0, 1])
-def test_snapshot_receipt_ordering_is_readable_as_legacy_integer_extension(ordering):
-    @with_config(extra="allow")
-    class LegacyReceipt(TypedDict, total=False, extra_items=StrictInt):
-        capture_id: str
-        status: str
-        reason: str
-        gate_ms: StrictInt
-        error: str
-        trigger: str
-        unchanged: bool
-
-    capture = {
-        "capture_id": uuid4().hex,
-        "status": "partial",
-        "reason": "",
-        "gate_ms": 50,
-        "pickup_realtime_ns": 1_000_000_000,
-        "ack_before_release": ordering,
-    }
-    event = TurnSnapshotEvent.model_validate({"capture": capture})
-    payload = event.model_dump_json(exclude_none=True)
-    old_capture = TypeAdapter(LegacyReceipt).validate_python(
-        json.loads(payload)["capture"]
+    conversation.send_message("already picked up")
+    consumed = _user_events(conversation.state.events)[0]
+    prior = TurnPickupEvent(
+        parent_id=consumed.id,
+        pickup_id=uuid4().hex,
+        message_ids=[consumed.id],
+        pickup_realtime_ns=1,
+        wait_ms=50,
+        status="acknowledged",
     )
-    assert old_capture == capture
-    current = TurnSnapshotEvent.model_validate_json(payload).capture
-    assert current == capture
-    assert type(current.get("ack_before_release")) is int
+    events = conversation.state.events
+    if archive == "current":
+        events.record_turn_pickup(events.get_seq(-1), prior)
+    else:
+        legacy = json.dumps(
+            {
+                "id": prior.id,
+                "timestamp": prior.timestamp,
+                "kind": "TurnSnapshotEvent",
+                "source": "environment",
+                "parent_id": consumed.id,
+                "message_ids": [consumed.id],
+                "capture": {"capture_id": prior.pickup_id, "status": "ready"},
+            }
+        )
+        if archive == "legacy-numbered":
+            with conversation.state:
+                conversation._on_event(prior)
+            path = events._path(len(events) - 1)
+        else:
+            path = f"events/turn-snapshots/{events.get_seq(-1):05d}-{prior.id}.json"
+        events._fs.write(path, legacy)
+    conversation.send_message("queued before resume")
+    queued = _user_events(events)[1]
+    conversation.close()
+
+    reopened = _conversation(
+        tmp_path, _reply("done"), conversation_id=conversation_id, delete_on_close=False
+    )
+    try:
+        reopened.run()
+        _wait_until(lambda: len(_pickups(reopened)) == 2)
+        first, second = _pickups(reopened)
+        assert first.id == prior.id and first.pickup_id == prior.pickup_id
+        assert first.message_ids == [consumed.id]
+        if archive != "current":
+            assert first.wait_ms is None and first.pickup_realtime_ns is None
+            assert first.receipt == {"capture_id": prior.pickup_id, "status": "ready"}
+        assert second.message_ids == [queued.id]
+        assert [request["message_ids"] for request in endpoint.requests] == [
+            [queued.id]
+        ]
+    finally:
+        reopened.close()
 
 
-@pytest.mark.parametrize("invalid", [True, False, -1, 2, 0.0, "1", None])
-def test_snapshot_receipt_rejects_non_binary_ordering(invalid):
+@pytest.mark.parametrize("invalid", [True, False, -1, 2, 0.0, "1"])
+def test_pickup_receipt_rejects_non_binary_ordering(invalid):
     with pytest.raises(ValidationError, match="ack_before_release"):
-        TurnSnapshotEvent.model_validate({"capture": {"ack_before_release": invalid}})
-
-
-def test_snapshot_receipt_masks_diagnostics_and_preserves_event_capture_id():
-    registry = SecretRegistry()
-    registry.update_secrets({"TEST_TOKEN": "private-value"})
-    event = TurnSnapshotEvent(
-        capture_id="private-value-suffix",
-        capture={"status": "error", "error": "failed: private-value"},
-    )
-    masked = registry.mask_secrets_in_model(event)
-    assert masked.capture_id == event.capture_id
-    assert masked.capture == {"status": "error", "error": "failed: <secret-hidden>"}
+        TurnPickupEvent.model_validate(
+            {
+                "pickup_id": "pickup",
+                "message_ids": ["message"],
+                "status": "acknowledged",
+                "ack_before_release": invalid,
+            }
+        )

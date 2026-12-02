@@ -16,9 +16,10 @@ class TurnPickupEvent(Event):
     source: SourceType = "environment"
     pickup_id: UnmaskedID
     message_ids: list[EventID]
-    pickup_realtime_ns: int
-    wait_ms: int = Field(
-        description="Wait budget in milliseconds, or zero when no wait was enabled."
+    pickup_realtime_ns: int | None = None
+    wait_ms: int | None = Field(
+        default=None,
+        description="Wait budget in milliseconds, or zero when no wait was enabled.",
     )
     status: TurnPickupStatus
     reason: str | None = None

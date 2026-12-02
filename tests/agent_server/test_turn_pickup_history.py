@@ -1,3 +1,4 @@
+import json
 from uuid import uuid4
 
 import httpx
@@ -9,7 +10,7 @@ from openhands.agent_server.event_router import event_read_router
 from openhands.agent_server.event_service import EventService
 from openhands.agent_server.models import StoredConversation
 from openhands.sdk.conversation.event_store import EventLog
-from openhands.sdk.event import MessageEvent, TurnPickupEvent, TurnSnapshotEvent
+from openhands.sdk.event import MessageEvent, TurnPickupEvent
 from openhands.sdk.io import LocalFileStore
 from openhands.sdk.llm import Message, TextContent
 from openhands.sdk.workspace import LocalWorkspace
@@ -34,14 +35,42 @@ async def test_http_history_search_paginates_pickup_metadata_after_reopen(
     )
     events.append(user)
     if legacy:
-        event = TurnSnapshotEvent(
-            capture_id=uuid4().hex,
+        event_id = str(uuid4())
+        pickup_id = uuid4().hex
+        receipt = {
+            "capture_id": pickup_id,
+            "status": "pending",
+            "reason": "legacy detail",
+            "gate_ms": 50,
+            "pickup_realtime_ns": 1,
+            "ack_before_release": 1,
+        }
+        event = TurnPickupEvent(
+            id=event_id,
+            timestamp=user.timestamp,
+            pickup_id=pickup_id,
             parent_id=user.id,
             message_ids=[user.id],
-            capture={"status": "pending"},
+            pickup_realtime_ns=1,
+            status="acknowledged",
+            wait_ms=50,
+            ack_before_release=1,
+            receipt=receipt,
         )
         fs.write(
-            f"events/turn-snapshots/00000-{event.id}.json", event.model_dump_json()
+            f"events/turn-snapshots/00000-{event_id}.json",
+            json.dumps(
+                {
+                    "id": event_id,
+                    "kind": "TurnSnapshotEvent",
+                    "timestamp": user.timestamp,
+                    "source": "environment",
+                    "parent_id": user.id,
+                    "message_ids": [user.id],
+                    "capture_id": pickup_id,
+                    "capture": receipt,
+                }
+            ),
         )
     else:
         event = TurnPickupEvent(
@@ -86,6 +115,8 @@ async def test_http_history_search_paginates_pickup_metadata_after_reopen(
             f"{path}/search", params={"kind": type(event).__name__}
         )
         assert [e["message_ids"] for e in response.json()["items"]] == [[user.id]]
+        assert response.json()["items"][0]["kind"] == "TurnPickupEvent"
+        assert response.json()["items"][0]["receipt"] == event.receipt
         assert await service.get_event(event.id) == event
         assert await service.count_events() == 3
     assert len(service._events_for_read()) == 2

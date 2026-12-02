@@ -32,7 +32,6 @@ from openhands.sdk.event.security import SecurityAnalysisEvent
 from openhands.sdk.event.streaming_delta import StreamingDeltaEvent
 from openhands.sdk.event.token import TokenEvent
 from openhands.sdk.event.turn_pickup import TurnPickupEvent
-from openhands.sdk.event.turn_snapshot import TurnSnapshotEvent
 from openhands.sdk.event.types import EventID, ToolCallID, UnmaskedID
 from openhands.sdk.event.user_action import InterruptEvent, PauseEvent
 
@@ -64,7 +63,6 @@ __all__ = [
     "ConversationStateUpdateEvent",
     "HookExecutionEvent",
     "TurnPickupEvent",
-    "TurnSnapshotEvent",
     "LLMCompletionLogEvent",
     "EventID",
     "ToolCallID",

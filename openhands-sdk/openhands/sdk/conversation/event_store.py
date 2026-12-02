@@ -9,6 +9,10 @@ from typing import Final, SupportsIndex, overload
 
 from pydantic import ValidationError
 
+from openhands.sdk.conversation._turn_pickup_compat import (
+    LEGACY_PICKUP_DIR,
+    read_legacy_pickup,
+)
 from openhands.sdk.conversation.events_list_base import EventsListBase
 from openhands.sdk.conversation.persistence_const import (
     EVENT_FILE_PATTERN,
@@ -18,7 +22,6 @@ from openhands.sdk.conversation.persistence_const import (
 from openhands.sdk.event import Event, EventID
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.event.turn_pickup import TurnPickupEvent
-from openhands.sdk.event.turn_snapshot import TurnSnapshotEvent
 from openhands.sdk.event.types import ROOT_PARENT_ID
 from openhands.sdk.io import FileStore, LocalFileStore
 from openhands.sdk.logger import get_logger
@@ -41,7 +44,6 @@ LENGTH_MARKER_PATTERN: Final[str] = ".eventlog-len-{length}.marker"
 # Holes listed by name in the lost-files warning; the rest are only counted.
 MAX_REPORTED_HOLES: Final[int] = 5
 TURN_PICKUP_DIR: Final[str] = "turn-pickups"
-TURN_SNAPSHOT_DIR: Final[str] = "turn-snapshots"
 
 # ROOT_PARENT_ID now lives in event.types (single source of truth); it is used
 # below in _effective_parent_id and re-exported here so existing
@@ -270,6 +272,10 @@ class EventLog(EventsListBase):
                 return Event.model_validate_json(txt)
             except ValidationError as exc:
                 first = exc.errors()[0] if exc.errors() else {}
+                try:
+                    return read_legacy_pickup(txt)
+                except (KeyError, ValueError):
+                    pass
                 reason = f"unreadable ({first.get('msg', 'invalid event')})"
         return self._unreadable_stand_in(i, path, reason)
 
@@ -395,13 +401,10 @@ class EventLog(EventsListBase):
         else:
             self._fs.write(path, payload)
 
-    def with_turn_pickups(self) -> "EventLog | _EventLogWithPickups":
-        pickups: list[tuple[int, TurnPickupEvent | TurnSnapshotEvent]] = []
-        length = len(self)
-        for directory, event_type in (
-            (TURN_PICKUP_DIR, TurnPickupEvent),
-            (TURN_SNAPSHOT_DIR, TurnSnapshotEvent),
-        ):
+    def _read_pickups(
+        self, minimum_seq: int = 0
+    ) -> Iterator[tuple[int, TurnPickupEvent]]:
+        for directory in (TURN_PICKUP_DIR, LEGACY_PICKUP_DIR):
             try:
                 paths = self._fs.list(f"{self._dir}/{directory}")
             except Exception:
@@ -410,17 +413,30 @@ class EventLog(EventsListBase):
                 try:
                     seq_text, _, _ = posix_path_name(path).partition("-")
                     seq = int(seq_text)
-                    after = self.index_after_seq(seq)
-                    if after == 0 or after > length or self.get_seq(after - 1) != seq:
+                    if seq < minimum_seq:
                         continue
-                    event = event_type.model_validate_json(self._fs.read(path))
+                    after = self.index_after_seq(seq)
+                    if after == 0 or self.get_seq(after - 1) != seq:
+                        continue
+                    payload = self._fs.read(path)
+                    event = (
+                        read_legacy_pickup(payload)
+                        if directory == LEGACY_PICKUP_DIR
+                        else TurnPickupEvent.model_validate_json(payload)
+                    )
                     if event.parent_id not in self or any(
                         message_id not in self for message_id in event.message_ids
                     ):
                         continue
-                    pickups.append((after, event))
+                    yield after, event
                 except Exception:
                     continue
+
+    def with_turn_pickups(self) -> "EventLog | _EventLogWithPickups":
+        length = len(self)
+        pickups = [
+            (after, event) for after, event in self._read_pickups() if after <= length
+        ]
         if not pickups:
             return self
         pickups.sort(key=lambda item: (item[0], item[1].timestamp, item[1].id))
@@ -520,7 +536,7 @@ class EventLog(EventsListBase):
             m = EVENT_NAME_RE.match(name)
             if m:
                 found.append((int(m.group("idx")), m.group("event_id")))
-            elif name.startswith(".") or name in {TURN_PICKUP_DIR, TURN_SNAPSHOT_DIR}:
+            elif name.startswith(".") or name in {TURN_PICKUP_DIR, LEGACY_PICKUP_DIR}:
                 # Our own sidecars (lock file, count marker), not event files.
                 continue
             else:
@@ -572,7 +588,7 @@ class _EventLogWithPickups(Sequence[Event]):
         self,
         events: EventLog,
         length: int,
-        pickups: list[tuple[int, TurnPickupEvent | TurnSnapshotEvent]],
+        pickups: list[tuple[int, TurnPickupEvent]],
     ) -> None:
         self._events = events
         self._length = length + len(pickups)
