@@ -4,6 +4,7 @@ import contextlib
 import copy
 import json
 import threading
+import time
 import uuid
 from collections.abc import Collection, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
@@ -2771,12 +2772,14 @@ class LocalConversation(BaseConversation):
         if snapshotter is None or self._cleanup_initiated:
             return
         try:
-            if snapshotter.gated:
-                self._abandon_turn_snapshot("next turn picked up")
+            pickup_realtime_ns = time.time_ns()
             events = self._state.events
             parent_id = message_ids[-1]
             if parent_id not in events:
                 return
+            previous_capture = self._turn_capture
+            if previous_capture is not None:
+                previous_capture.retire_gate()
             pickup_seq = events.get_seq(-1)
             timestamp = datetime.now().isoformat()
 
@@ -2789,10 +2792,9 @@ class LocalConversation(BaseConversation):
                         message_ids=message_ids,
                         capture_id=result["capture_id"],
                         capture={
-                            "capture_id": result["capture_id"],
-                            "status": result["status"],
-                            "reason": result["reason"],
+                            **result,
                             "gate_ms": snapshotter.gate_ms,
+                            "pickup_realtime_ns": pickup_realtime_ns,
                         },
                     ),
                 )
@@ -2807,21 +2809,23 @@ class LocalConversation(BaseConversation):
 
     def _wait_for_turn_snapshot(self) -> None:
         capture = self._turn_capture
-        if capture is None or not capture.gated:
+        if capture is None or not capture.pending:
             return
-        self._turn_capture = None
-        if capture.pending:
+        if capture.gated:
             with self._released_state_lock():
                 capture.wait_before_mutation()
+        else:
+            capture.release_before_mutation()
 
     async def _await_turn_snapshot(self) -> None:
         capture = self._turn_capture
-        if capture is None or not capture.gated:
+        if capture is None or not capture.pending:
             return
-        self._turn_capture = None
-        if capture.pending:
+        if capture.gated:
             async with self._released_state_lock_during_io():
                 await capture.await_before_mutation()
+        else:
+            capture.release_before_mutation()
 
     def _abandon_turn_snapshot(self, reason: str) -> None:
         capture, self._turn_capture = self._turn_capture, None

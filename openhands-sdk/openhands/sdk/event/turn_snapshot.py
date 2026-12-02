@@ -2,7 +2,7 @@
 
 from typing import Literal
 
-from pydantic import Field, StrictInt, with_config
+from pydantic import Field, StrictBool, StrictInt, with_config
 from typing_extensions import TypedDict
 
 from openhands.sdk.event.base import Event
@@ -16,6 +16,8 @@ class TurnSnapshotReceipt(TypedDict, total=False, extra_items=StrictInt):
     status: str
     reason: str
     gate_ms: StrictInt
+    pickup_realtime_ns: StrictInt
+    ack_before_release: StrictBool
     error: str
     trigger: str
     unchanged: bool

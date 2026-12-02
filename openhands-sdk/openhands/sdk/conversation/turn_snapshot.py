@@ -10,7 +10,7 @@ import uuid
 from collections.abc import Callable
 from concurrent.futures import Future, wait
 from queue import Full, Queue
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 from openhands.sdk.logger import get_logger
 
@@ -20,7 +20,8 @@ SOCKET_ENV = "OH_TURN_SNAPSHOT_SOCKET"
 TIMEOUT_ENV = "OH_TURN_SNAPSHOT_TIMEOUT"
 GATE_MS_ENV = "OH_TURN_SNAPSHOT_GATE_MS"
 MAX_CAPTURE_SECONDS = 2.0
-MAX_GATE_MS = 50
+DEFAULT_GATE_MS = 50
+MAX_GATE_MS = 2000
 RETRY_SECONDS = 10.0
 MAX_REPLY_SIZE = 4096
 _WORKERS = threading.BoundedSemaphore(4)
@@ -33,6 +34,7 @@ class CaptureResult(TypedDict):
     capture_id: str
     status: str
     reason: str
+    ack_before_release: NotRequired[bool]
 
 
 _ResultCallback = Callable[[CaptureResult], None]
@@ -88,67 +90,92 @@ class TurnCapture:
         recovering: bool,
         on_result: _ResultCallback,
         *,
-        gated: bool,
+        gate_ms: int,
     ) -> None:
         self.id = capture_id
-        self.gated = gated
         self.deadline = time.monotonic() + timeout
+        self._gate_ms = 0 if recovering else gate_ms
+        self._ungated = self._gate_ms == 0
         self._gate_deadline: float | None = None
         self._daemon = daemon
-        self._recovering = recovering
         self._on_result = on_result
         self._lock = threading.Lock()
-        self._done: Future[None] = Future()
+        self._gate_ready: Future[None] = Future()
+        self._finished = False
+        self._released = False
         self._socket: socket.socket | None = None
 
     @property
     def pending(self) -> bool:
-        return not self._done.done()
+        return not self._finished
+
+    @property
+    def gated(self) -> bool:
+        return self._gate_ms > 0 and not self._gate_ready.done()
 
     def _time_left(self) -> float:
-        remaining = (self._gate_deadline or self.deadline) - time.monotonic()
-        if remaining <= 0 or self._done.done():
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0 or self._finished:
             raise TimeoutError("capture deadline exceeded")
         return remaining
 
     def _gate_budget(self) -> float:
         with self._lock:
+            if not self.gated:
+                return 0
             now = time.monotonic()
-            budget = 0 if self._recovering else MAX_GATE_MS / 1000
-            self._gate_deadline = min(self.deadline, now + budget)
+            if self._gate_deadline is None:
+                self._gate_deadline = min(self.deadline, now + self._gate_ms / 1000)
             return max(0, self._gate_deadline - now)
 
     def wait_before_mutation(self) -> None:
-        if self.gated and self.pending:
-            wait([self._done], timeout=self._gate_budget())
-            self.abandon("mutation gate expired")
+        budget = self._gate_budget()
+        if budget > 0:
+            wait([self._gate_ready], timeout=budget)
+        self.release_before_mutation()
 
     async def await_before_mutation(self) -> None:
-        if not self.gated or not self.pending:
-            return
-        try:
-            budget = self._gate_budget()
-            if budget > 0:
-                await asyncio.wait([asyncio.wrap_future(self._done)], timeout=budget)
-        finally:
-            self.abandon("mutation gate expired")
+        budget = self._gate_budget()
+        if budget > 0:
+            await asyncio.wait([asyncio.wrap_future(self._gate_ready)], timeout=budget)
+        self.release_before_mutation()
+
+    def retire_gate(self) -> None:
+        with self._lock:
+            self._open_gate()
+
+    def release_before_mutation(self) -> None:
+        with self._lock:
+            self._released = True
+            self._open_gate()
+
+    def _open_gate(self) -> None:
+        if not self._gate_ready.done():
+            self._gate_ready.set_result(None)
 
     def abandon(self, reason: str) -> None:
         with self._lock:
-            if self._done.done():
+            if self._finished:
                 return
-            self._degrade()
-            self._done.set_result(None)
+            self._finished = True
+            self._open_gate()
             connection = self._socket
         if connection is not None:
             with contextlib.suppress(OSError):
                 connection.shutdown(socket.SHUT_RDWR)
         self._record("skipped", reason)
 
-    def _record(self, status: str, reason: str) -> None:
-        _submit_metadata(
-            self._on_result, {"capture_id": self.id, "status": status, "reason": reason}
-        )
+    def _record(
+        self, status: str, reason: str, ack_before_release: bool | None = None
+    ) -> None:
+        result: CaptureResult = {
+            "capture_id": self.id,
+            "status": status,
+            "reason": reason,
+        }
+        if ack_before_release is not None:
+            result["ack_before_release"] = ack_before_release
+        _submit_metadata(self._on_result, result)
 
     def _degrade(self) -> None:
         with self._daemon.lock:
@@ -156,25 +183,23 @@ class TurnCapture:
 
     def _settle(self, status: str, reason: str) -> None:
         with self._lock:
-            if self._done.done():
+            if self._finished:
                 return
-            now = time.monotonic()
-            in_time = now < (self._gate_deadline or self.deadline)
-            if status in {"pending", "partial"} and in_time:
+            if time.monotonic() >= self.deadline:
+                status, reason = "error", "capture deadline exceeded"
+            ack_before_release = None
+            if status in {"pending", "partial"}:
+                ack_before_release = not self._released
+                if status == "pending" and (self._released or self._ungated):
+                    status = "partial"
+                    reason = reason or "background capture of live workspace"
                 with self._daemon.lock:
                     self._daemon.retry_at = 0
-            else:
+            elif status == "error":
                 self._degrade()
-            self._done.set_result(None)
-        if not in_time:
-            if now >= self.deadline:
-                status, reason = "error", "capture deadline exceeded"
-            else:
-                status, reason = "skipped", "mutation gate expired"
-        elif not self.gated and status == "pending":
-            status = "partial"
-            reason = reason or "background capture of live workspace"
-        self._record(status, reason)
+            self._finished = True
+            self._open_gate()
+        self._record(status, reason, ack_before_release)
 
     def _exchange(self, socket_path: str, conversation_id: str) -> CaptureResult:
         request = {
@@ -220,19 +245,17 @@ class TurnSnapshotter:
         socket_path: str,
         timeout: float = MAX_CAPTURE_SECONDS,
         *,
-        gated: bool = True,
+        gate_ms: int = DEFAULT_GATE_MS,
     ) -> None:
+        if not 0 <= gate_ms <= MAX_GATE_MS:
+            raise ValueError(f"gate_ms must be between 0 and {MAX_GATE_MS}")
         self.socket_path = socket_path
         self.timeout = min(timeout, MAX_CAPTURE_SECONDS)
-        self.gated = gated
+        self.gate_ms = gate_ms
         with _DAEMONS_LOCK:
             self._daemon = _DAEMONS.setdefault(socket_path, _Daemon())
         with contextlib.suppress(Exception):
             _ensure_metadata_writer()
-
-    @property
-    def gate_ms(self) -> int:
-        return MAX_GATE_MS if self.gated else 0
 
     @classmethod
     def from_env(cls) -> "TurnSnapshotter | None":
@@ -241,14 +264,10 @@ class TurnSnapshotter:
             return None
         try:
             timeout = float(os.environ.get(TIMEOUT_ENV, str(MAX_CAPTURE_SECONDS)))
-            gate_ms = int(os.environ.get(GATE_MS_ENV, str(MAX_GATE_MS)))
-            if (
-                not math.isfinite(timeout)
-                or timeout <= 0
-                or gate_ms not in {0, MAX_GATE_MS}
-            ):
+            gate_ms = int(os.environ.get(GATE_MS_ENV, str(DEFAULT_GATE_MS)))
+            if not math.isfinite(timeout) or timeout <= 0:
                 return None
-            return cls(path, timeout, gated=bool(gate_ms))
+            return cls(path, timeout, gate_ms=gate_ms)
         except (ValueError, OSError):
             return None
 
@@ -282,7 +301,7 @@ class TurnSnapshotter:
                 daemon,
                 recovering,
                 on_result,
-                gated=self.gated,
+                gate_ms=self.gate_ms,
             )
             threading.Thread(
                 target=self._capture,
@@ -315,7 +334,7 @@ class TurnSnapshotter:
             else:
                 capture._settle(result["status"], result["reason"])
         finally:
-            capture.abandon("capture worker interrupted")
+            capture._settle("error", "capture worker interrupted")
             with self._daemon.lock:
                 self._daemon.active = False
             _WORKERS.release()

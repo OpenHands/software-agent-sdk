@@ -223,6 +223,7 @@ def test_default_capture_gate_at_pickup_before_actions(tmp_path, daemon, mode):
         conversation.send_message("private first")
         conversation.send_message("private second")
         assert not daemon.requests
+        before_pickup = time.time_ns()
         processor = conversation._hook_processor
         assert processor is not None
         original = processor.hook_manager.run_pre_tool_use
@@ -247,6 +248,9 @@ def test_default_capture_gate_at_pickup_before_actions(tmp_path, daemon, mode):
         assert event.parent_id == message_ids[-1]
         assert event.capture.get("status") == "pending"
         assert event.capture.get("gate_ms") == 50
+        assert event.capture.get("ack_before_release") is True
+        pickup_ns = event.capture.get("pickup_realtime_ns")
+        assert pickup_ns is not None and before_pickup <= pickup_ns <= time.time_ns()
         assert (
             event.capture_id is not None
             and UUID(hex=event.capture_id).hex == event.capture_id
@@ -272,10 +276,11 @@ def test_default_capture_gate_at_pickup_before_actions(tmp_path, daemon, mode):
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("gate_ms", [0, 10])
 def test_background_capture_survives_tools_and_overlapping_pickup(
-    tmp_path, daemon, mode, monkeypatch
+    tmp_path, daemon, mode, monkeypatch, gate_ms
 ):
-    monkeypatch.setenv(GATE_MS_ENV, "0")
+    monkeypatch.setenv(GATE_MS_ENV, str(gate_ms))
     daemon.release.clear()
     conversation = _conversation(
         tmp_path,
@@ -299,7 +304,8 @@ def test_background_capture_survives_tools_and_overlapping_pickup(
         skipped = _snapshots(conversation)[0]
         assert skipped.capture.get("status") == "skipped"
         assert skipped.capture.get("reason") == "capture already in flight"
-        assert skipped.capture.get("gate_ms") == 0
+        assert skipped.capture.get("gate_ms") == gate_ms
+        assert "ack_before_release" not in skipped.capture
         assert len(daemon.requests) == 1
         assert TIMELINE.count("tool") == 2
         assert "ack" not in TIMELINE
@@ -310,10 +316,36 @@ def test_background_capture_survives_tools_and_overlapping_pickup(
         ids = [m.id for m in _user_events(conversation.state.events)]
         assert first.message_ids == ids[:2]
         assert first.capture.get("status") == "partial"
-        assert first.capture.get("gate_ms") == 0
+        assert first.capture.get("gate_ms") == gate_ms
+        assert first.capture.get("ack_before_release") is False
         assert first.capture_id == daemon.requests[0]["capture_id"]
         assert second.message_ids == ids[2:]
         assert second.capture_id != first.capture_id
+    finally:
+        conversation.close()
+
+
+def test_new_pickup_does_not_wait_on_preceding_text_turn(tmp_path, daemon, monkeypatch):
+    monkeypatch.setenv(GATE_MS_ENV, "2000")
+    daemon.release.clear()
+    conversation = _conversation(
+        tmp_path, _reply("first"), _tool_call(), _reply("done")
+    )
+    try:
+        conversation.send_message("text only")
+        conversation.run()
+        _wait_until(lambda: bool(daemon.requests))
+
+        conversation.send_message("run tool")
+        conversation.run()
+        assert "tool" in TIMELINE
+        assert "ack" not in TIMELINE
+
+        daemon.release.set()
+        _wait_until(lambda: len(_snapshots(conversation)) == 2)
+        first, second = _snapshots(conversation)
+        assert first.capture.get("ack_before_release") is False
+        assert second.capture.get("reason") == "capture already in flight"
     finally:
         conversation.close()
 
@@ -345,24 +377,28 @@ def test_late_background_ack_cannot_certify_pre_tool_file(
         daemon.release.set()
         _wait_until(lambda: bool(_snapshots(conversation)))
         assert sampled == ["B"]
-        assert _snapshots(conversation)[0].capture == {
+        capture = _snapshots(conversation)[0].capture
+        pickup_ns = capture.get("pickup_realtime_ns")
+        assert pickup_ns is not None and pickup_ns > 0
+        receipt = dict(capture)
+        del receipt["pickup_realtime_ns"]
+        assert receipt == {
             "capture_id": daemon.requests[0]["capture_id"],
             "status": "partial",
             "reason": "background capture of live workspace",
             "gate_ms": 0,
+            "ack_before_release": False,
         }
     finally:
         conversation.close()
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
-@pytest.mark.parametrize("retry_seconds", [None, 0])
 def test_nonresponsive_peer_does_not_delay_tools_after_first_gate(
-    tmp_path, daemon, mode, monkeypatch, retry_seconds
+    tmp_path, daemon, mode, monkeypatch
 ):
-    monkeypatch.setenv(GATE_MS_ENV, "50")
-    if retry_seconds is not None:
-        monkeypatch.setattr(turn_snapshot_module, "RETRY_SECONDS", retry_seconds)
+    monkeypatch.setenv(GATE_MS_ENV, "10")
+    monkeypatch.setenv(TIMEOUT_ENV, "0.2")
     daemon.release.clear()
     conversation = _conversation(
         tmp_path,
@@ -378,21 +414,25 @@ def test_nonresponsive_peer_does_not_delay_tools_after_first_gate(
     try:
         for index in range(3):
             conversation.send_message(f"turn {index}")
-            started = time.monotonic()
             _run(conversation, mode)
-            elapsed = time.monotonic() - started
-            assert elapsed < 0.6
             assert TIMELINE.count("tool") == index + 1
+            if index == 0:
+                assert not _snapshots(conversation)
+                _wait_until(lambda: len(_snapshots(conversation)) == 1)
         daemon.release.set()
         _wait_until(lambda: len(_snapshots(conversation)) == 3)
         assert [e.capture.get("status") for e in _snapshots(conversation)] == [
-            "skipped"
-        ] * 3
+            "error",
+            "skipped",
+            "skipped",
+        ]
+        assert _snapshots(conversation)[0].capture.get("reason") == (
+            "capture deadline exceeded"
+        )
         assert [e.message_ids for e in _snapshots(conversation)] == [
             [m.id] for m in _user_events(conversation.state.events)
         ]
-        if retry_seconds is None:
-            assert len(daemon.requests) == 1
+        assert len(daemon.requests) == 1
     finally:
         conversation.close()
 
@@ -545,7 +585,7 @@ def test_bad_reply_settles_and_trips_shared_cooldown(daemon, status):
     daemon.mode = status
     results = []
     conversation_id = str(uuid4())
-    snap = TurnSnapshotter(daemon.path, timeout=1, gated=True)
+    snap = TurnSnapshotter(daemon.path, timeout=1)
     capture = snap.start(conversation_id, results.append)
     assert capture is not None
     capture.wait_before_mutation()
@@ -557,14 +597,105 @@ def test_bad_reply_settles_and_trips_shared_cooldown(daemon, status):
     assert len(daemon.requests) == 1
 
 
+def test_recovery_probe_and_busy_reply_are_fail_open(daemon, monkeypatch):
+    monkeypatch.setattr(turn_snapshot_module, "RETRY_SECONDS", 0)
+    snap = TurnSnapshotter(daemon.path, gate_ms=2000)
+    conversation_id = str(uuid4())
+    results = []
+
+    def request(mode, reason=""):
+        daemon.mode = mode
+        daemon.reason = reason
+        capture = snap.start(conversation_id, results.append)
+        assert capture is not None
+        return capture
+
+    request("error")
+    _wait_until(lambda: len(results) == 1 and not snap._daemon.active)
+    busy = request("skipped", "busy")
+    assert not busy.gated
+    _wait_until(lambda: len(results) == 2 and not snap._daemon.active)
+    assert results[1]["reason"] == "busy"
+
+    daemon.release.clear()
+    probe = request("pending")
+    probe.wait_before_mutation()
+    assert probe.pending
+    daemon.release.set()
+    _wait_until(lambda: len(results) == 3 and not snap._daemon.active)
+    assert results[2].get("ack_before_release") is False
+    daemon.release.clear()
+    assert request("pending").gated
+
+
+def test_healthy_busy_reply_does_not_open_cooldown(daemon):
+    daemon.mode = "skipped"
+    daemon.reason = "busy"
+    snap = TurnSnapshotter(daemon.path)
+    conversation_id = str(uuid4())
+    results = []
+    assert snap.start(conversation_id, results.append) is not None
+    _wait_until(lambda: bool(results) and not snap._daemon.active)
+    assert results[0]["reason"] == "busy"
+    daemon.release.clear()
+    next_capture = snap.start(conversation_id, results.append)
+    assert next_capture is not None and next_capture.gated
+
+
+def test_zero_wait_can_observe_ack_before_release(daemon):
+    results = []
+    snap = TurnSnapshotter(daemon.path, gate_ms=0)
+    capture = snap.start(str(uuid4()), results.append)
+    assert capture is not None
+    _wait_until(lambda: bool(results))
+    capture.wait_before_mutation()
+    assert results[0]["status"] == "partial"
+    assert results[0].get("ack_before_release") is True
+
+
+@pytest.mark.asyncio
+async def test_sync_and_async_waiters_share_gate_and_cancellation(daemon, monkeypatch):
+    daemon.release.clear()
+    snap = TurnSnapshotter(daemon.path, gate_ms=1000)
+    results = []
+    capture = snap.start(str(uuid4()), results.append)
+    assert capture is not None
+    entered = threading.Event()
+    original = capture._gate_budget
+
+    def budget():
+        remaining = original()
+        entered.set()
+        return remaining
+
+    monkeypatch.setattr(capture, "_gate_budget", budget)
+    async_wait = asyncio.create_task(capture.await_before_mutation())
+    await asyncio.sleep(0)
+    assert entered.is_set()
+    deadline = capture._gate_deadline
+    entered.clear()
+    sync_wait = asyncio.create_task(asyncio.to_thread(capture.wait_before_mutation))
+    assert await asyncio.to_thread(entered.wait, 0.5)
+    assert capture._gate_deadline == deadline
+    async_wait.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await async_wait
+    assert capture.pending
+    assert not sync_wait.done()
+    daemon.release.set()
+    await sync_wait
+    _wait_until(lambda: bool(results))
+    assert results[0].get("ack_before_release") is True
+
+
 def test_deadline_is_absolute_and_late_reply_is_ignored(daemon):
     daemon.release.clear()
     results = []
-    snap = TurnSnapshotter(daemon.path, timeout=0.07, gated=False)
+    snap = TurnSnapshotter(daemon.path, timeout=0.07, gate_ms=0)
     capture = snap.start(str(uuid4()), results.append)
     assert capture is not None
     _wait_until(lambda: bool(daemon.requests))
-    _wait_until(lambda: capture._done.done())
+    _wait_until(lambda: not capture.pending)
     daemon.release.set()
     _wait_until(lambda: "ack" in TIMELINE)
     _wait_until(lambda: bool(results))
@@ -631,8 +762,11 @@ def test_bad_timeout_disables_snapshot_opt_in(daemon, monkeypatch, invalid):
     assert TurnSnapshotter.from_env() is None
 
 
-def test_close_cancels_pending_background_capture(tmp_path, daemon, monkeypatch):
-    monkeypatch.setenv(GATE_MS_ENV, "0")
+@pytest.mark.parametrize("gate_ms", [0, 10])
+def test_close_cancels_pending_background_capture(
+    tmp_path, daemon, monkeypatch, gate_ms
+):
+    monkeypatch.setenv(GATE_MS_ENV, str(gate_ms))
     daemon.release.clear()
     conversation = _conversation(
         tmp_path, _tool_call(), _reply("done"), delete_on_close=False
@@ -648,13 +782,25 @@ def test_close_cancels_pending_background_capture(tmp_path, daemon, monkeypatch)
         assert (
             _snapshots(conversation)[0].capture.get("reason") == "conversation closed"
         )
+        snapshotter = TurnSnapshotter(daemon.path)
+        _wait_until(lambda: not snapshotter._daemon.active)
+        assert snapshotter.start(str(uuid4()), lambda _: None) is not None
     finally:
         conversation.close()
 
 
 @pytest.mark.parametrize(
     ("value", "expected"),
-    [(None, 50), ("0", 0), ("50", 50), ("10", None), ("bad", None)],
+    [
+        (None, 50),
+        ("0", 0),
+        ("50", 50),
+        ("10", 10),
+        ("2000", 2000),
+        ("-1", None),
+        ("2001", None),
+        ("bad", None),
+    ],
 )
 def test_capture_gate_mode(daemon, monkeypatch, value, expected):
     if value is not None:
@@ -682,6 +828,7 @@ def test_capture_gate_config_does_not_enable_snapshot_without_socket(monkeypatch
             "request_seq": 2,
             "walk_ms": 4,
         },
+        {"pickup_realtime_ns": 1_000_000_000, "ack_before_release": False},
     ],
 )
 def test_legacy_snapshot_receipt_round_trip(capture):
