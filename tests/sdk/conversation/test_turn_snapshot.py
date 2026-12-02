@@ -21,6 +21,7 @@ from openhands.sdk.conversation.event_store import EventLog
 from openhands.sdk.conversation.impl.local_conversation import LocalConversation
 from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.conversation.turn_snapshot import (
+    GATE_MS_ENV,
     SOCKET_ENV,
     TIMEOUT_ENV,
     TurnSnapshotter,
@@ -132,6 +133,7 @@ def daemon(monkeypatch):
     TIMELINE.clear()
     d = FakeDaemon()
     monkeypatch.setenv(SOCKET_ENV, d.path)
+    monkeypatch.delenv(GATE_MS_ENV, raising=False)
     yield d
     d.close()
 
@@ -202,9 +204,10 @@ def _user_events(events):
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
-def test_records_one_capture_at_pickup_before_actions(tmp_path, daemon, mode):
+def test_gated_capture_at_pickup_before_actions(tmp_path, daemon, mode, monkeypatch):
     from openhands.sdk.hooks import HookConfig, HookEventType
 
+    monkeypatch.setenv(GATE_MS_ENV, "50")
     hooks = HookConfig.model_validate(
         {"PreToolUse": [{"hooks": [{"command": "true"}]}]}
     )
@@ -262,10 +265,55 @@ def test_records_one_capture_at_pickup_before_actions(tmp_path, daemon, mode):
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
+def test_background_capture_survives_tools_and_overlapping_pickup(
+    tmp_path, daemon, mode
+):
+    daemon.release.clear()
+    conversation = _conversation(
+        tmp_path,
+        _tool_call("call_1"),
+        _reply("done"),
+        _tool_call("call_2"),
+        _reply("done"),
+    )
+    try:
+        conversation.send_message("first")
+        conversation.send_message("also first")
+        _run(conversation, mode)
+        _wait_until(lambda: bool(daemon.requests))
+        assert "tool" in TIMELINE
+        assert "ack" not in TIMELINE
+        assert not _snapshots(conversation)
+
+        conversation.send_message("second turn")
+        _run(conversation, mode)
+        _wait_until(lambda: len(_snapshots(conversation)) == 1)
+        skipped = _snapshots(conversation)[0]
+        assert skipped.capture["status"] == "skipped"
+        assert skipped.capture["reason"] == "capture already in flight"
+        assert len(daemon.requests) == 1
+        assert TIMELINE.count("tool") == 2
+        assert "ack" not in TIMELINE
+
+        daemon.release.set()
+        _wait_until(lambda: len(_snapshots(conversation)) == 2)
+        first, second = _snapshots(conversation)
+        ids = [m.id for m in _user_events(conversation.state.events)]
+        assert first.message_ids == ids[:2]
+        assert first.capture["status"] == "partial"
+        assert first.capture_id == daemon.requests[0]["capture_id"]
+        assert second.message_ids == ids[2:]
+        assert second.capture_id != first.capture_id
+    finally:
+        conversation.close()
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("retry_seconds", [None, 0])
 def test_nonresponsive_peer_does_not_delay_tools_after_first_gate(
     tmp_path, daemon, mode, monkeypatch, retry_seconds
 ):
+    monkeypatch.setenv(GATE_MS_ENV, "50")
     if retry_seconds is not None:
         monkeypatch.setattr(turn_snapshot_module, "RETRY_SECONDS", retry_seconds)
     daemon.release.clear()
@@ -369,7 +417,9 @@ def test_egress_does_not_report_abandoned_messages(tmp_path, daemon):
         conversation.close()
 
 
-async def test_acp_captures_only_the_prompt_sent(tmp_path, daemon):
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_acp_captures_only_the_prompt_sent(tmp_path, daemon, mode):
+    daemon.release.clear()
     agent = ACPAgent(acp_command=["echo", "test"])
     conversation = LocalConversation(
         agent=agent, workspace=tmp_path, visualizer=None, delete_on_close=False
@@ -388,13 +438,24 @@ async def test_acp_captures_only_the_prompt_sent(tmp_path, daemon):
     try:
         conversation.send_message("first")
         conversation.send_message("second")
-        first, _ = _user_events(conversation.state.events)
-        await agent.astep(
-            conversation, conversation._on_event_with_state_lock, prompt_message=first
-        )
+        first, second = _user_events(conversation.state.events)
+        if mode == "sync":
+            agent.step(conversation, conversation._on_event_with_state_lock)
+            expected = second
+        else:
+            await agent.astep(
+                conversation,
+                conversation._on_event_with_state_lock,
+                prompt_message=first,
+            )
+            expected = first
+        assert "acp prompt" in TIMELINE
+        assert "ack" not in TIMELINE
+        daemon.release.set()
         _wait_until(lambda: bool(_snapshots(conversation)))
-        assert _snapshots(conversation)[0].message_ids == [first.id]
-        assert TIMELINE.index("ack") < TIMELINE.index("acp prompt")
+        event = _snapshots(conversation)[0]
+        assert event.message_ids == [expected.id]
+        assert event.capture["status"] == "partial"
         assert len(daemon.requests) == 1
     finally:
         conversation.close()
@@ -432,7 +493,7 @@ def test_bad_reply_settles_and_trips_shared_cooldown(daemon, status):
     daemon.mode = status
     results = []
     conversation_id = str(uuid4())
-    snap = TurnSnapshotter(daemon.path, timeout=1)
+    snap = TurnSnapshotter(daemon.path, timeout=1, gated=True)
     capture = snap.start(conversation_id, results.append)
     assert capture is not None
     capture.wait_before_mutation()
@@ -461,6 +522,7 @@ def test_deadline_is_absolute_and_late_reply_is_ignored(daemon):
 def test_sync_gate_releases_conversation_state_lock(tmp_path, daemon, monkeypatch):
     from openhands.sdk.conversation.turn_snapshot import TurnCapture
 
+    monkeypatch.setenv(GATE_MS_ENV, "50")
     daemon.release.clear()
     conversation = _conversation(tmp_path, _tool_call(), _reply("done"))
     gated = threading.Event()
@@ -515,3 +577,30 @@ def test_concurrent_requests_have_bounded_admission_and_skipped_receipts(daemon)
 def test_bad_timeout_disables_snapshot_opt_in(daemon, monkeypatch, invalid):
     monkeypatch.setenv(TIMEOUT_ENV, invalid)
     assert TurnSnapshotter.from_env() is None
+
+
+def test_close_cancels_pending_background_capture(tmp_path, daemon):
+    daemon.release.clear()
+    conversation = _conversation(
+        tmp_path, _tool_call(), _reply("done"), delete_on_close=False
+    )
+    try:
+        conversation.send_message("first")
+        conversation.run()
+        _wait_until(lambda: bool(daemon.requests))
+        assert "tool" in TIMELINE
+        assert not _snapshots(conversation)
+        conversation.close()
+        _wait_until(lambda: bool(_snapshots(conversation)))
+        assert _snapshots(conversation)[0].capture["reason"] == "conversation closed"
+    finally:
+        conversation.close()
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"), [("0", False), ("50", True), ("10", None), ("bad", None)]
+)
+def test_capture_gate_mode(daemon, monkeypatch, value, expected):
+    monkeypatch.setenv(GATE_MS_ENV, value)
+    snapshotter = TurnSnapshotter.from_env()
+    assert (snapshotter.gated if snapshotter is not None else None) is expected

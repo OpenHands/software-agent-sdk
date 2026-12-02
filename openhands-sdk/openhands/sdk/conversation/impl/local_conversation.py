@@ -2771,7 +2771,8 @@ class LocalConversation(BaseConversation):
         if snapshotter is None or self._cleanup_initiated:
             return
         try:
-            self._abandon_turn_snapshot("next turn picked up")
+            if snapshotter.gated:
+                self._abandon_turn_snapshot("next turn picked up")
             events = self._state.events
             parent_id = message_ids[-1]
             if parent_id not in events:
@@ -2791,19 +2792,29 @@ class LocalConversation(BaseConversation):
                     ),
                 )
 
-            self._turn_capture = snapshotter.start(str(self._state.id), record)
+            capture = snapshotter.start(str(self._state.id), record)
+            if capture is not None:
+                self._turn_capture = capture
+                if self._cleanup_initiated:
+                    self._abandon_turn_snapshot("conversation closed")
         except Exception:
             logger.debug("Could not start turn snapshot", exc_info=True)
 
     def _wait_for_turn_snapshot(self) -> None:
-        capture, self._turn_capture = self._turn_capture, None
-        if capture is not None and capture.pending:
+        capture = self._turn_capture
+        if capture is None or not capture.gated:
+            return
+        self._turn_capture = None
+        if capture.pending:
             with self._released_state_lock():
                 capture.wait_before_mutation()
 
     async def _await_turn_snapshot(self) -> None:
-        capture, self._turn_capture = self._turn_capture, None
-        if capture is not None and capture.pending:
+        capture = self._turn_capture
+        if capture is None or not capture.gated:
+            return
+        self._turn_capture = None
+        if capture.pending:
             async with self._released_state_lock_during_io():
                 await capture.await_before_mutation()
 

@@ -18,8 +18,9 @@ from openhands.sdk.logger import get_logger
 logger = get_logger(__name__)
 SOCKET_ENV = "OH_TURN_SNAPSHOT_SOCKET"
 TIMEOUT_ENV = "OH_TURN_SNAPSHOT_TIMEOUT"
+GATE_MS_ENV = "OH_TURN_SNAPSHOT_GATE_MS"
 MAX_CAPTURE_SECONDS = 2.0
-MAX_GATE_SECONDS = 0.05
+MAX_GATE_MS = 50
 RETRY_SECONDS = 10.0
 MAX_REPLY_SIZE = 4096
 _WORKERS = threading.BoundedSemaphore(4)
@@ -86,8 +87,11 @@ class TurnCapture:
         daemon: _Daemon,
         recovering: bool,
         on_result: _ResultCallback,
+        *,
+        gated: bool,
     ) -> None:
         self.id = capture_id
+        self.gated = gated
         self.deadline = time.monotonic() + timeout
         self._gate_deadline: float | None = None
         self._daemon = daemon
@@ -110,17 +114,17 @@ class TurnCapture:
     def _gate_budget(self) -> float:
         with self._lock:
             now = time.monotonic()
-            budget = 0 if self._recovering else MAX_GATE_SECONDS
+            budget = 0 if self._recovering else MAX_GATE_MS / 1000
             self._gate_deadline = min(self.deadline, now + budget)
             return max(0, self._gate_deadline - now)
 
     def wait_before_mutation(self) -> None:
-        if self.pending:
+        if self.gated and self.pending:
             wait([self._done], timeout=self._gate_budget())
             self.abandon("mutation gate expired")
 
     async def await_before_mutation(self) -> None:
-        if not self.pending:
+        if not self.gated or not self.pending:
             return
         try:
             budget = self._gate_budget()
@@ -167,6 +171,8 @@ class TurnCapture:
                 status, reason = "error", "capture deadline exceeded"
             else:
                 status, reason = "skipped", "mutation gate expired"
+        elif not self.gated and status == "pending":
+            status, reason = "partial", "background capture of live workspace"
         self._record(status, reason)
 
     def _exchange(self, socket_path: str, conversation_id: str) -> CaptureResult:
@@ -208,9 +214,16 @@ class TurnCapture:
 
 
 class TurnSnapshotter:
-    def __init__(self, socket_path: str, timeout: float = MAX_CAPTURE_SECONDS) -> None:
+    def __init__(
+        self,
+        socket_path: str,
+        timeout: float = MAX_CAPTURE_SECONDS,
+        *,
+        gated: bool = False,
+    ) -> None:
         self.socket_path = socket_path
         self.timeout = min(timeout, MAX_CAPTURE_SECONDS)
+        self.gated = gated
         with _DAEMONS_LOCK:
             self._daemon = _DAEMONS.setdefault(socket_path, _Daemon())
         with contextlib.suppress(Exception):
@@ -223,9 +236,14 @@ class TurnSnapshotter:
             return None
         try:
             timeout = float(os.environ.get(TIMEOUT_ENV, str(MAX_CAPTURE_SECONDS)))
-            if not math.isfinite(timeout) or timeout <= 0:
+            gate_ms = int(os.environ.get(GATE_MS_ENV, "0"))
+            if (
+                not math.isfinite(timeout)
+                or timeout <= 0
+                or gate_ms not in {0, MAX_GATE_MS}
+            ):
                 return None
-            return cls(path, timeout)
+            return cls(path, timeout, gated=bool(gate_ms))
         except (ValueError, OSError):
             return None
 
@@ -254,7 +272,12 @@ class TurnSnapshotter:
 
         try:
             capture = TurnCapture(
-                capture_id, self.timeout, daemon, recovering, on_result
+                capture_id,
+                self.timeout,
+                daemon,
+                recovering,
+                on_result,
+                gated=self.gated,
             )
             threading.Thread(
                 target=self._capture,
