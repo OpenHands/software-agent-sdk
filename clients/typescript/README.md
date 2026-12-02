@@ -1,18 +1,6 @@
 # OpenHands Agent Server TypeScript Client
 
-> ⚠️ **ALPHA SOFTWARE WARNING** ⚠️
->
-> This TypeScript SDK is currently in **alpha** and is **not stable**. The API may change significantly between versions without notice. This software is intended for early testing and development purposes only.
->
-> - Breaking changes may occur in any release
-> - Features may be incomplete or contain bugs
-> - Documentation may be outdated or incomplete
-> - Not recommended for production use
->
-> Please use with caution and expect frequent updates.
-
-A TypeScript client library for the OpenHands Agent Server API. Mirrors the structure and functionality of the Python [OpenHands Software Agent SDK](https://github.com/OpenHands/software-agent-sdk),
-but only supports remote conversations.
+The OpenHands Software Agent SDK provides Python, TypeScript, and REST APIs for **building agents that work with code**. This package is the browser-compatible TypeScript client for the Agent Server API, shipped and versioned as part of the Software Agent SDK. It mirrors the structure and functionality of the Python [OpenHands Software Agent SDK](https://github.com/OpenHands/software-agent-sdk), and controls remote Agent Server conversations: it connects to an Agent Server running the agent runtime and does not bundle a local agent implementation.
 
 ## ✨ Browser Compatible
 
@@ -547,7 +535,7 @@ Integration tests require a running agent-server in Docker with a mounted worksp
 
    ```bash
    export LLM_API_KEY="your-api-key"
-   export LLM_MODEL="anthropic/claude-sonnet-4-5-20250929"
+   export LLM_MODEL="anthropic/claude-sonnet-5-5"
    npm run test:integration
    ```
 
@@ -561,7 +549,7 @@ Integration tests require a running agent-server in Docker with a mounted worksp
 | Variable              | Required | Default                 | Description                                                   |
 | --------------------- | -------- | ----------------------- | ------------------------------------------------------------- |
 | `LLM_API_KEY`         | Yes      | -                       | API key for the LLM provider                                  |
-| `LLM_MODEL`           | Yes      | -                       | LLM model name (e.g., `anthropic/claude-sonnet-4-5-20250929`) |
+| `LLM_MODEL`           | Yes      | -                       | LLM model name (e.g., `anthropic/claude-sonnet-5-5`) |
 | `LLM_BASE_URL`        | No       | -                       | Custom base URL for LLM API                                   |
 | `AGENT_SERVER_URL`    | No       | `http://localhost:8010` | URL of the agent server                                       |
 | `HOST_WORKSPACE_DIR`  | No       | `/tmp/agent-workspace`  | Path to workspace on host                                     |
