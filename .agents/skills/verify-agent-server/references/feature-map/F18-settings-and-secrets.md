@@ -56,6 +56,7 @@ Routes: `GET /api/settings/agent-schema`, `GET /api/settings/conversation-schema
 - `F18.corrupted-files`: with an unparsable `settings.json`, GET and PATCH of the settings, and PATCH of an experimental feature, are 409 `Settings file is corrupted or encrypted with a different key` without touching the file, while the experimental list reads every feature off; with an unparsable `secrets.json` the list is empty, GET by name 404, PUT and DELETE 500; restoring the files restores the values.
 - `F18.settings-unreadable-vs-missing`: a `settings.json` that is empty or is JSON of the wrong shape is refused like a broken one (GET 409), while a missing `settings.json` reads as defaults (200) and the next write creates it.
 - `F18.no-cipher`: without any cipher key, `X-Expose-Secrets: encrypted` is 503, `plaintext` still works, both files store plaintext, and the secrets routes are open without a key.
+- `F18.secret-key-any-value`: any `OH_SECRET_KEY` string works as the cipher key, including one whose SHA-256 in standard base64 contains `+` or `/` (64 `a`s): the LLM key and a secret are stored as Fernet tokens, read back `encrypted` and `plaintext`, decrypt with the SDK's `Cipher` under that key, and read back unchanged after a restart with the same key. The SDK twin is `S04.cipher-any-key`.
 - `F18.secret-empty-value`: a PUT whose value is empty, blank or the redaction placeholder is refused with a validation 422 on `value` and neither wipes an existing value nor leaves a listed but unreadable secret.
 - `F18.dangling-pointers`: PATCH refuses an `active_agent_profile_id` or `active_meta_profile` that names nothing with 404, as the dedicated activate routes do, and stores nothing (fixed by #5847).
 - `F18.secret-scope-profile-errors`: `GET /api/settings/secrets?agent_profile_id=` naming an agent profile whose file no longer validates, or arriving while the agent-profile store's lock is held elsewhere, must answer as the agent-profile routes do (400 and 503), not with an unhandled 500.
@@ -898,6 +899,37 @@ Preconditions:
   reason in `exception`), `plaintext` still works, both files hold the raw
   values (still `0600`; the server logs `Saving ... in PLAINTEXT (no cipher
   configured)`), and without session keys anyone can read a secret's value.
+- **Any secret key string (`F18.secret-key-any-value`).** A second run
+  whose `OH_SECRET_KEY` is 64 `a` characters (its SHA-256 in standard base64,
+  `/+BU/nrgy23G...`, holds both `/` and `+`), stopped when the bullet ends.
+  ```sh
+  AKEY=$(printf 'a%.0s' $(seq 64))
+  ANYKEY=$(control-agent-server launch --new --name f18-anykey --env "OH_SECRET_KEY=$AKEY" --print-run)
+  trap 'control-agent-server stop --run "$ANYKEY" >/dev/null' EXIT
+  control-agent-server api PATCH /api/settings --run "$ANYKEY" --json '{"agent_settings_diff": {"llm": {"model": "openai/qa-f18-anykey", "api_key": "qa-f18-anykey-llm"}}}' \
+    --expect 200 --check llm_api_key_is_set eq true --save F18.secret-key-any-value/patch
+  control-agent-server api PUT /api/settings/secrets --run "$ANYKEY" --json '{"name": "QA_F18_ANYKEY", "value": "qa-f18-anykey-secret"}' --expect 200
+  control-agent-server state cat home/.openhands/settings.json --run "$ANYKEY" --check agent_settings.llm.api_key matches '^gAAAAA' --mode 600
+  control-agent-server state cat home/.openhands/secrets.json --run "$ANYKEY" --check custom_secrets.QA_F18_ANYKEY.secret matches '^gAAAAA' --mode 600
+  control-agent-server api GET /api/settings --run "$ANYKEY" --header 'X-Expose-Secrets: encrypted' --expect 200 \
+    --check agent_settings.llm.api_key matches '^gAAAAA' --save F18.secret-key-any-value/encrypted
+  control-agent-server exec --run "$ANYKEY" --env QA_F18_STORE="$ANYKEY/home/.openhands" --env QA_F18_AKEY="$AKEY" --env OPENHANDS_SUPPRESS_BANNER=1 \
+    --expect-output 'QA_F18_DECRYPTED qa-f18-anykey-llm qa-f18-anykey-secret' --save F18.secret-key-any-value/decrypt -- .venv/bin/python -c \
+    'import json, os; from openhands.sdk.utils.cipher import Cipher; c = Cipher(os.environ["QA_F18_AKEY"]); d = os.environ["QA_F18_STORE"]; s = json.load(open(d + "/settings.json")); t = json.load(open(d + "/secrets.json")); print("QA_F18_DECRYPTED", c.decrypt(s["agent_settings"]["llm"]["api_key"]).get_secret_value(), c.decrypt(t["custom_secrets"]["QA_F18_ANYKEY"]["secret"]).get_secret_value())'
+  control-agent-server api GET /api/settings --run "$ANYKEY" --header 'X-Expose-Secrets: plaintext' --expect 200 \
+    --check agent_settings.llm.api_key eq qa-f18-anykey-llm --save F18.secret-key-any-value/plaintext
+  control-agent-server api GET /api/settings/secrets/QA_F18_ANYKEY --run "$ANYKEY" --expect 200 --check . eq qa-f18-anykey-secret
+  control-agent-server restart --run "$ANYKEY"
+  control-agent-server api GET /api/settings --run "$ANYKEY" --header 'X-Expose-Secrets: plaintext' --expect 200 \
+    --check agent_settings.llm.api_key eq qa-f18-anykey-llm --check agent_settings.llm.model eq openai/qa-f18-anykey --save F18.secret-key-any-value/after-restart
+  control-agent-server api GET /api/settings/secrets/QA_F18_ANYKEY --run "$ANYKEY" --expect 200 --check . eq qa-f18-anykey-secret --save F18.secret-key-any-value/secret-after-restart
+  control-agent-server stop --run "$ANYKEY"
+  ```
+  Both writes succeed and both files hold Fernet tokens (`0600`) that the
+  SDK's `Cipher` built from the same 64-character key decrypts to the stored
+  values; the `encrypted` read is a Fernet token, `plaintext` and the
+  raw secret route return the values, and after a restart (the `--env` key
+  sticks to it) both read back unchanged.
 - **Placeholder secret value (`F18.secret-empty-value`).** PUT the
   redaction placeholder over an existing secret, which is what a form that
   only edits the description sends back.
@@ -1122,6 +1154,12 @@ Preconditions:
   with `restart --restore-secret-key`, not `restart --env OH_SECRET_KEY=...`:
   an `--env` override sticks to every later restart and silently turns a
   later `--rotate-secret-key` into a no-op.
+- The Fernet key is the SHA-256 of the cipher key string, URL-safe base64
+  encoded, so any `OH_SECRET_KEY` string is valid (`F18.secret-key-any-value`).
+  `cryptography` 51 and later refuse a Fernet key text with standard-base64
+  `+` or `/`, so that recipe is the one that breaks if the derivation ever
+  stops being URL-safe; `cryptography` 50 (what `uv sync` installs here)
+  accepts either encoding.
 - `**********` (and an empty string) posted as a secret means "no secret"
   in a settings PATCH, where it clears the key; a secrets PUT refuses it (and
   a blank value) with a validation 422 on `value` (`F18.secret-empty-value`).

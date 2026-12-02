@@ -2786,6 +2786,10 @@ def stub_stream(completion: dict[str, Any]) -> bytes:
     return body.encode()
 
 
+# Credentials a client sends to the stub stay out of its request log.
+STUB_UNLOGGED_HEADERS = {"authorization", "api-key", "x-api-key"}
+
+
 def serve_llm_stub(port: int, script: Path, out: Path) -> None:
     """Hidden helper process: an OpenAI-compatible provider that replays a script."""
     calls = {"n": 0}
@@ -2821,6 +2825,11 @@ def serve_llm_stub(port: int, script: Path, out: Path) -> None:
                             "call": index,
                             "step": step,
                             "body": request,
+                            "headers": {
+                                name.lower(): value
+                                for name, value in self.headers.items()
+                                if name.lower() not in STUB_UNLOGGED_HEADERS
+                            },
                         }
                     )
                     + "\n"
@@ -6116,7 +6125,8 @@ llm-stub is an OpenAI-compatible provider on 127.0.0.1 that answers each
 chat completion with the next scripted step (the last step repeats). Use it
 only for provider behavior a real model cannot produce on demand (errors,
 hangs, an exact tool call); happy paths use a real model. Its requests are
-readable with `sink read --name <stub>`.""",
+readable with `sink read --name <stub>`; each record holds the request's
+path, body and headers (`Authorization` and API-key headers left out).""",
         cmd_fixture,
     )
     p.add_argument(

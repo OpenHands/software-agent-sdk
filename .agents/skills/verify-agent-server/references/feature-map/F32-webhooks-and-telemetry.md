@@ -16,8 +16,11 @@ sanitized diagnostic events (`agent_server.server_started`,
 `conversation_created`, `conversation_finished`, ...) to an exporter, but only
 when an exporter is configured *and* consent is granted (by settings or the
 environment), and never when `DO_NOT_TRACK` is set.
+With `OH_LLM_GATEWAY_ATTRIBUTION` in the server's environment, the server's
+LLM calls to an allowlisted OpenAI-compatible gateway also carry the
+conversation's id and its allowlisted tags as `x-openhands-*` headers.
 
-Source: `openhands-agent-server/openhands/agent_server/conversation_service.py`, `openhands-agent-server/openhands/agent_server/pub_sub.py`, `openhands-agent-server/openhands/agent_server/config.py`, `openhands-agent-server/openhands/agent_server/env_parser.py`, `openhands-agent-server/openhands/agent_server/telemetry/`, `openhands-agent-server/openhands/agent_server/init_router.py`, `openhands-agent-server/openhands/agent_server/settings_router.py`, `openhands-agent-server/openhands/agent_server/api.py`
+Source: `openhands-agent-server/openhands/agent_server/conversation_service.py`, `openhands-agent-server/openhands/agent_server/pub_sub.py`, `openhands-agent-server/openhands/agent_server/config.py`, `openhands-agent-server/openhands/agent_server/env_parser.py`, `openhands-agent-server/openhands/agent_server/telemetry/`, `openhands-agent-server/openhands/agent_server/init_router.py`, `openhands-agent-server/openhands/agent_server/settings_router.py`, `openhands-agent-server/openhands/agent_server/api.py`, `openhands-sdk/openhands/sdk/llm/call_context.py`
 
 Needs: `llm`
 
@@ -55,6 +58,7 @@ Routes: none
 - `F32.telemetry-kill-switch`: `DO_NOT_TRACK=1` beats every consent source.
 - `F32.telemetry-salt-and-kind`: without a salt `conversation_ref` is keyed by `OH_SECRET_KEY` (the same ref across restarts); `OH_TELEMETRY_SALT` re-keys it (again the same across restarts), and `OH_TELEMETRY_DEPLOYMENT_KIND` tags every event.
 - `F32.telemetry-salt-docs`: the `TelemetrySpec.salt` description published in the OpenAPI schema states the real fallback key (the secret key).
+- `F32.gateway-attribution`: with `OH_LLM_GATEWAY_ATTRIBUTION` (JSON: gateway base URL -> allowed tag keys) in the server's environment, a conversation created with `tags` whose LLM (provider `openai`, `openai_like` or `litellm_proxy`) uses an allowlisted `base_url` sends `x-openhands-root-session-id: <conversation id>` and `x-openhands-tag-<key>` for its allowlisted tags on every model call; a base URL that is not listed, or a server without the variable, sends neither, while `x-litellm-session-id` is always sent. The SDK twin is `S20.gateway-attribution`.
 - `F32.deferred-init`: a dormant pod sends nothing until `POST /api/init` delivers `telemetry` and `webhooks`; then `server_started`, conversation telemetry and webhooks flow.
 - `F32.deferred-init-flag`: events from an initialized deferred pod report `deferred_init: true` (reproduces a real mislabel; see Gotchas).
 
@@ -89,6 +93,12 @@ Routes: none
   `OH_TELEMETRY_CONSENT` (`granted`/`denied`) with
   `OH_TELEMETRY_CONSENT_MODE` (`seed`, default, or `override`), and the
   `DO_NOT_TRACK` kill switch. The recipes use `restart --env`.
+- Environment: `OH_LLM_GATEWAY_ATTRIBUTION='{"<gateway base url>": ["<tag key>", ...]}'`
+  on the server process (`launch --env`), with `tags` on
+  `POST /api/conversations` (`conversation start --tag K=V`) and an agent LLM
+  whose `base_url` is that gateway (`F32.gateway-attribution`). The
+  recipe's gateway is an `llm-stub`, whose request log keeps each request's
+  headers.
 - SDK / TypeScript client: no client method; `StartConversationRequest.user_id`
   becomes the telemetry `distinct_id`, and `X-OpenHands-Telemetry-Distinct-Id`
   attributes `request_failed` events. Receivers are the automation service
@@ -650,6 +660,46 @@ Preconditions:
   resort, when there is no secret key either. If the code ever changes to
   the random fallback, the secret-key ref check of
   `F32.telemetry-salt-and-kind` fails and both bullets need updating.
+- **Gateway attribution headers (`F32.gateway-attribution`).** Two
+  `llm-stub` gateways record the headers of each model call. A second server
+  is launched with `OH_LLM_GATEWAY_ATTRIBUTION` allowlisting the first stub
+  for the tag keys `ticket` and `team`; it runs one conversation on each stub,
+  created with the tags `ticket`, `team` and `private`. Then this run's own
+  server (no variable) runs one conversation on the allowlisted stub.
+  ```sh
+  GWS=$(control-agent-server fixture llm-stub --name qa-f32-gateway --step 'tool:finish:{"message":"QA_F32_GATEWAY"}' --print-path)
+  NGS=$(control-agent-server fixture llm-stub --name qa-f32-nogateway --step 'tool:finish:{"message":"QA_F32_NOGATEWAY"}' --print-path)
+  GW_AGENT="{\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key\", \"base_url\": \"$GWS/v1\", \"num_retries\": 0}, \"tools\": []}"
+  NG_AGENT="{\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key\", \"base_url\": \"$NGS/v1\", \"num_retries\": 0}, \"tools\": []}"
+  GW=$(control-agent-server launch --new --name f32-gateway --env "OH_LLM_GATEWAY_ATTRIBUTION={\"$GWS/v1\": [\"ticket\", \"team\"]}" --print-run)
+  trap 'control-agent-server stop --run "$GW" >/dev/null' EXIT
+  GCID=$(control-agent-server conversation start --run "$GW" --body-json "{\"agent\": $GW_AGENT}" --tag ticket=QA-F32-7 --tag team=qa --tag private=excluded --no-autotitle --prompt 'Finish now.' --wait --print-id)
+  control-agent-server api GET "/api/conversations/$GCID" --run "$GW" --check execution_status eq finished --check tags.ticket eq QA-F32-7
+  control-agent-server sink read --name qa-f32-gateway --contains "\"x-openhands-root-session-id\": \"$GCID\"" --expect-min 1 --save F32.gateway-attribution/allowlisted
+  control-agent-server sink read --name qa-f32-gateway --contains "\"x-litellm-session-id\": \"$GCID\"" --expect-min 1
+  control-agent-server sink read --name qa-f32-gateway --contains '"x-openhands-tag-ticket": "QA-F32-7"' --expect-min 1
+  control-agent-server sink read --name qa-f32-gateway --contains '"x-openhands-tag-team": "qa"' --expect-min 1
+  control-agent-server sink read --name qa-f32-gateway --contains x-openhands-tag-private --expect-max 0
+  NCID=$(control-agent-server conversation start --run "$GW" --body-json "{\"agent\": $NG_AGENT}" --tag ticket=QA-F32-7 --no-autotitle --prompt 'Finish now.' --wait --print-id)
+  control-agent-server sink read --name qa-f32-nogateway --contains "\"x-litellm-session-id\": \"$NCID\"" --expect-min 1 --save F32.gateway-attribution/not-listed
+  control-agent-server sink read --name qa-f32-nogateway --contains x-openhands-root-session-id --expect-max 0
+  control-agent-server sink read --name qa-f32-nogateway --contains x-openhands-tag- --expect-max 0
+  control-agent-server stop --run "$GW"
+  MCID=$(control-agent-server conversation start --body-json "{\"agent\": $GW_AGENT}" --tag ticket=QA-F32-7 --no-autotitle --prompt 'Finish now.' --wait --print-id)
+  control-agent-server sink read --name qa-f32-gateway --contains "\"x-litellm-session-id\": \"$MCID\"" --expect-min 1 --save F32.gateway-attribution/no-variable
+  control-agent-server sink read --name qa-f32-gateway --contains x-openhands-root-session-id --expect-min 1 --expect-max 1
+  control-agent-server sink read --name qa-f32-gateway --contains x-openhands-tag-ticket --expect-min 1 --expect-max 1
+  control-agent-server api DELETE "/api/conversations/$MCID" --expect 200
+  ```
+  On the allowlisted stub the call carries the conversation id as both
+  `x-litellm-session-id` and `x-openhands-root-session-id`, plus
+  `x-openhands-tag-ticket: QA-F32-7` and `x-openhands-tag-team: qa`;
+  `private` is not allowlisted and is not sent. The same server sends no
+  `x-openhands-*` header to the stub it does not list, and this run's server,
+  without the variable, sends none to the allowlisted stub (the only
+  attribution headers that stub ever saw are the first conversation's), while
+  every call keeps its session header. Sub-agents sending the root's id and
+  tags is proven in-process by the SDK twin.
 - **Deferred pod gets telemetry and webhooks from `/api/init` (`F32.deferred-init`).**
   A second, dormant server boots with telemetry already configured (to
   `/boot` on a sink of this run) and receives a different endpoint
