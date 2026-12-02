@@ -30,6 +30,7 @@ from openhands.sdk.llm import (
     ThinkingBlock,
 )
 from openhands.sdk.llm.utils.metrics import MetricsSnapshot, TokenUsage
+from openhands.sdk.testing import TestLLM
 from openhands.sdk.tool import Action, Observation
 
 
@@ -476,6 +477,33 @@ def test_tool_calls_response_executes_actions():
     assert len(action_events) == 1
     assert action_events[0].tool_call_id == "tc-finish"
     assert convo.state.execution_status == ConversationExecutionStatus.FINISHED
+
+
+async def test_async_dispatch_preserves_existing_execution_hook(monkeypatch, tmp_path):
+    original = Agent._aexecute_actions
+
+    async def execute(self, conversation, action_events, on_event):
+        await original(self, conversation, action_events, on_event)
+
+    monkeypatch.setattr(Agent, "_aexecute_actions", execute)
+    finish = MessageToolCall(
+        id="tc-finish",
+        name="finish",
+        arguments='{"message": "All done"}',
+        origin="completion",
+    )
+    llm = TestLLM.from_messages([Message(role="assistant", tool_calls=[finish])])
+    conversation = LocalConversation(
+        agent=Agent(llm=llm, tools=[]), workspace=tmp_path, visualizer=None
+    )
+    try:
+        conversation.send_message("Finish")
+        await conversation.arun()
+        assert (
+            conversation.state.execution_status == ConversationExecutionStatus.FINISHED
+        )
+    finally:
+        conversation.close()
 
 
 def test_batch_action_events_are_emitted_consecutively():

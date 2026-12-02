@@ -2811,15 +2811,23 @@ class LocalConversation(BaseConversation):
         except Exception:
             logger.debug("Could not start turn snapshot", exc_info=True)
 
-    def _wait_for_turn_snapshot(self) -> None:
+    def _wait_for_turn_snapshot(self, *, skip_wait_on_event_loop: bool = False) -> None:
         capture = self._turn_capture
         if capture is None or not capture.pending:
             return
-        if capture.gated:
-            with self._released_state_lock():
-                capture.wait_before_mutation()
-        else:
+        if not capture.gated:
             capture.release_before_mutation()
+            return
+        if skip_wait_on_event_loop:
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                pass
+            else:
+                capture.release_before_mutation()
+                return
+        with self._released_state_lock():
+            capture.wait_before_mutation()
 
     async def _await_turn_snapshot(self) -> None:
         capture = self._turn_capture
@@ -4049,6 +4057,10 @@ class LocalConversation(BaseConversation):
         re-executes them using their original action parameters. Execution
         stops immediately if any tool call fails.
 
+        Replay already in progress at turn pickup is an external writer.
+        On an asyncio event-loop thread, replay releases a pending capture
+        without waiting.
+
         WARNING: This is an advanced feature intended for specific use cases
         such as reproducing environment state from a saved conversation. Many
         tool operations are NOT idempotent:
@@ -4075,6 +4087,7 @@ class LocalConversation(BaseConversation):
             KeyError: If a tool from the original conversation is not available.
                 This is a configuration error (different from execution failure).
         """
+        self._wait_for_turn_snapshot(skip_wait_on_event_loop=True)
         # Ensure agent is initialized (loads plugins and initializes tools)
         self._ensure_agent_ready()
 
@@ -4153,6 +4166,10 @@ class LocalConversation(BaseConversation):
         conversation.run() flow. It handles agent initialization automatically,
         so tools can be executed before the first run() call.
 
+        Tool calls already in progress at turn pickup are external writers.
+        On an asyncio event-loop thread, execution releases a pending capture
+        without waiting.
+
         Note: This method bypasses the agent loop, including confirmation
         policies and security analyzer checks. Callers are responsible for
         applying any safeguards before executing potentially destructive tools.
@@ -4173,6 +4190,7 @@ class LocalConversation(BaseConversation):
             KeyError: If the tool is not found in the agent's tools
             NotImplementedError: If the tool has no executor
         """
+        self._wait_for_turn_snapshot(skip_wait_on_event_loop=True)
         # Ensure agent is initialized (loads plugins and initializes tools)
         self._ensure_agent_ready()
 

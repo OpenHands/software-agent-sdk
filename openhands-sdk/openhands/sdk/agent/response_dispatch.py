@@ -272,9 +272,12 @@ class ResponseDispatchMixin:
             return
 
         if action_events:
-            await self._aexecute_actions(
-                conversation, action_events, on_event, before_snapshot=before_snapshot
-            )
+            if before_snapshot:
+                await self._aexecute_actions(
+                    conversation, action_events, on_event, before_snapshot=True
+                )
+            else:
+                await self._aexecute_actions(conversation, action_events, on_event)
 
         self._maybe_emit_vllm_tokens(llm_response, on_event)
 

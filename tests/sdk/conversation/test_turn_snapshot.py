@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import ClassVar
 from unittest.mock import MagicMock
@@ -30,6 +31,7 @@ from openhands.sdk.conversation.turn_snapshot import (
     TurnSnapshotter,
 )
 from openhands.sdk.event import (
+    ActionEvent,
     MessageEvent,
     ObservationEvent,
     TurnSnapshotEvent,
@@ -734,6 +736,125 @@ def test_sync_gate_releases_conversation_state_lock(tmp_path, daemon, monkeypatc
         assert "tool" in TIMELINE
     finally:
         thread.join(timeout=3)
+        conversation.close()
+
+
+def _hold_capture_after_recording_action(tmp_path, daemon):
+    conversation = _conversation(
+        tmp_path, _reply("done"), profile_store_dir=tmp_path / "profiles"
+    )
+    conversation._ensure_agent_ready()
+    tool_call = MessageToolCall(
+        id="recorded_call", name=RecordTool.name, arguments="{}", origin="completion"
+    )
+    action = ActionEvent(
+        action=RecordAction(),
+        thought=[],
+        tool_name=tool_call.name,
+        tool_call_id=tool_call.id,
+        tool_call=tool_call,
+        llm_response_id="recorded_response",
+    )
+    conversation.state.events.append(action)
+    conversation.state.events.append(
+        ObservationEvent(
+            observation=RecordObservation.from_text("recorded"),
+            tool_name=tool_call.name,
+            tool_call_id=tool_call.id,
+            action_id=action.id,
+        )
+    )
+    daemon.release.clear()
+    conversation.send_message("capture another pickup")
+    conversation.run()
+    _wait_until(lambda: bool(daemon.requests))
+    return conversation
+
+
+def test_direct_tool_and_replay_wait_on_the_same_capture(tmp_path, daemon, monkeypatch):
+    from openhands.sdk.conversation.turn_snapshot import TurnCapture
+
+    monkeypatch.setenv(GATE_MS_ENV, "1000")
+    conversation = _hold_capture_after_recording_action(tmp_path, daemon)
+    replay_log = tmp_path / "replay"
+    initialized = tmp_path / "initialized"
+    executed = []
+    waiting = []
+    shared = threading.Event()
+    original_wait = TurnCapture.wait_before_mutation
+    original_initialize = conversation._ensure_agent_ready
+    original_execute = RecordExecutor.__call__
+
+    def wait(capture):
+        waiting.append(capture.id)
+        if len(waiting) == 2:
+            shared.set()
+        original_wait(capture)
+
+    def initialize():
+        initialized.touch()
+        original_initialize()
+
+    def execute(executor, action, conversation=None):
+        executed.append(action.note)
+        return original_execute(executor, action, conversation)
+
+    monkeypatch.setattr(TurnCapture, "wait_before_mutation", wait)
+    monkeypatch.setattr(conversation, "_ensure_agent_ready", initialize)
+    monkeypatch.setattr(RecordExecutor, "__call__", execute)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool, conversation.state:
+            direct = pool.submit(
+                conversation.execute_tool, RecordTool.name, RecordAction(note="direct")
+            )
+            replay = pool.submit(conversation.rerun_actions, replay_log)
+            try:
+                assert shared.wait(0.75)
+                assert conversation.state._lock.owned()
+                assert not initialized.exists()
+                assert not replay_log.exists()
+                assert not executed
+            finally:
+                daemon.release.set()
+            assert direct.result(timeout=2).text == "recorded"
+            assert replay.result(timeout=2)
+        assert waiting == [daemon.requests[0]["capture_id"]] * 2
+        assert sorted(executed) == ["", "direct"]
+        assert replay_log.is_dir()
+        _wait_until(lambda: bool(_snapshots(conversation)))
+        assert _snapshots(conversation)[0].capture.get("ack_before_release") == 1
+    finally:
+        conversation.close()
+
+
+@pytest.mark.parametrize("entry_point", ["direct", "replay"])
+async def test_sync_tool_call_on_event_loop_releases_without_waiting(
+    tmp_path, daemon, monkeypatch, entry_point
+):
+    from openhands.sdk.conversation.turn_snapshot import TurnCapture
+
+    monkeypatch.setenv(GATE_MS_ENV, "1000")
+    conversation = await asyncio.to_thread(
+        _hold_capture_after_recording_action, tmp_path, daemon
+    )
+
+    def forbidden_wait(capture):
+        pytest.fail("sync tool entry must not wait for capture on an event-loop thread")
+
+    monkeypatch.setattr(TurnCapture, "wait_before_mutation", forbidden_wait)
+    try:
+        if entry_point == "direct":
+            assert conversation.execute_tool(RecordTool.name, RecordAction()).text == (
+                "recorded"
+            )
+        else:
+            assert conversation.rerun_actions(tmp_path / "replay")
+        daemon.release.set()
+        await asyncio.to_thread(_wait_until, lambda: bool(_snapshots(conversation)))
+        capture = _snapshots(conversation)[0].capture
+        assert capture.get("status") == "partial"
+        assert capture.get("ack_before_release") == 0
+    finally:
         conversation.close()
 
 
