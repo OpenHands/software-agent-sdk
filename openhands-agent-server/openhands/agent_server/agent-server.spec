@@ -140,6 +140,11 @@ a = Analysis(
             "openhands/agent_server",
         ),
 
+        *collect_data_files(
+            "openhands.agent_server",
+            includes=["vscode_extensions/openhands-chat-defaults/package.json"],
+        ),
+
         # OpenHands SDK prompt templates (adjusted for shallow namespace layout)
         *collect_data_files("openhands.sdk.context.condenser", includes=["prompts/*.j2"]),
         *collect_data_files("openhands.sdk.context.prompts", includes=["templates/*.j2"]),

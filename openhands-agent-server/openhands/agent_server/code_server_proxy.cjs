@@ -13,6 +13,30 @@ process.stdin.on("data", (chunk) => {
 });
 process.stdin.on("end", () => start(JSON.parse(input)));
 
+function builtinExtensionArgs(root, directory) {
+  const builtins = path.join(root, "lib", "vscode", "extensions");
+  const name = "openhands-chat-defaults";
+  if (fs.existsSync(path.join(builtins, name, "package.json"))) return [];
+
+  // A stock CODE_SERVER_ROOT may be read-only. code-server accepts one
+  // built-in directory, so include its original extensions in the override.
+  const combined = path.join(directory, "extensions");
+  try {
+    fs.mkdirSync(combined);
+    for (const entry of fs.readdirSync(builtins)) {
+      fs.symlinkSync(path.resolve(builtins, entry), path.join(combined, entry));
+    }
+    fs.symlinkSync(
+      path.join(__dirname, "vscode_extensions", name),
+      path.join(combined, name),
+    );
+    return ["--builtin-extensions-dir", combined];
+  } catch (error) {
+    console.warn("Could not load OpenHands editor defaults:", error.message);
+    return [];
+  }
+}
+
 function start(config) {
   const prefix = config.basePath
     ? "/" + config.basePath.replace(/^\/+|\/+$/g, "")
@@ -191,54 +215,6 @@ function start(config) {
     socket.on("close", () => upstream.destroy());
     upstream.end();
   });
-  // Seed the editor's user settings so the AI chat (e.g. GitHub Copilot) is
-  // hidden by default. A key the file already carries is an explicit choice
-  // and wins; an unreadable or unparseable file (VS Code settings allow
-  // JSONC comments) is left alone rather than rewritten.
-  const userDataDir = path.join(
-    os.homedir(),
-    ".local/share/openhands-code-server",
-    String(config.port),
-  );
-  const userSettingsPath = path.join(userDataDir, "User", "settings.json");
-  // {} = nothing to preserve (no file yet, or an empty/non-object payload);
-  // undefined = unreadable or unparseable, so keep the file untouched.
-  const readUserSettings = () => {
-    let text;
-    try {
-      text = fs.readFileSync(userSettingsPath, "utf8");
-    } catch (error) {
-      if (error && error.code === "ENOENT") return {};
-      return undefined;
-    }
-    try {
-      const parsed = JSON.parse(text);
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-        ? parsed
-        : {};
-    } catch {
-      return undefined;
-    }
-  };
-  const existingSettings = readUserSettings();
-  if (
-    existingSettings !== undefined &&
-    existingSettings["chat.disableAIFeatures"] === undefined
-  ) {
-    try {
-      fs.mkdirSync(path.dirname(userSettingsPath), { recursive: true });
-      fs.writeFileSync(
-        userSettingsPath,
-        JSON.stringify(
-          { ...existingSettings, "chat.disableAIFeatures": true },
-          null,
-          2,
-        ) + "\n",
-      );
-    } catch {
-      // The editor must still start when the settings file can't be written.
-    }
-  }
   const env = { ...process.env };
   delete env.PASSWORD;
   delete env.HASHED_PASSWORD;
@@ -261,7 +237,12 @@ function start(config) {
       "--disable-proxy",
       "--disable-workspace-trust",
       "--user-data-dir",
-      userDataDir,
+      path.join(
+        os.homedir(),
+        ".local/share/openhands-code-server",
+        String(config.port),
+      ),
+      ...builtinExtensionArgs(config.root, directory),
     ],
     { env, stdio: ["ignore", "pipe", "pipe"] },
   );
