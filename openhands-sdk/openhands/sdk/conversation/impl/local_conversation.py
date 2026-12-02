@@ -2788,7 +2788,11 @@ class LocalConversation(BaseConversation):
                         parent_id=parent_id,
                         message_ids=message_ids,
                         capture_id=result["capture_id"],
-                        capture=dict(result),
+                        capture={
+                            "capture_id": result["capture_id"],
+                            "status": result["status"],
+                            "reason": result["reason"],
+                        },
                     ),
                 )
 

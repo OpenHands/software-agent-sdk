@@ -1,11 +1,23 @@
 """Filesystem snapshot of the sandbox, taken at turn boundaries."""
 
-from typing import Any, Literal
+from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, StrictInt, with_config
+from typing_extensions import TypedDict
 
 from openhands.sdk.event.base import Event
 from openhands.sdk.event.types import EventID, SourceType, UnmaskedID
+
+
+# Legacy daemons emitted counters alongside the receipt fields.
+@with_config(extra="allow")
+class TurnSnapshotReceipt(TypedDict, total=False, extra_items=StrictInt):
+    capture_id: str
+    status: str
+    reason: str
+    error: str
+    trigger: str
+    unchanged: bool
 
 
 class TurnSnapshotEvent(Event):
@@ -15,4 +27,4 @@ class TurnSnapshotEvent(Event):
     trigger: Literal["idle", "message"] = "message"
     message_ids: list[EventID] = Field(default_factory=list)
     capture_id: UnmaskedID | None = None
-    capture: dict[str, Any] = Field(default_factory=dict)
+    capture: TurnSnapshotReceipt = Field(default_factory=TurnSnapshotReceipt)

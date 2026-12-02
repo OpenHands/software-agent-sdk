@@ -19,6 +19,7 @@ from openhands.sdk.agent.acp_agent import _OpenHandsACPBridge
 from openhands.sdk.conversation import turn_snapshot as turn_snapshot_module
 from openhands.sdk.conversation.event_store import EventLog
 from openhands.sdk.conversation.impl.local_conversation import LocalConversation
+from openhands.sdk.conversation.secret_registry import SecretRegistry
 from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.conversation.turn_snapshot import (
     GATE_MS_ENV,
@@ -240,11 +241,12 @@ def test_gated_capture_at_pickup_before_actions(tmp_path, daemon, mode, monkeypa
         message_ids = [message.id for message in _user_events(events)]
         assert event.message_ids == message_ids
         assert event.parent_id == message_ids[-1]
-        assert event.capture["status"] == "pending"
+        assert event.capture.get("status") == "pending"
         assert (
             event.capture_id is not None
             and UUID(hex=event.capture_id).hex == event.capture_id
         )
+        assert event.capture.get("capture_id") == event.capture_id
         assert daemon.requests == [
             {
                 "op": "capture",
@@ -289,8 +291,8 @@ def test_background_capture_survives_tools_and_overlapping_pickup(
         _run(conversation, mode)
         _wait_until(lambda: len(_snapshots(conversation)) == 1)
         skipped = _snapshots(conversation)[0]
-        assert skipped.capture["status"] == "skipped"
-        assert skipped.capture["reason"] == "capture already in flight"
+        assert skipped.capture.get("status") == "skipped"
+        assert skipped.capture.get("reason") == "capture already in flight"
         assert len(daemon.requests) == 1
         assert TIMELINE.count("tool") == 2
         assert "ack" not in TIMELINE
@@ -300,7 +302,7 @@ def test_background_capture_survives_tools_and_overlapping_pickup(
         first, second = _snapshots(conversation)
         ids = [m.id for m in _user_events(conversation.state.events)]
         assert first.message_ids == ids[:2]
-        assert first.capture["status"] == "partial"
+        assert first.capture.get("status") == "partial"
         assert first.capture_id == daemon.requests[0]["capture_id"]
         assert second.message_ids == ids[2:]
         assert second.capture_id != first.capture_id
@@ -338,7 +340,7 @@ def test_nonresponsive_peer_does_not_delay_tools_after_first_gate(
             assert TIMELINE.count("tool") == index + 1
         daemon.release.set()
         _wait_until(lambda: len(_snapshots(conversation)) == 3)
-        assert [e.capture["status"] for e in _snapshots(conversation)] == [
+        assert [e.capture.get("status") for e in _snapshots(conversation)] == [
             "skipped"
         ] * 3
         assert [e.message_ids for e in _snapshots(conversation)] == [
@@ -455,7 +457,7 @@ async def test_acp_captures_only_the_prompt_sent(tmp_path, daemon, mode):
         _wait_until(lambda: bool(_snapshots(conversation)))
         event = _snapshots(conversation)[0]
         assert event.message_ids == [expected.id]
-        assert event.capture["status"] == "partial"
+        assert event.capture.get("status") == "partial"
         assert len(daemon.requests) == 1
     finally:
         conversation.close()
@@ -592,7 +594,9 @@ def test_close_cancels_pending_background_capture(tmp_path, daemon):
         assert not _snapshots(conversation)
         conversation.close()
         _wait_until(lambda: bool(_snapshots(conversation)))
-        assert _snapshots(conversation)[0].capture["reason"] == "conversation closed"
+        assert (
+            _snapshots(conversation)[0].capture.get("reason") == "conversation closed"
+        )
     finally:
         conversation.close()
 
@@ -604,3 +608,40 @@ def test_capture_gate_mode(daemon, monkeypatch, value, expected):
     monkeypatch.setenv(GATE_MS_ENV, value)
     snapshotter = TurnSnapshotter.from_env()
     assert (snapshotter.gated if snapshotter is not None else None) is expected
+
+
+@pytest.mark.parametrize(
+    "capture",
+    [
+        {},
+        {"status": "error", "error": "daemon unavailable"},
+        {
+            "capture_id": "00001-123456789abc",
+            "status": "ready",
+            "trigger": "idle",
+            "unchanged": True,
+            "request_seq": 2,
+            "walk_ms": 4,
+        },
+    ],
+)
+def test_legacy_snapshot_receipt_round_trip(capture):
+    event = TurnSnapshotEvent.model_validate_json(
+        json.dumps({"kind": "TurnSnapshotEvent", "trigger": "idle", "capture": capture})
+    )
+    serialized = json.loads(event.model_dump_json(exclude_none=True))
+    assert event.capture == serialized["capture"] == capture
+    assert serialized["trigger"] == "idle"
+    assert "capture_id" not in serialized
+
+
+def test_snapshot_receipt_masks_diagnostics_and_preserves_event_capture_id():
+    registry = SecretRegistry()
+    registry.update_secrets({"TEST_TOKEN": "private-value"})
+    event = TurnSnapshotEvent(
+        capture_id="private-value-suffix",
+        capture={"status": "error", "error": "failed: private-value"},
+    )
+    masked = registry.mask_secrets_in_model(event)
+    assert masked.capture_id == event.capture_id
+    assert masked.capture == {"status": "error", "error": "failed: <secret-hidden>"}
