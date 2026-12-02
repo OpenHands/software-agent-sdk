@@ -13,6 +13,8 @@ from unittest.mock import MagicMock
 from uuid import UUID, uuid4
 
 import pytest
+from pydantic import StrictInt, TypeAdapter, ValidationError, with_config
+from typing_extensions import TypedDict
 
 from openhands.sdk.agent import ACPAgent, Agent
 from openhands.sdk.agent.acp_agent import _OpenHandsACPBridge
@@ -248,7 +250,7 @@ def test_default_capture_gate_at_pickup_before_actions(tmp_path, daemon, mode):
         assert event.parent_id == message_ids[-1]
         assert event.capture.get("status") == "pending"
         assert event.capture.get("gate_ms") == 50
-        assert event.capture.get("ack_before_release") is True
+        assert event.capture.get("ack_before_release") == 1
         pickup_ns = event.capture.get("pickup_realtime_ns")
         assert pickup_ns is not None and before_pickup <= pickup_ns <= time.time_ns()
         assert (
@@ -317,7 +319,7 @@ def test_background_capture_survives_tools_and_overlapping_pickup(
         assert first.message_ids == ids[:2]
         assert first.capture.get("status") == "partial"
         assert first.capture.get("gate_ms") == gate_ms
-        assert first.capture.get("ack_before_release") is False
+        assert first.capture.get("ack_before_release") == 0
         assert first.capture_id == daemon.requests[0]["capture_id"]
         assert second.message_ids == ids[2:]
         assert second.capture_id != first.capture_id
@@ -344,7 +346,7 @@ def test_new_pickup_does_not_wait_on_preceding_text_turn(tmp_path, daemon, monke
         daemon.release.set()
         _wait_until(lambda: len(_snapshots(conversation)) == 2)
         first, second = _snapshots(conversation)
-        assert first.capture.get("ack_before_release") is False
+        assert first.capture.get("ack_before_release") == 0
         assert second.capture.get("reason") == "capture already in flight"
     finally:
         conversation.close()
@@ -387,7 +389,7 @@ def test_late_background_ack_cannot_certify_pre_tool_file(
             "status": "partial",
             "reason": "background capture of live workspace",
             "gate_ms": 0,
-            "ack_before_release": False,
+            "ack_before_release": 0,
         }
     finally:
         conversation.close()
@@ -623,7 +625,7 @@ def test_recovery_probe_and_busy_reply_are_fail_open(daemon, monkeypatch):
     assert probe.pending
     daemon.release.set()
     _wait_until(lambda: len(results) == 3 and not snap._daemon.active)
-    assert results[2].get("ack_before_release") is False
+    assert results[2].get("ack_before_release") == 0
     daemon.release.clear()
     assert request("pending").gated
 
@@ -650,7 +652,7 @@ def test_zero_wait_can_observe_ack_before_release(daemon):
     _wait_until(lambda: bool(results))
     capture.wait_before_mutation()
     assert results[0]["status"] == "partial"
-    assert results[0].get("ack_before_release") is True
+    assert results[0].get("ack_before_release") == 1
 
 
 @pytest.mark.asyncio
@@ -685,7 +687,7 @@ async def test_sync_and_async_waiters_share_gate_and_cancellation(daemon, monkey
     daemon.release.set()
     await sync_wait
     _wait_until(lambda: bool(results))
-    assert results[0].get("ack_before_release") is True
+    assert results[0].get("ack_before_release") == 1
 
 
 def test_deadline_is_absolute_and_late_reply_is_ignored(daemon):
@@ -828,7 +830,6 @@ def test_capture_gate_config_does_not_enable_snapshot_without_socket(monkeypatch
             "request_seq": 2,
             "walk_ms": 4,
         },
-        {"pickup_realtime_ns": 1_000_000_000, "ack_before_release": False},
     ],
 )
 def test_legacy_snapshot_receipt_round_trip(capture):
@@ -839,6 +840,43 @@ def test_legacy_snapshot_receipt_round_trip(capture):
     assert event.capture == serialized["capture"] == capture
     assert serialized["trigger"] == "idle"
     assert "capture_id" not in serialized
+
+
+@pytest.mark.parametrize("ordering", [0, 1])
+def test_snapshot_receipt_ordering_is_readable_as_legacy_integer_extension(ordering):
+    @with_config(extra="allow")
+    class LegacyReceipt(TypedDict, total=False, extra_items=StrictInt):
+        capture_id: str
+        status: str
+        reason: str
+        gate_ms: StrictInt
+        error: str
+        trigger: str
+        unchanged: bool
+
+    capture = {
+        "capture_id": uuid4().hex,
+        "status": "partial",
+        "reason": "",
+        "gate_ms": 50,
+        "pickup_realtime_ns": 1_000_000_000,
+        "ack_before_release": ordering,
+    }
+    event = TurnSnapshotEvent.model_validate({"capture": capture})
+    payload = event.model_dump_json(exclude_none=True)
+    old_capture = TypeAdapter(LegacyReceipt).validate_python(
+        json.loads(payload)["capture"]
+    )
+    assert old_capture == capture
+    current = TurnSnapshotEvent.model_validate_json(payload).capture
+    assert current == capture
+    assert type(current.get("ack_before_release")) is int
+
+
+@pytest.mark.parametrize("invalid", [True, False, -1, 2, 0.0, "1", None])
+def test_snapshot_receipt_rejects_non_binary_ordering(invalid):
+    with pytest.raises(ValidationError, match="ack_before_release"):
+        TurnSnapshotEvent.model_validate({"capture": {"ack_before_release": invalid}})
 
 
 def test_snapshot_receipt_masks_diagnostics_and_preserves_event_capture_id():

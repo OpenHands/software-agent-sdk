@@ -1,8 +1,8 @@
 """Filesystem snapshot of the sandbox, taken at turn boundaries."""
 
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import Field, StrictBool, StrictInt, with_config
+from pydantic import Field, StrictInt, with_config
 from typing_extensions import TypedDict
 
 from openhands.sdk.event.base import Event
@@ -17,7 +17,18 @@ class TurnSnapshotReceipt(TypedDict, total=False, extra_items=StrictInt):
     reason: str
     gate_ms: StrictInt
     pickup_realtime_ns: StrictInt
-    ack_before_release: StrictBool
+    ack_before_release: Annotated[
+        StrictInt,
+        Field(
+            ge=0,
+            le=1,
+            description=(
+                "1 if the SDK observed the acknowledgment before releasing a "
+                "potentially mutating operation, 0 if release came first. "
+                "Omitted if unknown."
+            ),
+        ),
+    ]
     error: str
     trigger: str
     unchanged: bool

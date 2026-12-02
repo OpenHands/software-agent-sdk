@@ -34,7 +34,7 @@ class CaptureResult(TypedDict):
     capture_id: str
     status: str
     reason: str
-    ack_before_release: NotRequired[bool]
+    ack_before_release: NotRequired[int]
 
 
 _ResultCallback = Callable[[CaptureResult], None]
@@ -174,7 +174,7 @@ class TurnCapture:
             "reason": reason,
         }
         if ack_before_release is not None:
-            result["ack_before_release"] = ack_before_release
+            result["ack_before_release"] = int(ack_before_release)
         _submit_metadata(self._on_result, result)
 
     def _degrade(self) -> None:
