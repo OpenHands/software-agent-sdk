@@ -15,7 +15,7 @@ import pytest
 import openhands.tools.grep.impl as grep_impl
 from openhands.tools.grep import GrepAction
 from openhands.tools.grep.impl import GrepExecutor
-from openhands.tools.utils import _check_grep_available
+from openhands.tools.utils import _check_grep_available, _check_ripgrep_available
 
 
 def test_grep_executor_initialization():
@@ -103,6 +103,23 @@ def test_grep_executor_include_filter():
         assert observation.matches[0].endswith(".py")
 
 
+@pytest.fixture(params=["ripgrep", "grep", "python"])
+def grep_executor(monkeypatch, tmp_path, request):
+    backend = request.param
+    available = {
+        "ripgrep": _check_ripgrep_available(),
+        "grep": _check_grep_available(),
+        "python": True,
+    }
+    if not available[backend]:
+        pytest.skip(f"{backend} backend not available")
+    monkeypatch.setattr(
+        grep_impl, "_check_ripgrep_available", lambda: backend == "ripgrep"
+    )
+    monkeypatch.setattr(grep_impl, "_check_grep_available", lambda: backend == "grep")
+    return GrepExecutor(working_dir=str(tmp_path))
+
+
 def test_grep_executor_custom_path():
     """Test search in custom directory."""
     with tempfile.TemporaryDirectory() as temp_dir:
@@ -121,15 +138,49 @@ def test_grep_executor_custom_path():
         assert str(sub_dir.resolve()) in str(observation.matches[0])
 
 
+def test_grep_executor_file_path(grep_executor, tmp_path):
+    target = tmp_path / "step-3-2.txt"
+    target.write_text("GIT PUSH origin main\n")
+    (tmp_path / "other.txt").write_text("git fetch origin\n")
+
+    observation = grep_executor(
+        GrepAction(pattern="git (push|clone|fetch)|https://github", path=str(target))
+    )
+
+    assert observation.is_error is False
+    assert observation.matches == [str(target.resolve())]
+    assert observation.search_path == str(target.resolve())
+    assert not observation.truncated
+
+
+@pytest.mark.parametrize(
+    ("pattern", "include", "matched"),
+    [("needle", None, True), ("needle", "*.py", False), ("missing", None, False)],
+)
+def test_grep_executor_explicit_hidden_file(
+    grep_executor, tmp_path, pattern, include, matched
+):
+    target = tmp_path / ".hidden.txt"
+    target.write_text("needle\n")
+
+    observation = grep_executor(
+        GrepAction(pattern=pattern, path=str(target), include=include)
+    )
+
+    assert observation.is_error is False
+    assert observation.matches == ([str(target.resolve())] if matched else [])
+    if not matched:
+        assert f"in file '{target.resolve()}'" in observation.text
+
+
 def test_grep_executor_invalid_path():
-    """Test search in invalid directory."""
     with tempfile.TemporaryDirectory() as temp_dir:
         executor = GrepExecutor(working_dir=temp_dir)
         action = GrepAction(pattern="test", path="/nonexistent/path")
         observation = executor(action)
 
         assert observation.is_error is True
-        assert "not a valid directory" in observation.text
+        assert "not a valid file or directory" in observation.text
 
 
 def test_grep_executor_no_matches():
@@ -247,6 +298,40 @@ def test_grep_executor_invalid_regex():
 
         assert observation.is_error is True
         assert "Invalid regex pattern" in observation.text
+
+
+@pytest.mark.skipif(not _check_ripgrep_available(), reason="ripgrep not available")
+def test_pattern_starting_with_dash(grep_executor, tmp_path):
+    (tmp_path / "flags.txt").write_text("run with -foo enabled\n")
+    (tmp_path / "other.txt").write_text("nothing here\n")
+
+    observation = grep_executor(GrepAction(pattern="-foo"))
+
+    assert observation.is_error is False
+    assert [Path(match).name for match in observation.matches] == ["flags.txt"]
+
+
+@pytest.mark.skipif(not _check_ripgrep_available(), reason="ripgrep not available")
+def test_ripgrep_pattern_cannot_inject_flags(tmp_path):
+    (tmp_path / "a.txt").write_text("alpha\n")
+    (tmp_path / "b.txt").write_text("beta\n")
+
+    observation = GrepExecutor(working_dir=str(tmp_path))(GrepAction(pattern="--files"))
+
+    assert observation.matches == []
+
+
+@pytest.mark.skipif(not _check_ripgrep_available(), reason="ripgrep not available")
+def test_ripgrep_regex_error_is_not_reported_as_no_match(tmp_path):
+    # Python's re accepts look-ahead, so the pattern passes validation, but
+    # ripgrep's default engine rejects it and exits with status 2.
+    (tmp_path / "a.txt").write_text("foobar\n")
+
+    observation = GrepExecutor(working_dir=str(tmp_path))(
+        GrepAction(pattern="foo(?=bar)")
+    )
+
+    assert [Path(m).name for m in observation.matches] == ["a.txt"]
 
 
 def test_grep_executor_concurrent():

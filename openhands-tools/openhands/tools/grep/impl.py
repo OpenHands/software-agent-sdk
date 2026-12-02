@@ -4,6 +4,7 @@ import fnmatch
 import os
 import re
 import subprocess
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -65,9 +66,12 @@ class GrepExecutor(ToolExecutor[GrepAction, GrepObservation]):
         try:
             if action.path:
                 search_path = Path(action.path).resolve()
-                if not search_path.is_dir():
+                if not (search_path.is_file() or search_path.is_dir()):
                     return GrepObservation.from_text(
-                        text=f"Search path '{action.path}' is not a valid directory",
+                        text=(
+                            f"Search path '{action.path}' is not a valid "
+                            "file or directory"
+                        ),
                         matches=[],
                         pattern=action.pattern,
                         search_path=str(search_path),
@@ -117,21 +121,22 @@ class GrepExecutor(ToolExecutor[GrepAction, GrepObservation]):
         self,
         matches: list[str],
         pattern: str,
-        search_path: str,
+        search_path: Path,
         include_pattern: str | None,
         truncated: bool,
     ) -> str:
         """Format the grep observation output message."""
+        include_info = f" (filtered by '{include_pattern}')" if include_pattern else ""
         if not matches:
-            include_info = (
-                f" (filtered by '{include_pattern}')" if include_pattern else ""
-            )
+            if search_path.is_file():
+                return (
+                    f"No matches for '{pattern}' in file '{search_path}'{include_info}"
+                )
             return (
                 f"No files found containing pattern '{pattern}' "
                 f"in directory '{search_path}'{include_info}"
             )
 
-        include_info = f" (filtered by '{include_pattern}')" if include_pattern else ""
         file_list = "\n".join(matches)
         output = (
             f"Found {len(matches)} file(s) containing pattern "
@@ -162,7 +167,7 @@ class GrepExecutor(ToolExecutor[GrepAction, GrepObservation]):
         filename = relative_parts[-1] if relative_parts else path.name
         if include_pattern:
             return fnmatch.fnmatch(filename, include_pattern)
-        return not filename.startswith(".")
+        return not relative_parts or not filename.startswith(".")
 
     def _match_mtime(self, path: Path) -> float:
         """Return a sortable modification time for matched paths."""
@@ -210,7 +215,7 @@ class GrepExecutor(ToolExecutor[GrepAction, GrepObservation]):
         output = self._format_output(
             matches=formatted_matches,
             pattern=action.pattern,
-            search_path=str(search_path),
+            search_path=search_path,
             include_pattern=action.include,
             truncated=truncated,
         )
@@ -231,6 +236,8 @@ class GrepExecutor(ToolExecutor[GrepAction, GrepObservation]):
             "rg",
             "-l",
             "-i",
+            # -e keeps a pattern that starts with "-" from being read as a flag.
+            "-e",
             action.pattern,
             str(search_path),
             "--sortr=modified",
@@ -238,6 +245,28 @@ class GrepExecutor(ToolExecutor[GrepAction, GrepObservation]):
         if action.include:
             cmd.extend(["-g", action.include])
 
+        return self._execute_with_binary(action, search_path, cmd)
+
+    def _execute_with_system_grep(
+        self, action: GrepAction, search_path: Path
+    ) -> GrepObservation:
+        """Execute grep content search using the system grep binary."""
+        cmd = [
+            "grep",
+            "-R",
+            "-I",
+            "-l",
+            "-i",
+            "-E",
+            "-e",
+            action.pattern,
+            str(search_path),
+        ]
+        return self._execute_with_binary(action, search_path, cmd)
+
+    def _execute_with_binary(
+        self, action: GrepAction, search_path: Path, cmd: list[str]
+    ) -> GrepObservation:
         result = subprocess.run(
             cmd,
             capture_output=True,
@@ -246,37 +275,30 @@ class GrepExecutor(ToolExecutor[GrepAction, GrepObservation]):
             check=False,
             env=sanitized_env(),
         )
-
-        matches = []
-        if result.stdout:
-            matches = [Path(line) for line in result.stdout.splitlines() if line]
-
-        return self._build_observation(action, search_path, matches)
-
-    def _execute_with_system_grep(
-        self, action: GrepAction, search_path: Path
-    ) -> GrepObservation:
-        """Execute grep content search using the system grep binary."""
-        result = subprocess.run(
-            ["grep", "-R", "-I", "-l", "-i", action.pattern, str(search_path)],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-            env=sanitized_env(),
-        )
         if result.returncode not in (0, 1):
             logger.warning(
-                "grep backend failed with exit code %s; falling back to Python search",
+                "%s failed with exit code %s; falling back to Python search",
+                cmd[0],
                 result.returncode,
             )
             return self._execute_with_python_search(action, search_path)
 
-        matches = []
-        if result.stdout:
+        if search_path.is_file():
+            matches = [search_path] if result.returncode == 0 else []
+        else:
             matches = [Path(line) for line in result.stdout.splitlines() if line]
 
         return self._build_observation(action, search_path, matches)
+
+    def _iter_search_files(self, search_path: Path) -> Iterator[Path]:
+        if search_path.is_file():
+            yield search_path
+            return
+
+        for root, dirs, files in os.walk(search_path):
+            dirs[:] = [name for name in dirs if not name.startswith(".")]
+            for filename in files:
+                yield Path(root) / filename
 
     def _execute_with_python_search(
         self,
@@ -287,20 +309,15 @@ class GrepExecutor(ToolExecutor[GrepAction, GrepObservation]):
         """Execute grep content search using Python file walking."""
         compiled_regex = regex or re.compile(action.pattern, re.IGNORECASE)
         matches: list[Path] = []
-        for root, dirs, files in os.walk(search_path):
-            dirs[:] = [name for name in dirs if not name.startswith(".")]
-            for filename in files:
-                file_path = Path(root) / filename
-                if not self._path_matches_filters(
-                    file_path, search_path, action.include
-                ):
-                    continue
+        for file_path in self._iter_search_files(search_path):
+            if not self._path_matches_filters(file_path, search_path, action.include):
+                continue
 
-                try:
-                    content = file_path.read_text(encoding="utf-8", errors="ignore")
-                except OSError:
-                    continue
-                if compiled_regex.search(content):
-                    matches.append(file_path)
+            try:
+                content = file_path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if compiled_regex.search(content):
+                matches.append(file_path)
 
         return self._build_observation(action, search_path, matches)
