@@ -446,3 +446,37 @@ def test_every_command_documents_examples(capsys):
         with pytest.raises(SystemExit):
             parser.parse_args([name, "--help"])
         assert "Examples:" in capsys.readouterr().out, name
+
+
+def test_exec_model_env_fills_in_the_run_model(monkeypatch):
+    """`{LLM_MODEL}` in an argument is the run's model on its route."""
+    path = ROOT / ".agents/skills/verify-sdk/scripts/control_sdk.py"
+    spec = importlib.util.spec_from_file_location("control_sdk_under_test", path)
+    assert spec and spec.loader
+    control_sdk = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(control_sdk)
+    seen = {}
+    monkeypatch.setattr(control_sdk, "resolve_run", lambda run: Path("/run"))
+    monkeypatch.setattr(
+        control_sdk,
+        "model_env",
+        lambda run: {"LLM_MODEL": "litellm_proxy/deepseek-v4.1-flash"},
+    )
+
+    def run_command(run, command, env, timeout):
+        seen["command"] = command
+        return {}
+
+    monkeypatch.setattr(control_sdk, "run_command", run_command)
+    monkeypatch.setattr(control_sdk, "finish_command", lambda out, args: out)
+    args = control_sdk.argparse.Namespace(
+        run=None,
+        command=["--", "true", "--llm-config", '{"model": "{LLM_MODEL}"}'],
+        env=[],
+        model_env=True,
+        timeout=5,
+    )
+
+    control_sdk.cmd_exec(args)
+
+    assert seen["command"][-1] == '{"model": "litellm_proxy/deepseek-v4.1-flash"}'

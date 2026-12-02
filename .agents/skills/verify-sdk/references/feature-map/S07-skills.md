@@ -206,7 +206,7 @@ Each run has its own `HOME` and `OH_PERSISTENCE_DIR`, so user skills, the instal
 - **The model picks `invoke_skill` (`S07.available-skills-prompt`, `S07.invoke-skill-run`).** Live, through the integration runner.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --llm deepseek-flash --field run)
-  control-sdk exec --model-env -- python tests/integration/run_infer.py --llm-config '{"model": "deepseek/deepseek-flash"}' --eval-ids t09_invoke_skill
+  control-sdk exec --model-env -- python tests/integration/run_infer.py --llm-config '{"model": "{LLM_MODEL}"}' --eval-ids t09_invoke_skill
   ```
 
 ## Gotchas

@@ -141,7 +141,7 @@ Preconditions:
   export SDK_VERIFY_RUN=$(control-sdk new --llm deepseek-flash --field run)
   mkdir -p "$SDK_VERIFY_RUN/home/.cache"
   ln -sfn "${PLAYWRIGHT_BROWSERS_PATH:-/opt/pw-browsers}" "$SDK_VERIFY_RUN/home/.cache/ms-playwright"
-  control-sdk exec --model-env -- python tests/integration/run_infer.py --llm-config '{"model": "deepseek/deepseek-flash"}' --eval-ids t05_simple_browsing
+  control-sdk exec --model-env -- python tests/integration/run_infer.py --llm-config '{"model": "{LLM_MODEL}"}' --eval-ids t05_simple_browsing
   ```
   The detector looks only in `~/.cache/ms-playwright` (the run's `HOME`), hence the link the programs also make.
 - **The browsing examples and the GitHub task (`S15.navigate-and-read`, `S15.recording-start-stop`, `S15.recording-storage`), blocked: need `network` (openhands.dev, unpkg.com, github.com) and a real model.**
@@ -149,7 +149,7 @@ Preconditions:
   export SDK_VERIFY_RUN=$(control-sdk new --llm deepseek-flash --field run)
   control-sdk exec --model-env -- python examples/01_standalone_sdk/15_browser_use.py
   control-sdk exec --model-env --expect-output "recording" -- python examples/01_standalone_sdk/38_browser_session_recording.py
-  control-sdk exec --model-env -- python tests/integration/run_infer.py --llm-config '{"model": "deepseek/deepseek-flash"}' --eval-ids t06_github_pr_browsing
+  control-sdk exec --model-env -- python tests/integration/run_infer.py --llm-config '{"model": "{LLM_MODEL}"}' --eval-ids t06_github_pr_browsing
   ```
   Example 15 summarizes the openhands.dev blog. Example 38 prints the recording folder, the file and event counts and the rrweb event types. t06 must describe a GitHub PR.
 

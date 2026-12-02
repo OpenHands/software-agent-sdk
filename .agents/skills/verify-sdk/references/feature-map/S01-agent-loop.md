@@ -290,7 +290,7 @@ Scripted bullets use the SDK's `TestLLM` (`--script`, or `make_llm(script=...)` 
 - **Real-model task runs (`S01.run-to-finish`, `S01.context-overflow`).** Live, through the integration runner.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --llm deepseek-flash --field run)
-  control-sdk exec --model-env -- python tests/integration/run_infer.py --llm-config '{"model": "deepseek/deepseek-flash"}' --eval-ids t01_fix_simple_typo,t02_add_bash_hello
+  control-sdk exec --model-env -- python tests/integration/run_infer.py --llm-config '{"model": "{LLM_MODEL}"}' --eval-ids t01_fix_simple_typo,t02_add_bash_hello
   ```
 - **Example 17, image input on a real model (`S01.image-input`), blocked.** The example asserts `llm.vision_is_active()`; the run's DeepSeek model has no vision, so it needs a vision model key (and network to python.org).
 

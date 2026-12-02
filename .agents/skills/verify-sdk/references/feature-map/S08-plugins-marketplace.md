@@ -319,7 +319,7 @@ The programs build every plugin, marketplace and git repository inside the run (
 - **Agent Plugins package used by a model (`S08.agent-plugins-layout`, `S08.conversation-attach`).** Live.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --llm deepseek-flash --field run)
-  control-sdk exec --model-env -- python tests/integration/run_infer.py --llm-config '{"model": "deepseek/deepseek-flash"}' --eval-ids t10_agent_plugins_skill
+  control-sdk exec --model-env -- python tests/integration/run_infer.py --llm-config '{"model": "{LLM_MODEL}"}' --eval-ids t10_agent_plugins_skill
   ```
   The run reports `t10_agent_plugins_skill` as passed: the model invoked the package's skill and answered 6.472 m.
 - **Example 04: the marketplace manifest (`S08.marketplace-manifest`).** No model call is made, so the block runs without a key.

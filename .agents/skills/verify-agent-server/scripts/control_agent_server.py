@@ -1929,7 +1929,7 @@ PRESETS: dict[str, dict[str, Any]] = {
             },
         ],
         # With $LLM_BASE_URL and $LLM_API_KEY set, the preset goes through
-        # that LiteLLM proxy instead, with the flash model it serves.
+        # that LiteLLM proxy instead, with the DeepSeek models it serves.
         "proxy": {
             "env": "LLM_API_KEY",
             "base_url_env": "LLM_BASE_URL",
@@ -1938,6 +1938,11 @@ PRESETS: dict[str, dict[str, Any]] = {
                     "name": "deepseek-flash",
                     "model": "litellm_proxy/deepseek-v4.1-flash",
                     "activate": True,
+                },
+                {
+                    "name": "deepseek-pro",
+                    "model": "litellm_proxy/deepseek-v4-pro",
+                    "activate": False,
                 },
             ],
         },
@@ -1958,6 +1963,30 @@ def preset_route(preset: dict[str, Any], args: argparse.Namespace) -> dict[str, 
     ):
         return {**proxy, "base_url": os.environ[proxy["base_url_env"]]}
     return {**preset, "base_url": None}
+
+
+def recipe_llm_env() -> dict[str, str]:
+    """The DeepSeek route that `llm preset deepseek` takes, for recipes.
+
+    `QA_FLASH_MODEL` and `QA_PRO_MODEL` are the model ids of the preset's
+    `deepseek-flash` and `deepseek-pro` profiles, `QA_LLM_API_KEY` their key,
+    `QA_LLM_BASE_URL_JSON` the JSON value of their `base_url` (`null` on the
+    provider's own route) and `QA_LLM_VIA` `provider` or `proxy`. A recipe
+    that builds an LLM by hand uses these instead of naming DeepSeek's own
+    model ids, so it runs on either route.
+    """
+    preset = PRESETS["deepseek"]
+    route = preset_route(
+        preset, argparse.Namespace(api_key_env=None, api_key_file=None)
+    )
+    models = {p["name"]: p["model"] for p in route["profiles"]}
+    return {
+        "QA_FLASH_MODEL": models["deepseek-flash"],
+        "QA_PRO_MODEL": models["deepseek-pro"],
+        "QA_LLM_API_KEY": os.environ.get(str(route["env"]), ""),
+        "QA_LLM_BASE_URL_JSON": json.dumps(route["base_url"]),
+        "QA_LLM_VIA": "proxy" if route["base_url"] else "provider",
+    }
 
 
 def read_api_key(args: argparse.Namespace, default_env: str) -> str:
@@ -4596,6 +4625,7 @@ def execute_recipe(
 
 NEEDS = (
     "llm",
+    "deepseek",
     "tmux",
     "git",
     "node",
@@ -4676,6 +4706,12 @@ def machine_capabilities() -> dict[str, dict[str, Any]]:
     )
     found = {
         "llm": (key is not None, key or "set DEEPSEEK_API_KEY"),
+        # DeepSeek's own API (a provider connection, the Anthropic-compatible
+        # endpoint ACP agents use), which the LiteLLM proxy does not stand in for.
+        "deepseek": (
+            bool(os.environ.get("DEEPSEEK_API_KEY")),
+            "DEEPSEEK_API_KEY" if os.environ.get("DEEPSEEK_API_KEY") else "set DEEPSEEK_API_KEY",
+        ),
         "tmux": (bool(shutil.which("tmux")), shutil.which("tmux")),
         "git": (bool(shutil.which("git")), shutil.which("git")),
         "node": (
@@ -4868,6 +4904,7 @@ def replay_family(run: Run, path: Path, args: argparse.Namespace) -> dict[str, A
     state.write_text("")
     env = {
         **os.environ,
+        **recipe_llm_env(),
         RUN_ENV: str(run.dir),
         CHECKOUT_ENV: str(checkout),
         "PATH": f"{SCRIPT_DIR}{os.pathsep}{os.environ.get('PATH', '')}",
@@ -5894,7 +5931,7 @@ under <run>/evidence/FEATURE/NAME.json.""",
         formatter_class=Formatter,
         epilog=f"""Examples:
   {CLI} llm preset deepseek                 # deepseek-flash (active) + deepseek-pro from $DEEPSEEK_API_KEY;
-                                            # with $LLM_BASE_URL and $LLM_API_KEY: deepseek-flash through that proxy
+                                            # with $LLM_BASE_URL and $LLM_API_KEY: both through that proxy
   {CLI} llm set --profile alt --model deepseek/deepseek-v4-pro --api-key-env DEEPSEEK_API_KEY --no-activate
   {CLI} llm show""",
     )
@@ -6475,7 +6512,10 @@ Prints the value (parsed as JSON when it is JSON) and the --check results like
   {CLI} map run --file F08 --only F08.x --fresh --repeat 2 --checkout ../base   # baseline of a fix
 
 Each bullet's ```sh blocks run in Bash with `set -eo pipefail`, from the
-repository root, with this run exported. Shell variables assigned in one
+repository root, with this run exported, and with the DeepSeek route of
+`llm preset deepseek` as QA_FLASH_MODEL, QA_PRO_MODEL, QA_LLM_API_KEY,
+QA_LLM_BASE_URL_JSON (a JSON string, or null on DeepSeek's own API) and
+QA_LLM_VIA (provider or proxy). Shell variables assigned in one
 bullet (CID=..., export X=...) are carried into later bullets. A bullet fails
 when any command exits non-zero, so recipes encode their expectations with
 --expect, --check, --expect-kind and `test`. A bullet whose label says

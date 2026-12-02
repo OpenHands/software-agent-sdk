@@ -265,7 +265,7 @@ The programs under `programs/S06/` record every scripted LLM call (`recorder.py`
 - **Condenser integration tests (`S06.summarizing-size`, `S06.summarizing-tokens`, `S06.soft-vs-hard`, `S06.hard-reset`, `S06.context-overflow-request`).** Live, through the integration runner (c02 to c05).
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --llm deepseek-flash --field run)
-  control-sdk exec --model-env -- python tests/integration/run_infer.py --llm-config '{"model": "deepseek/deepseek-flash"}' --eval-ids c02_hard_context_reset,c03_delayed_condensation,c04_token_condenser,c05_size_condenser
+  control-sdk exec --model-env -- python tests/integration/run_infer.py --llm-config '{"model": "{LLM_MODEL}"}' --eval-ids c02_hard_context_reset,c03_delayed_condensation,c04_token_condenser,c05_size_condenser
   ```
 - **Thinking blocks across condensation (`S06.view-atomicity`), blocked.** `c01_thinking_block_condenser` needs an Anthropic model with extended thinking (and its key); with other models it reports a skip.
 

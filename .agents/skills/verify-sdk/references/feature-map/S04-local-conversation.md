@@ -408,7 +408,7 @@ Scripted bullets use the SDK's `TestLLM` (`--script`, or `make_llm(script=...)` 
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --llm deepseek-flash --field run)
   control-sdk exec --model-env --expect-output "Got the following LLM messages" -- python examples/01_standalone_sdk/06_interactive_terminal_w_reasoning.py
-  control-sdk exec --model-env -- python tests/integration/run_infer.py --llm-config '{"model": "deepseek/deepseek-flash"}' --eval-ids t07_interactive_commands
+  control-sdk exec --model-env -- python tests/integration/run_infer.py --llm-config '{"model": "{LLM_MODEL}"}' --eval-ids t07_interactive_commands
   ```
 - **`Conversation(...)` with a `RemoteWorkspace` returns a `RemoteConversation` (`S04.factory`), blocked.** Needs a running agent server (family S05); without one only the `persistence_dir` refusal above is reachable.
 

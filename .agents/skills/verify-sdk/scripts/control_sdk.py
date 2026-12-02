@@ -506,6 +506,10 @@ def cmd_exec(args: argparse.Namespace) -> dict[str, Any]:
     env = parse_env(args.env)
     if args.model_env:
         env.update(model_env(run))
+        # `{LLM_MODEL}` in an argument is the run's model id on this route
+        # (the provider's, or the proxy's), e.g. run_infer.py's --llm-config.
+        if env.get("LLM_MODEL"):
+            command = [c.replace("{LLM_MODEL}", env["LLM_MODEL"]) for c in command]
     return finish_command(run_command(run, command, env, args.timeout), args)
 
 
@@ -777,7 +781,7 @@ The checks read the program's own JSON result (its last output line).""",
 
 Paths that exist in the checkout are made absolute. --model-env exports
 LLM_MODEL, LLM_API_KEY and LLM_BASE_URL from the run's real model (exit 3
-without its key).""",
+without its key) and replaces {LLM_MODEL} in the arguments with that model id.""",
     )
     add_common(p)
     add_command_flags(p)

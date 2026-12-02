@@ -94,8 +94,12 @@ behavior, then:
   services, models; `map owners` uses these prefixes to route changed files to
   families, so list directories or files, not symbols), and
 - an optional `Needs:` line naming machine prerequisites from a fixed
-  vocabulary (`llm`, `tmux`, `git`, `node`, `uvx`, `docker`, `chromium`,
-  `vscode`, `network` for outbound HTTPS to github.com or a provider), so
+  vocabulary (`llm` for a model key, either `$DEEPSEEK_API_KEY` or the
+  LiteLLM proxy's `$LLM_BASE_URL`/`$LLM_API_KEY`; `deepseek` for DeepSeek's
+  own API, which the proxy does not stand in for (a provider connection, the
+  Anthropic-compatible endpoint); `tmux`, `git`, `node`, `uvx`, `docker`,
+  `chromium`, `vscode`, `network` for outbound HTTPS to github.com or a
+  provider), so
   `control-agent-server capabilities` and `map run --all` can tell a blocked
   family from a failing one. List only what Preconditions or most recipes
   need; a capability that only some recipes need goes on those recipes'
@@ -279,6 +283,13 @@ the next agent will run them that way:
 
 ### Recipe pitfalls that reviews keep finding
 
+- A model id or key in a recipe comes from the route `llm preset deepseek`
+  took, not from DeepSeek's own names: `$QA_FLASH_MODEL` and
+  `$QA_PRO_MODEL` for the `deepseek-flash` and `deepseek-pro` profiles,
+  `$QA_LLM_API_KEY` for their key, and `"base_url": $QA_LLM_BASE_URL_JSON`
+  in a hand-built LLM (`map run` exports them). Then the recipe runs with
+  `$DEEPSEEK_API_KEY` or through the LiteLLM proxy. A recipe that needs
+  DeepSeek's own API says `Needs: deepseek`.
 - `! cmd` never fails under `set -e`. Write `if cmd; then false; fi`, or
   assert with `--check`/`--expect` (`map check` flags it).
 - A bold label must close on its own line; a wrapped `- **...` silently

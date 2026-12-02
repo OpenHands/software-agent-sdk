@@ -319,9 +319,9 @@ Preconditions:
 - **Task tests through the integration runner (`S14.terminal-exec`, `S14.terminal-interactive`, `S14.file-editor-view`, `S14.file-editor-edit`, `S14.apply-patch`, `S14.gemini-file-tools`).** Live.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --llm deepseek-flash --field run)
-  control-sdk exec --model-env -- python tests/integration/run_infer.py --llm-config '{"model": "deepseek/deepseek-flash"}' --eval-ids t01_fix_simple_typo,t02_add_bash_hello,t03_jupyter_write_file,t04_git_staging,t07_interactive_commands
-  control-sdk exec --model-env -- python tests/integration/run_infer.py --llm-config '{"model": "deepseek/deepseek-flash"}' --tool-preset gpt5 --eval-ids t01_fix_simple_typo,t02_add_bash_hello
-  control-sdk exec --model-env -- python tests/integration/run_infer.py --llm-config '{"model": "deepseek/deepseek-flash"}' --tool-preset gemini --eval-ids t01_fix_simple_typo,t02_add_bash_hello
+  control-sdk exec --model-env -- python tests/integration/run_infer.py --llm-config '{"model": "{LLM_MODEL}"}' --eval-ids t01_fix_simple_typo,t02_add_bash_hello,t03_jupyter_write_file,t04_git_staging,t07_interactive_commands
+  control-sdk exec --model-env -- python tests/integration/run_infer.py --llm-config '{"model": "{LLM_MODEL}"}' --tool-preset gpt5 --eval-ids t01_fix_simple_typo,t02_add_bash_hello
+  control-sdk exec --model-env -- python tests/integration/run_infer.py --llm-config '{"model": "{LLM_MODEL}"}' --tool-preset gemini --eval-ids t01_fix_simple_typo,t02_add_bash_hello
   ```
   t07 runs on the default tmux backend, so it meets the pane-pool failure above unless the model avoids interactive input. `t08_image_file_viewing` needs a vision model and `network`; deepseek-flash has no vision, so it is left out.
 

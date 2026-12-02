@@ -1211,7 +1211,8 @@ def test_deepseek_preset_goes_through_the_llm_proxy_when_one_is_set(monkeypatch)
     assert route["base_url"] == "https://proxy.example"
     assert route["env"] == "LLM_API_KEY"
     assert [(p["name"], p["model"]) for p in route["profiles"]] == [
-        ("deepseek-flash", "litellm_proxy/deepseek-v4.1-flash")
+        ("deepseek-flash", "litellm_proxy/deepseek-v4.1-flash"),
+        ("deepseek-pro", "litellm_proxy/deepseek-v4-pro"),
     ]
     # A key named on the command line keeps the provider's own route.
     named = cas.preset_route(preset, _preset_args(api_key_env="DEEPSEEK_API_KEY"))
@@ -1250,5 +1251,31 @@ def test_deepseek_preset_prints_the_active_model_for_recipe_checks(monkeypatch, 
     assert done.value.code == 0
     assert capsys.readouterr().out == "litellm_proxy/deepseek-v4.1-flash\n"
     assert saved == [
-        ("deepseek-flash", "litellm_proxy/deepseek-v4.1-flash", "https://proxy.example")
+        ("deepseek-flash", "litellm_proxy/deepseek-v4.1-flash", "https://proxy.example"),
+        ("deepseek-pro", "litellm_proxy/deepseek-v4-pro", "https://proxy.example"),
     ]
+
+
+def test_recipes_get_the_route_of_the_deepseek_preset(monkeypatch):
+    monkeypatch.setenv("LLM_BASE_URL", "https://proxy.example")
+    monkeypatch.setenv("LLM_API_KEY", "proxy-key")
+
+    env = cas.recipe_llm_env()
+
+    assert env == {
+        "QA_FLASH_MODEL": "litellm_proxy/deepseek-v4.1-flash",
+        "QA_PRO_MODEL": "litellm_proxy/deepseek-v4-pro",
+        "QA_LLM_API_KEY": "proxy-key",
+        "QA_LLM_BASE_URL_JSON": '"https://proxy.example"',
+        "QA_LLM_VIA": "proxy",
+    }
+
+    monkeypatch.delenv("LLM_BASE_URL")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "ds-key")
+    env = cas.recipe_llm_env()
+
+    assert env["QA_FLASH_MODEL"] == "deepseek/deepseek-flash"
+    assert env["QA_PRO_MODEL"] == "deepseek/deepseek-v4-pro"
+    assert env["QA_LLM_API_KEY"] == "ds-key"
+    assert env["QA_LLM_BASE_URL_JSON"] == "null"
+    assert env["QA_LLM_VIA"] == "provider"
