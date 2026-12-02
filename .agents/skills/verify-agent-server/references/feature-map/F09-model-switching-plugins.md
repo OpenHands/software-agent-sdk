@@ -37,13 +37,13 @@ Routes: `POST /api/conversations/{conversation_id}/switch_profile`,
 - `F09.switch-llm`: `switch_llm` with a fresh `usage_id` answers 200 `{"success": true}`; `GET` and `base_state.json` show the new model and `usage_id`, the condenser LLM that mirrored the old one follows, and the key is never echoed or stored in plaintext.
 - `F09.switch-llm-ws`: a switch pushes a `ConversationStateUpdateEvent` with key `agent` and the new model on the events socket, with the key masked.
 - `F09.switch-llm-errors`: an unknown conversation is 404, a body without `llm` or without `llm.model` is 422, and a dangling `provider_connection_id` is 422; the installed LLM is unchanged.
-- `F09.switch-llm-encrypted-key`: mid-conversation, a switch whose `api_key` is the `gAAAAA` token from an `encrypted` profile read is decrypted before install; the next turn runs on DeepSeek and its usage is recorded under the new `usage_id`.
+- `F09.switch-llm-encrypted-key`: mid-conversation, a switch whose `api_key` is the `gAAAAA` token from an `encrypted` profile read is decrypted before install; the next turn runs on the switched model and its usage is recorded under the new `usage_id`.
 - `F09.switch-llm-provider-connection`: a switch that references a saved provider connection instead of a key runs the next turn with the connection's key; `GET` shows the `provider_connection_id` and no key.
 - `F09.switch-llm-registered-usage-id`: after the agent initialized, a switch whose `usage_id` is already registered (the `default` a saved profile's config carries) with a different config installs the posted LLM, never a silent 200 no-op.
 - `F09.switch-llm-before-first-run`: a switch before the conversation's first run is used by that run, and the run's token usage is recorded under the switched LLM's `usage_id`.
 - `F09.switch-llm-mid-run`: a `switch_llm` while a turn is running (the agent is inside a 20 s tool call) answers 200, the socket pushes the new `agent`, and the same run's next LLM call already uses the switched LLM (usage under both `usage_id`s) and the run finishes.
 - `F09.switch-llm-mid-run-get`: right after a mid-run switch answers 200, `GET` and `base_state.json` show the switched LLM, as the socket already does.
-- `F09.switch-profile`: `switch_profile` to the saved `deepseek-pro` profile answers 200, installs it under `usage_id` `profile:deepseek-pro`, and the next turn runs on `deepseek/deepseek-v4-pro` with its usage recorded under that id.
+- `F09.switch-profile`: `switch_profile` to the saved `deepseek-pro` profile answers 200, installs it under `usage_id` `profile:deepseek-pro`, and the next turn runs on that profile's model with its usage recorded under that id.
 - `F09.switch-profile-errors`: an unknown profile is 404 `Profile '<name>' not found`, an invalid name and a corrupted profile file are 400, a missing `profile_name` is 422 and an unknown conversation 404; the installed LLM is unchanged.
 - `F09.switch-profile-edited`: switching to a profile again after it was edited installs the edited config, not the copy cached at the first switch.
 - `F09.acp-model-native`: `switch_acp_model` on a regular (non-ACP) conversation is 400 `switch_acp_model is only supported for ACP conversations.`; a missing `model` is 422 and an unknown conversation 404.
@@ -158,17 +158,19 @@ Routes: `POST /api/conversations/{conversation_id}/switch_profile`,
 
 Preconditions:
 
-- A baseline run is live and exported (`launch --new`), `doctor` is ok,
-  `$DEEPSEEK_API_KEY` is set, `jq` is on `PATH` and `tmux` is installed (the
-  mid-run bullets give the agent the terminal tool). The live ACP bullets
-  need `node` (`npx` launches the Claude Code adapter) and outbound HTTPS to
-  the npm registry and `api.deepseek.com`; the TypeScript bullet needs
-  `node` (and `npm` with the network only if `clients/typescript/dist` is
-  missing). The block below saves the
-  DeepSeek preset (`deepseek-flash` active, `deepseek-pro`), reads the
-  `deepseek-flash` key back as a cipher token (`ENC`), creates the local
-  marketplace fixture `qa-f09-mkt` (one plugin with a skill, a command and a
-  `UserPromptSubmit` hook that prints `QA_PLUGIN_HOOK`), and starts `CID`, an
+- A baseline run is live and exported (`launch --new`), `doctor` is ok, a
+  model key is set (`$DEEPSEEK_API_KEY`, or the LiteLLM proxy's
+  `$LLM_BASE_URL`/`$LLM_API_KEY`), `jq` is on `PATH` and `tmux` is installed
+  (the mid-run bullets give the agent the terminal tool). The live ACP
+  bullets need `node` (`npx` launches the Claude Code adapter), DeepSeek's
+  own API (`Needs: deepseek`) and outbound HTTPS to the npm registry; the
+  TypeScript bullet needs `node` (and `npm` with the network only if
+  `clients/typescript/dist` is missing). The block below saves the DeepSeek
+  preset (`deepseek-flash` active, `deepseek-pro`) on whichever route the
+  key selects, reads the `deepseek-flash` key back as a cipher token
+  (`ENC`), creates the local marketplace fixture `qa-f09-mkt` (one plugin
+  with a skill, a command and a `UserPromptSubmit` hook that prints
+  `QA_PLUGIN_HOOK`), and starts `CID`, an
   idle conversation from the saved settings that never runs.
 
   ```sh
@@ -177,7 +179,7 @@ Preconditions:
   test "${ENC#gAAAAA}" != "$ENC"
   MKT=$(control-agent-server fixture marketplace --name qa-f09-mkt --print-path)
   CID=$(control-agent-server conversation start --tools none --no-autotitle --print-id)
-  control-agent-server api GET "/api/conversations/$CID" --check agent.llm.model eq deepseek/deepseek-flash --check agent.llm.usage_id eq default --quiet
+  control-agent-server api GET "/api/conversations/$CID" --check agent.llm.model eq "$QA_FLASH_MODEL" --check agent.llm.usage_id eq default --quiet
   ```
 
 - **Key required (`F09.auth-required`).** Call every route without a key.
@@ -187,7 +189,7 @@ Preconditions:
   control-agent-server api POST "/api/conversations/$CID/switch_acp_model" --auth bad --json '{"model": "opus"}' --expect 401
   control-agent-server api POST "/api/conversations/$CID/switch_acp_effort" --auth none --json '{"effort": "high"}' --expect 401
   control-agent-server api POST "/api/conversations/$CID/load_plugin" --auth none --json '{"plugin_ref": "qa-f09-mkt-plugin@qa-f09-mkt"}' --expect 401
-  control-agent-server api GET "/api/conversations/$CID" --check agent.llm.model eq deepseek/deepseek-flash --check agent.llm.usage_id eq default --quiet
+  control-agent-server api GET "/api/conversations/$CID" --check agent.llm.model eq "$QA_FLASH_MODEL" --check agent.llm.usage_id eq default --quiet
   ```
   Every call is 401 `{"detail": "Unauthorized"}` and the conversation is
   still on `deepseek-flash`.
@@ -229,7 +231,7 @@ Preconditions:
   A `ConversationStateUpdateEvent` with `key: "agent"` arrives whose value
   carries `openai/qa-f09-ws` with `api_key` `**********` in that same frame
   (the positive check: captures are written through the CLI's redactor, which
-  turns the run's keys, `$DEEPSEEK_API_KEY` and every `gAAAAA` token into
+  turns the run's keys, the model key and every `gAAAAA` token into
   `<redacted:...>`, so a frame that carried the cipher token instead of the
   mask would fail it, and the `redacted:encrypted` read finds no such frame).
   `sk-qa-f09-ws` is not a value the redactor knows, so the last read is a
@@ -254,29 +256,31 @@ Preconditions:
   token as key under a new `usage_id`, and run again.
   ```sh
   RID=$(control-agent-server conversation start --tools none --no-autotitle --prompt 'Reply with the single word: ok' --wait --until finished --timeout 240 --print-id)
-  control-agent-server api GET "/api/conversations/$RID" --quiet --check stats.usage_to_metrics.default.model_name eq deepseek/deepseek-flash
+  control-agent-server api GET "/api/conversations/$RID" --quiet --check stats.usage_to_metrics.default.model_name eq "$QA_FLASH_MODEL"
   control-agent-server api POST "/api/conversations/$RID/switch_llm" \
-    --json "{\"llm\": {\"model\": \"deepseek/deepseek-flash\", \"api_key\": \"$ENC\", \"usage_id\": \"qa-f09-enc\", \"num_retries\": 0}}" \
+    --json "{\"llm\": {\"model\": \"$QA_FLASH_MODEL\", \"api_key\": \"$ENC\", \"base_url\": $QA_LLM_BASE_URL_JSON, \"usage_id\": \"qa-f09-enc\", \"num_retries\": 0}}" \
     --expect 200 --save F09.switch-llm-encrypted-key/switch
   control-agent-server api GET "/api/conversations/$RID" --quiet --check agent.llm.usage_id eq qa-f09-enc --check agent.llm.api_key missing
   control-agent-server conversation send "$RID" --text 'Reply with the single word: ok' --wait --until finished,error --timeout 240
   control-agent-server api GET "/api/conversations/$RID" --until-ok 60 --quiet --check execution_status eq finished \
-    --check stats.usage_to_metrics.qa-f09-enc.model_name eq deepseek/deepseek-flash \
+    --check stats.usage_to_metrics.qa-f09-enc.model_name eq "$QA_FLASH_MODEL" \
     --check stats.usage_to_metrics.qa-f09-enc.accumulated_token_usage.prompt_tokens gt 0 --save F09.switch-llm-encrypted-key/stats
   ```
   The second turn finishes and its tokens are recorded under `qa-f09-enc`.
-  Sent as-is, the token would be rejected by DeepSeek; the route decrypted it
+  Sent as-is, the token would be rejected by the provider; the route decrypted it
   with the server's cipher before installing the LLM.
 - **Switch through a provider connection (`F09.switch-llm-provider-connection`).**
-  Save the DeepSeek key as a provider connection and switch `RID` to a
-  config that references it instead of carrying a key.
+  Save the route's key and base URL (`$QA_LLM_API_KEY`,
+  `$QA_LLM_BASE_URL_JSON`) as a provider connection and switch `RID` to a
+  config that references it instead of carrying either.
 
   Requires: `F09.switch-llm-encrypted-key`
   ```sh
-  CONN=$(printf '{"display_name": "QA F09", "provider": "deepseek", "api_key": "%s"}' "$DEEPSEEK_API_KEY" \
+  PROV=deepseek; if [ "$QA_LLM_VIA" = proxy ]; then PROV=litellm_proxy; fi
+  CONN=$(printf '{"display_name": "QA F09", "provider": "%s", "api_key": "%s", "base_url": %s}' "$PROV" "$QA_LLM_API_KEY" "$QA_LLM_BASE_URL_JSON" \
     | control-agent-server api POST /api/llm/provider-connections --stdin --expect 201 --field id)
   control-agent-server api POST "/api/conversations/$RID/switch_llm" \
-    --json "{\"llm\": {\"model\": \"deepseek/deepseek-flash\", \"provider_connection_id\": \"$CONN\", \"usage_id\": \"qa-f09-conn\", \"num_retries\": 0}}" \
+    --json "{\"llm\": {\"model\": \"$QA_FLASH_MODEL\", \"provider_connection_id\": \"$CONN\", \"usage_id\": \"qa-f09-conn\", \"num_retries\": 0}}" \
     --expect 200 --save F09.switch-llm-provider-connection/switch
   control-agent-server api GET "/api/conversations/$RID" --quiet --check agent.llm.provider_connection_id eq "$CONN" \
     --check agent.llm.usage_id eq qa-f09-conn --check agent.llm.api_key missing
@@ -289,8 +293,9 @@ Preconditions:
   control-agent-server api GET "/api/conversations/$RID" --until-ok 60 --quiet --check execution_status eq finished \
     --check stats.usage_to_metrics.qa-f09-conn.accumulated_token_usage.prompt_tokens gt "$CONN1"
   ```
-  The turn finishes on the connection's key (the server does not inherit
-  `DEEPSEEK_API_KEY`, so there is no other key it could use). The
+  The turn finishes on the connection's key and base URL (the server
+  inherits neither the key nor the proxy URL, so there is nothing else it
+  could use). The
   connection is resolved once, at the switch: after it is deleted, the next
   turn still runs on the installed LLM and its token count grows.
 - **Switch to a saved profile (`F09.switch-profile`).** Move `RID` to the
@@ -300,17 +305,17 @@ Preconditions:
   ```sh
   control-agent-server api POST "/api/conversations/$RID/switch_profile" --json '{"profile_name": "deepseek-pro"}' \
     --expect 200 --check success eq true --save F09.switch-profile/switch
-  control-agent-server api GET "/api/conversations/$RID" --quiet --check agent.llm.model eq deepseek/deepseek-v4-pro \
+  control-agent-server api GET "/api/conversations/$RID" --quiet --check agent.llm.model eq "$QA_PRO_MODEL" \
     --check agent.llm.usage_id eq profile:deepseek-pro --check agent.llm.api_key missing --save F09.switch-profile/get
   control-agent-server state cat "server/workspace/conversations/${RID//-/}/base_state.json" --max-chars 200 \
-    --check agent.llm.model eq deepseek/deepseek-v4-pro --check agent.llm.usage_id eq profile:deepseek-pro
+    --check agent.llm.model eq "$QA_PRO_MODEL" --check agent.llm.usage_id eq profile:deepseek-pro
   control-agent-server conversation send "$RID" --text 'Reply with the single word: ok' --wait --until finished,error --timeout 240
   control-agent-server api GET "/api/conversations/$RID" --until-ok 60 --quiet --check execution_status eq finished \
-    --check 'stats.usage_to_metrics.profile:deepseek-pro.model_name' eq deepseek/deepseek-v4-pro \
+    --check 'stats.usage_to_metrics.profile:deepseek-pro.model_name' eq "$QA_PRO_MODEL" \
     --check 'stats.usage_to_metrics.profile:deepseek-pro.accumulated_token_usage.prompt_tokens' gt 0 --save F09.switch-profile/stats
   PRO1=$(control-agent-server api GET "/api/conversations/$RID" --field 'stats.usage_to_metrics.profile:deepseek-pro.accumulated_token_usage.prompt_tokens')
   ```
-  The conversation now runs `deepseek/deepseek-v4-pro` under `usage_id`
+  The conversation now runs the `deepseek-pro` profile's model under `usage_id`
   `profile:deepseek-pro`, and that usage id has the turn's tokens. `PRO1`
   keeps the count for `F09.restart-persist`.
 - **Profile switch errors (`F09.switch-profile-errors`).** Unknown, invalid
@@ -368,14 +373,14 @@ Preconditions:
   PRO=$(control-agent-server api GET /api/profiles/deepseek-pro --header 'X-Expose-Secrets: encrypted' --check config.usage_id eq default --field config --unsafe-unredacted)
   FID=$(control-agent-server conversation start --placeholder-agent --tools none --no-autotitle --print-id)
   control-agent-server api POST "/api/conversations/$FID/switch_llm" --json "{\"llm\": $PRO}" --expect 200
-  control-agent-server api GET "/api/conversations/$FID" --quiet --check agent.llm.model eq deepseek/deepseek-v4-pro
+  control-agent-server api GET "/api/conversations/$FID" --quiet --check agent.llm.model eq "$QA_PRO_MODEL"
   KID=$(control-agent-server conversation start --placeholder-agent --tools none --no-autotitle --prompt 'Reply with the single word: ok' --no-run --print-id)
   control-agent-server api GET "/api/conversations/$KID" --quiet --check agent.llm.usage_id eq default --check execution_status eq idle
   control-agent-server api POST "/api/conversations/$KID/switch_llm" --json "{\"llm\": $PRO}" --expect 200 --save F09.switch-llm-registered-usage-id/switch
-  control-agent-server api GET "/api/conversations/$KID" --quiet --check agent.llm.model eq deepseek/deepseek-v4-pro --check agent.llm.usage_id eq default --save F09.switch-llm-registered-usage-id/get
+  control-agent-server api GET "/api/conversations/$KID" --quiet --check agent.llm.model eq "$QA_PRO_MODEL" --check agent.llm.usage_id eq default --save F09.switch-llm-registered-usage-id/get
   ```
   The profile config carries `usage_id: default`, and the fresh conversation
-  switches to `deepseek/deepseek-v4-pro`. The initialized one switches too,
+  switches to the `deepseek-pro` profile's model. The initialized one switches too,
   although `default` is already in its LLM registry (agent initialization
   registered it): `switch_llm` reuses a registered LLM only when its config
   equals the posted one, and otherwise replaces the entry, keeping the usage
@@ -384,12 +389,12 @@ Preconditions:
   `LLM` default when `usage_id` is omitted), work on a conversation that has
   received a message.
 - **Switch before the first run (`F09.switch-llm-before-first-run`), known bug.**
-  Start from an agent whose model is unreachable, switch to DeepSeek before
+  Start from an agent whose model is unreachable, switch to the route's flash model before
   anything ran, then run.
   ```sh
   BID=$(control-agent-server conversation start --placeholder-agent --tools none --no-autotitle --print-id)
   control-agent-server api POST "/api/conversations/$BID/switch_llm" \
-    --json "{\"llm\": {\"model\": \"deepseek/deepseek-flash\", \"api_key\": \"$ENC\", \"usage_id\": \"qa-f09-early\", \"num_retries\": 0}}" \
+    --json "{\"llm\": {\"model\": \"$QA_FLASH_MODEL\", \"api_key\": \"$ENC\", \"base_url\": $QA_LLM_BASE_URL_JSON, \"usage_id\": \"qa-f09-early\", \"num_retries\": 0}}" \
     --expect 200 --save F09.switch-llm-before-first-run/switch
   control-agent-server conversation send "$BID" --text 'Reply with the single word: ok' --wait --until finished,error --timeout 240
   control-agent-server api GET "/api/conversations/$BID" --quiet --check execution_status eq finished --check agent.llm.usage_id eq qa-f09-early
@@ -412,7 +417,7 @@ Preconditions:
   control-agent-server ws start "/sockets/events/$MID" --name qa-f09-midrun --duration 300
   control-agent-server ws read qa-f09-midrun --kinds ActionEvent --contains 'sleep 20' --expect-min 1 --wait 120
   control-agent-server api POST "/api/conversations/$MID/switch_llm" \
-    --json "{\"llm\": {\"model\": \"deepseek/deepseek-flash\", \"api_key\": \"$ENC\", \"usage_id\": \"qa-f09-midrun\", \"num_retries\": 0}}" \
+    --json "{\"llm\": {\"model\": \"$QA_FLASH_MODEL\", \"api_key\": \"$ENC\", \"base_url\": $QA_LLM_BASE_URL_JSON, \"usage_id\": \"qa-f09-midrun\", \"num_retries\": 0}}" \
     --expect 200 --check success eq true --save F09.switch-llm-mid-run/switch
   control-agent-server conversation wait "$MID" --until finished,error --timeout 240
   control-agent-server ws stop qa-f09-midrun --kinds ConversationStateUpdateEvent --contains qa-f09-midrun --expect-min 1 --wait 20 --save F09.switch-llm-mid-run/frames
@@ -434,7 +439,7 @@ Preconditions:
   control-agent-server ws start "/sockets/events/$GID" --name qa-f09-midget --duration 150
   control-agent-server ws read qa-f09-midget --kinds ActionEvent --contains 'sleep 20' --expect-min 1 --wait 120
   control-agent-server api POST "/api/conversations/$GID/switch_llm" \
-    --json "{\"llm\": {\"model\": \"deepseek/deepseek-flash\", \"api_key\": \"$ENC\", \"usage_id\": \"qa-f09-midget\", \"num_retries\": 0}}" \
+    --json "{\"llm\": {\"model\": \"$QA_FLASH_MODEL\", \"api_key\": \"$ENC\", \"base_url\": $QA_LLM_BASE_URL_JSON, \"usage_id\": \"qa-f09-midget\", \"num_retries\": 0}}" \
     --expect 200 --save F09.switch-llm-mid-run-get/switch
   control-agent-server ws read qa-f09-midget --kinds ConversationStateUpdateEvent --contains '"usage_id": "qa-f09-midget"' --expect-min 1 --wait 10 --save F09.switch-llm-mid-run-get/frames
   control-agent-server api GET "/api/conversations/$GID" --quiet --check execution_status eq running
@@ -528,6 +533,8 @@ Preconditions:
   it the run errors with `Mode bypassPermissions is not available in this
   session`). The protocol switch, the session and the persistence are the
   real ones; only the model behind the Anthropic API differs.
+
+  Needs: `deepseek`
   ```sh
   LID=$(control-agent-server conversation start --no-autotitle --body-json '{"agent_settings": {"agent_kind": "acp", "acp_server": "claude-code", "acp_model": "sonnet"}}' \
     --secret ANTHROPIC_API_KEY="$DEEPSEEK_API_KEY" --secret ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic --secret IS_SANDBOX=1 \
@@ -589,6 +596,8 @@ Preconditions:
   `acp_prompt_timeout: 0.001`: the server's own timer is what is under test.
   The first turn's prompt times out too (the run ends in `error`), but the
   session it created stays live.
+
+  Needs: `deepseek`
   ```sh
   TOID=$(control-agent-server conversation start --no-autotitle --body-json '{"agent_settings": {"agent_kind": "acp", "acp_server": "claude-code", "acp_model": "sonnet", "acp_prompt_timeout": 0.001}}' \
     --secret ANTHROPIC_API_KEY="$DEEPSEEK_API_KEY" --secret ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic --secret IS_SANDBOX=1 \
@@ -637,6 +646,8 @@ Preconditions:
   The translated Claude Code provider of `F09.acp-model-live`, on a
   conversation created with the legacy `acp_model: sonnet/high` and an
   explicit `acp_effort: low`; one turn starts the session.
+
+  Needs: `deepseek`
   ```sh
   EID=$(control-agent-server conversation start --no-autotitle --body-json '{"agent_settings": {"agent_kind": "acp", "acp_server": "claude-code", "acp_model": "sonnet/high", "acp_effort": "low"}}' \
     --secret ANTHROPIC_API_KEY="$DEEPSEEK_API_KEY" --secret ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic --secret IS_SANDBOX=1 \
@@ -761,7 +772,7 @@ Preconditions:
   assert.equal(info.agent.llm.usage_id, 'qa-f09-ts');
   await new ConversationManager({ host, apiKey }).switchProfile(tid, 'deepseek-pro');
   info = await client.getConversation(tid);
-  assert.equal(info.agent.llm.model, 'deepseek/deepseek-v4-pro');
+  assert.equal(info.agent.llm.model, process.env.QA_PRO_MODEL);
   assert.equal(info.agent.llm.usage_id, 'profile:deepseek-pro');
   await client.switchProfile(tid, 'deepseek-flash');
   assert.equal((await client.getConversation(tid)).agent.llm.usage_id, 'profile:deepseek-flash');
@@ -776,7 +787,7 @@ Preconditions:
   console.log('TS_SWITCH_OK');
   JS
   control-agent-server exec --expect-output TS_SWITCH_OK --save F09.ts-client/program -- node "$F/qa-f09-ts.mjs" "$TID" "$AID4"
-  control-agent-server api GET "/api/conversations/$TID" --quiet --check agent.llm.model eq deepseek/deepseek-flash --check agent.llm.usage_id eq profile:deepseek-flash
+  control-agent-server api GET "/api/conversations/$TID" --quiet --check agent.llm.model eq "$QA_FLASH_MODEL" --check agent.llm.usage_id eq profile:deepseek-flash
   control-agent-server state cat "server/workspace/conversations/${AID4//-/}/base_state.json" --max-chars 200 --check agent.acp_model eq opus
   ```
   Every assertion holds: `switchLLM`, `ConversationManager.switchProfile`
@@ -976,7 +987,7 @@ Preconditions:
   control-agent-server api GET "/api/conversations/$AID" --quiet --check agent.acp_model eq opus --check current_model_id eq opus --save F09.restart-persist/aid
   control-agent-server api GET "/api/conversations/$PID" --query include_skills=true --quiet \
     --check agent.agent_context.skills contains qa-f09-mkt-plugin-skill --check hook_config.user_prompt_submit len-eq 1 --save F09.restart-persist/pid
-  control-agent-server api GET "/api/conversations/$RID" --quiet --check agent.llm.model eq deepseek/deepseek-v4-pro --check agent.llm.usage_id eq profile:deepseek-pro
+  control-agent-server api GET "/api/conversations/$RID" --quiet --check agent.llm.model eq "$QA_PRO_MODEL" --check agent.llm.usage_id eq profile:deepseek-pro
   control-agent-server conversation send "$RID" --text 'Reply with the single word: ok' --wait --until finished,error --timeout 240
   control-agent-server api GET "/api/conversations/$RID" --until-ok 60 --quiet --check execution_status eq finished \
     --check 'stats.usage_to_metrics.profile:deepseek-pro.accumulated_token_usage.prompt_tokens' gt "$PRO1" --save F09.restart-persist/rid-stats
@@ -1561,7 +1572,8 @@ Preconditions:
   falls back to the stored `acp_model`, suffix included
   (`F09.acp-model-id-bare`).
 - A live ACP session needs the provider's CLI and an account for it. For
-  `claude-code`, DeepSeek's Anthropic-compatible API works as the account
+  `claude-code`, DeepSeek's own Anthropic-compatible API (not the LiteLLM
+  proxy) works as the account
   (secrets `ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic` and
   `ANTHROPIC_API_KEY=$DEEPSEEK_API_KEY`), and as root Claude Code also needs
   `IS_SANDBOX=1` or the session refuses the `bypassPermissions` mode the
