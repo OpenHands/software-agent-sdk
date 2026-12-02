@@ -50,6 +50,7 @@ def _run_proxy(monkeypatch, tmp_path, fake_code_server_root, port) -> subprocess
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
+    assert process.stdin is not None
     config = json.dumps(
         {
             "root": str(fake_code_server_root),
@@ -109,9 +110,7 @@ def test_seeds_default_when_no_settings_file(
     try:
         settings_path = _settings_path(tmp_path, port)
         _wait_for(settings_path)
-        assert json.loads(settings_path.read_text()) == {
-            "chat.disableAIFeatures": True
-        }
+        assert json.loads(settings_path.read_text()) == {"chat.disableAIFeatures": True}
     finally:
         _stop_proxy(process)
 
@@ -127,9 +126,11 @@ def test_merges_into_existing_settings_without_the_key(
     process = _run_proxy(monkeypatch, tmp_path, fake_code_server_root, port)
     try:
         _wait_until(
-            lambda: settings_path.exists()
-            and json.loads(settings_path.read_text()).get("chat.disableAIFeatures")
-            is True
+            lambda: (
+                settings_path.exists()
+                and json.loads(settings_path.read_text()).get("chat.disableAIFeatures")
+                is True
+            )
         )
         assert json.loads(settings_path.read_text()) == {
             "editor.formatOnSave": True,
