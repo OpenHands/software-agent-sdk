@@ -1,3 +1,3 @@
-openhands-sdk==1.62.0
-openhands-tools==1.62.0
-openhands-workspace==1.62.0
+openhands-sdk==1.64.1
+openhands-tools==1.64.1
+openhands-workspace==1.64.1

@@ -97,9 +97,9 @@ runner also needs the Aily CLI authenticated for `aily claude` for Full-developm
 proposal and code reviews and for Backfix. A shared runner must be registered at
 organization level or otherwise be available to every caller repository.
 
-The default model settings are `openai/us.openai.gpt-6-astra`,
+The default model settings are `openai/us.openai.gpt-6-luna`,
 `https://litellm.shared.aily-app.com`, and
-`ghcr.io/openhands/agent-server:latest-python`. Set repository or organization
+`ghcr.io/openhands/agent-server:1.64.1-python`. Set repository or organization
 Actions variables `OPENHANDS_LLM_MODEL`, `OPENHANDS_LLM_BASE_URL`, and
 `OPENHANDS_AGENT_SERVER_IMAGE` to override them. Rotate any provider key that
 has previously appeared in a terminal log or chat before saving it as a secret.
@@ -117,3 +117,28 @@ installation for each repo or move the repos into an organization. A project can
 keep a repo-specific runner label in its caller workflow if needed.
 
 This is a personal harness, not a change to the upstream OpenHands SDK API.
+
+## OpenHands Automation adapter
+
+`automation_adapter.py` maps GitHub events received by OpenHands Automation to
+this same shared runner. It handles the separate `agent:automation-full-development`
+label for proposal generation and the owner's `/openhands approve` comment for
+implementation. The Automation trigger should filter to approved repositories
+and the repository owner. The adapter reads the event from
+`AUTOMATION_EVENT_PAYLOAD`, uses the host's authenticated `gh` and `aily`
+commands for publication and Claude review, then runs the OpenHands agent in the
+runner's isolated Docker workspace. Configure the Agent Server local runtime
+for this trusted orchestration entrypoint; the GitHub Actions self-hosted
+runner is not part of this path. Because Automation normalizes GitHub events and
+omits fields such as the issue body, the adapter fetches the complete issue from
+GitHub before invoking the shared workflow. Proposal lookup accepts comments
+from the GitHub Actions bot or the authenticated publishing account so the
+owner's approval can retrieve the saved proposal in either runtime. Claude can
+request up to two bounded proposal revisions; unresolved findings stop the
+workflow without publishing a proposal.
+
+The model defaults to Luna (`openai/us.openai.gpt-6-luna`) with medium reasoning
+for this adapter. The Aily API key comes from `LLM_API_KEY` and is removed
+before the agent workspace starts. GitHub credentials are obtained from the
+local `gh` login, kept by the orchestration process, and removed before agent
+execution.
