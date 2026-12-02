@@ -340,7 +340,7 @@ def test_multiconversation_ranking_and_limit(index, conv_root):
 
 
 def test_snippet_marks_matched_words(conv_root):
-    """The snippet wraps matched words in sentinel markers so the UI can emphasize them."""
+    """The snippet wraps matched words in sentinel markers for UI emphasis."""
     idx = SearchIndex(conv_root.parent / "s.db")
     backfill(idx, conv_root)
     hits = idx.search("alarms")
