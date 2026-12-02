@@ -330,6 +330,7 @@ class LocalConversation(BaseConversation):
         mcp_startup_budget: float | None = None,
         _parent_llm_call_context: LLMCallContext | None = None,
         _mcp_config_from_parent: bool = False,
+        _snapshot_allow_audited_tools: bool = False,
         **_: object,
     ):
         """Initialize the conversation.
@@ -612,6 +613,9 @@ class LocalConversation(BaseConversation):
         # Compose the base callback chain (visualizer -> default -> user callbacks)
         base_callback = BaseConversation.compose_callbacks(composed_list)
         self._base_callback = base_callback  # Store for _ensure_plugins_loaded
+        self._snapshot_allow_audited_tools = (
+            _snapshot_allow_audited_tools and visualizer is None and file_store is None
+        )
 
         # Defer all hook setup to _ensure_plugins_loaded() for consistency
         # This runs on first run()/send_message() call and handles both

@@ -95,6 +95,13 @@ class ResponseDispatchMixin:
     if TYPE_CHECKING:
         critic: CriticBase | None
 
+        def _can_dispatch_before_turn_snapshot(
+            self,
+            conversation: LocalConversation,
+            message: Message,
+            on_event: ConversationCallbackType,
+        ) -> bool: ...
+
         def _get_action_event(
             self,
             tool_call: MessageToolCall,
@@ -123,6 +130,8 @@ class ResponseDispatchMixin:
             conversation: LocalConversation,
             action_events: list[ActionEvent],
             on_event: ConversationCallbackType,
+            *,
+            before_snapshot: bool = False,
         ) -> None: ...
 
         def _requires_user_confirmation(
@@ -162,7 +171,11 @@ class ResponseDispatchMixin:
         stream: StreamContext | None = None,
     ) -> None:
         """Handle LLM response containing tool calls."""
-        conversation._wait_for_turn_snapshot()
+        before_snapshot = self._can_dispatch_before_turn_snapshot(
+            conversation, message, on_event
+        )
+        if not before_snapshot:
+            conversation._wait_for_turn_snapshot()
         if not all(isinstance(c, TextContent) for c in message.content):
             logger.warning(
                 "LLM returned tool calls but message content is not all "
@@ -217,7 +230,11 @@ class ResponseDispatchMixin:
         tool call runs in its own thread and multiple calls are scheduled
         concurrently via :func:`asyncio.gather`.
         """
-        await conversation._await_turn_snapshot()
+        before_snapshot = self._can_dispatch_before_turn_snapshot(
+            conversation, message, on_event
+        )
+        if not before_snapshot:
+            await conversation._await_turn_snapshot()
         if not all(isinstance(c, TextContent) for c in message.content):
             logger.warning(
                 "LLM returned tool calls but message content is not all "
@@ -255,7 +272,9 @@ class ResponseDispatchMixin:
             return
 
         if action_events:
-            await self._aexecute_actions(conversation, action_events, on_event)
+            await self._aexecute_actions(
+                conversation, action_events, on_event, before_snapshot=before_snapshot
+            )
 
         self._maybe_emit_vllm_tokens(llm_response, on_event)
 

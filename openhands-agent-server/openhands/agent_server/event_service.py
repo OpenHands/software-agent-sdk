@@ -1545,6 +1545,8 @@ class EventService:
             observability_parent_span_context=self.stored.observability_parent_span_context,
             mcp_tool_provider=self.mcp_tool_provider,
             mcp_startup_budget=MCP_STARTUP_BUDGET_SECONDS,
+            # The callback pipeline publishes events and persists excluded server state.
+            _snapshot_allow_audited_tools=True,
         )
 
         conversation.set_confirmation_policy(self.stored.confirmation_policy)
