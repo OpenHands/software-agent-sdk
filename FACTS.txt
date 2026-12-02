@@ -1,0 +1,3 @@
+1. The project is named OpenHands Software Agent SDK.
+2. Its uv-managed Python workspace contains four packages: openhands-sdk, openhands-tools, openhands-workspace, and openhands-agent-server.
+3. The project is distributed under the MIT License.
