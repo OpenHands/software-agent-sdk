@@ -15,6 +15,7 @@ class TurnSnapshotReceipt(TypedDict, total=False, extra_items=StrictInt):
     capture_id: str
     status: str
     reason: str
+    gate_ms: StrictInt
     error: str
     trigger: str
     unchanged: bool

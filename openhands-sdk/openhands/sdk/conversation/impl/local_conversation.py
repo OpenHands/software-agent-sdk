@@ -2792,6 +2792,7 @@ class LocalConversation(BaseConversation):
                             "capture_id": result["capture_id"],
                             "status": result["status"],
                             "reason": result["reason"],
+                            "gate_ms": snapshotter.gate_ms,
                         },
                     ),
                 )

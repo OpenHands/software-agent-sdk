@@ -172,7 +172,8 @@ class TurnCapture:
             else:
                 status, reason = "skipped", "mutation gate expired"
         elif not self.gated and status == "pending":
-            status, reason = "partial", "background capture of live workspace"
+            status = "partial"
+            reason = reason or "background capture of live workspace"
         self._record(status, reason)
 
     def _exchange(self, socket_path: str, conversation_id: str) -> CaptureResult:
@@ -219,7 +220,7 @@ class TurnSnapshotter:
         socket_path: str,
         timeout: float = MAX_CAPTURE_SECONDS,
         *,
-        gated: bool = False,
+        gated: bool = True,
     ) -> None:
         self.socket_path = socket_path
         self.timeout = min(timeout, MAX_CAPTURE_SECONDS)
@@ -229,6 +230,10 @@ class TurnSnapshotter:
         with contextlib.suppress(Exception):
             _ensure_metadata_writer()
 
+    @property
+    def gate_ms(self) -> int:
+        return MAX_GATE_MS if self.gated else 0
+
     @classmethod
     def from_env(cls) -> "TurnSnapshotter | None":
         path = os.environ.get(SOCKET_ENV)
@@ -236,7 +241,7 @@ class TurnSnapshotter:
             return None
         try:
             timeout = float(os.environ.get(TIMEOUT_ENV, str(MAX_CAPTURE_SECONDS)))
-            gate_ms = int(os.environ.get(GATE_MS_ENV, "0"))
+            gate_ms = int(os.environ.get(GATE_MS_ENV, str(MAX_GATE_MS)))
             if (
                 not math.isfinite(timeout)
                 or timeout <= 0

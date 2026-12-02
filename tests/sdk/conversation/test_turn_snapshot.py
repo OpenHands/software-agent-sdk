@@ -6,7 +6,7 @@ import socket
 import tempfile
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import ClassVar
 from unittest.mock import MagicMock
@@ -88,6 +88,8 @@ class FakeDaemon:
         self.release = threading.Event()
         self.release.set()
         self.mode = "pending"
+        self.reason = ""
+        self.before_ack: Callable[[], None] | None = None
         self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.server.bind(self.path)
         self.server.listen()
@@ -106,6 +108,8 @@ class FakeDaemon:
                 request = json.loads(line)
                 self.requests.append(request)
                 self.release.wait(5)
+                if self.before_ack is not None:
+                    self.before_ack()
                 TIMELINE.append("ack")
                 with contextlib.suppress(OSError):
                     if self.mode == "malformed":
@@ -116,6 +120,7 @@ class FakeDaemon:
                                 {
                                     "status": self.mode,
                                     "capture_id": request["capture_id"],
+                                    "reason": self.reason,
                                 }
                             ).encode()
                             + b"\n"
@@ -205,10 +210,9 @@ def _user_events(events):
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
-def test_gated_capture_at_pickup_before_actions(tmp_path, daemon, mode, monkeypatch):
+def test_default_capture_gate_at_pickup_before_actions(tmp_path, daemon, mode):
     from openhands.sdk.hooks import HookConfig, HookEventType
 
-    monkeypatch.setenv(GATE_MS_ENV, "50")
     hooks = HookConfig.model_validate(
         {"PreToolUse": [{"hooks": [{"command": "true"}]}]}
     )
@@ -242,6 +246,7 @@ def test_gated_capture_at_pickup_before_actions(tmp_path, daemon, mode, monkeypa
         assert event.message_ids == message_ids
         assert event.parent_id == message_ids[-1]
         assert event.capture.get("status") == "pending"
+        assert event.capture.get("gate_ms") == 50
         assert (
             event.capture_id is not None
             and UUID(hex=event.capture_id).hex == event.capture_id
@@ -268,8 +273,9 @@ def test_gated_capture_at_pickup_before_actions(tmp_path, daemon, mode, monkeypa
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
 def test_background_capture_survives_tools_and_overlapping_pickup(
-    tmp_path, daemon, mode
+    tmp_path, daemon, mode, monkeypatch
 ):
+    monkeypatch.setenv(GATE_MS_ENV, "0")
     daemon.release.clear()
     conversation = _conversation(
         tmp_path,
@@ -293,6 +299,7 @@ def test_background_capture_survives_tools_and_overlapping_pickup(
         skipped = _snapshots(conversation)[0]
         assert skipped.capture.get("status") == "skipped"
         assert skipped.capture.get("reason") == "capture already in flight"
+        assert skipped.capture.get("gate_ms") == 0
         assert len(daemon.requests) == 1
         assert TIMELINE.count("tool") == 2
         assert "ack" not in TIMELINE
@@ -303,9 +310,47 @@ def test_background_capture_survives_tools_and_overlapping_pickup(
         ids = [m.id for m in _user_events(conversation.state.events)]
         assert first.message_ids == ids[:2]
         assert first.capture.get("status") == "partial"
+        assert first.capture.get("gate_ms") == 0
         assert first.capture_id == daemon.requests[0]["capture_id"]
         assert second.message_ids == ids[2:]
         assert second.capture_id != first.capture_id
+    finally:
+        conversation.close()
+
+
+@pytest.mark.parametrize("original", ["A", "C"])
+def test_late_background_ack_cannot_certify_pre_tool_file(
+    tmp_path, daemon, monkeypatch, original
+):
+    monkeypatch.setenv(GATE_MS_ENV, "0")
+    daemon.release.clear()
+    marker = tmp_path / "workspace" / "marker"
+    marker.parent.mkdir()
+    marker.write_text(original)
+    sampled = []
+    daemon.before_ack = lambda: sampled.append(marker.read_text())
+    execute = RecordExecutor.__call__
+
+    def mutate(executor, action, conversation=None):
+        marker.write_text("B")
+        return execute(executor, action, conversation)
+
+    monkeypatch.setattr(RecordExecutor, "__call__", mutate)
+    conversation = _conversation(tmp_path, _tool_call(), _reply("done"))
+    try:
+        conversation.send_message("run tool")
+        conversation.run()
+        assert marker.read_text() == "B"
+        assert not sampled
+        daemon.release.set()
+        _wait_until(lambda: bool(_snapshots(conversation)))
+        assert sampled == ["B"]
+        assert _snapshots(conversation)[0].capture == {
+            "capture_id": daemon.requests[0]["capture_id"],
+            "status": "partial",
+            "reason": "background capture of live workspace",
+            "gate_ms": 0,
+        }
     finally:
         conversation.close()
 
@@ -420,8 +465,11 @@ def test_egress_does_not_report_abandoned_messages(tmp_path, daemon):
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
-async def test_acp_captures_only_the_prompt_sent(tmp_path, daemon, mode):
+async def test_acp_captures_only_the_prompt_sent(tmp_path, daemon, mode, monkeypatch):
+    monkeypatch.setenv(GATE_MS_ENV, "0")
     daemon.release.clear()
+    daemon.mode = "partial"
+    daemon.reason = "walk_omissions"
     agent = ACPAgent(acp_command=["echo", "test"])
     conversation = LocalConversation(
         agent=agent, workspace=tmp_path, visualizer=None, delete_on_close=False
@@ -458,6 +506,8 @@ async def test_acp_captures_only_the_prompt_sent(tmp_path, daemon, mode):
         event = _snapshots(conversation)[0]
         assert event.message_ids == [expected.id]
         assert event.capture.get("status") == "partial"
+        assert event.capture.get("reason") == "walk_omissions"
+        assert event.capture.get("gate_ms") == 0
         assert len(daemon.requests) == 1
     finally:
         conversation.close()
@@ -510,7 +560,7 @@ def test_bad_reply_settles_and_trips_shared_cooldown(daemon, status):
 def test_deadline_is_absolute_and_late_reply_is_ignored(daemon):
     daemon.release.clear()
     results = []
-    snap = TurnSnapshotter(daemon.path, timeout=0.07)
+    snap = TurnSnapshotter(daemon.path, timeout=0.07, gated=False)
     capture = snap.start(str(uuid4()), results.append)
     assert capture is not None
     _wait_until(lambda: bool(daemon.requests))
@@ -581,7 +631,8 @@ def test_bad_timeout_disables_snapshot_opt_in(daemon, monkeypatch, invalid):
     assert TurnSnapshotter.from_env() is None
 
 
-def test_close_cancels_pending_background_capture(tmp_path, daemon):
+def test_close_cancels_pending_background_capture(tmp_path, daemon, monkeypatch):
+    monkeypatch.setenv(GATE_MS_ENV, "0")
     daemon.release.clear()
     conversation = _conversation(
         tmp_path, _tool_call(), _reply("done"), delete_on_close=False
@@ -602,12 +653,20 @@ def test_close_cancels_pending_background_capture(tmp_path, daemon):
 
 
 @pytest.mark.parametrize(
-    ("value", "expected"), [("0", False), ("50", True), ("10", None), ("bad", None)]
+    ("value", "expected"),
+    [(None, 50), ("0", 0), ("50", 50), ("10", None), ("bad", None)],
 )
 def test_capture_gate_mode(daemon, monkeypatch, value, expected):
-    monkeypatch.setenv(GATE_MS_ENV, value)
+    if value is not None:
+        monkeypatch.setenv(GATE_MS_ENV, value)
     snapshotter = TurnSnapshotter.from_env()
-    assert (snapshotter.gated if snapshotter is not None else None) is expected
+    assert (snapshotter.gate_ms if snapshotter is not None else None) == expected
+
+
+def test_capture_gate_config_does_not_enable_snapshot_without_socket(monkeypatch):
+    monkeypatch.delenv(SOCKET_ENV, raising=False)
+    monkeypatch.setenv(GATE_MS_ENV, "0")
+    assert TurnSnapshotter.from_env() is None
 
 
 @pytest.mark.parametrize(
