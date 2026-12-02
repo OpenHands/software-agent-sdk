@@ -13,7 +13,8 @@ app        ``apps/catalog.json``
 automation ``automations/catalog/*/manifest.json``
 ========== ==============================================================
 
-:func:`load_catalog` fetches one registration and returns its entries. A bad
+:func:`load_catalog` fetches one registration and returns its entries;
+:func:`read_catalog` reads a folder already on disk, without fetching. A bad
 entry, or a whole kind that cannot be read, is reported in ``errors`` and the
 rest of the catalog is still returned; a source that cannot be fetched gives a
 catalog with no entries and one error.
@@ -168,7 +169,21 @@ def load_catalog(
             marketplace=registration.name,
             errors=[CatalogError(marketplace=registration.name, message=message)],
         )
+    return read_catalog(registration, root, resolved_ref)
 
+
+def read_catalog(
+    registration: MarketplaceRegistration,
+    root: Path,
+    resolved_ref: str | None = None,
+) -> MarketplaceCatalog:
+    """List every entry of a marketplace that is already on disk at ``root``.
+
+    With ``resolved_ref``, ``root`` is a checkout of the registration's Git
+    source and entries install from that source. Without it, entries install
+    from ``root`` itself, so any folder with this layout can be read, such as a
+    catalog generated from another backend. Never raises for content problems.
+    """
     reader = _CatalogReader(registration, root, resolved_ref)
     reader.read_manifest_entries()
     reader.read_integrations()

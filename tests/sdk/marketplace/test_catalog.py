@@ -12,6 +12,7 @@ from openhands.sdk.marketplace.catalog import (
     CatalogInstallSource,
     MarketplaceCatalog,
     load_catalog,
+    read_catalog,
 )
 from openhands.sdk.plugin import PluginFetchError
 
@@ -503,3 +504,21 @@ def test_unreachable_source_is_one_error_without_credentials(error) -> None:
     (only,) = catalog.errors
     assert (only.marketplace, only.kind, only.entry) == ("private", None, None)
     assert "s3cret" not in only.message
+
+
+def test_a_folder_on_disk_is_read_without_fetching(tmp_path: Path) -> None:
+    root = tmp_path / "generated"
+    _manifest(root, skills=[{"name": "x", "source": "./skills/x"}])
+    _skill(root / "skills" / "x", "x")
+    _write(root / "integrations" / "catalog" / "y.json", {"id": "y"})
+    registration = MarketplaceRegistration(name="m", source="internal-api:acme")
+
+    with patch(FETCH, side_effect=AssertionError("must not fetch")):
+        catalog = read_catalog(registration, root)
+
+    assert catalog.errors == []
+    assert catalog.resolved_ref is None
+    assert sorted(_by_id(catalog)) == ["mcp:y@m", "skill:x@m"]
+    assert _by_id(catalog)["skill:x@m"].install_source == CatalogInstallSource(
+        source=str((root / "skills" / "x").resolve())
+    )
