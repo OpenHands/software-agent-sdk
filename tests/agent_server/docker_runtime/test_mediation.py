@@ -248,8 +248,9 @@ async def test_the_host_resolves_a_profile_and_the_container_finalizes_it(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("preference", [None, False])
 async def test_the_host_forwards_its_memory_preference_and_no_llm_override(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, preference
 ):
     runtime_config = config(tmp_path, monkeypatch)
     stores = ServerStores.from_config(runtime_config)
@@ -262,7 +263,9 @@ async def test_the_host_forwards_its_memory_preference_and_no_llm_override(
     )
     stores.llm_profiles.save("fast", LLM(model="fast-model"))
     stores.llm_profiles.save("slow", LLM(model="slow-model"))
-    profile = OpenHandsAgentProfile(name="p", llm_profile_ref="slow")
+    profile = OpenHandsAgentProfile(
+        name="p", llm_profile_ref="slow", load_memory=preference
+    )
     stores.agent_profiles.save(profile)
     monkeypatch.setattr(
         "openhands.agent_server.launch.discover_profile_skills", lambda: []
@@ -280,7 +283,9 @@ async def test_the_host_forwards_its_memory_preference_and_no_llm_override(
 
     assert launched is not None and launched.llm_profile_ref == "fast"
     assert "llm_profile_ref" not in payload["agent_launch_additions"]
-    assert payload["agent_settings"]["agent_context"]["load_memory"] is True
+    assert payload["agent_settings"]["agent_context"]["load_memory"] is (
+        preference is not False
+    )
     received = StartConversationRequest.model_validate(payload)
     source = launch_source(received, _no_stores, identity.cipher)
     agent = finalize(
@@ -289,7 +294,7 @@ async def test_the_host_forwards_its_memory_preference_and_no_llm_override(
     assert isinstance(agent, Agent)
     assert agent.llm.model == "fast-model"
     assert agent.agent_context is not None
-    assert agent.agent_context.load_memory is True
+    assert agent.agent_context.load_memory is (preference is not False)
     assert [skill.name for skill in agent.agent_context.skills] == ["deployment"]
 
 

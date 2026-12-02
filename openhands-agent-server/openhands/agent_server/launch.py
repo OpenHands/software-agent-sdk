@@ -257,6 +257,8 @@ def forward_to_runtime(
     )
     if source is None:
         return payload
+    if isinstance(source, ResolvedLaunch):
+        load_memory = source.effective_load_memory(load_memory)
     model = source.settings if isinstance(source, ResolvedLaunch) else source
     field = "agent_settings" if isinstance(source, ResolvedLaunch) else "agent"
     payload[field] = model.model_copy(
