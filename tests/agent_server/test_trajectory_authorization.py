@@ -1,6 +1,6 @@
 import json
 import sys
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -58,6 +58,8 @@ def enrolled_archive(tmp_path):
             "input_sha256": checksum,
             "run_requested": True,
         }
+        if kind == "launch":
+            request["launch_ref"] = ingress_id.hex
         receipts.extend(
             [
                 {**request, "phase": "requested"},
@@ -128,11 +130,79 @@ def test_comparison_binds_accepted_ingress_and_decoded_archive(
 
 
 @pytest.mark.parametrize(
+    ("field", "requested", "accepted"),
+    [
+        ("author", "human", "system"),
+        ("channel", "web", "api"),
+        ("launch_ref", uuid4().hex, uuid4().hex),
+        ("capture_id", uuid4().hex, uuid4().hex),
+    ],
+)
+def test_comparison_rejects_changed_ingress_attribution(
+    field, requested, accepted, enrolled_archive
+):
+    store, ref, admission, receipts, _, _ = enrolled_archive
+    phase = {
+        row["phase"]: row
+        for row in receipts
+        if row.get("kind") == ("input" if field == "capture_id" else "launch")
+    }
+    phase["requested"][field] = requested
+    phase["accepted"][field] = accepted
+    report = compare_verified_archive(
+        store,
+        ref,
+        admission.model_dump_json().encode(),
+        ingress_receipt_bytes=encode(receipts),
+    )
+    ingress_ref = UUID(phase["requested"]["ingress_ref"]).hex
+    assert f"conflicting_ingress:{ingress_ref}" in report["ingress_gaps"]
+    assert report["delivery_authorization"] is None
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_comparison_normalizes_uuid_aliases_for_duplicate_phase(
+    changed, enrolled_archive
+):
+    store, ref, admission, receipts, _, _ = enrolled_archive
+    accepted = next(
+        row
+        for row in receipts
+        if row["phase"] == "accepted" and row.get("kind") == "launch"
+    )
+    alias = {
+        **accepted,
+        "conversation_id": str(UUID(accepted["conversation_id"])),
+        "ingress_ref": UUID(accepted["ingress_ref"]).hex,
+        "event_id": str(UUID(accepted["event_id"])),
+        "launch_ref": str(UUID(accepted["launch_ref"])),
+    }
+    if changed:
+        alias["author"] = "system"
+    receipts.append(alias)
+    receipt_bytes = encode(receipts)
+    report = compare_verified_archive(
+        store,
+        ref,
+        admission.model_dump_json().encode(),
+        ingress_receipt_bytes=receipt_bytes,
+    )
+    authorization = report["delivery_authorization"]
+    if changed:
+        assert f"conflicting_ingress:{alias['ingress_ref']}" in report["ingress_gaps"]
+        assert authorization is None
+    else:
+        assert not report["ingress_gaps"]
+        assert authorization["ingress_receipts_sha256"] == digest(receipt_bytes)
+
+
+@pytest.mark.parametrize(
     ("failure", "field"),
     [
         ("pending", "ingress_gaps"),
         ("unconfirmed_run", "ingress_gaps"),
         ("unconfirmed_direct_run", "ingress_gaps"),
+        ("unconfirmed_sparse_run", "ingress_gaps"),
         ("unconfirmed_launch", "ingress_gaps"),
         ("wrong_event", "conflicting_input_events"),
         ("unknown_watermark", "shadow_gaps"),
@@ -152,7 +222,11 @@ def test_comparison_withholds_authorization(failure, field, enrolled_archive):
                 "run_requested": False,
             }
         )
-    elif failure in {"unconfirmed_run", "unconfirmed_direct_run"}:
+    elif failure in {
+        "unconfirmed_run",
+        "unconfirmed_direct_run",
+        "unconfirmed_sparse_run",
+    }:
         input_ref = next(
             row["ingress_ref"] for row in receipts if row.get("kind") == "input"
         )
@@ -164,6 +238,12 @@ def test_comparison_withholds_authorization(failure, field, enrolled_archive):
             for row in receipts
             if row["ingress_ref"] != input_ref or row["phase"] not in missing
         ]
+        if failure == "unconfirmed_sparse_run":
+            next(
+                row
+                for row in receipts
+                if row["ingress_ref"] == input_ref and row["phase"] == "accepted"
+            ).pop("run_requested")
     elif failure == "unconfirmed_launch":
         launch_ref = next(
             row["ingress_ref"] for row in receipts if row.get("kind") == "launch"
