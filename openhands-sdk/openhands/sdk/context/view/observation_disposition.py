@@ -24,7 +24,9 @@ def get_observation_dispositions(
     events: Iterable[Event],
 ) -> tuple[ObservationDisposition, ...]:
     """Select the first observation-like outcome per tool call in input order."""
-    outcomes: dict[EventID | tuple[ToolCallID], list[ObservationBaseEvent]] = {}
+    outcomes: dict[
+        EventID | tuple[ToolCallID, EventID | None], list[ObservationBaseEvent]
+    ] = {}
     actions: dict[EventID, ToolCallID] = {}
     latest: dict[ToolCallID, EventID] = {}
     for event in events:
@@ -44,7 +46,11 @@ def get_observation_dispositions(
                 action_id = event.action_id
             case _:
                 continue
-        key = action_id if action_id is not None else (event.tool_call_id,)
+        key = (
+            action_id
+            if action_id is not None and action_id in actions
+            else (event.tool_call_id, action_id)
+        )
         outcomes.setdefault(key, []).append(event)
 
     return tuple(
