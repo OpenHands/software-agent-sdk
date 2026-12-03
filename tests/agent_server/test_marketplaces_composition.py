@@ -100,9 +100,9 @@ def test_invalid_entries_are_skipped_in_every_scope(invalid, scope) -> None:
         ([_reg("a"), _reg("b")], [], []),
         ([_reg("a"), _reg("a"), _reg("a")], [], ["a"]),
         ([_reg("a"), _reg("b"), _reg("a")], ["b"], ["b", "a"]),
-        ([_reg(" a ")], ["a"], ["a"]),
-        ([_reg("a")], ["  a  "], ["a"]),
-        ([{"name": ""}, {"name": "  "}, {}], [""], []),
+        # Names are compared exactly, as compose_marketplaces keys them.
+        ([_reg(" a ")], ["a"], []),
+        ([{"name": ""}, {}], [""], []),
         ([MarketplaceRegistration(name="x", source="s")], ["x"], ["x"]),
         (None, ["x"], []),
     ],

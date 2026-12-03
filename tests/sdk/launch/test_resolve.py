@@ -80,6 +80,18 @@ def test_registered_marketplaces_reach_an_openhands_profile_context():
     assert without.agent_context.registered_marketplaces == []
 
 
+def test_sandbox_grouping_strategy_does_not_change_the_resolved_settings():
+    plain = _profile(name="plain")
+    grouped = _profile(name="plain", sandbox_grouping_strategy="GROUP_BY_NEWEST")
+
+    def dump(profile: OpenHandsAgentProfile) -> dict:
+        settings = resolve(profile, fakes.stores()).settings.model_dump(mode="json")
+        settings["agent_context"].pop("current_datetime")
+        return settings
+
+    assert dump(grouped) == dump(plain)
+
+
 def test_an_unknown_profile_id_is_not_found():
     with pytest.raises(ProfileNotFound):
         resolve(uuid4(), fakes.stores())

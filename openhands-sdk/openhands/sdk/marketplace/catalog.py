@@ -5,8 +5,9 @@ Skills and plugins come from the repository's ``.plugin/marketplace.json``:
 ========== ==============================================================
 skill      manifest entries that are plain skill folders, or ``<name>/SKILL.md``
            folders when the repository has no manifest
-plugin     manifest entries under ``./plugins/``, or whose folder carries a
-           plugin manifest, hooks or MCP servers
+plugin     manifest plugin entries under ``./plugins/``, whose folder carries
+           hooks or MCP servers, or that live in another repository outside
+           its ``skills/`` folder
 ========== ==============================================================
 
 Any other kind is read by a :class:`CatalogKindReader` the caller passes in. It

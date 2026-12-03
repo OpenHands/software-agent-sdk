@@ -215,14 +215,16 @@ def test_apps_run_code_and_only_true_beta_is_a_tag(tmp_path: Path) -> None:
     _write(
         root / "apps" / "catalog.json",
         [
-            {"id": "a", "source": "./apps/a", "beta": "yes"},
-            {"id": "b", "source": "./apps/b"},
+            {"id": "a", "source": "./apps/a", "beta": True},
+            {"id": "b", "source": "./apps/b", "beta": "yes"},
+            {"id": "c", "source": "./apps/c"},
         ],
     )
 
     entries = _by_id(_read(root))
 
     assert [(e.tags, e.runs_code) for e in entries.values()] == [
+        (["beta"], True),
         ([], True),
         ([], True),
     ]

@@ -336,7 +336,7 @@ def test_declared_resources_keyed_on_skill_name(skill_name: str):
 def _make_agent(skills: list[Skill]) -> Agent:
     llm = LLM(
         usage_id="agent",
-        model="anthropic/claude-sonnet-4-5-20250929",
+        model="anthropic/claude-sonnet-5-5",
         api_key=SecretStr("x"),
     )
     return Agent(llm=llm, tools=[], agent_context=AgentContext(skills=skills))
