@@ -427,6 +427,54 @@ def test_list_cannot_run_between_the_swap_renames(
     assert [(i.name, i.enabled) for i in listed[0]] == [("magic-test", False)]
 
 
+def test_load_between_the_swap_renames_does_not_load_a_disabled_extension(
+    manager: InstallationManager[MockExtension],
+    source_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """load_installed() takes no lock, so it can read the metadata while the
+    folder is between the swap renames and scan after it is back. It must not
+    load the extension as a newly found (enabled) one."""
+    install_path = _install_disabled_with_new_version(manager, source_dir)
+    about_to_scan, swapped = threading.Event(), threading.Event()
+    original_discover = InstallationMetadata.discover_untracked
+
+    def discover(self, *args, **kwargs):
+        if threading.current_thread().name == "load":
+            about_to_scan.set()
+            assert swapped.wait(5)
+        return original_discover(self, *args, **kwargs)
+
+    monkeypatch.setattr(InstallationMetadata, "discover_untracked", discover)
+    real_replace = os.replace
+    loads: list[threading.Thread] = []
+    loaded: list[list[str]] = []
+
+    def replace(src, dst) -> None:
+        real_replace(src, dst)
+        if Path(src) == install_path and not loads:
+            thread = threading.Thread(
+                target=lambda: loaded.append(
+                    [e.name for e in manager.load_installed()]
+                ),
+                name="load",
+                daemon=True,
+            )
+            loads.append(thread)
+            thread.start()
+            assert about_to_scan.wait(5)
+        elif Path(dst) == install_path:
+            swapped.set()
+
+    monkeypatch.setattr(manager_module.os, "replace", replace)
+
+    manager.update("magic-test")
+
+    assert len(loads) == 1, "update() did not move the installed directory aside"
+    loads[0].join(10)
+    assert loaded == [[]]
+
+
 @pytest.mark.parametrize(
     "failing_renames",
     [{1}, {2}, {2, 3}],

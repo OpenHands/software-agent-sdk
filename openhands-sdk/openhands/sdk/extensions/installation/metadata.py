@@ -405,11 +405,16 @@ class InstallationMetadata(BaseModel):
             metadata_path, self.model_dump_json(indent=2), mode=mode, owner=owner
         )
 
-    def validate_tracked(self, installed_dir: Path) -> list[InstallationInfo]:
+    def validate_tracked(
+        self, installed_dir: Path, *, prune_missing: bool = True
+    ) -> list[InstallationInfo]:
         """Validate tracked extensions exist on disk.
 
         Removes entries with invalid names or missing directories from
-        ``self.extensions`` in place.
+        ``self.extensions`` in place. With ``prune_missing=False``, an entry
+        whose directory is missing is kept and returned instead: for a caller
+        that saves nothing and takes no lock, the directory may only be between
+        a swap's two renames.
 
         Returns:
             List of extensions that are still valid.
@@ -428,7 +433,7 @@ class InstallationMetadata(BaseModel):
                 continue
 
             extension_path = installed_dir / name
-            if extension_path.exists():
+            if extension_path.exists() or not prune_missing:
                 valid_extensions.append(info)
             else:
                 logger.warning(

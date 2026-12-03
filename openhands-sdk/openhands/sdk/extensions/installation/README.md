@@ -99,7 +99,10 @@ list call, even if the filesystem was modified externally.
 `load_installed()` applies the same rules in memory only. It takes no lock and
 never writes the file, so loading never waits on an install or toggle in
 progress. A directory copied in by hand is loaded right away, but it is recorded
-in the metadata file only on the next `list_installed()`.
+in the metadata file only on the next `list_installed()`. One rule differs: a
+tracked extension whose directory is missing is skipped, not pruned. Without the
+lock, a load can run between an update's two renames, and a pruned entry would
+come back as a newly found (enabled) extension.
 
 ## Extension naming
 

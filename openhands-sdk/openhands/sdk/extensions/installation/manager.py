@@ -383,8 +383,11 @@ class InstallationManager[T: ExtensionProtocol]:
         """Load all enabled extensions as ``T`` objects.
 
         Reconciles metadata with the disk like ``list_installed()``, but only
-        in memory: it takes no lock and never writes the metadata file. Then
-        loads each enabled extension via the installation interface. Disabled
+        in memory: it takes no lock and never writes the metadata file. A
+        tracked extension whose directory is missing is skipped, not pruned:
+        it may be between an update's two renames, and pruning it would let
+        discovery load it back as a newly found one. Then loads each enabled
+        extension via the installation interface. Disabled
         extensions are skipped, and so is an extension that fails to load, so
         that one broken installation does not hide the others. Strict callers
         receive metadata and load failures instead of a partial result.
@@ -398,7 +401,9 @@ class InstallationManager[T: ExtensionProtocol]:
         metadata = InstallationMetadata.load_from_dir(
             self.installation_dir, strict=strict
         )
-        installed = metadata.validate_tracked(self.installation_dir)
+        installed = metadata.validate_tracked(
+            self.installation_dir, prune_missing=False
+        )
         installed += metadata.discover_untracked(
             self.installation_dir,
             self.installation_interface,
