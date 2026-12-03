@@ -9,7 +9,6 @@ from fastapi import (
     Body,
     Depends,
     Header,
-    HTTPException,
     Query,
     Request,
     Response,
@@ -76,6 +75,7 @@ from openhands.sdk.errors import (
     Conflict,
     Invalid,
     NotFound,
+    PreconditionFailed,
     RateLimited,
     Unavailable,
     Unprocessable,
@@ -385,10 +385,7 @@ async def start_conversation(
             and request.initial_message.sender_conversation_id is not None
         )
     ):
-        raise HTTPException(
-            status.HTTP_412_PRECONDITION_FAILED,
-            "Conversation trajectory ingress is unavailable",
-        )
+        raise PreconditionFailed("Conversation trajectory ingress is unavailable")
     try:
         with use_ingress(reference):
             info, is_new = await conversation_service.start_conversation(request)

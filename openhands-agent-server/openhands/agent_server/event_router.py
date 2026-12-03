@@ -12,10 +12,8 @@ from uuid import UUID
 from fastapi import (
     APIRouter,
     Depends,
-    HTTPException,
     Query,
     Request,
-    status,
 )
 from starlette.responses import JSONResponse
 
@@ -59,6 +57,7 @@ from openhands.sdk.errors import (
     Conflict,
     Invalid,
     NotFound,
+    PreconditionFailed,
     RateLimited,
     Unavailable,
     Unprocessable,
@@ -335,10 +334,7 @@ async def send_message(
             and event_service.trajectory_ingress_enabled is True
         )
         if forwarded is not None and (forwarded_ref is None or not ingress_enabled):
-            raise HTTPException(
-                status.HTTP_412_PRECONDITION_FAILED,
-                "Conversation trajectory ingress is unavailable",
-            )
+            raise PreconditionFailed("Conversation trajectory ingress is unavailable")
         if not ingress_enabled:
             await event_service.send_message(message, request.run, sender=sender)
             return Success()

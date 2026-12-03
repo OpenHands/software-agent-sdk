@@ -182,6 +182,37 @@ def test_failed_checkpoint_does_not_echo_and_socket_retry_preserves_input(
         ]
 
 
+@pytest.mark.parametrize("route", ["create", "events"])
+def test_invalid_forwarded_reference_returns_412_before_saving(pilot, route, tmp_path):
+    client, receiver, service = pilot
+    headers = {"X-OpenHands-Trajectory-Ingress": "invalid-reference"}
+    identifier = uuid4()
+    message = user_message(identifier, run=False)
+    if route == "create":
+        path = "/api/conversations"
+        request = {
+            "conversation_id": str(identifier),
+            "agent": Agent(llm=LLM(model="gpt-4o")).model_dump(mode="json"),
+            "workspace": LocalWorkspace(working_dir=str(tmp_path)).model_dump(),
+            "initial_message": message,
+            "autotitle": False,
+        }
+    else:
+        path = f"/api/conversations/{service.stored.id}/events"
+        request = message
+
+    response = client.post(path, json=request, headers=headers)
+    assert response.status_code == 412
+    assert response.json()["detail"] == "Conversation trajectory ingress is unavailable"
+    assert not receiver.receipts
+    assert not receiver.admissions
+    if route == "create":
+        assert client.get(f"/api/conversations/{identifier}").status_code == 404
+    else:
+        state = client.portal.call(service.get_state)
+        assert not any(isinstance(event, MessageEvent) for event in state.events)
+
+
 def test_forwarded_retry_after_receipt_failure_saves_and_schedules_once(pilot):
     client, receiver, service = pilot
     reference = uuid4()
