@@ -5,8 +5,10 @@ import json
 import threading
 from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from typing import Any, ClassVar, Literal, Self
+from uuid import UUID, uuid4
 
 import pytest
 from pydantic import PrivateAttr
@@ -16,6 +18,7 @@ from openhands.sdk.agent import parallel_executor
 from openhands.sdk.conversation import LocalConversation
 from openhands.sdk.event import AgentErrorEvent, ObservationEvent
 from openhands.sdk.llm import (
+    LLM,
     LLMCallContext,
     LLMResponse,
     Message,
@@ -23,6 +26,8 @@ from openhands.sdk.llm import (
     TextContent,
 )
 from openhands.sdk.llm.streaming import TokenCallbackType
+from openhands.sdk.observability.trajectory_capture import ShadowCapture
+from openhands.sdk.observability.trajectory_journal import Journal
 from openhands.sdk.testing import TestLLM
 from openhands.sdk.tool import ToolExecutor, register_tool
 from openhands.sdk.tool.tool import DeclaredResources
@@ -122,14 +127,15 @@ def completed_pool_calls(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "workers, order, interrupt, cooperative",
+    "workers, order, interrupt, cooperative, block_capture",
     [
-        (1, ("write", "wait"), False, True),
-        (1, ("write", "wait"), True, True),
-        (2, ("wait", "write"), False, True),
-        (2, ("wait", "write"), True, True),
-        (1, ("wait", "write"), True, True),
-        (2, ("wait", "write"), True, False),
+        (1, ("write", "wait"), False, True, False),
+        (1, ("write", "wait"), True, True, False),
+        (2, ("wait", "write"), False, True, False),
+        (2, ("wait", "write"), True, True, False),
+        (1, ("wait", "write"), True, True, False),
+        (2, ("wait", "write"), True, False, False),
+        (2, ("wait", "write"), True, False, True),
     ],
     ids=[
         "serial-control",
@@ -138,17 +144,44 @@ def completed_pool_calls(monkeypatch):
         "parallel-interrupt-out-of-order",
         "interrupt-before-write",
         "parallel-late-result",
+        "parallel-completed-before-shadow-write",
     ],
 )
 async def test_completed_results_survive_interrupt_and_resume(
     tmp_path,
     completed_pool_calls,
+    monkeypatch,
     workers,
     order,
     interrupt,
     cooperative,
+    block_capture,
 ):
     register_tool(ReceiptTool.name, ReceiptTool)
+    conversation_id = uuid4()
+    capture_write_entered = threading.Event()
+    release_capture = threading.Event()
+    if block_capture:
+        monkeypatch.setenv(
+            "OPENHANDS_TRAJECTORY_SHADOW_SPOOL", str(tmp_path / "shadow")
+        )
+        monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_IDS", str(conversation_id))
+        append = ShadowCapture.append
+        append_result = ShadowCapture.append_tool_result
+
+        def block_write_result(capture, action_id, status, result, **kwargs):
+            if result.tool_call_id == "write" and status == "success":
+                capture_write_entered.set()
+                assert release_capture.wait(5)
+            append_result(capture, action_id, status, result, **kwargs)
+
+        def release_after_snapshot(capture, kind, data, **kwargs):
+            if kind == "tool_batch_interrupted":
+                release_capture.set()
+            append(capture, kind, data, **kwargs)
+
+        monkeypatch.setattr(ShadowCapture, "append_tool_result", block_write_result)
+        monkeypatch.setattr(ShadowCapture, "append", release_after_snapshot)
     receipt = tmp_path / "receipt.txt"
     llm = TestLLM.from_messages(
         [
@@ -174,6 +207,7 @@ async def test_completed_results_survive_interrupt_and_resume(
         ),
         workspace=str(tmp_path),
         persistence_dir=str(tmp_path / "state"),
+        conversation_id=conversation_id,
         visualizer=None,
         delete_on_close=False,
     )
@@ -186,7 +220,9 @@ async def test_completed_results_survive_interrupt_and_resume(
         run = asyncio.create_task(conversation.arun())
         assert await asyncio.to_thread(executor.wait_started.wait, 5)
         write_completed = workers > 1 or order[0] == "write"
-        if workers > 1:
+        if block_capture:
+            assert await asyncio.to_thread(capture_write_entered.wait, 5)
+        elif workers > 1:
             # The second submitted call is the write. Await its real thread
             # future, not a flag set inside the tool before it returns.
             await asyncio.wait_for(asyncio.wrap_future(completed_pool_calls[1]), 5)
@@ -200,6 +236,8 @@ async def test_completed_results_survive_interrupt_and_resume(
         else:
             executor.release.set()
         await asyncio.wait_for(run, 1)
+        if block_capture:
+            await asyncio.wait_for(asyncio.wrap_future(completed_pool_calls[1]), 5)
         if not cooperative:
             assert not executor.wait_finished.is_set()
             executor.release.set()
@@ -239,6 +277,19 @@ async def test_completed_results_survive_interrupt_and_resume(
         else:
             assert isinstance(write_result, AgentErrorEvent)
             assert not receipt.exists()
+        if block_capture:
+            wait_result = next(e for e in results if e.tool_call_id == "wait")
+            with Journal(tmp_path / "shadow", str(conversation_id)).read() as (
+                _,
+                records,
+            ):
+                outcomes = {
+                    record.data["event_id"]: record.data
+                    for record, _ in records
+                    if record.kind == "tool_outcome"
+                }
+            assert outcomes[write_result.id]["status"] == "success"
+            assert outcomes[wait_result.id]["status"] == "cancelled"
         if not interrupt:
             assert [e.tool_call_id for e in results] == list(order)
             assert all(isinstance(e, ObservationEvent) for e in results)
@@ -253,6 +304,7 @@ async def test_completed_results_survive_interrupt_and_resume(
                 TextContent(text="Receipt committed successfully")
             ]
     finally:
+        release_capture.set()
         executor.release.set()
         if run is not None:
             await run
@@ -260,3 +312,63 @@ async def test_completed_results_survive_interrupt_and_resume(
             resumed.close()
         conversation.close()
         ReceiptTool.executors.clear()
+
+
+def test_reused_tool_id_keeps_both_results_after_cold_resume(tmp_path):
+    register_tool(ReceiptTool.name, ReceiptTool)
+    llm = TestLLM.from_messages(
+        [
+            message
+            for operation in ("invalid", "write")
+            for message in (
+                Message(
+                    role="assistant",
+                    content=[],
+                    tool_calls=[
+                        MessageToolCall(
+                            id="reused-id",
+                            name=ReceiptTool.name,
+                            arguments=json.dumps(
+                                {
+                                    "operation": operation,
+                                    "path": str(tmp_path / "receipt"),
+                                }
+                            ),
+                            origin="completion",
+                        )
+                    ],
+                ),
+                Message(role="assistant", content=[TextContent(text="Turn finished.")]),
+            )
+        ]
+    )
+
+    def conversation(llm: LLM, conversation_id: UUID | None = None):
+        return LocalConversation(
+            Agent(llm=llm, tools=[Tool(name=ReceiptTool.name)]),
+            workspace=tmp_path,
+            persistence_dir=tmp_path / "state",
+            conversation_id=conversation_id,
+            visualizer=None,
+            delete_on_close=False,
+        )
+
+    with closing(conversation(llm)) as original:
+        original.send_message("Run the first call.")
+        original.run()
+        original.send_message("Retry the call with valid arguments.")
+        original.run()
+        conversation_id = original.state.id
+
+    resumed_llm = RecordingLLM.from_messages(
+        [Message(role="assistant", content=[TextContent(text="Confirmed.")])]
+    )
+    assert isinstance(resumed_llm, RecordingLLM)
+    with closing(conversation(resumed_llm, conversation_id)) as resumed:
+        resumed.send_message("Describe both outcomes.")
+        resumed.run()
+
+    results = [message for message in resumed_llm.inputs[0] if message.role == "tool"]
+    assert [message.tool_call_id for message in results] == ["reused-id", "reused-id"]
+    assert "Error validating tool" in results[0].model_dump_json()
+    assert results[1].content == [TextContent(text="Receipt committed successfully")]

@@ -30,11 +30,15 @@ def test_disposition_agrees_with_view_without_mutating_events(recovery_first):
         recovery_reason="server_restart",
         classification=ErrorClassification(kind=FailureKind.INTERNAL, retryable=False),
     )
-    observation = create_observation_event(action.tool_call_id)
+    observation = create_observation_event(action.tool_call_id).model_copy(
+        update={"action_id": action.id}
+    )
     first, second = (
         (recovery, observation) if recovery_first else (observation, recovery)
     )
-    third = create_observation_event(action.tool_call_id, "Another late result")
+    third = create_observation_event(
+        action.tool_call_id, "Another late result"
+    ).model_copy(update={"action_id": action.id})
     events: list[Event] = [
         message_event("Run the tool"),
         action,
@@ -61,7 +65,9 @@ def test_disposition_agrees_with_view_without_mutating_events(recovery_first):
 
 def test_disposition_keeps_single_observations_rejections_and_internal_errors():
     actions = [create_action_event(f"response_{i}", f"call_{i}") for i in range(3)]
-    observation = create_observation_event(actions[0].tool_call_id)
+    observation = create_observation_event(actions[0].tool_call_id).model_copy(
+        update={"action_id": actions[0].id}
+    )
     rejection = UserRejectObservation(
         tool_name=actions[1].tool_name,
         tool_call_id=actions[1].tool_call_id,

@@ -14,6 +14,7 @@ import openhands.sdk.security.risk as risk
 from openhands.sdk.agent.base import AgentBase
 from openhands.sdk.agent.critic_mixin import CriticMixin
 from openhands.sdk.agent.parallel_executor import (
+    _TOOL_CANCELLED,
     ParallelToolExecutor,
     _ToolBatchCancelled,
 )
@@ -95,7 +96,10 @@ if TYPE_CHECKING:
     from openhands.sdk.llm.llm import LLMCallContext
     from openhands.sdk.tool import ToolDefinition
 from openhands.sdk.mcp.tool import MCPToolDefinition
-from openhands.sdk.observability.trajectory_capture import active_capture
+from openhands.sdk.observability.trajectory_capture import (
+    active_capture,
+    bind_tool_error,
+)
 from openhands.sdk.tool.builtins import (
     FinishAction,
     FinishTool,
@@ -471,10 +475,12 @@ class _ActionBatch:
             )
         except _ToolBatchCancelled as exc:
             if on_cancel is not None:
+                cls._one_edit_per_message(executable, exc.results_by_id, tools)
                 on_cancel(
                     cls(
                         action_events=action_events,
                         has_finish=has_finish,
+                        ends_turn=cls._ends_turn(executable, exc.results_by_id, tools),
                         blocked_reasons=blocked_reasons,
                         results_by_id=exc.results_by_id,
                     )
@@ -497,6 +503,7 @@ class _ActionBatch:
         on_event: ConversationCallbackType,
     ) -> None:
         """Emit all events in original action order."""
+        capture = active_capture()
         for ae in self.action_events:
             reason = self.blocked_reasons.get(ae.id)
             if reason is not None:
@@ -518,7 +525,13 @@ class _ActionBatch:
                 on_event(rejection)
             else:
                 for event in self.results_by_id.get(ae.id, []):
-                    on_event(event)
+                    if capture is not None and isinstance(event, AgentErrorEvent):
+                        with bind_tool_error(
+                            event.id, ae.id, cancelled=event.error == _TOOL_CANCELLED
+                        ):
+                            on_event(event)
+                    else:
+                        on_event(event)
 
     def finalize(
         self,
@@ -1564,7 +1577,10 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         )
         if (capture := active_capture()) is not None:
             capture.append_tool_result(tc_event.id, "error", error_event)
-        on_event(error_event)
+            with bind_tool_error(error_event.id, tc_event.id):
+                on_event(error_event)
+        else:
+            on_event(error_event)
 
     def _get_action_event(
         self,

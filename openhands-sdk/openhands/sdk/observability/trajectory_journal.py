@@ -195,7 +195,7 @@ def boundary_evidence(
             values = payloads[0]
         case "request_end":
             key = data["request_id"]
-        case "event" | "model_event" | "tool_result":
+        case "event" | "model_event" | "tool_result" | "tool_outcome":
             key = data["event_id"]
             if kind == "event":
                 values = payloads[0]

@@ -1,14 +1,16 @@
 """Unit tests for _ActionBatch."""
 
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from openhands.sdk.agent.agent import _ActionBatch
-from openhands.sdk.event import ActionEvent, ObservationEvent
+from openhands.sdk.agent.parallel_executor import _ToolBatchCancelled
+from openhands.sdk.event import ActionEvent, Event, MessageEditEvent, ObservationEvent
 from openhands.sdk.event.llm_convertible import UserRejectObservation
 from openhands.sdk.tool.builtins import FinishTool
+from openhands.sdk.tool.builtins.think import ThinkObservation
 
 
 def _ae(tool_name: str = "tool", action_id: str | None = None) -> ActionEvent:
@@ -124,6 +126,49 @@ def test_prepare_empty():
     assert batch.action_events == []
     assert not batch.has_finish
     assert batch.results_by_id == {}
+
+
+@pytest.mark.parametrize("edits_message", [False, True])
+async def test_partial_batch_keeps_only_the_first_conflicting_success(edits_message):
+    actions = [_ae(action_id=str(i)) for i in range(3)]
+    tool = MagicMock(ends_turn=not edits_message, observation_type=ThinkObservation)
+    results: dict[str, list[Event]] = {}
+    for action in actions[:2]:
+        results[action.id] = [
+            ObservationEvent(
+                action_id=action.id,
+                tool_name=action.tool_name,
+                tool_call_id=action.tool_call_id,
+                observation=ThinkObservation.from_text(action.id),
+            )
+        ]
+        if edits_message:
+            results[action.id].append(
+                MessageEditEvent(target_event_id="target", text=action.id)
+            )
+    original_observations = [results[action.id][0].id for action in actions[:2]]
+    executor = MagicMock()
+    executor.aexecute_batch = AsyncMock(side_effect=_ToolBatchCancelled(results))
+    batches: list[_ActionBatch] = []
+
+    with pytest.raises(_ToolBatchCancelled):
+        await _ActionBatch.aprepare(
+            actions,
+            _make_state(),
+            executor,
+            _run,
+            {actions[0].tool_name: tool},
+            on_cancel=batches.append,
+        )
+
+    events: list[Event] = []
+    batches[0].emit(MagicMock(), events.append)
+    observations = [event for event in events if isinstance(event, ObservationEvent)]
+    assert [event.id for event in observations] == original_observations
+    assert [event.observation.is_error for event in observations] == [False, True]
+    assert [event.text for event in events if isinstance(event, MessageEditEvent)] == (
+        [actions[0].id] if edits_message else []
+    )
 
 
 # ── emit ──────────────────────────────────────────────────────────

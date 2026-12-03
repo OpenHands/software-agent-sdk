@@ -49,6 +49,7 @@ logger = get_logger(__name__)
 
 #: Unexpected internal failure - should surface as a diagnostic, not an outcome.
 _INTERNAL = ErrorClassification(kind=FailureKind.INTERNAL, retryable=False)
+_TOOL_CANCELLED = "Tool call cancelled by interrupt."
 
 
 class _ToolBatchCancelled(asyncio.CancelledError):
@@ -265,20 +266,18 @@ class ParallelToolExecutor:
         # run_in_executor copies no contextvars, unlike asyncio.to_thread.
         ctx = contextvars.copy_context()
 
-        def run_in_caller_context() -> list[Event]:
-            events = ctx.run(
+        fut = loop.run_in_executor(
+            executor,
+            lambda: ctx.run(
                 self._run_safe,
                 action,
                 tool_runner,
                 tool,
                 cancel_token,
                 span_owner,
-            )
-            if on_result is not None:
-                on_result(action, events)
-            return events
-
-        fut = loop.run_in_executor(executor, run_in_caller_context)
+                on_result=on_result,
+            ),
+        )
         try:
             return await fut
         except asyncio.CancelledError:
@@ -302,7 +301,7 @@ class ParallelToolExecutor:
     ) -> list[Event]:
         """Return a synthetic error for a tool call skipped due to cancellation."""
         error = AgentErrorEvent(
-            error="Tool call cancelled by interrupt.",
+            error=_TOOL_CANCELLED,
             tool_name=action.tool_name,
             tool_call_id=action.tool_call_id,
             classification=AGENT_OUTCOME,
@@ -323,6 +322,8 @@ class ParallelToolExecutor:
         tool: ToolDefinition | None = None,
         cancel_token: CancellationToken | None = None,
         span_owner: object | None = None,
+        *,
+        on_result: Callable[[ActionEvent, list[Event]], None] | None = None,
     ) -> list[Event]:
         """Run tool_runner with resource locking.
 
@@ -356,6 +357,8 @@ class ParallelToolExecutor:
 
                 execute = execute_with_start
             results = self._run_locked(action, execute, tool)
+        if on_result is not None:
+            on_result(action, results)
         if capture is not None:
             for result in results:
                 if isinstance(result, (AgentErrorEvent, ObservationEvent)):
