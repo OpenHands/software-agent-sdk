@@ -13,7 +13,6 @@ from openhands.sdk.marketplace.catalog import (
     CatalogContext,
     CatalogEntry,
     CatalogInstallSource,
-    CatalogKindReader,
     MarketplaceCatalog,
     load_catalog,
     read_catalog,
@@ -37,7 +36,13 @@ def _skill(folder: Path, name: str) -> None:
     )
 
 
-def _manifest(root: Path, plugins: list | None = None, skills: list | None = None):
+def _manifest(
+    root: Path,
+    plugins: list | None = None,
+    skills: list | None = None,
+    catalogs: dict | None = None,
+) -> None:
+    """Write a manifest; it declares ``notes/*.json`` unless told otherwise."""
     _write(
         root / ".plugin" / "marketplace.json",
         {
@@ -45,6 +50,7 @@ def _manifest(root: Path, plugins: list | None = None, skills: list | None = Non
             "owner": {"name": "M"},
             "plugins": plugins or [],
             "skills": skills or [],
+            "catalogs": {"note": "notes/*.json"} if catalogs is None else catalogs,
         },
     )
 
@@ -65,10 +71,10 @@ def _note(item: dict[str, Any], context: CatalogContext) -> CatalogEntry:
     )
 
 
-NOTES = CatalogKindReader("note", "notes/*.json", _note)
+READERS = {"note": _note}
 
 
-def _local(root: Path, readers=(NOTES,)) -> MarketplaceCatalog:
+def _local(root: Path, readers=READERS) -> MarketplaceCatalog:
     registration = MarketplaceRegistration(name="m", source=str(root))
     return load_catalog(registration, readers=readers)
 
@@ -78,7 +84,7 @@ def _git(root: Path, repo_path: str | None = None) -> MarketplaceCatalog:
         name="m", source="github:acme/m", ref="main", repo_path=repo_path
     )
     with patch(FETCH, return_value=(root, SHA)):
-        return load_catalog(registration, readers=(NOTES,))
+        return load_catalog(registration, readers=READERS)
 
 
 def _by_id(catalog: MarketplaceCatalog) -> dict[str, Any]:
@@ -109,7 +115,12 @@ def test_entries_that_run_code_are_plugins(
     tmp_path: Path, listed_as, source, files, kind, runs_code
 ) -> None:
     root = tmp_path / "repo"
-    _manifest(root, **{listed_as: [{"name": "p", "source": source}]})
+    listed = [{"name": "p", "source": source}]
+    _manifest(
+        root,
+        plugins=listed if listed_as == "plugins" else None,
+        skills=listed if listed_as == "skills" else None,
+    )
     for name in files:
         _write(root / source / name, "{}")
 
@@ -268,11 +279,12 @@ def test_manifest_metadata_reaches_the_entry(tmp_path: Path) -> None:
     )
 
 
-# -- kinds read by a CatalogKindReader ----------------------------------------
+# -- kinds the manifest declares ----------------------------------------------
 
 
 def test_a_kind_file_holds_one_entry_or_a_list(tmp_path: Path) -> None:
     root = tmp_path / "repo"
+    _manifest(root)
     _write(root / "notes" / "a.json", {"id": "a"})
     _write(root / "notes" / "b.json", [{"id": "b"}, {"id": "c"}])
     _write(root / "notes" / "README.md", "not an entry")
@@ -284,11 +296,38 @@ def test_a_kind_file_holds_one_entry_or_a_list(tmp_path: Path) -> None:
     assert [e.id for e in catalog.entries] == ["note:a@m", "note:b@m", "note:c@m"]
 
 
-def test_without_a_reader_a_kind_is_not_read(tmp_path: Path) -> None:
+def test_a_declared_kind_without_a_reader_is_an_error(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    _manifest(root)
+    _write(root / "notes" / "a.json", {"id": "a"})
+
+    catalog = _local(root, readers={})
+
+    assert catalog.entries == []
+    (error,) = catalog.errors
+    assert (error.kind, error.entry, error.message) == (
+        "note",
+        None,
+        "No reader for this kind",
+    )
+
+
+@pytest.mark.parametrize("catalogs", [{}, {"note": "docs/*.json"}])
+def test_only_what_the_manifest_declares_is_read(tmp_path: Path, catalogs) -> None:
+    root = tmp_path / "repo"
+    _manifest(root, catalogs=catalogs)
+    _write(root / "notes" / "a.json", {"id": "a"})
+
+    catalog = _local(root)
+
+    assert (catalog.entries, catalog.errors) == ([], [])
+
+
+def test_without_a_manifest_no_kind_is_read(tmp_path: Path) -> None:
     root = tmp_path / "repo"
     _write(root / "notes" / "a.json", {"id": "a"})
 
-    catalog = _local(root, readers=())
+    catalog = _local(root)
 
     assert (catalog.entries, catalog.errors) == ([], [])
 
@@ -312,6 +351,7 @@ def test_bad_kind_files_are_errors_and_others_still_load(
     tmp_path: Path, content, entry, message
 ) -> None:
     root = tmp_path / "repo"
+    _manifest(root)
     _write(root / "notes" / "bad.json", content)
     _write(root / "notes" / "good.json", {"id": "good"})
 
@@ -325,6 +365,7 @@ def test_bad_kind_files_are_errors_and_others_still_load(
 
 def test_a_kind_file_linked_from_outside_is_an_error(tmp_path: Path) -> None:
     root = tmp_path / "repo"
+    _manifest(root)
     _write(tmp_path / "outside.json", {"id": "secret", "token": "s3cret"})
     (root / "notes").mkdir(parents=True)
     (root / "notes" / "x.json").symlink_to(tmp_path / "outside.json")
@@ -344,7 +385,7 @@ def test_a_linked_folder_is_not_entered(tmp_path: Path) -> None:
     _write(tmp_path / "home" / "x.json", {"id": "x"})
     root.mkdir()
     (root / "notes").symlink_to(tmp_path / "home")
-    _write(root / ".plugin" / "catalogs.json", {"note": "**"})
+    _manifest(root, catalogs={"note": "**"})
 
     catalog = _local(root)
 
@@ -359,7 +400,7 @@ def test_folders_linking_back_into_the_repo_cannot_blow_up_a_glob(
     root.mkdir()
     (root / "a").symlink_to(".")
     (root / "b").symlink_to(".")
-    _write(root / ".plugin" / "catalogs.json", {"note": "/".join(["*"] * 31) + "/x"})
+    _manifest(root, catalogs={"note": "/".join(["*"] * 31) + "/x"})
 
     catalog = _local(root)
 
@@ -368,8 +409,7 @@ def test_folders_linking_back_into_the_repo_cannot_blow_up_a_glob(
 
 def test_globs_never_read_hidden_files(tmp_path: Path) -> None:
     root = tmp_path / "repo"
-    _manifest(root)
-    _write(root / ".plugin" / "catalogs.json", {"note": "**/*.json"})
+    _manifest(root, catalogs={"note": "**/*.json"})
     _write(root / ".hidden" / "h.json", {"id": "hidden"})
     _write(root / "notes" / ".h.json", {"id": "hidden-file"})
     _write(root / "notes" / "a.json", {"id": "a"})
@@ -399,9 +439,10 @@ def test_globs_never_read_hidden_files(tmp_path: Path) -> None:
 )
 def test_glob_matching(tmp_path: Path, pattern, path, matches) -> None:
     root = tmp_path / "repo"
+    _manifest(root, catalogs={"note": pattern})
     _write(root / path, {"id": "x"})
 
-    catalog = _local(root, readers=(CatalogKindReader("note", pattern, _note),))
+    catalog = _local(root)
 
     assert [e.id for e in catalog.entries] == (["note:x@m"] if matches else [])
 
@@ -409,6 +450,7 @@ def test_glob_matching(tmp_path: Path, pattern, path, matches) -> None:
 @pytest.mark.timeout(30)
 def test_a_fifo_is_skipped_not_read(tmp_path: Path) -> None:
     root = tmp_path / "repo"
+    _manifest(root)
     _write(root / "notes" / "a.json", {"id": "a"})
     os.mkfifo(root / "notes" / "pipe.json")
 
@@ -445,6 +487,7 @@ def test_readers_get_install_coordinates_inside_the_repo(
     tmp_path: Path, source, local, git
 ) -> None:
     root = tmp_path / "repo"
+    _manifest(root)
     _write(root / "notes" / "x.json", {"id": "x", "source": source})
     (root / "notes" / "x").mkdir()
 
@@ -462,6 +505,7 @@ def test_readers_get_install_coordinates_inside_the_repo(
 
 def test_an_id_listed_twice_is_one_entry_and_an_error(tmp_path: Path) -> None:
     root = tmp_path / "repo"
+    _manifest(root)
     _write(root / "notes" / "a.json", {"id": "x", "version": "1"})
     _write(root / "notes" / "b.json", {"id": "x", "version": "2"})
 
@@ -475,6 +519,7 @@ def test_files_are_read_in_name_order_whatever_the_filesystem_lists(
     tmp_path: Path, monkeypatch
 ) -> None:
     root = tmp_path / "repo"
+    _manifest(root)
     _write(root / "notes" / "a.json", {"id": "x", "version": "1"})
     _write(root / "notes" / "b.json", [{"id": "x", "version": "2"}, {"id": "b"}])
     walk = os.walk
@@ -494,60 +539,32 @@ def test_files_are_read_in_name_order_whatever_the_filesystem_lists(
     ]
 
 
-@pytest.mark.parametrize("directory", [".plugin", ".claude-plugin"])
-def test_a_repository_can_move_a_kind(tmp_path: Path, directory) -> None:
-    root = tmp_path / "repo"
-    _write(root / directory / "catalogs.json", {"note": "docs/**/*.json"})
-    _write(root / "docs" / "deep" / "moved.json", {"id": "moved"})
-    _write(root / "notes" / "default.json", {"id": "default"})
-
-    catalog = _local(root)
-
-    assert catalog.errors == []
-    assert [e.id for e in catalog.entries] == ["note:moved@m"]
-
-
 @pytest.mark.parametrize(
-    ("layout", "error"),
+    "pattern",
     [
-        ({"other": "x/*.json"}, ("other", None)),
-        ({"note": "/etc/*.json"}, ("note", ".plugin/catalogs.json")),
-        ({"note": "../*.json"}, ("note", ".plugin/catalogs.json")),
-        ({"note": "."}, ("note", ".plugin/catalogs.json")),
-        ({"note": "./notes/*.json"}, ("note", ".plugin/catalogs.json")),
-        ({"note": "notes//*.json"}, ("note", ".plugin/catalogs.json")),
-        ({"note": "notes/"}, ("note", ".plugin/catalogs.json")),
-        ({"note": "/".join(["*"] * 33)}, ("note", ".plugin/catalogs.json")),
-        ({"note": " "}, ("note", ".plugin/catalogs.json")),
-        ({"note": 5}, ("note", ".plugin/catalogs.json")),
-        (["note"], (None, ".plugin/catalogs.json")),
-        ("{not json", (None, ".plugin/catalogs.json")),
+        "/etc/*.json",
+        "../*.json",
+        ".",
+        "./notes/*.json",
+        "notes//*.json",
+        "notes/",
+        "/".join(["*"] * 33),
+        " ",
     ],
 )
-def test_bad_layout_declarations_are_errors_and_defaults_still_load(
-    tmp_path: Path, layout, error
+def test_a_bad_glob_is_an_error_and_other_kinds_still_load(
+    tmp_path: Path, pattern
 ) -> None:
     root = tmp_path / "repo"
-    _write(root / ".plugin" / "catalogs.json", layout)
+    _manifest(root, catalogs={"note": "notes/*.json", "bad": pattern})
     _write(root / "notes" / "a.json", {"id": "a"})
 
-    catalog = _local(root)
+    catalog = _local(root, readers={"note": _note, "bad": _note})
 
     assert [e.id for e in catalog.entries] == ["note:a@m"]
-    assert _errors(catalog) == {error}
-
-
-def test_a_layout_linked_from_outside_is_an_error(tmp_path: Path) -> None:
-    root = tmp_path / "repo"
-    _write(tmp_path / "outside.json", {"note": "secret/*.json"})
-    (root / ".plugin").mkdir(parents=True)
-    (root / ".plugin" / "catalogs.json").symlink_to(tmp_path / "outside.json")
-    _write(root / "notes" / "a.json", {"id": "a"})
-
-    catalog = _local(root)
-
-    assert [e.id for e in catalog.entries] == ["note:a@m"]
-    assert _errors(catalog) == {(None, ".plugin/catalogs.json")}
+    (error,) = catalog.errors
+    assert (error.kind, error.entry) == ("bad", None)
+    assert "Invalid glob" in error.message
 
 
 # -- the manifest and the source as a whole -----------------------------------
@@ -563,18 +580,18 @@ def test_a_layout_linked_from_outside_is_an_error(tmp_path: Path) -> None:
         # A structured source without its repository fails the whole manifest.
         '{"name": "m", "owner": {"name": "M"},'
         ' "plugins": [{"name": "b", "source": {"source": "github"}}]}',
+        '{"name": "m", "owner": {"name": "M"}, "catalogs": {"note": 5}}',
+        '{"name": "m", "owner": {"name": "M"}, "catalogs": ["note"]}',
     ],
 )
-def test_invalid_manifest_is_one_error_and_other_kinds_load(
-    tmp_path: Path, manifest
-) -> None:
+def test_invalid_manifest_is_one_error(tmp_path: Path, manifest) -> None:
     root = tmp_path / "repo"
     _write(root / ".plugin" / "marketplace.json", manifest)
     _write(root / "notes" / "x.json", {"id": "x"})
 
     catalog = _local(root)
 
-    assert [e.id for e in catalog.entries] == ["note:x@m"]
+    assert catalog.entries == []
     (error,) = catalog.errors
     assert (error.kind, error.entry) == (None, None)
     assert "Invalid marketplace manifest" in error.message
@@ -644,7 +661,7 @@ def test_a_folder_on_disk_is_read_without_fetching(tmp_path: Path) -> None:
     registration = MarketplaceRegistration(name="m", source="internal-api:acme")
 
     with patch(FETCH, side_effect=AssertionError("must not fetch")):
-        catalog = read_catalog(registration, root, readers=(NOTES,))
+        catalog = read_catalog(registration, root, readers=READERS)
 
     assert catalog.errors == []
     assert catalog.resolved_ref is None

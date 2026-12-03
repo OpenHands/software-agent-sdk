@@ -1,16 +1,13 @@
-"""The OpenHands kinds a marketplace can list besides skills and plugins.
+"""How the OpenHands kinds a marketplace can list become catalog entries.
 
-========== ==============================================================
-mcp        ``integrations/catalog/*.json``
-app        ``apps/catalog.json``, a list of Apps
-automation ``automations/catalog/*/manifest.json``
-========== ==============================================================
-
-These are the default locations, laid out like ``OpenHands/extensions``; a
-repository can declare others in ``.plugin/catalogs.json``. The SDK's generic
-:func:`openhands.sdk.marketplace.catalog.read_catalog` does the reading.
+A repository declares where each kind's JSON files are, in its manifest's
+``catalogs`` (``OpenHands/extensions`` declares ``mcp``, ``app`` and
+``automation``). The SDK's generic
+:func:`openhands.sdk.marketplace.catalog.read_catalog` finds the files; the
+readers here turn one JSON object into an entry.
 """
 
+from collections.abc import Mapping
 from typing import Any, Final, Literal
 
 from openhands.sdk.marketplace.catalog import (
@@ -87,11 +84,11 @@ def _automation(item: dict[str, Any], context: CatalogContext) -> CatalogEntry:
     )
 
 
-CATALOG_READERS: Final[tuple[CatalogKindReader, ...]] = (
-    CatalogKindReader("mcp", "integrations/catalog/*.json", _mcp),
-    CatalogKindReader("app", "apps/catalog.json", _app),
-    CatalogKindReader("automation", "automations/catalog/*/manifest.json", _automation),
-)
+CATALOG_READERS: Final[Mapping[str, CatalogKindReader]] = {
+    "mcp": _mcp,
+    "app": _app,
+    "automation": _automation,
+}
 
 
 def _id(item: dict[str, Any]) -> str:
