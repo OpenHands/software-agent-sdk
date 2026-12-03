@@ -82,6 +82,7 @@ _TRANSPORT_FIELDS = {
     "aws_region_name",
     "custom_llm_provider",
     "client",
+    "logger_fn",
     "metadata",
     "vertex_credentials",
     "vertex_project",
@@ -379,12 +380,25 @@ class Request:
     selected_attempt: str | None = None
 
 
+@dataclass(frozen=True)
+class UsageObservation:
+    response_id: str | None
+    tokens: dict[str, int]
+    cost: float | None
+
+
 @dataclass
 class Attempt:
     request: Request
     id: str
     number: int
     usage_scope: str | None = None
+    requested_model: str | None = None
+    transport_model: str | None = None
+    openai_adapter: bool = False
+    streaming: bool = False
+    usage_observation: UsageObservation | None = None
+    header_cost: float | None = None
     received: bool = False
     stream_index: int = 0
     stream_bytes: int = 0
@@ -395,6 +409,17 @@ class Attempt:
 
 _REQUEST: ContextVar[Request | None] = ContextVar("trajectory_request", default=None)
 _ATTEMPT: ContextVar[Attempt | None] = ContextVar("trajectory_attempt", default=None)
+
+
+def active_usage_attempt() -> Attempt | None:
+    attempt = _ATTEMPT.get()
+    if (
+        attempt is not None
+        and attempt.usage_scope is not None
+        and active_capture() is attempt.request.capture
+    ):
+        return attempt
+    return None
 
 
 @contextmanager
@@ -483,7 +508,11 @@ def capture_attempt() -> Iterator[None]:
 
 
 def transport_request(
-    adapter: str, kwargs: dict[str, Any], *, usage_scope: str
+    adapter: str,
+    kwargs: dict[str, Any],
+    *,
+    usage_scope: str,
+    requested_model: str,
 ) -> None:
     attempt = _ATTEMPT.get()
     if attempt is None or active_capture() is not attempt.request.capture:
@@ -504,6 +533,13 @@ def transport_request(
         unsupported.add("extra_body")
     tools = request.pop("tools", None)
     attempt.usage_scope = usage_scope
+    attempt.requested_model = requested_model
+    model = request.get("model")
+    attempt.transport_model = model if isinstance(model, str) else None
+    attempt.openai_adapter = kwargs.get(
+        "custom_llm_provider"
+    ) == "openai" and not kwargs.get("use_chat_completions_api")
+    attempt.streaming = kwargs.get("stream") is True
     attempt.request.attempts += 1
     attempt.request.capture.append(
         "attempt_start",
@@ -561,25 +597,30 @@ def transport_response(response: BaseModel) -> None:
 
 def record_usage(
     *,
-    requested_model: str,
     served_model: str | None,
     tokens: dict[str, int] | None,
     cost: float | None,
     cost_source: str | None,
 ) -> None:
-    attempt = _ATTEMPT.get()
-    if attempt is None or (scope := attempt.usage_scope) is None:
+    attempt = active_usage_attempt()
+    if attempt is None:
         return
+    scope = attempt.usage_scope
     attempt.request.capture.append(
         "attempt_usage",
         {
             "attempt_id": attempt.id,
+            "evidence_version": 1,
             "scope": scope,
-            "requested_model": requested_model,
+            "requested_model": attempt.requested_model,
+            "transport_model": attempt.transport_model,
             "served_model": served_model,
             "tokens": tokens,
             "cost_usd": cost,
             "cost_source": cost_source,
+            "priced_model": attempt.requested_model
+            if cost_source == "configured_token_rates"
+            else None,
         },
         record_id=f"attempt_usage:{attempt.id}:{scope}",
     )
