@@ -318,3 +318,37 @@ def test_coverage_separates_worker_completion_from_native_outcome(tmp_path, outc
     assert observed.actions["left"] == (
         ["cancelled"] if outcomes in {"cancelled", "late"} else ["success"]
     )
+
+
+def test_archived_witness_preserves_independent_inventory(
+    tmp_path, monkeypatch, capsys, enrolled_archive
+):
+    _, _, expected, _, _, witness = enrolled_archive
+    store = DirectoryStore(tmp_path / "archived-witness")
+    ref = seal_journal(witness, store)
+    seal_file = tmp_path / "witness-seal.json"
+    runs_file = tmp_path / "external-runs.json"
+    inputs_file = tmp_path / "expected-inputs.json"
+    seal_file.write_text(ref.model_dump_json())
+    runs_file.write_text(json.dumps(sorted(expected.external_run_ids or ())))
+    inputs_file.write_text(json.dumps(expected.expected_inputs))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "trajectory",
+            "witness-archive",
+            str(store.root),
+            str(seal_file),
+            "--origin",
+            expected.origin,
+            "--admitted-runs",
+            str(runs_file),
+            "--expected-inputs",
+            str(inputs_file),
+            "--expected-through",
+            str(expected.expected_through),
+        ],
+    )
+    main()
+    assert Admission.model_validate_json(capsys.readouterr().out) == expected
