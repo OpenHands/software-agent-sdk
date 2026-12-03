@@ -581,7 +581,7 @@ class _LockedEventService:
     async def unsubscribe_from_stream_progress(self, subscriber_id) -> bool:
         return True
 
-    async def send_message(self, message: Message, run: bool) -> None:
+    async def send_message(self, message: Message, run: bool, **_kwargs) -> None:
         self.sending.set()
         await self.step_done.wait()
         self.saved.append(message)
@@ -660,7 +660,7 @@ async def test_a_frame_that_arrives_with_the_close_is_still_saved():
     saved: list[Message] = []
 
     class _Service:
-        async def send_message(self, message, run):
+        async def send_message(self, message, run, **_kwargs):
             saved.append(message)
 
     async def receive_json():

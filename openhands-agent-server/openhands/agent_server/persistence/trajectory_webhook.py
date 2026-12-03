@@ -3,6 +3,7 @@ import logging
 import sqlite3
 from dataclasses import dataclass
 from random import uniform
+from typing import Literal
 from uuid import UUID
 
 import httpx
@@ -13,6 +14,7 @@ from openhands.agent_server.persistence.trajectory_batches import (
     FragmentManifest,
     batch_after,
 )
+from openhands.sdk.errors import Conflict, Unavailable
 from openhands.sdk.observability.trajectory_capture import (
     AdmissionTicket,
     ShadowCapture,
@@ -22,6 +24,7 @@ from openhands.sdk.observability.trajectory_journal import Journal, digest
 
 logger = logging.getLogger(__name__)
 _INTERVAL = 2
+IngressChannel = Literal["websocket", "agent_server_api"]
 
 
 def ingress_reference(value: str | None) -> str | None:
@@ -31,6 +34,52 @@ def ingress_reference(value: str | None) -> str | None:
         return UUID(value).hex
     except ValueError:
         return None
+
+
+@dataclass(frozen=True)
+class IngressReceipt:
+    reference: str
+    channel: IngressChannel
+    kind: Literal["input", "run"]
+    run_requested: bool
+    input_sha256: str | None = None
+    forwarded: bool = False
+
+
+async def record_ingress(
+    capture: ShadowCapture,
+    webhook: tuple[str, dict[str, str]],
+    receipt: IngressReceipt,
+    phase: Literal["requested", "accepted", "completed", "cancelled"],
+    *,
+    event_id: str | None = None,
+    run_id: str | None = None,
+) -> None:
+    base_url, headers = webhook
+    url = (
+        f"{base_url}/trajectories/{capture.conversation_id}/{capture.capture_id}"
+        f"/ingress/{receipt.reference}"
+    )
+    try:
+        async with httpx.AsyncClient(headers=headers, timeout=5) as client:
+            response = await client.put(
+                url,
+                json={
+                    "kind": receipt.kind,
+                    "phase": phase,
+                    "channel": receipt.channel,
+                    "run_requested": receipt.run_requested,
+                    "input_sha256": receipt.input_sha256,
+                    "forwarded": receipt.forwarded,
+                    "event_id": event_id,
+                    "run_id": run_id,
+                },
+            )
+            if response.status_code == 409:
+                raise Conflict("Trajectory ingress reference conflicts")
+            response.raise_for_status()
+    except httpx.HTTPError as error:
+        raise Unavailable("Trajectory ingress receipt is unavailable") from error
 
 
 def _ack(response: httpx.Response) -> int:

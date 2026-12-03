@@ -37,6 +37,7 @@ from openhands.agent_server.models import (
     StoredConversation,
 )
 from openhands.agent_server.persistence import trajectory_webhook
+from openhands.agent_server.persistence.trajectory_webhook import IngressChannel
 from openhands.agent_server.pub_sub import PubSub, Subscriber
 from openhands.agent_server.server_details_router import update_last_execution_time
 from openhands.sdk import LLM, AgentBase, Event, Message, TextContent, get_logger
@@ -87,6 +88,7 @@ from openhands.sdk.credential import (
     HttpVersionedCredentialBinding,
     VersionedCredentialBinding,
 )
+from openhands.sdk.errors import Conflict, Unavailable
 from openhands.sdk.event import (
     AgentErrorEvent,
     ObservationBaseEvent,
@@ -105,6 +107,7 @@ from openhands.sdk.event.conversation_state import (
 )
 from openhands.sdk.event.error_classification import ErrorClassification, FailureKind
 from openhands.sdk.event.llm_completion_log import LLMCompletionLogEvent
+from openhands.sdk.event.llm_convertible import MessageEvent
 from openhands.sdk.git.exceptions import GitCommandError, GitRepositoryError
 from openhands.sdk.git.utils import run_git_command, validate_git_repository
 from openhands.sdk.io import LocalFileStore
@@ -113,8 +116,13 @@ from openhands.sdk.mcp.config import MCPServer
 from openhands.sdk.mcp.utils import MCPToolProvider
 from openhands.sdk.observability.trajectory_capture import (
     ShadowCapture,
+    ShadowCheckpointError,
+    current_ingress_reference,
+    ingress_event_held,
     use_admission,
+    use_ingress,
 )
+from openhands.sdk.observability.trajectory_journal import digest, encode
 from openhands.sdk.security.analyzer import SecurityAnalyzerBase
 from openhands.sdk.security.confirmation_policy import ConfirmationPolicyBase
 from openhands.sdk.utils.async_utils import AsyncCallbackWrapper
@@ -304,6 +312,9 @@ class EventService:
     _trajectory_upload: asyncio.Task | None = field(default=None, init=False)
     _trajectory_idle: asyncio.Event = field(default_factory=asyncio.Event, init=False)
     _trajectory_dirty: asyncio.Event = field(default_factory=asyncio.Event, init=False)
+    _trajectory_input_lock: asyncio.Lock = field(
+        default_factory=asyncio.Lock, init=False
+    )
     _conversation: LocalConversation | None = field(default=None, init=False)
     _persisted_events: EventLog | None = field(default=None, init=False)
     _pub_sub: PubSub[Event] = field(
@@ -370,6 +381,15 @@ class EventService:
     @property
     def conversation_dir(self):
         return self.conversations_dir / self.stored.id.hex
+
+    @property
+    def trajectory_ingress_enabled(self) -> bool:
+        conversation = self._conversation
+        return (
+            self.trajectory_webhook is not None
+            and isinstance(conversation, LocalConversation)
+            and conversation._trajectory is not None
+        )
 
     async def run_state_op[R](self, fn: Callable[..., R], *args: Any) -> R:
         """Run ``fn``, which acquires the state lock, off the event loop."""
@@ -1012,7 +1032,9 @@ class EventService:
         run_slot: RunSlot | None = None,
         sender: str | None = None,
         keep_goal_loop: bool = False,
-    ):
+        ingress_channel: IngressChannel | None = None,
+        request_id: str | None = None,
+    ) -> str | None:
         """Append a message and, with ``run``, start a run to handle it.
 
         ``sender`` is recorded on the saved event; see
@@ -1024,10 +1046,12 @@ class EventService:
         conversation = self._conversation
         if conversation is None or self._closing:
             raise ServiceInactive()
+        forwarded_ref = current_ingress_reference()
+        if forwarded_ref is not None and not self.trajectory_ingress_enabled:
+            raise Unavailable("Conversation trajectory ingress is unavailable")
         # A normal user message supersedes any active /goal loop in this
         # conversation. The goal loop's own messages pass _from_goal_loop=True.
-        if not (_from_goal_loop or keep_goal_loop):
-            await self.stop_goal_loop()
+        stop_goal = not (_from_goal_loop or keep_goal_loop)
         explicit_interrupt_generation = self._explicit_interrupt_generation
         if _from_goal_loop and sender is None:
             sender = GOAL_LOOP_SENDER
@@ -1041,6 +1065,27 @@ class EventService:
             if isinstance(conversation, LocalConversation)
             else None
         )
+        if capture is not None and (
+            forwarded_ref is not None
+            or (ingress_channel is not None and self.trajectory_webhook is not None)
+        ):
+            assert isinstance(conversation, LocalConversation)
+            reference = forwarded_ref or request_id or uuid4().hex
+            return await self._receive_trajectory_input(
+                conversation,
+                capture,
+                reference,
+                message,
+                sender,
+                run=run,
+                run_slot=run_slot,
+                interrupt_generation=explicit_interrupt_generation,
+                channel=ingress_channel,
+                forwarded=forwarded_ref is not None,
+                stop_goal=stop_goal,
+            )
+        if stop_goal:
+            await self.stop_goal_loop()
         if capture is None:
             await self.run_state_op(send_message, message)
         else:
@@ -1054,71 +1099,210 @@ class EventService:
 
             await self.run_state_op(contextvars.copy_context().run, save_input)
         if run:
-            if self._explicit_interrupt_generation != explicit_interrupt_generation:
+            await self._run_message(explicit_interrupt_generation, run_slot)
+        return None
+
+    async def _run_message(
+        self, explicit_interrupt_generation: int, run_slot: RunSlot | None
+    ) -> None:
+        if self._explicit_interrupt_generation != explicit_interrupt_generation:
+            return
+        (
+            did_mark_acp_prompt_superseded,
+            active_acp_prompt_has_latest_message,
+        ) = await self._mark_running_acp_prompt_superseded()
+        if did_mark_acp_prompt_superseded:
+            # Pin the session permit *before* killing the in-flight prompt.
+            # The interrupt below makes that run yield its permit on the way
+            # out; if the replacement run then had to acquire a fresh one it
+            # could be refused (429) after we already destroyed the
+            # conversation's working run. The pin keeps the permit the
+            # outgoing run holds alive across the supersede window.
+            self._pin_run_session()
+            self._acp_internal_rerun_requested = True
+            try:
+                await self.interrupt(internal_acp_rerun=True)
+                if self._explicit_interrupt_generation != explicit_interrupt_generation:
+                    return
+                await self.run(
+                    acp_internal_rerun_generation=explicit_interrupt_generation,
+                    run_slot=run_slot,
+                )
+                self._acp_internal_rerun_requested = False
+            except ConversationAlreadyRunning:
+                # If a run is still wrapping up (its wait_for_pending
+                # tail), the message we just appended won't be picked up
+                # by it, so record explicit run intent for
+                # _run_and_publish to honor once that task clears. Tracking
+                # the request — rather than inferring it later from an IDLE
+                # status — is what keeps a deliberate run=False append, or an
+                # IDLE reached via another path, from triggering an unwanted
+                # run.
+                if not active_acp_prompt_has_latest_message:
+                    self._rerun_requested = True
+                    self._acp_internal_rerun_requested = True
+            except ValueError:
+                # ServiceInactive is terminal and must not re-arm.
+                pass
+            finally:
+                self._unpin_run_session()
+        else:
+            try:
+                await self.run(
+                    acp_internal_rerun_generation=explicit_interrupt_generation,
+                    run_slot=run_slot,
+                )
+                self._acp_internal_rerun_requested = False
+            except ConversationRunLimitExceeded as exc:
+                # Nothing was interrupted here, so a capacity refusal is a
+                # clean backpressure signal. The message is already saved,
+                # so tell the caller to retry /run without resending.
+                raise ConversationRunLimitExceeded(
+                    "Message saved, but the conversation run limit was "
+                    "reached. Retry POST /api/conversations/"
+                    f"{self.stored.id}/run without resending the message."
+                ) from exc
+            except ConversationAlreadyRunning:
+                if not active_acp_prompt_has_latest_message:
+                    self._rerun_requested = True
+            except ValueError:
+                pass
+
+    async def _receive_trajectory_input(
+        self,
+        conversation: LocalConversation,
+        capture: ShadowCapture,
+        reference: str,
+        message: Message,
+        sender: str | None,
+        *,
+        run: bool,
+        run_slot: RunSlot | None,
+        interrupt_generation: int,
+        channel: IngressChannel | None,
+        forwarded: bool,
+        stop_goal: bool,
+    ) -> str:
+        event_id = str(UUID(reference))
+        webhook = self.trajectory_webhook
+        receipt = (
+            trajectory_webhook.IngressReceipt(
+                reference=reference,
+                kind="input",
+                channel=channel,
+                input_sha256=digest(
+                    encode(message.model_dump(mode="json", include={"role", "content"}))
+                ),
+                run_requested=run,
+                forwarded=forwarded,
+            )
+            if channel is not None and webhook is not None
+            else None
+        )
+        async with self._trajectory_input_lock:
+            if receipt is not None and webhook is not None and not forwarded:
+                await trajectory_webhook.record_ingress(
+                    capture, webhook, receipt, "requested"
+                )
+            if stop_goal and await self.get_event(event_id) is None:
+                await self.stop_goal_loop()
+            saved = await self.run_state_op(
+                self._save_trajectory_input,
+                conversation,
+                capture,
+                reference,
+                event_id,
+                message,
+                sender,
+            )
+            if receipt is not None and webhook is not None:
+                await trajectory_webhook.record_ingress(
+                    capture, webhook, receipt, "accepted", event_id=saved.id
+                )
+            if self._callback_wrapper is not None:
+                self._callback_wrapper(saved)
+            if run:
+                await self._dispatch_trajectory_input(
+                    event_id, interrupt_generation, run_slot
+                )
+                if receipt is not None and webhook is not None and not forwarded:
+                    await trajectory_webhook.record_ingress(
+                        capture, webhook, receipt, "completed", event_id=saved.id
+                    )
+        return saved.id
+
+    async def _dispatch_trajectory_input(
+        self, event_id: str, interrupt_generation: int, run_slot: RunSlot | None
+    ) -> None:
+        path = self.conversation_dir / f".trajectory-input-run-{event_id}"
+
+        def disposition() -> str:
+            try:
+                return path.read_text()
+            except FileNotFoundError:
+                return "new"
+
+        def persist(status: str) -> None:
+            with self._write_guard():
+                atomic_write_text(path, status)
+
+        try:
+            stored = await self.run_state_op(disposition)
+            if stored == "resolved":
                 return
-            (
-                did_mark_acp_prompt_superseded,
-                active_acp_prompt_has_latest_message,
-            ) = await self._mark_running_acp_prompt_superseded()
-            if did_mark_acp_prompt_superseded:
-                # Pin the session permit *before* killing the in-flight prompt.
-                # The interrupt below makes that run yield its permit on the way
-                # out; if the replacement run then had to acquire a fresh one it
-                # could be refused (429) after we already destroyed the
-                # conversation's working run. The pin keeps the permit the
-                # outgoing run holds alive across the supersede window.
-                self._pin_run_session()
-                self._acp_internal_rerun_requested = True
-                try:
-                    await self.interrupt(internal_acp_rerun=True)
-                    if (
-                        self._explicit_interrupt_generation
-                        != explicit_interrupt_generation
-                    ):
-                        return
-                    await self.run(
-                        acp_internal_rerun_generation=explicit_interrupt_generation,
-                        run_slot=run_slot,
+            if stored not in {"new", "capacity_refused"}:
+                raise Unavailable("Trajectory input run disposition is unresolved")
+            await self.run_state_op(persist, "pending")
+            try:
+                await self._run_message(interrupt_generation, run_slot)
+            except ConversationRunLimitExceeded:
+                await self.run_state_op(persist, "capacity_refused")
+                raise
+            await self.run_state_op(persist, "resolved")
+        except OSError as error:
+            raise Unavailable(
+                "Trajectory input run disposition is unavailable"
+            ) from error
+
+    def _checkpoint_trajectory_input(self, capture: ShadowCapture) -> None:
+        try:
+            capture.checkpoint(self._write_guard, require_durable=True)
+        except ShadowCheckpointError as error:
+            raise Unavailable("Trajectory input checkpoint is unavailable") from error
+
+    def _save_trajectory_input(
+        self,
+        conversation: LocalConversation,
+        capture: ShadowCapture,
+        reference: str,
+        event_id: str,
+        message: Message,
+        sender: str | None,
+    ) -> MessageEvent:
+        with conversation._state, capture._write_lock:
+            if self._closing:
+                raise ServiceInactive()
+            events = conversation._state.events
+            if event_id not in events:
+                with use_ingress(reference, hold_event_id=event_id):
+                    conversation.send_message(
+                        message, sender=sender, message_event_id=event_id
                     )
-                    self._acp_internal_rerun_requested = False
-                except ConversationAlreadyRunning:
-                    # If a run is still wrapping up (its wait_for_pending
-                    # tail), the message we just appended won't be picked up
-                    # by it, so record explicit run intent for
-                    # _run_and_publish to honor once that task clears. Tracking
-                    # the request — rather than inferring it later from an IDLE
-                    # status — is what keeps a deliberate run=False append, or an
-                    # IDLE reached via another path, from triggering an unwanted
-                    # run.
-                    if not active_acp_prompt_has_latest_message:
-                        self._rerun_requested = True
-                        self._acp_internal_rerun_requested = True
-                except ValueError:
-                    # ServiceInactive is terminal and must not re-arm.
-                    pass
-                finally:
-                    self._unpin_run_session()
-            else:
-                try:
-                    await self.run(
-                        acp_internal_rerun_generation=explicit_interrupt_generation,
-                        run_slot=run_slot,
-                    )
-                    self._acp_internal_rerun_requested = False
-                except ConversationRunLimitExceeded as exc:
-                    # Nothing was interrupted here, so a capacity refusal is a
-                    # clean backpressure signal. The message is already saved,
-                    # so tell the caller to retry /run without resending.
-                    raise ConversationRunLimitExceeded(
-                        "Message saved, but the conversation run limit was "
-                        "reached. Retry POST /api/conversations/"
-                        f"{self.stored.id}/run without resending the message."
-                    ) from exc
-                except ConversationAlreadyRunning:
-                    if not active_acp_prompt_has_latest_message:
-                        self._rerun_requested = True
-                except ValueError:
-                    pass
+            saved = events[events.get_index(event_id)]
+            if (
+                not isinstance(saved, MessageEvent)
+                or saved.source != "user"
+                or saved.llm_message != message
+                or saved.sender != sender
+            ):
+                raise Conflict("Trajectory ingress reference conflicts")
+            if capture.journal is not None and not capture.journal.contains(
+                f"event:{event_id}"
+            ):
+                with use_ingress(reference):
+                    capture.append_event(saved, action_id=None)
+            self._checkpoint_trajectory_input(capture)
+            return saved
 
     async def run_saved_message_when_free(self) -> None:
         """Run for a message already saved, waiting for a free run slot.
@@ -1466,9 +1650,14 @@ class EventService:
         # on block (PreToolUse), unlike Claude Code's parallel execution model.
 
         # Create and store callback wrapper to allow flushing pending events
-        self._callback_wrapper = AsyncCallbackWrapper(
+        publish = AsyncCallbackWrapper(
             self._publish_to_subscribers, loop=asyncio.get_running_loop()
         )
+        self._callback_wrapper = publish
+
+        def publish_event(event: Event) -> None:
+            if not ingress_event_held(event.id):
+                publish(event)
 
         # Token streaming is wired only for agents that can actually emit token
         # callbacks (SDK LLM agents with stream=True, or ACP agents). For a NEW
@@ -1541,7 +1730,7 @@ class EventService:
             plugins=self.stored.plugins,
             persistence_dir=str(self.conversations_dir),
             conversation_id=self.stored.id,
-            callbacks=[self._callback_wrapper],
+            callbacks=[publish_event],
             token_callbacks=([_token_streaming_callback] if streaming_enabled else []),
             stream_callbacks=[_publish_stream_progress],
             max_iteration_per_run=self.stored.max_iterations,
@@ -1764,6 +1953,7 @@ class EventService:
         *,
         run_slot: RunSlot | None = None,
         wait_for_capacity: bool = False,
+        external_request: bool = False,
     ):
         """Run the conversation asynchronously in the background.
 
@@ -1867,11 +2057,68 @@ class EventService:
                 self._maybe_end_run_session()
 
             run_generation = self._explicit_interrupt_generation
-            admission = (
-                conversation._admit_trajectory_run()
+            direct_run = None
+            capture = (
+                conversation._trajectory
                 if isinstance(conversation, LocalConversation)
                 else None
             )
+            webhook = self.trajectory_webhook
+            if external_request and capture is not None and webhook is not None:
+                direct_run = trajectory_webhook.IngressReceipt(
+                    reference=uuid4().hex,
+                    kind="run",
+                    channel="agent_server_api",
+                    run_requested=True,
+                )
+
+            async def cancel_before_dispatch() -> None:
+                if (
+                    direct_run is not None
+                    and capture is not None
+                    and webhook is not None
+                ):
+                    with suppress(Conflict, Unavailable):
+                        await trajectory_webhook.record_ingress(
+                            capture,
+                            webhook,
+                            direct_run,
+                            "cancelled",
+                            run_id=direct_run.reference,
+                        )
+
+            try:
+                if (
+                    direct_run is not None
+                    and capture is not None
+                    and webhook is not None
+                ):
+                    for phase in ("requested", "accepted"):
+                        await trajectory_webhook.record_ingress(
+                            capture,
+                            webhook,
+                            direct_run,
+                            phase,
+                            run_id=direct_run.reference,
+                        )
+                if (
+                    self._closing
+                    or self._explicit_interrupt_generation != run_generation
+                ):
+                    await cancel_before_dispatch()
+                    settle()
+                    return
+                admission = (
+                    await self.run_state_op(
+                        capture.admit,
+                        direct_run.reference if direct_run is not None else None,
+                    )
+                    if capture is not None
+                    else None
+                )
+            except BaseException:
+                settle()
+                raise
 
             def run_sync() -> None:
                 with use_admission(admission):
@@ -1879,6 +2126,7 @@ class EventService:
 
             async def _run_and_publish():
                 nonlocal worker, heartbeat_stop
+                dispatched = False
                 try:
                     # Prefer the native async path when available so the event
                     # loop is free during LLM I/O.  Fall back to thread-pool
@@ -1939,6 +2187,7 @@ class EventService:
                     self._run_heartbeat_task = asyncio.create_task(
                         _pulse_execution_activity(heartbeat_stop)
                     )
+                    dispatched = True
                     if has_native_arun:
                         try:
                             with use_admission(admission):
@@ -1997,6 +2246,8 @@ class EventService:
                         heartbeat_stop.set()
                     settle()
                     self._trajectory_idle.set()
+                    if not dispatched:
+                        await cancel_before_dispatch()
                     # Wait for all pending events to be published via
                     # AsyncCallbackWrapper before publishing the final state update.
                     # This prevents a race condition where the conversation status
