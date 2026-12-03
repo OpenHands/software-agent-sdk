@@ -4,6 +4,7 @@
 
 import type { HookConfig } from '../hooks';
 import type { LLM } from '../types/base';
+import type { CanvasExtensionManifest } from '../generated/agent-server-schema';
 import type { MCPServer as McpSettingsServer } from './mcp-settings';
 
 export interface AliveStatus {
@@ -289,7 +290,8 @@ export type MarketplaceInstallState = 'installed' | 'other_source' | 'not_instal
 
 export interface MarketplaceCatalogError {
   marketplace: string;
-  kind: MarketplaceCatalogKind | null;
+  /** Any kind the repository declares, including ones this server does not read. */
+  kind: string | null;
   /** Entry name or file; null when the whole marketplace failed. */
   entry: string | null;
   message: string;
@@ -341,6 +343,7 @@ export interface InstalledAppInfo {
   repo_path: string | null;
   installed_at: string;
   install_path: string;
+  manifest: CanvasExtensionManifest | null;
 }
 
 /** The field matching `kind` is set: `settings_key` for an MCP server. */

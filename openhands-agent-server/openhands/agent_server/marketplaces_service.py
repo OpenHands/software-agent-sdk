@@ -18,7 +18,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, get_args
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field
@@ -61,12 +61,10 @@ logger = get_logger(__name__)
 
 DEFAULT_MARKETPLACE_NAME: Final[str] = "openhands-extensions"
 
-CATALOG_KINDS: Final[tuple[CatalogKind, ...]] = (
-    "skill",
-    "plugin",
-    "mcp",
-    "app",
-    "automation",
+CATALOG_KINDS: Final[tuple[CatalogKind, ...]] = get_args(CatalogKind)
+
+TOKEN_SOURCE_ERROR: Final[str] = (
+    "A token can only be used with a GitHub shorthand or an https git URL"
 )
 
 SecretLookup = Callable[[str], str | None]
@@ -194,7 +192,7 @@ def instance_marketplaces(
 
 
 def list_sources(config: Config, settings: PersistedSettings) -> list[ScopedSource]:
-    """Instance and personal sources, combined by the SDK's scope rule."""
+    """Instance and personal sources, combined by :func:`compose_marketplaces`."""
     personal = {m.name: m for m in settings.marketplaces}
     sources: list[ScopedSource] = []
     for scoped in compose_marketplaces(
@@ -330,15 +328,12 @@ def _fetch(source: ScopedSource, lookup: SecretLookup) -> MarketplaceCatalog:
     if source.token_secret is None:
         return load_catalog(registration, readers=CATALOG_READERS)
 
-    token_url = _token_url(registration.source, source.token_secret)
-    if token_url is None:
-        return _error_catalog(
-            source.name,
-            "A token can only be used with a GitHub shorthand or an https git URL",
-        )
+    url = token_url(registration.source, source.token_secret)
+    if url is None:
+        return _error_catalog(source.name, TOKEN_SOURCE_ERROR)
     if lookup(source.token_secret) is None:
         return _error_catalog(source.name, f"Secret '{source.token_secret}' is not set")
-    fetch_source = expand_plugin_source(token_url, lookup)
+    fetch_source = expand_plugin_source(url, lookup)
     fetched = load_catalog(
         registration.model_copy(update={"source": fetch_source}),
         readers=CATALOG_READERS,
@@ -360,7 +355,8 @@ def _fetch(source: ScopedSource, lookup: SecretLookup) -> MarketplaceCatalog:
     return fetched.model_copy(update={"entries": entries})
 
 
-def _token_url(source: str, secret_name: str) -> str | None:
+def token_url(source: str, secret_name: str) -> str | None:
+    """The https URL that fetches ``source`` with the secret; None if it cannot."""
     try:
         kind, url = parse_extension_source(source)
     except ExtensionFetchError:

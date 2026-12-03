@@ -296,6 +296,21 @@ describe('Auxiliary API clients', () => {
         headers: { 'content-type': 'application/json' },
       });
 
+    it('listMarketplaces returns the sources the server lists', async () => {
+      const sources = [{ name: 'openhands-extensions', scope: 'instance', trusted: true }];
+      global.fetch = vi.fn().mockResolvedValueOnce(jsonResponse(sources)) as typeof fetch;
+
+      const client = new MarketplacesClient({ host: 'http://example.com/' });
+      const listed = await client.listMarketplaces();
+
+      const calls = (global.fetch as Mock).mock.calls;
+      expect([calls[0][0], calls[0][1].method]).toEqual([
+        'http://example.com/api/marketplaces',
+        'GET',
+      ]);
+      expect(listed).toEqual(sources);
+    });
+
     it('getCatalog reads every marketplace, or one by name', async () => {
       const catalog = { marketplaces: [], entries: [], errors: [] };
       global.fetch = vi

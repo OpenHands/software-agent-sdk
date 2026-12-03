@@ -410,6 +410,8 @@ export type {
   MarketplaceInstallSource,
   MarketplaceCatalogEntry,
   MarketplaceCatalogError,
+  MarketplaceInstallState,
+  MarketplaceInstallKind,
   CombinedMarketplaceCatalog,
   AddMarketplaceRequest,
   UpdateMarketplaceRequest,

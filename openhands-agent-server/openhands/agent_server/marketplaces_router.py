@@ -32,6 +32,7 @@ from openhands.agent_server.marketplaces_composition import (
     duplicate_marketplace_names,
 )
 from openhands.agent_server.marketplaces_service import (
+    TOKEN_SOURCE_ERROR,
     CombinedMarketplaceCatalog,
     InstalledItem,
     Installs,
@@ -45,6 +46,7 @@ from openhands.agent_server.marketplaces_service import (
     list_sources,
     source_location,
     source_locations,
+    token_url,
 )
 from openhands.agent_server.persistence import (
     SECRET_NAME_PATTERN,
@@ -77,6 +79,7 @@ marketplaces_router = APIRouter(prefix="/marketplaces", tags=["Marketplaces"])
 _CORRUPT_SETTINGS: Final[str] = (
     "Settings file is corrupted or encrypted with a different key"
 )
+_UNREADABLE: Final[str] = "The settings file cannot be read"
 MARKETPLACE_NAME_PATTERN: Final[str] = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
 
 
@@ -119,13 +122,16 @@ class UpdateMarketplaceRequest(BaseModel):
     auto_load: bool | list[str] | None = None
 
 
+InstallKind = Literal["skill", "plugin", "app", "mcp"]
+
+
 class InstallMarketplaceEntryRequest(BaseModel):
     """A catalog entry to install from a marketplace.
 
     Automation templates are set up through the automation service instead.
     """
 
-    kind: Literal["skill", "plugin", "app", "mcp"]
+    kind: InstallKind
     name: str = Field(min_length=1)
     force: bool = Field(
         default=False,
@@ -148,14 +154,18 @@ class InstallMarketplaceEntryRequest(BaseModel):
 class InstallMarketplaceEntryResponse(BaseModel):
     """The installed item; the field of its kind is set."""
 
-    kind: Literal["skill", "plugin", "app", "mcp"]
+    kind: InstallKind
     skill: InstalledSkillResponse | None = None
     plugin: InstalledPluginResponse | None = None
     app: InstalledCanvasExtensionResponse | None = None
     settings_key: str | None = None
 
 
-@marketplaces_router.get("", response_model=list[MarketplaceSource])
+@marketplaces_router.get(
+    "",
+    response_model=list[MarketplaceSource],
+    responses=error_responses({Conflict: _UNREADABLE}),
+)
 async def list_marketplaces(
     config: Config = Depends(get_config),
     store: FileSettingsStore = Depends(get_settings_store),
@@ -171,8 +181,13 @@ async def list_marketplaces(
     status_code=status.HTTP_201_CREATED,
     responses=error_responses(
         {
-            Conflict: "A marketplace with this name or repository exists",
-            Unprocessable: "The token secret is not set",
+            Conflict: (
+                "A marketplace with this name or repository exists, or the "
+                "settings file cannot be read"
+            ),
+            Unprocessable: (
+                "The token secret is not set, or the source cannot take a token"
+            ),
         }
     ),
 )
@@ -187,8 +202,11 @@ def add_marketplace(
     if not re.fullmatch(MARKETPLACE_NAME_PATTERN, name):
         raise Unprocessable("Cannot derive a valid name from the source; give one")
     lookup = _secret_lookup(secrets_store)
-    if request.token_secret is not None and lookup(request.token_secret) is None:
-        raise Unprocessable(f"Secret '{request.token_secret}' is not set")
+    if request.token_secret is not None:
+        if token_url(request.source, request.token_secret) is None:
+            raise Unprocessable(TOKEN_SOURCE_ERROR)
+        if lookup(request.token_secret) is None:
+            raise Unprocessable(f"Secret '{request.token_secret}' is not set")
     try:
         stored = MarketplaceSourceSettings(
             name=name,
@@ -233,6 +251,7 @@ def add_marketplace(
         {
             NotFound: "No marketplace with this name",
             Forbidden: "Instance marketplaces cannot be changed here",
+            Conflict: _UNREADABLE,
         }
     ),
 )
@@ -245,7 +264,8 @@ def update_marketplace(
     """Mark a personal marketplace trusted or not, or change ``auto_load``."""
 
     def apply(settings: PersistedSettings) -> PersistedSettings:
-        _require_personal(config, settings, name)
+        if _require(list_sources(config, settings), name).scope != "personal":
+            raise Forbidden(f"Marketplace '{name}' is set by the instance")
         settings.marketplaces = [
             source.model_copy(update=request.model_dump(exclude_none=True))
             if source.name == name
@@ -266,6 +286,7 @@ def update_marketplace(
         {
             NotFound: "No marketplace with this name",
             Forbidden: "Instance marketplaces cannot be removed here",
+            Conflict: _UNREADABLE,
         }
     ),
 )
@@ -289,7 +310,9 @@ def remove_marketplace(
 @marketplaces_router.post(
     "/{name}/refresh",
     response_model=MarketplaceSource,
-    responses=error_responses({NotFound: "No marketplace with this name"}),
+    responses=error_responses(
+        {NotFound: "No marketplace with this name", Conflict: _UNREADABLE}
+    ),
 )
 def refresh_marketplace(
     name: str,
@@ -306,7 +329,9 @@ def refresh_marketplace(
 @marketplaces_router.get(
     "/catalog",
     response_model=CombinedMarketplaceCatalog,
-    responses=error_responses({NotFound: "No marketplace with this name"}),
+    responses=error_responses(
+        {NotFound: "No marketplace with this name", Conflict: _UNREADABLE}
+    ),
 )
 def get_marketplace_catalog(
     marketplace: str | None = None,
@@ -337,7 +362,10 @@ def get_marketplace_catalog(
                 "Installing files from a marketplace with a token, or an MCP "
                 "server without its configuration"
             ),
-            Conflict: "Already installed (use force=true)",
+            Conflict: (
+                "Already installed (use force=true), or the settings file "
+                "cannot be read"
+            ),
         }
     ),
 )
@@ -377,7 +405,11 @@ async def install_marketplace_entry(
     )
     if entry is None or (request.kind != "mcp" and entry.install_source is None):
         raise NotFound(f"No {request.kind} '{request.name}' in marketplace '{name}'")
-    if entry.runs_code and not source.trusted:
+    # The client builds the MCP server it sends; a local one runs code too.
+    runs_code = entry.runs_code or (
+        request.mcp_server is not None and request.mcp_server.command is not None
+    )
+    if runs_code and not source.trusted:
         raise Forbidden(
             f"'{entry.name}' runs code; trust marketplace '{name}' to install it"
         )

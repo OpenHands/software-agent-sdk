@@ -9,9 +9,13 @@ from unittest.mock import patch
 import httpx
 import pytest
 from fastapi import FastAPI
+from pydantic import BaseModel
 
 from openhands.agent_server import marketplaces_router, marketplaces_service
 from openhands.agent_server.api import add_domain_error_handler
+from openhands.agent_server.canvas_extensions_router import (
+    InstalledCanvasExtensionResponse,
+)
 from openhands.agent_server.config import Config
 from openhands.agent_server.dependencies import (
     get_config,
@@ -31,6 +35,8 @@ from openhands.agent_server.persistence import (
     PersistedSettings,
     ServerStores,
 )
+from openhands.agent_server.plugins_router import InstalledPluginResponse
+from openhands.agent_server.skills_router import InstalledSkillResponse
 from openhands.sdk.marketplace import MarketplaceRegistration
 from openhands.sdk.mcp.config import MCPServer
 from openhands.sdk.plugin import PluginFetchError
@@ -110,23 +116,40 @@ def installs(monkeypatch, installed) -> list[tuple[str, dict]]:
     """Record installs instead of writing to ~/.openhands."""
     calls: list[tuple[str, dict]] = []
 
-    def add(kind: str, request) -> None:
+    def add(kind: str, request) -> str:
         calls.append((kind, request.model_dump()))
         name = Path(request.repo_path or request.source).name
         installed[kind] = [r for r in installed[kind] if r.name != name]
         installed[kind].append(_record(name, request.source, request.repo_path))
+        return name
 
-    def fake(kind: str):
+    def response(model: type[BaseModel], kind: str, request) -> BaseModel:
+        return model(
+            name=add(kind, request),
+            source=request.source,
+            installed_at="2026-01-01T00:00:00Z",
+            install_path=request.source,
+        )
+
+    def fake(kind: str, model: type[BaseModel]):
         def install(request, *_args):
-            add(kind, request)
+            return response(model, kind, request)
 
         return install
 
     async def fake_app(request, _http_request):
-        add("app", request)
+        return response(InstalledCanvasExtensionResponse, "app", request)
 
-    monkeypatch.setattr(marketplaces_router, "install_skill_endpoint", fake("skill"))
-    monkeypatch.setattr(marketplaces_router, "install_plugin_endpoint", fake("plugin"))
+    monkeypatch.setattr(
+        marketplaces_router,
+        "install_skill_endpoint",
+        fake("skill", InstalledSkillResponse),
+    )
+    monkeypatch.setattr(
+        marketplaces_router,
+        "install_plugin_endpoint",
+        fake("plugin", InstalledPluginResponse),
+    )
     monkeypatch.setattr(
         marketplaces_router, "install_canvas_extension_endpoint", fake_app
     )
@@ -328,11 +351,11 @@ async def test_instance_marketplaces_cannot_be_changed(make_client, method, body
         listed = (await c.get("/api/marketplaces")).json()
 
     assert response.status_code == 403
-    assert all(m["trusted"] for m in listed)
+    assert name in [m["name"] for m in listed]
 
 
 @pytest.mark.asyncio
-async def test_hidden_personal_marketplace_can_still_be_removed(
+async def test_hidden_personal_marketplace_can_be_removed_but_not_changed(
     make_client, server_stores
 ):
     _store(
@@ -341,6 +364,9 @@ async def test_hidden_personal_marketplace_can_still_be_removed(
     registered = [MarketplaceRegistration(name="acme", source="github:ops/acme")]
     async with make_client(registered) as c:
         listed = (await c.get("/api/marketplaces")).json()
+        patched = await c.patch("/api/marketplaces/acme", json={"trusted": True})
+        stored = server_stores.settings.load()
+        trusted_after_patch = stored is not None and stored.marketplaces[0].trusted
         removed = await c.delete("/api/marketplaces/acme")
         again = await c.delete("/api/marketplaces/acme")
 
@@ -348,6 +374,7 @@ async def test_hidden_personal_marketplace_can_still_be_removed(
         (DEFAULT, listed[0]["source"]),
         ("acme", "github:ops/acme"),
     ]
+    assert (patched.status_code, trusted_after_patch) == (403, False)
     assert (removed.status_code, again.status_code) == (204, 403)
     stored = server_stores.settings.load()
     assert stored is not None and stored.marketplaces == []
@@ -396,6 +423,19 @@ async def test_unreadable_settings_are_a_conflict(
     assert response.status_code == 409
 
 
+@pytest.mark.asyncio
+async def test_refresh_reads_the_marketplace_again(client, tmp_path):
+    root = _repo(tmp_path / "acme", "acme")
+    await _add(client, root, name="acme")
+    _write(root / "integrations" / "catalog" / "second.json", {"id": "second"})
+
+    listed = (await client.get("/api/marketplaces")).json()
+    refreshed = await client.post("/api/marketplaces/acme/refresh")
+
+    cached = next(m for m in listed if m["name"] == "acme")
+    assert (cached["counts"]["mcp"], refreshed.json()["counts"]["mcp"]) == (1, 2)
+
+
 # -- installing ---------------------------------------------------------------
 
 
@@ -411,8 +451,9 @@ async def test_unreadable_settings_are_a_conflict(
         # The entry must exist with that kind.
         ("acme", True, "plugin", "acme-skill", 404),
         ("acme", True, "skill", "nope", 404),
-        # MCP servers and templates are configured by the client.
+        # An MCP server needs the configuration the client built.
         ("acme", True, "mcp", "acme-mcp", 422),
+        # The automation service sets up templates.
         ("acme", True, "automation", "x", 422),
         ("acme", True, "bogus", "x", 422),
     ],
@@ -429,6 +470,9 @@ async def test_install_follows_trust_and_kind(
 
     assert response.status_code == status
     assert [k for k, _ in installs] == ([kind] if status == 200 else [])
+    if status == 200:
+        body = response.json()
+        assert (body["kind"], body[kind]["name"]) == (kind, name)
 
 
 @pytest.mark.asyncio
@@ -515,7 +559,46 @@ async def test_token_is_used_to_fetch_and_never_returned(
     ],
 )
 def test_token_url(source, expected):
-    assert marketplaces_service._token_url(source, "T") == expected
+    assert marketplaces_service.token_url(source, "T") == expected
+
+
+@pytest.mark.parametrize("source", ["http://example.com/acme/x.git", "LOCAL"])
+@pytest.mark.asyncio
+async def test_a_token_needs_a_source_that_can_take_it(
+    client, tmp_path, server_stores, source
+):
+    server_stores.secrets.set_secret("ACME_TOKEN", TOKEN)
+    if source == "LOCAL":
+        source = str(_repo(tmp_path / "acme", "acme"))
+
+    response = await client.post(
+        "/api/marketplaces", json={"source": source, "token_secret": "ACME_TOKEN"}
+    )
+
+    assert response.status_code == 422
+    stored = server_stores.settings.load()
+    assert stored is None or stored.marketplaces == []
+
+
+@pytest.mark.asyncio
+async def test_a_deleted_token_secret_is_a_catalog_error(
+    client, tmp_path, server_stores
+):
+    root = _repo(tmp_path / "private", "private")
+    server_stores.secrets.set_secret("ACME_TOKEN", TOKEN)
+    with patch(FETCH, return_value=(root, "e" * 40)):
+        await client.post(
+            "/api/marketplaces",
+            json={"source": "github:acme/private", "token_secret": "ACME_TOKEN"},
+        )
+    server_stores.secrets.delete_secret("ACME_TOKEN")
+
+    response = await client.post("/api/marketplaces/private/refresh")
+    catalog = await client.get("/api/marketplaces/catalog?marketplace=private")
+
+    assert (response.status_code, response.json()["error_count"]) == (200, 1)
+    (error,) = catalog.json()["errors"]
+    assert "'ACME_TOKEN' is not set" in error["message"]
 
 
 # -- caching ------------------------------------------------------------------
@@ -819,6 +902,7 @@ async def test_mcp_state_matches_what_the_server_runs(
         (STDIO, True, {"settings_key": "acme", "mcp_server": STDIO_SERVER}, 200),
         # A local server runs code on this machine.
         (STDIO, False, {"settings_key": "acme", "mcp_server": STDIO_SERVER}, 403),
+        (HTTP, False, {"settings_key": "acme", "mcp_server": STDIO_SERVER}, 403),
         (HTTP, True, {"settings_key": "acme"}, 422),
         (HTTP, True, {"mcp_server": HTTP_SERVER}, 422),
     ],
