@@ -118,6 +118,7 @@ from openhands.sdk.launch import LaunchedAgent, LaunchStoreError, LaunchStores, 
 from openhands.sdk.launch.finalize import ProjectRole
 from openhands.sdk.llm.call_context import LLMCallContext
 from openhands.sdk.llm.llm_profile_store import LLMProfileStore
+from openhands.sdk.marketplace import MarketplaceRegistration
 from openhands.sdk.mcp.utils import MCPToolProvider
 from openhands.sdk.observability import OPERATION_METADATA_KEY, observe
 from openhands.sdk.tool.client_tool import register_client_tools
@@ -619,6 +620,7 @@ class ConversationService:
     )
     acp_skill_sourcing: ACPSkillSourcing = "native"
     enable_browser: bool = True
+    registered_marketplaces: list[MarketplaceRegistration] = field(default_factory=list)
     _event_services: dict[UUID, EventService] | None = field(default=None, init=False)
     _conversation_records: dict[UUID, _ConversationRecord] = field(
         default_factory=dict, init=False
@@ -879,7 +881,9 @@ class ConversationService:
     def _launch_stores(self, settings: PersistedSettings) -> LaunchStores:
         if self.stores is None:
             raise LaunchStoreError("This server has no profile stores")
-        return server_launch_stores(settings, self.stores, self.cipher)
+        return server_launch_stores(
+            settings, self.stores, self.cipher, self.registered_marketplaces
+        )
 
     async def _resolve_credential_bindings(
         self,
@@ -2732,6 +2736,7 @@ class ConversationService:
             conversation_worktree_root=config.conversation_worktree_root,
             acp_skill_sourcing=config.acp_skill_sourcing,
             enable_browser=config.enable_browser,
+            registered_marketplaces=config.registered_marketplaces,
             reconcile_projects_on_start=True,
         )
 
