@@ -20,6 +20,21 @@ def _write(path: Path, content: str | dict | list) -> None:
     path.write_text(content if isinstance(content, str) else json.dumps(content))
 
 
+# Where OpenHands/extensions keeps the OpenHands kinds.
+EXTENSIONS_CATALOGS = {
+    "mcp": "integrations/catalog/*.json",
+    "app": "apps/catalog.json",
+    "automation": "automations/catalog/*/manifest.json",
+}
+
+
+def _declare(root: Path) -> None:
+    _write(
+        root / ".plugin" / "marketplace.json",
+        {"name": "m", "owner": {"name": "M"}, "catalogs": EXTENSIONS_CATALOGS},
+    )
+
+
 def _read(root: Path) -> MarketplaceCatalog:
     registration = MarketplaceRegistration(name="m", source=str(root))
     return read_catalog(registration, root, readers=CATALOG_READERS)
@@ -41,6 +56,7 @@ def test_reads_all_five_kinds_of_an_extensions_layout(tmp_path: Path) -> None:
                 {"name": "github", "source": "./skills/github", "category": "git"},
                 {"name": "pr-review", "source": "./plugins/pr-review"},
             ],
+            "catalogs": EXTENSIONS_CATALOGS,
         },
     )
     (root / ".plugin").mkdir()
@@ -86,6 +102,7 @@ def test_reads_all_five_kinds_of_an_extensions_layout(tmp_path: Path) -> None:
 )
 def test_catalog_files_linked_from_outside_are_errors(tmp_path: Path, path) -> None:
     root = tmp_path / "repo"
+    _declare(root)
     outside = tmp_path / "secret.json"
     _write(outside, {"id": "secret", "token": "s3cret"})
     (root / path).parent.mkdir(parents=True)
@@ -121,6 +138,7 @@ def test_mcp_runs_code_only_with_a_stdio_option(
     tmp_path: Path, options, runs_code
 ) -> None:
     root = tmp_path / "repo"
+    _declare(root)
     _write(
         root / "integrations" / "catalog" / "x.json",
         {"id": "x", "connectionOptions": options},
@@ -134,6 +152,7 @@ def test_mcp_runs_code_only_with_a_stdio_option(
 
 def test_mcp_text_fields(tmp_path: Path) -> None:
     root = tmp_path / "repo"
+    _declare(root)
     _write(
         root / "integrations" / "catalog" / "x.json",
         {
@@ -169,6 +188,7 @@ def test_bad_integration_files_are_errors_and_others_still_load(
     tmp_path: Path, content, message
 ) -> None:
     root = tmp_path / "repo"
+    _declare(root)
     _write(root / "integrations" / "catalog" / "bad.json", content)
     _write(root / "integrations" / "catalog" / "good.json", {"id": "good"})
 
@@ -200,6 +220,7 @@ def test_bad_integration_files_are_errors_and_others_still_load(
 )
 def test_bad_app_catalogs_are_errors(tmp_path: Path, content, entry, message) -> None:
     root = tmp_path / "repo"
+    _declare(root)
     _write(root / "apps" / "catalog.json", content)
 
     catalog = _read(root)
@@ -212,6 +233,7 @@ def test_bad_app_catalogs_are_errors(tmp_path: Path, content, entry, message) ->
 
 def test_apps_run_code_and_only_true_beta_is_a_tag(tmp_path: Path) -> None:
     root = tmp_path / "repo"
+    _declare(root)
     _write(
         root / "apps" / "catalog.json",
         [
@@ -253,6 +275,7 @@ def test_apps_run_code_and_only_true_beta_is_a_tag(tmp_path: Path) -> None:
 )
 def test_template_requirements(tmp_path: Path, requires, expected) -> None:
     root = tmp_path / "repo"
+    _declare(root)
     _write(
         root / "automations" / "catalog" / "t" / "manifest.json",
         {"id": "t", "requires": requires, "category": "ops"},
@@ -275,6 +298,7 @@ def test_template_requirements(tmp_path: Path, requires, expected) -> None:
 )
 def test_bad_template_manifests_are_errors(tmp_path: Path, content, message) -> None:
     root = tmp_path / "repo"
+    _declare(root)
     _write(root / "automations" / "catalog" / "bad" / "manifest.json", content)
     (root / "automations" / "catalog" / "no-manifest").mkdir(parents=True)
 
