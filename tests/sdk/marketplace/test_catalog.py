@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import pytest
 
-from openhands.sdk.marketplace import MarketplaceRegistration
+from openhands.sdk.marketplace import Marketplace, MarketplaceRegistration
 from openhands.sdk.marketplace.catalog import (
     CatalogContext,
     CatalogEntry,
@@ -40,7 +40,7 @@ def _manifest(
     root: Path,
     plugins: list | None = None,
     skills: list | None = None,
-    catalogs: dict | None = None,
+    catalogs: object = None,
 ) -> None:
     """Write a manifest; it declares ``notes/*.json`` unless told otherwise."""
     _write(
@@ -296,19 +296,65 @@ def test_a_kind_file_holds_one_entry_or_a_list(tmp_path: Path) -> None:
     assert [e.id for e in catalog.entries] == ["note:a@m", "note:b@m", "note:c@m"]
 
 
-def test_a_declared_kind_without_a_reader_is_an_error(tmp_path: Path) -> None:
+def test_a_declared_kind_without_a_reader_is_skipped(tmp_path: Path) -> None:
     root = tmp_path / "repo"
-    _manifest(root)
+    _manifest(root, catalogs={"note": "notes/*.json", "newer": "/not a glob"})
     _write(root / "notes" / "a.json", {"id": "a"})
 
     catalog = _local(root, readers={})
 
-    assert catalog.entries == []
-    (error,) = catalog.errors
-    assert (error.kind, error.entry, error.message) == (
-        "note",
-        None,
-        "No reader for this kind",
+    assert (catalog.entries, catalog.errors) == ([], [])
+
+
+@pytest.mark.parametrize(
+    ("catalogs", "error"),
+    [
+        (["note"], (None, None)),
+        ("notes/*.json", (None, None)),
+        ({"note": 5}, ("note", None)),
+        ({"note": ["notes/*.json"]}, ("note", None)),
+    ],
+)
+def test_a_badly_shaped_declaration_is_an_error_and_the_manifest_still_loads(
+    tmp_path: Path, catalogs, error
+) -> None:
+    root = tmp_path / "repo"
+    _manifest(root, skills=[{"name": "s", "source": "./skills/s"}], catalogs=catalogs)
+    _skill(root / "skills" / "s", "s")
+    _write(root / "notes" / "a.json", {"id": "a"})
+
+    catalog = _local(root)
+
+    assert [e.id for e in catalog.entries] == ["skill:s@m"]
+    assert _errors(catalog) == {error}
+    # Plugin and skill installs read the same manifest.
+    assert [s.name for s in Marketplace.load(root).skills] == ["s"]
+
+
+@pytest.mark.parametrize("directory", [".plugin", ".claude-plugin"])
+def test_kinds_are_declared_in_either_manifest_folder(
+    tmp_path: Path, directory
+) -> None:
+    root = tmp_path / "repo"
+    _write(
+        root / directory / "marketplace.json",
+        {"name": "m", "owner": {"name": "M"}, "catalogs": {"note": "notes/*.json"}},
+    )
+    _write(root / "notes" / "a.json", {"id": "a"})
+
+    assert [e.id for e in _local(root).entries] == ["note:a@m"]
+
+
+def test_globs_are_relative_to_the_registration_repo_path(tmp_path: Path) -> None:
+    root = tmp_path / "ext"  # what fetching repo_path="ext" gives
+    _manifest(root)
+    _write(root / "notes" / "x.json", {"id": "x", "source": "./notes/x"})
+    (root / "notes" / "x").mkdir()
+
+    (entry,) = _git(root, "ext").entries
+
+    assert entry.install_source == CatalogInstallSource(
+        source="github:acme/m", ref="main", repo_path="ext/notes/x"
     )
 
 
@@ -580,8 +626,6 @@ def test_a_bad_glob_is_an_error_and_other_kinds_still_load(
         # A structured source without its repository fails the whole manifest.
         '{"name": "m", "owner": {"name": "M"},'
         ' "plugins": [{"name": "b", "source": {"source": "github"}}]}',
-        '{"name": "m", "owner": {"name": "M"}, "catalogs": {"note": 5}}',
-        '{"name": "m", "owner": {"name": "M"}, "catalogs": ["note"]}',
     ],
 )
 def test_invalid_manifest_is_one_error(tmp_path: Path, manifest) -> None:
