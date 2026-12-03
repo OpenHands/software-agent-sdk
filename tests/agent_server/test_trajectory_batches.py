@@ -9,7 +9,7 @@ import httpx
 import pytest
 
 from openhands.agent_server.event_service import EventService, StoredConversation
-from openhands.agent_server.persistence import trajectory_webhook
+from openhands.agent_server.persistence import trajectory_batches, trajectory_webhook
 from openhands.agent_server.persistence.trajectory_archive import (
     ArchiveGap,
     DirectoryStore,
@@ -19,10 +19,13 @@ from openhands.agent_server.persistence.trajectory_archive import (
     read_segments,
 )
 from openhands.agent_server.persistence.trajectory_batches import (
+    FragmentManifest,
     archive_prefix,
     archive_through,
     batch_after,
     commit_batch,
+    commit_fragmented,
+    store_fragment,
 )
 from openhands.agent_server.persistence.trajectory_validation import Admission, compare
 from openhands.sdk import LLM, Agent, LocalWorkspace, Message, TextContent
@@ -30,7 +33,7 @@ from openhands.sdk.observability.trajectory_capture import (
     Run,
     ShadowCapture,
 )
-from openhands.sdk.observability.trajectory_journal import Journal
+from openhands.sdk.observability.trajectory_journal import Journal, digest
 from openhands.sdk.security.confirmation_policy import NeverConfirm
 
 
@@ -86,6 +89,57 @@ def test_acknowledged_batches_replay_through_the_existing_seal_reader(tmp_path):
     comparison = compare(admission, evidence, None)
     assert comparison["missing_runs"] == [lost_run]
     assert not comparison["shadow_eligible"]
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_acknowledgment_requires_all_published_segments(tmp_path, corrupt):
+    conversation = str(uuid4())
+    journal = Journal(tmp_path / "spool", conversation)
+    store = DirectoryStore(tmp_path / "archive")
+    for sequence in (1, 2):
+        journal.append("test_record", {"sequence": sequence})
+        data, _ = batch_after(journal, sequence - 1)
+        assert commit_batch(store, conversation, sequence, data) == sequence
+    head_key = f"{archive_prefix(conversation)}/head.json"
+    head = store.head(head_key)
+    assert head is not None
+    seal = read_seal(store, ObjectRef.model_validate_json(head.data))
+    path = store.root / seal.segments[0].object.key
+    content = path.read_bytes()
+    if corrupt:
+        path.write_bytes(bytes(len(content)))
+    else:
+        path.unlink()
+    with pytest.raises(ArchiveGap):
+        archive_through(store, conversation)
+    duplicate, _ = batch_after(journal, 1)
+    with pytest.raises(ArchiveGap):
+        commit_batch(store, conversation, 2, duplicate)
+    journal.append("test_record", {"sequence": 3})
+    data, _ = batch_after(journal, 2)
+    with pytest.raises(ArchiveGap):
+        commit_batch(store, conversation, 3, data)
+    assert store.head(head_key) == head
+    path.write_bytes(content)
+    assert archive_through(store, conversation) == 2
+    assert commit_batch(store, conversation, 3, data) == 3
+
+
+def test_fragment_checksum_mismatch_is_a_hard_failure(tmp_path, monkeypatch):
+    conversation = str(uuid4())
+    store = DirectoryStore(tmp_path / "archive")
+    monkeypatch.setattr(trajectory_batches, "MAX_BATCH_BYTES", 4)
+    first, second = b"abcd", b"e\n"
+    refs = [
+        store_fragment(store, conversation, digest(data), data)
+        for data in (first, second)
+    ]
+    (store.root / refs[0].key).write_bytes(b"dcba")
+    manifest = FragmentManifest(sha256=digest(first + second), fragments=refs)
+
+    with pytest.raises(ArchiveGap, match="Checksum mismatch"):
+        commit_fragmented(store, conversation, 1, manifest.model_dump_json().encode())
+    assert archive_through(store, conversation) == 0
 
 
 @pytest.mark.asyncio

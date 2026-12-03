@@ -1,7 +1,7 @@
 import gzip
 import json
-from collections.abc import Iterator
-from typing import Annotated, Any
+from collections.abc import Iterable, Iterator
+from typing import Annotated, Any, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
@@ -10,6 +10,7 @@ from openhands.agent_server.persistence.trajectory_archive import (
     Hash,
     ObjectRef,
     ObjectStore,
+    ObjectUnavailable,
     Seal,
     Segment,
     _check_record,
@@ -29,6 +30,11 @@ from openhands.sdk.observability.trajectory_journal import (
 MAX_BATCH_BYTES = 4 * 1024 * 1024
 MAX_BATCH_RECORDS = 128
 _payload_refs = TypeAdapter(list[Hash])
+
+
+@runtime_checkable
+class _PinnedStore(Protocol):
+    def check_pins(self, refs: Iterable[ObjectRef]) -> None: ...
 
 
 class FragmentManifest(BaseModel):
@@ -70,7 +76,10 @@ def store_fragment(
 ) -> ObjectRef:
     if not 0 < len(data) <= MAX_BATCH_BYTES or digest(data) != checksum:
         raise ValueError("Invalid trajectory fragment")
-    return _persist(store, fragment_key(conversation_id, checksum), data)
+    try:
+        return _persist(store, fragment_key(conversation_id, checksum), data)
+    except ObjectUnavailable as exc:
+        raise OSError("Staged trajectory fragment is unavailable") from exc
 
 
 def commit_fragmented(
@@ -85,7 +94,10 @@ def commit_fragmented(
         for index, ref in enumerate(fragments)
     ):
         raise ValueError("Invalid trajectory fragment manifest")
-    data = b"".join(verified_bytes(store, ref) for ref in fragments)
+    try:
+        data = b"".join(verified_bytes(store, ref) for ref in fragments)
+    except ObjectUnavailable as exc:
+        raise OSError("Staged trajectory fragment is unavailable") from exc
     if digest(data) != parsed.sha256 or data.count(b"\n") != 1:
         raise ValueError("Invalid fragmented trajectory record")
     return _commit(store, conversation_id, first, data)
@@ -101,6 +113,7 @@ def archive_through(store: ObjectStore, conversation_id: str) -> int:
     seal = read_seal(store, ObjectRef.model_validate_json(head.data))
     if seal.conversation_id != conversation_id:
         raise ArchiveGap("Archive head belongs to another conversation")
+    _verify_pins(store, (segment.object for segment in seal.segments))
     marker_key = f"{prefix}/published.json"
     if store.head(marker_key) is None:
         _persist(store, marker_key, encode({"conversation_id": conversation_id}))
@@ -130,16 +143,31 @@ def _read_row(line: bytes, seal: Seal, sequence: int) -> tuple[Record, dict[str,
     return record, payloads
 
 
-def _archived_rows(store: ObjectStore, segment: Segment) -> Iterator[tuple[int, bytes]]:
+def _verify_pins(store: ObjectStore, refs: Iterable[ObjectRef]) -> None:
+    if isinstance(store, _PinnedStore):
+        store.check_pins(refs)
+        return
+    for ref in refs:
+        verified_bytes(store, ref)
+
+
+def _archived_rows(
+    store: ObjectStore, segment: Segment, verified: set[ObjectRef]
+) -> Iterator[tuple[int, bytes]]:
     plain = _decompress(verified_bytes(store, segment.object), segment)
     lines = plain.splitlines()
     if len(lines) != segment.last - segment.first + 1:
         raise ArchiveGap("Archived trajectory range has missing or extra records")
+    verified.add(segment.object)
     return enumerate(lines, segment.first)
 
 
 def _verify_overlap(
-    store: ObjectStore, previous: Seal, first: int, rows: list[bytes]
+    store: ObjectStore,
+    previous: Seal,
+    first: int,
+    rows: list[bytes],
+    verified: set[ObjectRef],
 ) -> int:
     through = min(previous.through, first + len(rows) - 1)
     for segment in previous.segments:
@@ -147,7 +175,7 @@ def _verify_overlap(
             continue
         if segment.first > through:
             break
-        for sequence, archived in _archived_rows(store, segment):
+        for sequence, archived in _archived_rows(store, segment, verified):
             if first <= sequence <= through and archived != rows[sequence - first]:
                 raise ArchiveGap(
                     "Trajectory batch conflicts with the acknowledged prefix"
@@ -156,14 +184,18 @@ def _verify_overlap(
 
 
 def _verify_payload_refs(
-    store: ObjectStore, previous: Seal, first: int, missing: set[str]
+    store: ObjectStore,
+    previous: Seal,
+    first: int,
+    missing: set[str],
+    verified: set[ObjectRef],
 ) -> None:
     for segment in reversed(previous.segments):
         if not missing:
             return
         if segment.first >= first:
             continue
-        for sequence, line in _archived_rows(store, segment):
+        for sequence, line in _archived_rows(store, segment, verified):
             if sequence >= first:
                 break
             _, payloads = _read_row(line, previous, sequence)
@@ -195,7 +227,8 @@ def _commit(store: ObjectStore, conversation_id: str, first: int, data: bytes) -
 
     if first > previous.through + 1:
         raise ArchiveGap("Trajectory batch leaves a sequence gap")
-    overlap = _verify_overlap(store, previous, first, rows)
+    verified: set[ObjectRef] = set()
+    overlap = _verify_overlap(store, previous, first, rows, verified)
 
     runs = dict(previous.runs)
     known: set[str] = set()
@@ -213,7 +246,15 @@ def _commit(store: ObjectStore, conversation_id: str, first: int, data: bytes) -
             and record.run_id is not None
         ):
             runs[record.run_id] = record.data.get("status", "unfinished")
-    _verify_payload_refs(store, previous, first, missing)
+    _verify_payload_refs(store, previous, first, missing, verified)
+    _verify_pins(
+        store,
+        (
+            segment.object
+            for segment in previous.segments
+            if segment.object not in verified
+        ),
+    )
 
     if overlap == len(rows):
         if marker is None:

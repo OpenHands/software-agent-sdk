@@ -73,11 +73,16 @@ class ArchiveGap(ValueError):
     pass
 
 
+class ObjectUnavailable(ArchiveGap):
+    pass
+
+
 def verified_bytes(store: ObjectStore, ref: ObjectRef) -> bytes:
     try:
         data = store.get(ref)
     except (OSError, ValueError) as exc:
-        raise ArchiveGap(
+        error = ObjectUnavailable if isinstance(exc, OSError) else ArchiveGap
+        raise error(
             f"Unavailable object {ref.key} generation {ref.generation}"
         ) from exc
     if len(data) != ref.size or digest(data) != ref.sha256:
