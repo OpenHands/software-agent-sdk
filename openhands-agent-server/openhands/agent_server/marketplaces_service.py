@@ -13,12 +13,11 @@ and kept in memory until the source is refreshed or changed.
 
 import os
 import threading
-from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Final, Literal, get_args
+from typing import Any, Final, Literal
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field
@@ -38,6 +37,7 @@ from openhands.sdk.extensions.fetch import (
     SourceType,
     parse_extension_source,
 )
+from openhands.sdk.extensions.installation import InstallationInfo
 from openhands.sdk.logger import get_logger
 from openhands.sdk.marketplace import MarketplaceRegistration
 from openhands.sdk.marketplace.catalog import (
@@ -54,6 +54,7 @@ from openhands.sdk.skills.skill import (
     PUBLIC_SKILLS_REPO,
     public_catalog_enabled,
 )
+from openhands.sdk.skills.utils import SecretLookup
 from openhands.sdk.utils.datetime import utc_now
 
 
@@ -61,13 +62,10 @@ logger = get_logger(__name__)
 
 DEFAULT_MARKETPLACE_NAME: Final[str] = "openhands-extensions"
 
-CATALOG_KINDS: Final[tuple[CatalogKind, ...]] = get_args(CatalogKind)
 
 TOKEN_SOURCE_ERROR: Final[str] = (
     "A token can only be used with a GitHub shorthand or an https git URL"
 )
-
-SecretLookup = Callable[[str], str | None]
 
 
 class MarketplaceSource(BaseModel):
@@ -88,9 +86,6 @@ class MarketplaceSource(BaseModel):
         default=None, description="Commit of the last fetched catalog"
     )
     last_refreshed_at: datetime | None = None
-    counts: dict[str, int] = Field(
-        default_factory=dict, description="Entries per kind in the last catalog"
-    )
     error_count: int = 0
 
 
@@ -124,21 +119,12 @@ class CombinedMarketplaceCatalog(BaseModel):
 
 
 @dataclass(frozen=True, slots=True)
-class InstalledItem:
-    """A skill, plugin or App installed on this server, and where it came from."""
-
-    name: str
-    source: str
-    repo_path: str | None
-
-
-@dataclass(frozen=True, slots=True)
 class Installs:
     """What this server has installed, read once per catalog request."""
 
-    skills: Sequence[InstalledItem]
-    plugins: Sequence[InstalledItem]
-    apps: Sequence[InstalledItem]
+    skills: Sequence[InstallationInfo]
+    plugins: Sequence[InstallationInfo]
+    apps: Sequence[InstallationInfo]
     mcp_servers: Mapping[str, MCPServer]
 
 
@@ -150,15 +136,9 @@ class ScopedSource(ScopedMarketplace):
     token_secret: str | None
     is_default: bool
 
-    @property
-    def fingerprint(self) -> tuple[object, ...]:
-        r = self.registration
-        return (r.source, r.ref, r.repo_path, self.token_secret)
-
 
 @dataclass(frozen=True, slots=True)
 class _CachedCatalog:
-    fingerprint: tuple[object, ...]
     catalog: MarketplaceCatalog
     refreshed_at: datetime
 
@@ -197,7 +177,6 @@ def list_sources(config: Config, settings: PersistedSettings) -> list[ScopedSour
     sources: list[ScopedSource] = []
     for scoped in compose_marketplaces(
         instance_marketplaces(config.registered_marketplaces),
-        None,
         list(personal.values()),
     ):
         stored = personal.get(scoped.name) if scoped.scope == "personal" else None
@@ -219,11 +198,6 @@ def describe(source: ScopedSource) -> MarketplaceSource:
     registration = source.registration
     with _cache_lock:
         cached = _cache.get(source.name)
-    if cached is not None and cached.fingerprint != source.fingerprint:
-        cached = None
-    counts: Counter[str] = Counter()
-    if cached is not None:
-        counts.update(entry.kind for entry in cached.catalog.entries)
     return MarketplaceSource(
         name=source.name,
         source=registration.source,
@@ -236,7 +210,6 @@ def describe(source: ScopedSource) -> MarketplaceSource:
         is_default=source.is_default,
         resolved_ref=cached.catalog.resolved_ref if cached else None,
         last_refreshed_at=cached.refreshed_at if cached else None,
-        counts={kind: counts[kind] for kind in CATALOG_KINDS} if cached else {},
         error_count=len(cached.catalog.errors) if cached else 0,
     )
 
@@ -249,7 +222,6 @@ def get_catalog(
         cached = _cache.get(source.name)
     if (
         cached is not None
-        and cached.fingerprint == source.fingerprint
         and not refresh
         and not (
             _fetch_failed(cached.catalog)
@@ -260,7 +232,7 @@ def get_catalog(
 
     catalog = _fetch(source, lookup)
     with _cache_lock:
-        _cache[source.name] = _CachedCatalog(source.fingerprint, catalog, utc_now())
+        _cache[source.name] = _CachedCatalog(catalog, utc_now())
     return catalog
 
 
@@ -314,7 +286,7 @@ def conversation_marketplaces(
             auto_load=m.auto_load,
         )
         for scoped in compose_marketplaces(
-            instance_marketplaces(registered), None, settings.marketplaces
+            instance_marketplaces(registered), settings.marketplaces
         )
         if scoped.scope == "personal"
         and (m := stored[scoped.name]).trusted

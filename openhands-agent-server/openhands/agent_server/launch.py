@@ -74,7 +74,7 @@ def server_launch_stores(
     settings: PersistedSettings,
     stores: ServerStores,
     cipher: Cipher | None,
-    registered_marketplaces: Sequence[MarketplaceRegistration] = (),
+    registered_marketplaces: Sequence[MarketplaceRegistration],
 ) -> LaunchStores:
     llm_store = stores.llm_profiles
     verification = getattr(settings.agent_settings, "verification", None)
@@ -88,7 +88,7 @@ def server_launch_stores(
         agent_profiles=stores.agent_profiles,
         meta_profiles=MetaProfileStore(base_dir=default_meta_profile_dir()),
         cipher=cipher,
-        registered_marketplaces=lambda: conversation_marketplaces(
+        registered_marketplaces=conversation_marketplaces(
             settings, registered_marketplaces
         ),
     )

@@ -67,9 +67,7 @@ class LaunchStores:
     cipher: Cipher | None = None
     # Marketplaces an OpenHands profile launch loads auto_load plugins and
     # skills from at conversation start; ACP launches ignore them.
-    registered_marketplaces: Callable[[], Sequence[MarketplaceRegistration]] | None = (
-        None
-    )
+    registered_marketplaces: Sequence[MarketplaceRegistration] = ()
 
 
 @dataclass(frozen=True)
@@ -177,11 +175,7 @@ def _resolve_openhands(
             meta_profile=meta_profile,
             meta_profile_llms=meta_llms,
             critic_api_key=stores.critic_api_key,
-            registered_marketplaces=(
-                stores.registered_marketplaces()
-                if stores.registered_marketplaces is not None
-                else ()
-            ),
+            registered_marketplaces=stores.registered_marketplaces,
         )
     except ValueError as exc:
         raise AgentLaunchError(str(exc)) from exc

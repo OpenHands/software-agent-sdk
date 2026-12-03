@@ -60,10 +60,9 @@ export class MarketplacesClient {
 
   /** Entries of every marketplace, or of one when `marketplace` is given. */
   async getCatalog(marketplace?: string): Promise<CombinedMarketplaceCatalog> {
-    const query =
-      marketplace === undefined ? '' : `?marketplace=${encodeURIComponent(marketplace)}`;
     const response = await this.client.get<CombinedMarketplaceCatalog>(
-      `/api/marketplaces/catalog${query}`
+      '/api/marketplaces/catalog',
+      { params: { marketplace } }
     );
     return response.data;
   }

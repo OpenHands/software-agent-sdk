@@ -13,11 +13,13 @@ from typing import Final, Literal
 from fastapi import APIRouter, Depends, Request, Response, status
 from pydantic import BaseModel, Field, ValidationError
 
+from openhands.agent_server.canvas_extensions.installed import (
+    list_installed_canvas_extensions,
+)
 from openhands.agent_server.canvas_extensions_router import (
     InstallCanvasExtensionRequest,
     InstalledCanvasExtensionResponse,
     install_canvas_extension_endpoint,
-    list_installed_canvas_extensions_endpoint,
 )
 from openhands.agent_server.config import Config
 from openhands.agent_server.dependencies import (
@@ -29,16 +31,13 @@ from openhands.agent_server.dependencies import (
 from openhands.agent_server.errors import error_responses
 from openhands.agent_server.marketplaces_composition import (
     derive_marketplace_name,
-    duplicate_marketplace_names,
 )
 from openhands.agent_server.marketplaces_service import (
     TOKEN_SOURCE_ERROR,
     CombinedMarketplaceCatalog,
-    InstalledItem,
     Installs,
     MarketplaceSource,
     ScopedSource,
-    SecretLookup,
     combined_catalog,
     describe,
     forget,
@@ -61,15 +60,15 @@ from openhands.agent_server.plugins_router import (
     InstalledPluginResponse,
     InstallPluginRequest,
     install_plugin_endpoint,
-    list_installed_plugins_endpoint,
 )
+from openhands.agent_server.plugins_service import service_list_installed_plugins
 from openhands.agent_server.settings_router import create_mcp_server
 from openhands.agent_server.skills_router import (
     InstalledSkillResponse,
     InstallSkillRequest,
     install_skill_endpoint,
-    list_installed_skills_endpoint,
 )
+from openhands.agent_server.skills_service import service_list_installed_skills
 from openhands.sdk.errors import Conflict, Forbidden, NotFound, Unprocessable
 from openhands.sdk.mcp.config import MCPServer
 
@@ -201,7 +200,7 @@ def add_marketplace(
     name = request.name or derive_marketplace_name(request.source)
     if not re.fullmatch(MARKETPLACE_NAME_PATTERN, name):
         raise Unprocessable("Cannot derive a valid name from the source; give one")
-    lookup = _secret_lookup(secrets_store)
+    lookup = secrets_store.get_secret
     if request.token_secret is not None:
         if token_url(request.source, request.token_secret) is None:
             raise Unprocessable(TOKEN_SOURCE_ERROR)
@@ -226,7 +225,7 @@ def add_marketplace(
     def apply(settings: PersistedSettings) -> PersistedSettings:
         sources = list_sources(config, settings)
         taken = [source.name for source in sources]
-        if duplicate_marketplace_names([stored], reserved_names=taken):
+        if name in taken:
             raise Conflict(f"A marketplace named '{name}' already exists")
         for source in sources:
             if location in source_locations(source):
@@ -239,8 +238,7 @@ def add_marketplace(
 
     settings = _update_settings(settings_store, apply)
     source = _require(list_sources(config, settings), name)
-    forget(name)
-    get_catalog(source, lookup)
+    get_catalog(source, lookup, refresh=True)
     return describe(source)
 
 
@@ -322,7 +320,7 @@ def refresh_marketplace(
 ) -> MarketplaceSource:
     """Fetch the marketplace again and return its new state."""
     source = _require(list_sources(config, _load_settings(settings_store)), name)
-    get_catalog(source, _secret_lookup(secrets_store), refresh=True)
+    get_catalog(source, secrets_store.get_secret, refresh=True)
     return describe(source)
 
 
@@ -348,7 +346,7 @@ def get_marketplace_catalog(
     sources = list_sources(config, settings)
     if marketplace is not None:
         sources = [_require(sources, marketplace)]
-    return combined_catalog(sources, _secret_lookup(secrets_store), _installs(settings))
+    return combined_catalog(sources, secrets_store.get_secret, _installs(settings))
 
 
 @marketplaces_router.post(
@@ -394,7 +392,7 @@ async def install_marketplace_entry(
         raise Unprocessable(
             "Installing from a marketplace that needs a token is not supported yet"
         )
-    catalog = await run_store(get_catalog, source, _secret_lookup(secrets_store))
+    catalog = await run_store(get_catalog, source, secrets_store.get_secret)
     entry = next(
         (
             e
@@ -444,24 +442,16 @@ async def install_marketplace_entry(
 
 
 def _installs(settings: PersistedSettings) -> Installs:
-    """What is installed, read the way the per-kind pages read it."""
-
-    def items(records) -> list[InstalledItem]:
-        return [InstalledItem(r.name, r.source, r.repo_path) for r in records]
-
     return Installs(
-        skills=items(list_installed_skills_endpoint().skills),
-        plugins=items(list_installed_plugins_endpoint().plugins),
-        apps=items(list_installed_canvas_extensions_endpoint().canvas_extensions),
+        skills=service_list_installed_skills(),
+        plugins=service_list_installed_plugins(),
+        apps=list_installed_canvas_extensions(),
         mcp_servers=settings.agent_settings.mcp_config,
     )
 
 
 def _load_settings(store: FileSettingsStore) -> PersistedSettings:
-    try:
-        return store.load() or PersistedSettings()
-    except RuntimeError:
-        raise Conflict(_CORRUPT_SETTINGS)
+    return store.load_existing() or PersistedSettings()
 
 
 def _update_settings(
@@ -487,7 +477,3 @@ def _require_personal(config: Config, settings: PersistedSettings, name: str) ->
         return
     _require(list_sources(config, settings), name)
     raise Forbidden(f"Marketplace '{name}' is set by the instance")
-
-
-def _secret_lookup(store: FileSecretsStore) -> SecretLookup:
-    return store.get_secret

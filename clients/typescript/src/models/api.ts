@@ -4,7 +4,7 @@
 
 import type { HookConfig } from '../hooks';
 import type { LLM } from '../types/base';
-import type { CanvasExtensionManifest } from '../generated/agent-server-schema';
+import type { InstalledCanvasExtensionResponse } from '../generated/agent-server-schema';
 import type { MCPServer as McpSettingsServer } from './mcp-settings';
 
 export interface AliveStatus {
@@ -229,7 +229,7 @@ export interface MarketplaceCatalogResponse {
 }
 
 /** Who registered a marketplace; narrower scopes only add names. */
-export type MarketplaceScope = 'instance' | 'org' | 'personal';
+export type MarketplaceScope = 'instance' | 'personal';
 
 export type MarketplaceCatalogKind = 'skill' | 'plugin' | 'mcp' | 'app' | 'automation';
 
@@ -248,8 +248,6 @@ export interface MarketplaceSource {
   is_default: boolean;
   resolved_ref: string | null;
   last_refreshed_at: string | null;
-  /** Entries per kind in the last fetched catalog; empty before the first fetch. */
-  counts: Partial<Record<MarketplaceCatalogKind, number>>;
   error_count: number;
 }
 
@@ -332,26 +330,12 @@ export interface InstallMarketplaceEntryRequest {
   mcp_server?: McpSettingsServer;
 }
 
-export interface InstalledAppInfo {
-  name: string;
-  version: string;
-  description: string;
-  enabled: boolean;
-  source: string;
-  requested_ref: string | null;
-  resolved_ref: string | null;
-  repo_path: string | null;
-  installed_at: string;
-  install_path: string;
-  manifest: CanvasExtensionManifest | null;
-}
-
 /** The field matching `kind` is set: `settings_key` for an MCP server. */
 export interface InstallMarketplaceEntryResponse {
   kind: MarketplaceInstallKind;
   skill: InstalledSkillInfo | null;
   plugin: InstalledPluginInfo | null;
-  app: InstalledAppInfo | null;
+  app: InstalledCanvasExtensionResponse | null;
   settings_key: string | null;
 }
 

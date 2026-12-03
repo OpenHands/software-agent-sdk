@@ -325,7 +325,7 @@ describe('Auxiliary API clients', () => {
       const calls = (global.fetch as Mock).mock.calls;
       expect(calls[0][0]).toBe('http://example.com/api/marketplaces/catalog');
       expect(calls[1][0]).toBe(
-        'http://example.com/api/marketplaces/catalog?marketplace=acme%20tools'
+        'http://example.com/api/marketplaces/catalog?marketplace=acme+tools'
       );
     });
 

@@ -416,7 +416,6 @@ export type {
   AddMarketplaceRequest,
   UpdateMarketplaceRequest,
   InstallMarketplaceEntryRequest,
-  InstalledAppInfo,
   InstallMarketplaceEntryResponse,
   PluginsRequest,
   PluginInfo,

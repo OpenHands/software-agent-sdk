@@ -71,7 +71,7 @@ def test_registered_marketplaces_reach_an_openhands_profile_context():
     marketplace = MarketplaceRegistration(
         name="mine", source="github:me/skills", auto_load=True
     )
-    stores = replace(fakes.stores(), registered_marketplaces=lambda: [marketplace])
+    stores = replace(fakes.stores(), registered_marketplaces=[marketplace])
 
     with_marketplaces = _openhands(resolve(_profile(), stores))
     without = _openhands(resolve(_profile(), fakes.stores()))

@@ -12,7 +12,7 @@ from fastapi import FastAPI
 from pydantic import BaseModel
 
 from openhands.agent_server import marketplaces_router, marketplaces_service
-from openhands.agent_server.api import add_domain_error_handler
+from openhands.agent_server.api import _add_exception_handlers
 from openhands.agent_server.canvas_extensions_router import (
     InstalledCanvasExtensionResponse,
 )
@@ -94,15 +94,13 @@ def default_marketplace(tmp_path: Path, monkeypatch) -> Path:
 def installed(monkeypatch) -> dict[str, list[SimpleNamespace]]:
     """Installed skills, plugins and Apps, kept in memory instead of on disk."""
     records: dict[str, list[SimpleNamespace]] = {"skill": [], "plugin": [], "app": []}
-    for kind, endpoint, field in [
-        ("skill", "list_installed_skills_endpoint", "skills"),
-        ("plugin", "list_installed_plugins_endpoint", "plugins"),
-        ("app", "list_installed_canvas_extensions_endpoint", "canvas_extensions"),
+    for kind, function in [
+        ("skill", "service_list_installed_skills"),
+        ("plugin", "service_list_installed_plugins"),
+        ("app", "list_installed_canvas_extensions"),
     ]:
         monkeypatch.setattr(
-            marketplaces_router,
-            endpoint,
-            lambda kind=kind, field=field: SimpleNamespace(**{field: records[kind]}),
+            marketplaces_router, function, lambda kind=kind: records[kind]
         )
     return records
 
@@ -162,7 +160,7 @@ def make_client(
 ) -> Callable[..., httpx.AsyncClient]:
     def make(registered: list[MarketplaceRegistration] | None = None):
         app = FastAPI()
-        add_domain_error_handler(app)
+        _add_exception_handlers(app)
         app.dependency_overrides[get_settings_store] = lambda: server_stores.settings
         app.dependency_overrides[get_secrets_store] = lambda: server_stores.secrets
         app.dependency_overrides[get_stores] = lambda: server_stores
@@ -244,17 +242,13 @@ async def test_added_marketplace_is_stored_untrusted_and_shares_the_catalog(
         False,
         False,
     )
-    assert added["counts"] == {
-        "skill": 1,
-        "plugin": 1,
-        "mcp": 1,
-        "app": 1,
-        "automation": 0,
-    }
     stored = server_stores.settings.load()
     assert stored is not None and [m.name for m in stored.marketplaces] == ["acme"]
     combined = (await client.get("/api/marketplaces/catalog")).json()
-    assert {e["marketplace"] for e in combined["entries"]} == {DEFAULT, "acme"}
+    assert sorted(
+        e["kind"] for e in combined["entries"] if e["marketplace"] == "acme"
+    ) == ["app", "mcp", "plugin", "skill"]
+    assert DEFAULT in {e["marketplace"] for e in combined["entries"]}
 
 
 @pytest.mark.parametrize(
@@ -408,11 +402,9 @@ async def test_patch_changes_only_what_it_names(
 async def test_unreadable_settings_are_a_conflict(
     client, server_stores, monkeypatch, method
 ):
-    def broken(*_args, **_kwargs):
-        raise RuntimeError("wrong key")
-
-    monkeypatch.setattr(server_stores.settings, "load", broken)
-    monkeypatch.setattr(server_stores.settings, "update", broken)
+    store = server_stores.settings
+    store.persistence_dir.mkdir(parents=True, exist_ok=True)
+    (store.persistence_dir / store.filename).write_text("{not json")
 
     response = await client.request(
         method,
@@ -429,11 +421,15 @@ async def test_refresh_reads_the_marketplace_again(client, tmp_path):
     await _add(client, root, name="acme")
     _write(root / "integrations" / "catalog" / "second.json", {"id": "second"})
 
-    listed = (await client.get("/api/marketplaces")).json()
+    async def mcp_names() -> list[str]:
+        catalog = await client.get("/api/marketplaces/catalog?marketplace=acme")
+        return [e["name"] for e in catalog.json()["entries"] if e["kind"] == "mcp"]
+
+    cached = await mcp_names()
     refreshed = await client.post("/api/marketplaces/acme/refresh")
 
-    cached = next(m for m in listed if m["name"] == "acme")
-    assert (cached["counts"]["mcp"], refreshed.json()["counts"]["mcp"]) == (1, 2)
+    assert refreshed.status_code == 200
+    assert (cached, await mcp_names()) == (["acme-mcp"], ["acme-mcp", "second"])
 
 
 # -- installing ---------------------------------------------------------------
