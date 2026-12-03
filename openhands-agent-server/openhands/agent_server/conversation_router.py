@@ -9,6 +9,7 @@ from fastapi import (
     Body,
     Depends,
     Header,
+    HTTPException,
     Query,
     Request,
     Response,
@@ -76,6 +77,7 @@ from openhands.sdk.errors import (
     Invalid,
     NotFound,
     RateLimited,
+    Unavailable,
     Unprocessable,
     UpstreamTimeout,
 )
@@ -374,13 +376,36 @@ async def start_conversation(
         metadata=x_openhands_observability_metadata,
         parent_span_context=x_openhands_observability_parent_span_context,
     )
+    forwarded = http_request.headers.get("X-OpenHands-Trajectory-Ingress")
+    reference = ingress_reference(forwarded)
+    if forwarded is not None and (
+        reference is None
+        or (
+            request.initial_message is not None
+            and request.initial_message.sender_conversation_id is not None
+        )
+    ):
+        raise HTTPException(
+            status.HTTP_412_PRECONDITION_FAILED,
+            "Conversation trajectory ingress is unavailable",
+        )
     try:
-        with use_ingress(
-            ingress_reference(
-                http_request.headers.get("X-OpenHands-Trajectory-Ingress")
-            )
-        ):
+        with use_ingress(reference):
             info, is_new = await conversation_service.start_conversation(request)
+            if reference is not None and request.initial_message is not None:
+                event_id = str(UUID(reference))
+                event_service = await conversation_service.get_event_service(info.id)
+                if event_service is None:
+                    raise Unavailable("Conversation trajectory ingress is unavailable")
+                if not is_new:
+                    await event_service.send_message(
+                        request.initial_message.create_message(),
+                        run=True,
+                        keep_goal_loop=True,
+                    )
+                if await event_service.get_event(event_id) is None:
+                    raise Unavailable("Conversation trajectory input is unavailable")
+                response.headers["X-OpenHands-Trajectory-Event-ID"] = event_id
     except (ProfileNotFound, AgentLaunchError, LaunchStoreError) as e:
         raise launch_error(e) from e
     except ClientToolRegistrationError as e:
@@ -461,7 +486,7 @@ async def run_conversation(
         raise NotFound()
 
     try:
-        await event_service.run()
+        await event_service.run(external_request=True)
     except ConversationAlreadyRunning:
         raise Conflict(
             "Conversation already running. Wait for completion or pause first."

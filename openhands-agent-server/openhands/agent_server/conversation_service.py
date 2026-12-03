@@ -110,6 +110,7 @@ from openhands.sdk.credential import (
     CredentialBindingError,
     VersionedCredentialBinding,
 )
+from openhands.sdk.errors import Unavailable
 from openhands.sdk.event import MessageEvent
 from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.git.exceptions import GitCommandError, GitRepositoryError
@@ -120,6 +121,10 @@ from openhands.sdk.llm.call_context import LLMCallContext
 from openhands.sdk.llm.llm_profile_store import LLMProfileStore
 from openhands.sdk.mcp.utils import MCPToolProvider
 from openhands.sdk.observability import OPERATION_METADATA_KEY, observe
+from openhands.sdk.observability.trajectory_capture import (
+    current_ingress_reference,
+    shadow_spool_for,
+)
 from openhands.sdk.tool.client_tool import register_client_tools
 from openhands.sdk.tool.registry import get_tool_module_qualnames, is_tool_available
 from openhands.sdk.utils.cipher import Cipher
@@ -1649,6 +1654,12 @@ class ConversationService:
         if self._event_services is None:
             raise ServiceInactive()
         conversation_id = request.conversation_id or uuid4()
+        if current_ingress_reference() is not None and (
+            request.conversation_id is None
+            or shadow_spool_for(str(conversation_id)) is None
+            or self._trajectory_webhook_configuration() is None
+        ):
+            raise Unavailable("Conversation trajectory ingress is unavailable")
         if self._has_conversation(conversation_id):
             async with self._conversation_lifecycle(conversation_id):
                 return await self._reuse_existing_conversation_locked(
@@ -1805,6 +1816,10 @@ class ConversationService:
                 ),
             )
         )
+        if current_ingress_reference() is not None and isinstance(
+            launched.agent, ACPAgent
+        ):
+            raise Unavailable("Conversation trajectory ingress is unavailable")
         # Building the agent would raise KeyError on the first message, so
         # reject the create while the caller can still act on it.
         missing_tools = [
@@ -1948,10 +1963,15 @@ class ConversationService:
             )
         try:
             if initial_message is not None:
-                await event_service.send_message(
-                    initial_message, False, sender=initial_sender
-                )
-                await event_service.run(run_slot=run_slot)
+                if current_ingress_reference() is not None:
+                    await event_service.send_message(
+                        initial_message, True, sender=initial_sender, run_slot=run_slot
+                    )
+                else:
+                    await event_service.send_message(
+                        initial_message, False, sender=initial_sender
+                    )
+                    await event_service.run(run_slot=run_slot)
 
             state = await event_service.get_state()
             conversation_info = _compose_conversation_info(event_service.stored, state)
@@ -2735,6 +2755,18 @@ class ConversationService:
             reconcile_projects_on_start=True,
         )
 
+    def _trajectory_webhook_configuration(self) -> tuple[str, dict[str, str]] | None:
+        trajectory_url = os.environ.get("OPENHANDS_TRAJECTORY_CLOUD_URL", "").rstrip(
+            "/"
+        )
+        for spec in self.webhook_specs:
+            if trajectory_url and spec.base_url.rstrip("/") == trajectory_url:
+                headers = spec.headers.copy()
+                if self.session_api_key:
+                    headers["X-Session-API-Key"] = self.session_api_key
+                return trajectory_url, headers
+        return None
+
     async def _start_event_service(
         self,
         stored: StoredConversation,
@@ -2774,16 +2806,7 @@ class ConversationService:
             event_service._active_gateway_runs += 1
         event_service._run_executor = self._run_executor
         event_service._run_semaphore = self._run_semaphore
-        trajectory_url = os.environ.get("OPENHANDS_TRAJECTORY_CLOUD_URL", "").rstrip(
-            "/"
-        )
-        for spec in self.webhook_specs:
-            if trajectory_url and spec.base_url.rstrip("/") == trajectory_url:
-                headers = spec.headers.copy()
-                if self.session_api_key:
-                    headers["X-Session-API-Key"] = self.session_api_key
-                event_service.trajectory_webhook = (trajectory_url, headers)
-                break
+        event_service.trajectory_webhook = self._trajectory_webhook_configuration()
 
         try:
             await event_service.start()

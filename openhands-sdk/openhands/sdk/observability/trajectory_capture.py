@@ -106,14 +106,21 @@ _INGRESS: ContextVar[str | None] = ContextVar("trajectory_ingress", default=None
 _TOOL_ERROR: ContextVar[tuple[str, str, bool] | None] = ContextVar(
     "trajectory_tool_error", default=None
 )
+_INGRESS_HOLD: ContextVar[str | None] = ContextVar(
+    "trajectory_ingress_held_event", default=None
+)
 
 
 @contextmanager
-def use_ingress(reference: str | None) -> Iterator[None]:
+def use_ingress(
+    reference: str | None, *, hold_event_id: str | None = None
+) -> Iterator[None]:
     token = _INGRESS.set(reference)
+    held_token = _INGRESS_HOLD.set(hold_event_id)
     try:
         yield
     finally:
+        _INGRESS_HOLD.reset(held_token)
         _INGRESS.reset(token)
 
 
@@ -126,6 +133,21 @@ def bind_tool_error(
         yield
     finally:
         _TOOL_ERROR.reset(token)
+
+
+def current_ingress_reference() -> str | None:
+    return _INGRESS.get()
+
+
+def ingress_event_held(event_id: str) -> bool:
+    return _INGRESS_HOLD.get() == event_id
+
+
+def shadow_spool_for(conversation_id: str) -> str | None:
+    cohort = os.environ.get("OPENHANDS_TRAJECTORY_SHADOW_IDS", "").split(",")
+    if conversation_id in cohort:
+        return os.environ.get("OPENHANDS_TRAJECTORY_SHADOW_SPOOL") or None
+    return None
 
 
 @cache
@@ -176,11 +198,10 @@ class ShadowCapture:
     def from_environment(
         cls, conversation_id: str, persistence_dir: str | None = None
     ) -> "ShadowCapture | None":
-        root = os.environ.get("OPENHANDS_TRAJECTORY_SHADOW_SPOOL")
         # TODO: Remove the pilot allowlist once permanent enrollment is in place.
         # https://github.com/OpenHands/software-agent-sdk/issues/7036
-        cohort = os.environ.get("OPENHANDS_TRAJECTORY_SHADOW_IDS", "").split(",")
-        if not root or conversation_id not in cohort:
+        root = shadow_spool_for(conversation_id)
+        if root is None:
             return None
         origin = os.environ.get("OPENHANDS_TRAJECTORY_SHADOW_ORIGIN")
         witness_root = os.environ.get("OPENHANDS_TRAJECTORY_WITNESS_SPOOL")
@@ -421,15 +442,15 @@ class ShadowCapture:
                 payloads=(body,),
             )
 
-    def admit(self) -> "Run | None":
+    def admit(self, run_id: str | None = None) -> "Run | None":
         with self._write_lock:
-            return self._admit() if not self._fenced else None
+            return self._admit(run_id) if not self._fenced else None
 
-    def _admit(self) -> "Run | None":
+    def _admit(self, run_id: str | None) -> "Run | None":
         witness = self.witness
         if self.conversation_id is None:
             return None
-        run = Run(self, uuid4().hex)
+        run = Run(self, run_id or uuid4().hex)
         if witness is None:
             return run
         try:

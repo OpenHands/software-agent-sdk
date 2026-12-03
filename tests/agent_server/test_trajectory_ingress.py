@@ -1,0 +1,304 @@
+import asyncio
+import json
+from collections import Counter
+from dataclasses import dataclass, field
+from functools import partial
+from pathlib import Path
+from threading import Event as ThreadEvent
+from uuid import UUID, uuid4
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from openhands.agent_server.api import create_app
+from openhands.agent_server.config import Config
+from openhands.agent_server.conversation_service import ConversationService
+from openhands.agent_server.event_service import EventService
+from openhands.agent_server.persistence import trajectory_webhook
+from openhands.agent_server.persistence.trajectory_archive import DirectoryStore
+from openhands.agent_server.persistence.trajectory_batches import (
+    archive_through,
+    commit_batch,
+)
+from openhands.agent_server.server_context import server_context_of
+from openhands.sdk import LLM, Agent, LocalWorkspace
+from openhands.sdk.conversation.impl.local_conversation import LocalConversation
+from openhands.sdk.conversation.state import ConversationExecutionStatus
+from openhands.sdk.errors import Unavailable
+from openhands.sdk.event.llm_convertible import MessageEvent
+from openhands.sdk.observability.trajectory_journal import Journal
+
+
+@dataclass
+class Receiver:
+    root: Path
+    receipts: dict[str, list[dict]] = field(default_factory=dict)
+    admissions: Counter = field(default_factory=Counter)
+    admission_started: ThreadEvent = field(default_factory=ThreadEvent)
+    stall_admission: bool = False
+    fail_acceptance: bool = False
+
+    async def route(self, request: httpx.Request) -> httpx.Response:
+        parts = request.url.path.strip("/").split("/")
+        _, _, conversation, capture, stream, *reference = parts
+        if stream == "ingress":
+            body = json.loads(request.content)
+            if self.fail_acceptance and body["phase"] == "accepted":
+                return httpx.Response(503)
+            self.receipts.setdefault(reference[0], []).append(body)
+            return httpx.Response(204)
+        if stream == "admissions":
+            self.admission_started.set()
+            if self.stall_admission:
+                await asyncio.Future()
+            self.admissions[reference[0]] += 1
+            return httpx.Response(204)
+        store = DirectoryStore(self.root / capture / stream)
+        if request.method == "GET":
+            through = archive_through(store, conversation)
+        else:
+            through = commit_batch(
+                store, conversation, int(request.url.params["first"]), request.content
+            )
+        return httpx.Response(200, json={"acked_through": through})
+
+
+@pytest.fixture
+def pilot(tmp_path, monkeypatch):
+    identifier = uuid4()
+    receiver = Receiver(tmp_path / "archive")
+    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_IDS", str(identifier))
+    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_SPOOL", str(tmp_path / "spool"))
+    monkeypatch.setenv("OPENHANDS_TRAJECTORY_WITNESS_SPOOL", str(tmp_path / "witness"))
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+
+    client_type = httpx.AsyncClient
+    monkeypatch.setattr(
+        trajectory_webhook.httpx,
+        "AsyncClient",
+        partial(client_type, transport=httpx.MockTransport(receiver.route)),
+    )
+
+    async def finish(conversation):
+        with conversation._state:
+            conversation._state.transition(ConversationExecutionStatus.RUNNING, "test")
+            conversation._state.transition(ConversationExecutionStatus.FINISHED, "test")
+
+    monkeypatch.setattr(
+        ConversationService,
+        "_trajectory_webhook_configuration",
+        lambda _service: ("https://cloud.example/webhooks", {}),
+    )
+    monkeypatch.setattr(LocalConversation, "_arun", finish)
+    app = create_app(
+        Config(
+            conversations_path=tmp_path / "conversations",
+            bash_events_dir=tmp_path / "bash",
+            enable_vscode=False,
+            preload_tools=False,
+            session_api_keys=[],
+        )
+    )
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/conversations",
+            json={
+                "conversation_id": str(identifier),
+                "agent": Agent(llm=LLM(model="gpt-4o")).model_dump(mode="json"),
+                "workspace": LocalWorkspace(working_dir=str(tmp_path)).model_dump(),
+                "autotitle": False,
+            },
+        )
+        assert response.status_code == 201
+        service = server_context_of(app).conversation_service
+        assert service is not None
+        assert client.portal is not None
+        events = client.portal.call(service.get_event_service, identifier)
+        assert events is not None
+        yield client, receiver, events
+
+
+def user_message(reference: UUID, *, run: bool) -> dict:
+    return {
+        "role": "user",
+        "content": [{"type": "text", "text": "test input"}],
+        "request_id": str(reference),
+        "run": run,
+    }
+
+
+@pytest.mark.parametrize("route", ["events", "session"])
+def test_failed_checkpoint_does_not_echo_and_socket_retry_preserves_input(
+    pilot, monkeypatch, route
+):
+    client, receiver, service = pilot
+    reference = uuid4()
+    identifier = service.stored.id
+    original_backup = Journal.backup
+
+    def fail(_journal, _path):
+        raise OSError("checkpoint unavailable")
+
+    with client.websocket_connect(
+        f"/sockets/{route}/{identifier}?input_receipts=true"
+    ) as socket:
+        if route == "session":
+            assert socket.receive_json()["type"] == "sync"
+        assert socket.receive_json() == {"type": "input_receipts"}
+        monkeypatch.setattr(Journal, "backup", fail)
+        message = user_message(reference, run=False)
+        socket.send_json(message)
+        while True:
+            frame = socket.receive_json()
+            event = frame.get("event", frame)
+            assert event.get("kind") != "MessageEvent"
+            assert frame.get("type") != "input_accepted"
+            if event.get("kind") == "ServerErrorEvent" or frame.get("type") == "error":
+                assert "checkpoint" in frame["detail"]
+                break
+        assert [r["phase"] for r in receiver.receipts[reference.hex]] == ["requested"]
+
+        monkeypatch.setattr(Journal, "backup", original_backup)
+        socket.send_json(message)
+        echoed = acknowledged = False
+        while not (echoed and acknowledged):
+            frame = socket.receive_json()
+            event = frame.get("event", frame)
+            if event.get("kind") == "MessageEvent":
+                assert event["id"] == str(reference)
+                echoed = True
+            if frame.get("type") == "input_accepted":
+                assert frame["request_id"] == frame["event_id"] == str(reference)
+                acknowledged = True
+        accepted = receiver.receipts[reference.hex][-1]
+        assert accepted["phase"] == "accepted"
+        assert accepted["event_id"] == str(reference)
+        assert accepted["run_requested"] is False
+        assert service._run_task is None
+        state = client.portal.call(service.get_state)
+        assert [e.id for e in state.events if isinstance(e, MessageEvent)] == [
+            str(reference)
+        ]
+
+
+def test_forwarded_retry_after_receipt_failure_saves_and_schedules_once(pilot):
+    client, receiver, service = pilot
+    reference = uuid4()
+    headers = {"X-OpenHands-Trajectory-Ingress": str(reference)}
+    route = f"/api/conversations/{service.stored.id}/events"
+    message = user_message(reference, run=True)
+    receiver.fail_acceptance = True
+    assert client.post(route, json=message, headers=headers).status_code == 503
+    assert not receiver.receipts
+    assert not receiver.admissions
+    receiver.fail_acceptance = False
+
+    response = client.post(route, json=message, headers=headers)
+    assert response.status_code == 200
+    assert response.headers["X-OpenHands-Trajectory-Event-ID"] == str(reference)
+    assert receiver.admission_started.wait(5)
+    client.portal.call(service.wait_for_run_completion)
+
+    response = client.post(route, json=message, headers=headers)
+    assert response.status_code == 200
+    assert response.headers["X-OpenHands-Trajectory-Event-ID"] == str(reference)
+    assert [r["phase"] for r in receiver.receipts[reference.hex]] == [
+        "accepted",
+        "accepted",
+    ]
+    assert all(r["forwarded"] for r in receiver.receipts[reference.hex])
+    assert sum(receiver.admissions.values()) == 1
+    state = client.portal.call(service.get_state)
+    assert [e.id for e in state.events if isinstance(e, MessageEvent)] == [
+        str(reference)
+    ]
+
+
+def test_forwarded_launch_retries_initial_checkpoint_and_deduplicates(
+    pilot, monkeypatch, tmp_path
+):
+    client, receiver, _ = pilot
+    identifier = uuid4()
+    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_IDS", str(identifier))
+    headers = {"X-OpenHands-Trajectory-Ingress": str(identifier)}
+    request = {
+        "conversation_id": str(identifier),
+        "agent": Agent(llm=LLM(model="gpt-4o")).model_dump(mode="json"),
+        "workspace": LocalWorkspace(working_dir=str(tmp_path)).model_dump(),
+        "initial_message": user_message(identifier, run=True),
+        "autotitle": False,
+    }
+
+    def fail(_journal, _path):
+        raise OSError("checkpoint unavailable")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(Journal, "backup", fail)
+        assert (
+            client.post("/api/conversations", json=request, headers=headers).status_code
+            == 503
+        )
+    response = client.post("/api/conversations", json=request, headers=headers)
+    assert response.status_code == 200
+    assert response.headers["X-OpenHands-Trajectory-Event-ID"] == str(identifier)
+    service = server_context_of(client.app).conversation_service
+    assert service is not None
+    events = client.portal.call(service.get_event_service, identifier)
+    assert events is not None
+    assert receiver.admission_started.wait(5)
+    client.portal.call(events.wait_for_run_completion)
+
+    response = client.post("/api/conversations", json=request, headers=headers)
+    assert response.status_code == 200
+    assert response.headers["X-OpenHands-Trajectory-Event-ID"] == str(identifier)
+    assert not receiver.receipts
+    assert sum(receiver.admissions.values()) == 1
+    state = client.portal.call(events.get_state)
+    assert [e.id for e in state.events if isinstance(e, MessageEvent)] == [
+        str(identifier)
+    ]
+
+
+def test_close_includes_cancellation_for_accepted_run_before_dispatch(pilot):
+    client, receiver, service = pilot
+    receiver.stall_admission = True
+    response = client.post(f"/api/conversations/{service.stored.id}/run")
+    assert response.status_code == 200
+    assert receiver.admission_started.wait(5)
+    client.portal.call(service.close)
+
+    [(reference, receipts)] = receiver.receipts.items()
+    assert [r["phase"] for r in receipts] == ["requested", "accepted", "cancelled"]
+    assert {r["run_id"] for r in receipts} == {reference}
+    assert not receiver.admissions
+
+
+def test_ambiguous_dispatch_keeps_accepted_input_visible_without_rearming(
+    pilot, monkeypatch
+):
+    client, receiver, service = pilot
+    reference = uuid4()
+    headers = {"Idempotency-Key": str(reference)}
+    route = f"/api/conversations/{service.stored.id}/events"
+    original_run = EventService._run_message
+
+    async def lose_disposition(event_service, generation, slot):
+        await original_run(event_service, generation, slot)
+        raise Unavailable("simulated failure before recording run disposition")
+
+    monkeypatch.setattr(EventService, "_run_message", lose_disposition)
+    message = user_message(reference, run=True)
+    assert client.post(route, json=message, headers=headers).status_code == 503
+    assert receiver.admission_started.wait(5)
+    client.portal.call(service.wait_for_run_completion)
+
+    monkeypatch.setattr(EventService, "_run_message", original_run)
+    response = client.post(route, json=message, headers=headers)
+    assert response.status_code == 503
+    assert "run disposition is unresolved" in response.text
+    assert {r["phase"] for r in receiver.receipts[reference.hex]} == {
+        "requested",
+        "accepted",
+    }
+    assert sum(receiver.admissions.values()) == 1

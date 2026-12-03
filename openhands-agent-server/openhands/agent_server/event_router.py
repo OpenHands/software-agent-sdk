@@ -12,8 +12,11 @@ from uuid import UUID
 from fastapi import (
     APIRouter,
     Depends,
+    HTTPException,
     Query,
     Request,
+    Response,
+    status,
 )
 from starlette.responses import JSONResponse
 
@@ -278,6 +281,7 @@ async def batch_get_conversation_events_via_post(
 async def send_message(
     conversation_id: UUID,
     request: SendMessageRequest,
+    response: Response,
     event_service: EventService = Depends(get_event_service),
     context: ServerContext = Depends(get_server_context),
     *,
@@ -325,12 +329,27 @@ async def send_message(
     _refuse_during_gateway_run(event_service)
     async with event_service._gateway_run_lock:
         _refuse_during_gateway_run(event_service)
-        with use_ingress(
-            ingress_reference(
-                http_request.headers.get("X-OpenHands-Trajectory-Ingress")
-            )
+        forwarded = http_request.headers.get("X-OpenHands-Trajectory-Ingress")
+        forwarded_ref = ingress_reference(forwarded)
+        if forwarded is not None and (
+            forwarded_ref is None or not event_service.trajectory_ingress_enabled
         ):
-            await event_service.send_message(message, request.run, sender=sender)
+            raise HTTPException(
+                status.HTTP_412_PRECONDITION_FAILED,
+                "Conversation trajectory ingress is unavailable",
+            )
+        with use_ingress(forwarded_ref):
+            event_id = await event_service.send_message(
+                message,
+                request.run,
+                sender=sender,
+                ingress_channel="agent_server_api",
+                request_id=ingress_reference(
+                    http_request.headers.get("Idempotency-Key")
+                ),
+            )
+        if event_id is not None:
+            response.headers["X-OpenHands-Trajectory-Event-ID"] = event_id
     return Success()
 
 

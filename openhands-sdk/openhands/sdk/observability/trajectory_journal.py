@@ -151,6 +151,15 @@ class Journal:
                 ).fetchone()[0]
             )
 
+    def contains(self, record_id: str) -> bool:
+        with self._connect() as db:
+            return (
+                db.execute(
+                    "SELECT 1 FROM records WHERE record_id = ?", (record_id,)
+                ).fetchone()
+                is not None
+            )
+
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
         with closing(sqlite3.connect(self.path, timeout=1)) as db, db:

@@ -2522,7 +2522,13 @@ class LocalConversation(BaseConversation):
         return new_agent
 
     @observe(name="conversation.send_message")
-    def send_message(self, message: str | Message, sender: str | None = None) -> None:
+    def send_message(
+        self,
+        message: str | Message,
+        sender: str | None = None,
+        *,
+        message_event_id: str | None = None,
+    ) -> None:
         """Send a message to the agent.
 
         Args:
@@ -2579,6 +2585,7 @@ class LocalConversation(BaseConversation):
                     self._state.activated_knowledge_skills.extend(activated_skill_names)
 
             user_msg_event = MessageEvent(
+                id=message_event_id or str(uuid.uuid4()),
                 source="user",
                 llm_message=message,
                 activated_skills=activated_skill_names,
