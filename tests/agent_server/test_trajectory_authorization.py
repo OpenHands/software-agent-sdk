@@ -64,10 +64,9 @@ def enrolled_archive(tmp_path):
                 {**marker, "phase": "dispatched", "claim": uuid4().hex},
                 {**marker, "phase": "ambiguous"},
                 {**request, "phase": "accepted", "event_id": ingress_id.hex},
+                {**marker, "phase": "completed"},
             ]
         )
-        if kind == "input":
-            receipts.append({**marker, "phase": "completed"})
     ticket = capture.admit()
     assert ticket is not None
     with use_admission(ticket), capture_run(capture, lambda: None, lambda: "finished"):
@@ -134,6 +133,7 @@ def test_comparison_binds_accepted_ingress_and_decoded_archive(
         ("pending", "ingress_gaps"),
         ("unconfirmed_run", "ingress_gaps"),
         ("unconfirmed_direct_run", "ingress_gaps"),
+        ("unconfirmed_launch", "ingress_gaps"),
         ("wrong_event", "conflicting_input_events"),
         ("unknown_watermark", "shadow_gaps"),
         ("unconfirmed_tail", "shadow_gaps"),
@@ -153,10 +153,26 @@ def test_comparison_withholds_authorization(failure, field, enrolled_archive):
             }
         )
     elif failure in {"unconfirmed_run", "unconfirmed_direct_run"}:
+        input_ref = next(
+            row["ingress_ref"] for row in receipts if row.get("kind") == "input"
+        )
         missing = {"completed"}
         if failure == "unconfirmed_direct_run":
             missing |= {"dispatched", "ambiguous"}
-        receipts = [row for row in receipts if row["phase"] not in missing]
+        receipts = [
+            row
+            for row in receipts
+            if row["ingress_ref"] != input_ref or row["phase"] not in missing
+        ]
+    elif failure == "unconfirmed_launch":
+        launch_ref = next(
+            row["ingress_ref"] for row in receipts if row.get("kind") == "launch"
+        )
+        receipts = [
+            row
+            for row in receipts
+            if (row["ingress_ref"], row["phase"]) != (launch_ref, "completed")
+        ]
     elif failure == "wrong_event":
         accepted = next(row for row in receipts if row["phase"] == "accepted")
         accepted["event_id"] = uuid4().hex
@@ -222,6 +238,12 @@ def test_migration_requires_inputs_and_final_prefix(enrolled_archive):
     assert select(admission, [verified], ingress_receipts=ingress) == (
         verified,
         "verified",
+    )
+    assert select(admission, [verified]) == (verified, "recoverable_prefix")
+    newer = verified.model_copy(update={"through": 5})
+    assert select(admission, [newer], ingress_receipts=ingress) == (
+        newer,
+        "recoverable_prefix",
     )
     for update in ({"through": 3}, {"inputs": {}}, {"input_events": {}}):
         incomplete = verified.model_copy(update=update)
