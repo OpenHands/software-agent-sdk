@@ -33,6 +33,11 @@ _EVENT_FILE_GLOB = "event-*.json"
 # API contract for the search endpoint's limit parameter; the router's
 # Query defaults/bounds and the service/index defaults all come from here.
 DEFAULT_SEARCH_LIMIT = 50
+
+# Generation of the _extract_text shape. Bump when what gets pulled from an
+# event changes so existing rows re-index once (see _rebuild_if_old_extractor).
+# v2: ActionEvent thought narration joined into the indexed text.
+_EXTRACTOR_VERSION = 2
 MAX_SEARCH_LIMIT = 100
 
 # Tokenizer mirror: the index's unicode61 tokenizer splits text on any
@@ -170,12 +175,24 @@ def _extract_text(event: dict) -> str | None:
 
     MessageEvents carry llm_message.content; ActionEvents persist reasoning
     at the top level (reasoning_content) rather than inside llm_message.
-    Both shapes are indexed.
+    Both shapes are indexed. ActionEvent narration (the ``thought`` blocks —
+    what the chat actually renders for the step) is indexed too, so a hit's
+    matched words are visible where the jump lands; otherwise a jump can
+    land on text the UI never shows.
     """
     parts: list[str] = []
     reasoning = event.get("reasoning_content")
     if isinstance(reasoning, str) and reasoning.strip():
         parts.append(reasoning)
+    thought = event.get("thought")
+    if isinstance(thought, list):
+        for block in thought:
+            if (
+                isinstance(block, dict)
+                and block.get("type") == "text"
+                and isinstance(block.get("text"), str)
+            ):
+                parts.append(block["text"])
     message = event.get("llm_message")
     if isinstance(message, dict):
         content = message.get("content")
@@ -256,6 +273,7 @@ class SearchIndex:
         # One-row in-memory fts5 table used to porter-stem single tokens.
         self._stem_probe: sqlite3.Connection | None = None
         self._rebuild_if_old_tokenizer()
+        self._rebuild_if_old_extractor()
         self._conn.executescript(self._SCHEMA)
         self._conn.execute("PRAGMA journal_mode=WAL")
         # WAL + NORMAL: durable across crashes (WAL replays on open) without
@@ -282,6 +300,29 @@ class SearchIndex:
         ).fetchone()
         if fts_sql[0] is not None and "porter" in fts_sql[0] and words_sql is not None:
             return  # already current
+        self._drop_index_tables()
+
+    def _rebuild_if_old_extractor(self) -> None:
+        """Re-index once when the text extractor changes.
+
+        Indexed text comes from ``_extract_text``, and a change to what it
+        pulls from an event (v2: ActionEvent ``thought`` narration) is not
+        visible in stored rows, whose ``dir_mtime`` still marks their
+        conversations as fresh. ``PRAGMA user_version`` carries the
+        extractor generation; a mismatch drops the rows so the next
+        backfill rebuilds them, exactly like a tokenizer change.
+        """
+        version = self._conn.execute("PRAGMA user_version").fetchone()[0]
+        if version == _EXTRACTOR_VERSION:
+            return
+        has_rows = self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name = 'messages'"
+        ).fetchone()
+        if has_rows is not None:
+            self._drop_index_tables()
+        self._conn.execute(f"PRAGMA user_version = {_EXTRACTOR_VERSION}")
+
+    def _drop_index_tables(self) -> None:
         self._conn.executescript(
             """
             DROP TABLE IF EXISTS messages_vocab;
