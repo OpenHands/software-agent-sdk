@@ -3,7 +3,7 @@ from dataclasses import asdict
 from pathlib import PurePosixPath
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt
 
 from openhands.agent_server.persistence.trajectory_archive import (
     ArchiveGap,
@@ -59,6 +59,8 @@ class Admission(BaseModel):
     run_ids: set[str]
     evidence: dict[str, Hash]
     externally_enumerated: bool = False
+    expected_inputs: dict[str, Hash] = Field(default_factory=dict)
+    expected_through: NonNegativeInt | None = None
 
 
 def read_witness(
@@ -225,6 +227,17 @@ def compare(
     missing = sorted(admission.run_ids - shadow.runs.keys())
     unregistered = sorted(shadow.runs.keys() - admission.run_ids)
     gaps = _partial_state(shadow)
+    missing_inputs = sorted(admission.expected_inputs.keys() - shadow.inputs.keys())
+    conflicting_inputs = sorted(
+        key
+        for key in admission.expected_inputs.keys() & shadow.inputs.keys()
+        if admission.expected_inputs[key] != shadow.inputs[key]
+    )
+    if (
+        admission.expected_through is not None
+        and shadow.through < admission.expected_through
+    ):
+        gaps.append(f"unreplayed_prefix:{shadow.through}/{admission.expected_through}")
     unwitnessed_runs = _unwitnessed_runs(admission)
     return {
         "conversation_id": admission.conversation_id,
@@ -233,16 +246,20 @@ def compare(
         "missing_runs": missing,
         "unregistered_runs": unregistered,
         "unwitnessed_runs": unwitnessed_runs,
+        "missing_inputs": missing_inputs,
+        "conflicting_inputs": conflicting_inputs,
         "stores": stores,
         "legacy_gaps": legacy.gaps if legacy else ["archive missing"],
         "shadow_gaps": gaps,
         "shadow_eligible": (
             admission.externally_enumerated
-            and bool(admission.run_ids)
+            and bool(admission.run_ids or admission.expected_inputs)
             and not (
                 missing
                 or unregistered
                 or unwitnessed_runs
+                or missing_inputs
+                or conflicting_inputs
                 or gaps
                 or any(stores["shadow"].values())
             )

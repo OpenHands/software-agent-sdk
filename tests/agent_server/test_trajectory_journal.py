@@ -14,6 +14,7 @@ from uuid import uuid4
 import pytest
 from litellm import ModelResponse
 from litellm.exceptions import RateLimitError
+from litellm.types.utils import Usage
 from pydantic import SecretStr
 
 from openhands.agent_server.persistence.trajectory_archive import (
@@ -51,6 +52,7 @@ from openhands.sdk.observability.trajectory_capture import (
     ShadowCapture,
     capture_run,
     use_admission,
+    use_ingress,
 )
 from openhands.sdk.observability.trajectory_journal import Journal, encode
 from openhands.sdk.tool.builtins.think import ThinkObservation, ThinkTool
@@ -74,6 +76,7 @@ def test_conversation_shadow_preserves_legacy_and_model_input(tmp_path, monkeypa
         return ModelResponse(
             id="same-provider-id",
             model="gpt-4o",
+            usage=Usage(prompt_tokens=5, completion_tokens=2, total_tokens=7),
             choices=[{"index": 0, "message": {"role": "assistant", "content": "done"}}],
         )
 
@@ -86,7 +89,8 @@ def test_conversation_shadow_preserves_legacy_and_model_input(tmp_path, monkeypa
             conversation_id=cid,
             visualizer=None,
         )
-        conversation.send_message("same question")
+        with use_ingress("input-1"):
+            conversation.send_message("same question")
         conversation.run()
         assert any(
             isinstance(event, MessageEvent) and event.source == "agent"
@@ -101,6 +105,12 @@ def test_conversation_shadow_preserves_legacy_and_model_input(tmp_path, monkeypa
     assert request.model_input()["tools"] == wire[-1]["tools"]
     assert "never-archive-this-key" not in str(records)
     report = coverage(iter(records))
+    (usage,) = (
+        item.record.data for item in records if item.record.kind == "attempt_usage"
+    )
+    assert usage["tokens"]["prompt_tokens"] == 5
+    assert usage["requested_model"] == usage["served_model"] == "gpt-4o"
+    assert list(report.inputs) == ["input-1"]
     assert list(report.runs.values()) == ["finished"]
     assert set(report.model_responses.values()) == {"unavailable"}
     assert not report.missing_links

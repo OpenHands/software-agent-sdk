@@ -6,7 +6,7 @@ import traceback
 import uuid
 import warnings
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Any, ClassVar, Self
 
 from litellm.cost_calculator import completion_cost as litellm_completion_cost
@@ -26,6 +26,7 @@ from openhands.sdk.llm.utils.litellm_provider import LLMProvider
 from openhands.sdk.llm.utils.metrics import Metrics
 from openhands.sdk.llm.utils.openhands_provider import litellm_call_kwargs
 from openhands.sdk.logger import get_logger
+from openhands.sdk.observability.trajectory_capture import active_capture, record_usage
 from openhands.sdk.utils.deprecation import warn_deprecated
 from openhands.sdk.utils.redact import is_secret_key, redact_text_secrets, sanitize_dict
 
@@ -186,6 +187,7 @@ class Telemetry(BaseModel):
 
     # --- Runtime fields (not serialized) ---
     _req_start: float = PrivateAttr(default=0.0)
+    _usage_scope: str = PrivateAttr(default="unknown")
     _req_ctx: dict[str, Any] = PrivateAttr(default_factory=dict)
     _last_latency: float = PrivateAttr(default=0.0)
     _log_completions_callback: Callable[[str, str], None] | None = PrivateAttr(
@@ -326,13 +328,27 @@ class Telemetry(BaseModel):
         )
 
         # 2) cost
-        cost = self._compute_cost(resp, provider_info=provider_info)
+        capture = active_capture()
+        if capture is not None:
+            cost, cost_source = self._price_response(resp, provider_info)
+        else:
+            cost = self._compute_cost(resp, provider_info=provider_info)
+            cost_source = None
         # A confirmed zero charge is different from unavailable pricing.
         if cost is not None:
             self.metrics.add_cost(cost, model_name=self.model_name)
 
         # 3) tokens - normalize the provider's usage shape exactly once
         usage = normalize_usage(_response_usage(resp))
+        if capture is not None:
+            record_usage(
+                scope=self._usage_scope,
+                requested_model=self.model_name,
+                served_model=resp.model if isinstance(resp.model, str) else None,
+                tokens=asdict(usage) if usage is not None else None,
+                cost=cost,
+                cost_source=cost_source,
+            )
 
         if usage is not None and usage.has_tokens:
             self._record_usage(
@@ -495,7 +511,13 @@ class Telemetry(BaseModel):
         resp: ModelResponse | ResponsesAPIResponse,
         provider_info: LLMProvider | None = None,
     ) -> float | None:
-        """Try provider header, reported usage, then pricing; None is unavailable."""
+        return self._price_response(resp, provider_info)[0]
+
+    def _price_response(
+        self,
+        resp: ModelResponse | ResponsesAPIResponse,
+        provider_info: LLMProvider | None,
+    ) -> tuple[float | None, str | None]:
         extra_kwargs = {}
         if (
             self.input_cost_per_token is not None
@@ -515,7 +537,7 @@ class Telemetry(BaseModel):
             if header_name in headers:
                 cost = _reported_cost(headers[header_name])
                 if cost is not None:
-                    return cost
+                    return cost, "provider_header"
                 logger.debug(
                     "Failed to get cost from LiteLLM headers: "
                     "invalid response cost value"
@@ -538,7 +560,7 @@ class Telemetry(BaseModel):
             # existing static pricing in that case; explicit zero headers above
             # remain authoritative. This fallback repairs positive charges only.
             if cost is not None and cost > 0:
-                return cost
+                return cost, "provider_usage"
 
         if provider_info is None:
             call_kwargs = litellm_call_kwargs(self.model_name, None)
@@ -548,12 +570,18 @@ class Telemetry(BaseModel):
             )
         extra_kwargs.update(provider_info.as_litellm_call_kwargs())
         try:
-            return float(
+            cost = _reported_cost(
                 litellm_completion_cost(completion_response=resp, **extra_kwargs)
             )
+            source = (
+                "configured_token_rates"
+                if "custom_cost_per_token" in extra_kwargs
+                else "litellm_pricing"
+            )
+            return cost, source if cost is not None else None
         except Exception as e:
             warnings.warn(f"Cost calculation failed: {e}")
-            return None
+            return None, None
 
     def log_llm_call(
         self,

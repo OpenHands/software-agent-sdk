@@ -324,6 +324,7 @@ def read_segments(store: ObjectStore, seal: Seal) -> Iterator[DecodedRecord]:
 
 @dataclass
 class Coverage:
+    through: int = 0
     runs: dict[str, str] = field(default_factory=dict)
     attempts: dict[str, str] = field(default_factory=dict)
     requests: dict[str, str] = field(default_factory=dict)
@@ -331,6 +332,7 @@ class Coverage:
     model_responses: dict[str, str] = field(default_factory=dict)
     missing_links: set[str] = field(default_factory=set)
     events: dict[str, str] = field(default_factory=dict)
+    inputs: dict[str, str] = field(default_factory=dict)
     evidence: dict[str, str] = field(default_factory=dict)
     utility_actions: set[str] = field(default_factory=set)
     executions: dict[str, str] = field(default_factory=dict)
@@ -341,6 +343,7 @@ def coverage(records: Iterator[DecodedRecord]) -> Coverage:
     result = Coverage()
     for item in records:
         record, data = item.record, item.record.data
+        result.through = record.sequence
         evidence = boundary_evidence(record.kind, record.run_id, data, item.payloads)
         if evidence is not None:
             key, checksum = evidence
@@ -384,6 +387,19 @@ def coverage(records: Iterator[DecodedRecord]) -> Coverage:
                 if parent and parent != "__root__" and parent not in result.events:
                     result.missing_links.add(f"parent:{parent}")
                 result.events[event_id] = data["event_kind"]
+                if data["event_kind"] == "MessageEvent" and (
+                    ref := data.get("ingress_ref")
+                ):
+                    message = item.payloads[0]["llm_message"]
+                    checksum = digest(
+                        encode({"role": message["role"], "content": message["content"]})
+                    )
+                    if ref in result.inputs:
+                        result.observed_gaps.append(
+                            f"duplicate_ingress_reference:{ref}"
+                        )
+                    else:
+                        result.inputs[ref] = checksum
                 action_id = data["action_id"]
                 if action_id is not None and action_id not in result.actions:
                     result.missing_links.add(f"action:{action_id}")

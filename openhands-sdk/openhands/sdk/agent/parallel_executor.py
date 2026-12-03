@@ -217,7 +217,14 @@ class ParallelToolExecutor:
             if (capture := active_capture()) is not None:
                 capture.append(
                     "tool_batch_interrupted",
-                    {"pending_action_ids": [a.id for a in action_events if a.id not in results]},
+                    {
+                        "interrupt_id": uuid4().hex,
+                        "pending_action_ids": [
+                            action.id
+                            for action in action_events
+                            if action.id not in results
+                        ],
+                    },
                 )
             raise _ToolBatchCancelled(results) from exc
         finally:

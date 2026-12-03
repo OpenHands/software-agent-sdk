@@ -550,13 +550,15 @@ class LocalConversation(BaseConversation):
             # swapped in downstream of _tree_stamping) and advances HEAD.
             if self._trajectory is not None:
                 stamped = self._state._stamp_parent_id(e)
+                self._state.append_event(stamped)
                 action_id = (
                     stamped.action_id
                     if isinstance(stamped, (ObservationEvent, UserRejectObservation))
                     else None
                 )
                 self._trajectory.append_event(stamped, action_id=action_id)
-            self._state.append_event(e)
+            else:
+                self._state.append_event(e)
 
         def _track_last_user_message(e):
             # Track user MessageEvent IDs here so hook callbacks (which may

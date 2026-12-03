@@ -188,6 +188,8 @@ def boundary_evidence(
             values = payloads[0]
         case "attempt_end" | "stream_limit":
             key = data["attempt_id"]
+        case "attempt_usage":
+            key = f"{data['attempt_id']}:{data['scope']}"
         case "stream_fragment":
             key = f"{data['attempt_id']}:{data['index']}"
             values = payloads[0]
@@ -201,6 +203,8 @@ def boundary_evidence(
                 values = {**values, "value": payloads[0]}
         case "tool_start":
             key = data["execution_id"]
+        case "tool_batch_interrupted":
+            key = data["interrupt_id"]
         case "capture_gap":
             key = data["gap_id"]
         case _:

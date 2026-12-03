@@ -4,7 +4,8 @@ from collections.abc import Awaitable, Callable, Coroutine, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from functools import wraps
+from functools import cache, wraps
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from threading import Lock
 from typing import Any
@@ -92,6 +93,24 @@ _EXTRA_BODY_FIELDS = {
     "thinking",
     "reasoning",
 }
+_INGRESS: ContextVar[str | None] = ContextVar("trajectory_ingress", default=None)
+
+
+@contextmanager
+def use_ingress(reference: str | None) -> Iterator[None]:
+    token = _INGRESS.set(reference)
+    try:
+        yield
+    finally:
+        _INGRESS.reset(token)
+
+
+@cache
+def _sdk_version() -> str | None:
+    try:
+        return version("openhands-sdk")
+    except PackageNotFoundError:
+        return None
 
 
 class ShadowCapture:
@@ -139,15 +158,24 @@ class ShadowCapture:
             return
         with self._guard("event"):
             body = event.model_dump(mode="json")
+            data = {
+                "event_id": body["id"],
+                "event_kind": body["kind"],
+                "parent_id": body.get("parent_id"),
+                "event_time": body["timestamp"],
+                "action_id": action_id,
+            }
+            if body["kind"] == "MessageEvent" and body["source"] != "agent":
+                role = body["llm_message"]["role"]
+                data["input_role"] = role
+                data["input_author"] = (
+                    "system" if body["source"] == "environment" else "unknown"
+                )
+                if body["source"] == "user" and (reference := _INGRESS.get()):
+                    data["ingress_ref"] = reference
             self.append(
                 "event",
-                {
-                    "event_id": body["id"],
-                    "event_kind": body["kind"],
-                    "parent_id": body.get("parent_id"),
-                    "event_time": body["timestamp"],
-                    "action_id": action_id,
-                },
+                data,
                 record_id=f"event:{body['id']}",
                 payloads=(body,),
             )
@@ -178,9 +206,11 @@ class ShadowCapture:
 
     def admit(self) -> "AdmissionTicket | None":
         witness = self.witness
-        if witness is None:
+        if self.journal is None and witness is None:
             return None
         ticket = AdmissionTicket(self, uuid4().hex)
+        if witness is None:
+            return ticket
         try:
             witness.append("admitted", {"origin": self.origin}, run_id=ticket.run_id)
         except Exception as exc:
@@ -190,7 +220,6 @@ class ShadowCapture:
                 witness.conversation_id,
                 type(exc).__name__,
             )
-            return None
         return ticket
 
     @contextmanager
@@ -322,7 +351,12 @@ def capture_run(
             yield
             return
         capture.append(
-            "run_start", {"branch_head": branch_head(), "origin": capture.origin}
+            "run_start",
+            {
+                "branch_head": branch_head(),
+                "origin": capture.origin,
+                "sdk_version": _sdk_version(),
+            },
         )
         try:
             yield
@@ -524,6 +558,33 @@ def transport_response(response: BaseModel) -> None:
                 },
                 payloads=(body,),
             )
+
+
+def record_usage(
+    *,
+    scope: str,
+    requested_model: str,
+    served_model: str | None,
+    tokens: dict[str, int] | None,
+    cost: float | None,
+    cost_source: str | None,
+) -> None:
+    attempt = _ATTEMPT.get()
+    if attempt is None or not attempt.dispatched:
+        return
+    attempt.request.capture.append(
+        "attempt_usage",
+        {
+            "attempt_id": attempt.id,
+            "scope": scope,
+            "requested_model": requested_model,
+            "served_model": served_model,
+            "tokens": tokens,
+            "cost_usd": cost,
+            "cost_source": cost_source,
+        },
+        record_id=f"attempt_usage:{attempt.id}:{scope}",
+    )
 
 
 def transport_fragment(fragment: object) -> None:
