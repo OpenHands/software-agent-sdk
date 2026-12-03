@@ -19,6 +19,7 @@ from openhands.agent_server.dependencies import (
     get_settings_store,
     get_stores,
 )
+from openhands.agent_server.marketplaces_catalog import CATALOG_READERS
 from openhands.agent_server.marketplaces_service import (
     FAILED_FETCH_RETRY,
     ScopedSource,
@@ -880,3 +881,16 @@ async def test_mcp_servers_install_from_a_marketplace_with_a_token(
         )
 
     assert response.status_code == 200
+
+
+def test_the_api_lists_exactly_the_kinds_the_server_reads():
+    app = FastAPI()
+    app.include_router(marketplaces_router.marketplaces_router, prefix="/api")
+
+    schema = app.openapi()["components"]["schemas"]["MarketplaceCatalogEntry"]
+
+    assert set(schema["properties"]["kind"]["enum"]) == {
+        "skill",
+        "plugin",
+        *(reader.kind for reader in CATALOG_READERS),
+    }

@@ -24,6 +24,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, Field
 
 from openhands.agent_server.config import Config
+from openhands.agent_server.marketplaces_catalog import CATALOG_READERS, CatalogKind
 from openhands.agent_server.marketplaces_composition import (
     MarketplaceScope,
     ScopedMarketplace,
@@ -42,7 +43,6 @@ from openhands.sdk.marketplace import MarketplaceRegistration
 from openhands.sdk.marketplace.catalog import (
     CatalogEntry,
     CatalogError,
-    CatalogKind,
     MarketplaceCatalog,
     load_catalog,
 )
@@ -102,6 +102,7 @@ InstallState = Literal["installed", "other_source", "not_installed"]
 class MarketplaceCatalogEntry(CatalogEntry):
     """A catalog entry and what this server has installed under its name."""
 
+    kind: CatalogKind  # type: ignore[reportIncompatibleVariableOverride]
     install_state: InstallState | None = Field(
         default=None,
         description=(
@@ -327,7 +328,7 @@ def conversation_marketplaces(
 def _fetch(source: ScopedSource, lookup: SecretLookup) -> MarketplaceCatalog:
     registration = source.registration
     if source.token_secret is None:
-        return load_catalog(registration)
+        return load_catalog(registration, readers=CATALOG_READERS)
 
     token_url = _token_url(registration.source, source.token_secret)
     if token_url is None:
@@ -338,7 +339,10 @@ def _fetch(source: ScopedSource, lookup: SecretLookup) -> MarketplaceCatalog:
     if lookup(source.token_secret) is None:
         return _error_catalog(source.name, f"Secret '{source.token_secret}' is not set")
     fetch_source = expand_plugin_source(token_url, lookup)
-    fetched = load_catalog(registration.model_copy(update={"source": fetch_source}))
+    fetched = load_catalog(
+        registration.model_copy(update={"source": fetch_source}),
+        readers=CATALOG_READERS,
+    )
     # Install coordinates name the public source, never the token URL.
     entries = [
         entry.model_copy(
