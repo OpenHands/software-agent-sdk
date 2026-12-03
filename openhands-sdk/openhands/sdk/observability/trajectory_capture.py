@@ -1,14 +1,16 @@
 import asyncio
+import json
 import os
 import re
 import tempfile
 from collections.abc import Awaitable, Callable, Coroutine, Iterator
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import cache, wraps
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+from shutil import copyfileobj
 from threading import Lock, RLock
 from typing import Any
 from uuid import uuid4
@@ -21,7 +23,9 @@ from openhands.sdk.observability.trajectory_journal import (
     Journal,
     Origin,
     boundary_evidence,
+    checkpoint_extends,
     encode,
+    restore_checkpoint,
 )
 
 
@@ -132,6 +136,10 @@ def _sdk_version() -> str | None:
         return None
 
 
+class ShadowCheckpointError(RuntimeError):
+    pass
+
+
 class ShadowCapture:
     def __init__(
         self,
@@ -146,12 +154,18 @@ class ShadowCapture:
         self.origin = origin
         self.shadow_failed = journal is None
         self._checkpoint_path = checkpoint_path
+        self._checkpoint_manifest: bytes | None = None
         self._checkpoint_witness = witness
+        self._witness_required = witness is not None
         stream = journal if journal is not None else witness
         self.conversation_id = stream.conversation_id if stream else conversation_id
         self.capture_id = stream.instance_id if stream else uuid4().hex
         self._write_lock = RLock()
+        self._ownership = ExitStack()
         self._fenced = False
+        self._closed = False
+        self._incomplete = False
+        self._final_checkpointed = False
         self.on_write: Callable[[], None] | None = None
 
     @property
@@ -170,6 +184,7 @@ class ShadowCapture:
             return None
         origin = os.environ.get("OPENHANDS_TRAJECTORY_SHADOW_ORIGIN")
         witness_root = os.environ.get("OPENHANDS_TRAJECTORY_WITNESS_SPOOL")
+        witness_required = bool(witness_root)
         if witness_root and Path(witness_root).resolve() == Path(root).resolve():
             logger.error("Trajectory witness and shadow require distinct spools")
             witness_root = None
@@ -178,85 +193,165 @@ class ShadowCapture:
             if persistence_dir
             else None
         )
-        shadow, witness = _open_spools(root, witness_root, conversation_id, checkpoint)
-        return cls(
-            shadow,
-            witness,
+        capture = cls(
+            None,
+            None,
             origin
             if origin in ("interactive", "automation", "evaluation")
             else "unknown",
             checkpoint,
             conversation_id,
         )
+        capture._witness_required = witness_required
+        try:
+            with ExitStack() as ownership:
+                shadow, witness, manifest = _open_spools(
+                    root, witness_root, conversation_id, checkpoint, ownership
+                )
+                capture._ownership = ownership.pop_all()
+        except Exception as exc:
+            logger.error(
+                "Could not open trajectory capture for %s (%s)",
+                conversation_id,
+                type(exc).__name__,
+            )
+            return capture
+        capture.journal = shadow
+        capture.witness = capture._checkpoint_witness = witness
+        capture._checkpoint_manifest = manifest
+        capture.capture_id = shadow.instance_id
+        capture.shadow_failed = False
+        return capture
 
     def checkpoint(
         self,
         write_guard: Callable[[], AbstractContextManager[None]] | None,
         *,
         fence: bool = False,
+        require_durable: bool = False,
     ) -> None:
         with self._write_lock:
-            if fence and self._fenced:
+            if fence and self._final_checkpointed:
                 return
-            if fence:
-                self._fenced = True
-            self._checkpoint(write_guard)
+            try:
+                if self._closed or (self._fenced and not fence):
+                    raise ShadowCheckpointError("Trajectory capture is closed")
+                if fence:
+                    self._fence()
+                path, journal = self._checkpoint_path, self.journal
+                if path is None or journal is None:
+                    if require_durable:
+                        raise ShadowCheckpointError(
+                            "Trajectory checkpoint is unavailable"
+                        )
+                    return
+                healthy = not self.shadow_failed and (
+                    not self._witness_required or self.witness is not None
+                )
+                if require_durable and not healthy:
+                    raise ShadowCheckpointError(
+                        "Trajectory capture has a failed stream"
+                    )
+                final = fence and healthy and not self._incomplete
+                self._checkpoint(path, journal, write_guard, final=final)
+                self._final_checkpointed = fence
+            except Exception as exc:
+                logger.error(
+                    "Trajectory checkpoint failed for %s (%s)",
+                    self.conversation_id,
+                    type(exc).__name__,
+                )
+                if require_durable:
+                    if isinstance(exc, ShadowCheckpointError):
+                        raise
+                    raise ShadowCheckpointError(
+                        "Could not persist trajectory checkpoint"
+                    ) from exc
+
+    def mark_incomplete(self, error: BaseException) -> None:
+        with self._write_lock:
+            self._incomplete = True
+            self.append(
+                "capture_gap",
+                {
+                    "gap_id": uuid4().hex,
+                    "kind": "shutdown",
+                    "error_type": type(error).__name__,
+                },
+            )
+
+    def close(self) -> None:
+        with self._write_lock:
+            try:
+                self._fence()
+            finally:
+                self._closed = True
+                self._ownership.close()
+
+    def _fence(self) -> None:
+        self._fenced = True
+        try:
+            if self.journal is not None:
+                self.journal.fence()
+        finally:
+            if self._checkpoint_witness is not None:
+                self._checkpoint_witness.fence()
 
     def _checkpoint(
-        self, write_guard: Callable[[], AbstractContextManager[None]] | None
+        self,
+        path: Path,
+        journal: Journal,
+        write_guard: Callable[[], AbstractContextManager[None]] | None,
+        *,
+        final: bool,
     ) -> None:
-        path, journal = self._checkpoint_path, self.journal
-        if path is None or journal is None:
-            return
-        try:
-            with tempfile.NamedTemporaryFile(
-                dir=path.parent, prefix=f"{path.name}.", suffix=".tmp", delete=False
-            ) as file:
-                temporary = Path(file.name)
-                try:
-                    with (
-                        ZipFile(file, "w") as archive,
-                        tempfile.TemporaryDirectory(dir=journal.path.parent) as spool,
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent, prefix=f"{path.name}.", suffix=".tmp", delete=False
+        ) as file:
+            temporary = Path(file.name)
+            try:
+                with (
+                    ZipFile(file, "w") as archive,
+                    tempfile.TemporaryDirectory(dir=journal.path.parent) as spool,
+                ):
+                    manifest = {
+                        "capture_id": journal.instance_id,
+                        "checkpoint_id": uuid4().hex,
+                        "final": final,
+                    }
+                    for name, stream in (
+                        ("shadow", journal),
+                        ("witness", self._checkpoint_witness),
                     ):
-                        watermarks = {}
-                        for name, stream in (
-                            ("shadow", journal),
-                            ("witness", self._checkpoint_witness),
-                        ):
-                            if stream is not None:
-                                backup = Path(spool) / name
-                                watermarks[name] = stream.backup(backup)
-                                archive.write(backup, name)
-                                backup.unlink()
-                        archive.writestr(
-                            "watermarks.json",
-                            encode(
-                                {
-                                    "capture_id": journal.instance_id,
-                                    "final": self._fenced,
-                                    **watermarks,
-                                }
-                            ),
+                        if stream is not None:
+                            backup = Path(spool) / name
+                            manifest[name] = stream.backup(backup)
+                            archive.write(backup, name)
+                            backup.unlink()
+                    if self._checkpoint_witness is not None:
+                        manifest["witness_capture_id"] = (
+                            self._checkpoint_witness.instance_id
                         )
-                    file.flush()
-                    os.fsync(file.fileno())
-                    file.close()
-                    with write_guard() if write_guard else nullcontext():
-                        os.replace(temporary, path)
-                        if os.name == "posix":
-                            fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-                            try:
-                                os.fsync(fd)
-                            finally:
-                                os.close(fd)
-                finally:
-                    temporary.unlink(missing_ok=True)
-        except Exception as exc:
-            logger.error(
-                "Trajectory checkpoint failed for %s (%s)",
-                journal.conversation_id,
-                type(exc).__name__,
-            )
+                    encoded_manifest = encode(manifest)
+                    archive.writestr("watermarks.json", encoded_manifest)
+                file.flush()
+                os.fsync(file.fileno())
+                file.close()
+                with write_guard() if write_guard else Journal.writer_lock(path):
+                    if _read_manifest(path) != self._checkpoint_manifest:
+                        raise ShadowCheckpointError(
+                            "Trajectory checkpoint ownership changed"
+                        )
+                    os.replace(temporary, path)
+                    self._checkpoint_manifest = encoded_manifest
+                    if os.name == "posix":
+                        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+                        try:
+                            os.fsync(fd)
+                        finally:
+                            os.close(fd)
+            finally:
+                temporary.unlink(missing_ok=True)
 
     def append_event(self, event: BaseModel, *, action_id: str | None) -> None:
         if not self.enabled:
@@ -430,48 +525,73 @@ class ShadowCapture:
             self.on_write()
 
 
-def _open_spool(
-    root: str | None, conversation_id: str, name: str, archive: ZipFile | None = None
-) -> Journal | None:
-    if root is None:
-        return None
-    if archive is not None and name in archive.namelist():
-        with archive.open(name) as backup:
-            return Journal(Path(root), conversation_id, checkpoint=backup)
-    try:
-        return Journal(Path(root), conversation_id)
-    except Exception as exc:
-        logger.error(
-            "Could not open trajectory %s for %s (%s)",
-            name,
-            conversation_id,
-            type(exc).__name__,
-        )
-        return None
-
-
 def _open_spools(
-    root: str, witness_root: str | None, conversation_id: str, checkpoint: Path | None
-) -> tuple[Journal | None, Journal | None]:
+    root: str,
+    witness_root: str | None,
+    conversation_id: str,
+    checkpoint: Path | None,
+    ownership: ExitStack,
+) -> tuple[Journal, Journal | None, bytes | None]:
+    paths = {"shadow": Journal.spool_path(Path(root), conversation_id)}
+    if witness_root:
+        paths["witness"] = Journal.spool_path(Path(witness_root), conversation_id)
+    writers = {}
+    for name, path in paths.items():
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock = Journal.writer_lock(path)
+        ownership.enter_context(lock.acquire())
+        writers[name] = lock
+    manifest = None
+    if checkpoint is not None and checkpoint.exists():
+        manifest = _restore_spools(checkpoint, paths)
+        logger.info("Restored trajectory checkpoint for %s", conversation_id)
+    streams = {
+        name: Journal(path.parent, conversation_id, writer=writers[name])
+        for name, path in paths.items()
+    }
+    return streams["shadow"], streams.get("witness"), manifest
+
+
+def _read_manifest(checkpoint: Path) -> bytes | None:
     try:
-        if checkpoint is not None and checkpoint.exists():
-            with ZipFile(checkpoint) as archive:
-                with archive.open("shadow") as backup:
-                    shadow = Journal(Path(root), conversation_id, checkpoint=backup)
-                witness = _open_spool(witness_root, conversation_id, "witness", archive)
-            logger.info("Restored trajectory checkpoint for %s", conversation_id)
-            return shadow, witness
-    except Exception as exc:
-        logger.error(
-            "Trajectory checkpoint restore failed for %s (%s)",
-            conversation_id,
-            type(exc).__name__,
-        )
-        return None, None
-    return (
-        _open_spool(root, conversation_id, "shadow"),
-        _open_spool(witness_root, conversation_id, "witness"),
-    )
+        with ZipFile(checkpoint) as archive:
+            return archive.read("watermarks.json")
+    except FileNotFoundError:
+        return None
+
+
+def _restore_spools(checkpoint: Path, paths: dict[str, Path]) -> bytes:
+    with ZipFile(checkpoint) as archive, ExitStack() as staging:
+        encoded_manifest = archive.read("watermarks.json")
+        manifest = json.loads(encoded_manifest)
+        capture_id = manifest["capture_id"]
+        if not isinstance(capture_id, str) or not capture_id:
+            raise ValueError("Invalid trajectory checkpoint identity")
+        replacements = {}
+        for name, path in paths.items():
+            if name == "witness" and name not in archive.namelist():
+                if name in manifest or path.exists():
+                    raise ValueError(
+                        "Trajectory checkpoint is missing the witness spool"
+                    )
+                continue
+            through = manifest[name]
+            if type(through) is not int or through < 0:
+                raise ValueError("Invalid trajectory checkpoint watermark")
+            identity = (
+                capture_id if name == "shadow" else manifest.get("witness_capture_id")
+            )
+            directory = staging.enter_context(
+                tempfile.TemporaryDirectory(dir=path.parent)
+            )
+            backup = Path(directory) / path.name
+            with archive.open(name) as source, backup.open("wb") as target:
+                copyfileobj(source, target)
+            if checkpoint_extends(path, backup, identity, through):
+                replacements[path] = backup
+        for path, backup in replacements.items():
+            restore_checkpoint(path, backup)
+        return encoded_manifest
 
 
 @dataclass(frozen=True)

@@ -408,6 +408,7 @@ class LocalConversation(BaseConversation):
         # Mark cleanup as initiated as early as possible to avoid races or partially
         # initialized instances during interpreter shutdown.
         self._cleanup_initiated = False
+        self._close_lock = threading.Lock()
         self._late_mcp_lock = threading.Lock()
         self._late_mcp_ready = []
         self._cleanup_complete = False
@@ -3714,8 +3715,24 @@ class LocalConversation(BaseConversation):
 
     def close(self) -> None:
         """Close the conversation and clean up all tool executors."""
-        if self._cleanup_complete:
-            return
+        with self._close_lock:
+            if self._cleanup_complete:
+                return
+            capture = self._trajectory
+            try:
+                self._close()
+            except BaseException as error:
+                if capture is not None:
+                    capture.mark_incomplete(error)
+                raise
+            finally:
+                if capture is not None:
+                    try:
+                        capture.checkpoint(self._state._write_guard, fence=True)
+                    finally:
+                        capture.close()
+
+    def _close(self) -> None:
         first_attempt = not self._cleanup_initiated
         if first_attempt:
             with self._late_mcp_lock:
@@ -3739,8 +3756,6 @@ class LocalConversation(BaseConversation):
                 self._end_observability_span()
             except AttributeError:
                 pass
-            if self._trajectory is not None:
-                self._trajectory.checkpoint(self._state._write_guard, fence=True)
         # Clean up agent resources (e.g., ACPAgent subprocess)
         agent_error: Exception | None = None
         try:
