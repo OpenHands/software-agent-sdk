@@ -11,7 +11,7 @@ on:
             llm_model:
                 description: LLM model to use for tests
                 required: false
-                default: anthropic/claude-sonnet-4-5-20250929
+                default: anthropic/claude-sonnet-5-5
 
 env:
     AGENT_SERVER_PORT: 8010
@@ -142,7 +142,7 @@ jobs:
                   HOST_WORKSPACE_DIR: ${{ env.HOST_WORKSPACE_DIR }}
                   AGENT_WORKSPACE_DIR: ${{ env.AGENT_WORKSPACE_DIR }}
                   LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
-                  LLM_MODEL: ${{ github.event.inputs.llm_model || secrets.LLM_MODEL || 'anthropic/claude-sonnet-4-5-20250929' }}
+                  LLM_MODEL: ${{ github.event.inputs.llm_model || secrets.LLM_MODEL || 'anthropic/claude-sonnet-5-5' }}
                   LLM_BASE_URL: ${{ secrets.LLM_BASE_URL }}
                   TEST_TIMEOUT: 180000
               run: npm run test:integration:deterministic
@@ -153,7 +153,7 @@ jobs:
                   HOST_WORKSPACE_DIR: ${{ env.HOST_WORKSPACE_DIR }}
                   AGENT_WORKSPACE_DIR: ${{ env.AGENT_WORKSPACE_DIR }}
                   LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
-                  LLM_MODEL: ${{ github.event.inputs.llm_model || secrets.LLM_MODEL || 'anthropic/claude-sonnet-4-5-20250929' }}
+                  LLM_MODEL: ${{ github.event.inputs.llm_model || secrets.LLM_MODEL || 'anthropic/claude-sonnet-5-5' }}
                   LLM_BASE_URL: ${{ secrets.LLM_BASE_URL }}
                   TEST_TIMEOUT: 180000
               run: |

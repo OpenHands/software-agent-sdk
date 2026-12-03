@@ -53,7 +53,8 @@ Routes: `GET /api/settings/agent-schema`, `GET /api/settings/conversation-schema
 - `F18.experimental-switch`: `PATCH /api/settings/experimental/{key}` `{"enabled": true}` turns each of the six features on (the response and the list agree), `settings.json` `experimental_features` holds all six, they stay on after a restart, and `{"enabled": false}` stores each one off; with only `factories` on, a new conversation gets no tools from it.
 - `F18.experimental-file-changes`: a route that follows a switch at once (`GET /api/projects`) follows an edit of `settings.json` by another process on the next request, in both directions; an unparsable `settings.json` counts as every feature off (404) at once, and restoring the file turns it back on.
 - `F18.upgrade-from-release`: settings, an LLM key and a secret saved by the latest released server read back identical after the same state is restarted on this checkout (`restart --checkout`), the upgrade does not rewrite either file, and the experimental routes answer.
-- `F18.corrupted-files`: with an unparsable `settings.json`, GET silently returns defaults (every experimental feature off) and PATCH, of the settings or of an experimental feature, is 409 without touching the file; with an unparsable `secrets.json` the list is empty, GET by name 404, PUT and DELETE 500; restoring the files restores the values.
+- `F18.corrupted-files`: with an unparsable `settings.json`, GET and PATCH of the settings, and PATCH of an experimental feature, are 409 `Settings file is corrupted or encrypted with a different key` without touching the file, while the experimental list reads every feature off; with an unparsable `secrets.json` the list is empty, GET by name 404, PUT and DELETE 500; restoring the files restores the values.
+- `F18.settings-unreadable-vs-missing`: a `settings.json` that is empty or is JSON of the wrong shape is refused like a broken one (GET 409), while a missing `settings.json` reads as defaults (200) and the next write creates it.
 - `F18.no-cipher`: without any cipher key, `X-Expose-Secrets: encrypted` is 503, `plaintext` still works, both files store plaintext, and the secrets routes are open without a key.
 - `F18.secret-empty-value`: a PUT whose value is empty, blank or the redaction placeholder is refused with a validation 422 on `value` and neither wipes an existing value nor leaves a listed but unreadable secret.
 - `F18.dangling-pointers`: PATCH refuses an `active_agent_profile_id` or `active_meta_profile` that names nothing with 404, as the dedicated activate routes do, and stores nothing (fixed by #5847).
@@ -801,21 +802,25 @@ Preconditions:
   add as a worktree: the recipe then takes the newest `v*` tag from the
   remote and clones it into the run (`network`).
 - **Corrupted files (`F18.corrupted-files`).** Back up both files, overwrite
-  them with broken JSON, drive every route, restore.
+  them with broken JSON, drive every route, restore (an `EXIT` trap also
+  restores them if a step fails).
 
-  Requires: `F18.get-defaults`
+  Requires: `F18.get-defaults`, `F18.patch-llm`, `F18.secret-put-list-get`
   ```sh
   P="$AGENT_SERVER_VERIFY_RUN/home/.openhands"
   cp "$P/settings.json" "$F18/settings.json.bak"
   cp "$P/secrets.json" "$F18/secrets.json.bak"
+  trap 'cp "$F18/settings.json.bak" "$P/settings.json"; cp "$F18/secrets.json.bak" "$P/secrets.json"' EXIT
   cat > "$P/settings.json" <<'EOF'
   {"qa-f18-corrupt":
   EOF
   cat > "$P/secrets.json" <<'EOF'
   {"custom_secrets": [qa-f18-corrupt
   EOF
-  control-agent-server api GET /api/settings --expect 200 --check llm_api_key_is_set eq false \
-    --check agent_settings.llm.model eq "$DEFAULT_MODEL" --save F18.corrupted-files/get-settings
+  control-agent-server api GET /api/settings --expect 409 \
+    --check detail eq 'Settings file is corrupted or encrypted with a different key' --save F18.corrupted-files/get-settings
+  control-agent-server api GET /api/settings --header 'X-Expose-Secrets: plaintext' --expect 409 \
+    --check detail eq 'Settings file is corrupted or encrypted with a different key'
   control-agent-server api PATCH /api/settings --json '{"misc_settings_diff": {"qa_f18_probe": 1}}' --expect 409 \
     --check detail contains 'Settings file is corrupted or encrypted with a different key' --save F18.corrupted-files/patch
   control-agent-server api GET /api/settings/experimental --expect 200 --check 0.enabled eq false
@@ -833,12 +838,43 @@ Preconditions:
   control-agent-server api GET /api/settings --header 'X-Expose-Secrets: plaintext' --check agent_settings.llm.api_key eq "$QA_F18_LLM_KEY"
   control-agent-server api GET /api/settings/secrets/QA_F18_TOKEN --expect 200 --check . eq "$QA_F18_SECRET" --save F18.corrupted-files/restored
   ```
-  A broken `settings.json` reads as defaults (200, no error; every
-  experimental feature off), and both PATCH routes refuse with 409 instead
-  of overwriting it. A broken `secrets.json` lists
+  A broken `settings.json` is refused rather than read as defaults: GET
+  (with or without `X-Expose-Secrets`) and both PATCH routes answer 409
+  `Settings file is corrupted or encrypted with a different key`, and
+  nothing overwrites it. The experimental list still answers 200 with
+  every feature off. A broken `secrets.json` lists
   nothing and hides every value (404); PUT and DELETE refuse with 500 (the
   reason is in `exception`). Neither file was touched, and restoring them
   restores the values without a restart.
+- **Unreadable is not missing (`F18.settings-unreadable-vs-missing`).**
+  Replace `settings.json` with an empty file, then with valid JSON of the
+  wrong shape, then remove it, and put the original back at the end.
+
+  Requires: `F18.get-defaults`, `F18.patch-llm`
+  ```sh
+  P="$AGENT_SERVER_VERIFY_RUN/home/.openhands"
+  cp -p "$P/settings.json" "$F18/settings.json.shape-bak"
+  trap 'cp -p "$F18/settings.json.shape-bak" "$P/settings.json"' EXIT
+  : > "$P/settings.json"
+  control-agent-server api GET /api/settings --expect 409 \
+    --check detail eq 'Settings file is corrupted or encrypted with a different key' --save F18.settings-unreadable-vs-missing/empty
+  printf '{"agent_settings": 5}' > "$P/settings.json"
+  control-agent-server api GET /api/settings --expect 409 \
+    --check detail eq 'Settings file is corrupted or encrypted with a different key' --save F18.settings-unreadable-vs-missing/wrong-shape
+  test "$(cat "$P/settings.json")" = '{"agent_settings": 5}'
+  rm "$P/settings.json"
+  control-agent-server api GET /api/settings --expect 200 --check llm_api_key_is_set eq false \
+    --check agent_settings.llm.model eq "$DEFAULT_MODEL" --save F18.settings-unreadable-vs-missing/missing
+  control-agent-server api PATCH /api/settings --json '{"misc_settings_diff": {"qa_f18_missing": 1}}' --expect 200
+  control-agent-server state cat home/.openhands/settings.json --check misc_settings.qa_f18_missing eq 1
+  cp -p "$F18/settings.json.shape-bak" "$P/settings.json"
+  control-agent-server api GET /api/settings --header 'X-Expose-Secrets: plaintext' --check agent_settings.llm.api_key eq "$QA_F18_LLM_KEY"
+  ```
+  An empty file and `{"agent_settings": 5}` (parses, fails validation)
+  are both 409 and stay on disk as written. With no file at all, GET is
+  200 with the defaults (no key, the default model), and a PATCH creates
+  the file. Putting the original back restores the stored key without a
+  restart.
 - **No cipher (`F18.no-cipher`).** A second run with no `OH_SECRET_KEY` and
   no session key (`launch --no-auth --no-secret-key`), stopped when the
   bullet ends.
@@ -1015,7 +1051,7 @@ Preconditions:
   control-agent-server state cat home/.openhands/settings.json --check agent_settings.llm.api_key matches '^gAAAAA'
   control-agent-server restart --rotate-secret-key
   control-agent-server api GET /api/settings/secrets/QA_F18_TOKEN --expect 200,404,409,500 --save F18.secret-key-rotation/read-under-new-key
-  control-agent-server api GET /api/settings --expect 200,409,500 --save F18.secret-key-rotation/settings-under-new-key
+  control-agent-server api GET /api/settings --expect 200 --check llm_api_key_is_set eq false --save F18.secret-key-rotation/settings-under-new-key
   control-agent-server restart --restore-secret-key
   control-agent-server api GET /api/settings/secrets/QA_F18_TOKEN --expect 200 --check . eq "$QA_F18_SECRET" --save F18.secret-key-rotation/control-rotated-back
   control-agent-server api GET /api/settings --header 'X-Expose-Secrets: plaintext' --check agent_settings.llm.api_key eq "$QA_F18_LLM_KEY"
@@ -1029,7 +1065,8 @@ Preconditions:
   control-agent-server api GET /api/settings --header 'X-Expose-Secrets: plaintext' --check agent_settings.llm.api_key eq "$QA_F18_LLM_KEY" --save F18.secret-key-rotation/settings-after-rotating-back
   ```
   Under the new key every read degrades silently: the secret is 404 `Secret
-  not found`, `llm_api_key_is_set` is `false`, and the log says `Failed to
+  not found`, `GET /api/settings` is 200 (not the 409 of an unparsable
+  file, `F18.corrupted-files`) with `llm_api_key_is_set` `false`, and the log says `Failed to
   decrypt secret value`; rotating straight back reads both values again (the
   control). A write under the new key refuses with the store's own
   "encrypted with a different key" protection (409 for the settings PATCH,
@@ -1105,9 +1142,21 @@ Preconditions:
   `verification.critic_api_key`, so a switch to ACP and back drops the LLM and
   its key but not those. ACP settings hold only the critic key under
   `verification` and do not list that section in the agent schema.
-- A corrupted `settings.json` is indistinguishable from "never configured" on
-  GET; only a PATCH (409) reveals it. A corrupted `secrets.json` lists as
+- A corrupted `settings.json` (unparsable, empty, or JSON that fails
+  validation) answers 409 on GET and PATCH, unlike a missing one, which
+  reads as defaults. A `settings.json` whose secrets were encrypted under
+  another key is not corrupted: GET is 200 with those secrets unset
+  (`F18.secret-key-rotation`), and only a write refuses (409).
+  `GET /api/settings/experimental` never fails on it and reads every
+  feature off. A corrupted `secrets.json` lists as
   empty; PUT and DELETE answer 500.
+- Agent Canvas reads `GET /api/settings` in two places that do not expect
+  the 409 yet: its local-backend health probe shows a server whose
+  `settings.json` is unreadable as "Disconnected"
+  ([OpenHands/OpenHands#20200](https://github.com/OpenHands/OpenHands/issues/20200)),
+  and its settings pages show defaults (Confirmation Mode off) with no error
+  ([OpenHands/OpenHands#19959](https://github.com/OpenHands/OpenHands/issues/19959)).
+  Canvas pins Agent Server 1.65.0, which does not answer 409 here.
 - 5xx bodies are rewritten to `{"detail": "Internal Server Error",
   "exception": "<code>: <reason>"}`; assert on the status and `exception`.
 - Invalid secret names are 422, as the route docstrings, and so the OpenAPI

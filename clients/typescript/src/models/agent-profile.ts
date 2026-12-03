@@ -70,6 +70,12 @@ interface AgentProfileBase {
   integration_refs?: string[] | null;
   /** `null` or absent leaves image selection to the host's defaults. */
   sandbox?: ProfileSandboxSettings | null;
+  /**
+   * How the host places a new conversation among the user's running
+   * sandboxes. The values are the host's own; `null` or absent = the host's
+   * default strategy.
+   */
+  sandbox_grouping_strategy?: string | null;
 }
 
 /** `agent_kind="openhands"` variant — references an LLM profile by name. */
