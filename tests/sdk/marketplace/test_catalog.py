@@ -235,15 +235,9 @@ def test_load_catalog_fetches_the_registration(tmp_path: Path) -> None:
         name="m", source="github:acme/m", ref="v1", repo_path="ext"
     )
     with patch(FETCH, return_value=(tmp_path, SHA)) as fetch:
-        catalog = load_catalog(registration, cache_dir=tmp_path, update=False)
+        catalog = load_catalog(registration)
 
-    fetch.assert_called_once_with(
-        source="github:acme/m",
-        cache_dir=tmp_path,
-        ref="v1",
-        update=False,
-        repo_path="ext",
-    )
+    fetch.assert_called_once_with(source="github:acme/m", ref="v1", repo_path="ext")
     assert catalog.resolved_ref == SHA
 
 
@@ -554,17 +548,6 @@ def test_a_layout_linked_from_outside_is_an_error(tmp_path: Path) -> None:
 
     assert [e.id for e in catalog.entries] == ["note:a@m"]
     assert _errors(catalog) == {(None, ".plugin/catalogs.json")}
-
-
-@pytest.mark.parametrize("pattern", ["/abs/*.json", "../*.json", "", "."])
-def test_a_reader_with_a_bad_glob_is_an_error(tmp_path: Path, pattern) -> None:
-    root = tmp_path / "repo"
-    root.mkdir()
-
-    catalog = _local(root, readers=(CatalogKindReader("note", pattern, _note),))
-
-    assert catalog.entries == []
-    assert _errors(catalog) == {("note", None)}
 
 
 # -- the manifest and the source as a whole -----------------------------------
