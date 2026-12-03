@@ -168,8 +168,6 @@ def is_plugin_source(raw_source: str | MarketplacePluginSource) -> bool:
 
 def load_catalog(
     registration: MarketplaceRegistration,
-    cache_dir: Path | None = None,
-    update: bool = True,
     readers: Sequence[CatalogKindReader] = (),
 ) -> MarketplaceCatalog:
     """Fetch a registration and list every entry it ships.
@@ -180,9 +178,7 @@ def load_catalog(
     try:
         root, resolved_ref = fetch_plugin_with_resolution(
             source=registration.source,
-            cache_dir=cache_dir,
             ref=registration.ref,
-            update=update,
             repo_path=registration.repo_path,
         )
     except Exception as error:
@@ -357,9 +353,6 @@ class _CatalogReader:
         return patterns
 
     def _read_kind(self, reader: CatalogKindReader, pattern: str) -> None:
-        if not _is_relative_glob(pattern):
-            self._error(reader.kind, None, f"Invalid glob {pattern!r}")
-            return
         segments = pattern.split("/")
         context = CatalogContext(
             kind=reader.kind,
