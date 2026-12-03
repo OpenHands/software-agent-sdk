@@ -14,11 +14,13 @@ Any other kind is declared by the repository, in the same manifest::
 
     "catalogs": {"app": "apps/catalog.json", "mcp": "integrations/*.json"}
 
-Each glob, relative to the repository root, names the JSON files that hold
-that kind's entries: one JSON object or a list of them per file. The caller
-passes a :data:`CatalogKindReader` per kind it understands, which turns one
-JSON object into an entry; a declared kind without a reader is an error. In a
-glob, ``*`` matches within one path segment and ``**`` matches any number of
+Each glob, relative to the marketplace folder (the repository root, or its
+``repo_path``), names the JSON files that hold that kind's entries: one JSON
+object or a list of them per file. The caller passes a :data:`CatalogKindReader`
+per kind it understands, which turns one JSON object into an entry. A declared
+kind without a reader is skipped, so a repository can declare kinds that only
+newer clients read; other clients of the manifest ignore the key. In a glob,
+``*`` matches within one path segment and ``**`` matches any number of
 segments. Hidden files and folders, and folders reached through a symlink, are
 never read.
 
@@ -230,15 +232,19 @@ class _CatalogReader:
 
     # -- skills and plugins -------------------------------------------------
 
-    def read_manifest_entries(self) -> dict[str, str]:
-        """Add the manifest's skills and plugins; return its declared kinds."""
+    def read_manifest_entries(self) -> object:
+        """Add the manifest's skills and plugins; return its raw ``catalogs``.
+
+        ``catalogs`` is not a ``Marketplace`` field, so a value of the wrong
+        shape is reported here and never fails the manifest for its other users.
+        """
         try:
             marketplace = Marketplace.load(self.root)
         except FileNotFoundError:
             marketplace = Marketplace.from_skills_dir(self.root, self.registration.name)
         except (ValueError, RecursionError) as error:
             self._error(None, None, f"Invalid marketplace manifest: {error}")
-            return {}
+            return None
 
         names: set[str] = set()
         for plugin in marketplace.plugins:
@@ -248,7 +254,7 @@ class _CatalogReader:
             if skill.name in names:
                 continue
             self._add_manifest_entry(marketplace, skill)
-        return marketplace.catalogs
+        return (marketplace.model_extra or {}).get("catalogs")
 
     def _add_manifest_entry(
         self,
@@ -320,16 +326,21 @@ class _CatalogReader:
     # -- kinds the manifest declares ----------------------------------------
 
     def read_kinds(
-        self, declared: Mapping[str, str], readers: Mapping[str, CatalogKindReader]
+        self, declared: object, readers: Mapping[str, CatalogKindReader]
     ) -> None:
+        if declared is None:
+            return
+        if not isinstance(declared, dict):
+            self._error(None, None, "'catalogs' must map kinds to globs")
+            return
         for kind, pattern in declared.items():
             read = readers.get(kind)
             if read is None:
-                self._error(kind, None, "No reader for this kind")
-            elif not _is_relative_glob(pattern):
-                self._error(kind, None, f"Invalid glob {pattern!r}")
-            else:
+                continue
+            if _is_relative_glob(pattern):
                 self._read_kind(kind, read, pattern)
+            else:
+                self._error(kind, None, f"Invalid glob {pattern!r}")
 
     def _read_kind(self, kind: str, read: CatalogKindReader, pattern: str) -> None:
         segments = pattern.split("/")
@@ -403,7 +414,7 @@ class _CatalogReader:
     def _relative(self, path: Path) -> str:
         return path.relative_to(self.root).as_posix()
 
-    def _read_json(self, file: Path, kind: str | None) -> Any:
+    def _read_json(self, file: Path, kind: str) -> Any:
         """The file's JSON, or None after reporting why it cannot be read."""
         if not self._inside(file):
             self._error(kind, self._relative(file), "File is outside the repo")
@@ -427,7 +438,7 @@ class _CatalogReader:
 
 
 def _is_relative_glob(pattern: object) -> bool:
-    """A ``/``-separated glob below the repository root, matched by name only."""
+    """A ``/``-separated glob below the marketplace folder, matched by name only."""
     if not isinstance(pattern, str) or not pattern.strip():
         return False
     segments = pattern.split("/")

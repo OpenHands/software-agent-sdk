@@ -207,11 +207,6 @@ class Marketplace(BaseModel):
     skills: list[MarketplaceEntry] = Field(
         default_factory=list, description="List of standalone skills"
     )
-    catalogs: dict[str, str] = Field(
-        default_factory=dict,
-        description="Other kinds of entries the repository ships: kind -> glob "
-        "of the JSON files that hold them, relative to the repository root",
-    )
     metadata: MarketplaceMetadata | None = Field(
         default=None, description="Optional marketplace metadata"
     )

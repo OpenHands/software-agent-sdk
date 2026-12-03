@@ -1,8 +1,7 @@
 """How the OpenHands kinds a marketplace can list become catalog entries.
 
 A repository declares where each kind's JSON files are, in its manifest's
-``catalogs`` (``OpenHands/extensions`` declares ``mcp``, ``app`` and
-``automation``). The SDK's generic
+``catalogs``. The SDK's generic
 :func:`openhands.sdk.marketplace.catalog.read_catalog` finds the files; the
 readers here turn one JSON object into an entry.
 """
