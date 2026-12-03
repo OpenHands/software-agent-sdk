@@ -102,10 +102,8 @@ def _approve_then_mark_running(
         request.request_id,
         approve=True,
         # Managed confirmation needs the digest the trusted caller attests.
-        **(
-            {"actions_digest": request.actions_digest}
-            if conversation.managed_confirmation
-            else {}
+        actions_digest=(
+            request.actions_digest if conversation.managed_confirmation else None
         ),
     )
     with conversation._state:
@@ -293,10 +291,10 @@ def _dispatch_then_die(
         batch = conversation.state.waiting_actions()
         conversation.begin_tool_dispatch(batch, pending=True)
         durable = state_file.read_bytes()
+        agent = conversation.agent
+        assert isinstance(agent, Agent)
         for action_event in batch[:results]:
-            for event in conversation.agent._execute_action_event(
-                conversation, action_event
-            ):
+            for event in agent._execute_action_event(conversation, action_event):
                 conversation._on_event(event)
     state_file.write_bytes(durable)
 

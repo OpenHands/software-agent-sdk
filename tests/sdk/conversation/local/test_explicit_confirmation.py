@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from openhands.sdk.agent import ACPAgent
+from openhands.sdk.agent import ACPAgent, Agent
 from openhands.sdk.conversation import LocalConversation
 from openhands.sdk.conversation.confirmation import (
     ConfirmationConflict,
@@ -568,7 +568,9 @@ def test_reopen_does_not_guess_head_past_a_sibling_branch(tmp_path, marker):
         conversation.begin_tool_dispatch(batch, pending=True)
         durable = state_file.read_bytes()
         head = _current(conversation).dispatch_head_event_id
-        for event in conversation.agent._execute_action_event(conversation, batch[0]):
+        agent = conversation.agent
+        assert isinstance(agent, Agent)
+        for event in agent._execute_action_event(conversation, batch[0]):
             conversation._on_event(event)
         conversation._state.append_event(
             MessageEvent(

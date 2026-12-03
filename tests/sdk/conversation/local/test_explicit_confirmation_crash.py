@@ -214,7 +214,7 @@ def test_kill_after_supersede_commit_answers_the_batch_on_reopen(tmp_path, monke
             zip(record.action_ids, record.tool_call_ids)
         )
         assert {(r.rejection_source, r.source) for r in rejections} == {
-            ("superseded", "environment")
+            ("user", "environment")
         }
         assert {r.rejection_reason for r in rejections} == {SUPERSEDE_REASON}
         audit = [e for e in state.events if isinstance(e, ConfirmationDecisionEvent)]

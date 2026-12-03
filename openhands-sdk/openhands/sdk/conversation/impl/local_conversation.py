@@ -63,7 +63,6 @@ from openhands.sdk.event import (
     ObservationEvent,
     PauseEvent,
     ReactionEvent,
-    RejectionSource,
     UserRejectObservation,
 )
 from openhands.sdk.event.ask_user import (
@@ -4098,14 +4097,13 @@ class LocalConversation(BaseConversation):
             return
         if record.decision == "rejected":
             for action_event in self._unanswered_actions(record):
-                self._emit_rejection(
-                    action_event, reason or "User rejected the action", "user"
-                )
+                self._emit_rejection(action_event, reason or "User rejected the action")
         elif record.superseded_reason:
             for action_event in self._unanswered_actions(record):
-                self._emit_rejection(
-                    action_event, record.superseded_reason, "superseded"
-                )
+                # The observation keeps the legacy rejection_source ("user",
+                # as when a message supersedes a legacy pending call); the
+                # ConfirmationDecisionEvent above records the supersession.
+                self._emit_rejection(action_event, record.superseded_reason)
 
     def _authorizes(
         self,
@@ -4201,15 +4199,12 @@ class LocalConversation(BaseConversation):
                 )
             )
 
-    def _emit_rejection(
-        self, action_event: ActionEvent, reason: str, source: RejectionSource
-    ) -> None:
+    def _emit_rejection(self, action_event: ActionEvent, reason: str) -> None:
         rejection_event = UserRejectObservation(
             action_id=action_event.id,
             tool_name=action_event.tool_name,
             tool_call_id=action_event.tool_call_id,
             rejection_reason=reason,
-            rejection_source=source,
         )
         record_tool_result(
             self,

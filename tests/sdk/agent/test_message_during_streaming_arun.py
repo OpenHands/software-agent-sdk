@@ -330,7 +330,7 @@ async def test_message_during_confirmation_wait_supersedes_pending_action(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_message_during_explicit_confirmation_wait_is_not_a_user_rejection(
+async def test_message_during_explicit_confirmation_wait_is_recorded_as_superseded(
     tmp_path,
 ):
     llm = _InjectingAsyncConfirmLLM()
@@ -348,9 +348,12 @@ async def test_message_during_explicit_confirmation_wait_is_not_a_user_rejection
     assert _saw(llm._calls, "second message") == [1]
     assert convo.state.execution_status == ConversationExecutionStatus.FINISHED
     rejections = [e for e in convo.state.events if isinstance(e, UserRejectObservation)]
-    assert [r.rejection_source for r in rejections] == ["superseded"]
+    # The observation keeps the released rejection_source contract; the
+    # decision event, bound to the same action ids, carries the supersession.
+    assert [r.rejection_source for r in rejections] == ["user"]
     audit = [e for e in convo.state.events if isinstance(e, ConfirmationDecisionEvent)]
     assert [(a.decision, a.source) for a in audit] == [("superseded", "environment")]
+    assert audit[0].action_ids == [r.action_id for r in rejections]
     record = convo.state.current_confirmation
     assert record is not None and record.decision == "superseded"
 
