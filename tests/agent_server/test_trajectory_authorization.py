@@ -134,8 +134,8 @@ def test_comparison_binds_accepted_ingress_and_decoded_archive(
     [
         ("author", "human", "system"),
         ("channel", "web", "api"),
-        ("launch_ref", uuid4().hex, uuid4().hex),
-        ("capture_id", uuid4().hex, uuid4().hex),
+        ("launch_ref", UUID(int=1).hex, UUID(int=2).hex),
+        ("capture_id", UUID(int=3).hex, UUID(int=4).hex),
     ],
 )
 def test_comparison_rejects_changed_ingress_attribution(
