@@ -333,6 +333,7 @@ The programs build every plugin, marketplace and git repository inside the run (
 
 - Plugins, ambient plugins, marketplaces and project skills are all resolved in `_ensure_plugins_loaded()`, on the first `send_message()` or `run()`, not in the `Conversation` constructor. A fetch error raises from that call (`PluginFetchError`), not from construction.
 - Every `LocalConversation` merges the user's installed and `~/.agents/plugins` plugins, so a developer machine with installed plugins gives tests and examples extra skills, MCP servers and hooks. Point `OH_PERSISTENCE_DIR` and `HOME` at empty directories for clean runs.
+- `AgentContext.disabled_skills` also applies to skills from explicit and ambient plugins; that, with its known failure ([#7205](https://github.com/OpenHands/software-agent-sdk/issues/7205)), is mapped at `S07.disabled-skills`.
 - The `code-quality` example plugin's `.mcp.json` starts `uvx mcp-server-fetch` and its `PostToolUse` hook appends to `$OPENHANDS_PROJECT_DIR/.hook_log`; installing it into the real store makes every later conversation do both.
 - Agent Plugins `mcp.json` servers are left literal: `${VAR}` secrets are not expanded there, only `${PLUGIN_ROOT}` and `${PLUGIN_DATA}`. Claude Code `.mcp.json` servers do get secret expansion.
 - `resolved_plugins` is held on the `LocalConversation` object; the standalone SDK does not reuse it to pin plugin versions when a persisted conversation is reopened, so a branch ref is fetched again at its current head.
