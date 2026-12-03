@@ -11,7 +11,7 @@ from openhands.sdk.tool.schema import Observation
 
 
 # Source of action rejection - used to distinguish user rejections from hook blocks
-RejectionSource = Literal["user", "hook"]
+RejectionSource = Literal["user", "hook", "superseded"]
 
 
 class ObservationBaseEvent(LLMConvertibleEvent):
@@ -99,7 +99,8 @@ class UserRejectObservation(ObservationBaseEvent):
         default="user",
         description=(
             "Source of the rejection: 'user' for confirmation mode rejections, "
-            "'hook' for PreToolUse hook blocks"
+            "'hook' for PreToolUse hook blocks, 'superseded' when a pending "
+            "confirmation was abandoned without a human decision"
         ),
     )
     action_id: EventID = Field(

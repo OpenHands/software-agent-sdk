@@ -47,6 +47,11 @@ if TYPE_CHECKING:
 
 ConfirmationHandler = Callable[[str, list["ActionEvent"]], bool]
 
+EXPLICIT_CONFIRMATION_UNAVAILABLE = (
+    "Sub-agent tool calls need an explicit confirmation decision, which a "
+    "sub-agent task cannot request. The waiting tool calls were not run."
+)
+
 
 logger = get_logger(__name__)
 
@@ -233,6 +238,7 @@ class TaskManager:
                     mcp_tool_provider=self.parent_conversation._mcp_tool_provider,
                     _mcp_config_from_parent=True,
                     delete_on_close=True,
+                    managed_confirmation=self.parent_conversation.managed_confirmation,
                     observability_metadata=self._delegate_observability_metadata(
                         task_id=resume, subagent_type=subagent_type, link=link
                     ),
@@ -339,6 +345,7 @@ class TaskManager:
                 mcp_tool_provider=parent._mcp_tool_provider,
                 _mcp_config_from_parent=True,
                 delete_on_close=True,
+                managed_confirmation=parent.managed_confirmation,
                 prompt_cache_key=str(parent.state.id),
                 observability_metadata=self._delegate_observability_metadata(
                     task_id=task_id, subagent_type=subagent_type, link=link
@@ -465,12 +472,22 @@ class TaskManager:
     def _run_until_finished(
         self, task_id: str, conversation: LocalConversation
     ) -> None:
-        """Run a sub-agent conversation to completion, handling confirmations."""
+        """Run a sub-agent conversation to completion, handling confirmations.
+
+        Raises:
+            RuntimeError: The sub-agent runs under ``ExplicitConfirm`` and is
+                waiting on a decision. Only a decision bound to the child's
+                request id may dispatch that batch, and nothing here can show
+                that request to a person or take their decision, so the task
+                stops with the batch undecided and nothing run.
+        """
         conversation.run()
         while (
             conversation.state.execution_status
             == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
         ):
+            if conversation.state.explicit_confirmation:
+                raise RuntimeError(EXPLICIT_CONFIRMATION_UNAVAILABLE)
             pending = ConversationState.get_unmatched_actions(conversation.state.events)
             if not pending:
                 break
@@ -491,11 +508,19 @@ class TaskManager:
         """
         Apply permission_mode: explicit mode from definition
         or inherit the parent's policy when None.
+
+        A parent's ``ExplicitConfirm`` always wins over the definition and is
+        applied with the parent's current security analyzer, which goes first
+        because ``ExplicitConfirm`` fixes it. It is never weakened to the
+        policy it wraps: a gated sub-agent call then fails the task (see
+        :meth:`_run_until_finished`) instead of running unapproved.
         """
-        if confirmation_policy is None:
-            conversation.set_confirmation_policy(
-                self.parent_conversation.state.confirmation_policy
-            )
+        parent_state = self.parent_conversation.state
+        if parent_state.explicit_confirmation:
+            conversation.set_security_analyzer(parent_state.security_analyzer)
+            conversation.set_confirmation_policy(parent_state.confirmation_policy)
+        elif confirmation_policy is None:
+            conversation.set_confirmation_policy(parent_state.confirmation_policy)
         else:
             conversation.set_confirmation_policy(confirmation_policy)
 

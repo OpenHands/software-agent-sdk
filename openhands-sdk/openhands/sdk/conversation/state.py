@@ -11,6 +11,10 @@ from pydantic import Field, PrivateAttr, model_validator
 
 from openhands.sdk.agent.base import AgentBase
 from openhands.sdk.context.view import View
+from openhands.sdk.conversation.confirmation import (
+    MAX_CONFIRMATION_RECORDS,
+    ConfirmationRecord,
+)
 from openhands.sdk.conversation.conversation_stats import ConversationStats
 from openhands.sdk.conversation.event_store import ROOT_PARENT_ID, EventLog
 from openhands.sdk.conversation.fifo_lock import FIFOLock
@@ -37,6 +41,7 @@ from openhands.sdk.mcp.config import drop_mcp_servers_without_endpoint
 from openhands.sdk.security.analyzer import SecurityAnalyzerBase
 from openhands.sdk.security.confirmation_policy import (
     ConfirmationPolicyBase,
+    ExplicitConfirm,
     NeverConfirm,
 )
 from openhands.sdk.utils.cipher import Cipher
@@ -183,6 +188,13 @@ class ConversationState(OpenHandsModel):
     security_analyzer: SecurityAnalyzerBase | None = Field(
         default=None,
         description="Optional security analyzer to evaluate action risks.",
+    )
+    confirmation_records: list[ConfirmationRecord] = Field(
+        default_factory=list,
+        description=(
+            "Recent explicit-confirmation records, oldest first; the last one "
+            "is current. Only used with the ExplicitConfirm policy."
+        ),
     )
 
     activated_knowledge_skills: list[str] = Field(
@@ -859,6 +871,73 @@ class ConversationState(OpenHandsModel):
             reason,
         )
         self.execution_status = to  # status-write: the checked write
+
+    @property
+    def explicit_confirmation(self) -> bool:
+        return isinstance(self.confirmation_policy, ExplicitConfirm)
+
+    @property
+    def current_confirmation(self) -> ConfirmationRecord | None:
+        records = self.confirmation_records
+        return records[-1] if records else None
+
+    def commit_confirmation_record(self, record: ConfirmationRecord) -> None:
+        """Durably store ``record``, replacing one with the same request id.
+
+        The new state is written to ``base_state.json`` before the in-memory
+        values change, even inside a ``with state:`` block, so nothing derived
+        from the record (an audit event, a tool dispatch) can be observed
+        unless the record is on disk. A failed write leaves state unchanged.
+        """
+        records = [
+            r for r in self.confirmation_records if r.request_id != record.request_id
+        ]
+        self._commit_confirmation_records(
+            [*records, record][-MAX_CONFIRMATION_RECORDS:],
+            move_head=False,
+            leaf_event_id=None,
+        )
+
+    def retire_confirmation_records(self, leaf_event_id: EventID | None) -> None:
+        """Move HEAD to ``leaf_event_id``, retiring every record in the same write.
+
+        A deliberate HEAD move ends every recorded decision's effect: none can
+        authorize dispatch, and no rejection or supersession answers calls on
+        the branch HEAD moves to, so waiting calls that never started may get
+        a fresh request. Calls already dispatched stay settled as having an
+        unknown outcome and are never offered again. Decisions stay as
+        recorded.
+        """
+        self._commit_confirmation_records(
+            [
+                r if r.retired else r.model_copy(update={"retired": True})
+                for r in self.confirmation_records
+            ],
+            move_head=True,
+            leaf_event_id=leaf_event_id,
+        )
+
+    def _commit_confirmation_records(
+        self,
+        records: list[ConfirmationRecord],
+        *,
+        move_head: bool,
+        leaf_event_id: EventID | None,
+    ) -> None:
+        update: dict[str, Any] = {"confirmation_records": records}
+        if move_head:
+            update |= {
+                "leaf_event_id": leaf_event_id,
+                "head_is_empty": leaf_event_id is None,
+            }
+        if self._autosave_enabled and self._fs is not None:
+            self.model_copy(update=update)._save_base_state(self._fs)
+        # Records first: an autosave between these assignments may persist a
+        # retired record with the old HEAD, never a moved HEAD with a live one.
+        self.confirmation_records = records
+        if move_head:
+            self.leaf_event_id = leaf_event_id
+            self.head_is_empty = leaf_event_id is None
 
     def block_action(self, action_id: str, reason: str) -> None:
         """Persistently record a hook-blocked action."""

@@ -19,12 +19,15 @@ from pydantic import PrivateAttr
 from openhands.sdk.agent import Agent
 from openhands.sdk.conversation.impl.local_conversation import LocalConversation
 from openhands.sdk.conversation.state import ConversationExecutionStatus
-from openhands.sdk.event import MessageEvent
+from openhands.sdk.event import ConfirmationDecisionEvent, MessageEvent
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.event.llm_convertible import UserRejectObservation
 from openhands.sdk.llm import LLM, LLMResponse, Message, MessageToolCall, TextContent
 from openhands.sdk.llm.utils.metrics import MetricsSnapshot, TokenUsage
-from openhands.sdk.security.confirmation_policy import AlwaysConfirm
+from openhands.sdk.security.confirmation_policy import (
+    AlwaysConfirm,
+    ExplicitConfirm,
+)
 from openhands.sdk.tool import Tool, ToolDefinition, ToolExecutor, register_tool
 from openhands.sdk.tool.schema import Action, Observation
 
@@ -324,6 +327,32 @@ async def test_message_during_confirmation_wait_supersedes_pending_action(tmp_pa
         e for e in convo.state.events if isinstance(e, UserRejectObservation)
     ]
     assert len(reject_events) == 1, "the stale pending action must be rejected"
+
+
+@pytest.mark.asyncio
+async def test_message_during_explicit_confirmation_wait_is_not_a_user_rejection(
+    tmp_path,
+):
+    llm = _InjectingAsyncConfirmLLM()
+    convo = LocalConversation(
+        agent=Agent(llm=llm, tools=[Tool(name="async_confirm_tool")]),
+        workspace=str(tmp_path),
+        visualizer=None,
+    )
+    llm._convo_box.append(convo)
+    convo.set_confirmation_policy(ExplicitConfirm())
+    convo.send_message("first message")
+
+    await convo.arun()
+
+    assert _saw(llm._calls, "second message") == [1]
+    assert convo.state.execution_status == ConversationExecutionStatus.FINISHED
+    rejections = [e for e in convo.state.events if isinstance(e, UserRejectObservation)]
+    assert [r.rejection_source for r in rejections] == ["superseded"]
+    audit = [e for e in convo.state.events if isinstance(e, ConfirmationDecisionEvent)]
+    assert [(a.decision, a.source) for a in audit] == [("superseded", "environment")]
+    record = convo.state.current_confirmation
+    assert record is not None and record.decision == "superseded"
 
 
 @pytest.mark.asyncio

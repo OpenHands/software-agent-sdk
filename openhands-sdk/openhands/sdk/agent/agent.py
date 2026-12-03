@@ -5,7 +5,7 @@ import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from pydantic import Field, PrivateAttr, ValidationError, model_validator
 
@@ -563,6 +563,8 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             )
     """
 
+    supports_explicit_confirmation: ClassVar[bool] = True
+
     persona: str | None = Field(
         default=None,
         description=(
@@ -779,9 +781,15 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         conversation: LocalConversation,
         action_events: list[ActionEvent],
         on_event: ConversationCallbackType,
+        *,
+        pending: bool = False,
     ) -> None:
-        """Prepare a batch, emit results, and handle finish."""
+        """Prepare a batch, emit results, and handle finish.
+
+        ``pending`` marks tool calls left waiting by an earlier step.
+        """
         state = conversation.state
+        conversation.begin_tool_dispatch(action_events, pending=pending)
         batch = _ActionBatch.prepare(
             action_events,
             state=state,
@@ -805,6 +813,8 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         conversation: LocalConversation,
         action_events: list[ActionEvent],
         on_event: ConversationCallbackType,
+        *,
+        pending: bool = False,
     ) -> None:
         """Async variant of :meth:`_execute_actions`.
 
@@ -824,6 +834,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                 await asyncio.to_thread(state.secret_registry.resolve_uncached_values)
             if sources == state.secret_registry.secret_sources:
                 break
+        conversation.begin_tool_dispatch(action_events, pending=pending)
         batch = await _ActionBatch.aprepare(
             action_events,
             state=state,
@@ -871,7 +882,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                 "Confirmation mode: Executing %d pending action(s)",
                 len(pending_actions),
             )
-            self._execute_actions(conversation, pending_actions, on_event)
+            self._execute_actions(conversation, pending_actions, on_event, pending=True)
             return
 
         # Check if the last user message was blocked by a UserPromptSubmit hook
@@ -1093,7 +1104,9 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                 "Confirmation mode: Executing %d pending action(s)",
                 len(pending_actions),
             )
-            await self._aexecute_actions(conversation, pending_actions, on_event)
+            await self._aexecute_actions(
+                conversation, pending_actions, on_event, pending=True
+            )
             return
 
         if state.last_user_message_id is not None:

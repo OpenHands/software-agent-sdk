@@ -601,7 +601,12 @@ async def update_conversation_secrets(
 
 @conversation_router.post(
     "/{conversation_id}/confirmation_policy",
-    responses=error_responses({NotFound: "Item not found"}),
+    responses=error_responses(
+        {
+            NotFound: "Item not found",
+            Conflict: "The conversation uses ExplicitConfirm, which is immutable",
+        }
+    ),
 )
 async def set_conversation_confirmation_policy(
     conversation_id: UUID,
@@ -618,7 +623,12 @@ async def set_conversation_confirmation_policy(
 
 @conversation_router.post(
     "/{conversation_id}/security_analyzer",
-    responses=error_responses({NotFound: "Item not found"}),
+    responses=error_responses(
+        {
+            NotFound: "Item not found",
+            Conflict: "The conversation uses ExplicitConfirm, which is immutable",
+        }
+    ),
 )
 async def set_conversation_security_analyzer(
     conversation_id: UUID,

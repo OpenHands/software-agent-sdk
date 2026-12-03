@@ -3,14 +3,16 @@ import contextlib
 import io
 import json
 import logging
+import os
 import shutil
 import threading
 import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
@@ -27,7 +29,10 @@ from openhands.agent_server import (
 from openhands.agent_server.conversation_lease import LEASE_FILE_NAME
 from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.errors import status_for
-from openhands.agent_server.event_router import run_gateway_message
+from openhands.agent_server.event_router import (
+    normalize_datetime_to_server_timezone,
+    run_gateway_message,
+)
 from openhands.agent_server.event_service import (
     EventService,
     RunSlot,
@@ -46,6 +51,7 @@ from openhands.sdk import LLM, Agent, AgentBase, Conversation, Message
 from openhands.sdk.agent import ACPAgent
 from openhands.sdk.context import AgentContext
 from openhands.sdk.context.condenser import NoOpCondenser
+from openhands.sdk.conversation.confirmation import ConfirmationConflict
 from openhands.sdk.conversation.event_store import EventLog
 from openhands.sdk.conversation.exceptions import ConversationRunError
 from openhands.sdk.conversation.fifo_lock import FIFOLock
@@ -61,7 +67,7 @@ from openhands.sdk.conversation.state import (
 )
 from openhands.sdk.credential import CredentialSyncError
 from openhands.sdk.errors import DomainError
-from openhands.sdk.event import AgentErrorEvent, Event
+from openhands.sdk.event import AgentErrorEvent, ConfirmationDecisionEvent, Event
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.event.llm_convertible import (
@@ -75,9 +81,10 @@ from openhands.sdk.llm import MessageToolCall, TextContent
 from openhands.sdk.llm.llm_registry import LLMRegistry
 from openhands.sdk.mcp.config import coerce_mcp_config
 from openhands.sdk.secret import StaticSecret
-from openhands.sdk.security.confirmation_policy import NeverConfirm
+from openhands.sdk.security.confirmation_policy import ExplicitConfirm, NeverConfirm
 from openhands.sdk.skills import Skill
 from openhands.sdk.subagent.schema import AgentDefinition
+from openhands.sdk.tool import Tool
 from openhands.sdk.utils.cipher import FERNET_TOKEN_PREFIX, Cipher
 from openhands.sdk.utils.pydantic_secrets import REDACTED_SECRET_VALUE
 from openhands.sdk.workspace import LocalWorkspace
@@ -86,6 +93,12 @@ from tests.agent_server.stress.scripts import (
     SlowTestLLM,
     start_conversation_with_test_llm,
     text_message,
+)
+from tests.sdk.conversation.explicit_confirmation_fixture import (
+    MARKER_ENV,
+    TOOL_NAME,
+    text,
+    tool_calls,
 )
 
 
@@ -1772,6 +1785,7 @@ class TestEventServiceRespondToConfirmation:
     async def test_respond_to_confirmation_accept_calls_run(self, event_service):
         """Accepting confirmation should trigger run and not rejection."""
         event_service._conversation = MagicMock()
+        event_service._conversation.state.explicit_confirmation = False
         event_service.run = AsyncMock()
         event_service.reject_pending_actions = AsyncMock()
 
@@ -1786,6 +1800,7 @@ class TestEventServiceRespondToConfirmation:
     async def test_respond_to_confirmation_rejects_actions(self, event_service):
         """Rejecting confirmation should call reject_pending_actions with reason."""
         event_service._conversation = MagicMock()
+        event_service._conversation.state.explicit_confirmation = False
         event_service.run = AsyncMock()
         event_service.reject_pending_actions = AsyncMock()
 
@@ -1796,6 +1811,80 @@ class TestEventServiceRespondToConfirmation:
 
         event_service.reject_pending_actions.assert_awaited_once_with(reason)
         event_service.run.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("accept", [True, False])
+    async def test_explicit_mode_requires_request_id(self, event_service, accept):
+        event_service._conversation = MagicMock()
+        event_service._conversation.state.explicit_confirmation = True
+        event_service.run = AsyncMock()
+        event_service.reject_pending_actions = AsyncMock()
+
+        with pytest.raises(ConfirmationConflict) as exc:
+            await event_service.respond_to_confirmation(
+                ConfirmationResponseRequest(accept=accept)
+            )
+
+        assert exc.value.reason == "decision_required"
+        assert status_for(exc.value) == 409
+        event_service.run.assert_not_awaited()
+        event_service.reject_pending_actions.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_explicit_rejection_does_not_use_legacy_reject(self, event_service):
+        conversation = MagicMock()
+        event_service._conversation = conversation
+        event_service.run = AsyncMock()
+        event_service.reject_pending_actions = AsyncMock()
+        conversation.decide_confirmation.return_value = "record"
+        event_service.run_state_op = AsyncMock(side_effect=lambda fn, *a: fn(*a))
+        client_decision_id = uuid4()
+
+        record = await event_service.respond_to_confirmation(
+            ConfirmationResponseRequest(
+                accept=False,
+                request_id="req",
+                reason="no",
+                client_decision_id=client_decision_id,
+            )
+        )
+
+        assert record == "record"
+        conversation.decide_confirmation.assert_called_once_with(
+            "req", False, "no", client_decision_id=client_decision_id
+        )
+        event_service.run.assert_not_awaited()
+        event_service.reject_pending_actions.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("dispatchable", [True, False])
+    async def test_explicit_approval_runs_only_its_own_undispatched_batch(
+        self, event_service, dispatchable
+    ):
+        conversation = MagicMock()
+        conversation.state.explicit_confirmation = True
+        conversation.decide_confirmation.return_value = SimpleNamespace(
+            request_id="req"
+        )
+        conversation._approval_dispatchable.return_value = dispatchable
+        event_service._conversation = conversation
+        event_service.run = AsyncMock()
+        event_service.run_state_op = AsyncMock(side_effect=lambda fn, *a: fn(*a))
+
+        record = await event_service.respond_to_confirmation(
+            ConfirmationResponseRequest(accept=True, request_id="req")
+        )
+
+        assert record.request_id == "req"
+        conversation._approval_dispatchable.assert_called_once_with("req")
+        if dispatchable:
+            event_service.run.assert_awaited_once_with(
+                approved_request_id="req",
+                approval_generation=event_service._explicit_interrupt_generation,
+                wait_for_capacity=False,
+            )
+        else:
+            event_service.run.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_reject_pending_actions_inactive_service(self, event_service):
@@ -2640,6 +2729,8 @@ class TestEventServiceStartWithRunningStatus:
             mock_conv.state = mock_state
             mock_conv.agent = mock_agent
             mock_conv._on_event = MagicMock()
+            # Not an ExplicitConfirm approval: the legacy recovery applies.
+            mock_conv._undispatched_approval.return_value = None
             MockConversation.return_value = mock_conv
 
             # Call start
@@ -2702,6 +2793,8 @@ class TestEventServiceStartWithRunningStatus:
             mock_conv.state = mock_state
             mock_conv.agent = mock_agent
             mock_conv._on_event = MagicMock()
+            # Not an ExplicitConfirm approval: the legacy recovery applies.
+            mock_conv._undispatched_approval.return_value = None
             MockConversation.return_value = mock_conv
 
             # Call start
@@ -2825,6 +2918,8 @@ class TestEventServiceStartWithRunningStatus:
             mock_conv.state = mock_state
             mock_conv.agent = mock_agent
             mock_conv._on_event = MagicMock()
+            # Not an ExplicitConfirm approval: the legacy recovery applies.
+            mock_conv._undispatched_approval.return_value = None
             MockConversation.return_value = mock_conv
 
             await event_service.start()
@@ -4495,3 +4590,227 @@ class TestEmitEventFromThreadFailures:
         )
         scheduled = mock_loop.call_soon_threadsafe.call_args.args
         assert scheduled[0] == finished.add_done_callback
+
+
+@pytest.mark.timeout(30)
+async def test_approval_during_run_cleanup_tail_dispatches_without_retry(
+    real_conversation_service, tmp_path, monkeypatch
+):
+    """One explicit approval that lands while the run that raised the request
+    is still in its ``wait_for_pending()`` tail must dispatch the batch once
+    that run ends, without the client retrying; a later retry of the spent
+    approval only returns the record."""
+    (tmp_path / "ws").mkdir()
+    marker = tmp_path / "marker"
+    monkeypatch.setenv(MARKER_ENV, str(marker))
+    llm = SlowTestLLM.from_messages([tool_calls("a"), text()], latency_s=0.0)
+    info = await start_conversation_with_test_llm(
+        real_conversation_service,
+        parent_llm=llm,
+        workspace_dir=str(tmp_path / "ws"),
+        usage_id="approval-tail",
+        tools=[Tool(name=TOOL_NAME)],
+        initial_text=None,
+    )
+    es = await real_conversation_service.get_event_service(info.id)
+    assert es is not None and es._callback_wrapper is not None
+    await es.set_confirmation_policy(ExplicitConfirm())
+
+    entered_tail = threading.Event()
+    release_tail = threading.Event()
+
+    def _blocking_wait(timeout: float) -> None:
+        entered_tail.set()
+        release_tail.wait(timeout)
+
+    monkeypatch.setattr(es._callback_wrapper, "wait_for_pending", _blocking_wait)
+
+    await es.send_message(
+        Message(role="user", content=[TextContent(text="go")]), run=True
+    )
+    assert await asyncio.to_thread(entered_tail.wait, 10.0)
+    first_run = es._run_task
+    assert first_run is not None
+    state = es.get_conversation().state
+    request = state.current_confirmation
+    assert request is not None and request.pending
+    assert (
+        state.execution_status == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+    )
+
+    record = await es.respond_to_confirmation(
+        ConfirmationResponseRequest(accept=True, request_id=request.request_id)
+    )
+
+    assert record is not None and record.decision == "approved"
+    assert es._run_task is first_run, "a second run started concurrently"
+    assert not marker.exists()
+
+    release_tail.set()
+    await first_run
+    deadline = time.monotonic() + 10.0
+    while (
+        await es._get_execution_status() != ConversationExecutionStatus.FINISHED
+        and time.monotonic() < deadline
+    ):
+        await asyncio.sleep(0.05)
+
+    assert marker.read_text().splitlines() == ["a"]
+    assert await es._get_execution_status() == ConversationExecutionStatus.FINISHED
+    assert llm.remaining_responses == 0
+
+    retry = await es.respond_to_confirmation(
+        ConfirmationResponseRequest(accept=True, request_id=request.request_id)
+    )
+    assert retry is not None and retry.decision_id == record.decision_id
+    assert retry.dispatch_started
+    assert es._parked_approval is None
+    assert es._run_task is None or es._run_task.done()
+    assert marker.read_text().splitlines() == ["a"]
+
+
+@pytest.mark.timeout(30)
+async def test_stop_while_a_parked_approval_is_checked_starts_nothing(
+    real_conversation_service, tmp_path, monkeypatch
+):
+    """A Stop that lands while the ending run checks a parked approval's
+    eligibility wins: the approval stays on record, nothing is dispatched,
+    and only a later explicit run dispatches the batch, once."""
+    (tmp_path / "ws").mkdir()
+    marker = tmp_path / "marker"
+    monkeypatch.setenv(MARKER_ENV, str(marker))
+    llm = SlowTestLLM.from_messages([tool_calls("a"), text()], latency_s=0.0)
+    info = await start_conversation_with_test_llm(
+        real_conversation_service,
+        parent_llm=llm,
+        workspace_dir=str(tmp_path / "ws"),
+        usage_id="approval-stop",
+        tools=[Tool(name=TOOL_NAME)],
+        initial_text=None,
+    )
+    es = await real_conversation_service.get_event_service(info.id)
+    assert es is not None and es._callback_wrapper is not None
+    await es.set_confirmation_policy(ExplicitConfirm())
+
+    entered_tail = threading.Event()
+    release_tail = threading.Event()
+
+    def _blocking_wait(timeout: float) -> None:
+        entered_tail.set()
+        release_tail.wait(timeout)
+
+    monkeypatch.setattr(es._callback_wrapper, "wait_for_pending", _blocking_wait)
+    await es.send_message(
+        Message(role="user", content=[TextContent(text="go")]), run=True
+    )
+    assert await asyncio.to_thread(entered_tail.wait, 10.0)
+    first_run = es._run_task
+    assert first_run is not None
+    state = es.get_conversation().state
+    request = state.current_confirmation
+    assert request is not None and request.pending
+    await es.respond_to_confirmation(
+        ConfirmationResponseRequest(accept=True, request_id=request.request_id)
+    )
+    assert es._parked_approval is not None
+
+    # The Stop lands inside the tail's eligibility check of the parked
+    # approval: the first check of that approval was in respond_to_confirmation.
+    real_op = es.run_state_op
+    checks = 0
+
+    async def op_with_stop(fn, *args):
+        nonlocal checks
+        if getattr(fn, "__name__", "") == "_approval_dispatchable":
+            checks += 1
+            if checks == 1:
+                await es.pause()
+        return await real_op(fn, *args)
+
+    monkeypatch.setattr(es, "run_state_op", op_with_stop)
+    release_tail.set()
+    await first_run
+    assert checks == 1, "the Stop must land in the eligibility check"
+    if es._run_task is not None:
+        await es._run_task
+
+    assert not marker.exists()
+    record = state.current_confirmation
+    assert record is not None and record.request_id == request.request_id
+    assert record.decision == "approved" and not record.dispatch_started
+    assert es._parked_approval is None
+    assert llm.remaining_responses == 1
+
+    await es.run()
+    assert es._run_task is not None
+    await es._run_task
+    assert marker.read_text().splitlines() == ["a"]
+
+
+@pytest.fixture
+def server_ten_hours_behind_utc():
+    """Run the test with the process's local time zone at UTC-10."""
+    if not hasattr(time, "tzset"):
+        pytest.skip("needs time.tzset")
+    previous = os.environ.get("TZ")
+    os.environ["TZ"] = "PRD+10"  # POSIX: 10 hours west of UTC
+    time.tzset()
+    try:
+        assert datetime.now().astimezone().utcoffset() == timedelta(hours=-10)
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = previous
+        time.tzset()
+
+
+@pytest.mark.timeout(30)
+async def test_decision_event_is_found_by_time_window_on_a_non_utc_server(
+    real_conversation_service, tmp_path, monkeypatch, server_ten_hours_behind_utc
+):
+    """The audit event's timestamp is server-local like every other event, so
+    REST time windows and WebSocket ``resend_mode='since'`` (both normalize the
+    client's time with ``normalize_datetime_to_server_timezone``) find it in
+    order; its UTC decision time travels in ``decided_at``."""
+    (tmp_path / "ws").mkdir()
+    monkeypatch.setenv(MARKER_ENV, str(tmp_path / "marker"))
+    llm = SlowTestLLM.from_messages([tool_calls("a"), text()], latency_s=0.0)
+    info = await start_conversation_with_test_llm(
+        real_conversation_service,
+        parent_llm=llm,
+        workspace_dir=str(tmp_path / "ws"),
+        usage_id="decision-time",
+        tools=[Tool(name=TOOL_NAME)],
+        initial_text=None,
+    )
+    es = await real_conversation_service.get_event_service(info.id)
+    assert es is not None
+    await es.set_confirmation_policy(ExplicitConfirm())
+    await es.send_message(
+        Message(role="user", content=[TextContent(text="go")]), run=True
+    )
+    await es.wait_for_run_completion(timeout=10)
+    state = es.get_conversation().state
+    request = state.current_confirmation
+    assert request is not None and request.pending
+
+    before = normalize_datetime_to_server_timezone(datetime.now(UTC))
+    await es.respond_to_confirmation(
+        ConfirmationResponseRequest(accept=True, request_id=request.request_id)
+    )
+    await es.wait_for_run_completion(timeout=10)
+    after = normalize_datetime_to_server_timezone(datetime.now(UTC))
+
+    window = await es.search_events(
+        kind="ConfirmationDecisionEvent", timestamp__gte=before, timestamp__lt=after
+    )
+    [audit] = window.items
+    assert isinstance(audit, ConfirmationDecisionEvent)
+    record = state.current_confirmation
+    assert record is not None and audit.decided_at == record.decided_at
+
+    since = await es.search_events(timestamp__gte=before)
+    kinds = [type(e).__name__ for e in since.items]
+    assert kinds.index("ConfirmationDecisionEvent") < kinds.index("ObservationEvent")

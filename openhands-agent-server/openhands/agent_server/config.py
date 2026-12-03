@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, ClassVar, Final, Literal, Self
 
@@ -15,6 +16,9 @@ from pydantic import (
     model_validator,
 )
 
+from openhands.agent_server.confirmation_attestation import (
+    parse_attestation_key_set,
+)
 from openhands.agent_server.conversation_lease import DEFAULT_LEASE_TTL_SECONDS
 from openhands.agent_server.env_parser import (
     MISSING,
@@ -33,6 +37,8 @@ V0_SESSION_API_KEY_ENV = "SESSION_API_KEY"
 V1_SESSION_API_KEY_ENV = "OH_SESSION_API_KEYS_0"
 ENVIRONMENT_VARIABLE_PREFIX = "OH"
 CONFIG_PATH_ENV = "OPENHANDS_AGENT_SERVER_CONFIG_PATH"
+MANAGED_CONFIRMATION_ENV = "OH_MANAGED_CONFIRMATION"
+CONFIRMATION_ATTESTATION_JWKS_ENV = "OH_CONFIRMATION_ATTESTATION_JWKS"
 DEFAULT_CONFIG_PATH = Path("workspace/openhands_agent_server_config.json")
 # 20 minutes, matching the idle timeout used by OpenHands Cloud.
 DEFAULT_CONVERSATION_IDLE_TTL_SECONDS: Final[float] = 20 * 60.0
@@ -523,6 +529,24 @@ class Config(BaseModel):
             "they are deleted or the server restarts."
         ),
     )
+    confirmation_attestation_jwks: str | None = Field(
+        default=None,
+        description=(
+            "JSON Web Key Set of the EC P-256 public keys that may sign "
+            "explicit-confirmation decisions (X-Confirmation-Attestation). "
+            "Public keys only; a private key is refused. Unset, no decision "
+            "can carry a client_decision_id. Provision it through the "
+            "environment, which overrides the workspace config file."
+        ),
+    )
+    managed_confirmation: bool = Field(
+        default=False,
+        description=(
+            "Require a valid X-Confirmation-Attestation on every explicit "
+            "confirmation decision, so a session API key alone cannot decide. "
+            "Requires confirmation_attestation_jwks."
+        ),
+    )
     telemetry: TelemetrySpec = Field(
         default_factory=TelemetrySpec,
         description=(
@@ -539,6 +563,48 @@ class Config(BaseModel):
         # An empty key (e.g. ``OH_SESSION_API_KEYS_0=``) is never a real
         # credential; keeping it would make an empty string authenticate.
         return [key for key in value if key]
+
+    @field_validator("confirmation_attestation_jwks")
+    @classmethod
+    def _valid_attestation_jwks(cls, value: str | None) -> str | None:
+        return checked_confirmation_jwks(value, managed=False)
+
+    @model_validator(mode="after")
+    def _managed_confirmation_needs_keys(self) -> Self:
+        checked_confirmation_jwks(
+            self.confirmation_attestation_jwks, managed=self.managed_confirmation
+        )
+        return self
+
+    def with_confirmation_env(self, env: Mapping[str, str]) -> "Config":
+        """Apply the confirmation settings ``env`` explicitly supplies.
+
+        Reads only ``OH_MANAGED_CONFIRMATION`` and
+        ``OH_CONFIRMATION_ATTESTATION_JWKS`` from ``env``, parsed as at boot
+        and checked like the fields; absent ones keep this config's values.
+
+        Raises:
+            ValueError: The resulting settings are invalid. The message never
+                includes key material.
+        """
+        if MANAGED_CONFIRMATION_ENV not in env and (
+            CONFIRMATION_ATTESTATION_JWKS_ENV not in env
+        ):
+            return self
+        managed = self.managed_confirmation
+        if MANAGED_CONFIRMATION_ENV in env:
+            managed = env[MANAGED_CONFIRMATION_ENV].upper() in ("1", "TRUE")
+        jwks = env.get(
+            CONFIRMATION_ATTESTATION_JWKS_ENV, self.confirmation_attestation_jwks
+        )
+        return self.model_copy(
+            update={
+                "managed_confirmation": managed,
+                "confirmation_attestation_jwks": checked_confirmation_jwks(
+                    jwks, managed=managed
+                ),
+            }
+        )
 
     @field_validator("secret_key")
     @classmethod
@@ -590,6 +656,22 @@ class Config(BaseModel):
             setattr(self, "_cipher", cipher)
             setattr(self, "_cipher_keys", keys)
         return cipher
+
+
+def checked_confirmation_jwks(jwks: str | None, *, managed: bool) -> str | None:
+    """Return ``jwks`` (blank means unset) once it holds only public keys.
+
+    Raises:
+        ValueError: ``jwks`` is malformed or holds a private or unsupported
+            key, or ``managed`` is set without it.
+    """
+    if jwks is not None and not jwks.strip():
+        jwks = None
+    if jwks is not None:
+        parse_attestation_key_set(jwks)
+    if managed and jwks is None:
+        raise ValueError("managed_confirmation requires confirmation_attestation_jwks")
+    return jwks
 
 
 def _read_config_file(path: Path) -> dict[str, Any]:

@@ -3,6 +3,7 @@ from openhands.sdk.security.confirmation_policy import (
     AlwaysConfirm,
     ConfirmationPolicyBase,
     ConfirmRisky,
+    ExplicitConfirm,
     NeverConfirm,
 )
 from openhands.sdk.security.defense_in_depth import (
@@ -46,4 +47,5 @@ __all__ = [
     "AlwaysConfirm",
     "NeverConfirm",
     "ConfirmRisky",
+    "ExplicitConfirm",
 ]
