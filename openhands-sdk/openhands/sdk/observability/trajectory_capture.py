@@ -1,5 +1,6 @@
 import asyncio
 import os
+import re
 import tempfile
 from collections.abc import Awaitable, Callable, Coroutine, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -493,12 +494,16 @@ def capture_run(
         if capture is None:
             yield
             return
+        build = os.environ.get("OPENHANDS_BUILD_GIT_SHA", "")
         capture.append(
             "run_start",
             {
                 "branch_head": branch_head(),
                 "origin": capture.origin,
                 "sdk_version": _sdk_version(),
+                "sdk_build_git_sha": build
+                if re.fullmatch(r"[a-f0-9]{40}", build)
+                else None,
             },
         )
         try:
