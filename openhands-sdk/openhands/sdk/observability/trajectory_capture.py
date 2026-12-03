@@ -204,15 +204,15 @@ class ShadowCapture:
                 payloads=(body,),
             )
 
-    def admit(self) -> "AdmissionTicket | None":
+    def admit(self) -> "Run | None":
         witness = self.witness
         if self.journal is None and witness is None:
             return None
-        ticket = AdmissionTicket(self, uuid4().hex)
+        run = Run(self, uuid4().hex)
         if witness is None:
-            return ticket
+            return run
         try:
-            witness.append("admitted", {"origin": self.origin}, run_id=ticket.run_id)
+            witness.append("admitted", {"origin": self.origin}, run_id=run.run_id)
         except Exception as exc:
             self.witness = None
             logger.error(
@@ -220,7 +220,7 @@ class ShadowCapture:
                 witness.conversation_id,
                 type(exc).__name__,
             )
-        return ticket
+        return run
 
     @contextmanager
     def _guard(self, kind: str) -> Iterator[None]:
@@ -244,7 +244,7 @@ class ShadowCapture:
         payloads: tuple[Any, ...] = (),
     ) -> None:
         run = _RUN.get()
-        run_id = run.id if run is not None and run.capture is self else None
+        run_id = run.run_id if run is not None and run.capture is self else None
         witness = self.witness
         if witness is not None:
             try:
@@ -301,22 +301,14 @@ def _open_spool(root: str, conversation_id: str, name: str) -> Journal | None:
 @dataclass(frozen=True)
 class Run:
     capture: ShadowCapture
-    id: str
-
-
-@dataclass(frozen=True)
-class AdmissionTicket:
-    capture: ShadowCapture
     run_id: str
 
 
-_ADMISSION: ContextVar[AdmissionTicket | None] = ContextVar(
-    "trajectory_admission", default=None
-)
+_ADMISSION: ContextVar[Run | None] = ContextVar("trajectory_admission", default=None)
 
 
 @contextmanager
-def use_admission(ticket: AdmissionTicket | None) -> Iterator[None]:
+def use_admission(ticket: Run | None) -> Iterator[None]:
     token = _ADMISSION.set(ticket)
     try:
         yield
@@ -338,13 +330,14 @@ def capture_run(
     branch_head: Callable[[], str | None],
     outcome: Callable[[], str],
 ) -> Iterator[None]:
-    ticket = _ADMISSION.get()
-    if capture is None:
-        run = None
-    elif ticket is not None and ticket.capture is capture:
-        run = Run(capture, ticket.run_id)
-    else:
-        run = Run(capture, uuid4().hex)
+    run = None
+    if capture is not None:
+        admitted = _ADMISSION.get()
+        run = (
+            admitted
+            if admitted is not None and admitted.capture is capture
+            else Run(capture, uuid4().hex)
+        )
     token = _RUN.set(run)
     try:
         if capture is None:
@@ -387,8 +380,7 @@ class Attempt:
     request: Request
     id: str
     number: int
-    usage_scope: str = "unknown"
-    dispatched: bool = False
+    usage_scope: str | None = None
     received: bool = False
     stream_index: int = 0
     stream_bytes: int = 0
@@ -470,7 +462,7 @@ def capture_attempt() -> Iterator[None]:
     finally:
         with attempt.lock:
             attempt.closed = True
-            if attempt.dispatched:
+            if attempt.usage_scope is not None:
                 if status == "completed":
                     request.selected_attempt = attempt.id
                 request.capture.append(
@@ -508,7 +500,6 @@ def transport_request(
         unsupported.add("extra_body")
     tools = request.pop("tools", None)
     attempt.usage_scope = usage_scope
-    attempt.dispatched = True
     attempt.request.attempts += 1
     attempt.request.capture.append(
         "attempt_start",
@@ -548,7 +539,7 @@ def _readable_reasoning(value: Any) -> bool:
 
 def transport_response(response: BaseModel) -> None:
     attempt = _ATTEMPT.get()
-    if attempt is not None and attempt.dispatched:
+    if attempt is not None and attempt.usage_scope is not None:
         with attempt.request.capture._guard("attempt_response"):
             body = response.model_dump(mode="json")
             attempt.received = True
@@ -573,9 +564,8 @@ def record_usage(
     cost_source: str | None,
 ) -> None:
     attempt = _ATTEMPT.get()
-    if attempt is None or not attempt.dispatched:
+    if attempt is None or (scope := attempt.usage_scope) is None:
         return
-    scope = attempt.usage_scope
     attempt.request.capture.append(
         "attempt_usage",
         {
@@ -593,32 +583,25 @@ def record_usage(
 
 def transport_fragment(fragment: object) -> None:
     attempt = _ATTEMPT.get()
-    if attempt is None or not attempt.dispatched:
+    if attempt is None or attempt.usage_scope is None:
         return
     with attempt.lock:
         if attempt.closed or attempt.stream_truncated:
             return
         with attempt.request.capture._guard("stream_fragment"):
-            if not isinstance(fragment, BaseModel):
-                attempt.stream_truncated = True
-                attempt.request.capture.append(
-                    "stream_limit", {"attempt_id": attempt.id}
-                )
-                return
-            body = fragment.model_dump(mode="json")
-            attempt.stream_bytes += len(encode(body))
-            if attempt.stream_bytes > _MAX_STREAM_BYTES:
-                attempt.stream_truncated = True
-                attempt.request.capture.append(
-                    "stream_limit", {"attempt_id": attempt.id}
-                )
-                return
-            attempt.request.capture.append(
-                "stream_fragment",
-                {"attempt_id": attempt.id, "index": attempt.stream_index},
-                payloads=(body,),
-            )
-            attempt.stream_index += 1
+            if isinstance(fragment, BaseModel):
+                body = fragment.model_dump(mode="json")
+                attempt.stream_bytes += len(encode(body))
+                if attempt.stream_bytes <= _MAX_STREAM_BYTES:
+                    attempt.request.capture.append(
+                        "stream_fragment",
+                        {"attempt_id": attempt.id, "index": attempt.stream_index},
+                        payloads=(body,),
+                    )
+                    attempt.stream_index += 1
+                    return
+            attempt.stream_truncated = True
+            attempt.request.capture.append("stream_limit", {"attempt_id": attempt.id})
 
 
 def record_attempt[**P, T](fn: Callable[P, T]) -> Callable[P, T]:
