@@ -1,0 +1,320 @@
+import json
+import sys
+from uuid import uuid4
+
+import pytest
+
+from openhands.agent_server.persistence.trajectory import main
+from openhands.agent_server.persistence.trajectory_archive import (
+    DirectoryStore,
+    coverage,
+    read_seal,
+    read_segments,
+    seal_journal,
+)
+from openhands.agent_server.persistence.trajectory_validation import (
+    INGRESS_RECEIPTS,
+    Admission,
+    CandidateSource,
+    compare_verified_archive,
+    read_witness,
+    select,
+    verify_candidate,
+)
+from openhands.sdk.event import MessageEvent
+from openhands.sdk.llm import Message, TextContent
+from openhands.sdk.observability.trajectory_capture import (
+    ShadowCapture,
+    capture_run,
+    use_admission,
+    use_ingress,
+)
+from openhands.sdk.observability.trajectory_journal import Journal, digest, encode
+
+
+@pytest.fixture
+def enrolled_archive(tmp_path):
+    conversation = uuid4()
+    journal = Journal(tmp_path / "shadow", str(conversation))
+    witness = Journal(tmp_path / "witness", str(conversation))
+    capture = ShadowCapture(journal, witness, origin="interactive")
+    receipts = []
+    expected_inputs = {}
+    for kind, ingress_id in (("launch", conversation), ("input", uuid4())):
+        message = Message(role="user", content=[TextContent(text=kind)])
+        with use_ingress(ingress_id.hex):
+            capture.append_event(
+                MessageEvent(id=str(ingress_id), source="user", llm_message=message),
+                action_id=None,
+            )
+        checksum = digest(encode(message.model_dump(include={"role", "content"})))
+        expected_inputs[str(ingress_id)] = checksum
+        marker = {"conversation_id": conversation.hex, "ingress_ref": str(ingress_id)}
+        request = {
+            **marker,
+            "kind": kind,
+            "channel": "web",
+            "author": "unknown",
+            "input_sha256": checksum,
+            "run_requested": True,
+        }
+        receipts.extend(
+            [
+                {**request, "phase": "requested"},
+                {**marker, "phase": "dispatched", "claim": uuid4().hex},
+                {**marker, "phase": "ambiguous"},
+                {**request, "phase": "accepted", "event_id": ingress_id.hex},
+            ]
+        )
+        if kind == "input":
+            receipts.append({**marker, "phase": "completed"})
+    ticket = capture.admit()
+    assert ticket is not None
+    with use_admission(ticket), capture_run(capture, lambda: None, lambda: "finished"):
+        pass
+    admission = read_witness(witness, "interactive", {ticket.run_id}).model_copy(
+        update={"expected_through": 4, "expected_inputs": expected_inputs}
+    )
+    store = DirectoryStore(tmp_path / "archive")
+    return store, seal_journal(journal, store), admission, receipts, capture, witness
+
+
+def test_comparison_binds_accepted_ingress_and_decoded_archive(
+    tmp_path, monkeypatch, capsys, enrolled_archive
+):
+    store, ref, admission, receipts, _, _ = enrolled_archive
+    ref_file, admission_file, receipt_file = (
+        tmp_path / "seal.json",
+        tmp_path / "admission.json",
+        tmp_path / "receipts.json",
+    )
+    admission_bytes = admission.model_dump_json(indent=2).encode()
+    receipt_bytes = json.dumps(receipts, indent=2).encode()
+    ref_file.write_text(ref.model_dump_json())
+    admission_file.write_bytes(admission_bytes)
+    receipt_file.write_bytes(receipt_bytes)
+    archive_path = str(store.root)
+    monkeypatch.setattr(
+        sys, "argv", ["trajectory", "read", archive_path, str(ref_file)]
+    )
+    main()
+    decoded = capsys.readouterr().out.splitlines()
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "trajectory",
+            "compare",
+            archive_path,
+            str(ref_file),
+            str(admission_file),
+            "--ingress-receipts",
+            str(receipt_file),
+        ],
+    )
+    main()
+    comparison = json.loads(capsys.readouterr().out)
+    assert comparison["shadow_eligible"], comparison
+    assert comparison["delivery_authorization"] == {
+        "schema_version": 1,
+        "conversation_id": admission.conversation_id,
+        "seal_ref": ref.model_dump(),
+        "through": 4,
+        "admission_sha256": digest(admission_bytes),
+        "ingress_receipts_sha256": digest(receipt_bytes),
+        "decoded_sha256": digest(
+            b"".join(encode(json.loads(line)) + b"\n" for line in decoded)
+        ),
+    }
+
+
+@pytest.mark.parametrize(
+    ("failure", "field"),
+    [
+        ("pending", "ingress_gaps"),
+        ("unconfirmed_run", "ingress_gaps"),
+        ("unconfirmed_direct_run", "ingress_gaps"),
+        ("wrong_event", "conflicting_input_events"),
+        ("unknown_watermark", "shadow_gaps"),
+        ("unconfirmed_tail", "shadow_gaps"),
+    ],
+)
+def test_comparison_withholds_authorization(failure, field, enrolled_archive):
+    store, ref, admission, receipts, _, _ = enrolled_archive
+    if failure == "pending":
+        receipts.append(
+            {
+                "kind": "input",
+                "phase": "requested",
+                "conversation_id": admission.conversation_id,
+                "ingress_ref": uuid4().hex,
+                "input_sha256": "a" * 64,
+                "run_requested": False,
+            }
+        )
+    elif failure in {"unconfirmed_run", "unconfirmed_direct_run"}:
+        missing = {"completed"}
+        if failure == "unconfirmed_direct_run":
+            missing |= {"dispatched", "ambiguous"}
+        receipts = [row for row in receipts if row["phase"] not in missing]
+    elif failure == "wrong_event":
+        accepted = next(row for row in receipts if row["phase"] == "accepted")
+        accepted["event_id"] = uuid4().hex
+    elif failure == "unknown_watermark":
+        admission = admission.model_copy(update={"expected_through": None})
+    else:
+        admission = admission.model_copy(update={"expected_through": 3})
+
+    report = compare_verified_archive(
+        store,
+        ref,
+        admission.model_dump_json().encode(),
+        ingress_receipt_bytes=encode(receipts),
+    )
+    assert report[field]
+    assert not report["shadow_eligible"]
+    assert report["delivery_authorization"] is None
+
+
+def test_witness_only_admission_needs_independent_disposition(enrolled_archive):
+    store, ref, admission, receipts, capture, witness = enrolled_archive
+    ticket = capture.admit()
+    assert ticket is not None
+    admission = read_witness(witness, "interactive", admission.run_ids).model_copy(
+        update={
+            "expected_through": admission.expected_through,
+            "expected_inputs": admission.expected_inputs,
+        }
+    )
+    assert ticket.run_id in admission.run_ids
+    assert ticket.run_id not in (admission.external_run_ids or set())
+    inventory = admission.model_dump_json().encode()
+    report = compare_verified_archive(
+        store, ref, inventory, ingress_receipt_bytes=encode(receipts)
+    )
+    assert report["missing_runs"] == report["unenumerated_runs"] == [ticket.run_id]
+    assert report["delivery_authorization"] is None
+    run = {
+        "kind": "run",
+        "conversation_id": admission.conversation_id,
+        "ingress_ref": ticket.run_id,
+        "run_id": ticket.run_id,
+        "run_requested": True,
+    }
+    receipts.extend(
+        {**run, "phase": phase} for phase in ("requested", "accepted", "cancelled")
+    )
+    report = compare_verified_archive(
+        store, ref, inventory, ingress_receipt_bytes=encode(receipts)
+    )
+    assert report["cancelled_runs"] == [ticket.run_id]
+    assert report["delivery_authorization"] is not None
+
+
+def test_migration_requires_inputs_and_final_prefix(enrolled_archive):
+    store, ref, admission, receipts, _, _ = enrolled_archive
+    verified = verify_candidate(
+        store,
+        CandidateSource(source="shadow", store=str(store.root), archive=ref),
+        admission.conversation_id,
+    )
+    ingress = INGRESS_RECEIPTS.validate_json(encode(receipts))
+    assert select(admission, [verified], ingress_receipts=ingress) == (
+        verified,
+        "verified",
+    )
+    for update in ({"through": 3}, {"inputs": {}}, {"input_events": {}}):
+        incomplete = verified.model_copy(update=update)
+        assert select(admission, [incomplete], ingress_receipts=ingress) == (
+            None,
+            "missing_verified_evidence",
+        )
+
+
+@pytest.mark.parametrize("outcomes", ["matched", "crossed", "cancelled", "late"])
+def test_coverage_separates_worker_completion_from_native_outcome(tmp_path, outcomes):
+    journal = Journal(tmp_path / "spool", "conversation")
+    store = DirectoryStore(tmp_path / "archive")
+    journal.append("run_start", {}, run_id="run")
+    for action_id in ("left", "right"):
+        journal.append(
+            "event",
+            {
+                "event_id": action_id,
+                "event_kind": "ActionEvent",
+                "parent_id": None,
+                "action_id": None,
+            },
+            run_id="run",
+            payloads=({"id": action_id, "kind": "ActionEvent"},),
+        )
+        journal.append(
+            "tool_start",
+            {"action_id": action_id, "execution_id": action_id},
+            run_id="run",
+        )
+    for action_id, other in (("left", "right"), ("right", "left")):
+        cancelled = action_id == "left" and outcomes in {"cancelled", "late"}
+        event_id = f"{action_id}-result"
+        outcome = {
+            "id": event_id,
+            "kind": "AgentErrorEvent" if cancelled else "ObservationEvent",
+            "action_id": action_id,
+            "observation": {"is_error": False},
+        }
+        if cancelled:
+            journal.append(
+                "tool_batch_interrupted",
+                {"interrupt_id": "interrupt", "pending_action_ids": [action_id]},
+                run_id="run",
+            )
+        journal.append(
+            "event",
+            {
+                "event_id": event_id,
+                "event_kind": outcome["kind"],
+                "parent_id": action_id,
+                "action_id": action_id,
+            },
+            run_id="run",
+            payloads=(outcome,),
+        )
+        link = {
+            "action_id": action_id,
+            "event_id": event_id,
+            "status": "cancelled" if cancelled else "success",
+        }
+        journal.append("tool_outcome", link, run_id="run")
+        if not cancelled or outcomes == "late":
+            if cancelled:
+                event_id = f"{action_id}-late"
+                link = {**link, "status": "success", "event_id": event_id}
+                outcome = {**outcome, "id": event_id, "kind": "ObservationEvent"}
+            journal.append(
+                "tool_result",
+                {**link, "execution_id": other if outcomes == "crossed" else action_id},
+                run_id="run",
+                payloads=(outcome,),
+            )
+    journal.append("run_end", {"status": "finished"}, run_id="run")
+    ref = seal_journal(journal, store)
+    observed = coverage(read_segments(store, read_seal(store, ref)))
+    admission = Admission(
+        conversation_id="conversation",
+        origin="interactive",
+        run_ids={"run"},
+        externally_enumerated=True,
+        external_run_ids={"run"},
+        expected_through=observed.through,
+        evidence=observed.evidence,
+    )
+    report = compare_verified_archive(store, ref, admission.model_dump_json().encode())
+    finished_execution = outcomes in {"matched", "late"}
+    assert report["shadow_eligible"] is finished_execution
+    assert ("execution_owner:left" in report["shadow_gaps"]) is (outcomes == "crossed")
+    assert observed.executions["left"] == (
+        "success" if finished_execution else "unfinished"
+    )
+    assert observed.actions["left"] == (
+        ["cancelled"] if outcomes in {"cancelled", "late"} else ["success"]
+    )
