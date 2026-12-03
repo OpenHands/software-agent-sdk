@@ -1,35 +1,44 @@
-"""Read every kind of Customize resource a marketplace repository ships.
+"""Read the entries a marketplace repository ships.
 
-A marketplace repository laid out like ``OpenHands/extensions`` can ship five
-kinds of entries:
+Skills and plugins come from the repository's ``.plugin/marketplace.json``:
 
 ========== ==============================================================
-skill      ``.plugin/marketplace.json`` entries that are plain skill folders,
-           or ``<name>/SKILL.md`` folders when the repository has no manifest
-plugin     ``.plugin/marketplace.json`` entries under ``./plugins/``, or whose
-           folder carries a plugin manifest, hooks or MCP servers
-mcp        ``integrations/catalog/*.json``
-app        ``apps/catalog.json``
-automation ``automations/catalog/*/manifest.json``
+skill      manifest entries that are plain skill folders, or ``<name>/SKILL.md``
+           folders when the repository has no manifest
+plugin     manifest entries under ``./plugins/``, or whose folder carries a
+           plugin manifest, hooks or MCP servers
 ========== ==============================================================
+
+Any other kind is read by a :class:`CatalogKindReader` the caller passes in. It
+names the kind, the JSON files that hold its entries (a glob relative to the
+repository root) and how one JSON object becomes an entry. A repository can
+move a kind's files by declaring ``{"<kind>": "<glob>"}`` in
+``.plugin/catalogs.json``. In a glob, ``*`` matches within one path segment and
+``**`` matches any number of segments. Hidden files and folders, and folders
+reached through a symlink, are never read.
 
 :func:`load_catalog` fetches one registration and returns its entries;
 :func:`read_catalog` reads a folder already on disk, without fetching. A bad
-entry, or a whole kind that cannot be read, is reported in ``errors`` and the
+entry, or a whole file that cannot be read, is reported in ``errors`` and the
 rest of the catalog is still returned; a source that cannot be fetched gives a
 catalog with no entries and one error.
 """
 
 import json
+import os
 import re
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
-from typing import Any, Final, Literal
+from typing import Any, Final
 
 from pydantic import BaseModel, Field, computed_field
 
 from openhands.sdk.logger import get_logger
 from openhands.sdk.marketplace.registration import MarketplaceRegistration
 from openhands.sdk.marketplace.types import (
+    MARKETPLACE_MANIFEST_DIRS,
     Marketplace,
     MarketplaceEntry,
     MarketplacePluginEntry,
@@ -41,12 +50,9 @@ from openhands.sdk.utils.redact import redact_url_credentials_in_text
 
 logger = get_logger(__name__)
 
-CatalogKind = Literal["skill", "plugin", "mcp", "app", "automation"]
-
-INTEGRATIONS_CATALOG_DIR: Final[str] = "integrations/catalog"
-APPS_CATALOG_FILE: Final[str] = "apps/catalog.json"
-AUTOMATIONS_CATALOG_DIR: Final[str] = "automations/catalog"
-AUTOMATION_MANIFEST_FILE: Final[str] = "manifest.json"
+CATALOG_LAYOUT_FILE: Final[str] = "catalogs.json"
+# Keeps matching a declared glob cheap whatever a repository writes.
+_MAX_GLOB_SEGMENTS: Final[int] = 32
 
 _PLUGINS_SOURCE_PREFIX: Final[str] = "./plugins/"
 _PLUGINS_SUBPATH_PREFIX: Final[str] = "plugins/"
@@ -72,7 +78,7 @@ class CatalogInstallSource(BaseModel):
 class CatalogEntry(BaseModel):
     """One installable resource listed by a marketplace."""
 
-    kind: CatalogKind
+    kind: str = Field(description="'skill', 'plugin' or a kind a reader adds")
     name: str = Field(description="Identifier within its kind and marketplace")
     marketplace: str = Field(description="Name of the marketplace registration")
     title: str = Field(description="Display name; equals name when none is given")
@@ -80,26 +86,19 @@ class CatalogEntry(BaseModel):
     tags: list[str] = Field(default_factory=list)
     version: str | None = None
     runs_code: bool = Field(
-        description=(
-            "Whether installing or loading the entry brings content that runs "
-            "on the host: plugin hooks or MCP servers, a stdio MCP command, an "
-            "App bundle, or automation bundle files."
-        )
+        description="Whether installing or loading the entry brings content "
+        "that runs on the host"
     )
     install_source: CatalogInstallSource | None = Field(
-        default=None,
-        description="Install coordinates for skills, plugins and Apps",
+        default=None, description="Install coordinates, for entries made of files"
     )
     requires: list[str] = Field(
-        default_factory=list,
-        description="Automation templates: integration ids they need connected",
+        default_factory=list, description="Ids of what the entry needs connected"
     )
     manifest: dict[str, Any] | None = Field(
         default=None,
-        description=(
-            "The entry's own catalog JSON, unchanged, for MCP servers, Apps and "
-            "automation templates, whose install forms read it"
-        ),
+        description="The entry's own catalog JSON, unchanged, for kinds whose "
+        "install forms read it",
     )
 
     @computed_field
@@ -113,9 +112,10 @@ class CatalogError(BaseModel):
     """Something in a marketplace that could not be read."""
 
     marketplace: str
-    kind: CatalogKind | None = None
+    kind: str | None = None
     entry: str | None = Field(
-        default=None, description="Entry name or file; None for the whole source"
+        default=None,
+        description="Entry name or file; None for the whole source or kind",
     )
     message: str
 
@@ -129,6 +129,29 @@ class MarketplaceCatalog(BaseModel):
     )
     entries: list[CatalogEntry] = Field(default_factory=list)
     errors: list[CatalogError] = Field(default_factory=list)
+
+
+@dataclass(frozen=True, slots=True)
+class CatalogContext:
+    """What a :class:`CatalogKindReader` gets about the marketplace it reads."""
+
+    kind: str
+    marketplace: str
+    install_source: Callable[[str], CatalogInstallSource | None]
+    """Install coordinates of a path in the repository; None for anything else,
+    including another repository's URL."""
+
+
+@dataclass(frozen=True, slots=True)
+class CatalogKindReader:
+    """Reads one kind of entry from JSON files in a marketplace repository."""
+
+    kind: str
+    pattern: str
+    """Glob of the files, relative to the repository root. Each file holds one
+    JSON object or a list of them; a repository can declare another glob."""
+    read: Callable[[dict[str, Any], CatalogContext], CatalogEntry]
+    """Turns one JSON object into an entry; raises ValueError to reject it."""
 
 
 def is_plugin_source(raw_source: str | MarketplacePluginSource) -> bool:
@@ -146,6 +169,7 @@ def load_catalog(
     registration: MarketplaceRegistration,
     cache_dir: Path | None = None,
     update: bool = True,
+    readers: Sequence[CatalogKindReader] = (),
 ) -> MarketplaceCatalog:
     """Fetch a registration and list every entry it ships.
 
@@ -169,13 +193,14 @@ def load_catalog(
             marketplace=registration.name,
             errors=[CatalogError(marketplace=registration.name, message=message)],
         )
-    return read_catalog(registration, root, resolved_ref)
+    return read_catalog(registration, root, resolved_ref, readers)
 
 
 def read_catalog(
     registration: MarketplaceRegistration,
     root: Path,
     resolved_ref: str | None = None,
+    readers: Sequence[CatalogKindReader] = (),
 ) -> MarketplaceCatalog:
     """List every entry of a marketplace that is already on disk at ``root``.
 
@@ -186,9 +211,7 @@ def read_catalog(
     """
     reader = _CatalogReader(registration, root, resolved_ref)
     reader.read_manifest_entries()
-    reader.read_integrations()
-    reader.read_apps()
-    reader.read_automations()
+    reader.read_kinds(readers)
     return MarketplaceCatalog(
         marketplace=registration.name,
         resolved_ref=resolved_ref,
@@ -210,6 +233,8 @@ class _CatalogReader:
         self.is_local = resolved_ref is None
         self.entries: list[CatalogEntry] = []
         self.errors: list[CatalogError] = []
+        self._ids: set[str] = set()
+        self._files: list[str] | None = None
 
     # -- skills and plugins -------------------------------------------------
 
@@ -218,7 +243,7 @@ class _CatalogReader:
             marketplace = Marketplace.load(self.root)
         except FileNotFoundError:
             marketplace = Marketplace.from_skills_dir(self.root, self.registration.name)
-        except ValueError as error:
+        except (ValueError, RecursionError) as error:
             self._error(None, None, f"Invalid marketplace manifest: {error}")
             return
 
@@ -257,14 +282,14 @@ class _CatalogReader:
         tags = [entry.category] if entry.category else []
         if isinstance(entry, MarketplacePluginEntry):
             tags += [*entry.keywords, *entry.tags]
-        self.entries.append(
+        self._add(
             CatalogEntry(
                 kind="plugin" if is_plugin else "skill",
                 name=entry.name,
                 marketplace=self.registration.name,
                 title=entry.name,
                 description=entry.description,
-                tags=_unique(tags),
+                tags=list(dict.fromkeys(tags)),
                 version=entry.version,
                 runs_code=is_plugin,
                 install_source=install_source,
@@ -281,8 +306,8 @@ class _CatalogReader:
         if ref is None and repo_path is None and not _REMOTE_SOURCE.match(source):
             if "://" in source:  # file:// and other schemes point outside
                 return None, None
-            folder = path.resolve()
-            if not self._inside(folder):
+            folder = _resolve(path)
+            if folder is None or not self._inside(folder):
                 return None, None
             if self.is_local:
                 return CatalogInstallSource(source=str(folder)), folder
@@ -298,153 +323,126 @@ class _CatalogReader:
         # A structured source pointing at another repository.
         return CatalogInstallSource(source=source, ref=ref, repo_path=repo_path), None
 
-    # -- MCP servers --------------------------------------------------------
+    # -- kinds read by a CatalogKindReader ----------------------------------
 
-    def read_integrations(self) -> None:
-        directory = self.root / INTEGRATIONS_CATALOG_DIR
-        if not directory.is_dir():
-            return
-        for file in sorted(directory.glob("*.json")):
-            if not self._inside(file):
-                self._error("mcp", file.name, "File is outside the repo")
-                continue
-            data = self._read_object(file, "mcp", file.name)
-            if data is None:
-                continue
-            entry_id = data.get("id")
-            if not isinstance(entry_id, str) or not entry_id:
-                self._error("mcp", file.name, "Missing 'id'")
-                continue
-            stdio = any(
-                _dict(_dict(option).get("transport")).get("kind") == "stdio"
-                for option in _list(data.get("connectionOptions"))
-            )
-            self.entries.append(
-                CatalogEntry(
-                    kind="mcp",
-                    name=entry_id,
-                    marketplace=self.registration.name,
-                    title=_text(data.get("name")) or entry_id,
-                    description=_text(data.get("description")),
-                    tags=_unique(
-                        [
-                            *_strings(data.get("categories")),
-                            *_strings(data.get("keywords")),
-                        ]
-                    ),
-                    runs_code=stdio,
-                    manifest=data,
-                )
-            )
+    def read_kinds(self, readers: Sequence[CatalogKindReader]) -> None:
+        declared = self._declared_patterns()
+        known = {reader.kind for reader in readers}
+        for kind in sorted(declared.keys() - known):
+            self._error(kind, None, "No reader for this kind")
+        for reader in readers:
+            self._read_kind(reader, declared.get(reader.kind, reader.pattern))
 
-    # -- Apps ---------------------------------------------------------------
-
-    def read_apps(self) -> None:
-        file = self.root / APPS_CATALOG_FILE
-        if not file.is_file():
-            return
-        if not self._inside(file):
-            self._error("app", APPS_CATALOG_FILE, "File is outside the repo")
-            return
-        data = self._read_json(file, "app")
+    def _declared_patterns(self) -> dict[str, str]:
+        """The repository's own ``{kind: glob}``, from ``catalogs.json``."""
+        for directory in MARKETPLACE_MANIFEST_DIRS:
+            file = self.root / directory / CATALOG_LAYOUT_FILE
+            if file.is_file():
+                break
+        else:
+            return {}
+        data = self._read_json(file, None)
         if data is None:
-            return
-        if not isinstance(data, list):
-            self._error("app", APPS_CATALOG_FILE, "Expected a list of Apps")
-            return
-        for item in data:
-            if not isinstance(item, dict):
-                self._error("app", APPS_CATALOG_FILE, "Expected an object")
-                continue
-            entry_id = item.get("id")
-            source = item.get("source")
-            if not isinstance(entry_id, str) or not isinstance(source, str):
-                self._error("app", str(entry_id or "?"), "Missing 'id' or 'source'")
-                continue
-            install_source, _ = self._install_source(source, None, None)
-            if install_source is None:
-                self._error("app", entry_id, f"Source '{source}' is outside the repo")
-                continue
-            self.entries.append(
-                CatalogEntry(
-                    kind="app",
-                    name=entry_id,
-                    marketplace=self.registration.name,
-                    title=_text(item.get("name")) or entry_id,
-                    description=_text(item.get("description")),
-                    tags=["beta"] if item.get("beta") is True else [],
-                    runs_code=True,
-                    install_source=install_source,
-                    manifest=item,
-                )
-            )
+            return {}
+        if not isinstance(data, dict):
+            self._error(None, self._relative(file), "Expected a JSON object")
+            return {}
+        patterns: dict[str, str] = {}
+        for kind, pattern in data.items():
+            if _is_relative_glob(pattern):
+                patterns[kind] = pattern
+            else:
+                self._error(kind, self._relative(file), f"Invalid glob {pattern!r}")
+        return patterns
 
-    # -- automation templates -----------------------------------------------
-
-    def read_automations(self) -> None:
-        directory = self.root / AUTOMATIONS_CATALOG_DIR
-        if not directory.is_dir():
+    def _read_kind(self, reader: CatalogKindReader, pattern: str) -> None:
+        if not _is_relative_glob(pattern):
+            self._error(reader.kind, None, f"Invalid glob {pattern!r}")
             return
-        for folder in sorted(p for p in directory.iterdir() if p.is_dir()):
-            file = folder / AUTOMATION_MANIFEST_FILE
-            if not file.is_file():
+        segments = pattern.split("/")
+        context = CatalogContext(
+            kind=reader.kind,
+            marketplace=self.registration.name,
+            install_source=self._repo_install_source,
+        )
+        for relative in self._repo_files():
+            if not _glob_matches(segments, relative.split("/")):
                 continue
-            if not self._inside(file):
-                self._error("automation", folder.name, "File is outside the repo")
-                continue
-            data = self._read_object(file, "automation", folder.name)
+            file = self.root / relative
+            if self._inside(file) and not file.is_file():
+                continue  # a FIFO or socket in a local folder
+            data = self._read_json(file, reader.kind)
             if data is None:
                 continue
-            entry_id = data.get("id")
-            if not isinstance(entry_id, str) or not entry_id:
-                self._error("automation", folder.name, "Missing 'id'")
-                continue
-            requires = _dict(data.get("requires"))
-            self.entries.append(
-                CatalogEntry(
-                    kind="automation",
-                    name=entry_id,
-                    marketplace=self.registration.name,
-                    title=_text(data.get("name")) or entry_id,
-                    description=_text(data.get("description")),
-                    tags=_strings([data.get("category")]),
-                    # Templates ship bundle files that the automation service
-                    # runs, packed from the repository the template comes from.
-                    runs_code=True,
-                    requires=_unique(
-                        [
-                            *_dict(requires.get("integrations")),
-                            *_strings(requires.get("builtInIntegrations")),
-                        ]
-                    ),
-                    manifest=data,
-                )
-            )
+            items = data if isinstance(data, list) else [data]
+            for index, item in enumerate(items):
+                where = self._relative(file)
+                if isinstance(data, list):
+                    where = f"{where}[{index}]"
+                if not isinstance(item, dict):
+                    self._error(reader.kind, where, "Expected a JSON object")
+                    continue
+                try:
+                    entry = reader.read(item, context)
+                except ValueError as error:
+                    self._error(reader.kind, where, str(error))
+                    continue
+                self._add(entry)
+
+    def _repo_files(self) -> list[str]:
+        """Sorted ``/``-separated paths of the files a glob may match.
+
+        Hidden files and folders are skipped and symlinked folders are not
+        entered, so the walk stays inside the repository and linear in its size.
+        """
+        if self._files is None:
+            files: list[str] = []
+            for top, folders, names in os.walk(self.root):
+                folders[:] = [name for name in folders if not name.startswith(".")]
+                base = PurePosixPath(Path(top).relative_to(self.root).as_posix())
+                files += [
+                    (base / name).as_posix()
+                    for name in names
+                    if not name.startswith(".")
+                ]
+            self._files = sorted(files)
+        return self._files
+
+    def _repo_install_source(self, source: str) -> CatalogInstallSource | None:
+        if _REMOTE_SOURCE.match(source):
+            return None
+        return self._install_source(source, None, None)[0]
 
     # -- helpers ------------------------------------------------------------
 
+    def _add(self, entry: CatalogEntry) -> None:
+        if entry.id in self._ids:
+            self._error(entry.kind, entry.name, "Listed more than once")
+            return
+        self._ids.add(entry.id)
+        self.entries.append(entry)
+
     def _inside(self, path: Path) -> bool:
         """Whether ``path`` resolves (symlinks included) inside this copy."""
-        return path.resolve().is_relative_to(self.root.resolve())
+        resolved = _resolve(path)
+        return resolved is not None and resolved.is_relative_to(self.root.resolve())
 
-    def _read_json(self, file: Path, kind: CatalogKind) -> Any:
+    def _relative(self, path: Path) -> str:
+        return path.relative_to(self.root).as_posix()
+
+    def _read_json(self, file: Path, kind: str | None) -> Any:
+        """The file's JSON, or None after reporting why it cannot be read."""
+        if not self._inside(file):
+            self._error(kind, self._relative(file), "File is outside the repo")
+            return None
         try:
             return json.loads(file.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
-            self._error(kind, file.name, f"Cannot read JSON: {error}")
+        # ValueError covers bad UTF-8, bad JSON and integers Python refuses.
+        except (OSError, ValueError, RecursionError) as error:
+            self._error(kind, self._relative(file), f"Cannot read JSON: {error}")
             return None
 
-    def _read_object(
-        self, file: Path, kind: CatalogKind, entry: str
-    ) -> dict[str, Any] | None:
-        """The file's JSON object, or None after reporting why it is not one."""
-        data = self._read_json(file, kind)
-        if data is not None and not isinstance(data, dict):
-            self._error(kind, entry, "Expected a JSON object")
-            return None
-        return data
-
-    def _error(self, kind: CatalogKind | None, entry: str | None, message: str) -> None:
+    def _error(self, kind: str | None, entry: str | None, message: str) -> None:
         self.errors.append(
             CatalogError(
                 marketplace=self.registration.name,
@@ -453,6 +451,59 @@ class _CatalogReader:
                 message=message,
             )
         )
+
+
+def _is_relative_glob(pattern: object) -> bool:
+    """A ``/``-separated glob below the repository root, matched by name only."""
+    if not isinstance(pattern, str) or not pattern.strip():
+        return False
+    segments = pattern.split("/")
+    return len(segments) <= _MAX_GLOB_SEGMENTS and all(
+        segment not in ("", ".", "..") for segment in segments
+    )
+
+
+def _glob_matches(pattern: list[str], path: list[str]) -> bool:
+    """Whether ``path`` matches ``pattern``, segment by segment.
+
+    ``**`` matches zero or more segments; any other segment is an
+    ``fnmatch`` pattern for exactly one. Runs in ``len(pattern) * len(path)``.
+    """
+
+    def skip_globstars(states: set[int]) -> set[int]:
+        reached = set(states)
+        for index in sorted(states):
+            while index < len(pattern) and pattern[index] == "**":
+                index += 1
+                reached.add(index)
+        return reached
+
+    states = skip_globstars({0})
+    for segment in path:
+        following: set[int] = set()
+        for index in states:
+            if index == len(pattern):
+                continue
+            if pattern[index] == "**":
+                following.add(index)
+            elif fnmatchcase(segment, pattern[index]):
+                following.add(index + 1)
+        states = skip_globstars(following)
+        if not states:
+            return False
+    return len(pattern) in states
+
+
+def _resolve(path: Path) -> Path | None:
+    """``path`` with symlinks followed; None for a symlink loop.
+
+    Python 3.12 raises on a loop; 3.13 returns a path that is still a symlink.
+    """
+    try:
+        resolved = path.resolve()
+    except (OSError, RuntimeError):
+        return None
+    return None if resolved.is_symlink() else resolved
 
 
 def _folder_runs_code(folder: Path) -> bool:
@@ -469,25 +520,3 @@ def _join(base: str | None, relative: str) -> str | None:
     """``repo_path`` of an entry; None when it is the repository root itself."""
     joined = str(PurePosixPath(base or ".", relative))
     return None if joined == "." else joined
-
-
-def _text(value: object) -> str | None:
-    return value if isinstance(value, str) and value else None
-
-
-def _dict(value: object) -> dict[str, Any]:
-    return value if isinstance(value, dict) else {}
-
-
-def _list(value: object) -> list[Any]:
-    return value if isinstance(value, list) else []
-
-
-def _strings(value: object) -> list[str]:
-    if not isinstance(value, list):
-        return []
-    return [item for item in value if isinstance(item, str) and item]
-
-
-def _unique(values: list[str]) -> list[str]:
-    return list(dict.fromkeys(values))
