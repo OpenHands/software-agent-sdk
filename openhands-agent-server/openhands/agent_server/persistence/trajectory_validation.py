@@ -6,7 +6,14 @@ from pathlib import PurePosixPath
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, TypeAdapter
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    NonNegativeInt,
+    TypeAdapter,
+    field_validator,
+)
 
 from openhands.agent_server.persistence.trajectory_archive import (
     ArchiveGap,
@@ -86,6 +93,21 @@ class IngressReceipt(BaseModel):
     event_id: str | None = None
     run_id: str | None = None
     launch_ref: str | None = None
+    capture_id: str | None = None
+    author: str | None = None
+    channel: str | None = None
+
+    @field_validator(
+        "conversation_id",
+        "ingress_ref",
+        "event_id",
+        "run_id",
+        "launch_ref",
+        "capture_id",
+    )
+    @classmethod
+    def _normalize_uuid(cls, value: str | None) -> str | None:
+        return _identity(value) if value is not None else None
 
 
 INGRESS_RECEIPTS = TypeAdapter(list[IngressReceipt])
@@ -302,11 +324,12 @@ def _admission_scope(
     )
     if ingress_receipts is None:
         return scope
+    conversation_id = _identity(admission.conversation_id)
     groups: dict[str, dict[str, IngressReceipt]] = {}
     for receipt in ingress_receipts:
-        if _identity(receipt.conversation_id) != _identity(admission.conversation_id):
+        if receipt.conversation_id != conversation_id:
             continue
-        ref = _identity(receipt.ingress_ref)
+        ref = receipt.ingress_ref
         phases = groups.setdefault(ref, {})
         if receipt.phase in phases and phases[receipt.phase] != receipt:
             scope.gaps.append(f"conflicting_ingress:{ref}")
@@ -315,16 +338,17 @@ def _admission_scope(
     inputs = {}
     for ref, phases in groups.items():
         receipts = phases.values()
+        run_intents = {receipt.run_requested for receipt in receipts}
         identities = (
             {receipt.kind for receipt in receipts},
             {receipt.input_sha256 for receipt in receipts},
-            _identities(
-                receipt.event_id for receipt in receipts if receipt.event_id is not None
-            ),
-            _identities(
-                receipt.run_id for receipt in receipts if receipt.run_id is not None
-            ),
-            {receipt.run_requested for receipt in receipts},
+            {receipt.event_id for receipt in receipts},
+            {receipt.run_id for receipt in receipts},
+            run_intents,
+            {receipt.author for receipt in receipts},
+            {receipt.channel for receipt in receipts},
+            {receipt.launch_ref for receipt in receipts},
+            {receipt.capture_id for receipt in receipts},
         )
         if any(len(values - {None}) > 1 for values in identities):
             scope.gaps.append(f"conflicting_ingress:{ref}")
@@ -340,9 +364,7 @@ def _admission_scope(
                 ingress_kind = "input"
         if cancelled is not None:
             previous = accepted or phases.get("requested")
-            run_id = (
-                _identity(cancelled.run_id) if cancelled.run_id is not None else None
-            )
+            run_id = cancelled.run_id
             if (
                 previous is None
                 or "completed" in phases
@@ -354,8 +376,7 @@ def _admission_scope(
                     and (
                         run_id is None
                         or run_id != ref
-                        or previous.run_id is None
-                        or _identity(previous.run_id) != run_id
+                        or previous.run_id != run_id
                         or run_id in witnessed
                     )
                 )
@@ -372,24 +393,21 @@ def _admission_scope(
             continue
         if (
             ingress_kind in {"input", "launch"}
-            and accepted.run_requested
+            and True in run_intents
             and "completed" not in phases
         ):
             scope.gaps.append(f"unresolved_ingress_run:{ref}")
-        if ingress_kind == "run" and (
-            accepted.run_id is None or _identity(accepted.run_id) != ref
-        ):
+        if ingress_kind == "run" and accepted.run_id != ref:
             scope.gaps.append(f"unbound_ingress_run:{ref}")
         if accepted.run_id is not None:
-            run_id = _identity(accepted.run_id)
-            scope.runs.add(run_id)
-            scope.independent_runs.add(run_id)
+            scope.runs.add(accepted.run_id)
+            scope.independent_runs.add(accepted.run_id)
         if ingress_kind == "input" or accepted.input_sha256 is not None:
             if accepted.input_sha256 is None or accepted.event_id is None:
                 scope.gaps.append(f"unbound_ingress_input:{ref}")
                 continue
             inputs[ref] = accepted.input_sha256
-            scope.input_events[ref] = _identity(accepted.event_id)
+            scope.input_events[ref] = accepted.event_id
     if inputs != _input_index(admission.expected_inputs):
         scope.gaps.append("ingress_input_inventory_mismatch")
     scope.runs.difference_update(scope.cancelled_runs)
