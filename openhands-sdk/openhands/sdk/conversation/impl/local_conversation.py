@@ -112,7 +112,7 @@ from openhands.sdk.observability.laminar import (
     record_tool_result,
 )
 from openhands.sdk.observability.trajectory_capture import (
-    AdmissionTicket,
+    Run,
     ShadowCapture,
     capture_run,
 )
@@ -2758,7 +2758,7 @@ class LocalConversation(BaseConversation):
         ):
             self._run()
 
-    def _admit_trajectory_run(self) -> AdmissionTicket | None:
+    def _admit_trajectory_run(self) -> Run | None:
         return self._trajectory.admit() if self._trajectory is not None else None
 
     def _trajectory_head(self) -> str | None:

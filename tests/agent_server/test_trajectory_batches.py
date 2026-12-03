@@ -27,7 +27,7 @@ from openhands.agent_server.persistence.trajectory_batches import (
 from openhands.agent_server.persistence.trajectory_validation import Admission, compare
 from openhands.sdk import LLM, Agent, LocalWorkspace, Message, TextContent
 from openhands.sdk.observability.trajectory_capture import (
-    AdmissionTicket,
+    Run,
     ShadowCapture,
 )
 from openhands.sdk.observability.trajectory_journal import Journal
@@ -260,7 +260,7 @@ async def test_replacement_sandbox_uploads_unacknowledged_tail_from_checkpoint(
 @pytest.mark.asyncio
 async def test_retries_after_the_run_finishes(tmp_path, monkeypatch):
     journal = Journal(tmp_path / "spool", str(uuid4()))
-    ticket = AdmissionTicket(ShadowCapture(journal), uuid4().hex)
+    ticket = Run(ShadowCapture(journal), uuid4().hex)
     journal.append("run_end", {"status": "finished"}, run_id=ticket.run_id)
     done = asyncio.Event()
     done.set()

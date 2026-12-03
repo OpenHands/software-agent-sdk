@@ -14,7 +14,7 @@ from openhands.agent_server.persistence.trajectory_batches import (
     batch_after,
 )
 from openhands.sdk.observability.trajectory_capture import (
-    AdmissionTicket,
+    Run,
     ShadowCapture,
 )
 from openhands.sdk.observability.trajectory_journal import Journal, digest
@@ -141,9 +141,7 @@ class _Stream:
             self.retry_at = 0
 
 
-async def admission(
-    ticket: AdmissionTicket, base_url: str, headers: dict[str, str]
-) -> bool:
+async def admission(ticket: Run, base_url: str, headers: dict[str, str]) -> bool:
     capture = ticket.capture
     url = (
         f"{base_url}/trajectories/{capture.conversation_id}/{capture.capture_id}"
