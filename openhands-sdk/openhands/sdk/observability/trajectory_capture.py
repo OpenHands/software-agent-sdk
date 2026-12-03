@@ -338,7 +338,9 @@ def capture_run(
             if admitted is not None and admitted.capture is capture
             else Run(capture, uuid4().hex)
         )
-    token = _RUN.set(run)
+    run_token = _RUN.set(run)
+    request_token = _REQUEST.set(None)
+    attempt_token = _ATTEMPT.set(None)
     try:
         if capture is None:
             yield
@@ -364,7 +366,9 @@ def capture_run(
                 "run_end", {"status": outcome(), "branch_head": branch_head()}
             )
     finally:
-        _RUN.reset(token)
+        _ATTEMPT.reset(attempt_token)
+        _REQUEST.reset(request_token)
+        _RUN.reset(run_token)
 
 
 @dataclass

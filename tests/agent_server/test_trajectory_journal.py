@@ -14,7 +14,7 @@ from uuid import uuid4
 import pytest
 from litellm import ModelResponse
 from litellm.exceptions import RateLimitError
-from litellm.types.utils import Usage
+from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices, Usage
 from pydantic import SecretStr
 
 from openhands.agent_server.persistence.trajectory_archive import (
@@ -180,7 +180,6 @@ async def test_async_interruption_persists_stream_prefix(
         FunctionCallArgumentsDoneEvent,
         ResponsesAPIStreamEvents,
     )
-    from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
 
     journal = Journal(tmp_path / "spool", "conversation")
     arrived = asyncio.Event()
@@ -228,6 +227,79 @@ async def test_async_interruption_persists_stream_prefix(
     assert coverage(iter(records)).attempts == {
         fragment.record.data["attempt_id"]: "aborted"
     }
+
+
+def test_unenrolled_run_does_not_inherit_active_attempt(tmp_path, monkeypatch):
+    monkeypatch.delenv("OPENHANDS_TRAJECTORY_SHADOW_IDS", raising=False)
+    journal = Journal(tmp_path / "shadow", "parent")
+    witness = Journal(tmp_path / "witness", "parent")
+    capture = ShadowCapture(journal, witness)
+
+    def provider(**kwargs):
+        if not kwargs.get("stream"):
+            return ModelResponse(
+                id="child",
+                model="gpt-4o",
+                choices=[
+                    {"index": 0, "message": {"role": "assistant", "content": "child"}}
+                ],
+            )
+        return iter(
+            ModelResponseStream(
+                id="parent",
+                model="gpt-4o",
+                choices=[choice],
+            )
+            for choice in [
+                StreamingChoices(
+                    index=0, delta=Delta(content="parent", role="assistant")
+                ),
+                StreamingChoices(index=0, delta=Delta(), finish_reason="stop"),
+            ]
+        )
+
+    monkeypatch.setattr("openhands.sdk.llm.llm.litellm_completion", provider)
+    llm = LLM(model="gpt-4o", api_key=SecretStr("local-test"))
+    child = LocalConversation(Agent(llm=llm), workspace=str(tmp_path), visualizer=None)
+    child.send_message("Ask the child")
+    invoked = False
+
+    def on_token(_chunk):
+        nonlocal invoked
+        if not invoked:
+            invoked = True
+            child.run()
+
+    ticket = capture.admit()
+    assert ticket is not None
+    try:
+        with (
+            use_admission(ticket),
+            capture_run(capture, lambda: None, lambda: "finished"),
+        ):
+            llm.completion(
+                [Message(role="user", content=[TextContent(text="Ask the parent")])],
+                stream=True,
+                on_token=on_token,
+            )
+        assert any(
+            isinstance(event, MessageEvent) and event.source == "agent"
+            for event in child.state.events
+        )
+    finally:
+        child.close()
+
+    records = _records(journal, tmp_path / "archive")
+    response_ids = [
+        item.payloads[0]["id"]
+        for item in records
+        if item.record.kind == "attempt_response"
+    ]
+    assert response_ids == ["parent"]
+    assert (
+        read_witness(witness, "unknown", None).evidence
+        == coverage(iter(records)).evidence
+    )
 
 
 def test_parallel_tool_results_match_native_ids_and_keep_recorded_order(
