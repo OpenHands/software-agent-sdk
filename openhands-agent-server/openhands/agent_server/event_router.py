@@ -278,9 +278,10 @@ async def batch_get_conversation_events_via_post(
 async def send_message(
     conversation_id: UUID,
     request: SendMessageRequest,
-    http_request: Request,
     event_service: EventService = Depends(get_event_service),
     context: ServerContext = Depends(get_server_context),
+    *,
+    http_request: Request,
 ) -> Success:
     """Send a message to a conversation.
 
