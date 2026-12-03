@@ -67,7 +67,9 @@ def duplicate_marketplace_names(
     For a personal write, ``reserved_names`` are the instance and org names the
     user cannot shadow. Returned in first-seen order.
     """
-    reserved = set(reserved_names)
+    reserved: set[str] = {
+        name.strip() for name in reserved_names if name and name.strip()
+    }
     seen: set[str] = set()
     conflicts: list[str] = []
     for marketplace in marketplaces or []:
@@ -122,7 +124,7 @@ def _name_of(marketplace: RawMarketplace) -> str:
         name = marketplace.name
     else:
         name = marketplace.get("name")
-    return name if isinstance(name, str) else ""
+    return name.strip() if isinstance(name, str) else ""
 
 
 def _coerce(raw: RawMarketplace) -> MarketplaceRegistration | None:
