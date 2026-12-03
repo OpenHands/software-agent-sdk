@@ -63,6 +63,11 @@ def _repo(root: Path, name: str) -> Path:
                 {"name": f"{name}-skill", "source": f"./skills/{name}-skill"},
                 {"name": f"{name}-plugin", "source": f"./plugins/{name}-plugin"},
             ],
+            "catalogs": {
+                "mcp": "integrations/catalog/*.json",
+                "app": "apps/catalog.json",
+                "automation": "automations/catalog/*/manifest.json",
+            },
         },
     )
     _write(
@@ -972,5 +977,5 @@ def test_the_api_lists_exactly_the_kinds_the_server_reads():
     assert set(schema["properties"]["kind"]["enum"]) == {
         "skill",
         "plugin",
-        *(reader.kind for reader in CATALOG_READERS),
+        *CATALOG_READERS,
     }
