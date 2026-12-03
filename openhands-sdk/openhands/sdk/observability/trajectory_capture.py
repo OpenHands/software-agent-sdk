@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from functools import cache, wraps
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from threading import Lock
+from threading import Lock, RLock
 from typing import Any
 from uuid import uuid4
 from zipfile import ZipFile
@@ -123,6 +123,7 @@ class ShadowCapture:
         witness: Journal | None = None,
         origin: Origin = "unknown",
         checkpoint_path: Path | None = None,
+        conversation_id: str | None = None,
     ) -> None:
         self.journal = journal
         self.witness = witness
@@ -130,10 +131,16 @@ class ShadowCapture:
         self.shadow_failed = journal is None
         self._checkpoint_path = checkpoint_path
         self._checkpoint_witness = witness
+        stream = journal if journal is not None else witness
+        self.conversation_id = stream.conversation_id if stream else conversation_id
+        self.capture_id = stream.instance_id if stream else uuid4().hex
+        self._write_lock = RLock()
+        self._fenced = False
+        self.on_write: Callable[[], None] | None = None
 
     @property
     def enabled(self) -> bool:
-        return not self.shadow_failed or self.witness is not None
+        return not self._fenced and (not self.shadow_failed or self.witness is not None)
 
     @classmethod
     def from_environment(
@@ -163,9 +170,23 @@ class ShadowCapture:
             if origin in ("interactive", "automation", "evaluation")
             else "unknown",
             checkpoint,
+            conversation_id,
         )
 
     def checkpoint(
+        self,
+        write_guard: Callable[[], AbstractContextManager[None]] | None,
+        *,
+        fence: bool = False,
+    ) -> None:
+        with self._write_lock:
+            if fence and self._fenced:
+                return
+            if fence:
+                self._fenced = True
+            self._checkpoint(write_guard)
+
+    def _checkpoint(
         self, write_guard: Callable[[], AbstractContextManager[None]] | None
     ) -> None:
         path, journal = self._checkpoint_path, self.journal
@@ -181,20 +202,37 @@ class ShadowCapture:
                         ZipFile(file, "w") as archive,
                         tempfile.TemporaryDirectory(dir=journal.path.parent) as spool,
                     ):
+                        watermarks = {}
                         for name, stream in (
                             ("shadow", journal),
                             ("witness", self._checkpoint_witness),
                         ):
                             if stream is not None:
                                 backup = Path(spool) / name
-                                stream.backup(backup)
+                                watermarks[name] = stream.backup(backup)
                                 archive.write(backup, name)
                                 backup.unlink()
+                        archive.writestr(
+                            "watermarks.json",
+                            encode(
+                                {
+                                    "capture_id": journal.instance_id,
+                                    "final": self._fenced,
+                                    **watermarks,
+                                }
+                            ),
+                        )
                     file.flush()
                     os.fsync(file.fileno())
                     file.close()
                     with write_guard() if write_guard else nullcontext():
                         os.replace(temporary, path)
+                        if os.name == "posix":
+                            fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+                            try:
+                                os.fsync(fd)
+                            finally:
+                                os.close(fd)
                 finally:
                     temporary.unlink(missing_ok=True)
         except Exception as exc:
@@ -256,8 +294,12 @@ class ShadowCapture:
             )
 
     def admit(self) -> "AdmissionTicket | None":
+        with self._write_lock:
+            return self._admit() if not self._fenced else None
+
+    def _admit(self) -> "AdmissionTicket | None":
         witness = self.witness
-        if self.journal is None and witness is None:
+        if self.conversation_id is None:
             return None
         ticket = AdmissionTicket(self, uuid4().hex)
         if witness is None:
@@ -271,6 +313,9 @@ class ShadowCapture:
                 witness.conversation_id,
                 type(exc).__name__,
             )
+        else:
+            if self.on_write is not None:
+                self.on_write()
         return ticket
 
     @contextmanager
@@ -294,8 +339,20 @@ class ShadowCapture:
         record_id: str | None = None,
         payloads: tuple[Any, ...] = (),
     ) -> None:
+        with self._write_lock:
+            if not self._fenced:
+                self._append(kind, data, record_id, payloads)
+
+    def _append(
+        self,
+        kind: str,
+        data: dict[str, Any],
+        record_id: str | None,
+        payloads: tuple[Any, ...],
+    ) -> None:
         run = _RUN.get()
         run_id = run.id if run is not None and run.capture is self else None
+        wrote = False
         witness = self.witness
         if witness is not None:
             try:
@@ -308,6 +365,7 @@ class ShadowCapture:
                         run_id=run_id,
                         record_id=key,
                     )
+                    wrote = True
             except Exception as exc:
                 self.witness = None
                 logger.error(
@@ -326,6 +384,7 @@ class ShadowCapture:
                     record_id=record_id,
                     payloads=payloads,
                 )
+                wrote = True
             except Exception as exc:
                 self.shadow_failed = True
                 logger.error(
@@ -334,6 +393,8 @@ class ShadowCapture:
                     kind,
                     type(exc).__name__,
                 )
+        if wrote and self.on_write is not None:
+            self.on_write()
 
 
 def _open_spool(
@@ -365,8 +426,6 @@ def _open_spools(
                 with archive.open("shadow") as backup:
                     shadow = Journal(Path(root), conversation_id, checkpoint=backup)
                 witness = _open_spool(witness_root, conversation_id, "witness", archive)
-            # A later hard kill must not resurrect a checkpoint from an older run.
-            checkpoint.unlink()
             logger.info("Restored trajectory checkpoint for %s", conversation_id)
             return shadow, witness
     except Exception as exc:

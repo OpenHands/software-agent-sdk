@@ -88,10 +88,15 @@ class Journal:
                 "SELECT value FROM metadata WHERE key = 'instance'"
             ).fetchone()[0]
 
-    def backup(self, path: Path) -> None:
+    def backup(self, path: Path) -> int:
         with self._connect() as source, closing(sqlite3.connect(path)) as target:
             source.backup(target)
             target.execute("PRAGMA journal_mode = DELETE")
+            return int(
+                target.execute(
+                    "SELECT COALESCE(MAX(sequence), 0) FROM records"
+                ).fetchone()[0]
+            )
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:

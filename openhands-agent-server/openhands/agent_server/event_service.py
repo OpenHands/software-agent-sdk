@@ -303,6 +303,7 @@ class EventService:
     )
     _trajectory_upload: asyncio.Task | None = field(default=None, init=False)
     _trajectory_idle: asyncio.Event = field(default_factory=asyncio.Event, init=False)
+    _trajectory_dirty: asyncio.Event = field(default_factory=asyncio.Event, init=False)
     _conversation: LocalConversation | None = field(default=None, init=False)
     _persisted_events: EventLog | None = field(default=None, init=False)
     _pub_sub: PubSub[Event] = field(
@@ -1019,7 +1020,8 @@ class EventService:
         ``keep_goal_loop`` leaves an active ``/goal`` loop running, for
         messages the server delivers rather than the user writes.
         """
-        if not self._conversation:
+        conversation = self._conversation
+        if conversation is None or self._closing:
             raise ServiceInactive()
         # A normal user message supersedes any active /goal loop in this
         # conversation. The goal loop's own messages pass _from_goal_loop=True.
@@ -1029,11 +1031,27 @@ class EventService:
         if _from_goal_loop and sender is None:
             sender = GOAL_LOOP_SENDER
         send_message = (
-            partial(self._conversation.send_message, sender=sender)
+            partial(conversation.send_message, sender=sender)
             if sender is not None
-            else self._conversation.send_message
+            else conversation.send_message
         )
-        await self.run_state_op(send_message, message)
+        capture = (
+            conversation._trajectory
+            if isinstance(conversation, LocalConversation)
+            else None
+        )
+        if capture is None:
+            await self.run_state_op(send_message, message)
+        else:
+
+            def save_input() -> None:
+                with conversation._state, capture._write_lock:
+                    if self._closing:
+                        raise ServiceInactive()
+                    send_message(message)
+                    capture.checkpoint(self._write_guard)
+
+            await self.run_state_op(contextvars.copy_context().run, save_input)
         if run:
             if self._explicit_interrupt_generation != explicit_interrupt_generation:
                 return
@@ -1556,9 +1574,18 @@ class EventService:
             if not streaming_enabled:
                 conversation.set_token_callbacks(None)
         self._conversation = conversation
-        if base_state_exists and conversation._trajectory is not None:
+        if (capture := conversation._trajectory) is not None:
             self._trajectory_idle.set()
-            self._start_trajectory_upload(conversation._trajectory)
+            if self.trajectory_webhook is not None:
+                loop = asyncio.get_running_loop()
+
+                def wake_publisher() -> None:
+                    with suppress(RuntimeError):
+                        loop.call_soon_threadsafe(self._wake_trajectory_upload, capture)
+
+                capture.on_write = wake_publisher
+            if base_state_exists:
+                self._start_trajectory_upload(capture)
         if isinstance(conversation.agent, ACPAgent):
             for secret_name, binding in self.credential_bindings.items():
                 conversation.agent.activate_file_credential_binding(
@@ -1694,7 +1721,12 @@ class EventService:
         self._run_session_slot = None
         owner.release()
 
+    def _wake_trajectory_upload(self, capture: ShadowCapture) -> None:
+        if not self._closing:
+            self._start_trajectory_upload(capture)
+
     def _start_trajectory_upload(self, capture: ShadowCapture) -> None:
+        self._trajectory_dirty.set()
         if self.trajectory_webhook is None or (
             self._trajectory_upload is not None and not self._trajectory_upload.done()
         ):
@@ -1709,7 +1741,11 @@ class EventService:
     ) -> None:
         try:
             await trajectory_webhook.publish(
-                capture, base_url, headers, self._trajectory_idle
+                capture,
+                base_url,
+                headers,
+                self._trajectory_idle,
+                self._trajectory_dirty,
             )
         except Exception as error:
             logger.warning(
@@ -1863,13 +1899,23 @@ class EventService:
                     if admission is not None and self.trajectory_webhook is not None:
                         base_url, headers = self.trajectory_webhook
                         try:
-                            await trajectory_webhook.admission(
+                            registered = await trajectory_webhook.admission(
                                 admission, base_url, headers
                             )
                         except Exception as error:
+                            registered = False
                             logger.warning(
                                 "Cloud trajectory admission failed (%s)",
                                 type(error).__name__,
+                            )
+                        if not registered:
+                            admission.capture.append(
+                                "capture_gap",
+                                {
+                                    "gap_id": admission.run_id,
+                                    "kind": "cloud_admission",
+                                    "error_type": "unacknowledged",
+                                },
                             )
                         if self._explicit_interrupt_generation != run_generation:
                             return
@@ -2614,9 +2660,16 @@ class EventService:
         await self._pub_sub.close_connections(code, reason)
 
     async def close(self):
+        self._closing = True
+        capture = (
+            self._conversation._trajectory
+            if isinstance(self._conversation, LocalConversation)
+            else None
+        )
+        if capture is not None:
+            await asyncio.to_thread(capture.checkpoint, self._write_guard)
         if self.bash_event_service is not None:
             await self.bash_event_service.close()
-        self._closing = True
         self._explicit_interrupt_generation += 1
         self._rerun_requested = False
         self._acp_internal_rerun_requested = False
@@ -2646,7 +2699,12 @@ class EventService:
         if run_task is not None and not run_task.done():
             if self._conversation is not None:
                 try:
-                    await self.run_state_op(self._conversation.pause)
+                    if capture is None:
+                        await self.run_state_op(self._conversation.pause)
+                    else:
+                        await asyncio.wait_for(
+                            self.run_state_op(self._conversation.pause), timeout=2
+                        )
                 except Exception:
                     logger.warning(
                         "Failed to pause conversation during close", exc_info=True
@@ -2657,7 +2715,13 @@ class EventService:
             # task still settles, unblocking the wait below.
             run_task.cancel()
             try:
-                await asyncio.wait_for(run_task, timeout=10.0)
+                if capture is None:
+                    await asyncio.wait_for(run_task, timeout=10.0)
+                else:
+                    done, _ = await asyncio.wait({run_task}, timeout=10.0)
+                    if not done:
+                        raise TimeoutError("trajectory shutdown budget expired")
+                    run_task.result()
             except asyncio.CancelledError:
                 pass  # Expected after cancel()
             except Exception as exc:
@@ -2667,6 +2731,11 @@ class EventService:
         # The run(s) above have yielded their chain handles; return the session
         # permit now that teardown has dropped any pin.
         self._maybe_end_run_session()
+
+        if capture is not None:
+            await asyncio.to_thread(capture.checkpoint, self._write_guard, fence=True)
+            self._trajectory_idle.set()
+            self._start_trajectory_upload(capture)
 
         await self._pub_sub.close()
         await self._stream_pub_sub.close()

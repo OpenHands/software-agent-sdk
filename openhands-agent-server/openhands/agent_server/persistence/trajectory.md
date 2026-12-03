@@ -27,20 +27,34 @@ uses Enterprise's configured GCS or S3-compatible event store. Set both spool
 paths to private POSIX directories on the sandbox's local disk, such as
 directories under `/tmp`. SQLite WAL needs a local filesystem.
 
-On orderly shutdown, Agent Server checkpoints both SQLite spools into the
-persistent conversation directory. Resume restores their capture identity and
-starts uploading from the acknowledged sequences when the conversation is
-loaded. Fusey runtimes must finish shutting down and flushing the workspace
-before another pod mounts it.
+Agent Server wakes the publisher when a journal or witness write commits.
+An accepted message checkpoints the spools into the persistent conversation
+directory, including when execution is deferred. Shutdown checkpoints before
+waiting for subscribers, then fences capture writers and records the final
+journal and witness sequences in `watermarks.json` inside the checkpoint.
+Resume retains the checkpoint and restores its capture identity. Fusey
+runtimes must finish flushing the workspace before another pod mounts it.
 
-Cloud records run admission before SDK capture begins and acknowledges ordered
-batches after their objects and archive head are committed. Storage outages
+Cloud records authenticated launch and input receipts independently of the
+sandbox. A receipt can bind the journal's ingress reference to the original
+message role and content digest. An authenticated request identifies its
+channel, and authorship stays unknown when the entry point cannot establish it.
+Cloud also records run admission before execution. An unacknowledged admission
+records a capture gap.
+
+Cloud verifies referenced payloads before advancing the archive head. Large
+records upload in bounded fragments. The receiver verifies fragment generations
+and the assembled record digest before committing the record. The S3 backend
+must enforce conditional object writes for both creation and head updates.
+Storage outages
 and Cloud backpressure return HTTP 503 with `Retry-After`. Agent Server retries
 temporary failures with jittered exponential backoff and continues draining
 after a run finishes while the conversation service is alive. A lost reply
-is recovered by reading the Cloud watermark. A hard kill can still lose
-unacknowledged records that were never checkpointed. Use the independent
-admissions and the archived witness to identify absent or unfinished runs.
+can be recovered by replaying the range. The receiver verifies overlapping
+bytes and appends the remaining records. A hard kill can still lose
+unacknowledged records after the last checkpoint. The archive retains its
+verified prefix. A restored spool behind the Cloud watermark requires recovery
+of the missing local prefix before uploads can continue under that capture ID.
 A fresh spool has a new capture ID and its own archive head.
 
 ## Verify Cloud shadow data
@@ -51,6 +65,12 @@ run IDs from the sibling `admissions` prefix into a JSON array.
 Cloud places these prefixes under
 `users/<owner>/trajectory-pilot/<conversation_hex>/<capture_hex>/` in its
 configured session bucket.
+Use the independent Cloud or runtime inventory as the denominator, including
+launches without a journal or admission receipt. Use accepted input digests
+from the adjacent conversation-level `ingress` prefix as `expected_inputs`
+in `admission.json`. Set `expected_through` from the fenced journal checkpoint
+when one is available. Preserve and compare requested receipts whose acceptance
+could not be confirmed.
 
 ```bash
 python -m openhands.agent_server.persistence.trajectory witness-archive \
@@ -100,6 +120,9 @@ orphaned links, unfinished work, and shadow-only or legacy-only evidence.
 Use `read STORE seal.json` to read verified JSONL for the dataset exporter.
 The first line contains the seal and its reference. A consumer must require
 the full sequence through that watermark and a successful process exit.
+Dataset-utils can join pinned Cloud receipts to the decoded journal with
+`replay.journal_atif --ingress-receipts`. The exporter keeps held trajectories
+in the private archive and emits a hold receipt.
 After losing a pinned generation, recover from the retained spool
 or another copy with matching bytes. A replacement object generation gets
 a new seal reference. Seals also record a checksum of the uncompressed

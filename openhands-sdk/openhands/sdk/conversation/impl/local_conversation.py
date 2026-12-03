@@ -3736,7 +3736,7 @@ class LocalConversation(BaseConversation):
             except AttributeError:
                 pass
             if self._trajectory is not None:
-                self._trajectory.checkpoint(self._state._write_guard)
+                self._trajectory.checkpoint(self._state._write_guard, fence=True)
         # Clean up agent resources (e.g., ACPAgent subprocess)
         agent_error: Exception | None = None
         try:

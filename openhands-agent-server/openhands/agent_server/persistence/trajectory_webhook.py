@@ -3,19 +3,34 @@ import logging
 import sqlite3
 from dataclasses import dataclass
 from random import uniform
+from uuid import UUID
 
 import httpx
 
-from openhands.agent_server.persistence.trajectory_batches import batch_after
+from openhands.agent_server.persistence.trajectory_archive import ObjectRef
+from openhands.agent_server.persistence.trajectory_batches import (
+    MAX_BATCH_BYTES,
+    FragmentManifest,
+    batch_after,
+)
 from openhands.sdk.observability.trajectory_capture import (
     AdmissionTicket,
     ShadowCapture,
 )
-from openhands.sdk.observability.trajectory_journal import Journal
+from openhands.sdk.observability.trajectory_journal import Journal, digest
 
 
 logger = logging.getLogger(__name__)
 _INTERVAL = 2
+
+
+def ingress_reference(value: str | None) -> str | None:
+    if value is None:
+        return None
+    try:
+        return UUID(value).hex
+    except ValueError:
+        return None
 
 
 def _ack(response: httpx.Response) -> int:
@@ -36,16 +51,39 @@ async def _drain(
         data, through = await asyncio.to_thread(batch_after, journal, after)
         if not data:
             return after, True
-        response = await client.post(
-            url,
-            params={"first": after + 1},
-            content=data,
-            headers={"Content-Type": "application/x-ndjson"},
-        )
+        response = await _post_batch(client, url, after + 1, data)
         if _ack(response) != through:
             raise ValueError("Cloud acknowledged a different trajectory range")
         after = through
     return after, False
+
+
+async def _post_batch(
+    client: httpx.AsyncClient, url: str, first: int, data: bytes
+) -> httpx.Response:
+    if len(data) <= MAX_BATCH_BYTES:
+        return await client.post(
+            url,
+            params={"first": first},
+            content=data,
+            headers={"Content-Type": "application/x-ndjson"},
+        )
+    fragments = []
+    for offset in range(0, len(data), MAX_BATCH_BYTES):
+        part = data[offset : offset + MAX_BATCH_BYTES]
+        checksum = digest(part)
+        response = await client.put(f"{url}/fragments/{checksum}", content=part)
+        response.raise_for_status()
+        ref = ObjectRef.model_validate_json(response.content)
+        if ref.sha256 != checksum or ref.size != len(part):
+            raise ValueError("Cloud returned a different trajectory fragment")
+        fragments.append(ref)
+    manifest = FragmentManifest(sha256=digest(data), fragments=fragments)
+    return await client.post(
+        url,
+        params={"first": first, "fragmented": "true"},
+        json=manifest.model_dump(),
+    )
 
 
 def _retryable(error: Exception) -> bool:
@@ -79,11 +117,12 @@ class _Stream:
         if self.stopped or now < self.retry_at:
             return
         try:
+            if self.after is None:
+                self.after = _ack(await client.get(self.url))
             self.after, self.caught_up = await _drain(
                 client, self.url, self.journal, after=self.after
             )
         except (httpx.HTTPError, sqlite3.Error, ValueError, OSError) as error:
-            self.after = None
             self.caught_up = False
             self.failures += 1
             self.stopped = not _retryable(error)
@@ -104,12 +143,10 @@ class _Stream:
 
 async def admission(
     ticket: AdmissionTicket, base_url: str, headers: dict[str, str]
-) -> None:
-    journal = ticket.capture.journal
-    if journal is None:
-        return
+) -> bool:
+    capture = ticket.capture
     url = (
-        f"{base_url}/trajectories/{journal.conversation_id}/{journal.instance_id}"
+        f"{base_url}/trajectories/{capture.conversation_id}/{capture.capture_id}"
         f"/admissions/{ticket.run_id}"
     )
     async with httpx.AsyncClient(headers=headers, timeout=2) as client:
@@ -119,21 +156,26 @@ async def admission(
                     url, json={"origin": ticket.capture.origin}
                 )
                 response.raise_for_status()
-                return
+                return True
             except (httpx.HTTPError, ValueError) as error:
                 delay = _retry_delay(error, 1)
                 if attempt == 1 or not _retryable(error) or delay > 2:
                     logger.warning(
                         "Cloud trajectory admission failed for %s (%s)",
-                        journal.conversation_id,
+                        capture.conversation_id,
                         type(error).__name__,
                     )
-                    return
+                    break
                 await asyncio.sleep(delay)
+    return False
 
 
 async def publish(
-    capture: ShadowCapture, base_url: str, headers: dict[str, str], idle: asyncio.Event
+    capture: ShadowCapture,
+    base_url: str,
+    headers: dict[str, str],
+    idle: asyncio.Event,
+    dirty: asyncio.Event | None = None,
 ) -> None:
     if capture.journal is None:
         return
@@ -146,6 +188,8 @@ async def publish(
     loop = asyncio.get_running_loop()
     async with httpx.AsyncClient(headers=headers, timeout=12) as client:
         while True:
+            if dirty is not None:
+                dirty.clear()
             was_idle = idle.is_set()
             now = loop.time()
             await asyncio.gather(*(stream.flush(client, now) for stream in streams))
@@ -156,6 +200,8 @@ async def publish(
                 and idle.is_set()
                 and all(stream.caught_up or stream.stopped for stream in streams)
             ):
+                if dirty is not None and dirty.is_set():
+                    continue
                 return
             delay = min(
                 max(_INTERVAL, stream.retry_at - loop.time())

@@ -13,6 +13,7 @@ from fastapi import (
     APIRouter,
     Depends,
     Query,
+    Request,
 )
 from starlette.responses import JSONResponse
 
@@ -46,6 +47,7 @@ from openhands.agent_server.persistence import (
     SettingsStore,
     run_store,
 )
+from openhands.agent_server.persistence.trajectory_webhook import ingress_reference
 from openhands.agent_server.project_wake import project_sender_line
 from openhands.agent_server.server_context import ServerContext, get_server_context
 from openhands.sdk import Message, TextContent
@@ -61,6 +63,7 @@ from openhands.sdk.errors import (
 )
 from openhands.sdk.event import Event, ReactionEvent
 from openhands.sdk.event.ask_user import AskUserAnswerEvent
+from openhands.sdk.observability.trajectory_capture import use_ingress
 
 
 event_read_router = APIRouter(
@@ -275,6 +278,7 @@ async def batch_get_conversation_events_via_post(
 async def send_message(
     conversation_id: UUID,
     request: SendMessageRequest,
+    http_request: Request,
     event_service: EventService = Depends(get_event_service),
     context: ServerContext = Depends(get_server_context),
 ) -> Success:
@@ -320,7 +324,12 @@ async def send_message(
     _refuse_during_gateway_run(event_service)
     async with event_service._gateway_run_lock:
         _refuse_during_gateway_run(event_service)
-        await event_service.send_message(message, request.run, sender=sender)
+        with use_ingress(
+            ingress_reference(
+                http_request.headers.get("X-OpenHands-Trajectory-Ingress")
+            )
+        ):
+            await event_service.send_message(message, request.run, sender=sender)
     return Success()
 
 

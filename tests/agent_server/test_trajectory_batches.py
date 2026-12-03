@@ -1,7 +1,9 @@
 import asyncio
+import json
 from datetime import UTC, datetime
 from shutil import rmtree
 from uuid import uuid4
+from zipfile import ZipFile
 
 import httpx
 import pytest
@@ -23,7 +25,7 @@ from openhands.agent_server.persistence.trajectory_batches import (
     commit_batch,
 )
 from openhands.agent_server.persistence.trajectory_validation import Admission, compare
-from openhands.sdk import LLM, Agent, LocalWorkspace
+from openhands.sdk import LLM, Agent, LocalWorkspace, Message, TextContent
 from openhands.sdk.observability.trajectory_capture import (
     AdmissionTicket,
     ShadowCapture,
@@ -40,6 +42,11 @@ def test_acknowledged_batches_replay_through_the_existing_seal_reader(tmp_path):
     journal.append("run_start", {}, run_id=run, payloads=("shared",))
     first, through = batch_after(journal, 0)
     assert through == 1
+    missing = json.loads(first)
+    missing["payloads"] = {}
+    with pytest.raises(ValueError, match="Missing referenced trajectory payload"):
+        commit_batch(store, conversation, 1, (json.dumps(missing) + "\n").encode())
+    assert archive_through(store, conversation) == 0
     assert commit_batch(store, conversation, 1, first) == 1
     assert commit_batch(store, conversation, 1, first) == 1
     assert archive_through(store, conversation) == 1
@@ -52,6 +59,9 @@ def test_acknowledged_batches_replay_through_the_existing_seal_reader(tmp_path):
     assert through == 2
     with pytest.raises(ArchiveGap, match="sequence gap"):
         commit_batch(store, conversation, 3, second)
+    overlapping, through = batch_after(restarted, 0)
+    assert through == 2
+    assert commit_batch(store, conversation, 1, overlapping) == 2
     assert commit_batch(store, conversation, 2, second) == 2
     with pytest.raises(ArchiveGap, match="conflicts"):
         commit_batch(store, conversation, 1, first.replace(b"shared", b"forged"))
@@ -76,6 +86,88 @@ def test_acknowledged_batches_replay_through_the_existing_seal_reader(tmp_path):
     comparison = compare(admission, evidence, None)
     assert comparison["missing_runs"] == [lost_run]
     assert not comparison["shadow_eligible"]
+
+
+@pytest.mark.asyncio
+async def test_deferred_inputs_publish_and_checkpoint_without_a_run(
+    tmp_path, monkeypatch
+):
+    conversation = uuid4()
+    spool = tmp_path / "spool"
+    persistent = tmp_path / "conversations"
+    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_IDS", str(conversation))
+    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_SPOOL", str(spool))
+    store = DirectoryStore(tmp_path / "archive")
+    client_type = httpx.AsyncClient
+
+    def handle(request):
+        through = (
+            archive_through(store, str(conversation))
+            if request.method == "GET"
+            else commit_batch(
+                store,
+                str(conversation),
+                int(request.url.params["first"]),
+                request.content,
+            )
+        )
+        return httpx.Response(200, json={"acked_through": through})
+
+    monkeypatch.setattr(
+        trajectory_webhook.httpx,
+        "AsyncClient",
+        lambda **kw: client_type(transport=httpx.MockTransport(handle), **kw),
+    )
+    service = EventService(
+        stored=StoredConversation(
+            id=conversation,
+            workspace=LocalWorkspace(working_dir=str(tmp_path / "workspace")),
+            confirmation_policy=NeverConfirm(),
+            created_at=datetime.now(UTC),
+            updated_at=datetime.now(UTC),
+        ),
+        conversations_dir=persistent,
+        agent=Agent(llm=LLM(model="gpt-4o")),
+        trajectory_webhook=("https://cloud.test", {}),
+    )
+    async with service:
+        for expected, text in enumerate(("initial input", "deferred follow-up"), 1):
+            await service.send_message(
+                Message(role="user", content=[TextContent(text=text)]), run=False
+            )
+            assert service._run_task is None
+            assert service._trajectory_upload is not None
+            await asyncio.wait_for(service._trajectory_upload, 5)
+            head = store.head(f"{archive_prefix(str(conversation))}/head.json")
+            assert head is not None
+            seal = read_seal(store, ObjectRef.model_validate_json(head.data))
+            messages = [
+                row.payloads[0]["llm_message"]["content"][0]["text"]
+                for row in read_segments(store, seal)
+                if row.record.data.get("event_kind") == "MessageEvent"
+                and row.payloads[0]["source"] == "user"
+            ]
+            assert len(messages) == expected
+            assert messages[-1] == text
+
+        checkpoint = service.conversation_dir / f".trajectory-{conversation}.zip"
+        acknowledged = archive_through(store, str(conversation))
+        with ZipFile(checkpoint) as snapshot, snapshot.open("shadow") as database:
+            assert (
+                json.loads(snapshot.read("watermarks.json"))["shadow"] == acknowledged
+            )
+            recovered = Journal(
+                tmp_path / "after-kill", str(conversation), checkpoint=database
+            )
+            with recovered.read() as (through, rows):
+                assert through == acknowledged
+                assert (
+                    sum(row.data.get("event_kind") == "MessageEvent" for row, _ in rows)
+                    == 2
+                )
+
+    with ZipFile(checkpoint) as snapshot:
+        assert json.loads(snapshot.read("watermarks.json"))["final"]
 
 
 @pytest.mark.asyncio

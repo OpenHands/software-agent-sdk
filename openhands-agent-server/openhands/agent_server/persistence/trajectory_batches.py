@@ -1,14 +1,19 @@
 import gzip
 import json
-from typing import Any
+from collections.abc import Iterator
+from typing import Annotated, Any
+
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from openhands.agent_server.persistence.trajectory_archive import (
     ArchiveGap,
+    Hash,
     ObjectRef,
     ObjectStore,
     Seal,
     Segment,
     _check_record,
+    _decompress,
     _persist,
     read_seal,
     verified_bytes,
@@ -23,6 +28,14 @@ from openhands.sdk.observability.trajectory_journal import (
 
 MAX_BATCH_BYTES = 4 * 1024 * 1024
 MAX_BATCH_RECORDS = 128
+_payload_refs = TypeAdapter(list[Hash])
+
+
+class FragmentManifest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    sha256: Hash
+    fragments: Annotated[list[ObjectRef], Field(min_length=2, max_length=256)]
 
 
 def batch_after(journal: Journal, after: int) -> tuple[bytes, int]:
@@ -33,10 +46,8 @@ def batch_after(journal: Journal, after: int) -> tuple[bytes, int]:
             raise ArchiveGap("Cloud acknowledged records missing from the spool")
         for record, payloads in records:
             row = encode({"record": record.model_dump(), "payloads": payloads}) + b"\n"
-            if len(row) > MAX_BATCH_BYTES:
-                if data:
-                    break
-                raise ArchiveGap("Trajectory record exceeds the transport limit")
+            if not data and len(row) > MAX_BATCH_BYTES:
+                return row, record.sequence
             if len(data) + len(row) > MAX_BATCH_BYTES:
                 break
             data.extend(row)
@@ -48,6 +59,36 @@ def batch_after(journal: Journal, after: int) -> tuple[bytes, int]:
 
 def archive_prefix(conversation_id: str) -> str:
     return f"shadow/v1/{conversation_id}"
+
+
+def fragment_key(conversation_id: str, checksum: str) -> str:
+    return f"{archive_prefix(conversation_id)}/fragments/{checksum}"
+
+
+def store_fragment(
+    store: ObjectStore, conversation_id: str, checksum: str, data: bytes
+) -> ObjectRef:
+    if not 0 < len(data) <= MAX_BATCH_BYTES or digest(data) != checksum:
+        raise ValueError("Invalid trajectory fragment")
+    return _persist(store, fragment_key(conversation_id, checksum), data)
+
+
+def commit_fragmented(
+    store: ObjectStore, conversation_id: str, first: int, manifest: bytes
+) -> int:
+    parsed = FragmentManifest.model_validate_json(manifest)
+    fragments = parsed.fragments
+    if any(
+        ref.key != fragment_key(conversation_id, ref.sha256)
+        or not 0 < ref.size <= MAX_BATCH_BYTES
+        or (index < len(fragments) - 1 and ref.size != MAX_BATCH_BYTES)
+        for index, ref in enumerate(fragments)
+    ):
+        raise ValueError("Invalid trajectory fragment manifest")
+    data = b"".join(verified_bytes(store, ref) for ref in fragments)
+    if digest(data) != parsed.sha256 or data.count(b"\n") != 1:
+        raise ValueError("Invalid fragmented trajectory record")
+    return _commit(store, conversation_id, first, data)
 
 
 def archive_through(store: ObjectStore, conversation_id: str) -> int:
@@ -72,7 +113,67 @@ def commit_batch(
     first: int,
     data: bytes,
 ) -> int:
-    if first < 1 or not data or len(data) > MAX_BATCH_BYTES or not data.endswith(b"\n"):
+    if len(data) > MAX_BATCH_BYTES:
+        raise ValueError("Invalid trajectory batch size")
+    return _commit(store, conversation_id, first, data)
+
+
+def _read_row(line: bytes, seal: Seal, sequence: int) -> tuple[Record, dict[str, Any]]:
+    row = json.loads(line)
+    record = Record.model_validate(row["record"])
+    _check_record(record, seal, sequence)
+    payloads = row["payloads"]
+    if not isinstance(payloads, dict) or any(
+        digest(encode(payload)) != key for key, payload in payloads.items()
+    ):
+        raise ValueError("Invalid trajectory payload digest")
+    return record, payloads
+
+
+def _archived_rows(store: ObjectStore, segment: Segment) -> Iterator[tuple[int, bytes]]:
+    plain = _decompress(verified_bytes(store, segment.object), segment)
+    lines = plain.splitlines()
+    if len(lines) != segment.last - segment.first + 1:
+        raise ArchiveGap("Archived trajectory range has missing or extra records")
+    return enumerate(lines, segment.first)
+
+
+def _verify_overlap(
+    store: ObjectStore, previous: Seal, first: int, rows: list[bytes]
+) -> int:
+    through = min(previous.through, first + len(rows) - 1)
+    for segment in previous.segments:
+        if segment.last < first:
+            continue
+        if segment.first > through:
+            break
+        for sequence, archived in _archived_rows(store, segment):
+            if first <= sequence <= through and archived != rows[sequence - first]:
+                raise ArchiveGap(
+                    "Trajectory batch conflicts with the acknowledged prefix"
+                )
+    return max(0, through - first + 1)
+
+
+def _verify_payload_refs(
+    store: ObjectStore, previous: Seal, first: int, missing: set[str]
+) -> None:
+    for segment in reversed(previous.segments):
+        if not missing:
+            return
+        if segment.first >= first:
+            continue
+        for sequence, line in _archived_rows(store, segment):
+            if sequence >= first:
+                break
+            _, payloads = _read_row(line, previous, sequence)
+            missing.difference_update(payloads)
+    if missing:
+        raise ValueError("Missing referenced trajectory payload")
+
+
+def _commit(store: ObjectStore, conversation_id: str, first: int, data: bytes) -> int:
+    if first < 1 or not data or not data.endswith(b"\n"):
         raise ValueError("Invalid trajectory batch size or start")
     rows = data.splitlines()
     if len(rows) > MAX_BATCH_RECORDS:
@@ -92,37 +193,36 @@ def commit_batch(
     if previous.conversation_id != conversation_id:
         raise ArchiveGap("Archive head belongs to another conversation")
 
-    checksum = digest(data)
-    if first <= previous.through:
-        for segment in previous.segments:
-            if (
-                segment.first == first
-                and segment.last == through
-                and segment.content_sha256 == checksum
-            ):
-                verified_bytes(store, segment.object)
-                if marker is None:
-                    _persist(
-                        store, marker_key, encode({"conversation_id": conversation_id})
-                    )
-                return through
-        raise ArchiveGap("Trajectory batch conflicts with the acknowledged prefix")
-    if first != previous.through + 1:
+    if first > previous.through + 1:
         raise ArchiveGap("Trajectory batch leaves a sequence gap")
+    overlap = _verify_overlap(store, previous, first, rows)
 
     runs = dict(previous.runs)
+    known: set[str] = set()
+    missing: set[str] = set()
     for sequence, line in enumerate(rows, first):
-        row: dict[str, Any] = json.loads(line)
-        record = Record.model_validate(row["record"])
-        _check_record(record, previous, sequence)
-        payloads = row["payloads"]
-        if not isinstance(payloads, dict) or any(
-            digest(encode(payload)) != key for key, payload in payloads.items()
+        record, payloads = _read_row(line, previous, sequence)
+        known.update(payloads)
+        missing.update(
+            set(_payload_refs.validate_python(record.data.get("payload_refs", [])))
+            - known
+        )
+        if (
+            sequence > previous.through
+            and record.kind in {"run_start", "run_end"}
+            and record.run_id is not None
         ):
-            raise ValueError("Invalid trajectory payload digest")
-        if record.kind in {"run_start", "run_end"} and record.run_id is not None:
             runs[record.run_id] = record.data.get("status", "unfinished")
+    _verify_payload_refs(store, previous, first, missing)
 
+    if overlap == len(rows):
+        if marker is None:
+            _persist(store, marker_key, encode({"conversation_id": conversation_id}))
+        return through
+    if overlap:
+        first += overlap
+        data = b"\n".join(rows[overlap:]) + b"\n"
+    checksum = digest(data)
     compressed = gzip.compress(data, mtime=0)
     ref = _persist(
         store,

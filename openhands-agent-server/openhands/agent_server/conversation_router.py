@@ -10,6 +10,7 @@ from fastapi import (
     Depends,
     Header,
     Query,
+    Request,
     Response,
     status,
 )
@@ -61,6 +62,7 @@ from openhands.agent_server.models import (
     trim_conversation_response_skills,
 )
 from openhands.agent_server.persistence import run_store
+from openhands.agent_server.persistence.trajectory_webhook import ingress_reference
 from openhands.sdk import LLM
 from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.conversation.types import (
@@ -90,6 +92,7 @@ from openhands.sdk.marketplace.registry import (
     PluginResolutionError,
 )
 from openhands.sdk.mcp.exceptions import MCPServerStartError
+from openhands.sdk.observability.trajectory_capture import use_ingress
 from openhands.sdk.plugin import PluginFetchError
 from openhands.sdk.profiles.resolver import ProfileNotFound
 from openhands.sdk.tool.client_tool import ClientToolRegistrationError
@@ -344,6 +347,7 @@ async def start_conversation(
         StartConversationRequest, Body(examples=START_CONVERSATION_EXAMPLES)
     ],
     response: Response,
+    http_request: Request,
     include_skills: Annotated[bool, Query(title=INCLUDE_SKILLS_PARAM_TITLE)] = False,
     x_openhands_observability_span_name: Annotated[
         str | None, Header(alias="X-OpenHands-Observability-Span-Name")
@@ -371,7 +375,12 @@ async def start_conversation(
         parent_span_context=x_openhands_observability_parent_span_context,
     )
     try:
-        info, is_new = await conversation_service.start_conversation(request)
+        with use_ingress(
+            ingress_reference(
+                http_request.headers.get("X-OpenHands-Trajectory-Ingress")
+            )
+        ):
+            info, is_new = await conversation_service.start_conversation(request)
     except (ProfileNotFound, AgentLaunchError, LaunchStoreError) as e:
         raise launch_error(e) from e
     except ClientToolRegistrationError as e:

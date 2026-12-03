@@ -3206,6 +3206,12 @@ class WebhookSubscriber(Subscriber):
                     return True
             except Exception as e:
                 logger.warning(f"Webhook post attempt {attempt + 1} failed: {e}")
+                if (
+                    self._closed
+                    and isinstance(e, httpx.HTTPStatusError)
+                    and e.response.status_code in (401, 403)
+                ):
+                    break
                 if attempt < self.spec.num_retries:
                     await self._sleep(self.spec.retry_delay)
                 else:
