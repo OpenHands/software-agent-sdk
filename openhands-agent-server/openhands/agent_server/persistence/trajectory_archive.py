@@ -338,14 +338,137 @@ class Coverage:
     missing_links: set[str] = field(default_factory=set)
     events: dict[str, str] = field(default_factory=dict)
     inputs: dict[str, str] = field(default_factory=dict)
+    input_events: dict[str, str] = field(default_factory=dict)
     evidence: dict[str, str] = field(default_factory=dict)
     utility_actions: set[str] = field(default_factory=set)
     executions: dict[str, str] = field(default_factory=dict)
     observed_gaps: list[str] = field(default_factory=list)
 
 
+_NATIVE_OUTCOMES = {"AgentErrorEvent", "ObservationEvent", "UserRejectObservation"}
+_TOOL_STATUSES = {"success", "error", "cancelled", "rejected"}
+
+
+def _outcome_status(event: dict[str, Any]) -> str:
+    if event["kind"] == "UserRejectObservation":
+        return "rejected"
+    if event["kind"] == "AgentErrorEvent" or event["observation"]["is_error"]:
+        return "error"
+    return "success"
+
+
+def _matches_status(status: str, native_status: str) -> bool:
+    return status == native_status or (status, native_status) == ("cancelled", "error")
+
+
+@dataclass
+class _ToolCoverage:
+    report: Coverage
+    owners: dict[str, tuple[str, str | None]] = field(default_factory=dict)
+    native: dict[str, tuple[str | None, str, str | None]] = field(default_factory=dict)
+    outcomes: dict[str, tuple[str, str, str | None]] = field(default_factory=dict)
+    results: dict[str, tuple[str, str, str | None]] = field(default_factory=dict)
+    interrupted: set[tuple[str | None, str]] = field(default_factory=set)
+
+    def event(
+        self,
+        event_id: str,
+        event: dict[str, Any],
+        action_id: str | None,
+        run_id: str | None,
+    ) -> None:
+        if event["kind"] not in _NATIVE_OUTCOMES:
+            return
+        if event.get("action_id", action_id) != action_id:
+            self.report.observed_gaps.append(f"native_outcome_action:{event_id}")
+        self.native[event_id] = (action_id, _outcome_status(event), run_id)
+
+    def start(self, action_id: str, execution_id: str, run_id: str | None) -> None:
+        if execution_id in self.owners:
+            self.report.observed_gaps.append(f"duplicate_execution:{execution_id}")
+            return
+        self.owners[execution_id] = (action_id, run_id)
+        self.report.executions[execution_id] = "unfinished"
+
+    def result(
+        self, data: dict[str, Any], run_id: str | None, payload: dict[str, Any]
+    ) -> None:
+        action_id, event_id, status = (
+            data["action_id"],
+            data["event_id"],
+            data["status"],
+        )
+        execution_id = data["execution_id"]
+        if (
+            payload.get("id") != event_id
+            or payload.get("action_id", action_id) != action_id
+            or payload.get("kind") not in _NATIVE_OUTCOMES
+            or not _matches_status(status, _outcome_status(payload))
+            or (execution_id is None and status == "success")
+        ):
+            self.report.observed_gaps.append(f"worker_outcome:{event_id}")
+            return
+        if execution_id is not None:
+            if execution_id not in self.owners:
+                self.report.missing_links.add(f"execution:{execution_id}")
+                return
+            if self.owners[execution_id] != (action_id, run_id):
+                self.report.observed_gaps.append(f"execution_owner:{execution_id}")
+                return
+            self.report.executions[execution_id] = status
+        if event_id in self.results:
+            self.report.observed_gaps.append(f"duplicate_worker_outcome:{event_id}")
+        self.results[event_id] = (action_id, status, run_id)
+
+    def outcome(
+        self, action_id: str, event_id: str, status: str, run_id: str | None
+    ) -> None:
+        native = self.native.get(event_id)
+        if (
+            event_id in self.outcomes
+            or native is None
+            or native[0] != action_id
+            or native[2] != run_id
+            or status not in _TOOL_STATUSES
+            or not _matches_status(status, native[1])
+        ):
+            self.report.observed_gaps.append(f"canonical_outcome:{event_id}")
+            return
+        self.outcomes[event_id] = (action_id, status, run_id)
+
+    def finish(self) -> None:
+        for event_id, (action_id, status, run_id) in self.results.items():
+            native = self.native.get(event_id)
+            canonical = self.outcomes.get(event_id)
+            if (
+                native is not None
+                and (
+                    (native[0] is not None and native[0] != action_id)
+                    or not _matches_status(status, native[1])
+                )
+            ) or (canonical is not None and canonical[:2] != (action_id, status)):
+                self.report.observed_gaps.append(f"crossed_outcome:{event_id}")
+                continue
+            if canonical is None and (
+                status == "cancelled" or (run_id, action_id) not in self.interrupted
+            ):
+                self.report.actions.setdefault(action_id, []).append(status)
+        for event_id, (action_id, status, run_id) in self.outcomes.items():
+            if status != "cancelled" and (run_id, action_id) in self.interrupted:
+                self.report.observed_gaps.append(f"interrupted_outcome:{event_id}")
+                continue
+            self.report.actions.setdefault(action_id, []).append(status)
+        for event_id, (action_id, status, _) in self.native.items():
+            if status == "rejected" and event_id not in self.outcomes:
+                if action_id is None:
+                    self.report.missing_links.add(f"rejected_action:{event_id}")
+                else:
+                    self.report.actions.setdefault(action_id, []).append(status)
+
+
 def coverage(records: Iterator[DecodedRecord]) -> Coverage:
     result = Coverage()
+    tools = _ToolCoverage(result)
     for item in records:
         record, data = item.record, item.record.data
         result.through = record.sequence
@@ -387,15 +510,20 @@ def coverage(records: Iterator[DecodedRecord]) -> Coverage:
             case "request_end":
                 result.requests[data["request_id"]] = data["status"]
             case "event":
-                event_id = data["event_id"]
+                event_id, kind = data["event_id"], data["event_kind"]
+                (event,) = item.payloads
+                if event["id"] != event_id or event["kind"] != kind:
+                    raise ArchiveGap(f"Event envelope differs for {event_id}")
+                if event_id in result.events:
+                    result.observed_gaps.append(f"duplicate_event:{event_id}")
                 parent = data["parent_id"]
                 if parent and parent != "__root__" and parent not in result.events:
                     result.missing_links.add(f"parent:{parent}")
-                result.events[event_id] = data["event_kind"]
-                if data["event_kind"] == "MessageEvent" and (
-                    ref := data.get("ingress_ref")
-                ):
-                    message = item.payloads[0]["llm_message"]
+                result.events[event_id] = kind
+                if kind == "MessageEvent" and (ref := data.get("ingress_ref")):
+                    message = event["llm_message"]
+                    if event["source"] != "user" or message["role"] != "user":
+                        result.observed_gaps.append(f"ingress_not_user:{ref}")
                     checksum = digest(
                         encode({"role": message["role"], "content": message["content"]})
                     )
@@ -405,35 +533,36 @@ def coverage(records: Iterator[DecodedRecord]) -> Coverage:
                         )
                     else:
                         result.inputs[ref] = checksum
+                        result.input_events[ref] = event_id
                 action_id = data["action_id"]
                 if action_id is not None and action_id not in result.actions:
                     result.missing_links.add(f"action:{action_id}")
-                if data["event_kind"] == "ActionEvent":
+                if kind == "ActionEvent":
                     result.actions.setdefault(event_id, [])
-                    if item.payloads[0].get("tool_name") in {"think", "finish"}:
+                    if event.get("tool_name") in {"think", "finish"}:
                         result.utility_actions.add(event_id)
-                if data["event_kind"] == "UserRejectObservation":
-                    action_id = data["action_id"]
-                    if action_id not in result.actions:
-                        result.missing_links.add(f"action:{action_id}")
-                    result.actions.setdefault(action_id, []).append("rejected")
-            case "tool_start" | "tool_result":
+                tools.event(event_id, event, action_id, record.run_id)
+            case "tool_start" | "tool_result" | "tool_outcome":
                 action_id = data["action_id"]
                 if action_id not in result.actions:
                     result.missing_links.add(f"action:{action_id}")
-                outcomes = result.actions.setdefault(action_id, [])
-                execution_id = data["execution_id"]
                 if record.kind == "tool_start":
-                    result.executions[execution_id] = "unfinished"
+                    tools.start(action_id, data["execution_id"], record.run_id)
+                elif record.kind == "tool_outcome":
+                    tools.outcome(
+                        action_id, data["event_id"], data["status"], record.run_id
+                    )
                 else:
-                    if execution_id is not None:
-                        if execution_id not in result.executions:
-                            result.missing_links.add(f"execution:{execution_id}")
-                        result.executions[execution_id] = data["status"]
-                    outcomes.append(data["status"])
+                    tools.result(data, record.run_id, item.payloads[0])
+            case "tool_batch_interrupted":
+                for action_id in data["pending_action_ids"]:
+                    if action_id not in result.actions:
+                        result.missing_links.add(f"action:{action_id}")
+                    tools.interrupted.add((record.run_id, action_id))
             case "model_event":
                 if data["attempt_id"] not in result.model_responses:
                     result.missing_links.add(f"response:{data['attempt_id']}")
+    tools.finish()
     return result
 
 

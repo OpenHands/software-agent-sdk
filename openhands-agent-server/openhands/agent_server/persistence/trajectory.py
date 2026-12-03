@@ -6,18 +6,19 @@ from pydantic import TypeAdapter
 
 from openhands.agent_server.persistence.trajectory_archive import (
     DirectoryStore,
+    Hash,
     ObjectRef,
     ObjectStore,
-    coverage,
     read_seal,
     read_segments,
     seal_journal,
 )
 from openhands.agent_server.persistence.trajectory_gcs import GCSStore
 from openhands.agent_server.persistence.trajectory_validation import (
+    INGRESS_RECEIPTS,
     Admission,
     CandidateSource,
-    compare,
+    compare_verified_archive,
     read_witness,
     read_witness_records,
     select,
@@ -43,14 +44,20 @@ def main() -> None:
     witness = commands.add_parser("witness")
     witness.add_argument("spool", type=Path)
     witness.add_argument("conversation")
-    origins = ["interactive", "automation", "evaluation", "unknown"]
-    witness.add_argument("--origin", choices=origins, default="unknown")
-    witness.add_argument("--admitted-runs", type=Path)
     archived_witness = commands.add_parser("witness-archive")
     archived_witness.add_argument("store")
     archived_witness.add_argument("seal", type=Path)
-    archived_witness.add_argument("--origin", choices=origins, default="unknown")
-    archived_witness.add_argument("--admitted-runs", type=Path, required=True)
+    for command in (witness, archived_witness):
+        command.add_argument(
+            "--origin",
+            choices=["interactive", "automation", "evaluation", "unknown"],
+            default="unknown",
+        )
+        command.add_argument(
+            "--admitted-runs", type=Path, required=command is archived_witness
+        )
+        command.add_argument("--expected-inputs", type=Path)
+        command.add_argument("--expected-through", type=int)
     read = commands.add_parser("read")
     read.add_argument("store")
     read.add_argument("seal", type=Path)
@@ -58,12 +65,14 @@ def main() -> None:
     verify.add_argument("store")
     verify.add_argument("seal", type=Path)
     verify.add_argument("admission", type=Path)
+    verify.add_argument("--ingress-receipts", type=Path)
     # TODO: Remove dual-write comparison after the rollback window and migration.
     # https://github.com/OpenHands/software-agent-sdk/issues/7036
     verify.add_argument("--legacy", type=Path)
     migrate = commands.add_parser("select")
     migrate.add_argument("admission", type=Path)
     migrate.add_argument("candidates", type=Path)
+    migrate.add_argument("--ingress-receipts", type=Path)
     args = parser.parse_args()
 
     if args.command == "select":
@@ -75,7 +84,12 @@ def main() -> None:
             verify_candidate(_store(source.store), source, admission.conversation_id)
             for source in sources
         ]
-        selected, status = select(admission, candidates)
+        ingress = (
+            INGRESS_RECEIPTS.validate_json(args.ingress_receipts.read_bytes())
+            if args.ingress_receipts
+            else None
+        )
+        selected, status = select(admission, candidates, ingress_receipts=ingress)
         print(
             json.dumps(
                 {
@@ -89,16 +103,42 @@ def main() -> None:
         )
         return
 
-    if args.command == "witness":
-        if not (args.spool / f"{args.conversation}.sqlite3").is_file():
-            parser.error("Expected an existing witness spool")
+    if args.command in ("witness", "witness-archive"):
         admitted = (
             TypeAdapter(set[str]).validate_json(args.admitted_runs.read_bytes())
             if args.admitted_runs
             else None
         )
-        admission = read_witness(
-            Journal(args.spool, args.conversation), args.origin, admitted
+        if args.command == "witness":
+            if not (args.spool / f"{args.conversation}.sqlite3").is_file():
+                parser.error("Expected an existing witness spool")
+            admission = read_witness(
+                Journal(args.spool, args.conversation), args.origin, admitted
+            )
+        else:
+            store = _store(args.store)
+            ref = ObjectRef.model_validate_json(args.seal.read_bytes())
+            snapshot = read_seal(store, ref)
+            admission = read_witness_records(
+                snapshot.conversation_id,
+                (item.record for item in read_segments(store, snapshot)),
+                args.origin,
+                admitted,
+            )
+        if args.expected_through is not None and args.expected_through < 0:
+            parser.error("Expected a nonnegative watermark")
+        inputs = (
+            TypeAdapter(dict[str, Hash]).validate_json(
+                args.expected_inputs.read_bytes()
+            )
+            if args.expected_inputs
+            else {}
+        )
+        admission = admission.model_copy(
+            update={
+                "expected_inputs": inputs,
+                "expected_through": args.expected_through,
+            }
         )
         print(admission.model_dump_json())
         return
@@ -112,17 +152,28 @@ def main() -> None:
         return
 
     ref = ObjectRef.model_validate_json(args.seal.read_bytes())
+    if args.command == "compare":
+        admission_bytes = args.admission.read_bytes()
+        ingress_bytes = (
+            args.ingress_receipts.read_bytes() if args.ingress_receipts else b"[]"
+        )
+        legacy = None
+        if args.legacy:
+            source = CandidateSource.model_validate_json(args.legacy.read_bytes())
+            if source.source != "legacy":
+                parser.error("Expected a legacy candidate source")
+            admission = Admission.model_validate_json(admission_bytes)
+            legacy = verify_candidate(
+                _store(source.store), source, admission.conversation_id
+            )
+        report = compare_verified_archive(
+            store, ref, admission_bytes, legacy, ingress_receipt_bytes=ingress_bytes
+        )
+        print(json.dumps(report, sort_keys=True))
+        return
+
     snapshot = read_seal(store, ref)
     records = read_segments(store, snapshot)
-    if args.command == "witness-archive":
-        admission = read_witness_records(
-            snapshot.conversation_id,
-            (item.record for item in records),
-            args.origin,
-            TypeAdapter(set[str]).validate_json(args.admitted_runs.read_bytes()),
-        )
-        print(admission.model_dump_json())
-        return
     if args.command == "read":
         print(json.dumps({"seal": snapshot.model_dump(), "seal_ref": ref.model_dump()}))
         for item in records:
@@ -135,26 +186,6 @@ def main() -> None:
                     ensure_ascii=False,
                 )
             )
-        return
-
-    admission = Admission.model_validate_json(args.admission.read_bytes())
-    if snapshot.conversation_id != admission.conversation_id:
-        parser.error("Admission and archive conversation IDs differ")
-    legacy = None
-    if args.legacy:
-        source = CandidateSource.model_validate_json(args.legacy.read_bytes())
-        if source.source != "legacy":
-            parser.error("Expected a legacy candidate source")
-        legacy = verify_candidate(
-            _store(source.store), source, admission.conversation_id
-        )
-    report = compare(admission, coverage(records), legacy)
-    report["shadow_archive"] = {
-        "watermark": snapshot.through,
-        "segments": len(snapshot.segments),
-        "bytes": ref.size + sum(segment.object.size for segment in snapshot.segments),
-    }
-    print(json.dumps(report, sort_keys=True))
 
 
 if __name__ == "__main__":

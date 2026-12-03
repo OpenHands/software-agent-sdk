@@ -69,15 +69,17 @@ Use the independent Cloud or runtime inventory as the denominator, including
 launches without a journal or admission receipt. Use accepted input digests
 from the adjacent conversation-level `ingress` prefix as `expected_inputs`
 in `admission.json`. Set `expected_through` from the fenced journal checkpoint
-when one is available. Preserve and compare requested receipts whose acceptance
-could not be confirmed.
+and retain the full ingress phase inventory, including unresolved requests.
+A missing final watermark blocks delivery.
 
 ```bash
 python -m openhands.agent_server.persistence.trajectory witness-archive \
   "$WITNESS_STORE" witness-seal.json --admitted-runs admitted-run-ids.json \
-  --origin interactive > admission.json
+  --origin interactive --expected-inputs expected-inputs.json \
+  --expected-through "$FINAL_WATERMARK" > admission.json
 python -m openhands.agent_server.persistence.trajectory compare \
-  "$JOURNAL_STORE" journal-seal.json admission.json --legacy verified-legacy.json
+  "$JOURNAL_STORE" journal-seal.json admission.json \
+  --ingress-receipts ingress-receipts.json --legacy verified-legacy.json > comparison.json
 ```
 
 Compare each store with the independent evidence. Include a sandbox kill and
@@ -100,9 +102,10 @@ data stay in the `shadow/v1` namespace.
 export OPENHANDS_SUPPRESS_BANNER=1
 python -m openhands.agent_server.persistence.trajectory seal "$SPOOL" "$CONVERSATION" "$STORE" > seal.json
 python -m openhands.agent_server.persistence.trajectory witness "$WITNESS" "$CONVERSATION" \
-  --origin interactive --admitted-runs admitted-run-ids.json > admission.json
+  --origin interactive --admitted-runs admitted-run-ids.json \
+  --expected-inputs expected-inputs.json --expected-through "$FINAL_WATERMARK" > admission.json
 python -m openhands.agent_server.persistence.trajectory compare "$STORE" seal.json admission.json \
-  --legacy verified-legacy.json > comparison.json
+  --ingress-receipts ingress-receipts.json --legacy verified-legacy.json > comparison.json
 ```
 
 `STORE` is a local directory or a `gs://` prefix. The platform worker uses
@@ -110,8 +113,13 @@ its existing `gcloud storage` installation and credentials for GCS. The
 witness command can derive admitted runs
 from Agent Server when there is no external run list. The pilot also needs a Cloud
 enrollment inventory to detect conversations missing from both stores and
-the witness. Only a comparison supplied with independent run IDs can report
-shadow eligibility. The SDK records provider options it cannot safely
+the witness. Supply independently enumerated run IDs, the final acknowledged
+watermark, and a mapping from accepted input references to checksums. For Cloud
+conversations, supply the full verified ingress inventory, including requested,
+dispatched, ambiguous, accepted, completed, and cancelled records. For
+conversations with no Cloud inputs, use an empty expected-input map and omit the
+ingress file. Unresolved admissions and requests block eligibility.
+The SDK records provider options it cannot safely
 capture as coverage gaps. Legacy coverage comes from generation-pinned
 native event bytes. Model attempts and run IDs the legacy source cannot
 prove stay missing. A comparison records gaps,
@@ -119,10 +127,17 @@ orphaned links, unfinished work, and shadow-only or legacy-only evidence.
 
 Use `read STORE seal.json` to read verified JSONL for the dataset exporter.
 The first line contains the seal and its reference. A consumer must require
-the full sequence through that watermark and a successful process exit.
-Dataset-utils can join pinned Cloud receipts to the decoded journal with
-`replay.journal_atif --ingress-receipts`. The exporter keeps held trajectories
-in the private archive and emits a hold receipt.
+the full sequence through that watermark and a successful process exit. The
+trusted comparison report provides a `delivery_authorization` after a positive
+eligibility decision. Its checksums bind the exact admission and ingress files
+and the decoded preamble and records. Give dataset-utils those same files in a
+fresh archived output attempt.
+
+```bash
+python -m replay.journal_atif decoded.jsonl --comparison comparison.json \
+  --admission admission.json --ingress-receipts ingress-receipts.json --output "$OUTPUT"
+```
+
 After losing a pinned generation, recover from the retained spool
 or another copy with matching bytes. A replacement object generation gets
 a new seal reference. Seals also record a checksum of the uncompressed
@@ -141,7 +156,8 @@ are in [SDK #7036](https://github.com/OpenHands/software-agent-sdk/issues/7036).
 
 ## Migration
 
-Dry-run `select admission.json candidates.json` for each pinned inventory
+Dry-run `select admission.json candidates.json --ingress-receipts ingress-receipts.json`
+for each pinned inventory
 entry. The input is a JSON array with each candidate's `source` (`shadow`
 or `legacy`), `store` (directory or GCS prefix), and `archive` reference
 (`key`, `generation`, `sha256`, and `size`). A shadow reference points to
