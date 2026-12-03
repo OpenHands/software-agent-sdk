@@ -26,6 +26,8 @@ from openhands.agent_server.persistence.trajectory_batches import (
 )
 from openhands.agent_server.persistence.trajectory_validation import Admission, compare
 from openhands.sdk import LLM, Agent, LocalWorkspace, Message, TextContent
+from openhands.sdk.event import HookExecutionEvent
+from openhands.sdk.hooks.config import HookConfig
 from openhands.sdk.observability.trajectory_capture import (
     AdmissionTicket,
     ShadowCapture,
@@ -97,15 +99,20 @@ async def test_deferred_inputs_publish_and_checkpoint_without_a_run(
     persistent = tmp_path / "conversations"
     monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_IDS", str(conversation))
     monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_SPOOL", str(spool))
-    store = DirectoryStore(tmp_path / "archive")
+    monkeypatch.setenv(
+        "OPENHANDS_TRAJECTORY_WITNESS_SPOOL", str(tmp_path / "witness-spool")
+    )
+    stores = {name: DirectoryStore(tmp_path / name) for name in ("journal", "witness")}
+    store = stores["journal"]
     client_type = httpx.AsyncClient
 
     def handle(request):
+        stream_store = stores[request.url.path.rsplit("/", 1)[-1]]
         through = (
-            archive_through(store, str(conversation))
+            archive_through(stream_store, str(conversation))
             if request.method == "GET"
             else commit_batch(
-                store,
+                stream_store,
                 str(conversation),
                 int(request.url.params["first"]),
                 request.content,
@@ -123,6 +130,13 @@ async def test_deferred_inputs_publish_and_checkpoint_without_a_run(
             id=conversation,
             workspace=LocalWorkspace(working_dir=str(tmp_path / "workspace")),
             confirmation_policy=NeverConfirm(),
+            hook_config=HookConfig.model_validate(
+                {
+                    "session_end": [
+                        {"hooks": [{"command": "printf synthetic-session-end"}]}
+                    ]
+                }
+            ),
             created_at=datetime.now(UTC),
             updated_at=datetime.now(UTC),
         ),
@@ -131,6 +145,8 @@ async def test_deferred_inputs_publish_and_checkpoint_without_a_run(
         trajectory_webhook=("https://cloud.test", {}),
     )
     async with service:
+        assert service._conversation is not None
+        native_events = service._conversation._state.events
         for expected, text in enumerate(("initial input", "deferred follow-up"), 1):
             await service.send_message(
                 Message(role="user", content=[TextContent(text=text)]), run=False
@@ -167,7 +183,21 @@ async def test_deferred_inputs_publish_and_checkpoint_without_a_run(
                 )
 
     with ZipFile(checkpoint) as snapshot:
-        assert json.loads(snapshot.read("watermarks.json"))["final"]
+        final = json.loads(snapshot.read("watermarks.json"))
+    assert final["final"]
+    assert (
+        final["shadow"] == archive_through(store, str(conversation)) == acknowledged + 1
+    )
+    assert final["witness"] == archive_through(stores["witness"], str(conversation))
+    (hook,) = (
+        event for event in native_events if isinstance(event, HookExecutionEvent)
+    )
+    head = store.head(f"{archive_prefix(str(conversation))}/head.json")
+    assert head is not None
+    seal = read_seal(store, ObjectRef.model_validate_json(head.data))
+    assert any(
+        row.record.data.get("event_id") == hook.id for row in read_segments(store, seal)
+    )
 
 
 @pytest.mark.asyncio

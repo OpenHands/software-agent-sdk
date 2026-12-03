@@ -315,6 +315,7 @@ class EventService:
         default_factory=lambda: PubSub[StreamProgress](max_subscribers=50), init=False
     )
     _run_task: asyncio.Task | None = field(default=None, init=False)
+    _run_worker: asyncio.Future[None] | None = field(default=None, init=False)
     # Set when a send_message(run=True) is rejected because a run is still
     # wrapping up; consumed by _run_and_publish to re-run the stranded message.
     _rerun_requested: bool = field(default=False, init=False)
@@ -1592,7 +1593,12 @@ class EventService:
                     secret_name,
                     binding,
                 )
-        self._conversation._state.set_write_guard(self._write_guard)
+        native_write_guard = (
+            partial(self._lease.guarded_write, self._lease_generation)
+            if self._lease is not None and self._lease_generation is not None
+            else None
+        )
+        self._conversation._state.set_write_guard(native_write_guard)
 
         # Inert unless the deployment opted in (OH_LLM_API_KEY_REFRESH_URL plus
         # OH_LLM_API_KEY_REFRESH_BASE_URLS); see #5189.
@@ -1851,6 +1857,8 @@ class EventService:
                 if done is worker and worker is not None and not worker.cancelled():
                     # Retrieve errors even if the waiter was cancelled.
                     worker.exception()
+                if done is not None and done is self._run_worker:
+                    self._run_worker = None
                 if worker is not None and not worker.done():
                     # A sync worker is still executing; its own done callback
                     # releases this handle once the thread actually exits.
@@ -1947,6 +1955,7 @@ class EventService:
                             heartbeat_stop.set()
                     else:
                         worker = loop.run_in_executor(self._run_executor, run_sync)
+                        self._run_worker = worker
                         worker.add_done_callback(settle)
                         # Tied to the worker future itself (not the shielded
                         # await below) so a cancellation of this coroutine
@@ -2705,7 +2714,9 @@ class EventService:
                         await asyncio.wait_for(
                             self.run_state_op(self._conversation.pause), timeout=2
                         )
-                except Exception:
+                except Exception as exc:
+                    if capture is not None:
+                        await asyncio.to_thread(capture.mark_incomplete, exc)
                     logger.warning(
                         "Failed to pause conversation during close", exc_info=True
                     )
@@ -2725,39 +2736,50 @@ class EventService:
             except asyncio.CancelledError:
                 pass  # Expected after cancel()
             except Exception as exc:
+                if capture is not None:
+                    await asyncio.to_thread(capture.mark_incomplete, exc)
                 logger.warning("Run task did not exit cleanly during close: %s", exc)
             self._run_task = None
+
+        worker = self._run_worker
+        if capture is not None and worker is not None and not worker.done():
+            done, _ = await asyncio.wait({worker}, timeout=2)
+            if not done:
+                await asyncio.to_thread(
+                    capture.mark_incomplete,
+                    TimeoutError("Conversation worker is still running"),
+                )
 
         # The run(s) above have yielded their chain handles; return the session
         # permit now that teardown has dropped any pin.
         self._maybe_end_run_session()
 
-        if capture is not None:
-            await asyncio.to_thread(capture.checkpoint, self._write_guard, fence=True)
-            self._trajectory_idle.set()
-            self._start_trajectory_upload(capture)
-
-        await self._pub_sub.close()
-        await self._stream_pub_sub.close()
         try:
+            await self._pub_sub.close()
+            await self._stream_pub_sub.close()
             if self._conversation:
                 await self.run_state_op(self._conversation.close)
                 self._conversation = None
         finally:
-            if self._trajectory_upload is not None:
+            if capture is not None:
                 self._trajectory_idle.set()
-                with suppress(TimeoutError):
-                    await asyncio.wait_for(self._trajectory_upload, 5)
+                self._start_trajectory_upload(capture)
+            try:
+                if self._trajectory_upload is not None:
+                    self._trajectory_idle.set()
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(self._trajectory_upload, 5)
+            finally:
                 self._trajectory_upload = None
-        if self._state_executor is not None:
-            self._state_executor.shutdown(wait=False)
-            self._state_executor = None
-        self.credential_bindings = {}
+                if self._state_executor is not None:
+                    self._state_executor.shutdown(wait=False)
+                    self._state_executor = None
+                self.credential_bindings = {}
 
-        if self._lease is not None and self._lease_generation is not None:
-            self._lease.release(self._lease_generation)
-        self._lease_generation = None
-        self._lease = None
+                if self._lease is not None and self._lease_generation is not None:
+                    self._lease.release(self._lease_generation)
+                self._lease_generation = None
+                self._lease = None
 
     async def generate_title(
         self, llm: "LLM | None" = None, max_length: int = 50
