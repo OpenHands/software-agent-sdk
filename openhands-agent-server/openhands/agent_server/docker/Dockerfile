@@ -102,7 +102,7 @@ ARG APT_OPTS="-o Acquire::Retries=5 -o Acquire::http::Timeout=120 -o Acquire::ht
 # published in trixie-security snapshots 20261122T195129Z and 20261122T200302Z.
 # 20261124 picks up chromium 156.0.8078.108-1~deb13u1, first published in
 # trixie-security snapshot 20261123T041347Z.
-ARG DEBIAN_SNAPSHOT=20261124T000000Z
+ARG DEBIAN_SNAPSHOT=20261127T000000Z
 
 COPY --from=python-runtime /usr/local /usr/local
 COPY --from=node-runtime /usr/local/bin/node /usr/local/bin/node
