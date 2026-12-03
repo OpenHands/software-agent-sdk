@@ -116,7 +116,8 @@ enrollment inventory to detect conversations missing from both stores and
 the witness. Supply independently enumerated run IDs, the final acknowledged
 watermark, and a mapping from accepted input references to checksums. For Cloud
 conversations, supply the full verified ingress inventory, including requested,
-dispatched, ambiguous, accepted, completed, and cancelled records. For
+dispatched, ambiguous, accepted, completed, and cancelled records. Run-requested
+input and launch receipts require a completed dispatch disposition. For
 conversations with no Cloud inputs, use an empty expected-input map and omit the
 ingress file. Unresolved admissions and requests block eligibility.
 The SDK records provider options it cannot safely
@@ -164,11 +165,20 @@ or `legacy`), `store` (directory or GCS prefix), and `archive` reference
 a seal. A legacy reference points to a verified inventory comprising
 `conversation_id`, `events` (pinned object references), and `gaps`.
 The reader checks the source bytes before deriving evidence. Older Classic
-caches and other source families still use the dataset recovery workflow. Keep both references in the report. Promotion
-requires one candidate that covers the required evidence and every
-compatible candidate's evidence, with zero candidate gaps. Keep the legacy
-reference when evidence ties. Independently verified evidence can resolve
-conflicts. Unknown or incomparable evidence produces a hold.
+caches and other source families still use the dataset recovery workflow. Keep
+both references in the report. Selection requires one candidate that covers the
+required evidence and every compatible candidate's evidence, with zero
+candidate gaps. Keep the legacy reference when evidence ties. Independently
+verified evidence can resolve conflicts. Unknown or incomparable evidence
+produces a hold.
+
+`verified` identifies an exact match to the independently supplied final
+watermark, with independent run enumeration and matching ingress receipts when
+applicable.
+`recoverable_prefix` identifies a candidate covering the available inventory
+when the final boundary is unverified or the candidate runs beyond it. Use the
+latter to preserve recoverable history. Both selection statuses serve migration
+review. Delivery requires a separate positive comparison receipt.
 
 Publish an immutable version of the selection manifest and preserve the
 references used by earlier deliveries. Verify each referenced object and

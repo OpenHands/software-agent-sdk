@@ -861,7 +861,7 @@ def test_selection_keeps_verified_superset_and_exposes_conflicts(tmp_path):
     assert compare(admission, shadow, legacy)["missing_runs"] == ["lost"]
     assert select(admission, [current, legacy]) == (None, "missing_admitted_runs")
     admission = admission.model_copy(update={"run_ids": {"one"}})
-    assert select(admission, [current, legacy]) == (legacy, "verified")
+    assert select(admission, [current, legacy]) == (legacy, "recoverable_prefix")
     conflict = current.model_copy(
         update={"evidence": {**shadow.evidence, "event:legacy": "b" * 64}}
     )
@@ -939,7 +939,7 @@ def test_candidate_requires_verified_native_bytes(tmp_path):
         run_ids=set(),
         evidence=candidate.evidence,
     )
-    assert select(admission, [candidate]) == (candidate, "verified")
+    assert select(admission, [candidate]) == (candidate, "recoverable_prefix")
     (tmp_path / event.key).unlink()
     missing = verify_candidate(store, source, "conversation")
     assert missing.gaps and not missing.evidence
