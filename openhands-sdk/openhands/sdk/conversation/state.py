@@ -913,15 +913,14 @@ class ConversationState(OpenHandsModel):
             if isinstance(event, (ObservationEvent, UserRejectObservation)):
                 observed_action_ids.add(event.action_id)
             elif isinstance(event, AgentErrorEvent):
-                # AgentErrorEvent doesn't have action_id, match by tool_call_id
                 observed_tool_call_ids.add(event.tool_call_id)
             elif isinstance(event, ActionEvent):
-                # Only executable actions (validated) are considered pending
-                # Check both action_id and tool_call_id for matching
+                error_observed = event.tool_call_id in observed_tool_call_ids
+                observed_tool_call_ids.discard(event.tool_call_id)
                 if (
                     event.action is not None
                     and event.id not in observed_action_ids
-                    and event.tool_call_id not in observed_tool_call_ids
+                    and not error_observed
                 ):
                     # Insert at beginning to maintain chronological order in result
                     unmatched_actions.insert(0, event)

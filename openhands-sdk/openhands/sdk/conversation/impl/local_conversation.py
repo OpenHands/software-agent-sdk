@@ -114,6 +114,7 @@ from openhands.sdk.observability.laminar import (
 from openhands.sdk.observability.trajectory_capture import (
     Run,
     ShadowCapture,
+    bind_tool_error,
     capture_run,
 )
 from openhands.sdk.observability.utils import extract_action_name
@@ -3616,7 +3617,10 @@ class LocalConversation(BaseConversation):
             )
             if self._trajectory is not None:
                 self._trajectory.append_tool_result(ae.id, "cancelled", error)
-            self._on_event(error)
+                with bind_tool_error(error.id, ae.id, cancelled=True):
+                    self._on_event(error)
+            else:
+                self._on_event(error)
 
     def pause(self) -> None:
         """Pause agent execution.

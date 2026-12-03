@@ -1,7 +1,16 @@
 from collections.abc import Iterable
 from dataclasses import dataclass
 
-from openhands.sdk.event import Event, EventID, ObservationBaseEvent, ToolCallID
+from openhands.sdk.event import (
+    ActionEvent,
+    AgentErrorEvent,
+    Event,
+    EventID,
+    ObservationBaseEvent,
+    ObservationEvent,
+    ToolCallID,
+    UserRejectObservation,
+)
 
 
 @dataclass(frozen=True)
@@ -15,16 +24,34 @@ def get_observation_dispositions(
     events: Iterable[Event],
 ) -> tuple[ObservationDisposition, ...]:
     """Select the first observation-like outcome per tool call in input order."""
-    outcomes: dict[ToolCallID, list[EventID]] = {}
+    outcomes: dict[EventID | tuple[ToolCallID], list[ObservationBaseEvent]] = {}
+    actions: dict[EventID, ToolCallID] = {}
+    latest: dict[ToolCallID, EventID] = {}
     for event in events:
-        if isinstance(event, ObservationBaseEvent):
-            outcomes.setdefault(event.tool_call_id, []).append(event.id)
+        match event:
+            case ActionEvent():
+                actions[event.id] = event.tool_call_id
+                latest[event.tool_call_id] = event.id
+                continue
+            case AgentErrorEvent():
+                parent = event.parent_id
+                action_id = (
+                    parent
+                    if parent is not None and actions.get(parent) == event.tool_call_id
+                    else latest.get(event.tool_call_id)
+                )
+            case ObservationEvent() | UserRejectObservation():
+                action_id = event.action_id
+            case _:
+                continue
+        key = action_id if action_id is not None else (event.tool_call_id,)
+        outcomes.setdefault(key, []).append(event)
 
     return tuple(
         ObservationDisposition(
-            tool_call_id=tool_call_id,
-            canonical_event_id=event_ids[0],
-            out_of_view_event_ids=tuple(event_ids[1:]),
+            tool_call_id=first.tool_call_id,
+            canonical_event_id=first.id,
+            out_of_view_event_ids=tuple(event.id for event in rest),
         )
-        for tool_call_id, event_ids in outcomes.items()
+        for first, *rest in outcomes.values()
     )

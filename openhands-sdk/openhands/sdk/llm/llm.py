@@ -67,6 +67,10 @@ from openhands.sdk.llm.utils.runtime_metadata import (
     resolve_provider_metadata_sync,
     store_result,
 )
+from openhands.sdk.llm.utils.trajectory_usage import (
+    observe_chat_stream,
+    observe_chat_usage,
+)
 from openhands.sdk.observability.trajectory_capture import (
     record_async_attempt,
     record_async_request,
@@ -2320,7 +2324,12 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             litellm_kwargs = self._build_responses_call_kwargs(
                 input_items, instructions, resp_tools, final_kwargs
             )
-            transport_request("responses", litellm_kwargs, usage_scope=self.usage_id)
+            transport_request(
+                "responses",
+                litellm_kwargs,
+                usage_scope=self.usage_id,
+                requested_model=self.model,
+            )
             ret = litellm_responses(**litellm_kwargs)
 
             if isinstance(ret, ResponsesAPIResponse):
@@ -2501,7 +2510,12 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 final_kwargs,
                 auth_values=auth_values,
             )
-            transport_request("responses", litellm_kwargs, usage_scope=self.usage_id)
+            transport_request(
+                "responses",
+                litellm_kwargs,
+                usage_scope=self.usage_id,
+                requested_model=self.model,
+            )
             ret = await litellm_aresponses(**litellm_kwargs)
 
             if isinstance(ret, ResponsesAPIResponse):
@@ -2815,14 +2829,20 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 enable_streaming=enable_streaming,
                 **{**kwargs, **guarded},
             )
-            transport_request("chat", transport_kwargs, usage_scope=self.usage_id)
-            ret = litellm_completion(**transport_kwargs)
+            transport_request(
+                "chat",
+                transport_kwargs,
+                usage_scope=self.usage_id,
+                requested_model=self.model,
+            )
+            ret = litellm_completion(**observe_chat_usage(transport_kwargs))
             if enable_streaming and on_token is not None:
                 chunks: list[ModelResponseStream] = []
                 stream = cast(Iterable[ModelResponseStream], ret)
                 for chunk in self._capture_fragments(stream):
                     on_token(chunk)
                     chunks.append(chunk)
+                observe_chat_stream(ret)
                 ret = self._combine_chat_stream(chunks, messages)
 
             assert isinstance(ret, ModelResponse), (
@@ -2855,8 +2875,13 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                     auth_values=auth_values,
                     **{**kwargs, **guarded},
                 )
-                transport_request("chat", transport_kwargs, usage_scope=self.usage_id)
-                ret = await litellm_acompletion(**transport_kwargs)
+                transport_request(
+                    "chat",
+                    transport_kwargs,
+                    usage_scope=self.usage_id,
+                    requested_model=self.model,
+                )
+                ret = await litellm_acompletion(**observe_chat_usage(transport_kwargs))
 
                 if enable_streaming and on_token is not None:
                     chunks: list[ModelResponseStream] = []
@@ -2879,6 +2904,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                         for chunk in synced_chunks:
                             await _invoke_token_callback(on_token, chunk)
                             chunks.append(chunk)
+                    observe_chat_stream(ret)
                     ret = self._combine_chat_stream(chunks, messages)
 
                 assert isinstance(ret, ModelResponse), (

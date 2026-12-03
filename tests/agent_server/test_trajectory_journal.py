@@ -74,12 +74,20 @@ def test_conversation_shadow_preserves_legacy_and_model_input(tmp_path, monkeypa
 
     def provider(**kwargs):
         wire.append(kwargs)
-        return ModelResponse(
+        result = ModelResponse(
             id="same-provider-id",
             model="gpt-4o",
             usage=Usage(prompt_tokens=5, completion_tokens=2, total_tokens=7),
             choices=[{"index": 0, "message": {"role": "assistant", "content": "done"}}],
         )
+        if "logger_fn" in kwargs:
+            kwargs["logger_fn"](
+                {
+                    "log_event_type": "post_api_call",
+                    "original_response": result.model_dump(),
+                }
+            )
+        return result
 
     monkeypatch.setattr("openhands.sdk.llm.llm.litellm_completion", provider)
     agent = Agent(llm=LLM(model="gpt-4o", api_key=SecretStr("never-archive-this-key")))
@@ -115,6 +123,117 @@ def test_conversation_shadow_preserves_legacy_and_model_input(tmp_path, monkeypa
     assert list(report.runs.values()) == ["finished"]
     assert set(report.model_responses.values()) == {"unavailable"}
     assert not report.missing_links
+
+
+@pytest.mark.parametrize(
+    ("raw_usage", "expected_tokens"),
+    [
+        (None, None),
+        ({"prompt_tokens": 5}, {"prompt_tokens": 5}),
+        (
+            {
+                "prompt_tokens": 5,
+                "completion_tokens": 0,
+                "prompt_tokens_details": {"cached_tokens": 0},
+            },
+            {"prompt_tokens": 5, "completion_tokens": 0, "cache_read_tokens": 0},
+        ),
+    ],
+)
+def test_chat_usage_retains_only_observed_counters(
+    tmp_path, monkeypatch, raw_usage, expected_tokens
+):
+    journal = Journal(tmp_path / "spool", "conversation")
+    logged = []
+
+    def provider(**kwargs):
+        kwargs["logger_fn"](
+            {
+                "log_event_type": "post_api_call",
+                "original_response": encode(
+                    {"object": "chat.completion", "id": "usage", "usage": raw_usage}
+                ).decode(),
+            }
+        )
+        result = ModelResponse(
+            id="usage",
+            model="response-alias",
+            usage=Usage(**(raw_usage or {})),
+            choices=[{"index": 0, "message": {"role": "assistant", "content": "done"}}],
+        )
+        result._response_headers = {"X-LiteLLM-Response-Cost": "0"}
+        return result
+
+    monkeypatch.setattr("openhands.sdk.llm.llm.litellm_completion", provider)
+    llm = LLM(model="openai/gpt-4o", api_key=SecretStr("local"))
+    with capture_run(ShadowCapture(journal), lambda: None, lambda: "finished"):
+        llm.completion(
+            [Message(role="user", content=[TextContent(text="test")])],
+            logger_fn=logged.append,
+        )
+
+    (usage,) = (
+        row.record.data
+        for row in _records(journal, tmp_path / "archive")
+        if row.record.kind == "attempt_usage"
+    )
+    assert len(logged) == 1
+    assert usage["tokens"] == expected_tokens
+    assert usage["evidence_version"] == 1
+    assert usage["requested_model"] == "openai/gpt-4o"
+    assert usage["served_model"] == "response-alias"
+    assert usage["cost_source"] == "provider_header"
+    assert usage["cost_usd"] == 0
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_chat_usage_does_not_promote_unsupported_adapter_values(
+    tmp_path, monkeypatch, stream
+):
+    journal = Journal(tmp_path / "spool", "conversation")
+
+    def provider(**_kwargs):
+        usage = Usage(prompt_tokens=5, completion_tokens=1, cost=0.25)
+        if not stream:
+            return ModelResponse(
+                id="usage",
+                model="gpt-4o",
+                usage=usage,
+                choices=[
+                    {"index": 0, "message": {"role": "assistant", "content": "done"}}
+                ],
+            )
+        return iter(
+            [
+                ModelResponseStream(
+                    id="usage",
+                    model="gpt-4o",
+                    choices=[StreamingChoices(delta=Delta(content="done"), index=0)],
+                ),
+                ModelResponseStream(
+                    id="usage",
+                    model="gpt-4o",
+                    choices=[],
+                    usage=usage,
+                ),
+            ]
+        )
+
+    monkeypatch.setattr("openhands.sdk.llm.llm.litellm_completion", provider)
+    llm = LLM(model="gpt-4o", api_key=SecretStr("local"), stream=stream)
+    with capture_run(ShadowCapture(journal), lambda: None, lambda: "finished"):
+        llm.completion(
+            [Message(role="user", content=[TextContent(text="test")])],
+            on_token=lambda _: None,
+        )
+    assert llm.metrics.accumulated_cost == 0.25
+    (usage,) = (
+        row.record.data
+        for row in _records(journal, tmp_path / "archive")
+        if row.record.kind == "attempt_usage"
+    )
+    assert usage["tokens"] is None
+    assert usage["cost_usd"] is usage["cost_source"] is None
 
 
 @pytest.mark.parametrize("options", [{}, {"unexpected_provider_option": True}])
