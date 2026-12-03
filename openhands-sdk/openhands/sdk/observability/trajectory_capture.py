@@ -387,6 +387,7 @@ class Attempt:
     request: Request
     id: str
     number: int
+    usage_scope: str = "unknown"
     dispatched: bool = False
     received: bool = False
     stream_index: int = 0
@@ -485,7 +486,9 @@ def capture_attempt() -> Iterator[None]:
         _ATTEMPT.reset(token)
 
 
-def transport_request(adapter: str, kwargs: dict[str, Any]) -> None:
+def transport_request(
+    adapter: str, kwargs: dict[str, Any], *, usage_scope: str
+) -> None:
     attempt = _ATTEMPT.get()
     if attempt is None or active_capture() is not attempt.request.capture:
         return
@@ -504,6 +507,7 @@ def transport_request(adapter: str, kwargs: dict[str, Any]) -> None:
     elif extras is not None:
         unsupported.add("extra_body")
     tools = request.pop("tools", None)
+    attempt.usage_scope = usage_scope
     attempt.dispatched = True
     attempt.request.attempts += 1
     attempt.request.capture.append(
@@ -562,7 +566,6 @@ def transport_response(response: BaseModel) -> None:
 
 def record_usage(
     *,
-    scope: str,
     requested_model: str,
     served_model: str | None,
     tokens: dict[str, int] | None,
@@ -572,6 +575,7 @@ def record_usage(
     attempt = _ATTEMPT.get()
     if attempt is None or not attempt.dispatched:
         return
+    scope = attempt.usage_scope
     attempt.request.capture.append(
         "attempt_usage",
         {

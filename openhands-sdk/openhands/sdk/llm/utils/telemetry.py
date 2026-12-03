@@ -187,7 +187,6 @@ class Telemetry(BaseModel):
 
     # --- Runtime fields (not serialized) ---
     _req_start: float = PrivateAttr(default=0.0)
-    _usage_scope: str = PrivateAttr(default="unknown")
     _req_ctx: dict[str, Any] = PrivateAttr(default_factory=dict)
     _last_latency: float = PrivateAttr(default=0.0)
     _log_completions_callback: Callable[[str, str], None] | None = PrivateAttr(
@@ -342,7 +341,6 @@ class Telemetry(BaseModel):
         usage = normalize_usage(_response_usage(resp))
         if capture is not None:
             record_usage(
-                scope=self._usage_scope,
                 requested_model=self.model_name,
                 served_model=resp.model if isinstance(resp.model, str) else None,
                 tokens=asdict(usage) if usage is not None else None,

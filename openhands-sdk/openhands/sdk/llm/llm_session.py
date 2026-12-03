@@ -45,7 +45,6 @@ class LLMSession:
             output_cost_per_token=llm.output_cost_per_token,
             metrics=Metrics(model_name=llm.model),
         )
-        self._telemetry._usage_scope = llm.usage_id
 
     @classmethod
     def _wrapping(cls, telemetry: Telemetry) -> LLMSession:
@@ -86,7 +85,6 @@ class LLMSession:
         recorded here.
         """
         telemetry = self._telemetry
-        telemetry._usage_scope = llm.usage_id
         telemetry.model_name = llm.model
         telemetry.completion_logging_enabled = llm.log_completions_to_file
         telemetry.log_dir = _log_dir(llm)

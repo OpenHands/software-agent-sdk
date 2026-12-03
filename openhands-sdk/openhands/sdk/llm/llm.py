@@ -2320,7 +2320,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             litellm_kwargs = self._build_responses_call_kwargs(
                 input_items, instructions, resp_tools, final_kwargs
             )
-            transport_request("responses", litellm_kwargs)
+            transport_request("responses", litellm_kwargs, usage_scope=self.usage_id)
             ret = litellm_responses(**litellm_kwargs)
 
             if isinstance(ret, ResponsesAPIResponse):
@@ -2501,7 +2501,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 final_kwargs,
                 auth_values=auth_values,
             )
-            transport_request("responses", litellm_kwargs)
+            transport_request("responses", litellm_kwargs, usage_scope=self.usage_id)
             ret = await litellm_aresponses(**litellm_kwargs)
 
             if isinstance(ret, ResponsesAPIResponse):
@@ -2815,7 +2815,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 enable_streaming=enable_streaming,
                 **{**kwargs, **guarded},
             )
-            transport_request("chat", transport_kwargs)
+            transport_request("chat", transport_kwargs, usage_scope=self.usage_id)
             ret = litellm_completion(**transport_kwargs)
             if enable_streaming and on_token is not None:
                 chunks: list[ModelResponseStream] = []
@@ -2855,7 +2855,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                     auth_values=auth_values,
                     **{**kwargs, **guarded},
                 )
-                transport_request("chat", transport_kwargs)
+                transport_request("chat", transport_kwargs, usage_scope=self.usage_id)
                 ret = await litellm_acompletion(**transport_kwargs)
 
                 if enable_streaming and on_token is not None:
