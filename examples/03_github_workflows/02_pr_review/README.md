@@ -163,7 +163,7 @@ You are a code reviewer for this project. Follow these guidelines:
 
 ### Reference Example
 
-See the [software-agent-sdk's own code-review skill](https://github.com/OpenHands/software-agent-sdk/blob/main/.agents/skills/code-review.md) for a complete example of a custom code review skill.
+See the [software-agent-sdk's own code-review skill](../../../.agents/skills/custom-codereview-guide.md) for a complete example of a custom code review skill.
 
 ## Workflow Configuration
 
