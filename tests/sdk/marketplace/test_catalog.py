@@ -230,6 +230,50 @@ def test_git_entries_install_from_the_registration(
     )
 
 
+def test_load_catalog_fetches_the_registration(tmp_path: Path) -> None:
+    registration = MarketplaceRegistration(
+        name="m", source="github:acme/m", ref="v1", repo_path="ext"
+    )
+    with patch(FETCH, return_value=(tmp_path, SHA)) as fetch:
+        catalog = load_catalog(registration, cache_dir=tmp_path, update=False)
+
+    fetch.assert_called_once_with(
+        source="github:acme/m",
+        cache_dir=tmp_path,
+        ref="v1",
+        update=False,
+        repo_path="ext",
+    )
+    assert catalog.resolved_ref == SHA
+
+
+def test_manifest_metadata_reaches_the_entry(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    _manifest(
+        root,
+        plugins=[
+            {
+                "name": "p",
+                "source": "./plugins/p",
+                "description": "Does p",
+                "version": "1.2.0",
+                "category": "dev",
+                "keywords": ["git", "dev"],
+                "tags": ["git", "review"],
+            }
+        ],
+    )
+
+    (entry,) = _local(root).entries
+
+    assert (entry.title, entry.description, entry.version, entry.tags) == (
+        "p",
+        "Does p",
+        "1.2.0",
+        ["dev", "git", "review"],
+    )
+
+
 # -- kinds read by a CatalogKindReader ----------------------------------------
 
 
@@ -439,10 +483,14 @@ def test_files_are_read_in_name_order_whatever_the_filesystem_lists(
     root = tmp_path / "repo"
     _write(root / "notes" / "a.json", {"id": "x", "version": "1"})
     _write(root / "notes" / "b.json", [{"id": "x", "version": "2"}, {"id": "b"}])
-    glob = Path.glob
-    monkeypatch.setattr(
-        Path, "glob", lambda self, pattern: reversed(list(glob(self, pattern)))
-    )
+    walk = os.walk
+
+    def reversed_walk(top):
+        for folder, folders, names in walk(top):
+            folders.reverse()
+            yield folder, folders, names[::-1]
+
+    monkeypatch.setattr(os, "walk", reversed_walk)
 
     catalog = _local(root)
 
