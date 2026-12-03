@@ -61,9 +61,7 @@ def run_command(sandbox, *command: str) -> str:
 
 def main() -> None:
     llm_key = os.getenv("LLM_API_KEY")
-    model = (
-        os.environ["LLM_MODEL"] if llm_key else "openai/reflection/beam-1.0-501b-a23b"
-    )
+    model = os.environ["LLM_MODEL"] if llm_key else "openai/gpt-6.1-sol"
     api_base = os.getenv("FLOO_API_URL", "https://api.getfloo.com").rstrip("/")
     image = floo.Image.from_registry(os.environ["OPENHANDS_SERVER_IMAGE"])
     session_key = secrets.token_hex(32)
@@ -132,6 +130,8 @@ def main() -> None:
                 model=model,
                 api_key=SecretStr(llm_key) if llm_key else None,
                 base_url=None if llm_key else f"{api_base}/v1",
+                api_mode="auto" if llm_key else "responses",
+                litellm_extra_body={} if llm_key else {"model": model, "store": False},
             )
             conversation = Conversation(
                 agent=get_default_agent(llm=llm, cli_mode=True),
