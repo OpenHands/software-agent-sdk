@@ -5,7 +5,7 @@ from typing import Any
 
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
-from litellm.types.utils import ModelResponse, ModelResponseStream, Usage
+from litellm.types.utils import ModelResponse, ModelResponseStream
 
 from openhands.sdk.observability.trajectory_capture import (
     UsageObservation,
@@ -134,10 +134,12 @@ def observe_chat_stream(stream: object) -> None:
     cost = None
     # LiteLLM appends synthesized usage to the yielded stream, outside chunks.
     for chunk in stream.chunks:
-        if isinstance(chunk, ModelResponseStream) and isinstance(chunk.usage, Usage):
-            body = chunk.usage.model_dump(exclude_unset=True)
-            tokens.update(_fields(body, responses=False, primary_zero=False))
-            if (amount := _body_cost(body)) is not None:
+        if not isinstance(chunk, ModelResponseStream):
+            continue
+        usage = chunk.model_dump(include={"usage"}, exclude_unset=True).get("usage")
+        if isinstance(usage, Mapping):
+            tokens.update(_fields(usage, responses=False, primary_zero=False))
+            if (amount := _body_cost(usage)) is not None:
                 cost = amount
     attempt.usage_observation = UsageObservation(None, tokens, cost)
 
