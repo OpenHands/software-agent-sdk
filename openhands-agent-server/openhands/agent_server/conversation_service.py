@@ -71,6 +71,7 @@ from openhands.agent_server.persistence import (
     ServerStores,
     run_store,
 )
+from openhands.agent_server.preview_services import PreviewServiceManager
 from openhands.agent_server.project_service import ProjectService
 from openhands.agent_server.project_wake import project_sender_line
 from openhands.agent_server.pub_sub import Subscriber
@@ -619,6 +620,9 @@ class ConversationService:
     )
     acp_skill_sourcing: ACPSkillSourcing = "native"
     enable_browser: bool = True
+    preview_services: PreviewServiceManager = field(
+        default_factory=PreviewServiceManager
+    )
     _event_services: dict[UUID, EventService] | None = field(default=None, init=False)
     _conversation_records: dict[UUID, _ConversationRecord] = field(
         default_factory=dict, init=False
@@ -2051,6 +2055,7 @@ class ConversationService:
                     self._broken_metadata.pop(conversation_id, None)
                     self._conversation_records.pop(conversation_id, None)
                     self._credential_bindings.pop(conversation_id, None)
+                    await self.preview_services.stop_conversation(conversation_id)
                     return True
                 if event_service is None and record is None:
                     return False
@@ -2097,6 +2102,7 @@ class ConversationService:
             # left dangling, like forked_from_conversation_id on source delete.
             self._conversation_records.pop(conversation_id, None)
             self._credential_bindings.pop(conversation_id, None)
+            await self.preview_services.stop_conversation(conversation_id)
 
             # Safely remove only the conversation directory (workspace is preserved).
             # This operation may fail due to permission issues, but we don't want that
@@ -2631,6 +2637,7 @@ class ConversationService:
 
     async def __aexit__(self, exc_type, exc_value, traceback):
         await self.projects.close()
+        await self.preview_services.close()
         if self._eviction_task is not None:
             self._eviction_task.cancel()
             with suppress(asyncio.CancelledError):
@@ -2763,6 +2770,7 @@ class ConversationService:
             initial_max_budget_per_run=max_budget_per_run,
             cipher=self._cipher_for(stored.id),
             mcp_tool_provider=self.mcp_tool_provider,
+            preview_services=self.preview_services,
             credential_bindings=credential_bindings,
             owner_instance_id=self.owner_instance_id,
             lease_ttl_seconds=self.lease_ttl_seconds,

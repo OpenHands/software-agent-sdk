@@ -84,6 +84,7 @@ from openhands.agent_server.persistence import (
     run_store,
 )
 from openhands.agent_server.plugins_router import plugins_router
+from openhands.agent_server.preview_services_router import preview_services_router
 from openhands.agent_server.profiles_router import profiles_router
 from openhands.agent_server.projects_router import projects_router
 from openhands.agent_server.provider_connections_router import (
@@ -667,6 +668,7 @@ def _add_api_routes(app: FastAPI) -> None:
     api_router.include_router(conversation_catalog_router)
     conversation_registry.add_execution_routes(api_router)
     api_router.include_router(conversation_router)
+    api_router.include_router(preview_services_router)
     api_router.include_router(credential_binding_router)
     api_router.include_router(tool_router)
     api_router.include_router(bash_router)

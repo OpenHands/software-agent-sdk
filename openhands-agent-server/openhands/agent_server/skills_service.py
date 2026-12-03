@@ -64,7 +64,13 @@ logger = get_logger(__name__)
 # Content template for sandbox work hosts skill
 WORK_HOSTS_SKILL_CONTENT = (
     "The user has access to the following hosts for accessing "
-    "a web application, each of which has a corresponding port:\n{hosts}"
+    "a web application, each of which has a corresponding port:\n{hosts}\n\n"
+    "Do not start a long-running server with nohup or &. Declare it in "
+    "`.openhands/services.json` in the working directory, for example "
+    '`{{"services": [{{"name": "app", "command": "python3 -m http.server $PORT"}}]}}`'
+    ". OpenHands runs each command in the foreground with its port in $PORT, "
+    "restarts it when it exits, and writes its output to "
+    "`.openhands/services/<name>.log`, whose first line shows the port."
 )
 
 # Prefix for sandbox URLs that should be exposed as work_hosts skill.

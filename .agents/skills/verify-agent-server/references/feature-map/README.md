@@ -10,7 +10,7 @@ recipe.
 
 Maintenance baseline: main@f57204b8af4e881de493d813cb6a389ab9609e57 (2026-11-30). The next maintenance pass starts from this commit, a pass proposes the next baseline in its PR, and merging that PR accepts it.
 
-The map has **1122 sub-features**.
+The map has **1128 sub-features**.
 
 ## Baseline preconditions
 
@@ -104,6 +104,7 @@ them honest: [../maintenance.md](../maintenance.md).
 | F38 | [Conversation mentions](F38-conversation-mentions.md) | the `conversation_mentions` feature flag, the agent's read-only `find_conversations` and `read_conversation` tools, mention links `[Title](conversation:<id>)` in its answers | behavior only: agent tools (the flag's routes are F18's) | llm | 5 |
 | F39 | [Message edits](F39-message-edits.md) | the `message_edits` feature flag, the agent's `edit_message` tool (`str_replace` on its own earlier messages), the `MessageEditEvent` clients show in place, what the model sees, reactions on an edited message | behavior only: `edit_message` tool, `MessageEditEvent` (the flag's routes are F18's) | llm | 5 |
 | F40 | [Decision cards (ask_user)](F40-ask-user.md) | the `ask_user` feature flag (stored and runtime env), the agent's question (`ask_user` ActionEvent and AskUserObservation), answering on the card over REST and the TypeScript client, refusals, answering in the chat, Stop hooks and `/goal` waiting on a pending question, a question on an abandoned branch stopping `/goal` | `POST /api/conversations/{id}/ask_user/answer` (the flag's routes are F18's) | llm | 10 |
+| F41 | [Preview services](F41-preview-services.md) | long-running servers declared in `.openhands/services.json`: listing without side effects, starting and serving on `$PORT`, the log and its port line, invalid files, crash backoff and giving up, 404s, stopping on delete | `GET /api/conversations/{id}/services`, `POST /api/conversations/{id}/services/start` | baseline | 6 |
 
 ## Not mapped
 
