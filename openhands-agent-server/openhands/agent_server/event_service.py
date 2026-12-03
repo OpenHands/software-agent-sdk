@@ -36,6 +36,7 @@ from openhands.agent_server.models import (
     EventSortOrder,
     StoredConversation,
 )
+from openhands.agent_server.preview_services import PreviewServiceManager
 from openhands.agent_server.pub_sub import PubSub, Subscriber
 from openhands.agent_server.server_details_router import update_last_execution_time
 from openhands.sdk import LLM, AgentBase, Event, Message, TextContent, get_logger
@@ -287,6 +288,7 @@ class EventService:
     initial_max_budget_per_run: float | None = field(default=None, kw_only=True)
     cipher: Cipher | None = None
     mcp_tool_provider: MCPToolProvider | None = None
+    preview_services: PreviewServiceManager | None = field(default=None, kw_only=True)
     credential_bindings: dict[str, VersionedCredentialBinding] = field(
         default_factory=dict
     )
@@ -1961,6 +1963,12 @@ class EventService:
             # Finally, release even if the task is cancelled before its
             # coroutine enters its own try/finally.
             self._run_task.add_done_callback(settle)
+            if self.preview_services is not None:
+                self.preview_services.watch_run(
+                    self.stored.id,
+                    Path(self.stored.workspace.working_dir),
+                    self._run_task,
+                )
 
     # ``timeout`` bounds only the wait for the run task, not the status read
     # after it, which a caller-side ``asyncio.timeout`` would also cut off.

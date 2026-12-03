@@ -125,6 +125,16 @@ class TestCreateSandboxSkill:
         assert skill.trigger is None
         assert skill.source is None
 
+    def test_create_sandbox_skill_tells_agent_to_declare_services(self):
+        skill = create_sandbox_skill(
+            [ExposedUrlData(name="WORKER_1", url="http://w1", port=12000)]
+        )
+
+        assert skill is not None
+        assert ".openhands/services.json" in skill.content
+        assert '{"services": [{"name": "app"' in skill.content
+        assert "$PORT" in skill.content
+
     def test_create_sandbox_skill_no_worker_urls(self):
         """Test that non-WORKER_ URLs are filtered out."""
         exposed_urls = [

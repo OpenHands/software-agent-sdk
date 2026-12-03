@@ -8,6 +8,7 @@ import asyncio
 import io
 import json
 import os
+import shlex
 import sys
 import tempfile
 import textwrap
@@ -613,6 +614,58 @@ def test_add_mcp_server_that_fails_to_start_is_invalid(server_env):
     assert response.json()["detail"].startswith("Could not start MCP server qa-dies: ")
     info.raise_for_status()
     assert "qa-dies" not in (info.json()["agent"].get("mcp_config") or {})
+
+
+def test_preview_service_runs_until_its_conversation_is_deleted(
+    server_env, tmp_path: Path
+):
+    workspace = tmp_path / "preview"
+    (workspace / ".openhands").mkdir(parents=True)
+    (workspace / "index.html").write_text("preview ok")
+    (workspace / ".openhands" / "services.json").write_text(
+        json.dumps(
+            {
+                "services": [
+                    {
+                        "name": "web",
+                        "command": f"{shlex.quote(sys.executable)} -m "
+                        "http.server $PORT --bind 127.0.0.1",
+                    }
+                ]
+            }
+        )
+    )
+    agent = Agent(llm=LLM(model="gpt-4o-mini", api_key=SecretStr("test")), tools=[])
+    with httpx.Client(base_url=server_env["host"], timeout=10.0) as client:
+        start = client.post(
+            "/api/conversations",
+            json={
+                "agent": agent.model_dump(
+                    mode="json", context={"expose_secrets": True}
+                ),
+                "workspace": {"working_dir": str(workspace)},
+            },
+        )
+        start.raise_for_status()
+        services_url = f"/api/conversations/{start.json()['id']}/services"
+        assert client.get(services_url).json()["services"][0]["status"] == "stopped"
+
+        assert client.post(f"{services_url}/start").status_code == 200
+        deadline = time.monotonic() + 15
+        while (web := client.get(services_url).json()["services"][0])[
+            "status"
+        ] != "running":
+            assert time.monotonic() < deadline, web
+            time.sleep(0.1)
+        page = httpx.get(f"http://127.0.0.1:{web['port']}/index.html")
+
+        assert client.delete(f"/api/conversations/{start.json()['id']}").is_success
+        with pytest.raises(httpx.ConnectError):
+            httpx.get(f"http://127.0.0.1:{web['port']}/index.html")
+
+    assert page.text == "preview ok"
+    log = (workspace / ".openhands" / "services" / "web.log").read_text()
+    assert f"on port {web['port']}" in log.splitlines()[0]
 
 
 def _assert_closed_by_server(websocket) -> int:
