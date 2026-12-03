@@ -395,6 +395,7 @@ async def session_socket(
     ] = None,
     config: Config = Depends(get_config),
     conv_service: ConversationService = Depends(get_conversation_service),
+    input_receipts: Annotated[bool, Query()] = False,
 ):
     """Session socket: durable events in an envelope, on one ordered channel."""
     if not await _accept_authenticated_websocket(websocket, session_api_key, config):
@@ -478,7 +479,7 @@ async def session_socket(
         if not writer.send(SyncFrame(from_seq=after_seq, through_seq=through_seq)):
             return
         if (
-            websocket.query_params.get("input_receipts") == "true"
+            input_receipts
             and event_service.trajectory_ingress_enabled
             and not writer.send(InputReceiptsFrame())
         ):

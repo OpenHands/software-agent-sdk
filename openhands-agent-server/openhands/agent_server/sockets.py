@@ -244,6 +244,7 @@ async def events_socket(
     ] = False,
     config: Config = Depends(get_config),
     conv_service: ConversationService = Depends(get_conversation_service),
+    input_receipts: Annotated[bool, Query()] = False,
 ):
     """WebSocket endpoint for conversation events.
 
@@ -263,6 +264,7 @@ async def events_socket(
         resend_all: DEPRECATED. Use resend_mode='all' instead. Kept for
             backward compatibility - if True and resend_mode is None, behaves
             as resend_mode='all'.
+        input_receipts: Request the trajectory input receipt capability frame.
     """
     if not await _accept_authenticated_websocket(websocket, session_api_key, config):
         return
@@ -281,10 +283,7 @@ async def events_socket(
         await websocket.close(code=4004, reason="Conversation not found")
         return
 
-    if (
-        websocket.query_params.get("input_receipts") == "true"
-        and event_service.trajectory_ingress_enabled
-    ):
+    if input_receipts and event_service.trajectory_ingress_enabled:
         await websocket.send_json(InputReceiptsFrame().model_dump(mode="json"))
 
     subscriber = _WebSocketSubscriber(
