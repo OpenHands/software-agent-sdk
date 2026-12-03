@@ -15,7 +15,6 @@ from fastapi import (
     HTTPException,
     Query,
     Request,
-    Response,
     status,
 )
 from starlette.responses import JSONResponse
@@ -271,6 +270,7 @@ async def batch_get_conversation_events_via_post(
 
 @event_write_router.post(
     "",
+    response_model=Success,
     responses=error_responses(
         {
             Conflict: "Gateway run in progress; message not saved",
@@ -281,12 +281,11 @@ async def batch_get_conversation_events_via_post(
 async def send_message(
     conversation_id: UUID,
     request: SendMessageRequest,
-    response: Response,
     event_service: EventService = Depends(get_event_service),
     context: ServerContext = Depends(get_server_context),
     *,
     http_request: Request,
-) -> Success:
+) -> Success | JSONResponse:
     """Send a message to a conversation.
 
     A 409 response means a gateway run is active and the message was not saved.
@@ -331,13 +330,18 @@ async def send_message(
         _refuse_during_gateway_run(event_service)
         forwarded = http_request.headers.get("X-OpenHands-Trajectory-Ingress")
         forwarded_ref = ingress_reference(forwarded)
-        if forwarded is not None and (
-            forwarded_ref is None or not event_service.trajectory_ingress_enabled
-        ):
+        ingress_enabled = (
+            isinstance(event_service, EventService)
+            and event_service.trajectory_ingress_enabled is True
+        )
+        if forwarded is not None and (forwarded_ref is None or not ingress_enabled):
             raise HTTPException(
                 status.HTTP_412_PRECONDITION_FAILED,
                 "Conversation trajectory ingress is unavailable",
             )
+        if not ingress_enabled:
+            await event_service.send_message(message, request.run, sender=sender)
+            return Success()
         with use_ingress(forwarded_ref):
             event_id = await event_service.send_message(
                 message,
@@ -349,7 +353,10 @@ async def send_message(
                 ),
             )
         if event_id is not None:
-            response.headers["X-OpenHands-Trajectory-Event-ID"] = event_id
+            return JSONResponse(
+                Success().model_dump(mode="json"),
+                headers={"X-OpenHands-Trajectory-Event-ID": event_id},
+            )
     return Success()
 
 
