@@ -371,7 +371,7 @@ def _admission_scope(
             scope.gaps.append(f"untyped_ingress:{ref}")
             continue
         if (
-            ingress_kind == "input"
+            ingress_kind in {"input", "launch"}
             and accepted.run_requested
             and "completed" not in phases
         ):
@@ -615,5 +615,13 @@ def select(
         return None, "missing_verified_evidence"
     for item in verified:
         if all(other.evidence.items() <= item.evidence.items() for other in compatible):
-            return item, "verified"
+            exact = (
+                admission.expected_through is not None
+                and item.through == admission.expected_through
+                and _identities(item.runs) == scope.runs
+                and _input_index(item.inputs) == expected_inputs
+                and (not scope.runs or admission.externally_enumerated)
+                and (not admission.expected_inputs or ingress_receipts is not None)
+            )
+            return item, "verified" if exact else "recoverable_prefix"
     return None, "conflicting_or_incomparable_evidence"
