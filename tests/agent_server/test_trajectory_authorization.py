@@ -18,6 +18,9 @@ from openhands.agent_server.persistence.trajectory_archive import (
     read_segments,
     seal_journal,
 )
+from openhands.agent_server.persistence.trajectory_provider_census import (
+    ProviderRequestObservation,
+)
 from openhands.agent_server.persistence.trajectory_validation import (
     INGRESS_RECEIPTS,
     Admission,
@@ -45,6 +48,16 @@ from openhands.sdk.observability.trajectory_journal import (
     digest,
     encode,
 )
+
+
+def _final_hop_observation(conversation_id, requests=()):
+    return ProviderRequestObservation(
+        conversation_id=conversation_id,
+        boundary="provider_final_hop",
+        source_sha256=digest(
+            encode({"conversation_id": conversation_id, "requests": requests})
+        ),
+    )
 
 
 @pytest.fixture
@@ -92,6 +105,7 @@ def enrolled_archive(tmp_path):
             "expected_through": 4,
             "expected_inputs": expected_inputs,
             "expected_provider_requests": [],
+            "provider_request_observation": _final_hop_observation(str(conversation)),
         }
     )
     store = DirectoryStore(tmp_path / "archive")
@@ -210,7 +224,13 @@ def test_provider_inventory_accepts_only_causally_possible_wire_reordering(
     through = read_seal(store, ref).through
     census = [wire["turn"], wire["title"]]
     admission = read_witness(witness, "evaluation", {ticket.run_id}).model_copy(
-        update={"expected_through": through, "expected_provider_requests": census}
+        update={
+            "expected_through": through,
+            "expected_provider_requests": census,
+            "provider_request_observation": _final_hop_observation(
+                "conversation", census
+            ),
+        }
     )
     report = compare_verified_archive(store, ref, admission.model_dump_json().encode())
     assert report["shadow"]["provider_requests"] == [wire["title"], wire["turn"]]
@@ -290,9 +310,12 @@ def test_comparison_binds_accepted_ingress_and_decoded_archive(
     main()
     comparison = json.loads(capsys.readouterr().out)
     assert comparison["shadow_eligible"], comparison
+    observation = admission.provider_request_observation
+    assert observation is not None
     assert comparison["delivery_authorization"] == {
         "schema_version": 2,
         "provider_requests_verified": True,
+        "provider_final_hop_source_sha256": observation.source_sha256,
         "conversation_id": admission.conversation_id,
         "seal_ref": ref.model_dump(),
         "through": 4,
@@ -572,6 +595,9 @@ def test_comparison_rejects_missing_or_reordered_provider_requests(
             update={
                 "expected_through": seal.through,
                 "expected_provider_requests": census,
+                "provider_request_observation": _final_hop_observation(
+                    admission.conversation_id, census
+                ),
             }
         )
         .model_dump_json()
@@ -599,7 +625,16 @@ def test_comparison_rejects_missing_or_reordered_provider_requests(
 
 
 @pytest.mark.parametrize(
-    "invalid", ["malformed", "witness", "omitted_census", "null_census"]
+    "invalid",
+    [
+        "malformed",
+        "witness",
+        "omitted_census",
+        "null_census",
+        "gateway_census",
+        "untyped_census",
+        "foreign_census",
+    ],
 )
 def test_compare_cli_fails_closed(
     tmp_path, monkeypatch, capsys, enrolled_archive, invalid
@@ -617,6 +652,12 @@ def test_compare_cli_fails_closed(
         del inventory["expected_provider_requests"]
     elif invalid == "null_census":
         inventory["expected_provider_requests"] = None
+    elif invalid == "gateway_census":
+        inventory["provider_request_observation"]["boundary"] = "gateway_ingress"
+    elif invalid == "untyped_census":
+        del inventory["provider_request_observation"]
+    elif invalid == "foreign_census":
+        inventory["provider_request_observation"]["conversation_id"] = "other"
     inventory_file.write_bytes(
         b"not JSON" if invalid == "malformed" else encode(inventory)
     )
@@ -645,9 +686,17 @@ def test_compare_cli_fails_closed(
         report = json.loads(output.out)
         if invalid == "witness":
             assert report["shadow_gaps"] == ["missing_capture_witness_v2"]
-        else:
+        elif invalid in {"omitted_census", "null_census"}:
             assert report["shadow_gaps"] == ["missing_provider_request_inventory"]
             assert report["provider_requests_verified"] is None
+        else:
+            gap = (
+                "provider_request_observation_conversation_mismatch"
+                if invalid == "foreign_census"
+                else "provider_request_boundary_unverified"
+            )
+            assert report["shadow_gaps"] == [gap]
+            assert report["provider_requests_verified"] is False
         assert report["shadow_eligible"] is False
         assert report["delivery_authorization"] is None
 
@@ -804,6 +853,7 @@ def test_witness_only_admission_needs_independent_disposition(enrolled_archive):
             "expected_through": admission.expected_through,
             "expected_inputs": admission.expected_inputs,
             "expected_provider_requests": admission.expected_provider_requests,
+            "provider_request_observation": admission.provider_request_observation,
         }
     )
     assert ticket.run_id in admission.run_ids
@@ -1006,6 +1056,7 @@ def test_coverage_separates_worker_completion_from_native_outcome(tmp_path, outc
         external_run_ids={"run"},
         expected_through=observed.through,
         expected_provider_requests=[],
+        provider_request_observation=_final_hop_observation("conversation"),
         evidence=observed.evidence,
         witness=WitnessFacts(
             version=2, native_events=observed.native_events, provider_attempts={}
@@ -1063,11 +1114,22 @@ def test_archived_witness_preserves_independent_inventory(
     seal_file = tmp_path / "witness-seal.json"
     runs_file = tmp_path / "external-runs.json"
     inputs_file = tmp_path / "expected-inputs.json"
-    requests_file = tmp_path / "expected-provider-requests.json"
+    requests_file = tmp_path / "final-hop-requests.json"
     seal_file.write_text(ref.model_dump_json())
     runs_file.write_text(json.dumps(sorted(expected.external_run_ids or ())))
     inputs_file.write_text(json.dumps(expected.expected_inputs))
-    requests_file.write_text(json.dumps(expected.expected_provider_requests))
+    requests_file.write_text(
+        json.dumps({"conversation_id": expected.conversation_id, "requests": []})
+    )
+    expected = expected.model_copy(
+        update={
+            "provider_request_observation": ProviderRequestObservation(
+                conversation_id=expected.conversation_id,
+                boundary="provider_final_hop",
+                source_sha256=digest(requests_file.read_bytes()),
+            ),
+        }
+    )
     monkeypatch.setattr(
         sys,
         "argv",
@@ -1082,7 +1144,7 @@ def test_archived_witness_preserves_independent_inventory(
             str(runs_file),
             "--expected-inputs",
             str(inputs_file),
-            "--expected-provider-requests",
+            "--provider-final-hop-requests",
             str(requests_file),
             "--expected-through",
             str(expected.expected_through),
@@ -1263,6 +1325,7 @@ def test_committed_event_authorization(tmp_path, case, gap, worker_timing):
         external_run_ids={"run"},
         expected_through=observed.through,
         expected_provider_requests=[],
+        provider_request_observation=_final_hop_observation("conversation"),
         evidence={**observed.evidence, witnessed[0]: witnessed[1]},
         witness=WitnessFacts(
             version=2, native_events=observed.native_events, provider_attempts={}
@@ -1443,6 +1506,7 @@ def test_authorizes_only_complete_witnessed_interrupted_workers(tmp_path, case, 
         external_run_ids={run_id},
         expected_through=observed.through,
         expected_provider_requests=[],
+        provider_request_observation=_final_hop_observation("conversation"),
         evidence=evidence,
         witness=WitnessFacts(
             version=2, native_events=observed.native_events, provider_attempts={}

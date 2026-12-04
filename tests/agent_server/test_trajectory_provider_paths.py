@@ -21,6 +21,9 @@ from openhands.agent_server.persistence.trajectory_archive import (
     read_segments,
     seal_journal,
 )
+from openhands.agent_server.persistence.trajectory_provider_census import (
+    read_final_hop_inventory,
+)
 from openhands.agent_server.persistence.trajectory_validation import (
     compare_verified_archive,
     read_witness,
@@ -444,6 +447,16 @@ def test_responses_provider_census_verifies_instructions(
         archived_request.get("tools"),
     ]
     admission = read_witness(witness, "evaluation", {ticket.run_id})
+    recording = tmp_path / "final-hop.json"
+    recording.write_text(
+        json.dumps(
+            {
+                "conversation_id": admission.conversation_id,
+                "requests": [{"path": path, "body": wire_request}],
+            }
+        )
+    )
+    observed = read_final_hop_inventory(recording)
 
     def compare_fields(fields):
         wire_bytes = json.dumps(
@@ -453,6 +466,7 @@ def test_responses_provider_census_verifies_instructions(
             update={
                 "expected_through": seal.through,
                 "expected_provider_requests": [sha256(wire_bytes).hexdigest()],
+                "provider_request_observation": observed.observation,
             }
         )
         return compare_verified_archive(store, ref, manifest.model_dump_json().encode())
@@ -468,6 +482,13 @@ def test_responses_provider_census_verifies_instructions(
         if observed_instructions is None
         else [*base, {"instructions": observed_instructions}]
     )
+    assert observed.fingerprints == [
+        sha256(
+            json.dumps(
+                fields, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+            ).encode()
+        ).hexdigest()
+    ]
     report = compare_fields(fields)
     assert report["provider_requests_verified"] is (wire_override is None)
     assert report["shadow_eligible"] is (wire_override is None)
