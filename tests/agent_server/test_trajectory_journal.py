@@ -55,11 +55,12 @@ from openhands.sdk.llm import LLM, Message, MessageToolCall, TextContent
 from openhands.sdk.observability.trajectory_capture import (
     ShadowCapture,
     ShadowCheckpointError,
+    capture_operation,
     capture_run,
     use_admission,
     use_ingress,
 )
-from openhands.sdk.observability.trajectory_journal import Journal, encode
+from openhands.sdk.observability.trajectory_journal import Journal, JournalEntry, encode
 from openhands.sdk.tool.builtins.think import ThinkObservation, ThinkTool
 
 
@@ -262,6 +263,126 @@ def _checkpoint_capture(root, persistent, monkeypatch):
     )
     assert capture is not None
     return capture
+
+
+@pytest.mark.parametrize("detached", [False, True])
+def test_capture_replays_only_committed_immutable_records(
+    tmp_path, monkeypatch, detached
+):
+    journal = Journal(tmp_path / "shadow", "conversation")
+    witness = Journal(tmp_path / "witness", "conversation")
+    capture = ShadowCapture(journal, witness)
+    writing = threading.Event()
+    release = threading.Event()
+    original = journal._insert_batch
+
+    def pause_shadow(db, entries):
+        assert db.execute("PRAGMA synchronous").fetchone()[0] == 2
+        result = original(db, entries)
+        if any(entry.kind == "stream_fragment" for entry in entries):
+            writing.set()
+            assert release.wait(5)
+        return result
+
+    monkeypatch.setattr(journal, "_insert_batch", pause_shadow)
+    if detached:
+        scope = capture_operation("test", "detached stream", capture=capture)
+        start, end = "operation_start", "operation_end"
+    else:
+        scope = capture_run(capture, lambda: None, lambda: "finished")
+        start, end = "run_start", "run_end"
+    try:
+        with scope:
+            chunk = {"delta": ["first"]}
+            capture.append(
+                "stream_fragment", {"attempt_id": "id", "index": 0}, payloads=(chunk,)
+            )
+            chunk["delta"].append("mutated")
+            try:
+                assert writing.wait(5)
+                with journal.read() as (head, rows):
+                    assert head == 1
+                    assert [record.kind for record, _ in rows] == [start]
+                with witness.read() as (head, rows):
+                    assert head == 3
+                    assert list(rows)[-1][0].data["key"] == "stream_fragment:id:0"
+            finally:
+                release.set()
+        with journal.read() as (head, rows):
+            records = list(rows)
+            assert head == 3
+            assert [record.kind for record, _ in records] == [
+                start,
+                "stream_fragment",
+                end,
+            ]
+            assert list(records[1][1].values()) == [{"delta": ["first"]}]
+    finally:
+        capture.close()
+
+
+def test_writer_rejects_replaced_spool_with_connection_open(tmp_path):
+    journal = Journal(tmp_path / "spool", "conversation")
+    replacement = Journal(tmp_path / "replacement", "conversation")
+    replacement.append("replacement", {})
+    with journal.batch_writer() as write:
+        assert write([JournalEntry.prepare("original", {})]) == [1]
+        with pytest.raises(Timeout), Journal.writer_lock(journal.path):
+            pytest.fail("A replacement acquired the active writer's lock")
+        replacement.path.replace(journal.path)
+        with pytest.raises(ValueError, match="file was replaced"):
+            write([JournalEntry.prepare("unexpected", {})])
+        with pytest.raises(ValueError, match="file was replaced"), journal.read():
+            pytest.fail("A reader opened a replacement under the old identity")
+
+
+def test_checkpoint_flushes_queued_capture_records(tmp_path, monkeypatch):
+    directory = tmp_path / "persistence"
+    directory.mkdir()
+    capture = _checkpoint_capture(tmp_path / "capture", directory, monkeypatch)
+    try:
+        with capture_run(capture, lambda: None, lambda: "finished"):
+            capture.append("capture_gap", {"gap_id": "pending"})
+            capture.checkpoint(None, require_durable=True)
+            with ZipFile(directory / _CHECKPOINT_FILE) as archive:
+                manifest = json.loads(archive.read("watermarks.json"))
+            assert manifest["shadow"] == 2
+            assert manifest["witness"] == 3
+            assert not manifest["final"]
+    finally:
+        capture.close()
+
+
+def test_failed_batch_never_advances_checkpoint(tmp_path, monkeypatch):
+    directory = tmp_path / "persistence"
+    directory.mkdir()
+    capture = _checkpoint_capture(tmp_path / "capture", directory, monkeypatch)
+    journal, witness = capture.journal, capture.witness
+    assert journal is not None and witness is not None
+    insert = journal._insert_batch
+
+    def fail_before_commit(db, entries):
+        sequences = insert(db, entries)
+        if any(entry.kind == "stream_fragment" for entry in entries):
+            raise OSError("synthetic commit failure")
+        return sequences
+
+    monkeypatch.setattr(journal, "_insert_batch", fail_before_commit)
+    try:
+        with capture_run(capture, lambda: None, lambda: "finished"):
+            capture.append(
+                "stream_fragment", {"attempt_id": "id", "index": 0}, payloads=("token",)
+            )
+            with pytest.raises(ShadowCheckpointError, match="failed stream"):
+                capture.checkpoint(None, require_durable=True)
+            assert not (directory / _CHECKPOINT_FILE).exists()
+            with journal.read() as (head, rows):
+                assert head == 1
+                assert [record.kind for record, _ in rows] == ["run_start"]
+            with witness.read() as (head, _):
+                assert head == 3
+    finally:
+        capture.close()
 
 
 def test_checkpoint_advances_stale_spools_and_fences_overlapping_writers(
@@ -902,10 +1023,10 @@ def test_witness_reports_admission_and_survives_shadow_failure(tmp_path, monkeyp
     ticket = capture.admit()
     assert abandoned is not None and ticket is not None
 
-    def failed_write(kind, data, **kwargs):
+    def failed_write(db, entries):
         raise OSError("shadow disk unavailable")
 
-    monkeypatch.setattr(journal, "append", failed_write)
+    monkeypatch.setattr(journal, "_insert_batch", failed_write)
     with use_admission(ticket), capture_run(capture, lambda: None, lambda: "finished"):
         pass
 

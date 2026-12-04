@@ -28,6 +28,14 @@ uses Enterprise's configured GCS or S3-compatible event store. Set both spool
 paths to private POSIX directories on the sandbox's local disk, such as
 directories under `/tmp`. SQLite WAL needs a local filesystem.
 
+The capture writer reuses SQLite connections and commits journal and witness batches
+with `synchronous=FULL`. During a run it groups up to 32 records per transaction
+and starts a partial batch after 50 ms. The queue applies backpressure at 128
+records or 16 MiB, and can accept one oversized record at a time. Admission, run
+boundaries, tool results, checkpoints, and shutdown flush the pending prefix.
+Upload and replay read committed records. A hard process kill can lose pending
+records, leaving the durable run start without a matching end.
+
 Agent Server wakes the publisher when a journal or witness write commits.
 An accepted message checkpoints the spools into the persistent conversation
 directory, including when execution is deferred. Shutdown checkpoints before

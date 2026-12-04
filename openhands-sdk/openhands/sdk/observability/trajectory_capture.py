@@ -23,12 +23,18 @@ from openhands.sdk.logger import get_logger
 from openhands.sdk.observability.trajectory_enrollment import enrolled_ids
 from openhands.sdk.observability.trajectory_journal import (
     Journal,
+    JournalEntry,
     Origin,
     boundary_evidence,
     checkpoint_extends,
     digest,
     encode,
     restore_checkpoint,
+)
+from openhands.sdk.observability.trajectory_writer import (
+    CaptureWrite,
+    JournalSessions,
+    TrajectoryWriter,
 )
 
 
@@ -208,6 +214,7 @@ class ShadowCapture:
         self._closed = False
         self._incomplete = False
         self._final_checkpointed = False
+        self._writer = TrajectoryWriter(self._persist_writes)
         self.on_write: Callable[[], None] | None = None
         self.last_run: tuple[str, str] | None = None
         self._sink: ShadowCapture = self
@@ -309,6 +316,8 @@ class ShadowCapture:
                     raise ShadowCheckpointError("Trajectory capture is closed")
                 if fence:
                     self._fence()
+                else:
+                    self.flush()
                 path, journal = self._checkpoint_path, self.journal
                 if path is None or journal is None:
                     if require_durable:
@@ -361,6 +370,8 @@ class ShadowCapture:
 
     def _fence(self) -> None:
         self._fenced = True
+        if not self._writer.close():
+            self._fail_writer()
         try:
             if self.journal is not None:
                 self.journal.fence()
@@ -527,7 +538,15 @@ class ShadowCapture:
         if witness is None:
             return run
         try:
-            witness.append("admitted", {"origin": self.origin}, run_id=run.run_id)
+            through = self._writer.submit(
+                CaptureWrite(
+                    None,
+                    JournalEntry.prepare(
+                        "admitted", {"origin": self.origin}, run_id=run.run_id
+                    ),
+                )
+            )
+            self.flush(through)
         except Exception as exc:
             self.witness = None
             logger.error(
@@ -535,10 +554,17 @@ class ShadowCapture:
                 witness.conversation_id,
                 type(exc).__name__,
             )
-        else:
-            if self.on_write is not None:
-                self.on_write()
         return run
+
+    def flush(self, through: int | None = None) -> None:
+        sink = self._sink
+        if not sink._writer.flush(through):
+            sink._fail_writer()
+
+    def _fail_writer(self) -> None:
+        self._incomplete = True
+        self.shadow_failed = True
+        self.witness = None
 
     @contextmanager
     def _guard(self, kind: str) -> Iterator[None]:
@@ -553,32 +579,41 @@ class ShadowCapture:
                 {"gap_id": uuid4().hex, "kind": kind, "error_type": type(exc).__name__},
             )
 
+    def _scope(self) -> tuple[str | None, bool]:
+        run = _RUN.get()
+        if run is not None and run.capture is self:
+            return run.run_id, True
+        operation = _OPERATION.get()
+        return None, operation is not None and operation.capture is self
+
     def _append_witness(self, kind: str, data: dict[str, Any], record_id: str) -> None:
         sink = self._sink
+        run_id, scoped = self._scope()
         with sink._write_lock:
             witness = sink.witness
             if witness is None or sink._fenced:
                 return
-            run = _RUN.get()
-            run_id = run.run_id if run is not None and run.capture is self else None
             try:
-                witness.append(
+                entry = JournalEntry.prepare(
                     kind,
                     {**data, **self.child_scope_data},
                     run_id=run_id,
                     record_id=record_id,
                 )
             except Exception as exc:
+                sink.flush()
                 sink.witness = None
+                sink._incomplete = True
                 logger.error(
                     "Trajectory witness failed for %s at %s (%s)",
                     witness.conversation_id,
                     kind,
                     type(exc).__name__,
                 )
-            else:
-                if sink.on_write is not None:
-                    sink.on_write()
+                return
+            through = sink._submit(kind, CaptureWrite(None, entry))
+        if through is not None and (not scoped or kind == "capture_contract"):
+            sink.flush(through)
 
     def append(
         self,
@@ -589,9 +624,16 @@ class ShadowCapture:
         payloads: tuple[Any, ...] = (),
     ) -> None:
         sink = self._sink
+        run_id, scoped = self._scope()
         with sink._write_lock:
-            if not sink._fenced:
-                self._append(kind, data, record_id, payloads)
+            if sink._fenced:
+                return
+            through = self._append(kind, data, record_id, payloads, run_id)
+        if through is not None and (
+            not scoped
+            or kind in ("run_start", "run_end", "tool_result", "tool_late_result")
+        ):
+            sink.flush(through)
 
     def _append(
         self,
@@ -599,28 +641,28 @@ class ShadowCapture:
         data: dict[str, Any],
         record_id: str | None,
         payloads: tuple[Any, ...],
-    ) -> None:
-        run = _RUN.get()
-        run_id = run.run_id if run is not None and run.capture is self else None
-        wrote = False
+        run_id: str | None,
+    ) -> int | None:
         if self.child_scope_data:
             data = {**data, **self.child_scope_data}
         sink = self._sink
+        receipt = None
         witness = sink.witness
         if witness is not None:
             try:
                 evidence = boundary_evidence(kind, run_id, data, payloads)
                 if evidence is not None:
                     key, checksum = evidence
-                    witness.append(
+                    receipt = JournalEntry.prepare(
                         "receipt",
                         {"key": key, "sha256": checksum, **self.child_scope_data},
                         run_id=run_id,
                         record_id=key,
                     )
-                    wrote = True
             except Exception as exc:
+                sink.flush()
                 sink.witness = None
+                sink._incomplete = True
                 logger.error(
                     "Trajectory witness failed for %s at %s (%s)",
                     witness.conversation_id,
@@ -628,17 +670,14 @@ class ShadowCapture:
                     type(exc).__name__,
                 )
         journal = sink.journal
+        shadow = None
         if journal is not None and not sink.shadow_failed:
             try:
-                journal.append(
-                    kind,
-                    data,
-                    run_id=run_id,
-                    record_id=record_id,
-                    payloads=payloads,
+                shadow = JournalEntry.prepare(
+                    kind, data, run_id=run_id, record_id=record_id, payloads=payloads
                 )
-                wrote = True
             except Exception as exc:
+                sink.flush()
                 sink.shadow_failed = True
                 logger.error(
                     "Trajectory shadow failed for %s at %s (%s)",
@@ -646,8 +685,72 @@ class ShadowCapture:
                     kind,
                     type(exc).__name__,
                 )
-        if wrote and sink.on_write is not None:
-            sink.on_write()
+        if shadow is None and receipt is None:
+            return None
+        return sink._submit(kind, CaptureWrite(shadow, receipt))
+
+    def _submit(self, kind: str, entry: CaptureWrite) -> int | None:
+        try:
+            return self._writer.submit(entry)
+        except Exception as error:
+            self._fail_writer()
+            logger.error(
+                "Could not queue trajectory %s for %s (%s)",
+                kind,
+                self.conversation_id,
+                type(error).__name__,
+            )
+            return None
+
+    def _persist_writes(
+        self, sessions: JournalSessions, writes: list[CaptureWrite]
+    ) -> None:
+        receipts = [item.witness for item in writes if item.witness is not None]
+        records = [item.shadow for item in writes if item.shadow is not None]
+        wrote = False
+        if self.witness is not None and receipts:
+            try:
+                sessions.write(self.witness, receipts)
+                wrote = True
+            except Exception as error:
+                self.witness = None
+                self._incomplete = True
+                records.append(
+                    JournalEntry.prepare(
+                        "capture_gap",
+                        {
+                            "gap_id": uuid4().hex,
+                            "kind": "witness",
+                            "error_type": type(error).__name__,
+                        },
+                        run_id=receipts[0].run_id,
+                    )
+                )
+                logger.error(
+                    "Trajectory witness write failed for %s (%s)",
+                    self.conversation_id,
+                    type(error).__name__,
+                )
+        if self.journal is not None and not self.shadow_failed and records:
+            try:
+                sessions.write(self.journal, records)
+                wrote = True
+            except Exception as error:
+                self.shadow_failed = True
+                logger.error(
+                    "Trajectory shadow write failed for %s (%s)",
+                    self.conversation_id,
+                    type(error).__name__,
+                )
+        if wrote and self.on_write is not None:
+            try:
+                self.on_write()
+            except Exception as error:
+                logger.error(
+                    "Trajectory write notification failed for %s (%s)",
+                    self.conversation_id,
+                    type(error).__name__,
+                )
 
 
 def _open_spools(
@@ -844,6 +947,7 @@ def capture_operation(
         parent_run_id = parent_run_id or capture.last_run[0]
     if parent is not None:
         action_id = action_id or parent.action_id
+    standalone = parent is None and (run is None or run.capture is not capture)
     current = Operation(capture, uuid4().hex, operation, purpose, action_id)
     operation_token = _OPERATION.set(current)
     request_token = _REQUEST.set(None)
@@ -862,6 +966,8 @@ def capture_operation(
         },
         record_id=f"operation_start:{current.id}",
     )
+    if standalone:
+        capture.flush()
     status = "completed"
     try:
         yield current
@@ -878,6 +984,8 @@ def capture_operation(
             },
             record_id=f"operation_end:{current.id}",
         )
+        if standalone:
+            capture.flush()
         _ATTEMPT.reset(attempt_token)
         _REQUEST.reset(request_token)
         _OPERATION.reset(operation_token)
