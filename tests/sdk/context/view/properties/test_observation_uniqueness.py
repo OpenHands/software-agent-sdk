@@ -12,6 +12,7 @@ from openhands.sdk.event.llm_convertible import (
     AgentErrorEvent,
     ObservationEvent,
 )
+from tests.sdk.context.view.conftest import create_action_event
 
 
 def test_enforce_drops_late_observation_after_agent_error() -> None:
@@ -22,9 +23,7 @@ def test_enforce_drops_late_observation_after_agent_error() -> None:
     """
     property = ObservationUniquenessProperty()
 
-    action = create_autospec(ActionEvent, instance=True)
-    action.tool_call_id = "call_1"
-    action.id = "action_1"
+    action = create_action_event("response_1", "call_1", "terminal")
 
     agent_error = AgentErrorEvent(
         error="A restart occurred while this tool was in progress.",

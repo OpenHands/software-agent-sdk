@@ -464,11 +464,13 @@ class ShadowCapture:
             body = event.model_dump(mode="json")
             event_id, kind = body["id"], body["kind"]
             status = None
-            if kind == "AgentErrorEvent" and (error := _TOOL_ERROR.get()) is not None:
-                error_id, error_action_id, cancelled = error
-                if error_id == event_id:
-                    action_id = error_action_id
-                    status = "cancelled" if cancelled else "error"
+            if kind == "AgentErrorEvent":
+                action_id = body.get("action_id")
+                if (error := _TOOL_ERROR.get()) is not None:
+                    error_id, error_action_id, cancelled = error
+                    if error_id == event_id:
+                        action_id = action_id or error_action_id
+                        status = "cancelled" if cancelled else "error"
             elif kind == "ObservationEvent":
                 status = "error" if body["observation"]["is_error"] else "success"
             elif kind == "UserRejectObservation":

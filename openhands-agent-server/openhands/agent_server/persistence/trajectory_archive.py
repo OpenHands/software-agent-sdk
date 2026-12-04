@@ -409,6 +409,8 @@ class _ToolCoverage:
     ) -> None:
         if event["kind"] not in _NATIVE_OUTCOMES:
             return
+        if event["kind"] == "AgentErrorEvent" and action_id is None:
+            self.report.proof_gaps.append(f"unbound_agent_error:{event_id}")
         if event.get("action_id", action_id) != action_id:
             self.report.observed_gaps.append(f"native_outcome_action:{event_id}")
         self.native[event_id] = (action_id, _outcome_status(event), run_id)
