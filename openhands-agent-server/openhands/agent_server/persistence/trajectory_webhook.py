@@ -14,9 +14,7 @@ from openhands.agent_server.persistence.trajectory_batches import (
     FragmentManifest,
     batch_after,
 )
-from openhands.sdk.errors import Conflict, Unavailable
 from openhands.sdk.observability.trajectory_capture import (
-    Run,
     ShadowCapture,
 )
 from openhands.sdk.observability.trajectory_journal import Journal, digest
@@ -44,42 +42,6 @@ class IngressReceipt:
     run_requested: bool
     input_sha256: str | None = None
     forwarded: bool = False
-
-
-async def record_ingress(
-    capture: ShadowCapture,
-    webhook: tuple[str, dict[str, str]],
-    receipt: IngressReceipt,
-    phase: Literal["requested", "accepted", "completed", "cancelled"],
-    *,
-    event_id: str | None = None,
-    run_id: str | None = None,
-) -> None:
-    base_url, headers = webhook
-    url = (
-        f"{base_url}/trajectories/{capture.conversation_id}/{capture.capture_id}"
-        f"/ingress/{receipt.reference}"
-    )
-    try:
-        async with httpx.AsyncClient(headers=headers, timeout=5) as client:
-            response = await client.put(
-                url,
-                json={
-                    "kind": receipt.kind,
-                    "phase": phase,
-                    "channel": receipt.channel,
-                    "run_requested": receipt.run_requested,
-                    "input_sha256": receipt.input_sha256,
-                    "forwarded": receipt.forwarded,
-                    "event_id": event_id,
-                    "run_id": run_id,
-                },
-            )
-            if response.status_code == 409:
-                raise Conflict("Trajectory ingress reference conflicts")
-            response.raise_for_status()
-    except httpx.HTTPError as error:
-        raise Unavailable("Trajectory ingress receipt is unavailable") from error
 
 
 def _ack(response: httpx.Response) -> int:
@@ -208,33 +170,6 @@ class _Stream:
         else:
             self.failures = 0
             self.retry_at = 0
-
-
-async def admission(ticket: Run, base_url: str, headers: dict[str, str]) -> bool:
-    capture = ticket.capture
-    url = (
-        f"{base_url}/trajectories/{capture.conversation_id}/{capture.capture_id}"
-        f"/admissions/{ticket.run_id}"
-    )
-    async with httpx.AsyncClient(headers=headers, timeout=2) as client:
-        for attempt in range(2):
-            try:
-                response = await client.post(
-                    url, json={"origin": ticket.capture.origin}
-                )
-                response.raise_for_status()
-                return True
-            except (httpx.HTTPError, ValueError) as error:
-                delay = _retry_delay(error, 1)
-                if attempt == 1 or not _retryable(error) or delay > 2:
-                    logger.warning(
-                        "Cloud trajectory admission failed for %s (%s)",
-                        capture.conversation_id,
-                        type(error).__name__,
-                    )
-                    break
-                await asyncio.sleep(delay)
-    return False
 
 
 async def publish(

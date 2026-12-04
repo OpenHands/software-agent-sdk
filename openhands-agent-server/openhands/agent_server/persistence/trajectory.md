@@ -40,8 +40,23 @@ Cloud records authenticated launch and input receipts independently of the
 sandbox. A receipt can bind the journal's ingress reference to the original
 message role and content digest. An authenticated request identifies its
 channel, and authorship stays unknown when the entry point cannot establish it.
-Cloud also records run admission before execution. An unacknowledged admission
-records a capture gap.
+Agent Server writes direct input receipts and run admissions to an outbox on
+the persistent conversation volume before acknowledging an input or starting a
+run. The outbox retains independent ingress digests, event IDs, dispatch
+dispositions, and Cloud delivery status separately from the journal databases
+and their checkpoint. Forwarded launches retain their Cloud-owned receipts.
+The SDK also checkpoints the captured input before acknowledging it. Enrolled
+ingress fails with an availability error when this local storage cannot persist
+the required evidence.
+
+The receipt publisher replays pending operations in order without delaying
+input or execution. Temporary receiver failures, including authentication
+outages, leave the records pending. Conflicting receiver responses leave
+retained conflict records and require investigation before authorizing an
+archive. Retain the persistent conversation volume and its outbox across
+replacement. Use the outbox inventory when verifying whether every admission
+reached Cloud. Missing checkpoint, outbox, or independent Cloud evidence can
+leave a capture incomplete after storage loss.
 
 Cloud verifies referenced payloads before advancing the archive head. Large
 records upload in bounded fragments. The receiver verifies fragment generations

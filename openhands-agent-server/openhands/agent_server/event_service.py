@@ -37,7 +37,11 @@ from openhands.agent_server.models import (
     StoredConversation,
 )
 from openhands.agent_server.persistence import trajectory_webhook
-from openhands.agent_server.persistence.trajectory_webhook import IngressChannel
+from openhands.agent_server.persistence.trajectory_ingress import IngressOutbox
+from openhands.agent_server.persistence.trajectory_webhook import (
+    IngressChannel,
+    IngressReceipt,
+)
 from openhands.agent_server.pub_sub import PubSub, Subscriber
 from openhands.agent_server.server_details_router import update_last_execution_time
 from openhands.sdk import LLM, AgentBase, Event, Message, TextContent, get_logger
@@ -115,6 +119,7 @@ from openhands.sdk.llm.streaming import LLMStreamChunk
 from openhands.sdk.mcp.config import MCPServer
 from openhands.sdk.mcp.utils import MCPToolProvider
 from openhands.sdk.observability.trajectory_capture import (
+    Run,
     ShadowCapture,
     ShadowCheckpointError,
     current_ingress_reference,
@@ -312,6 +317,11 @@ class EventService:
     _trajectory_upload: asyncio.Task | None = field(default=None, init=False)
     _trajectory_idle: asyncio.Event = field(default_factory=asyncio.Event, init=False)
     _trajectory_dirty: asyncio.Event = field(default_factory=asyncio.Event, init=False)
+    _trajectory_ingress: IngressOutbox | None = field(default=None, init=False)
+    _trajectory_receipt_task: asyncio.Task | None = field(default=None, init=False)
+    _trajectory_receipt_dirty: asyncio.Event = field(
+        default_factory=asyncio.Event, init=False
+    )
     _trajectory_input_lock: asyncio.Lock = field(
         default_factory=asyncio.Lock, init=False
     )
@@ -1184,51 +1194,61 @@ class EventService:
         stop_goal: bool,
     ) -> str:
         event_id = str(UUID(reference))
-        webhook = self.trajectory_webhook
-        receipt = (
-            trajectory_webhook.IngressReceipt(
-                reference=reference,
-                kind="input",
-                channel=channel,
-                input_sha256=digest(
-                    encode(message.model_dump(mode="json", include={"role", "content"}))
-                ),
-                run_requested=run,
-                forwarded=forwarded,
-            )
-            if channel is not None and webhook is not None
-            else None
+        outbox = self._trajectory_ingress
+        if outbox is None:
+            raise Unavailable("Trajectory ingress checkpoint is unavailable")
+        receipt = IngressReceipt(
+            reference=reference,
+            kind="input",
+            channel=channel or "agent_server_api",
+            input_sha256=digest(
+                encode(message.model_dump(mode="json", include={"role", "content"}))
+            ),
+            run_requested=run,
+            forwarded=forwarded,
         )
+        local_only = forwarded and channel is None
         async with self._trajectory_input_lock:
-            if receipt is not None and webhook is not None and not forwarded:
-                await trajectory_webhook.record_ingress(
-                    capture, webhook, receipt, "requested"
-                )
-            if stop_goal and await self.get_event(event_id) is None:
-                await self.stop_goal_loop()
-            saved = await self.run_state_op(
-                self._save_trajectory_input,
-                conversation,
-                capture,
-                reference,
-                event_id,
-                message,
-                sender,
-            )
-            if receipt is not None and webhook is not None:
-                await trajectory_webhook.record_ingress(
-                    capture, webhook, receipt, "accepted", event_id=saved.id
-                )
-            if self._callback_wrapper is not None:
-                self._callback_wrapper(saved)
-            if run:
-                await self._dispatch_trajectory_input(
-                    event_id, interrupt_generation, run_slot
-                )
-                if receipt is not None and webhook is not None and not forwarded:
-                    await trajectory_webhook.record_ingress(
-                        capture, webhook, receipt, "completed", event_id=saved.id
+            try:
+                await self.run_state_op(
+                    partial(
+                        outbox.record,
+                        capture.capture_id,
+                        receipt,
+                        "requested",
+                        local=local_only,
                     )
+                )
+                if stop_goal and await self.get_event(event_id) is None:
+                    await self.stop_goal_loop()
+                saved, newly_accepted = await self.run_state_op(
+                    self._save_trajectory_input,
+                    conversation,
+                    capture,
+                    receipt,
+                    event_id,
+                    message,
+                    sender,
+                    local_only,
+                )
+                if newly_accepted and self._callback_wrapper is not None:
+                    self._callback_wrapper(saved)
+                if run:
+                    await self._dispatch_trajectory_input(
+                        event_id, interrupt_generation, run_slot
+                    )
+                    await self.run_state_op(
+                        partial(
+                            outbox.record,
+                            capture.capture_id,
+                            receipt,
+                            "completed",
+                            event_id=saved.id,
+                            local=local_only,
+                        )
+                    )
+            finally:
+                self._start_trajectory_receipts()
         return saved.id
 
     async def _dispatch_trajectory_input(
@@ -1274,17 +1294,21 @@ class EventService:
         self,
         conversation: LocalConversation,
         capture: ShadowCapture,
-        reference: str,
+        receipt: IngressReceipt,
         event_id: str,
         message: Message,
         sender: str | None,
-    ) -> MessageEvent:
+        local_only: bool,
+    ) -> tuple[MessageEvent, bool]:
+        outbox = self._trajectory_ingress
+        assert outbox is not None
         with conversation._state, capture._write_lock:
             if self._closing:
                 raise ServiceInactive()
             events = conversation._state.events
-            if event_id not in events:
-                with use_ingress(reference, hold_event_id=event_id):
+            already_saved = event_id in events
+            if not already_saved:
+                with use_ingress(receipt.reference, hold_event_id=event_id):
                     conversation.send_message(
                         message, sender=sender, message_event_id=event_id
                     )
@@ -1296,13 +1320,22 @@ class EventService:
                 or saved.sender != sender
             ):
                 raise Conflict("Trajectory ingress reference conflicts")
-            if capture.journal is not None and not capture.journal.contains(
-                f"event:{event_id}"
+            if (
+                already_saved
+                and capture.journal is not None
+                and not capture.journal.contains(f"event:{event_id}")
             ):
-                with use_ingress(reference):
+                with use_ingress(receipt.reference):
                     capture.append_event(saved, action_id=None)
             self._checkpoint_trajectory_input(capture)
-            return saved
+            accepted = outbox.record(
+                capture.capture_id,
+                receipt,
+                "accepted",
+                event_id=saved.id,
+                local=local_only,
+            )
+            return saved, accepted
 
     async def run_saved_message_when_free(self) -> None:
         """Run for a message already saved, waiting for a free run slot.
@@ -1788,6 +1821,18 @@ class EventService:
             else None
         )
         self._conversation._state.set_write_guard(native_write_guard)
+        if capture is not None and self.trajectory_webhook is not None:
+            try:
+                self._trajectory_ingress = await asyncio.to_thread(
+                    IngressOutbox,
+                    self.conversation_dir,
+                    native_write_guard or nullcontext,
+                )
+            except (OSError, ValueError) as error:
+                raise Unavailable(
+                    "Trajectory ingress checkpoint is unavailable"
+                ) from error
+            self._start_trajectory_receipts()
 
         # Inert unless the deployment opted in (OH_LLM_API_KEY_REFRESH_URL plus
         # OH_LLM_API_KEY_REFRESH_BASE_URLS); see #5189.
@@ -1915,6 +1960,21 @@ class EventService:
                 return
         self._run_session_slot = None
         owner.release()
+
+    def _start_trajectory_receipts(self) -> None:
+        outbox, webhook = self._trajectory_ingress, self.trajectory_webhook
+        if self._closing or outbox is None or webhook is None:
+            return
+        self._trajectory_receipt_dirty.set()
+        if (
+            self._trajectory_receipt_task is None
+            or self._trajectory_receipt_task.done()
+        ):
+            self._trajectory_receipt_task = asyncio.create_task(
+                outbox.publish(
+                    str(self.stored.id), webhook, self._trajectory_receipt_dirty
+                )
+            )
 
     def _wake_trajectory_upload(self, capture: ShadowCapture) -> None:
         if not self._closing:
@@ -2063,9 +2123,9 @@ class EventService:
                 if isinstance(conversation, LocalConversation)
                 else None
             )
-            webhook = self.trajectory_webhook
-            if external_request and capture is not None and webhook is not None:
-                direct_run = trajectory_webhook.IngressReceipt(
+            outbox = self._trajectory_ingress
+            if external_request and capture is not None and outbox is not None:
+                direct_run = IngressReceipt(
                     reference=uuid4().hex,
                     kind="run",
                     channel="agent_server_api",
@@ -2076,47 +2136,69 @@ class EventService:
                 if (
                     direct_run is not None
                     and capture is not None
-                    and webhook is not None
+                    and outbox is not None
                 ):
-                    with suppress(Conflict, Unavailable):
-                        await trajectory_webhook.record_ingress(
-                            capture,
-                            webhook,
+                    try:
+                        await self.run_state_op(
+                            partial(
+                                outbox.record,
+                                capture.capture_id,
+                                direct_run,
+                                "cancelled",
+                                run_id=direct_run.reference,
+                            )
+                        )
+                    except (Conflict, Unavailable):
+                        logger.warning(
+                            "Trajectory run cancellation could not be recorded"
+                        )
+
+            def admit_run() -> Run | None:
+                if capture is None:
+                    return None
+                if direct_run is not None and outbox is not None:
+                    outbox.record(
+                        capture.capture_id,
+                        direct_run,
+                        "requested",
+                        run_id=direct_run.reference,
+                    )
+                ticket = capture.admit(direct_run.reference if direct_run else None)
+                if outbox is not None:
+                    if ticket is None:
+                        raise Unavailable("Trajectory run checkpoint is unavailable")
+                    self._checkpoint_trajectory_input(capture)
+                    if direct_run is not None:
+                        outbox.record(
+                            capture.capture_id,
                             direct_run,
-                            "cancelled",
+                            "accepted",
                             run_id=direct_run.reference,
                         )
+                    outbox.admit(capture.capture_id, ticket.run_id, capture.origin)
+                return ticket
 
             try:
                 if (
-                    direct_run is not None
-                    and capture is not None
-                    and webhook is not None
+                    self._closing
+                    or self._explicit_interrupt_generation != run_generation
                 ):
-                    for phase in ("requested", "accepted"):
-                        await trajectory_webhook.record_ingress(
-                            capture,
-                            webhook,
-                            direct_run,
-                            phase,
-                            run_id=direct_run.reference,
-                        )
+                    settle()
+                    return
+                admission = (
+                    await self.run_state_op(admit_run) if capture is not None else None
+                )
                 if (
                     self._closing
                     or self._explicit_interrupt_generation != run_generation
                 ):
                     await cancel_before_dispatch()
+                    self._start_trajectory_receipts()
                     settle()
                     return
-                admission = (
-                    await self.run_state_op(
-                        capture.admit,
-                        direct_run.reference if direct_run is not None else None,
-                    )
-                    if capture is not None
-                    else None
-                )
+                self._start_trajectory_receipts()
             except BaseException:
+                self._start_trajectory_receipts()
                 settle()
                 raise
 
@@ -2153,28 +2235,6 @@ class EventService:
                     if self._explicit_interrupt_generation != run_generation:
                         return
                     if admission is not None and self.trajectory_webhook is not None:
-                        base_url, headers = self.trajectory_webhook
-                        try:
-                            registered = await trajectory_webhook.admission(
-                                admission, base_url, headers
-                            )
-                        except Exception as error:
-                            registered = False
-                            logger.warning(
-                                "Cloud trajectory admission failed (%s)",
-                                type(error).__name__,
-                            )
-                        if not registered:
-                            admission.capture.append(
-                                "capture_gap",
-                                {
-                                    "gap_id": admission.run_id,
-                                    "kind": "cloud_admission",
-                                    "error_type": "unacknowledged",
-                                },
-                            )
-                        if self._explicit_interrupt_generation != run_generation:
-                            return
                         self._trajectory_idle.clear()
                         self._start_trajectory_upload(admission.capture)
 
@@ -2248,6 +2308,7 @@ class EventService:
                     self._trajectory_idle.set()
                     if not dispatched:
                         await cancel_before_dispatch()
+                        self._start_trajectory_receipts()
                     # Wait for all pending events to be published via
                     # AsyncCallbackWrapper before publishing the final state update.
                     # This prevents a race condition where the conversation status
@@ -3012,6 +3073,11 @@ class EventService:
                 await self.run_state_op(self._conversation.close)
                 self._conversation = None
         finally:
+            receipt_task = self._trajectory_receipt_task
+            if receipt_task is not None:
+                receipt_task.cancel()
+                await asyncio.gather(receipt_task, return_exceptions=True)
+                self._trajectory_receipt_task = None
             if capture is not None:
                 self._trajectory_idle.set()
                 self._start_trajectory_upload(capture)
@@ -3228,6 +3294,10 @@ class EventService:
             or upload_active
             or self._rerun_requested
             or self._acp_internal_rerun_requested
+            or (
+                self._trajectory_receipt_task is not None
+                and not self._trajectory_receipt_task.done()
+            )
             or self.has_external_subscribers()
         ):
             return False

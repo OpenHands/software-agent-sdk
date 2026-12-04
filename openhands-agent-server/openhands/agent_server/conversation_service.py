@@ -61,6 +61,7 @@ from openhands.agent_server.models import (
     ConversationPage,
     ConversationSortOrder,
     LaunchedAgentProfile,
+    SendMessageRequest,
     StartChildConversationRequest,
     StartChildConversationResponse,
     StartConversationRequest,
@@ -1713,23 +1714,9 @@ class ConversationService:
                     f"to a different workspace"
                 )
 
-        initial_message = request.initial_message
-        first_message: Message | None = None
-        initial_sender: str | None = None
-        if initial_message is not None:
-            content = list(initial_message.content)
-            sender_id = initial_message.sender_conversation_id
-            if sender_id is not None:
-                sender_line = await sender_message_line(
-                    self, sender_id, conversation_id
-                )
-                sender_line = (
-                    await project_sender_line(self, sender_id, request.tags)
-                    or sender_line
-                )
-                content.insert(0, TextContent(text=sender_line))
-                initial_sender = conversation_sender(sender_id)
-            first_message = Message(role=initial_message.role, content=content)
+        first_message, initial_sender = await self._initial_message(
+            request.initial_message, conversation_id, request.tags
+        )
 
         runtime_profile = os.getenv("OH_RUNTIME_LAUNCHED_PROFILE")
         runtime_launched_profile = (
@@ -1924,6 +1911,66 @@ class ConversationService:
             max_budget_per_run=request.max_budget_per_run,
         )
 
+    async def _initial_message(
+        self,
+        initial_message: SendMessageRequest | None,
+        conversation_id: UUID,
+        tags: dict[str, str],
+    ) -> tuple[Message | None, str | None]:
+        if initial_message is None:
+            return None, None
+        sender_id = initial_message.sender_conversation_id
+        if sender_id is None:
+            return initial_message.create_message(), None
+        sender_line = await sender_message_line(self, sender_id, conversation_id)
+        sender_line = await project_sender_line(self, sender_id, tags) or sender_line
+        message = Message(
+            role=initial_message.role,
+            content=[TextContent(text=sender_line), *initial_message.content],
+        )
+        return message, conversation_sender(sender_id)
+
+    async def retry_initial_trajectory_input(
+        self, conversation_id: UUID, initial_message: SendMessageRequest
+    ) -> None:
+        record = self._conversation_records.get(conversation_id)
+        if (
+            record is None
+            or initial_message != record.stored.initial_message
+            or shadow_spool_for(str(conversation_id)) is None
+            or self._trajectory_webhook_configuration() is None
+        ):
+            return
+        event_service = await self.get_event_service(conversation_id)
+        if event_service is None:
+            raise Unavailable("Conversation trajectory ingress is unavailable")
+        if not event_service.trajectory_ingress_enabled:
+            return
+
+        def has_legacy_input() -> bool:
+            conversation = event_service.get_conversation()
+            with conversation.state:
+                events = conversation.state.events
+                return str(conversation_id) not in events and any(
+                    isinstance(event, MessageEvent) and event.source == "user"
+                    for event in events
+                )
+
+        if await event_service.run_state_op(has_legacy_input):
+            return
+        message, sender = await self._initial_message(
+            initial_message, conversation_id, record.stored.tags
+        )
+        assert message is not None
+        await event_service.send_message(
+            message,
+            True,
+            sender=sender,
+            keep_goal_loop=True,
+            request_id=conversation_id.hex,
+            ingress_channel="agent_server_api",
+        )
+
     async def _launch_prepared_conversation(
         self,
         stored: StoredConversation,
@@ -1975,6 +2022,18 @@ class ConversationService:
                 if current_ingress_reference() is not None:
                     await event_service.send_message(
                         initial_message, True, sender=initial_sender, run_slot=run_slot
+                    )
+                elif (
+                    reuse_request is not None
+                    and event_service.trajectory_ingress_enabled
+                ):
+                    await event_service.send_message(
+                        initial_message,
+                        True,
+                        sender=initial_sender,
+                        run_slot=run_slot,
+                        request_id=stored.id.hex,
+                        ingress_channel="agent_server_api",
                     )
                 else:
                     await event_service.send_message(

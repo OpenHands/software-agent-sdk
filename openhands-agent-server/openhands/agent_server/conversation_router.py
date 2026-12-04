@@ -403,6 +403,10 @@ async def start_conversation(
                 if await event_service.get_event(event_id) is None:
                     raise Unavailable("Conversation trajectory input is unavailable")
                 response.headers["X-OpenHands-Trajectory-Event-ID"] = event_id
+            elif not is_new and request.initial_message is not None:
+                await conversation_service.retry_initial_trajectory_input(
+                    info.id, request.initial_message
+                )
     except (ProfileNotFound, AgentLaunchError, LaunchStoreError) as e:
         raise launch_error(e) from e
     except ClientToolRegistrationError as e:
