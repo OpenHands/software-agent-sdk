@@ -614,10 +614,32 @@ def capture_child(
                     "error_type": "uncaptured_child_history",
                 },
             )
+    with _child_capture_scope(child):
+        yield child if capture_history else None
+
+
+@contextmanager
+def capture_operation_child(
+    operation: Operation | None, conversation_id: str
+) -> Iterator[ShadowCapture | None]:
+    child = None
+    if operation is not None:
+        parent = operation.capture
+        parent.append(
+            "child_operation",
+            {"operation_id": operation.id, "child_id": conversation_id},
+        )
+        child = parent.for_child(conversation_id, operation.id)
+    with _child_capture_scope(child):
+        yield child
+
+
+@contextmanager
+def _child_capture_scope(child: ShadowCapture | None) -> Iterator[None]:
     with _suspend_capture():
         status = "completed"
         try:
-            yield child if capture_history else None
+            yield
         except BaseException as error:
             status = (
                 "cancelled" if isinstance(error, asyncio.CancelledError) else "error"
