@@ -124,16 +124,25 @@ needs observations from that process to establish its provider history.
 On the Responses path, `attempt_start.parameters.stream` records the request.
 `attempt_transport` records how the SDK received the response and, when observable,
 whether the provider streamed it. A buffered provider response can be surfaced
-as an SDK iterator. For interrupted tools, `tool_outcome` identifies the result
-committed to the transcript. A `tool_late_result` retains the worker's later
-return under its execution ID. An interrupted worker can have uncertain side effects.
+as an SDK iterator. An `event` record's `data.tool_outcome` gives the committed
+tool status and execution ID when the SDK observed a worker. Its action ID is in
+`data.action_id` and the native payload. A `tool_result` retains what the worker
+returned before transcript policy, and a `tool_late_result` retains a worker's
+later return under its execution ID. An interrupted worker can have uncertain
+side effects. Historical journals can carry a separate `tool_outcome` record.
+
+The SDK marks synthetic interruption errors with `AgentErrorEvent.cancelled`.
+Ordinary errors omit that field. Deploy compatible strict event readers before
+servers that can write the new field.
 
 ## Check independent observations
 
 A version 2 witness records native event order and content, provider attempts,
 and operation boundaries. The comparison checks those facts in the owning
 conversation, including child conversations. Old witnesses remain readable for
-recovery. Delivery requires a version 2 authorization.
+recovery. Delivery uses version 3 authorization when an event carries committed
+tool outcome metadata and version 2 for historical archives without this metadata.
+Upgrade exporters before enabling delivery from newer archives.
 
 For delivery, pass an independent provider recording with
 `--expected-provider-requests provider-hashes.json` to `witness`. Supply a JSON

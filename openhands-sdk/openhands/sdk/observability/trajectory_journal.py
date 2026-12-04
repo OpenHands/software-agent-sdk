@@ -300,7 +300,16 @@ def boundary_evidence(
         ):
             key = data["event_id"]
             if kind == "event":
-                values = payloads[0]
+                values = (
+                    {
+                        "event": payloads[0],
+                        "action_id": data.get("action_id"),
+                        "run_id": run_id,
+                        "tool_outcome": data["tool_outcome"],
+                    }
+                    if "tool_outcome" in data
+                    else payloads[0]
+                )
             elif kind in {"tool_result", "tool_late_result"}:
                 values = {**values, "value": payloads[0]}
         case "tool_start":

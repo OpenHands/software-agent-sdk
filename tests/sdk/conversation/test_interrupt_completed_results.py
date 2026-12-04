@@ -280,9 +280,13 @@ async def test_completed_results_survive_interrupt_and_resume(
             ]
         else:
             assert isinstance(write_result, AgentErrorEvent)
+            assert write_result.cancelled
             assert not receipt.exists()
+        wait_result = next(e for e in results if e.tool_call_id == "wait")
+        if isinstance(wait_result, AgentErrorEvent):
+            assert wait_result.cancelled
         if not cooperative:
-            wait_result = next(e for e in results if e.tool_call_id == "wait")
+            assert isinstance(wait_result, AgentErrorEvent)
             wait_action = next(
                 e
                 for e in resumed.state.events
@@ -293,14 +297,23 @@ async def test_completed_results_survive_interrupt_and_resume(
                 records,
             ):
                 journal = list(records)
-            for kind in ("tool_result", "tool_outcome"):
-                assert sorted(
-                    (row.data["event_id"], row.data["status"])
-                    for row, _ in journal
-                    if row.kind == kind
-                ) == sorted(
-                    [(write_result.id, "success"), (wait_result.id, "cancelled")]
-                )
+            worker_results = {
+                row.data["event_id"]: row.data
+                for row, _ in journal
+                if row.kind == "tool_result"
+            }
+            assert set(worker_results) == {write_result.id, wait_result.id}
+            execution_id = worker_results[write_result.id]["execution_id"]
+            assert execution_id is not None
+            assert not any(row.kind == "tool_outcome" for row, _ in journal)
+            assert {
+                row.data["event_id"]: row.data["tool_outcome"]
+                for row, _ in journal
+                if row.kind == "event" and "tool_outcome" in row.data
+            } == {
+                write_result.id: {"status": "success", "execution_id": execution_id},
+                wait_result.id: {"status": "cancelled", "execution_id": None},
+            }
             assert {
                 row.data["event_id"]: payloads[row.data["payload_refs"][0]]
                 for row, payloads in journal
@@ -502,6 +515,7 @@ async def test_parallel_error_and_success_keep_their_native_actions(
         assert isinstance(failed_action, ReceiptAction)
         assert failed_action.operation == failed_operation
         assert "fixture error" in error.error
+        assert not error.cancelled
         assert isinstance(result.observation, ReceiptObservation)
         assert result.observation.to_llm_content[0] == TextContent(
             text="fixture success"

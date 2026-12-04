@@ -1,4 +1,7 @@
 from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Literal, TypedDict
 
 from openhands.sdk.event.base import Event
 from openhands.sdk.event.llm_convertible import (
@@ -11,6 +14,47 @@ from openhands.sdk.event.types import EventID, ToolCallID
 
 
 type ToolOutcome = AgentErrorEvent | ObservationEvent | UserRejectObservation
+type ToolStatus = Literal["success", "error", "cancelled", "rejected"]
+
+
+_TOOL_RESULT_EXECUTION: ContextVar[tuple[EventID, str] | None] = ContextVar(
+    "tool_result_execution", default=None
+)
+
+
+@contextmanager
+def bind_tool_result_execution(event_id: EventID, execution_id: str) -> Iterator[None]:
+    token = _TOOL_RESULT_EXECUTION.set((event_id, execution_id))
+    try:
+        yield
+    finally:
+        _TOOL_RESULT_EXECUTION.reset(token)
+
+
+class CommittedToolOutcome(TypedDict):
+    status: ToolStatus
+    execution_id: str | None
+
+
+def committed_tool_outcome(
+    event: Event, *, copied: bool = False
+) -> CommittedToolOutcome | None:
+    binding = _TOOL_RESULT_EXECUTION.get() if not copied else None
+    execution_id = (
+        binding[1] if binding is not None and binding[0] == event.id else None
+    )
+    status: ToolStatus
+    if isinstance(event, ObservationEvent):
+        status = "error" if event.observation.is_error else "success"
+    elif isinstance(event, AgentErrorEvent):
+        if event.action_id is None or (copied and not event.cancelled):
+            return None
+        status = "cancelled" if event.cancelled else "error"
+    elif isinstance(event, UserRejectObservation):
+        status = "rejected"
+    else:
+        return None
+    return {"status": status, "execution_id": execution_id}
 
 
 def iter_tool_outcome_candidates(

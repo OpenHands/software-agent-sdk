@@ -86,6 +86,8 @@ class ParallelToolExecutor:
         tools: dict[str, ToolDefinition] | None = None,
         cancel_token: CancellationToken | None = None,
         span_owner: object | None = None,
+        *,
+        on_execution: Callable[[str, str], None] | None = None,
     ) -> list[list[Event]]:
         """Execute a batch of action events concurrently.
 
@@ -118,6 +120,7 @@ class ParallelToolExecutor:
                     _resolve(action),
                     cancel_token,
                     span_owner,
+                    on_execution=on_execution,
                 )
                 for action in action_events
             ]
@@ -134,6 +137,7 @@ class ParallelToolExecutor:
                     _resolve(action),
                     cancel_token,
                     span_owner,
+                    on_execution=on_execution,
                 )
                 for action in action_events
             ]
@@ -147,6 +151,8 @@ class ParallelToolExecutor:
         tools: dict[str, ToolDefinition] | None = None,
         cancel_token: CancellationToken | None = None,
         span_owner: object | None = None,
+        *,
+        on_execution: Callable[[str, str], None] | None = None,
     ) -> list[list[Event]]:
         """Async variant of :meth:`execute_batch`.
 
@@ -197,6 +203,7 @@ class ParallelToolExecutor:
                 pool,
                 span_owner,
                 on_result=record_result,
+                on_execution=on_execution,
             )
 
         try:
@@ -234,6 +241,7 @@ class ParallelToolExecutor:
         span_owner: object | None = None,
         *,
         on_result: Callable[[ActionEvent, list[Event]], bool] | None = None,
+        on_execution: Callable[[str, str], None] | None = None,
     ) -> list[Event]:
         """Run :meth:`_run_safe` in a thread via ``run_in_executor``.
 
@@ -269,6 +277,7 @@ class ParallelToolExecutor:
                 cancel_token,
                 span_owner,
                 on_result=on_result,
+                on_execution=on_execution,
             ),
         )
         try:
@@ -296,6 +305,7 @@ class ParallelToolExecutor:
         error = AgentErrorEvent(
             error=_TOOL_CANCELLED,
             action_id=action.id,
+            cancelled=True,
             tool_name=action.tool_name,
             tool_call_id=action.tool_call_id,
             classification=AGENT_OUTCOME,
@@ -318,6 +328,7 @@ class ParallelToolExecutor:
         span_owner: object | None = None,
         *,
         on_result: Callable[[ActionEvent, list[Event]], bool] | None = None,
+        on_execution: Callable[[str, str], None] | None = None,
     ) -> list[Event]:
         """Run tool_runner with resource locking.
 
@@ -347,6 +358,8 @@ class ParallelToolExecutor:
                         "tool_start",
                         {"action_id": action.id, "execution_id": execution_id},
                     )
+                    if on_execution is not None:
+                        on_execution(action.id, execution_id)
                     with bind_tool_execution(action.action, action.id, execution_id):
                         return tool_runner(action)
 
