@@ -2851,6 +2851,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             with observe_transport_error():
                 ret = litellm_completion(**observe_chat_usage(transport_kwargs))
             if enable_streaming and on_token is not None:
+                observe_chat_stream(ret, collect_usage=False)
                 chunks: list[ModelResponseStream] = []
                 stream = cast(Iterable[ModelResponseStream], ret)
                 for chunk in self._capture_fragments(stream):
@@ -2902,6 +2903,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                     )
 
                 if enable_streaming and on_token is not None:
+                    observe_chat_stream(ret, collect_usage=False)
                     chunks: list[ModelResponseStream] = []
                     # Some litellm wrappers (lmnr 0.7.47's instrumentor) hand
                     # back a plain sync generator from ``litellm_acompletion``
