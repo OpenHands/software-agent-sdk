@@ -626,6 +626,6 @@ class DirectoryStore:
             if current is not None and current.data == data:
                 return
             if current != previous:
-                raise ArchiveGap(f"Concurrent archive head update for {key}")
+                raise OSError("Trajectory head changed during publish")
             atomic_write_text(dest, data.decode())
             _sync_directory(dest.parent)

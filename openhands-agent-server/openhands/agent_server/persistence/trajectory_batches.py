@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 from openhands.agent_server.persistence.trajectory_archive import (
     ArchiveGap,
     Hash,
+    Head,
     ObjectRef,
     ObjectStore,
     ObjectUnavailable,
@@ -105,19 +106,34 @@ def commit_fragmented(
 
 def archive_through(store: ObjectStore, conversation_id: str) -> int:
     prefix = archive_prefix(conversation_id)
-    head = store.head(f"{prefix}/head.json")
+    head_key, marker_key = f"{prefix}/head.json", f"{prefix}/published.json"
+    head, marker = _head_and_marker(store, head_key, marker_key)
     if head is None:
-        if store.head(f"{prefix}/published.json") is not None:
-            raise ArchiveGap("Previously acknowledged archive head is missing")
         return 0
     seal = read_seal(store, ObjectRef.model_validate_json(head.data))
     if seal.conversation_id != conversation_id:
         raise ArchiveGap("Archive head belongs to another conversation")
     _verify_pins(store, (segment.object for segment in seal.segments))
-    marker_key = f"{prefix}/published.json"
-    if store.head(marker_key) is None:
+    if marker is None:
         _persist(store, marker_key, encode({"conversation_id": conversation_id}))
     return seal.through
+
+
+def _published_head(store: ObjectStore, head_key: str) -> Head:
+    head = store.head(head_key)
+    if head is None:
+        raise ArchiveGap("Previously acknowledged archive head is missing")
+    return head
+
+
+def _head_and_marker(
+    store: ObjectStore, head_key: str, marker_key: str
+) -> tuple[Head | None, Head | None]:
+    head = store.head(head_key)
+    marker = store.head(marker_key)
+    if head is None and marker is not None:
+        head = _published_head(store, head_key)
+    return head, marker
 
 
 def commit_batch(
@@ -213,10 +229,7 @@ def _commit(store: ObjectStore, conversation_id: str, first: int, data: bytes) -
     through = first + len(rows) - 1
     prefix = archive_prefix(conversation_id)
     head_key, marker_key = f"{prefix}/head.json", f"{prefix}/published.json"
-    head = store.head(head_key)
-    marker = store.head(marker_key)
-    if head is None and marker is not None:
-        raise ArchiveGap("Previously acknowledged archive head is missing")
+    head, marker = _head_and_marker(store, head_key, marker_key)
     previous = (
         read_seal(store, ObjectRef.model_validate_json(head.data))
         if head
@@ -282,7 +295,8 @@ def _commit(store: ObjectStore, conversation_id: str, first: int, data: bytes) -
         store, f"{prefix}/seals/{through:012d}-{digest(sealed)}.json", sealed
     )
     if head is None and store.head(marker_key) is not None:
-        raise ArchiveGap("Archive initialization raced with an acknowledged publish")
+        _published_head(store, head_key)
+        raise OSError("Trajectory head changed during publish")
     store.advance(head_key, head, encode(seal_ref.model_dump()))
     if marker is None:
         _persist(store, marker_key, encode({"conversation_id": conversation_id}))

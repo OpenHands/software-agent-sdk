@@ -1,7 +1,9 @@
 import asyncio
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from shutil import rmtree
+from threading import Event
 from uuid import uuid4
 from zipfile import ZipFile
 
@@ -101,6 +103,95 @@ def test_acknowledged_batches_replay_through_the_existing_seal_reader(tmp_path):
     comparison = compare(admission, evidence, None)
     assert comparison["missing_runs"] == [lost_run]
     assert not comparison["shadow_eligible"]
+
+
+@pytest.mark.parametrize(
+    "phase", ["watermark", "read", "staged", "cas", "lost_head", "lost_staged_head"]
+)
+def test_concurrent_publish_during_archive_initialization(tmp_path, phase):
+    conversation = str(uuid4())
+    journal = Journal(tmp_path / "spool", conversation)
+    for sequence in range(1, 5):
+        journal.append("test_record", {"sequence": sequence})
+    prefix, _ = batch_after(journal, 0)
+    for sequence in range(5, 9):
+        journal.append("test_record", {"sequence": sequence})
+    complete, _ = batch_after(journal, 0)
+
+    prefix_key = archive_prefix(conversation)
+    head_key = f"{prefix_key}/head.json"
+    archive = tmp_path / "archive"
+    winner = DirectoryStore(archive)
+    paused = Event()
+    published = Event()
+
+    def wait_for_winner():
+        paused.set()
+        assert published.wait(5)
+
+    class DelayedStore(DirectoryStore):
+        def head(self, key):
+            current = super().head(key)
+            if (
+                phase in ("watermark", "read", "lost_head")
+                and key == head_key
+                and not paused.is_set()
+            ):
+                wait_for_winner()
+            return current
+
+        def put(self, key, data):
+            ref = super().put(key, data)
+            if (
+                phase in ("staged", "lost_staged_head")
+                and key.startswith(f"{prefix_key}/seals/")
+                and not paused.is_set()
+            ):
+                wait_for_winner()
+            return ref
+
+        def advance(self, key, previous, data):
+            if phase == "cas" and not paused.is_set():
+                wait_for_winner()
+            super().advance(key, previous, data)
+
+    delayed = DelayedStore(archive)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        if phase == "watermark":
+            attempt = pool.submit(archive_through, delayed, conversation)
+        else:
+            attempt = pool.submit(commit_batch, delayed, conversation, 1, complete)
+        try:
+            assert paused.wait(5)
+            assert commit_batch(winner, conversation, 1, prefix) == 4
+            if phase in ("lost_head", "lost_staged_head"):
+                (archive / head_key).unlink()
+        finally:
+            published.set()
+        if phase in ("lost_head", "lost_staged_head"):
+            with pytest.raises(
+                ArchiveGap, match="acknowledged archive head is missing"
+            ):
+                attempt.result()
+            assert winner.head(head_key) is None
+            return
+        if phase in ("staged", "cas"):
+            with pytest.raises(OSError, match="head changed during publish"):
+                attempt.result()
+        else:
+            assert attempt.result() == (4 if phase == "watermark" else 8)
+
+    assert commit_batch(delayed, conversation, 1, complete) == 8
+    head = delayed.head(head_key)
+    assert head is not None
+    seal = read_seal(delayed, ObjectRef.model_validate_json(head.data))
+    assert [(segment.first, segment.last) for segment in seal.segments] == [
+        (1, 4),
+        (5, 8),
+    ]
+    assert [
+        decoded.record.sequence for decoded in read_segments(delayed, seal)
+    ] == list(range(1, 9))
 
 
 @pytest.mark.parametrize("corrupt", [False, True])
