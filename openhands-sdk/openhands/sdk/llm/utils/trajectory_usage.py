@@ -30,7 +30,7 @@ def reported_cost(value: object) -> float | None:
 
 def _header_cost(
     response: ModelResponse | ResponsesAPIResponse | CustomStreamWrapper,
-) -> float | None:
+) -> tuple[bool, float | None]:
     headers_from_transport = (
         response._response_headers
         if isinstance(response, (ModelResponse, CustomStreamWrapper))
@@ -39,10 +39,17 @@ def _header_cost(
     hidden = response._hidden_params or {}
     for headers in (headers_from_transport, hidden.get("headers")):
         if isinstance(headers, Mapping):
-            for name, value in headers.items():
-                if isinstance(name, str) and name.lower() == _COST_HEADER:
-                    return reported_cost(value)
-    return None
+            found, cost = observed_cost_header(headers)
+            if found:
+                return found, cost
+    return False, None
+
+
+def observed_cost_header(headers: Mapping[str, object]) -> tuple[bool, float | None]:
+    for name, value in headers.items():
+        if isinstance(name, str) and name.lower() == _COST_HEADER:
+            return True, reported_cost(value)
+    return False, None
 
 
 def _fields(
@@ -123,7 +130,7 @@ def observe_chat_stream(stream: object) -> None:
     attempt = active_usage_attempt()
     if attempt is None or not isinstance(stream, CustomStreamWrapper):
         return
-    attempt.header_cost = _header_cost(stream)
+    attempt.header_cost_observed, attempt.header_cost = _header_cost(stream)
     if (
         not attempt.openai_adapter
         or type(stream) is not CustomStreamWrapper
@@ -154,9 +161,9 @@ def record_response_usage(
         return
     observation = attempt.usage_observation
     tokens: dict[str, int] = {}
-    cost = _header_cost(response)
-    if cost is None:
-        cost = attempt.header_cost
+    cost = attempt.header_cost
+    if not attempt.header_cost_observed:
+        _, cost = _header_cost(response)
     source = "provider_header" if cost is not None else None
     if observation is not None and observation.response_id in (None, response.id):
         tokens = observation.tokens
