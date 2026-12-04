@@ -1,7 +1,9 @@
 import hashlib
 import json
+from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from dataclasses import asdict, dataclass, field
+from heapq import heapify, heappop, heappush
 from pathlib import PurePosixPath
 from typing import Any, Literal
 from uuid import UUID
@@ -23,6 +25,7 @@ from openhands.agent_server.persistence.trajectory_archive import (
     Hash,
     ObjectRef,
     ObjectStore,
+    ProviderInterval,
     coverage,
     read_seal,
     read_segments,
@@ -63,6 +66,7 @@ class Candidate(BaseModel):
     source: Literal["legacy", "shadow"]
     archive: ObjectRef
     provider_requests: list[Hash] | None = None
+    provider_intervals: list[ProviderInterval] | None = None
     evidence: dict[str, Hash] = Field(default_factory=dict)
     runs: dict[str, str] = Field(default_factory=dict)
     inputs: dict[str, Hash] = Field(default_factory=dict)
@@ -342,6 +346,7 @@ def verify_candidate(
                 update={
                     "evidence": report.evidence,
                     "provider_requests": report.provider_requests,
+                    "provider_intervals": report.provider_intervals,
                     "runs": report.runs,
                     "inputs": report.inputs,
                     "input_events": report.input_events,
@@ -507,6 +512,46 @@ def _unwitnessed_runs(admission: Admission, run_ids: set[str]) -> list[str]:
     return sorted(run_ids - (starts & ends))
 
 
+def _provider_census_gap(
+    expected: list[str],
+    observed: list[ProviderInterval] | None,
+    *,
+    allow_tail: bool = False,
+) -> str | None:
+    if observed is None:
+        return "unverified_provider_requests"
+    if len(observed) < len(expected) or (
+        not allow_tail and len(observed) != len(expected)
+    ):
+        return f"provider_request_count:{len(observed)}/{len(expected)}"
+    by_start: list[tuple[int, int, str]] = []
+    for interval in observed:
+        if interval.end is None or interval.start >= interval.end:
+            return "unverified_provider_requests"
+        by_start.append((interval.start, interval.end, interval.digest))
+    by_start.sort()
+    pending = [(end, i) for i, (_, end, _) in enumerate(by_start)]
+    heapify(pending)
+    available: dict[str, list[tuple[int, int]]] = defaultdict(list)
+    consumed: set[int] = set()
+    next_start = 0
+    for position, signature in enumerate(expected, 1):
+        while pending[0][1] in consumed:
+            heappop(pending)
+        earliest_end = pending[0][0]
+        while next_start < len(by_start) and by_start[next_start][0] <= earliest_end:
+            _, end, digest_ = by_start[next_start]
+            heappush(available[digest_], (end, next_start))
+            next_start += 1
+        choices = available[signature]
+        if not choices:
+            return f"provider_request_mismatch:{position}"
+        # Matching the earliest end leaves the fewest constraints on later requests.
+        _, index = heappop(choices)
+        consumed.add(index)
+    return None
+
+
 def compare(
     admission: Admission,
     shadow: Coverage,
@@ -536,21 +581,12 @@ def compare(
     expected_requests = admission.expected_provider_requests
     provider_requests_verified = None
     if expected_requests is not None:
-        observed = shadow.provider_requests
-        provider_requests_verified = expected_requests == observed
-        if observed is None:
-            gaps.append("unverified_provider_requests")
-        elif len(expected_requests) != len(observed):
-            gaps.append(
-                f"provider_request_count:{len(observed)}/{len(expected_requests)}"
-            )
-        elif expected_requests != observed:
-            first = next(
-                i
-                for i, pair in enumerate(zip(expected_requests, observed))
-                if pair[0] != pair[1]
-            )
-            gaps.append(f"provider_request_mismatch:{first + 1}")
+        provider_gap = _provider_census_gap(
+            expected_requests, shadow.provider_intervals
+        )
+        provider_requests_verified = provider_gap is None
+        if provider_gap is not None:
+            gaps.append(provider_gap)
     if len(_identities(shadow.runs)) != len(shadow.runs):
         gaps.append("duplicate_run_identity")
     if admission.witness is None:
@@ -633,6 +669,7 @@ def compare(
         ),
         "shadow": {
             **asdict(shadow),
+            "provider_requests": shadow.provider_requests,
             "child_runs": sorted(shadow.child_runs),
             "missing_links": sorted(shadow.missing_links),
             "utility_actions": sorted(shadow.utility_actions),
@@ -729,12 +766,7 @@ def select(
             )
             and not scope.cancelled_runs.intersection(_identities(item.runs))
             and scope.runs <= finished
-            and (
-                admission.expected_provider_requests is None
-                or item.provider_requests is not None
-                and item.provider_requests[: len(admission.expected_provider_requests)]
-                == admission.expected_provider_requests
-            )
+            and _covers_provider_census(item, admission)
             and _covers_witness_prefix(item, admission.witness)
         )
 
@@ -770,15 +802,21 @@ def select(
                 and admission.external_run_ids is not None
                 and (not admission.expected_inputs or ingress_receipts is not None)
                 and admission.witness is not None
-                and (
-                    admission.expected_provider_requests is None
-                    or item.provider_requests == admission.expected_provider_requests
-                )
                 and item.facts == admission.witness
                 and not item.proof_gaps
             )
             return item, "verified" if exact else "recoverable_prefix"
     return None, "conflicting_or_incomparable_evidence"
+
+
+def _covers_provider_census(candidate: Candidate, admission: Admission) -> bool:
+    expected = admission.expected_provider_requests
+    if expected is None:
+        return True
+    intervals, through = candidate.provider_intervals, admission.expected_through
+    if intervals is not None and through is not None:
+        intervals = [interval for interval in intervals if interval.start <= through]
+    return _provider_census_gap(expected, intervals, allow_tail=through is None) is None
 
 
 def _covers_witness_prefix(candidate: Candidate, witness: WitnessFacts | None) -> bool:

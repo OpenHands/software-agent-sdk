@@ -1,6 +1,8 @@
 import json
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from threading import Event
 from uuid import UUID, uuid4
 
 import pytest
@@ -10,6 +12,7 @@ from pydantic import SecretStr
 from openhands.agent_server.persistence.trajectory import main
 from openhands.agent_server.persistence.trajectory_archive import (
     DirectoryStore,
+    ProviderInterval,
     coverage,
     read_seal,
     read_segments,
@@ -20,6 +23,7 @@ from openhands.agent_server.persistence.trajectory_validation import (
     Admission,
     CandidateSource,
     WitnessFacts,
+    _provider_census_gap,
     compare_verified_archive,
     read_witness,
     select,
@@ -29,6 +33,7 @@ from openhands.sdk.event import Condensation, MessageEvent
 from openhands.sdk.llm import LLM, Message, TextContent
 from openhands.sdk.observability.trajectory_capture import (
     ShadowCapture,
+    capture_operation,
     capture_run,
     use_admission,
     use_ingress,
@@ -127,6 +132,111 @@ def test_provider_inventory_preserves_retries_inputs_and_tools(tmp_path):
     with_tools = digest(encode(["mock", "messages", messages, tools]))
     without_tools = digest(encode(["mock", "messages", messages, None]))
     assert actual.provider_requests == [with_tools, with_tools, without_tools]
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_provider_inventory_accepts_only_causally_possible_wire_reordering(
+    tmp_path, monkeypatch, overlap
+):
+    journal = Journal(tmp_path / "shadow", "conversation")
+    witness = Journal(tmp_path / "witness", "conversation")
+    capture = ShadowCapture(journal, witness, origin="evaluation")
+    ticket = capture.admit()
+    assert ticket is not None
+    title_started, release_title = Event(), Event()
+    wire = {}
+
+    def provider(**kwargs):
+        messages = kwargs["messages"]
+        name = messages[0]["content"][0]["text"]
+        if name == "title" and overlap:
+            title_started.set()
+            assert release_title.wait(5)
+        wire[name] = digest(
+            encode([kwargs["model"], "messages", messages, kwargs.get("tools")])
+        )
+        return ModelResponse(
+            id=f"provider-{name}",
+            model="gpt-4o",
+            choices=[{"index": 0, "message": {"role": "assistant", "content": "ok"}}],
+        )
+
+    monkeypatch.setattr("openhands.sdk.llm.llm.litellm_completion", provider)
+    llm = LLM(model="gpt-4o", api_key=SecretStr("example"))
+
+    def complete(name):
+        llm.completion(
+            messages=[Message(role="system", content=[TextContent(text=name)])]
+        )
+
+    def title():
+        with capture_operation("title_generation", "Generate title", capture=capture):
+            complete("title")
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(title)
+        try:
+            if overlap:
+                assert title_started.wait(5)
+            else:
+                future.result(timeout=5)
+            with (
+                use_admission(ticket),
+                capture_run(capture, lambda: None, lambda: "finished"),
+            ):
+                complete("turn")
+        finally:
+            release_title.set()
+        future.result(timeout=5)
+
+    assert list(wire) == (["turn", "title"] if overlap else ["title", "turn"])
+    store = DirectoryStore(tmp_path / "archive")
+    ref = seal_journal(journal, store)
+    through = read_seal(store, ref).through
+    census = [wire["turn"], wire["title"]]
+    admission = read_witness(witness, "evaluation", {ticket.run_id}).model_copy(
+        update={"expected_through": through, "expected_provider_requests": census}
+    )
+    report = compare_verified_archive(store, ref, admission.model_dump_json().encode())
+    assert report["shadow"]["provider_requests"] == [wire["title"], wire["turn"]]
+    assert report["provider_requests_verified"] is overlap
+    assert report["shadow_eligible"] is overlap, report
+    candidate = verify_candidate(
+        store,
+        CandidateSource(source="shadow", store=str(store.root), archive=ref),
+        "conversation",
+        collect_provider_requests=True,
+    )
+    if overlap:
+        assert select(admission, [candidate]) == (candidate, "verified")
+        without_watermark = admission.model_copy(update={"expected_through": None})
+        assert select(without_watermark, [candidate]) == (
+            candidate,
+            "recoverable_prefix",
+        )
+        assert not report["shadow_gaps"]
+    else:
+        assert select(admission, [candidate]) == (None, "missing_verified_evidence")
+        assert report["shadow_gaps"] == ["provider_request_mismatch:1"]
+
+
+@pytest.mark.parametrize(
+    ("expected", "gap"),
+    [
+        (["a", "b", "a", "c"], None),
+        (["b", "a", "a", "c"], "provider_request_mismatch:1"),
+        (["a", "b", "c", "a"], "provider_request_mismatch:3"),
+        (["a", "b", "c"], "provider_request_count:4/3"),
+    ],
+)
+def test_provider_inventory_matches_repeated_hashes_within_causality(expected, gap):
+    observed = [
+        ProviderInterval("a", 1, 9),
+        ProviderInterval("a", 2, 3),
+        ProviderInterval("b", 4, 5),
+        ProviderInterval("c", 10, 11),
+    ]
+    assert _provider_census_gap(expected, observed) == gap
 
 
 def test_comparison_binds_accepted_ingress_and_decoded_archive(
@@ -776,12 +886,14 @@ def test_coverage_separates_worker_completion_from_native_outcome(tmp_path, outc
         externally_enumerated=True,
         external_run_ids={"run"},
         expected_through=observed.through,
+        expected_provider_requests=[],
         evidence=observed.evidence,
         witness=WitnessFacts(
             version=2, native_events=observed.native_events, provider_attempts={}
         ),
     )
     report = compare_verified_archive(store, ref, admission.model_dump_json().encode())
+    assert report["provider_requests_verified"] is True
     finished_execution = outcomes in {"matched", "late", "bound_after_run"}
     assert report["shadow_eligible"] is (outcomes in {"matched", "bound_after_run"})
     assert ("unbound_worker_outcome:left-late" in report["shadow_gaps"]) is (
