@@ -1,14 +1,22 @@
 """Fetching utilities for extensions."""
 
 import hashlib
+import re
 from enum import StrEnum
 from pathlib import Path
 
+from filelock import Timeout
+
 from openhands.sdk.git.cached_repo import GitHelper, try_cached_clone_or_update
+from openhands.sdk.git.exceptions import GitCommandError
 from openhands.sdk.git.utils import extract_repo_name, is_git_url, normalize_git_url
 from openhands.sdk.logger import get_logger
 from openhands.sdk.utils.path import is_local_path_source
-from openhands.sdk.utils.redact import redact_url_credentials
+from openhands.sdk.utils.redact import (
+    redact_text_secrets,
+    redact_url_credentials,
+    redact_url_credentials_in_text,
+)
 
 
 logger = get_logger(__name__)
@@ -16,6 +24,18 @@ logger = get_logger(__name__)
 
 class ExtensionFetchError(Exception):
     """Raised when fetching an extension fails."""
+
+
+class TransientExtensionFetchError(ExtensionFetchError):
+    """A temporary failure fetching an extension."""
+
+
+_TRANSIENT_GIT_ERROR = re.compile(
+    r"returned error: 5\d\d\b|failed to connect|connection refused|connection reset|"
+    r"could not resolve (?:host|proxy)|temporary failure in name resolution|"
+    r"timed out|timeout was reached|http2 framing layer",
+    re.IGNORECASE,
+)
 
 
 class SourceType(StrEnum):
@@ -288,18 +308,33 @@ def _fetch_remote_source_with_resolution(
     repo_cache_path = get_cache_path(url, cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
 
-    result = try_cached_clone_or_update(
-        url=url,
-        repo_path=repo_cache_path,
-        ref=ref,
-        update=update,
-        git_helper=git_helper,
-    )
-
-    if result is None:
-        raise ExtensionFetchError(
-            f"Failed to fetch extension from {redact_url_credentials(source)}"
+    safe_source = redact_text_secrets(redact_url_credentials(source))
+    failure = f"Failed to fetch extension from {safe_source}"
+    try:
+        try_cached_clone_or_update(
+            url=url,
+            repo_path=repo_cache_path,
+            ref=ref,
+            update=update,
+            git_helper=git_helper,
+            raise_on_failure=True,
         )
+    except Timeout as exc:
+        raise TransientExtensionFetchError(
+            f"{failure}: timed out waiting for the repository cache lock"
+        ) from exc
+    except GitCommandError as exc:
+        error_type = (
+            TransientExtensionFetchError
+            if _TRANSIENT_GIT_ERROR.search(exc.stderr)
+            else ExtensionFetchError
+        )
+        lines = exc.stderr.strip().splitlines()
+        detail = lines[-1] if lines else f"git exited with status {exc.exit_code}"
+        detail = redact_text_secrets(redact_url_credentials_in_text(detail))
+        raise error_type(f"{failure}: {detail}") from exc
+    except Exception as exc:
+        raise ExtensionFetchError(failure) from exc
 
     # Get the actual commit SHA that was checked out
     try:
