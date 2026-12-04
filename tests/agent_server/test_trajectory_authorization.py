@@ -29,7 +29,8 @@ from openhands.agent_server.persistence.trajectory_validation import (
     select,
     verify_candidate,
 )
-from openhands.sdk.event import Condensation, MessageEvent
+from openhands.sdk.event import AgentErrorEvent, Condensation, MessageEvent
+from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.llm import LLM, Message, TextContent
 from openhands.sdk.observability.trajectory_capture import (
     ShadowCapture,
@@ -858,7 +859,17 @@ def test_migration_requires_inputs_and_final_prefix(enrolled_archive):
 
 
 @pytest.mark.parametrize(
-    "outcomes", ["matched", "crossed", "cancelled", "late", "bound_after_run"]
+    "outcomes",
+    [
+        "matched",
+        "crossed",
+        "cancelled",
+        "late",
+        "bound_after_run",
+        "legacy_bound_error",
+        "orphan_tool_error",
+        "conversation_error",
+    ],
 )
 def test_coverage_separates_worker_completion_from_native_outcome(tmp_path, outcomes):
     journal = Journal(tmp_path / "spool", "conversation")
@@ -874,7 +885,14 @@ def test_coverage_separates_worker_completion_from_native_outcome(tmp_path, outc
                 "action_id": None,
             },
             run_id="run",
-            payloads=({"id": action_id, "kind": "ActionEvent"},),
+            payloads=(
+                {
+                    "id": action_id,
+                    "kind": "ActionEvent",
+                    "tool_name": "terminal",
+                    "tool_call_id": "shared-provider",
+                },
+            ),
         )
         journal.append(
             "tool_start",
@@ -884,13 +902,23 @@ def test_coverage_separates_worker_completion_from_native_outcome(tmp_path, outc
     delayed = []
     for action_id, other in (("left", "right"), ("right", "left")):
         cancelled = action_id == "left" and outcomes in {"cancelled", "late"}
+        legacy_error = action_id == "left" and outcomes == "legacy_bound_error"
         event_id = f"{action_id}-result"
         outcome = {
             "id": event_id,
             "kind": "AgentErrorEvent" if cancelled else "ObservationEvent",
             "action_id": action_id,
             "observation": {"is_error": False},
+            "tool_name": "terminal",
+            "tool_call_id": "shared-provider",
         }
+        if legacy_error:
+            outcome = AgentErrorEvent(
+                id=event_id,
+                tool_name="terminal",
+                tool_call_id="shared-provider",
+                error="Tool failed",
+            ).model_dump(mode="json", exclude={"action_id"})
         if cancelled:
             journal.append(
                 "tool_batch_interrupted",
@@ -911,7 +939,11 @@ def test_coverage_separates_worker_completion_from_native_outcome(tmp_path, outc
         link = {
             "action_id": action_id,
             "event_id": event_id,
-            "status": "cancelled" if cancelled else "success",
+            "status": "cancelled"
+            if cancelled
+            else "error"
+            if legacy_error
+            else "success",
         }
         journal.append("tool_outcome", link, run_id="run")
         if not cancelled or outcomes == "late":
@@ -927,6 +959,35 @@ def test_coverage_separates_worker_completion_from_native_outcome(tmp_path, outc
                 delayed.append((result, outcome))
             else:
                 journal.append("tool_result", result, run_id="run", payloads=(outcome,))
+    if outcomes in {"orphan_tool_error", "conversation_error"}:
+        extra_error = (
+            AgentErrorEvent(
+                id="extra-error",
+                tool_name="terminal",
+                tool_call_id="shared-provider",
+                error="Unowned tool failure",
+                parent_id="right-result",
+            )
+            if outcomes == "orphan_tool_error"
+            else ConversationErrorEvent(
+                id="extra-error",
+                detail="Conversation failed",
+                code="RuntimeError",
+                source="environment",
+                parent_id="right-result",
+            )
+        )
+        journal.append(
+            "event",
+            {
+                "event_id": extra_error.id,
+                "event_kind": extra_error.kind,
+                "parent_id": extra_error.parent_id,
+                "action_id": None,
+            },
+            run_id="run",
+            payloads=(extra_error.model_dump(mode="json", exclude={"action_id"}),),
+        )
     journal.append("run_end", {"status": "finished"}, run_id="run")
     for result, outcome in delayed:
         journal.append("tool_result", result, run_id="run", payloads=(outcome,))
@@ -947,15 +1008,40 @@ def test_coverage_separates_worker_completion_from_native_outcome(tmp_path, outc
     )
     report = compare_verified_archive(store, ref, admission.model_dump_json().encode())
     assert report["provider_requests_verified"] is True
-    finished_execution = outcomes in {"matched", "late", "bound_after_run"}
-    assert report["shadow_eligible"] is (outcomes in {"matched", "bound_after_run"})
+    eligible = outcomes in {
+        "matched",
+        "bound_after_run",
+        "legacy_bound_error",
+        "conversation_error",
+    }
+    assert report["shadow_eligible"] is eligible
+    assert (report["delivery_authorization"] is not None) is eligible
+    assert ("unbound_agent_error:extra-error" in report["shadow_gaps"]) is (
+        outcomes == "orphan_tool_error"
+    )
+    if outcomes == "orphan_tool_error":
+        assert report["shadow_gaps"] == ["unbound_agent_error:extra-error"]
+        assert not any(report["stores"]["shadow"].values())
+        candidate = verify_candidate(
+            store,
+            CandidateSource(source="shadow", store=str(store.root), archive=ref),
+            "conversation",
+        )
+        old_admission = admission.model_copy(
+            update={"witness": None, "expected_provider_requests": None}
+        )
+        assert select(old_admission, [candidate]) == (candidate, "recoverable_prefix")
     assert ("unbound_worker_outcome:left-late" in report["shadow_gaps"]) is (
         outcomes == "late"
     )
     assert ("execution_owner:left" in report["shadow_gaps"]) is (outcomes == "crossed")
-    assert observed.executions["left"] == (
-        "success" if finished_execution else "unfinished"
-    )
-    assert observed.actions["left"] == (
-        ["cancelled"] if outcomes in {"cancelled", "late"} else ["success"]
-    )
+    assert observed.executions["left"] == {
+        "crossed": "unfinished",
+        "cancelled": "unfinished",
+        "legacy_bound_error": "error",
+    }.get(outcomes, "success")
+    assert observed.actions["left"] == {
+        "cancelled": ["cancelled"],
+        "late": ["cancelled"],
+        "legacy_bound_error": ["error"],
+    }.get(outcomes, ["success"])
