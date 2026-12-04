@@ -15,6 +15,9 @@ from openhands.agent_server.persistence.trajectory_archive import (
     seal_journal,
 )
 from openhands.agent_server.persistence.trajectory_gcs import GCSStore
+from openhands.agent_server.persistence.trajectory_provider_census import (
+    read_provider_census,
+)
 from openhands.agent_server.persistence.trajectory_validation import (
     INGRESS_RECEIPTS,
     Admission,
@@ -64,6 +67,10 @@ def main() -> None:
             help="Independent provider fingerprints in arrival order as a JSON array",
         )
         command.add_argument("--expected-through", type=int)
+    census = commands.add_parser(
+        "provider-census", help="Export fingerprints from a closed external recorder"
+    )
+    census.add_argument("recording", type=Path)
     read = commands.add_parser("read")
     read.add_argument("store")
     read.add_argument("seal", type=Path)
@@ -89,6 +96,10 @@ def main() -> None:
 
 
 def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    if args.command == "provider-census":
+        print(json.dumps(read_provider_census(args.recording)))
+        return
+
     if args.command == "select":
         admission = Admission.model_validate_json(args.admission.read_bytes())
         sources = TypeAdapter(list[CandidateSource]).validate_json(
