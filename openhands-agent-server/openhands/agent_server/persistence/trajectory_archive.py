@@ -346,6 +346,7 @@ class Coverage:
     events: dict[str, str] = field(default_factory=dict)
     inputs: dict[str, str] = field(default_factory=dict)
     input_events: dict[str, str] = field(default_factory=dict)
+    input_dispatches: dict[str, list[str]] = field(default_factory=dict)
     evidence: dict[str, str] = field(default_factory=dict)
     utility_actions: set[str] = field(default_factory=set)
     executions: dict[str, str] = field(default_factory=dict)
@@ -1211,6 +1212,7 @@ def coverage(
     tools = _ToolCoverage(result)
     models = _ModelCoverage(result)
     children = _ChildCoverage(result, tools, models)
+    root_inputs: set[str] = set()
     for item in records:
         record, data = item.record, item.record.data
         result.through = record.sequence
@@ -1248,7 +1250,29 @@ def coverage(
                     result.observed_gaps.append(f"invalid_run_end:{record.run_id}")
                 if data.get("child_conversation_id"):
                     result.child_runs.add(record.run_id)
+                elif (
+                    record.kind == "run_start"
+                    and isinstance(branch_head := data.get("branch_head"), str)
+                    and branch_head in root_inputs
+                ):
+                    result.input_dispatches.setdefault(branch_head, []).append(
+                        record.run_id
+                    )
                 result.runs[record.run_id] = data.get("status", "unfinished")
+            case "input_dispatch":
+                event_id = data["event_id"]
+                if (
+                    record.run_id is None
+                    or data.get("child_conversation_id")
+                    or result.events.get(event_id) != "MessageEvent"
+                ):
+                    result.observed_gaps.append(
+                        f"unbound_input_dispatch:{record.sequence}"
+                    )
+                elif event_id in root_inputs:
+                    runs = result.input_dispatches.setdefault(event_id, [])
+                    if record.run_id not in runs:
+                        runs.append(record.run_id)
             case "attempt_start":
                 models.provider_start(item)
                 models.attempt_start(record)
@@ -1304,6 +1328,8 @@ def coverage(
                     else:
                         result.inputs[ref] = checksum
                         result.input_events[ref] = event_id
+                        if not child:
+                            root_inputs.add(event_id)
                 action_id = data["action_id"]
                 if action_id is not None and action_id not in result.actions:
                     result.missing_links.add(f"action:{action_id}")

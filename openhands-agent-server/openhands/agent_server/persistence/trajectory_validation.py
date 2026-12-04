@@ -74,6 +74,7 @@ class Candidate(BaseModel):
     runs: dict[str, str] = Field(default_factory=dict)
     inputs: dict[str, Hash] = Field(default_factory=dict)
     input_events: dict[str, str] = Field(default_factory=dict)
+    input_dispatches: dict[str, list[str]] = Field(default_factory=dict)
     through: NonNegativeInt | None = None
     gaps: list[str] = Field(default_factory=list)
     proof_gaps: list[str] = Field(default_factory=list)
@@ -150,6 +151,7 @@ class DeliveryAuthorization(BaseModel):
     decoded_sha256: Hash
     provider_requests_verified: Literal[True]
     provider_final_hop_source_sha256: Hash
+    ingress_input_dispatches_sha256: Hash
 
 
 def _identity(value: str) -> str:
@@ -356,6 +358,7 @@ def verify_candidate(
                     "runs": report.runs,
                     "inputs": report.inputs,
                     "input_events": report.input_events,
+                    "input_dispatches": report.input_dispatches,
                     "through": report.through,
                     "gaps": _partial_state(report),
                     "proof_gaps": sorted(set(report.proof_gaps)),
@@ -394,6 +397,9 @@ class _AdmissionScope:
     independent_runs: set[str]
     cancelled_runs: set[str] = field(default_factory=set)
     input_events: dict[str, str] = field(default_factory=dict)
+    requested_input_dispatches: dict[str, tuple[str, str | None]] = field(
+        default_factory=dict
+    )
     gaps: list[str] = field(default_factory=list)
 
 
@@ -500,10 +506,35 @@ def _admission_scope(
                 continue
             inputs[ref] = accepted.input_sha256
             scope.input_events[ref] = accepted.event_id
+            if True in run_intents and ingress_kind in {"input", "launch"}:
+                claimed_run = next(
+                    (receipt.run_id for receipt in receipts if receipt.run_id), None
+                )
+                scope.requested_input_dispatches[ref] = (
+                    accepted.event_id,
+                    claimed_run,
+                )
     if inputs != _input_index(admission.expected_inputs):
         scope.gaps.append("ingress_input_inventory_mismatch")
     scope.runs.difference_update(scope.cancelled_runs)
     return scope
+
+
+def _verified_ingress_dispatches(
+    scope: _AdmissionScope, input_dispatches: dict[str, list[str]]
+) -> dict[str, str]:
+    observed = {
+        _identity(event_id): (_identities(run_ids) & scope.runs)
+        for event_id, run_ids in input_dispatches.items()
+    }
+    verified = {}
+    for ref, (event_id, run_id) in scope.requested_input_dispatches.items():
+        runs = observed.get(event_id, set())
+        if run_id is not None:
+            runs = runs & {run_id}
+        if runs:
+            verified[ref] = min(runs)
+    return verified
 
 
 def _unwitnessed_runs(admission: Admission, run_ids: set[str]) -> list[str]:
@@ -651,6 +682,11 @@ def compare(
         for ref, event_id in scope.input_events.items()
         if input_events.get(ref) != event_id
     )
+    ingress_dispatches = _verified_ingress_dispatches(scope, shadow.input_dispatches)
+    ingress_gaps = set(scope.gaps) | {
+        f"unproven_ingress_dispatch:{ref}"
+        for ref in scope.requested_input_dispatches.keys() - ingress_dispatches.keys()
+    }
     return {
         "conversation_id": admission.conversation_id,
         "origin": admission.origin,
@@ -676,7 +712,8 @@ def compare(
         "unregistered_inputs": unregistered_inputs,
         "conflicting_inputs": conflicting_inputs,
         "conflicting_input_events": conflicting_input_events,
-        "ingress_gaps": sorted(set(scope.gaps)),
+        "ingress_gaps": sorted(ingress_gaps),
+        "ingress_input_dispatches": ingress_dispatches,
         "stores": stores,
         "legacy_gaps": legacy.gaps if legacy else ["archive missing"],
         "shadow_gaps": sorted(set(gaps)),
@@ -690,7 +727,7 @@ def compare(
                 or unregistered_inputs
                 or conflicting_inputs
                 or conflicting_input_events
-                or scope.gaps
+                or ingress_gaps
                 or gaps
                 or any(stores["shadow"].values())
             )
@@ -752,6 +789,9 @@ def compare_verified_archive(
             decoded_sha256=checksum.hexdigest(),
             provider_requests_verified=True,
             provider_final_hop_source_sha256=observation.source_sha256,
+            ingress_input_dispatches_sha256=digest(
+                encode(report["ingress_input_dispatches"])
+            ),
         ).model_dump()
         if report["shadow_eligible"] and observation is not None
         else None
@@ -838,6 +878,8 @@ def select(
                 and admission.witness is not None
                 and item.facts == admission.witness
                 and not item.proof_gaps
+                and _verified_ingress_dispatches(scope, item.input_dispatches).keys()
+                == scope.requested_input_dispatches.keys()
             )
             return item, "verified" if exact else "recoverable_prefix"
     return None, "conflicting_or_incomparable_evidence"

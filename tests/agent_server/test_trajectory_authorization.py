@@ -83,7 +83,7 @@ def enrolled_archive(tmp_path):
             "channel": "web",
             "author": "unknown",
             "input_sha256": checksum,
-            "run_requested": True,
+            "run_requested": kind == "input",
         }
         if kind == "launch":
             request["launch_ref"] = ingress_id.hex
@@ -98,7 +98,10 @@ def enrolled_archive(tmp_path):
         )
     ticket = capture.admit()
     assert ticket is not None
-    with use_admission(ticket), capture_run(capture, lambda: None, lambda: "finished"):
+    with (
+        use_admission(ticket),
+        capture_run(capture, lambda: str(ingress_id), lambda: "finished"),
+    ):
         pass
     admission = read_witness(witness, "interactive", {ticket.run_id}).model_copy(
         update={
@@ -133,6 +136,97 @@ def test_provider_inventory_finds_a_call_missing_from_both_spools(enrolled_archi
             assert (
                 report["delivery_authorization"]["provider_requests_verified"] is True
             )
+
+
+@pytest.mark.parametrize(
+    "dispatch", ["missing", "observed", "separate_run", "run_false"]
+)
+def test_completed_followup_requires_native_dispatch(tmp_path, dispatch):
+    journal = Journal(tmp_path / "shadow", "conversation")
+    witness = Journal(tmp_path / "witness", "conversation")
+    capture = ShadowCapture(journal, witness, origin="interactive")
+    receipts = []
+    expected_inputs = {}
+
+    def accept(user_id, run):
+        message = Message(role="user", content=[TextContent(text=user_id)])
+        event = MessageEvent(id=user_id, source="user", llm_message=message)
+        with use_ingress(user_id):
+            capture.witness_event(event)
+            capture.append_event(event)
+        checksum = digest(encode(message.model_dump(include={"role", "content"})))
+        expected_inputs[user_id] = checksum
+        receipt = {
+            "conversation_id": "conversation",
+            "ingress_ref": user_id,
+            "kind": "input",
+            "input_sha256": checksum,
+            "run_requested": run,
+        }
+        receipts.extend(
+            [
+                {**receipt, "phase": "requested"},
+                {**receipt, "phase": "accepted", "event_id": user_id},
+            ]
+        )
+        if run:
+            receipts.append({**receipt, "phase": "completed", "event_id": user_id})
+
+    accept("first", True)
+    ticket = capture.admit()
+    assert ticket is not None
+    head = "first"
+    with use_admission(ticket), capture_run(capture, lambda: head, lambda: "finished"):
+        accept("followup", dispatch != "run_false")
+        head = "followup"
+        if dispatch == "observed":
+            capture.append("input_dispatch", {"event_id": head})
+    admitted = {ticket.run_id}
+    if dispatch == "separate_run":
+        after = capture.admit()
+        assert after is not None
+        admitted.add(after.run_id)
+        with (
+            use_admission(after),
+            capture_run(capture, lambda: head, lambda: "finished"),
+        ):
+            pass
+    store = DirectoryStore(tmp_path / "archive")
+    seal = seal_journal(journal, store)
+    admission = read_witness(witness, "interactive", admitted).model_copy(
+        update={
+            "expected_inputs": expected_inputs,
+            "expected_through": read_seal(store, seal).through,
+            "expected_provider_requests": [],
+            "provider_request_observation": _final_hop_observation("conversation"),
+        }
+    )
+    receipt_bytes = encode(receipts)
+    report = compare_verified_archive(
+        store,
+        seal,
+        admission.model_dump_json().encode(),
+        ingress_receipt_bytes=receipt_bytes,
+    )
+    assert report["provider_requests_verified"] is True
+    assert report["conflicting_input_events"] == []
+    expected_gap = (
+        ["unproven_ingress_dispatch:followup"] if dispatch == "missing" else []
+    )
+    assert report["ingress_gaps"] == expected_gap
+    assert bool(report["delivery_authorization"]) is (dispatch != "missing")
+    candidate = verify_candidate(
+        store,
+        CandidateSource(source="shadow", store=str(store.root), archive=seal),
+        "conversation",
+        collect_provider_requests=True,
+    )
+    disposition = "recoverable_prefix" if dispatch == "missing" else "verified"
+    assert select(
+        admission,
+        [candidate],
+        ingress_receipts=INGRESS_RECEIPTS.validate_json(receipt_bytes),
+    ) == (candidate, disposition)
 
 
 def test_provider_inventory_preserves_retries_inputs_and_tools(tmp_path):
@@ -316,6 +410,9 @@ def test_comparison_binds_accepted_ingress_and_decoded_archive(
         "schema_version": 2,
         "provider_requests_verified": True,
         "provider_final_hop_source_sha256": observation.source_sha256,
+        "ingress_input_dispatches_sha256": digest(
+            encode(comparison["ingress_input_dispatches"])
+        ),
         "conversation_id": admission.conversation_id,
         "seal_ref": ref.model_dump(),
         "through": 4,
@@ -825,6 +922,9 @@ def test_comparison_withholds_authorization(failure, field, enrolled_archive):
             for row in receipts
             if (row["ingress_ref"], row["phase"]) != (launch_ref, "completed")
         ]
+        for row in receipts:
+            if row["ingress_ref"] == launch_ref and "run_requested" in row:
+                row["run_requested"] = True
     elif failure == "wrong_event":
         accepted = next(row for row in receipts if row["phase"] == "accepted")
         accepted["event_id"] = uuid4().hex

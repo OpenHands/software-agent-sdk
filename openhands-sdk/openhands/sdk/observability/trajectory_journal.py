@@ -263,6 +263,8 @@ def boundary_evidence(
     match kind:
         case "run_start" | "run_end":
             key = run_id
+        case "input_dispatch":
+            key = f"{run_id}:{data['event_id']}"
         case "operation_start" | "operation_end":
             key = data["operation_id"]
             values = {**values, "run_id": run_id}

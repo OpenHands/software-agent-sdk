@@ -71,8 +71,16 @@ the witness. Supply independently enumerated run IDs, the final acknowledged
 watermark, and a mapping from accepted input references to checksums. For Cloud
 conversations, supply the full verified ingress inventory, including requested,
 dispatched, ambiguous, accepted, completed, and cancelled records. Run-requested
-input and launch receipts require a completed dispatch disposition. For
-conversations with no Cloud inputs, use an empty expected-input map and omit the
+input and launch receipts with accepted native messages require a completed
+dispatch disposition and a root run bound to the exact accepted event.
+An exact run-start branch head or a native input observation made during the
+run supplies that binding. An event appended during a run can survive in the
+archive without being selected, even when the completed receipt and provider
+census both match. Inputs explicitly submitted without a run need only their
+accepted event binding. The comparison authorizes the checked dispatch map
+through its digest. Older source comparisons require a fresh comparison with
+their original receipts and archive. For conversations with no Cloud inputs,
+use an empty expected-input map and omit the
 ingress file. Unresolved admissions and requests block eligibility.
 The SDK records provider options it cannot safely
 capture as coverage gaps. Legacy coverage comes from generation-pinned
