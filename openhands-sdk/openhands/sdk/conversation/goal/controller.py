@@ -19,7 +19,7 @@ from openhands.sdk.event.ask_user import find_pending_ask
 from openhands.sdk.llm import LLM
 from openhands.sdk.logger import get_logger
 from openhands.sdk.observability.trajectory_capture import (
-    ShadowCapture,
+    OperationOwner,
     capture_operation,
 )
 
@@ -122,7 +122,7 @@ class GoalController:
         self,
         events: Sequence[Event],
         *,
-        trajectory: ShadowCapture | None = None,
+        trajectory: OperationOwner = "active",
         event_id: str | None = None,
     ) -> GoalStep:
         """Judge the objective after a run and decide whether to continue.

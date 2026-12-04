@@ -1,5 +1,6 @@
 import json
 import sys
+from dataclasses import replace
 from uuid import UUID, uuid4
 
 import pytest
@@ -24,7 +25,7 @@ from openhands.agent_server.persistence.trajectory_validation import (
     select,
     verify_candidate,
 )
-from openhands.sdk.event import MessageEvent
+from openhands.sdk.event import Condensation, MessageEvent
 from openhands.sdk.llm import LLM, Message, TextContent
 from openhands.sdk.observability.trajectory_capture import (
     ShadowCapture,
@@ -206,6 +207,187 @@ def test_comparison_rejects_reordered_native_events(tmp_path, enrolled_archive):
     assert not any(report["stores"]["shadow"].values())
     assert report["shadow_gaps"] == ["native_event_inventory_mismatch"]
     assert report["delivery_authorization"] is None
+
+
+@pytest.fixture
+def condensation_records(tmp_path):
+    journal = Journal(tmp_path / "spool", "conversation")
+    capture = ShadowCapture(journal)
+    with capture_run(capture, lambda: None, lambda: "finished"):
+        capture.append(
+            "operation_start",
+            {
+                "operation_id": "manual",
+                "operation": "manual_condensation",
+                "expected_provider": False,
+            },
+        )
+        capture.append(
+            "operation_start",
+            {
+                "operation_id": "summary",
+                "operation": "condensation_summary",
+                "expected_provider": True,
+                "parent_operation_id": "manual",
+            },
+        )
+        capture.append(
+            "attempt_start",
+            {
+                "attempt_id": "attempt",
+                "request_id": "request",
+                "operation_id": "summary",
+                "adapter": "chat",
+                "parameters": {},
+                "input_key": "messages",
+                "input_count": 0,
+            },
+            payloads=(None,),
+        )
+        capture.append(
+            "attempt_response",
+            {"attempt_id": "attempt", "readable_reasoning": "unavailable"},
+            payloads=({"id": "provider"},),
+        )
+        capture.append("attempt_usage", {"attempt_id": "attempt", "scope": "usage"})
+        capture.append("attempt_end", {"attempt_id": "attempt", "status": "completed"})
+        capture.append(
+            "request_end",
+            {
+                "request_id": "request",
+                "operation_id": "summary",
+                "status": "completed",
+                "selected_attempt": "attempt",
+            },
+        )
+        event = Condensation(id="result", llm_response_id="provider")
+        capture.append(
+            "operation_end",
+            {
+                "operation_id": "summary",
+                "status": "completed",
+                "result_event_id": event.id,
+            },
+        )
+        capture.append_event(event, action_id=None)
+        capture.append(
+            "operation_end", {"operation_id": "manual", "status": "completed"}
+        )
+    store = DirectoryStore(tmp_path / "archive")
+    ref = seal_journal(journal, store)
+    items = list(read_segments(store, read_seal(store, ref)))
+    assert not coverage(iter(items)).observed_gaps
+    return items
+
+
+def _update_data(item, **fields):
+    record = item.record
+    return replace(
+        item, record=record.model_copy(update={"data": record.data | fields})
+    )
+
+
+@pytest.mark.parametrize("premature_end", ["summary", "manual"])
+def test_coverage_rejects_premature_operation_end(
+    tmp_path, condensation_records, premature_end
+):
+    items = condensation_records
+    index = next(
+        index
+        for index, item in enumerate(items)
+        if item.record.kind == "operation_end"
+        and item.record.data["operation_id"] == premature_end
+    )
+    moved = items.pop(index)
+    response_index = next(
+        index
+        for index, item in enumerate(items)
+        if item.record.kind == "attempt_response"
+    )
+    items.insert(response_index, moved)
+    store, ref = _rewrite_archive(tmp_path, items, "conversation")
+    report = coverage(read_segments(store, read_seal(store, ref)))
+    assert f"operation_closed_with_pending_work:{premature_end}" in report.observed_gaps
+    if premature_end == "summary":
+        assert "attempt_outside_operation:attempt" in report.observed_gaps
+        assert "request_outside_operation:request" in report.observed_gaps
+    else:
+        assert "operation_outside_parent:summary" in report.observed_gaps
+
+
+def test_coverage_rejects_usage_claiming_another_operation(
+    tmp_path, condensation_records
+):
+    items = [
+        _update_data(item, operation_id="manual")
+        if item.record.kind == "attempt_usage"
+        else item
+        for item in condensation_records
+    ]
+    store, ref = _rewrite_archive(tmp_path, items, "conversation")
+    report = coverage(read_segments(store, read_seal(store, ref)))
+    assert report.observed_gaps == ["attempt_operation_owner:attempt"]
+
+
+def test_coverage_rejects_nested_child_without_tool_execution(tmp_path):
+    journal = Journal(tmp_path / "spool", "conversation")
+    scopes = [{}, {"child_operation_id": "op-0", "child_conversation_id": "child-0"}]
+    for level, scope in enumerate(scopes):
+        run = f"run-{level}"
+        action, execution = f"action-{level}", f"execution-{level}"
+        journal.append("run_start", scope, run_id=run)
+        journal.append(
+            "event",
+            {
+                "event_id": action,
+                "event_kind": "ActionEvent",
+                "parent_id": None,
+                "action_id": None,
+                **scope,
+            },
+            run_id=run,
+            payloads=({"id": action, "kind": "ActionEvent"},),
+        )
+        journal.append(
+            "tool_start",
+            {"action_id": action, "execution_id": execution, **scope},
+            run_id=run,
+        )
+        journal.append(
+            "child_operation",
+            {
+                "operation_id": f"op-{level}",
+                "child_id": f"child-{level}",
+                "task_id": f"task-{level}",
+                "action_id": action,
+                "execution_id": execution,
+                **scope,
+            },
+            run_id=run,
+        )
+    nested = {"child_operation_id": "op-1", "child_conversation_id": "child-1"}
+    journal.append("run_start", nested, run_id="run-2")
+    for level, scope in reversed(list(enumerate([*scopes, nested]))):
+        journal.append(
+            "run_end", {"status": "finished", **scope}, run_id=f"run-{level}"
+        )
+        if scope:
+            journal.append("child_operation_end", {"status": "completed", **scope})
+
+    store = DirectoryStore(tmp_path / "archive")
+    ref = seal_journal(journal, store)
+    items = list(read_segments(store, read_seal(store, ref)))
+    assert not coverage(iter(items)).observed_gaps
+    modified = [
+        _update_data(item, execution_id="missing-execution")
+        if item.record.kind == "child_operation"
+        and item.record.data["operation_id"] == "op-1"
+        else item
+        for item in items
+    ]
+    store, ref = _rewrite_archive(tmp_path, modified, "conversation")
+    report = coverage(read_segments(store, read_seal(store, ref)))
+    assert report.observed_gaps == ["invalid_child_operation:op-1"]
 
 
 @pytest.mark.parametrize("mutation", ["remove_capture", "reorder_requests"])

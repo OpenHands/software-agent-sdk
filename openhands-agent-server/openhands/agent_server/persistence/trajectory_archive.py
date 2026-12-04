@@ -544,6 +544,8 @@ class _ModelCoverage:
         default_factory=dict
     )
     operation_requests: set[str] = field(default_factory=set)
+    open_requests: dict[str, set[str]] = field(default_factory=dict)
+    open_operations: dict[str, set[str]] = field(default_factory=dict)
     condensation_events: set[str] = field(default_factory=set)
     condensation_results: set[str] = field(default_factory=set)
 
@@ -573,6 +575,7 @@ class _ModelCoverage:
             elif self.operation_starts[operation_id][0] != run_id:
                 self.report.observed_gaps.append(f"operation_run:{operation_id}")
             self.operation_requests.add(operation_id)
+            self.open_requests.setdefault(operation_id, set()).add(request_id)
         if data.get("unsupported_options"):
             self.report.observed_gaps.append(f"unsupported_options:{attempt_id}")
         self.attempts[attempt_id] = (request_id, data["adapter"])
@@ -589,12 +592,17 @@ class _ModelCoverage:
             self.report.missing_links.add(f"attempt:{attempt_id}")
             return
         request_id, adapter = self.attempts[attempt_id]
-        if (
-            self.requests[request_id][0] != run_id
-            or self.report.attempts[attempt_id] != "unfinished"
-        ):
+        request_run, operation_id = self.requests[request_id]
+        if request_run != run_id or self.report.attempts[attempt_id] != "unfinished":
             self.report.observed_gaps.append(f"attempt_record_order:{attempt_id}")
             return
+        if "operation_id" in data and data["operation_id"] != operation_id:
+            self.report.observed_gaps.append(f"attempt_operation_owner:{attempt_id}")
+        if (
+            operation_id is not None
+            and self.report.operations.get(operation_id) != "unfinished"
+        ):
+            self.report.observed_gaps.append(f"attempt_outside_operation:{attempt_id}")
         match record.kind:
             case "attempt_response":
                 self.report.model_responses[attempt_id] = data["readable_reasoning"]
@@ -656,12 +664,13 @@ class _ModelCoverage:
     def request_end(self, record: Record) -> None:
         data = record.data
         request_id, status = data["request_id"], data["status"]
+        operation_id = data.get("operation_id")
         last_attempt = self.last_attempt.get(request_id)
         last_status = (
             self.report.attempts[last_attempt] if last_attempt else "unfinished"
         )
         if (
-            self.requests.get(request_id) != (record.run_id, data.get("operation_id"))
+            self.requests.get(request_id) != (record.run_id, operation_id)
             or self.report.requests.get(request_id) != "unfinished"
             or status not in _MODEL_STATUSES
             or last_status == "unfinished"
@@ -677,6 +686,12 @@ class _ModelCoverage:
             self.report.observed_gaps.append(f"invalid_request_end:{request_id}")
             return
         self.report.requests[request_id] = status
+        if operation_id is not None:
+            if self.report.operations.get(operation_id) != "unfinished":
+                self.report.observed_gaps.append(
+                    f"request_outside_operation:{request_id}"
+                )
+            self.open_requests[operation_id].discard(request_id)
 
     def operation(self, record: Record) -> None:
         data, run_id = record.data, record.run_id
@@ -696,6 +711,8 @@ class _ModelCoverage:
                 )
             self.operation_starts[operation_id] = (run_id, data)
             self.report.operations[operation_id] = "unfinished"
+            if parent_id is not None:
+                self.open_operations.setdefault(parent_id, set()).add(operation_id)
             return
         start = self.operation_starts.get(operation_id)
         status = data["status"]
@@ -712,6 +729,19 @@ class _ModelCoverage:
             and operation_id not in self.operation_requests
         ):
             self.report.missing_links.add(f"operation_provider_attempt:{operation_id}")
+        if self.open_requests.get(operation_id) or self.open_operations.get(
+            operation_id
+        ):
+            self.report.observed_gaps.append(
+                f"operation_closed_with_pending_work:{operation_id}"
+            )
+        parent_id = start[1].get("parent_operation_id")
+        if parent_id is not None:
+            if self.report.operations.get(parent_id) != "unfinished":
+                self.report.observed_gaps.append(
+                    f"operation_outside_parent:{operation_id}"
+                )
+            self.open_operations[parent_id].discard(operation_id)
         if start[1]["operation"] == "condensation_summary" and status == "completed":
             result_event = data.get("result_event_id")
             if (
@@ -751,6 +781,7 @@ class _ChildCoverage:
     )
     closed: set[str] = field(default_factory=set)
     run_owners: dict[str, str] = field(default_factory=dict)
+    active_runs: dict[str, set[str]] = field(default_factory=dict)
     ran: set[str] = field(default_factory=set)
     task_results: set[tuple[str, str, str, str | None]] = field(default_factory=set)
 
@@ -772,15 +803,23 @@ class _ChildCoverage:
             if run_id is not None:
                 if record.kind == "run_start":
                     self.run_owners[run_id] = scope
+                    self.active_runs.setdefault(scope, set()).add(run_id)
                 if self.run_owners.get(run_id) != scope:
                     self.report.observed_gaps.append(f"child_run_owner:{run_id}")
                 if record.kind == "run_end":
                     self.ran.add(scope)
+                    self.active_runs.get(scope, set()).discard(run_id)
         elif run_id is not None and run_id in self.run_owners:
             self.report.observed_gaps.append(f"unscoped_child_run:{run_id}")
 
         if record.kind == "child_operation":
             self.start(data, run_id)
+        elif record.kind == "operation_end":
+            operation = data["operation_id"]
+            if operation in self.operations and operation not in self.closed:
+                self.report.observed_gaps.append(
+                    f"hook_closed_with_pending_child:{operation}"
+                )
         elif record.kind == "child_operation_end":
             if not isinstance(scope, str) or data["status"] not in {
                 "completed",
@@ -792,6 +831,10 @@ class _ChildCoverage:
             self.closed.add(scope)
             if scope not in self.ran:
                 self.report.missing_links.add(f"child_run:{scope}")
+            if self.active_runs.get(scope):
+                self.report.observed_gaps.append(
+                    f"child_closed_with_pending_runs:{scope}"
+                )
 
     def start(self, data: dict[str, Any], run_id: str | None) -> None:
         operation = data["operation_id"]
