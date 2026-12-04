@@ -177,12 +177,14 @@ def _retry_delay(error: Exception, failures: int) -> float:
         cap = 30 if failures == 1 else 60
         return uniform(cap / 2, cap)
     cap = min(60, 2 ** min(failures, 6))
-    delay = uniform(cap / 2, cap)
+    minimum = 0
     if isinstance(error, httpx.HTTPStatusError):
+        if error.response.status_code == 404:
+            cap = 30 if failures == 1 else 60
         header = error.response.headers.get("Retry-After", "")
         if len(header) <= 6 and header.isascii() and header.isdecimal():
-            delay = max(delay, int(header))
-    return delay
+            minimum = int(header)
+    return max(uniform(cap / 2, cap), minimum)
 
 
 def _has_records(journal: Journal) -> bool:

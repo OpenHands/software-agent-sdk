@@ -327,6 +327,7 @@ class EventService:
     trajectory_webhook: tuple[str, dict[str, str]] | None = field(
         default=None, kw_only=True
     )
+    trajectory_delivery_interrupted: bool = field(default=False, init=False)
     _trajectory_upload: asyncio.Task | None = field(default=None, init=False)
     _trajectory_idle: asyncio.Event = field(default_factory=asyncio.Event, init=False)
     _trajectory_dirty: asyncio.Event = field(default_factory=asyncio.Event, init=False)
@@ -3231,6 +3232,7 @@ class EventService:
         finally:
             receipt_task = self._trajectory_receipt_task
             if receipt_task is not None:
+                self.trajectory_delivery_interrupted |= not receipt_task.done()
                 receipt_task.cancel()
                 await asyncio.gather(receipt_task, return_exceptions=True)
                 self._trajectory_receipt_task = None
@@ -3247,8 +3249,10 @@ class EventService:
                         )
                     else:
                         self._trajectory_idle.set()
-                        with suppress(TimeoutError):
+                        try:
                             await asyncio.wait_for(self._trajectory_upload, 5)
+                        except TimeoutError:
+                            self.trajectory_delivery_interrupted = True
             finally:
                 self._trajectory_upload = None
                 if self._state_executor is not None:

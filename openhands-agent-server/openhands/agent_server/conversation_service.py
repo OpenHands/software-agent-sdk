@@ -145,6 +145,7 @@ if TYPE_CHECKING:
 
 
 _AUTOMATION_TAG_KEYS = ("automationtrigger", "automationid", "automationrunid")
+_CATALOG_TRAJECTORY_RETRY_SECONDS = 30
 # Close codes for the sockets of a conversation the server tears down. A
 # sandbox pause closes none: a reconnect would load the conversation again
 # before the sandbox freezes.
@@ -603,6 +604,7 @@ class _ConversationRecord:
     # metadata-only updates (``meta.json``, e.g. auto-title) must also
     # invalidate it.
     stored_signature: int | None = None
+    trajectory_recovery_at: float | None = None
 
 
 @dataclass
@@ -655,6 +657,10 @@ class ConversationService:
     _lease_renewal_task: asyncio.Task | None = field(default=None, init=False)
     _eviction_task: asyncio.Task | None = field(default=None, init=False)
     _trajectory_recovery_task: asyncio.Task[None] | None = field(
+        default=None, init=False
+    )
+    _catalog_trajectory_ids: set[UUID] | None = field(default=None, init=False)
+    _catalog_trajectory_task: asyncio.Task[None] | None = field(
         default=None, init=False
     )
     # Set by get_instance(), once the projects store has its config: catch up
@@ -1281,7 +1287,24 @@ class ConversationService:
                 event_service.stored, state, self._children_of(conversation_id)
             )
         item = await self._catalog_item(conversation_id, record)
-        return item if isinstance(item, ConversationInfo) else None
+        if not isinstance(item, ConversationInfo):
+            return None
+        recovery_at = record.trajectory_recovery_at
+        pending = self._catalog_trajectory_ids
+        if (
+            pending is not None
+            and recovery_at is not None
+            and asyncio.get_running_loop().time() >= recovery_at
+        ):
+            pending.add(conversation_id)
+            if (
+                self._catalog_trajectory_task is None
+                or self._catalog_trajectory_task.done()
+            ):
+                self._catalog_trajectory_task = asyncio.create_task(
+                    self._recover_catalog_trajectories()
+                )
+        return item
 
     async def _catalog_item(
         self,
@@ -2597,6 +2620,7 @@ class ConversationService:
         self._title_executor = TitleExecutor()
         self._run_semaphore = asyncio.Semaphore(self.max_concurrent_runs)
         self._event_services = {}
+        self._catalog_trajectory_ids = set()
         self._conversation_records, self._broken_metadata = await asyncio.to_thread(
             self._load_catalog_sync
         )
@@ -2689,6 +2713,26 @@ class ConversationService:
                 )
                 return
 
+    async def _recover_catalog_trajectories(self) -> None:
+        pending = self._catalog_trajectory_ids
+        while pending:
+            conversation_id = next(iter(pending))
+            try:
+                async with self._conversation_lifecycle(conversation_id):
+                    record = self._conversation_records.get(conversation_id)
+                    if record is not None and record.trajectory_recovery_at is not None:
+                        record.trajectory_recovery_at = (
+                            asyncio.get_running_loop().time()
+                            + _CATALOG_TRAJECTORY_RETRY_SECONDS
+                        )
+                        await self._get_or_load_event_service_locked(conversation_id)
+            except Exception:
+                logger.exception(
+                    "Error resuming trajectory delivery for %s", conversation_id
+                )
+            finally:
+                pending.discard(conversation_id)
+
     async def _renew_all_leases_loop(self) -> None:
         """Single background task that renews leases for all active conversations.
 
@@ -2766,12 +2810,20 @@ class ConversationService:
                         conversation_id,
                         ttl_seconds,
                     )
+                if record is not None and event_service.trajectory_delivery_interrupted:
+                    record.trajectory_recovery_at = asyncio.get_running_loop().time()
                 if bindings:
                     pending = self._credential_bindings.setdefault(conversation_id, {})
                     for secret_name, binding in bindings.items():
                         pending.setdefault(secret_name, binding)
 
     async def __aexit__(self, exc_type, exc_value, traceback):
+        self._catalog_trajectory_ids = None
+        if self._catalog_trajectory_task is not None:
+            self._catalog_trajectory_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._catalog_trajectory_task
+            self._catalog_trajectory_task = None
         if self._trajectory_recovery_task is not None:
             self._trajectory_recovery_task.cancel()
             with suppress(asyncio.CancelledError):
