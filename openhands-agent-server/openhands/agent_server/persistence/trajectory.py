@@ -51,7 +51,11 @@ def main() -> None:
     )
     witness.add_argument("--admitted-runs", type=Path)
     witness.add_argument("--expected-inputs", type=Path)
-    witness.add_argument("--expected-provider-requests", type=Path)
+    witness.add_argument(
+        "--expected-provider-requests",
+        type=Path,
+        help="Independent provider fingerprints in arrival order as a JSON array",
+    )
     witness.add_argument("--expected-through", type=int)
     read = commands.add_parser("read")
     read.add_argument("store")

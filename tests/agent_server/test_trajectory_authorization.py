@@ -82,7 +82,11 @@ def enrolled_archive(tmp_path):
     with use_admission(ticket), capture_run(capture, lambda: None, lambda: "finished"):
         pass
     admission = read_witness(witness, "interactive", {ticket.run_id}).model_copy(
-        update={"expected_through": 4, "expected_inputs": expected_inputs}
+        update={
+            "expected_through": 4,
+            "expected_inputs": expected_inputs,
+            "expected_provider_requests": [],
+        }
     )
     store = DirectoryStore(tmp_path / "archive")
     return store, seal_journal(journal, store), admission, receipts, capture, witness
@@ -104,6 +108,11 @@ def test_provider_inventory_finds_a_call_missing_from_both_spools(enrolled_archi
             assert "provider_request_count:0/1" in report["shadow_gaps"]
             assert report["shadow_eligible"] is False
             assert report["delivery_authorization"] is None
+        else:
+            assert report["shadow_eligible"] is True
+            assert (
+                report["delivery_authorization"]["provider_requests_verified"] is True
+            )
 
 
 def test_provider_inventory_preserves_retries_inputs_and_tools(tmp_path):
@@ -277,6 +286,7 @@ def test_comparison_binds_accepted_ingress_and_decoded_archive(
     assert comparison["shadow_eligible"], comparison
     assert comparison["delivery_authorization"] == {
         "schema_version": 2,
+        "provider_requests_verified": True,
         "conversation_id": admission.conversation_id,
         "seal_ref": ref.model_dump(),
         "through": 4,
@@ -511,12 +521,23 @@ def test_comparison_rejects_missing_or_reordered_provider_requests(
     capture = ShadowCapture(journal, witness, origin="evaluation")
     ticket = capture.admit()
     assert ticket is not None
-    inputs = []
+    census = []
 
     def provider(**kwargs):
-        inputs.append(kwargs["messages"][-1]["content"])
+        census.append(
+            digest(
+                encode(
+                    [
+                        kwargs["model"],
+                        "messages",
+                        kwargs["messages"],
+                        kwargs.get("tools"),
+                    ]
+                )
+            )
+        )
         return ModelResponse(
-            id=f"provider-{len(inputs)}",
+            id=f"provider-{len(census)}",
             model="gpt-4o",
             choices=[{"index": 0, "message": {"role": "assistant", "content": "ok"}}],
         )
@@ -535,13 +556,18 @@ def test_comparison_rejects_missing_or_reordered_provider_requests(
             messages=[Message(role="system", content=[TextContent(text="second")])]
         )
 
-    assert len(inputs) == 2
+    assert len(census) == 2
     admission = read_witness(witness, "evaluation", {ticket.run_id})
     store = DirectoryStore(tmp_path / "archive")
     ref = seal_journal(journal, store)
     seal = read_seal(store, ref)
     inventory = (
-        admission.model_copy(update={"expected_through": seal.through})
+        admission.model_copy(
+            update={
+                "expected_through": seal.through,
+                "expected_provider_requests": census,
+            }
+        )
         .model_dump_json()
         .encode()
     )
@@ -557,13 +583,20 @@ def test_comparison_rejects_missing_or_reordered_provider_requests(
         )
     report = compare_verified_archive(store, ref, inventory)
     assert not any(report["stores"]["shadow"].values())
-    assert report["shadow_gaps"] == ["provider_attempt_inventory_mismatch"]
+    assert report["shadow_gaps"] == [
+        "provider_attempt_inventory_mismatch",
+        "provider_request_count:1/2"
+        if mutation == "remove_capture"
+        else "provider_request_mismatch:1",
+    ]
     assert report["delivery_authorization"] is None
 
 
-@pytest.mark.parametrize("malformed", [False, True])
+@pytest.mark.parametrize(
+    "invalid", ["malformed", "witness", "omitted_census", "null_census"]
+)
 def test_compare_cli_fails_closed(
-    tmp_path, monkeypatch, capsys, enrolled_archive, malformed
+    tmp_path, monkeypatch, capsys, enrolled_archive, invalid
 ):
     store, ref, admission, receipts, _, _ = enrolled_archive
     ref_file, inventory_file, receipt_file = [
@@ -571,8 +604,16 @@ def test_compare_cli_fails_closed(
     ]
     ref_file.write_text(ref.model_dump_json())
     receipt_file.write_bytes(encode(receipts))
-    legacy_admission = admission.model_dump(exclude={"witness"}, mode="json")
-    inventory_file.write_bytes(b"not JSON" if malformed else encode(legacy_admission))
+    inventory = admission.model_dump(mode="json")
+    if invalid == "witness":
+        del inventory["witness"]
+    elif invalid == "omitted_census":
+        del inventory["expected_provider_requests"]
+    elif invalid == "null_census":
+        inventory["expected_provider_requests"] = None
+    inventory_file.write_bytes(
+        b"not JSON" if invalid == "malformed" else encode(inventory)
+    )
     monkeypatch.setattr(
         sys,
         "argv",
@@ -589,14 +630,19 @@ def test_compare_cli_fails_closed(
     with pytest.raises(SystemExit) as failure:
         main()
     output = capsys.readouterr()
-    if malformed:
+    if invalid == "malformed":
         assert failure.value.code == 2
         assert "Invalid Admission input" in output.err
         assert not output.out
     else:
         assert failure.value.code == 1
         report = json.loads(output.out)
-        assert report["shadow_gaps"] == ["missing_capture_witness_v2"]
+        if invalid == "witness":
+            assert report["shadow_gaps"] == ["missing_capture_witness_v2"]
+        else:
+            assert report["shadow_gaps"] == ["missing_provider_request_inventory"]
+            assert report["provider_requests_verified"] is None
+        assert report["shadow_eligible"] is False
         assert report["delivery_authorization"] is None
 
 
@@ -751,6 +797,7 @@ def test_witness_only_admission_needs_independent_disposition(enrolled_archive):
         update={
             "expected_through": admission.expected_through,
             "expected_inputs": admission.expected_inputs,
+            "expected_provider_requests": admission.expected_provider_requests,
         }
     )
     assert ticket.run_id in admission.run_ids
@@ -784,6 +831,7 @@ def test_migration_requires_inputs_and_final_prefix(enrolled_archive):
         store,
         CandidateSource(source="shadow", store=str(store.root), archive=ref),
         admission.conversation_id,
+        collect_provider_requests=True,
     )
     ingress = INGRESS_RECEIPTS.validate_json(encode(receipts))
     assert select(admission, [verified], ingress_receipts=ingress) == (
@@ -791,6 +839,11 @@ def test_migration_requires_inputs_and_final_prefix(enrolled_archive):
         "verified",
     )
     assert select(admission, [verified]) == (verified, "recoverable_prefix")
+    missing_census = admission.model_copy(update={"expected_provider_requests": None})
+    assert select(missing_census, [verified], ingress_receipts=ingress) == (
+        verified,
+        "recoverable_prefix",
+    )
     newer = verified.model_copy(update={"through": 5})
     assert select(admission, [newer], ingress_receipts=ingress) == (
         newer,
