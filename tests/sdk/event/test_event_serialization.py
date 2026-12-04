@@ -150,6 +150,8 @@ def test_agent_error_event_serialization() -> None:
     deserialized = AgentErrorEvent.model_validate_json(json_data)
     assert deserialized == event
     assert "cancelled" not in event.model_dump()
+    with pytest.raises(ValidationError, match="valid boolean"):
+        AgentErrorEvent.model_validate({**event.model_dump(), "cancelled": 1})
 
 
 def test_agent_error_cancellation_survives_reload_without_changing_llm_text(
