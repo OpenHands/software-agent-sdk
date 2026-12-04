@@ -1364,6 +1364,7 @@ def capture_attempt() -> Iterator[None]:
                         tokens=None,
                         cost=attempt.header_cost,
                         cost_source="provider_header",
+                        cost_origin="stream_response",
                     )
                 request.capture.append(
                     "attempt_end",
@@ -1547,6 +1548,7 @@ def record_usage(
     tokens: dict[str, int] | None,
     cost: float | None,
     cost_source: str | None,
+    cost_origin: Literal["stream_response"] | None = None,
 ) -> None:
     attempt = active_usage_attempt()
     if attempt is None:
@@ -1565,6 +1567,7 @@ def record_usage(
             "tokens": tokens,
             "cost_usd": cost,
             "cost_source": cost_source,
+            **({"cost_origin": cost_origin} if cost_origin is not None else {}),
             "priced_model": attempt.requested_model
             if cost_source == "configured_token_rates"
             else None,

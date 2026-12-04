@@ -294,7 +294,12 @@ before yielding the terminal event, so counts in private stream fragments
 cannot establish provider-reported usage. In `attempt_usage`, `tokens: null`
 means unavailable, while a recorded counter of zero is numeric evidence. This
 status is informational. Delivery eligibility covers the configured trajectory
-evidence. Observed wire cost headers retain their provenance.
+evidence. The journal stores a zero from an HTTP error under
+`cost_source: http_error_header` because a proxy can supply that value by default.
+If an accepted stream later fails, `cost_origin: stream_response` identifies a
+charge reported on that stream. Requalification withholds the cost total if an
+older failed attempt reports zero and lacks both a recorded response and stream
+provenance.
 
 The SDK records native tool-error ownership in `AgentErrorEvent.action_id` and
 marks synthetic interruption errors with `AgentErrorEvent.cancelled`. First
