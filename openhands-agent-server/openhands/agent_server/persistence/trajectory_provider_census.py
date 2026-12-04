@@ -18,6 +18,7 @@ _CHAT = {"/chat/completions", "/v1/chat/completions"}
 _RESPONSES = {"/responses", "/v1/responses"}
 _CRITIC = {"/classify", "/v1/classify"}
 _DISCOVERY = {"/models", "/v1/models", "/model/info", "/v1/model/info"}
+_HEALTH = {"/health", "/ready", "/health/liveliness", "/health/readiness"}
 _Hash = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 
 
@@ -149,26 +150,31 @@ class ProviderCensusRecorder:
         if scope["type"] == "lifespan":
             await self._lifespan(scope, receive, send)
             return
-        if scope["type"] not in ("http", "websocket"):
-            await self._app(scope, receive, send)
-            return
-
-        path = scope["path"]
-        if path != self._prefix and not path.startswith(self._prefix + "/"):
-            await self._app(scope, receive, send)
-            return
         if scope["type"] == "websocket":
             self._complete = False
             await send({"type": "websocket.close", "code": 1008})
             return
-        path = path.removeprefix(self._prefix)
+        if scope["type"] != "http":
+            self._complete = False
+            raise ValueError("Unsupported provider census protocol")
+
+        path = scope["path"]
         method = scope["method"]
+        ready = self._ready and self._complete
+        if method in ("GET", "HEAD") and path in _HEALTH:
+            await Response(status_code=200 if ready else 503)(scope, receive, send)
+            return
+        if not path.startswith(self._prefix + "/"):
+            self._complete = False
+            await Response(status_code=404)(scope, receive, send)
+            return
+        if not ready:
+            await Response(status_code=503)(scope, receive, send)
+            return
+        path = path.removeprefix(self._prefix)
         forwarded = {**scope, "path": path, "raw_path": path.encode()}
         if method in ("GET", "HEAD") and path in _DISCOVERY:
             await self._app(forwarded, receive, send)
-            return
-        if not self._ready or not self._complete:
-            await Response(status_code=503)(scope, receive, send)
             return
         if method != "POST" or path not in _CHAT | _RESPONSES | _CRITIC:
             self._complete = False

@@ -78,6 +78,9 @@ native event bytes. Model attempts and run IDs the legacy source cannot
 prove stay missing. A comparison records gaps,
 orphaned links, unfinished work, and shadow-only or legacy-only evidence.
 
+For an independently routed capture, see the
+[provider census recorder](trajectory_provider_census.md).
+
 Use `read STORE seal.json` to read verified JSONL for the dataset exporter.
 The first line contains the seal and its reference. A consumer must require
 the full sequence through that watermark and a successful process exit. The

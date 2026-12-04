@@ -13,6 +13,7 @@ import pytest
 from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from openhands.agent_server.persistence import trajectory_provider_census
 from openhands.agent_server.persistence.trajectory import main
@@ -45,6 +46,10 @@ def test_recorder_outputs_only_scoped_fingerprints_and_preserves_wire(
     async def discover():
         return {"data": []}
 
+    @app.get("/health")
+    async def upstream_health():
+        raise AssertionError("Health must not run a provider check")
+
     chat = b' {"model":"chat","messages":[{"role":"user","content":"private prompt"}]} '
     responses = {
         "model": "responses",
@@ -59,10 +64,13 @@ def test_recorder_outputs_only_scoped_fingerprints_and_preserves_wire(
     )
     closed = tmp_path / f"{conversation_id}.jsonl"
     with TestClient(recorder) as client:
+        assert client.get("/health").is_success
+        assert client.head("/health/readiness").is_success
         assert client.get(prefix + "/v1/models").json() == {"data": []}
-        for path in ("/v1/chat/completions", prefix + "/v1/chat/completions"):
-            result = client.post(path, content=chat, headers=headers)
-            assert (result.status_code, result.content) == (429, b"data: result\n\n")
+        result = client.post(
+            prefix + "/v1/chat/completions", content=chat, headers=headers
+        )
+        assert (result.status_code, result.content) == (429, b"data: result\n\n")
         client.post(prefix + "/v1/responses", json=responses, headers=headers)
         client.post(prefix + "/classify", json=critic, headers=headers)
         client.post(prefix + "/v1/chat/completions", content=chat, headers=headers)
@@ -70,7 +78,7 @@ def test_recorder_outputs_only_scoped_fingerprints_and_preserves_wire(
 
     assert (
         received[0]
-        == received[1]
+        == received[-1]
         == ("v1/chat/completions", chat, headers["Authorization"])
     )
     assert b"private" not in closed.read_bytes()
@@ -169,6 +177,60 @@ def test_scoped_gaps_prevent_a_final_checkpoint(tmp_path, method, path, body, st
             == 404
         )
         assert client.request(method, prefix + path, content=body).status_code == status
+    assert not (tmp_path / f"{conversation_id}.jsonl").exists()
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["/v1/chat/completions", f"/_trajectory/{uuid4()}/v1/responses", "/v1/messages"],
+)
+def test_unscoped_posts_do_not_reach_upstream_or_allow_a_seal(tmp_path, path):
+    conversation_id = uuid4()
+    scoped = f"/_trajectory/{conversation_id}/v1/responses"
+    app = FastAPI()
+    received = []
+
+    @app.post("/{endpoint:path}")
+    async def accept(endpoint: str):
+        received.append(endpoint)
+        return {"ok": True}
+
+    with TestClient(
+        ProviderCensusRecorder(app, conversation_id=conversation_id, directory=tmp_path)
+    ) as client:
+        body = {"model": "m", "input": "request"}
+        assert client.post(scoped, json=body).is_success
+        assert client.post(path, json=body).status_code == 404
+        assert client.get("/ready").status_code == 503
+    assert received == ["v1/responses"]
+    assert not (tmp_path / f"{conversation_id}.jsonl").exists()
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+def test_websocket_cannot_bypass_the_recorder(tmp_path, scoped):
+    conversation_id = uuid4()
+    prefix = f"/_trajectory/{conversation_id}"
+    app = FastAPI()
+
+    @app.websocket("/{endpoint:path}")
+    async def upstream_websocket():
+        raise AssertionError("WebSocket must not reach upstream")
+
+    with TestClient(
+        ProviderCensusRecorder(app, conversation_id=conversation_id, directory=tmp_path)
+    ) as client:
+        assert (
+            client.post(
+                prefix + "/v1/responses", json={"model": "m", "input": "request"}
+            ).status_code
+            == 404
+        )
+        with (
+            pytest.raises(WebSocketDisconnect) as error,
+            client.websocket_connect((prefix if scoped else "") + "/v1/realtime"),
+        ):
+            pytest.fail("WebSocket was accepted")
+        assert error.value.code == 1008
     assert not (tmp_path / f"{conversation_id}.jsonl").exists()
 
 
