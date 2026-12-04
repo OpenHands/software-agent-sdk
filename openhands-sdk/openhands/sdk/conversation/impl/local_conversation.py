@@ -3558,6 +3558,7 @@ class LocalConversation(BaseConversation):
                     tool_name=ae.tool_name,
                     tool_call_id=ae.tool_call_id,
                     classification=AGENT_OUTCOME,
+                    action_id=ae.id,
                 )
             )
 

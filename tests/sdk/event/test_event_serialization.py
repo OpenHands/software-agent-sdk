@@ -151,8 +151,9 @@ def test_agent_error_event_serialization() -> None:
 
 
 @pytest.mark.parametrize("recovery_reason", [None, "server_restart"])
+@pytest.mark.parametrize("action_id", [None, "native_action"])
 def test_agent_error_provenance_survives_event_log_round_trip(
-    tmp_path: Path, recovery_reason: str | None
+    tmp_path: Path, recovery_reason: str | None, action_id: str | None
 ) -> None:
     payload = {
         "kind": "AgentErrorEvent",
@@ -164,9 +165,13 @@ def test_agent_error_provenance_survives_event_log_round_trip(
     }
     if recovery_reason is not None:
         payload["recovery_reason"] = recovery_reason
+    if action_id is not None:
+        payload["action_id"] = action_id
     event = Event.model_validate_json(json.dumps(payload))
     assert isinstance(event, AgentErrorEvent)
     assert event.recovery_reason == recovery_reason
+    assert event.action_id == action_id
+    assert ("action_id" in event.model_dump()) == (action_id is not None)
 
     store = LocalFileStore(str(tmp_path))
     log = EventLog(store)
@@ -177,6 +182,7 @@ def test_agent_error_provenance_survives_event_log_round_trip(
     assert isinstance(restored, AgentErrorEvent)
     assert restored == event
     assert restored.recovery_reason == recovery_reason
+    assert restored.action_id == action_id
     assert restored.classification is not None
     assert restored.classification.kind == FailureKind.INTERNAL
     assert restored.classification.retryable is False

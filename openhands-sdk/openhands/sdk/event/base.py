@@ -143,7 +143,11 @@ class LLMConvertibleEvent(Event, ABC):
                         isinstance(event, AgentErrorEvent)
                         and events[j - 1] is previous
                         and previous.action is None
-                        and event.tool_call_id == previous.tool_call_id
+                        and (
+                            event.action_id == previous.id
+                            if event.action_id is not None
+                            else event.tool_call_id == previous.tool_call_id
+                        )
                     ):
                         batch_errors.append(event)
                     else:
