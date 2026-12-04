@@ -134,6 +134,11 @@ returned before transcript policy, and a `tool_late_result` retains a worker's
 later return under its execution ID. An interrupted worker can have uncertain
 side effects. Historical journals can carry a separate `tool_outcome` record.
 
+A witnessed late result can resolve an interruption for delivery when its
+original execution started before the interruption and the same paused run
+committed a native cancellation for that action. The transcript retains the
+cancellation and the journal retains the worker's result separately.
+
 For completed Responses attempts delivered as SDK streams, the comparison lists
 attempt IDs without trusted input and output token counts in
 `shadow.responses_stream_tokens_unavailable`. LiteLLM can synthesize counts

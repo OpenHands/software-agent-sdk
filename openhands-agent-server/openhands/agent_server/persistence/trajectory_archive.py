@@ -381,6 +381,16 @@ def _matches_status(status: str, native_status: str) -> bool:
     return status == native_status or (status, native_status) == ("cancelled", "error")
 
 
+type _ChildScope = tuple[str | None, str | None]
+
+
+def _child_scope(record: Record) -> _ChildScope:
+    return (
+        record.data.get("child_operation_id"),
+        record.data.get("child_conversation_id"),
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class _ToolPayload:
     parent_id: str | None
@@ -400,12 +410,11 @@ class _ToolPayload:
                 extended_content = tuple(
                     digest(encode(item)) for item in body.pop("extended_content")
                 )
-        scope = (
-            record.data.get("child_operation_id"),
-            record.data.get("child_conversation_id"),
-        )
         return cls(
-            parent_id, digest(encode([scope, body])), observation, extended_content
+            parent_id,
+            digest(encode([_child_scope(record), body])),
+            observation,
+            extended_content,
         )
 
     def matches(self, committed: "_ToolPayload", *, rewritten_as_error: bool) -> bool:
@@ -422,21 +431,58 @@ class _ToolPayload:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class _ToolAction:
+    sequence: int
+    scope: _ChildScope
+    name: str | None
+    call_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _ToolStart:
+    action_id: str
+    run_id: str | None
+    sequence: int
+    scope: _ChildScope
+
+
+@dataclass(frozen=True, slots=True)
+class _CommittedToolOutcome:
+    execution_id: str | None
+    payload: _ToolPayload
+    sequence: int
+    scope: _ChildScope
+
+
 @dataclass
 class _ToolCoverage:
     report: Coverage
-    owners: dict[str, tuple[str, str | None]] = field(default_factory=dict)
+    owners: dict[str, _ToolStart] = field(default_factory=dict)
+    actions: dict[str, _ToolAction] = field(default_factory=dict)
     native: dict[str, tuple[str | None, str, str | None]] = field(default_factory=dict)
     native_values: dict[str, str] = field(default_factory=dict)
     outcomes: dict[str, tuple[str, str, str | None]] = field(default_factory=dict)
     results: dict[str, tuple[str, str, str | None, str | None, _ToolPayload]] = field(
         default_factory=dict
     )
-    committed: dict[str, tuple[str | None, _ToolPayload]] = field(default_factory=dict)
+    committed: dict[str, _CommittedToolOutcome] = field(default_factory=dict)
     outcome_actions: set[tuple[str, str | None]] = field(default_factory=set)
     result_actions: set[tuple[str, str | None]] = field(default_factory=set)
     post_run_results: dict[str, str] = field(default_factory=dict)
     interrupted: set[tuple[str | None, str]] = field(default_factory=set)
+    uncertain: dict[tuple[str | None, str], tuple[int, _ChildScope]] = field(
+        default_factory=dict
+    )
+    late_results: dict[str, _ToolStart] = field(default_factory=dict)
+
+    def action(self, record: Record, event: dict[str, Any]) -> None:
+        self.actions[event["id"]] = _ToolAction(
+            record.sequence,
+            _child_scope(record),
+            event.get("tool_name"),
+            event.get("tool_call_id"),
+        )
 
     def event(self, record: Record, event: dict[str, Any]) -> None:
         event_id, action_id = record.data["event_id"], record.data["action_id"]
@@ -487,22 +533,50 @@ class _ToolCoverage:
         execution_id = outcome["execution_id"]
         if execution_id is not None and (
             not isinstance(execution_id, str)
-            or self.owners.get(execution_id) != (action_id, run_id)
+            or not self.owns(execution_id, action_id, run_id)
         ):
             self.report.observed_gaps.append(f"committed_execution_owner:{event_id}")
             return
-        self.committed[event_id] = (
+        self.committed[event_id] = _CommittedToolOutcome(
             execution_id,
             _ToolPayload.from_event(record, event),
+            record.sequence,
+            _child_scope(record),
         )
         self.outcome(action_id, event_id, status, run_id)
 
-    def start(self, action_id: str, execution_id: str, run_id: str | None) -> None:
+    def start(self, record: Record) -> None:
+        action_id, execution_id = record.data["action_id"], record.data["execution_id"]
         if execution_id in self.owners:
             self.report.observed_gaps.append(f"duplicate_execution:{execution_id}")
             return
-        self.owners[execution_id] = (action_id, run_id)
+        self.owners[execution_id] = _ToolStart(
+            action_id, record.run_id, record.sequence, _child_scope(record)
+        )
         self.report.executions[execution_id] = "unfinished"
+
+    def owns(
+        self, execution_id: str, action_id: str | None, run_id: str | None
+    ) -> bool:
+        owner = self.owners.get(execution_id)
+        return owner is not None and (owner.action_id, owner.run_id) == (
+            action_id,
+            run_id,
+        )
+
+    def interrupt(self, record: Record) -> None:
+        pending = set(record.data["pending_action_ids"])
+        for action_id in pending:
+            if action_id not in self.report.actions:
+                self.report.missing_links.add(f"action:{action_id}")
+            self.interrupted.add((record.run_id, action_id))
+        for action_id in record.data.get("uncertain_action_ids", []):
+            key = (record.run_id, action_id)
+            if action_id not in pending or key in self.uncertain:
+                self.report.observed_gaps.append(
+                    f"invalid_tool_interruption:{action_id}"
+                )
+            self.uncertain[key] = (record.sequence, _child_scope(record))
 
     def result(
         self,
@@ -518,8 +592,9 @@ class _ToolCoverage:
         execution_id = data["execution_id"]
         late = record.kind == "tool_late_result"
         finish = self.report.runs.get(run_id) if run_id is not None else None
-        if late:
+        if late and (not isinstance(execution_id, str) or not execution_id):
             self.report.observed_gaps.append(f"late_worker_outcome:{event_id}")
+            return
         if (
             payload.get("id") != event_id
             or payload.get("action_id", action_id) != action_id
@@ -538,10 +613,11 @@ class _ToolCoverage:
             self.report.observed_gaps.append(f"worker_outcome:{event_id}")
             return
         if execution_id is not None:
-            if execution_id not in self.owners:
+            owner = self.owners.get(execution_id)
+            if owner is None:
                 self.report.missing_links.add(f"execution:{execution_id}")
                 return
-            if self.owners[execution_id] != (action_id, run_id):
+            if (owner.action_id, owner.run_id) != (action_id, run_id):
                 self.report.observed_gaps.append(f"execution_owner:{execution_id}")
                 return
             if self.report.executions[execution_id] != "unfinished":
@@ -550,8 +626,9 @@ class _ToolCoverage:
                 )
                 return
             self.report.executions[execution_id] = status
-        if late:
-            return
+            if late:
+                self.late_result(record, payload, owner)
+                return
         if event_id in self.results or (action_id, run_id) in self.result_actions:
             self.report.observed_gaps.append(f"duplicate_worker_outcome:{event_id}")
             return
@@ -565,6 +642,32 @@ class _ToolCoverage:
         )
         if finish is not None and finish != "unfinished":
             self.post_run_results[event_id] = _worker_digest(payload)
+
+    def late_result(
+        self, record: Record, payload: dict[str, Any], owner: _ToolStart
+    ) -> None:
+        event_id = record.data["event_id"]
+        action = self.actions.get(owner.action_id)
+        if (
+            action is None
+            or action.sequence >= owner.sequence
+            or action.scope != owner.scope
+            or owner.scope != _child_scope(record)
+            or payload.get("action_id") != owner.action_id
+            or not action.name
+            or not action.call_id
+            or payload.get("tool_name") != action.name
+            or payload.get("tool_call_id") != action.call_id
+            or record.data["status"] not in {"success", "error"}
+            or (
+                payload["kind"] == "ObservationEvent"
+                and type(payload["observation"]["is_error"]) is not bool
+            )
+            or event_id in self.late_results
+        ):
+            self.report.observed_gaps.append(f"late_worker_outcome:{event_id}")
+            return
+        self.late_results[event_id] = owner
 
     def outcome(
         self, action_id: str, event_id: str, status: str, run_id: str | None
@@ -585,7 +688,9 @@ class _ToolCoverage:
         self.outcome_actions.add((action_id, run_id))
 
     def finish(self) -> None:
-        for event_id, (execution_id, _) in self.committed.items():
+        self.verify_interruptions()
+        for event_id, committed in self.committed.items():
+            execution_id = committed.execution_id
             result = self.results.get(event_id)
             if (result is None and execution_id is not None) or (
                 result is not None and result[3] != execution_id
@@ -612,7 +717,7 @@ class _ToolCoverage:
                 self.report.observed_gaps.append(f"crossed_outcome:{event_id}")
                 continue
             if committed is not None and not worker.matches(
-                committed[1], rewritten_as_error=rewritten_as_error
+                committed.payload, rewritten_as_error=rewritten_as_error
             ):
                 self.report.observed_gaps.append(f"committed_worker_payload:{event_id}")
                 continue
@@ -642,6 +747,43 @@ class _ToolCoverage:
                     self.report.missing_links.add(f"rejected_action:{event_id}")
                 else:
                     self.report.actions.setdefault(action_id, []).append(status)
+
+    def verify_interruptions(self) -> None:
+        if not (self.uncertain or self.late_results):
+            return
+        cancellations = {
+            (run_id, action_id): committed
+            for event_id, (action_id, status, run_id) in self.outcomes.items()
+            if status == "cancelled"
+            and (committed := self.committed.get(event_id)) is not None
+            and committed.execution_id is None
+        }
+        settled: set[tuple[str | None, str]] = set()
+        for event_id, owner in self.late_results.items():
+            key = (owner.run_id, owner.action_id)
+            cancellation = cancellations.get(key)
+            interruption = self.uncertain.get(key)
+            if (
+                cancellation is None
+                or interruption is None
+                or key not in self.interrupted
+                or key in settled
+                or event_id in self.report.events
+                or event_id in self.results
+                or owner.run_id is None
+                or self.report.runs.get(owner.run_id) not in {"paused", "cancelled"}
+                or not owner.sequence < interruption[0] < cancellation.sequence
+                or owner.scope != interruption[1]
+                or owner.scope != cancellation.scope
+            ):
+                self.report.observed_gaps.append(f"late_worker_outcome:{event_id}")
+            else:
+                settled.add(key)
+        self.report.observed_gaps.extend(
+            f"interrupted_tool_execution:{action_id}"
+            for run_id, action_id in self.uncertain
+            if (run_id, action_id) not in settled
+        )
 
 
 def _worker_digest(event: dict[str, Any]) -> str:
@@ -1026,7 +1168,7 @@ class _ChildCoverage:
             owned = (
                 bool(task and action)
                 and isinstance(execution, str)
-                and self.tools.owners.get(execution) == (action, run_id)
+                and self.tools.owns(execution, action, run_id)
             )
         if operation in self.operations or not owned:
             self.report.observed_gaps.append(f"invalid_child_operation:{operation}")
@@ -1167,6 +1309,7 @@ def coverage(
                     result.missing_links.add(f"action:{action_id}")
                 if kind == "ActionEvent":
                     result.actions.setdefault(event_id, [])
+                    tools.action(record, event)
                     if event.get("tool_name") in {"think", "finish"}:
                         result.utility_actions.add(event_id)
                 tools.event(record, event)
@@ -1175,7 +1318,7 @@ def coverage(
                 if action_id not in result.actions:
                     result.missing_links.add(f"action:{action_id}")
                 if record.kind == "tool_start":
-                    tools.start(action_id, data["execution_id"], record.run_id)
+                    tools.start(record)
                 elif record.kind == "tool_outcome":
                     tools.outcome(
                         action_id, data["event_id"], data["status"], record.run_id
@@ -1183,14 +1326,7 @@ def coverage(
                 else:
                     tools.result(record, item.payloads[0])
             case "tool_batch_interrupted":
-                result.observed_gaps.extend(
-                    f"interrupted_tool_execution:{action_id}"
-                    for action_id in data.get("uncertain_action_ids", [])
-                )
-                for action_id in data["pending_action_ids"]:
-                    if action_id not in result.actions:
-                        result.missing_links.add(f"action:{action_id}")
-                    tools.interrupted.add((record.run_id, action_id))
+                tools.interrupt(record)
             case "model_event":
                 attempt_id, event_id = data["attempt_id"], data["event_id"]
                 if attempt_id not in models.response_ids:
