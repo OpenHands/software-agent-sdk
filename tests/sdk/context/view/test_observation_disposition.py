@@ -160,3 +160,31 @@ def test_error_with_missing_explicit_target_does_not_pair_by_provider_id():
 
     assert ConversationState.get_unmatched_actions(events[:-1]) == [action]
     assert View.from_events(events).events == [action, observation]
+
+
+@pytest.mark.parametrize("prior_completed", [False, True])
+def test_legacy_error_with_reused_id_across_responses(prior_completed: bool):
+    first = create_action_event("response_1", "shared_call")
+    second = create_action_event("response_2", "shared_call")
+    error = AgentErrorEvent(
+        tool_name=second.tool_name,
+        tool_call_id=second.tool_call_id,
+        error="failed",
+    )
+    events: list[Event] = [first]
+    if prior_completed:
+        events.append(create_observation_event(first))
+    observation = create_observation_event(second)
+    events.extend((second, error, observation))
+
+    dispositions = get_observation_dispositions(events)
+    if prior_completed:
+        assert dispositions[-1] == ObservationDisposition(
+            error.tool_call_id, error.id, (observation.id,)
+        )
+    else:
+        assert dispositions == (
+            ObservationDisposition(error.tool_call_id, error.id, ()),
+            ObservationDisposition(observation.tool_call_id, observation.id, ()),
+        )
+        assert ConversationState.get_unmatched_actions(events) == []

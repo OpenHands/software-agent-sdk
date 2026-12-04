@@ -1595,12 +1595,23 @@ class EventService:
             unmatched_actions = ConversationState.get_unmatched_actions(state.events)
             if unmatched_actions:
                 first_action = unmatched_actions[0]
-                # HEAD may lag the action if the process died before autosave.
-                action_on_branch = any(
-                    event.id == first_action.id for event in state.walk_back()
+                # HEAD may lag the action and later sibling results after a crash.
+                parent_id = next(
+                    event.id
+                    for event in reversed(state.events)
+                    if not isinstance(
+                        event, (ConversationStateUpdateEvent, ConversationErrorEvent)
+                    )
                 )
+                if not any(
+                    event.id == first_action.id
+                    for event in state.events.walk_back(
+                        parent_id, until=first_action.id
+                    )
+                ):
+                    parent_id = first_action.id
                 error_event = AgentErrorEvent(
-                    parent_id=None if action_on_branch else first_action.id,
+                    parent_id=parent_id,
                     action_id=first_action.id,
                     tool_name=first_action.tool_name,
                     tool_call_id=first_action.tool_call_id,

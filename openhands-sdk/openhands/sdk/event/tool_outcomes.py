@@ -18,41 +18,60 @@ def iter_tool_outcome_candidates(
 ) -> Iterator[tuple[ToolOutcome, tuple[EventID, ...]]]:
     """Yield each outcome with its explicit or possible legacy action IDs."""
     actions: dict[EventID, ActionEvent] = {}
-    latest_calls: dict[ToolCallID, list[ActionEvent]] = {}
+    calls: dict[ToolCallID, list[ActionEvent]] = {}
+    resolved: set[EventID] = set()
     previous: Event | None = None
     for event in events:
         if isinstance(event, ActionEvent):
             actions[event.id] = event
-            batch = latest_calls.setdefault(event.tool_call_id, [])
-            if batch and batch[-1].llm_response_id != event.llm_response_id:
-                batch.clear()
-            batch.append(event)
+            candidates = calls.setdefault(event.tool_call_id, [])
+            if candidates and candidates[-1].llm_response_id != event.llm_response_id:
+                candidates[:] = [a for a in candidates if a.id not in resolved]
+            candidates.append(event)
         elif isinstance(
             event, (AgentErrorEvent, ObservationEvent, UserRejectObservation)
         ):
             if event.action_id is not None:
-                yield event, (event.action_id,)
+                action_ids = (event.action_id,)
             else:
                 assert isinstance(event, AgentErrorEvent)
                 parent = actions.get(event.parent_id) if event.parent_id else None
-                if (
-                    event.recovery_reason == "server_restart"
-                    and parent is not None
-                    and parent.tool_call_id == event.tool_call_id
-                ):
-                    yield event, (parent.id,)
-                elif (
-                    isinstance(previous, ActionEvent)
-                    and previous.action is None
-                    and previous.tool_call_id == event.tool_call_id
-                ):
-                    yield event, (previous.id,)
-                else:
-                    candidates = latest_calls.get(event.tool_call_id, [])
-                    if len(candidates) > 1:
-                        named = [
-                            a for a in candidates if a.tool_name == event.tool_name
-                        ]
-                        candidates = named or candidates
-                    yield event, tuple(action.id for action in candidates)
+                action_ids = _legacy_error_candidates(
+                    event, parent, previous, calls.get(event.tool_call_id, []), resolved
+                )
+            if len(action_ids) == 1:
+                resolved.add(action_ids[0])
+            yield event, action_ids
         previous = event
+
+
+def _legacy_error_candidates(
+    event: AgentErrorEvent,
+    parent: ActionEvent | None,
+    previous: Event | None,
+    candidates: list[ActionEvent],
+    resolved: set[EventID],
+) -> tuple[EventID, ...]:
+    if (
+        event.recovery_reason == "server_restart"
+        and parent is not None
+        and parent.tool_call_id == event.tool_call_id
+    ):
+        return (parent.id,)
+    if (
+        isinstance(previous, ActionEvent)
+        and previous.action is None
+        and previous.tool_call_id == event.tool_call_id
+    ):
+        return (previous.id,)
+    if len(candidates) > 1:
+        response_id = candidates[-1].llm_response_id
+        candidates = [
+            action
+            for action in candidates
+            if action.llm_response_id == response_id or action.id not in resolved
+        ]
+    if len(candidates) > 1:
+        named = [action for action in candidates if action.tool_name == event.tool_name]
+        candidates = named or candidates
+    return tuple(action.id for action in candidates)
