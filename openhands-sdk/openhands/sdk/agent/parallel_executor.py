@@ -295,6 +295,7 @@ class ParallelToolExecutor:
         """Return a synthetic error for a tool call skipped due to cancellation."""
         error = AgentErrorEvent(
             error=_TOOL_CANCELLED,
+            action_id=action.id,
             tool_name=action.tool_name,
             tool_call_id=action.tool_call_id,
             classification=AGENT_OUTCOME,
@@ -392,6 +393,7 @@ class ParallelToolExecutor:
             return [
                 AgentErrorEvent(
                     error=f"Error executing tool '{action.tool_name}': {e}",
+                    action_id=action.id,
                     tool_name=action.tool_name,
                     tool_call_id=action.tool_call_id,
                     classification=AGENT_OUTCOME,
@@ -405,6 +407,7 @@ class ParallelToolExecutor:
             return [
                 AgentErrorEvent(
                     error=f"Error executing tool '{action.tool_name}': {e}",
+                    action_id=action.id,
                     tool_name=action.tool_name,
                     tool_call_id=action.tool_call_id,
                     classification=_INTERNAL,

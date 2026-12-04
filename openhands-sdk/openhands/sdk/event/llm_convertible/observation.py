@@ -152,6 +152,11 @@ class AgentErrorEvent(ObservationBaseEvent):
 
     source: SourceType = "agent"
     error: str = Field(..., description="The error message from the scaffold")
+    action_id: EventID | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="The action id that this error is responding to, when known",
+    )
     classification: ErrorClassification | None = Field(
         default=None,
         description="Safe structured error semantics for API consumers.",

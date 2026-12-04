@@ -88,7 +88,6 @@ from openhands.sdk.credential import (
 )
 from openhands.sdk.event import (
     AgentErrorEvent,
-    ObservationBaseEvent,
     ReactionEvent,
     StreamingDeltaEvent,
 )
@@ -1596,36 +1595,26 @@ class EventService:
             unmatched_actions = ConversationState.get_unmatched_actions(state.events)
             if unmatched_actions:
                 first_action = unmatched_actions[0]
-                # Skip if any observation-like event already exists for this
-                # tool_call_id, to avoid duplicate observations when an
-                # observation matches by tool_call_id but not action_id.
-                already_observed = any(
-                    isinstance(e, ObservationBaseEvent)
-                    and e.tool_call_id == first_action.tool_call_id
-                    for e in state.events
+                # HEAD may lag the action if the process died before autosave.
+                action_on_branch = any(
+                    event.id == first_action.id for event in state.walk_back()
                 )
-                if not already_observed:
-                    # The persisted HEAD can lag this action when the process
-                    # dies after writing the event file but before autosaving
-                    # leaf_event_id. Parent the recovery result to the action
-                    # explicitly; otherwise normal tree stamping attaches it to
-                    # the stale HEAD, making the action and result siblings and
-                    # leaving an orphan tool result on the active branch.
-                    error_event = AgentErrorEvent(
-                        parent_id=first_action.id,
-                        tool_name=first_action.tool_name,
-                        tool_call_id=first_action.tool_call_id,
-                        error=(
-                            "A restart occurred while this tool was in progress. "
-                            "This may indicate a fatal memory error or system crash. "
-                            "The tool execution was interrupted and did not complete."
-                        ),
-                        classification=ErrorClassification(
-                            kind=FailureKind.INTERNAL, retryable=False
-                        ),
-                        recovery_reason="server_restart",
-                    )
-                    self._conversation._on_event(error_event)
+                error_event = AgentErrorEvent(
+                    parent_id=None if action_on_branch else first_action.id,
+                    action_id=first_action.id,
+                    tool_name=first_action.tool_name,
+                    tool_call_id=first_action.tool_call_id,
+                    error=(
+                        "A restart occurred while this tool was in progress. "
+                        "This may indicate a fatal memory error or system crash. "
+                        "The tool execution was interrupted and did not complete."
+                    ),
+                    classification=ErrorClassification(
+                        kind=FailureKind.INTERNAL, retryable=False
+                    ),
+                    recovery_reason="server_restart",
+                )
+                self._conversation._on_event(error_event)
 
         # Likewise, no goal loop survives a reload: a last goal status that is
         # still active was left by a shutdown or crash mid-loop (close() skips

@@ -3616,6 +3616,7 @@ class LocalConversation(BaseConversation):
                     "Tool call interrupted before completion. "
                     "The conversation was paused."
                 ),
+                action_id=ae.id,
                 tool_name=ae.tool_name,
                 tool_call_id=ae.tool_call_id,
                 classification=AGENT_OUTCOME,
