@@ -157,6 +157,11 @@ class AgentErrorEvent(ObservationBaseEvent):
         exclude_if=lambda value: value is None,
         description="The action id that this error is responding to, when known",
     )
+    cancelled: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Whether the SDK synthesized this result for a tool interruption",
+    )
     classification: ErrorClassification | None = Field(
         default=None,
         description="Safe structured error semantics for API consumers.",
