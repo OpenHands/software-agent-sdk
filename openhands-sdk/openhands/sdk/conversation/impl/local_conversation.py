@@ -69,6 +69,7 @@ from openhands.sdk.event.reaction import (
     find_reaction_target,
     reaction_target_text,
 )
+from openhands.sdk.event.tool_outcomes import committed_tool_outcome
 from openhands.sdk.hooks import (
     HookConfig,
     HookEventProcessor,
@@ -114,7 +115,6 @@ from openhands.sdk.observability.laminar import (
 from openhands.sdk.observability.trajectory_capture import (
     Run,
     ShadowCapture,
-    bind_tool_error,
     capture_operation,
     capture_run,
 )
@@ -556,12 +556,9 @@ class LocalConversation(BaseConversation):
                 stamped = self._state._stamp_parent_id(e)
                 self._trajectory.witness_event(stamped)
                 self._state.append_event(stamped)
-                action_id = (
-                    stamped.action_id
-                    if isinstance(stamped, (ObservationEvent, UserRejectObservation))
-                    else None
+                self._trajectory.append_event(
+                    stamped, tool_outcome=committed_tool_outcome(stamped)
                 )
-                self._trajectory.append_event(stamped, action_id=action_id)
             else:
                 self._state.append_event(e)
 
@@ -1154,12 +1151,9 @@ class LocalConversation(BaseConversation):
                     fork_conv._trajectory.witness_event(copied)
                 fork_conv._state.events.append(copied)
                 if fork_conv._trajectory is not None:
-                    action_id = (
-                        copied.action_id
-                        if isinstance(copied, (ObservationEvent, UserRejectObservation))
-                        else None
+                    fork_conv._trajectory.append_event(
+                        copied, tool_outcome=committed_tool_outcome(copied, copied=True)
                     )
-                    fork_conv._trajectory.append_event(copied, action_id=action_id)
             fork_conv._state.leaf_event_id = fork_leaf
             # A full fork inherits the source's empty-HEAD state; a branch slice
             # roots HEAD at a real event (from_event_id), so it is never empty.
@@ -3627,16 +3621,14 @@ class LocalConversation(BaseConversation):
                     "The conversation was paused."
                 ),
                 action_id=ae.id,
+                cancelled=True,
                 tool_name=ae.tool_name,
                 tool_call_id=ae.tool_call_id,
                 classification=AGENT_OUTCOME,
             )
             if self._trajectory is not None:
                 self._trajectory.append_tool_result(ae.id, "cancelled", error)
-                with bind_tool_error(error.id, ae.id, cancelled=True):
-                    self._on_event(error)
-            else:
-                self._on_event(error)
+            self._on_event(error)
 
     def pause(self) -> None:
         """Pause agent execution.

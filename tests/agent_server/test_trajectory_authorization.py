@@ -39,7 +39,12 @@ from openhands.sdk.observability.trajectory_capture import (
     use_admission,
     use_ingress,
 )
-from openhands.sdk.observability.trajectory_journal import Journal, digest, encode
+from openhands.sdk.observability.trajectory_journal import (
+    Journal,
+    boundary_evidence,
+    digest,
+    encode,
+)
 
 
 @pytest.fixture
@@ -55,7 +60,7 @@ def enrolled_archive(tmp_path):
         event = MessageEvent(id=str(ingress_id), source="user", llm_message=message)
         with use_ingress(ingress_id.hex):
             capture.witness_event(event)
-            capture.append_event(event, action_id=None)
+            capture.append_event(event)
         checksum = digest(encode(message.model_dump(include={"role", "content"})))
         expected_inputs[str(ingress_id)] = checksum
         marker = {"conversation_id": conversation.hex, "ingress_ref": str(ingress_id)}
@@ -390,7 +395,7 @@ def condensation_records(tmp_path):
                 "result_event_id": event.id,
             },
         )
-        capture.append_event(event, action_id=None)
+        capture.append_event(event)
         capture.append(
             "operation_end", {"operation_id": "manual", "status": "completed"}
         )
@@ -1016,6 +1021,8 @@ def test_coverage_separates_worker_completion_from_native_outcome(tmp_path, outc
     }
     assert report["shadow_eligible"] is eligible
     assert (report["delivery_authorization"] is not None) is eligible
+    if eligible:
+        assert report["delivery_authorization"]["schema_version"] == 2
     assert ("unbound_agent_error:extra-error" in report["shadow_gaps"]) is (
         outcomes == "orphan_tool_error"
     )
@@ -1083,3 +1090,125 @@ def test_archived_witness_preserves_independent_inventory(
     )
     main()
     assert Admission.model_validate_json(capsys.readouterr().out) == expected
+
+
+@pytest.mark.parametrize(
+    ("case", "gap"),
+    [
+        ("bound", None),
+        ("bound_after_run", None),
+        ("policy_error", None),
+        ("cancelled", None),
+        ("crossed", "committed_execution_owner:result"),
+        ("missing_worker", "committed_worker_result:result"),
+        ("null_execution_with_worker", "committed_worker_result:result"),
+        ("contradictory_status", "invalid_committed_outcome:result"),
+        ("duplicate_link", "canonical_outcome:result"),
+        ("stripped", None),
+    ],
+)
+def test_committed_event_authorization(tmp_path, case, gap):
+    journal = Journal(tmp_path / "spool", "conversation")
+    store = DirectoryStore(tmp_path / "archive")
+    cancelled = case in {"cancelled", "contradictory_status"}
+    kind = "AgentErrorEvent" if cancelled else "ObservationEvent"
+    status = (
+        "cancelled" if cancelled else "error" if case == "policy_error" else "success"
+    )
+    execution_id = None if cancelled else "execution"
+    event: dict[str, object] = {
+        "id": "result",
+        "kind": kind,
+        "action_id": "action",
+    }
+    if cancelled:
+        event["cancelled"] = True
+    else:
+        event["observation"] = {"is_error": case == "policy_error"}
+    fields: dict[str, object] = {
+        "event_id": "result",
+        "event_kind": kind,
+        "parent_id": "action",
+        "action_id": "action",
+    }
+    outcome = {
+        "status": "error" if case == "contradictory_status" else status,
+        "execution_id": {
+            "crossed": "other_execution",
+            "null_execution_with_worker": None,
+        }.get(case, execution_id),
+    }
+    witnessed = boundary_evidence(
+        "event", "run", {**fields, "tool_outcome": outcome}, (event,)
+    )
+    assert witnessed is not None
+    journal.append("run_start", {}, run_id="run")
+    journal.append(
+        "event",
+        {
+            "event_id": "action",
+            "event_kind": "ActionEvent",
+            "parent_id": None,
+            "action_id": None,
+        },
+        run_id="run",
+        payloads=({"id": "action", "kind": "ActionEvent", "tool_name": "fixture"},),
+    )
+    if execution_id is not None:
+        journal.append(
+            "tool_start",
+            {"action_id": "action", "execution_id": execution_id},
+            run_id="run",
+        )
+    if case != "stripped":
+        fields["tool_outcome"] = outcome
+    journal.append("event", fields, run_id="run", payloads=(event,))
+    if case == "duplicate_link":
+        journal.append(
+            "tool_outcome",
+            {"action_id": "action", "event_id": "result", "status": status},
+            run_id="run",
+        )
+    if case == "bound_after_run":
+        journal.append("run_end", {"status": "finished"}, run_id="run")
+    if execution_id is not None and case != "missing_worker":
+        worker_event = {**event, "observation": {"is_error": False}}
+        journal.append(
+            "tool_result",
+            {
+                "action_id": "action",
+                "event_id": "result",
+                "status": "success",
+                "execution_id": execution_id,
+            },
+            run_id="run",
+            payloads=(worker_event,),
+        )
+    if case != "bound_after_run":
+        journal.append("run_end", {"status": "finished"}, run_id="run")
+    ref = seal_journal(journal, store)
+    observed = coverage(read_segments(store, read_seal(store, ref)))
+    admission = Admission(
+        conversation_id="conversation",
+        origin="interactive",
+        run_ids={"run"},
+        externally_enumerated=True,
+        external_run_ids={"run"},
+        expected_through=observed.through,
+        expected_provider_requests=[],
+        evidence={**observed.evidence, witnessed[0]: witnessed[1]},
+        witness=WitnessFacts(
+            version=2, native_events=observed.native_events, provider_attempts={}
+        ),
+    )
+    report = compare_verified_archive(store, ref, admission.model_dump_json().encode())
+    if gap is not None:
+        assert gap in report["shadow_gaps"]
+    if case == "stripped":
+        assert report["stores"]["shadow"]["conflicting"] == ["event:result"]
+    if gap is not None or case == "stripped":
+        assert report["delivery_authorization"] is None
+    else:
+        assert report["shadow_eligible"]
+        assert report["delivery_authorization"]["schema_version"] == 3
+        assert observed.actions["action"] == [status]

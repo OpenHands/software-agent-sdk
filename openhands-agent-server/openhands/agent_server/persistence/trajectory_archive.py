@@ -363,6 +363,7 @@ class Coverage:
     observed_gaps: list[str] = field(default_factory=list)
     provider_intervals: list[ProviderInterval] | None = None
     proof_gaps: list[str] = field(default_factory=list)
+    has_committed_tool_outcomes: bool = False
 
     @property
     def provider_requests(self) -> list[str] | None:
@@ -394,27 +395,65 @@ class _ToolCoverage:
     native: dict[str, tuple[str | None, str, str | None]] = field(default_factory=dict)
     native_values: dict[str, str] = field(default_factory=dict)
     outcomes: dict[str, tuple[str, str, str | None]] = field(default_factory=dict)
-    results: dict[str, tuple[str, str, str | None]] = field(default_factory=dict)
+    results: dict[str, tuple[str, str, str | None, str | None]] = field(
+        default_factory=dict
+    )
+    committed_executions: dict[str, str | None] = field(default_factory=dict)
     outcome_actions: set[tuple[str, str | None]] = field(default_factory=set)
     result_actions: set[tuple[str, str | None]] = field(default_factory=set)
     post_run_results: dict[str, str] = field(default_factory=dict)
     interrupted: set[tuple[str | None, str]] = field(default_factory=set)
 
-    def event(
-        self,
-        event_id: str,
-        event: dict[str, Any],
-        action_id: str | None,
-        run_id: str | None,
-    ) -> None:
+    def event(self, record: Record, event: dict[str, Any]) -> None:
+        event_id, action_id = record.data["event_id"], record.data["action_id"]
+        run_id = record.run_id
+        explicit = "tool_outcome" in record.data
+        if explicit:
+            self.report.has_committed_tool_outcomes = True
         if event["kind"] not in _NATIVE_OUTCOMES:
+            if explicit:
+                self.report.observed_gaps.append(
+                    f"invalid_committed_outcome:{event_id}"
+                )
             return
         if event["kind"] == "AgentErrorEvent" and action_id is None:
             self.report.proof_gaps.append(f"unbound_agent_error:{event_id}")
         if event.get("action_id", action_id) != action_id:
             self.report.observed_gaps.append(f"native_outcome_action:{event_id}")
-        self.native[event_id] = (action_id, _outcome_status(event), run_id)
+        native_status = _outcome_status(event)
+        self.native[event_id] = (action_id, native_status, run_id)
         self.native_values[event_id] = _worker_digest(event)
+        if not explicit:
+            if event["kind"] == "AgentErrorEvent" and event.get("cancelled") is True:
+                self.report.proof_gaps.append(
+                    f"missing_committed_cancellation:{event_id}"
+                )
+            return
+        status = (
+            "cancelled"
+            if event["kind"] == "AgentErrorEvent" and event.get("cancelled") is True
+            else native_status
+        )
+        outcome = record.data["tool_outcome"]
+        if (
+            not isinstance(outcome, dict)
+            or outcome.keys() != {"status", "execution_id"}
+            or outcome["status"] != status
+            or not isinstance(action_id, str)
+            or not action_id
+            or event.get("action_id") != action_id
+        ):
+            self.report.observed_gaps.append(f"invalid_committed_outcome:{event_id}")
+            return
+        execution_id = outcome["execution_id"]
+        if execution_id is not None and (
+            not isinstance(execution_id, str)
+            or self.owners.get(execution_id) != (action_id, run_id)
+        ):
+            self.report.observed_gaps.append(f"committed_execution_owner:{event_id}")
+            return
+        self.committed_executions[event_id] = execution_id
+        self.outcome(action_id, event_id, status, run_id)
 
     def start(self, action_id: str, execution_id: str, run_id: str | None) -> None:
         if execution_id in self.owners:
@@ -467,7 +506,7 @@ class _ToolCoverage:
             self.report.observed_gaps.append(f"duplicate_worker_outcome:{event_id}")
             return
         self.result_actions.add((action_id, run_id))
-        self.results[event_id] = (action_id, status, run_id)
+        self.results[event_id] = (action_id, status, run_id, execution_id)
         if finish is not None and finish != "unfinished":
             self.post_run_results[event_id] = _worker_digest(payload)
 
@@ -490,16 +529,29 @@ class _ToolCoverage:
         self.outcome_actions.add((action_id, run_id))
 
     def finish(self) -> None:
-        for event_id, (action_id, status, run_id) in self.results.items():
+        for event_id, execution_id in self.committed_executions.items():
+            result = self.results.get(event_id)
+            if (result is None and execution_id is not None) or (
+                result is not None and result[3] != execution_id
+            ):
+                self.report.observed_gaps.append(f"committed_worker_result:{event_id}")
+        for event_id, (action_id, status, run_id, _) in self.results.items():
             native = self.native.get(event_id)
             canonical = self.outcomes.get(event_id)
-            if (
+            policy_error = (
+                event_id in self.committed_executions
+                and canonical == (action_id, "error", run_id)
+                and status == "success"
+                and self.report.events[event_id] == "ObservationEvent"
+            )
+            crossed = (
                 native is not None
                 and (
                     (native[0] is not None and native[0] != action_id)
                     or not _matches_status(status, native[1])
                 )
-            ) or (canonical is not None and canonical != (action_id, status, run_id)):
+            ) or (canonical is not None and canonical != (action_id, status, run_id))
+            if crossed and not policy_error:
                 self.report.observed_gaps.append(f"crossed_outcome:{event_id}")
                 continue
             if canonical is None:
@@ -1031,7 +1083,7 @@ def coverage(
                     result.actions.setdefault(event_id, [])
                     if event.get("tool_name") in {"think", "finish"}:
                         result.utility_actions.add(event_id)
-                tools.event(event_id, event, action_id, record.run_id)
+                tools.event(record, event)
             case "tool_start" | "tool_result" | "tool_outcome" | "tool_late_result":
                 action_id = data["action_id"]
                 if action_id not in result.actions:

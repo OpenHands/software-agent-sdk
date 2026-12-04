@@ -1325,7 +1325,7 @@ class EventService:
                 and not capture.journal.contains(f"event:{event_id}")
             ):
                 with use_ingress(receipt.reference):
-                    capture.append_event(saved, action_id=None)
+                    capture.append_event(saved)
             self._checkpoint_trajectory_input(capture)
             accepted = outbox.record(
                 capture.capture_id,

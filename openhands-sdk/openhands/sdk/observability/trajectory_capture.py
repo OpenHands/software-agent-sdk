@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import asyncio
 import json
 import os
@@ -12,7 +14,7 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from shutil import copyfileobj
 from threading import Lock, RLock
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 from zipfile import ZipFile
 
@@ -36,6 +38,10 @@ from openhands.sdk.observability.trajectory_writer import (
     JournalSessions,
     TrajectoryWriter,
 )
+
+
+if TYPE_CHECKING:
+    from openhands.sdk.event.tool_outcomes import CommittedToolOutcome
 
 
 logger = get_logger(__name__)
@@ -113,9 +119,6 @@ _EXTRA_BODY_FIELDS = {
 }
 _EXTRA_BODY_TRANSPORT_FIELDS = {"metadata"}
 _INGRESS: ContextVar[str | None] = ContextVar("trajectory_ingress", default=None)
-_TOOL_ERROR: ContextVar[tuple[str, str, bool] | None] = ContextVar(
-    "trajectory_tool_error", default=None
-)
 _INGRESS_HOLD: ContextVar[str | None] = ContextVar(
     "trajectory_ingress_held_event", default=None
 )
@@ -135,17 +138,6 @@ def use_ingress(
     finally:
         _INGRESS_HOLD.reset(held_token)
         _INGRESS.reset(token)
-
-
-@contextmanager
-def bind_tool_error(
-    event_id: str, action_id: str, *, cancelled: bool = False
-) -> Iterator[None]:
-    token = _TOOL_ERROR.set((event_id, action_id, cancelled))
-    try:
-        yield
-    finally:
-        _TOOL_ERROR.reset(token)
 
 
 @contextmanager
@@ -198,7 +190,7 @@ class ShadowCapture:
         checkpoint_path: Path | None = None,
         conversation_id: str | None = None,
         *,
-        _sink: "ShadowCapture | None" = None,
+        _sink: ShadowCapture | None = None,
     ) -> None:
         self.journal = journal
         self.witness = witness
@@ -255,7 +247,7 @@ class ShadowCapture:
         persistence_dir: str | None = None,
         *,
         resume: bool = False,
-    ) -> "ShadowCapture | None":
+    ) -> ShadowCapture | None:
         # TODO: Remove the pilot allowlist once permanent enrollment is in place.
         # https://github.com/OpenHands/software-agent-sdk/issues/7036
         root = shadow_spool_for(conversation_id)
@@ -457,31 +449,25 @@ class ShadowCapture:
                 f"native_event:{event_id}",
             )
 
-    def append_event(self, event: BaseModel, *, action_id: str | None) -> None:
+    def append_event(
+        self, event: BaseModel, *, tool_outcome: CommittedToolOutcome | None = None
+    ) -> None:
         if not self.enabled:
             return
         with self._guard("event"):
             body = event.model_dump(mode="json")
             event_id, kind = body["id"], body["kind"]
-            status = None
-            if kind == "AgentErrorEvent":
-                action_id = body.get("action_id")
-                if (error := _TOOL_ERROR.get()) is not None:
-                    error_id, error_action_id, cancelled = error
-                    if error_id == event_id:
-                        action_id = action_id or error_action_id
-                        status = "cancelled" if cancelled else "error"
-            elif kind == "ObservationEvent":
-                status = "error" if body["observation"]["is_error"] else "success"
-            elif kind == "UserRejectObservation":
-                status = "rejected"
             data = {
                 "event_id": event_id,
                 "event_kind": kind,
                 "parent_id": body.get("parent_id"),
                 "event_time": body["timestamp"],
-                "action_id": action_id,
+                "action_id": body.get("action_id")
+                if tool_outcome is not None or kind == "AgentErrorEvent"
+                else None,
             }
+            if tool_outcome is not None:
+                data["tool_outcome"] = tool_outcome
             if kind == "MessageEvent" and body["source"] != "agent":
                 role = body["llm_message"]["role"]
                 data["input_role"] = role
@@ -496,14 +482,8 @@ class ShadowCapture:
                 record_id=f"event:{event_id}",
                 payloads=(body,),
             )
-            if action_id is not None and status is not None:
-                self.append(
-                    "tool_outcome",
-                    {"action_id": action_id, "event_id": event_id, "status": status},
-                    record_id=f"tool_outcome:{event_id}",
-                )
 
-    def for_child(self, conversation_id: str, operation_id: str) -> "ShadowCapture":
+    def for_child(self, conversation_id: str, operation_id: str) -> ShadowCapture:
         child = ShadowCapture(None, origin=self.origin, _sink=self._sink)
         child.child_scope_data = {
             "child_conversation_id": conversation_id,
@@ -537,11 +517,11 @@ class ShadowCapture:
                 payloads=(body,),
             )
 
-    def admit(self, run_id: str | None = None) -> "Run | None":
+    def admit(self, run_id: str | None = None) -> Run | None:
         with self._write_lock:
             return self._admit(run_id) if not self._fenced else None
 
-    def _admit(self, run_id: str | None) -> "Run | None":
+    def _admit(self, run_id: str | None) -> Run | None:
         witness = self.witness
         if self.conversation_id is None:
             return None
@@ -1013,7 +993,6 @@ def _suspend_capture() -> Iterator[None]:
         _INGRESS_HOLD,
         _REQUEST,
         _ATTEMPT,
-        _TOOL_ERROR,
         _TOOL_EXECUTION,
         _TOOL_ACTION,
         _OPERATION,

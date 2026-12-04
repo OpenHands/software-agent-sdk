@@ -51,6 +51,10 @@ from openhands.sdk.event import (
     ObservationEvent,
     UserRejectObservation,
 )
+from openhands.sdk.event.tool_outcomes import (
+    bind_tool_result_execution,
+    committed_tool_outcome,
+)
 from openhands.sdk.llm import LLM, Message, MessageToolCall, TextContent
 from openhands.sdk.observability.trajectory_capture import (
     ShadowCapture,
@@ -765,7 +769,7 @@ def test_parallel_tool_results_match_native_ids_and_keep_recorded_order(
 
     with capture_run(capture, lambda: None, lambda: "finished"):
         for action in actions:
-            capture.append_event(action, action_id=None)
+            capture.append_event(action)
 
         def release_first_when_second_is_stored(action_id, status, result, **kwargs):
             append_result(action_id, status, result, **kwargs)
@@ -776,15 +780,19 @@ def test_parallel_tool_results_match_native_ids_and_keep_recorded_order(
         monkeypatch.setattr(
             capture, "append_tool_result", release_first_when_second_is_stored
         )
-        ParallelToolExecutor(max_workers=2).execute_batch(actions[:2], run)
-        capture.append_event(
-            UserRejectObservation(
-                tool_name="example",
-                tool_call_id=provider_call_id,
-                action_id=actions[2].id,
-            ),
+        execution_ids = {}
+        results = ParallelToolExecutor(max_workers=2).execute_batch(
+            actions[:2], run, on_execution=execution_ids.__setitem__
+        )
+        for action, (event,) in zip(actions[:2], results, strict=True):
+            with bind_tool_result_execution(event.id, execution_ids[action.id]):
+                capture.append_event(event, tool_outcome=committed_tool_outcome(event))
+        rejection = UserRejectObservation(
+            tool_name="example",
+            tool_call_id=provider_call_id,
             action_id=actions[2].id,
         )
+        capture.append_event(rejection, tool_outcome=committed_tool_outcome(rejection))
 
     records = _records(journal, tmp_path / "archive")
     assert [
@@ -798,6 +806,7 @@ def test_parallel_tool_results_match_native_ids_and_keep_recorded_order(
         if item.record.data.get("event_kind") == "ActionEvent"
     ] == ["custom-0", "custom-1", "custom-2"]
     report = coverage(iter(records))
+    assert not report.observed_gaps
     assert report.actions == {
         "custom-0": ["success"],
         "custom-1": ["success"],
@@ -828,7 +837,7 @@ async def test_tool_lock_timeout_records_error_without_execution(tmp_path):
         pytest.fail("Tool executed without its lock")
 
     with capture_run(capture, lambda: None, lambda: "finished"):
-        capture.append_event(action, action_id=None)
+        capture.append_event(action)
         with locks.lock(f"tool:{tool.name}"):
             await executor.aexecute_batch([action], run, {tool.name: tool})
 
@@ -889,7 +898,7 @@ with capture_run(capture, lambda: None, lambda: "finished"):
         ) for action_id in ("pending-action", "completed-action")
     ]
     for action in actions:
-        capture.append_event(action, action_id=None)
+        capture.append_event(action)
     capture.append("attempt_start", {
         "adapter": "chat", "input_key": "messages", "input_count": 0,
         "parameters": {}, "attempt_id": "attempt", "request_id": "request"

@@ -14,7 +14,6 @@ import openhands.sdk.security.risk as risk
 from openhands.sdk.agent.base import AgentBase
 from openhands.sdk.agent.critic_mixin import CriticMixin
 from openhands.sdk.agent.parallel_executor import (
-    _TOOL_CANCELLED,
     ParallelToolExecutor,
     _ToolBatchCancelled,
 )
@@ -58,6 +57,7 @@ from openhands.sdk.event.condenser import (
 from openhands.sdk.event.error_classification import AGENT_OUTCOME
 from openhands.sdk.event.llm_convertible.observation import ToolValidationError
 from openhands.sdk.event.security import SecurityAnalysisEvent
+from openhands.sdk.event.tool_outcomes import bind_tool_result_execution
 from openhands.sdk.event.types import ROOT_PARENT_ID, EventID
 from openhands.sdk.llm import (
     LLM,
@@ -98,7 +98,6 @@ if TYPE_CHECKING:
 from openhands.sdk.mcp.tool import MCPToolDefinition
 from openhands.sdk.observability.trajectory_capture import (
     active_capture,
-    bind_tool_error,
 )
 from openhands.sdk.tool.builtins import (
     FinishAction,
@@ -289,6 +288,7 @@ class _ActionBatch:
     ends_turn: bool = False
     blocked_reasons: dict[str, str] = field(default_factory=dict)
     results_by_id: dict[str, list[Event]] = field(default_factory=dict)
+    execution_ids: dict[str, str] = field(default_factory=dict)
 
     @staticmethod
     def _truncate_at_finish(
@@ -417,12 +417,14 @@ class _ActionBatch:
             else:
                 executable.append(ae)
 
+        execution_ids: dict[str, str] = {}
         executed_results = executor.execute_batch(
             executable,
             tool_runner,
             tools,
             cancel_token,
             span_owner=span_owner,
+            on_execution=execution_ids.__setitem__,
         )
         results_by_id = dict(zip([ae.id for ae in executable], executed_results))
         cls._one_edit_per_message(executable, results_by_id, tools)
@@ -433,6 +435,7 @@ class _ActionBatch:
             ends_turn=cls._ends_turn(executable, results_by_id, tools),
             blocked_reasons=blocked_reasons,
             results_by_id=results_by_id,
+            execution_ids=execution_ids,
         )
 
     @classmethod
@@ -465,6 +468,7 @@ class _ActionBatch:
             else:
                 executable.append(ae)
 
+        execution_ids: dict[str, str] = {}
         try:
             executed_results = await executor.aexecute_batch(
                 executable,
@@ -472,6 +476,7 @@ class _ActionBatch:
                 tools,
                 cancel_token,
                 span_owner=span_owner,
+                on_execution=execution_ids.__setitem__,
             )
         except _ToolBatchCancelled as exc:
             if on_cancel is not None:
@@ -483,6 +488,7 @@ class _ActionBatch:
                         ends_turn=cls._ends_turn(executable, exc.results_by_id, tools),
                         blocked_reasons=blocked_reasons,
                         results_by_id=exc.results_by_id,
+                        execution_ids=execution_ids,
                     )
                 )
             raise
@@ -495,6 +501,7 @@ class _ActionBatch:
             ends_turn=cls._ends_turn(executable, results_by_id, tools),
             blocked_reasons=blocked_reasons,
             results_by_id=results_by_id,
+            execution_ids=execution_ids,
         )
 
     def emit(
@@ -503,7 +510,6 @@ class _ActionBatch:
         on_event: ConversationCallbackType,
     ) -> None:
         """Emit all events in original action order."""
-        capture = active_capture()
         for ae in self.action_events:
             reason = self.blocked_reasons.get(ae.id)
             if reason is not None:
@@ -524,11 +530,10 @@ class _ActionBatch:
                 )
                 on_event(rejection)
             else:
+                execution_id = self.execution_ids.get(ae.id)
                 for event in self.results_by_id.get(ae.id, []):
-                    if capture is not None and isinstance(event, AgentErrorEvent):
-                        with bind_tool_error(
-                            event.id, ae.id, cancelled=event.error == _TOOL_CANCELLED
-                        ):
+                    if execution_id is not None:
+                        with bind_tool_result_execution(event.id, execution_id):
                             on_event(event)
                     else:
                         on_event(event)
@@ -1578,10 +1583,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         )
         if (capture := active_capture()) is not None:
             capture.append_tool_result(tc_event.id, "error", error_event)
-            with bind_tool_error(error_event.id, tc_event.id):
-                on_event(error_event)
-        else:
-            on_event(error_event)
+        on_event(error_event)
 
     def _get_action_event(
         self,

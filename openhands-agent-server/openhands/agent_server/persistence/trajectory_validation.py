@@ -137,7 +137,7 @@ INGRESS_RECEIPTS = TypeAdapter(list[IngressReceipt])
 class DeliveryAuthorization(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    schema_version: Literal[2] = 2
+    schema_version: Literal[2, 3]
     conversation_id: str
     seal_ref: ObjectRef
     through: NonNegativeInt
@@ -723,6 +723,7 @@ def compare_verified_archive(
     }
     report["delivery_authorization"] = (
         DeliveryAuthorization(
+            schema_version=3 if shadow.has_committed_tool_outcomes else 2,
             conversation_id=seal.conversation_id,
             seal_ref=seal_ref,
             through=seal.through,
