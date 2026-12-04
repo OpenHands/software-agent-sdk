@@ -1,5 +1,6 @@
 import json
 import sys
+from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -17,11 +18,19 @@ from openhands.agent_server.persistence.trajectory_archive import (
     read_segments,
     seal_journal,
 )
+from openhands.agent_server.persistence.trajectory_validation import (
+    compare_verified_archive,
+    read_witness,
+)
 from openhands.sdk import LLM, Agent, LocalConversation
 from openhands.sdk.agent.acp_agent import ACPAgent
 from openhands.sdk.critic import APIBasedCritic
-from openhands.sdk.llm import Message, TextContent
-from openhands.sdk.observability.trajectory_capture import ShadowCapture, capture_run
+from openhands.sdk.llm import Message, TextContent, llm as llm_module
+from openhands.sdk.observability.trajectory_capture import (
+    ShadowCapture,
+    capture_run,
+    use_admission,
+)
 from openhands.sdk.observability.trajectory_journal import Journal
 
 
@@ -293,3 +302,104 @@ async def test_enrolled_acp_turn_and_ask_expose_opaque_provider_gap(
         "acp_internal_model_calls:UnobservableProvider",
         "acp_internal_model_calls:UnobservableProvider",
     ]
+
+
+@pytest.mark.parametrize(
+    ("instructions", "wire_override"),
+    [
+        ("Réponds brièvement.", None),
+        ("Réponds brièvement.", "Reply at length."),
+        ("Réponds brièvement.", ""),
+        ("", None),
+    ],
+)
+def test_responses_provider_census_verifies_instructions(
+    tmp_path, monkeypatch, responses_provider, instructions, wire_override
+):
+    url, requests = responses_provider
+    send = llm_module.litellm_responses
+
+    def override_instructions(**kwargs):
+        return send(**{**kwargs, "instructions": wire_override})
+
+    if wire_override is not None:
+        monkeypatch.setattr(llm_module, "litellm_responses", override_instructions)
+    llm = LLM(model="openai/gpt-4o", base_url=url, api_key="local", num_retries=0)
+    journal = Journal(tmp_path / "spool", "conversation")
+    witness = Journal(tmp_path / "witness", "conversation")
+    capture = ShadowCapture(journal, witness, origin="evaluation")
+    ticket = capture.admit()
+    assert ticket is not None
+    try:
+        with (
+            use_admission(ticket),
+            capture_run(capture, lambda: None, lambda: "finished"),
+        ):
+            llm.responses(
+                [
+                    Message(role="system", content=[TextContent(text=instructions)]),
+                    Message(role="user", content=[TextContent(text="Say OK")]),
+                ]
+            )
+    finally:
+        capture.close()
+
+    ((path, wire_request),) = requests
+    assert path == "/v1/responses"
+    observed_instructions = wire_request.get("instructions")
+    assert observed_instructions == (
+        wire_override if wire_override is not None else instructions or None
+    )
+    store = DirectoryStore(tmp_path / "archive")
+    ref = seal_journal(journal, store)
+    seal = read_seal(store, ref)
+    (start,) = (
+        row for row in read_segments(store, seal) if row.record.kind == "attempt_start"
+    )
+    archived_request = start.model_input()
+    assert archived_request["instructions"] == (instructions or None)
+    base = [
+        wire_request["model"],
+        "input",
+        wire_request["input"],
+        wire_request.get("tools"),
+    ]
+    assert base == [
+        archived_request["model"],
+        "input",
+        archived_request["input"],
+        archived_request.get("tools"),
+    ]
+    admission = read_witness(witness, "evaluation", {ticket.run_id})
+
+    def compare_fields(fields):
+        wire_bytes = json.dumps(
+            fields, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+        manifest = admission.model_copy(
+            update={
+                "expected_through": seal.through,
+                "expected_provider_requests": [sha256(wire_bytes).hexdigest()],
+            }
+        )
+        return compare_verified_archive(store, ref, manifest.model_dump_json().encode())
+
+    if instructions:
+        legacy = compare_fields(base)
+        assert legacy["shadow_eligible"] is False
+        assert legacy["shadow_gaps"] == ["provider_request_mismatch:1"]
+        assert legacy["delivery_authorization"] is None
+
+    fields = (
+        base
+        if observed_instructions is None
+        else [*base, {"instructions": observed_instructions}]
+    )
+    report = compare_fields(fields)
+    assert report["provider_requests_verified"] is (wire_override is None)
+    assert report["shadow_eligible"] is (wire_override is None)
+    if wire_override is None:
+        assert report["delivery_authorization"] is not None
+    else:
+        assert report["shadow_gaps"] == ["provider_request_mismatch:1"]
+        assert report["delivery_authorization"] is None

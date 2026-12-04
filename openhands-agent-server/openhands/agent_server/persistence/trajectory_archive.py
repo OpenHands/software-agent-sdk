@@ -561,9 +561,13 @@ class _ModelCoverage:
             return
         record, request = item.record, item.model_input()
         key = record.data["input_key"]
-        signature = digest(
-            encode([request.get("model"), key, request[key], request.get("tools")])
-        )
+        fields = [request.get("model"), key, request[key], request.get("tools")]
+        if (
+            record.data["adapter"] == "responses"
+            and (instructions := request.get("instructions")) is not None
+        ):
+            fields.append({"instructions": instructions})
+        signature = digest(encode(fields))
         interval = ProviderInterval(signature, record.sequence)
         intervals.append(interval)
         self.provider_intervals.setdefault(record.data["attempt_id"], interval)
