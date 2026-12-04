@@ -692,6 +692,34 @@ class TestCloneRepos:
             assert len(result.failed_repos) == 1
             assert result.repo_mappings == {}
 
+    def test_clone_into_a_workspace_that_already_holds_the_checkout(self, tmp_path):
+        """A workspace reused across runs clones its repositories again."""
+        import subprocess
+
+        # Arrange: a first run clones the repository and leaves work in it.
+        origin = tmp_path / "origin"
+        subprocess.run(["git", "init", "--quiet", str(origin)], check=True)
+        subprocess.run(
+            ["git", "-C", str(origin), "-c", "user.name=Test"]
+            + ["-c", "user.email=test@example.com", "commit", "--quiet"]
+            + ["--allow-empty", "-m", "Initial commit"],
+            check=True,
+        )
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        repos = [RepoSource(url=origin.as_uri())]
+        first = clone_repos(repos, workspace)
+        checkout = workspace / first.repo_mappings[origin.as_uri()].dir_name
+        (checkout / "notes.txt").write_text("left by the first run")
+
+        # Act
+        second = clone_repos(repos, workspace)
+
+        # Assert
+        assert second.failed_repos == []
+        assert second.repo_mappings == first.repo_mappings
+        assert (checkout / "notes.txt").read_text() == "left by the first run"
+
     @patch("subprocess.run")
     def test_clone_failure_redacts_credentials_in_stderr(self, mock_run, caplog):
         """A failing clone must not leak the auth token echoed back in stderr."""
