@@ -646,6 +646,7 @@ class ConversationService:
     reconcile_projects_on_start: bool = False
     projects: ProjectService = field(init=False)
     _run_executor: ThreadPoolExecutor | None = field(default=None, init=False)
+    _title_executor: ThreadPoolExecutor | None = field(default=None, init=False)
     _run_semaphore: asyncio.Semaphore | None = field(default=None, init=False)
     _credential_bindings: dict[UUID, dict[str, VersionedCredentialBinding]] = field(
         default_factory=dict, init=False
@@ -2226,7 +2227,9 @@ class ConversationService:
             return None
 
         # Delegate to EventService to avoid accessing private conversation internals
-        title = await event_service.generate_title(llm=llm, max_length=max_length)
+        title = await event_service.generate_title(
+            llm=llm, max_length=max_length, executor=self._title_executor
+        )
         return title
 
     async def ask_agent(self, conversation_id: UUID, question: str) -> str | None:
@@ -2498,6 +2501,9 @@ class ConversationService:
             max_workers=self.max_concurrent_runs,
             thread_name_prefix="conversation-run",
         )
+        self._title_executor = ThreadPoolExecutor(
+            max_workers=4, thread_name_prefix="conversation-title"
+        )
         self._run_semaphore = asyncio.Semaphore(self.max_concurrent_runs)
         self._event_services = {}
         self._conversation_records, self._broken_metadata = await asyncio.to_thread(
@@ -2694,6 +2700,9 @@ class ConversationService:
         if self._run_executor is not None:
             self._run_executor.shutdown(wait=False)
             self._run_executor = None
+        if self._title_executor is not None and not failures:
+            self._title_executor.shutdown(wait=False, cancel_futures=True)
+            self._title_executor = None
         if failures:
             assert self._event_services is not None
             for event_service in self._event_services.values():
@@ -2789,6 +2798,7 @@ class ConversationService:
                 await event_service.subscribe_to_events(
                     AutoTitleSubscriber(
                         service=event_service,
+                        executor=self._title_executor,
                         llm_profile_store=(
                             self.stores.llm_profiles if self.stores else None
                         ),
@@ -2995,50 +3005,50 @@ class AutoTitleSubscriber(Subscriber):
     # Where ``title_llm_profile`` is looked up; ``None`` leaves titling to the
     # agent's own LLM.
     llm_profile_store: LLMProfileStore | None = None
+    executor: ThreadPoolExecutor | None = None
+    _task: asyncio.Task[None] | None = field(default=None, init=False)
+    _closed: bool = field(default=False, init=False)
 
     async def __call__(self, event: Event) -> None:
-        # Only act on incoming user messages
         if not isinstance(event, MessageEvent) or event.source != "user":
             return
-        # Guard: skip if a title was already set (e.g. by a concurrent task)
-        if self.service.stored.title is not None:
+        if self._closed or self.service.stored.title is not None:
+            return
+        if self._task is not None and not self._task.done():
             return
 
-        # Extract the message text now, before spawning the background task,
-        # to avoid a race where the event hasn't been persisted to the events
-        # list yet when title generation tries to read it.
         message_text = extract_message_text(event)
         if not message_text:
             return
 
-        # Precedence: title_llm_profile (if configured and loads) → agent.llm →
-        # truncation. This keeps auto-titling non-breaking for consumers who
-        # don't configure title_llm_profile.
         conversation = self.service._conversation
-        title_llm = await run_store(self._load_title_llm)
-        if title_llm is None:
-            title_llm = conversation.agent.llm if conversation else None
 
-        # Surface an LLM failure during auto-titling to the UI (issue #16686);
-        # generation itself stays non-fatal and falls back to truncation.
         def _on_title_error(exc: Exception) -> None:
-            self.service._publish_error_event_sync(exc)
+            if not self._closed:
+                self.service._publish_error_event_sync(exc)
+
+        def _generate(title_llm: LLM | None) -> str | None:
+            if self._closed or self.service.stored.title is not None:
+                return None
+            return _generate_title_traced(
+                conversation,
+                message_text,
+                title_llm,
+                50,
+                _on_title_error,
+                self.service.stored.prompt,
+                event.id,
+            )
 
         async def _generate_and_save() -> None:
             try:
-                loop = asyncio.get_running_loop()
-                title = await loop.run_in_executor(
-                    None,
-                    _generate_title_traced,
-                    conversation,
-                    message_text,
-                    title_llm,
-                    50,
-                    _on_title_error,
-                    self.service.stored.prompt,
-                    event.id,
+                title_llm = await run_store(self._load_title_llm)
+                if title_llm is None and conversation is not None:
+                    title_llm = conversation.agent.llm
+                title = await self.service._run_title(
+                    self.executor, _generate, title_llm
                 )
-                if title and self.service.stored.title is None:
+                if title and not self._closed and self.service.stored.title is None:
                     await self.service.save_meta(
                         self.service.stored.model_copy(
                             update={"title": title, "updated_at": utc_now()}
@@ -3051,7 +3061,14 @@ class AutoTitleSubscriber(Subscriber):
                     exc_info=True,
                 )
 
-        asyncio.create_task(_generate_and_save())
+        self._task = asyncio.create_task(_generate_and_save())
+
+    async def close(self) -> None:
+        self._closed = True
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._task
 
     def _load_title_llm(self) -> LLM | None:
         """Load the LLM for title generation from profile store.
