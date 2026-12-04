@@ -9,7 +9,7 @@
 
 import { WebSocketCallbackClient, HttpClient, Event } from '../../index';
 import { getTestConfig, skipIfNoConfig, createTestLLMConfig } from './test-config';
-import { sleep, waitFor } from './test-utils';
+import { registerConversationCleanup, sleep, waitFor } from './test-utils';
 
 const SKIP_TESTS = skipIfNoConfig();
 // Skip flaky tests that depend on LLM behavior in CI
@@ -41,6 +41,19 @@ describe('WebSocket Integration Tests', () => {
     }
   });
 
+  function createWebSocketClient(
+    conversationId: string,
+    callback: (event: Event) => void
+  ): WebSocketCallbackClient {
+    const wsClient = new WebSocketCallbackClient({
+      host: config.agentServerUrl,
+      conversationId,
+      callback,
+    });
+    registerConversationCleanup(httpClient, conversationId, () => wsClient.stop());
+    return wsClient;
+  }
+
   describe('WebSocket Connection', () => {
     it(
       'should establish WebSocket connection and receive events',
@@ -68,12 +81,8 @@ describe('WebSocket Integration Tests', () => {
         const receivedEvents: Event[] = [];
 
         // Create WebSocket client
-        const wsClient = new WebSocketCallbackClient({
-          host: config.agentServerUrl,
-          conversationId,
-          callback: (event) => {
-            receivedEvents.push(event);
-          },
+        const wsClient = createWebSocketClient(conversationId, (event) => {
+          receivedEvents.push(event);
         });
 
         // Start the WebSocket connection
@@ -106,9 +115,6 @@ describe('WebSocket Integration Tests', () => {
           expect(event.id).toBeDefined();
           expect(event.kind).toBeDefined();
         }
-
-        // Stop the WebSocket client
-        wsClient.stop();
       },
       config?.testTimeout || 120000
     );
@@ -139,13 +145,9 @@ describe('WebSocket Integration Tests', () => {
         const eventTypes = new Set<string>();
         const receivedEvents: Event[] = [];
 
-        const wsClient = new WebSocketCallbackClient({
-          host: config.agentServerUrl,
-          conversationId,
-          callback: (event) => {
-            eventTypes.add(event.kind);
-            receivedEvents.push(event);
-          },
+        const wsClient = createWebSocketClient(conversationId, (event) => {
+          eventTypes.add(event.kind);
+          receivedEvents.push(event);
         });
 
         wsClient.start();
@@ -172,8 +174,6 @@ describe('WebSocket Integration Tests', () => {
 
         // Log received event types for debugging
         console.log('Received event types:', Array.from(eventTypes));
-
-        wsClient.stop();
       },
       config?.testTimeout || 120000
     );
@@ -204,12 +204,8 @@ describe('WebSocket Integration Tests', () => {
         let connectionCount = 0;
         const receivedEvents: Event[] = [];
 
-        const wsClient = new WebSocketCallbackClient({
-          host: config.agentServerUrl,
-          conversationId,
-          callback: (event) => {
-            receivedEvents.push(event);
-          },
+        const wsClient = createWebSocketClient(conversationId, (event) => {
+          receivedEvents.push(event);
         });
 
         // Start connection
@@ -240,8 +236,6 @@ describe('WebSocket Integration Tests', () => {
         });
 
         expect(receivedEvents.length).toBeGreaterThan(0);
-
-        wsClient.stop();
       },
       config?.testTimeout || 120000
     );
@@ -271,12 +265,8 @@ describe('WebSocket Integration Tests', () => {
         const conversationId = createResponse.data.id;
         const receivedEvents: Event[] = [];
 
-        const wsClient = new WebSocketCallbackClient({
-          host: config.agentServerUrl,
-          conversationId,
-          callback: (event) => {
-            receivedEvents.push(event);
-          },
+        const wsClient = createWebSocketClient(conversationId, (event) => {
+          receivedEvents.push(event);
         });
 
         wsClient.start();
@@ -335,14 +325,10 @@ describe('WebSocket Integration Tests', () => {
         const conversationId = createResponse.data.id;
         const messageEvents: Event[] = [];
 
-        const wsClient = new WebSocketCallbackClient({
-          host: config.agentServerUrl,
-          conversationId,
-          callback: (event) => {
-            if (event.kind === 'MessageEvent') {
-              messageEvents.push(event);
-            }
-          },
+        const wsClient = createWebSocketClient(conversationId, (event) => {
+          if (event.kind === 'MessageEvent') {
+            messageEvents.push(event);
+          }
         });
 
         wsClient.start();
@@ -368,8 +354,6 @@ describe('WebSocket Integration Tests', () => {
         // MessageEvents should have llm_message
         const firstMessage = messageEvents[0];
         expect(firstMessage).toHaveProperty('llm_message');
-
-        wsClient.stop();
       },
       config?.testTimeout || 120000
     );
@@ -399,14 +383,10 @@ describe('WebSocket Integration Tests', () => {
         const conversationId = createResponse.data.id;
         const actionEvents: Event[] = [];
 
-        const wsClient = new WebSocketCallbackClient({
-          host: config.agentServerUrl,
-          conversationId,
-          callback: (event) => {
-            if (event.kind === 'ActionEvent') {
-              actionEvents.push(event);
-            }
-          },
+        const wsClient = createWebSocketClient(conversationId, (event) => {
+          if (event.kind === 'ActionEvent') {
+            actionEvents.push(event);
+          }
         });
 
         wsClient.start();
@@ -433,8 +413,6 @@ describe('WebSocket Integration Tests', () => {
         // ActionEvents should have action property
         const firstAction = actionEvents[0];
         expect(firstAction).toHaveProperty('action');
-
-        wsClient.stop();
       },
       config?.testTimeout || 180000
     );
@@ -464,14 +442,10 @@ describe('WebSocket Integration Tests', () => {
         const conversationId = createResponse.data.id;
         const observationEvents: Event[] = [];
 
-        const wsClient = new WebSocketCallbackClient({
-          host: config.agentServerUrl,
-          conversationId,
-          callback: (event) => {
-            if (event.kind === 'ObservationEvent') {
-              observationEvents.push(event);
-            }
-          },
+        const wsClient = createWebSocketClient(conversationId, (event) => {
+          if (event.kind === 'ObservationEvent') {
+            observationEvents.push(event);
+          }
         });
 
         wsClient.start();
@@ -498,8 +472,6 @@ describe('WebSocket Integration Tests', () => {
         // ObservationEvents should have observation property
         const firstObs = observationEvents[0];
         expect(firstObs).toHaveProperty('observation');
-
-        wsClient.stop();
       },
       config?.testTimeout || 180000
     );
@@ -531,14 +503,10 @@ describe('WebSocket Integration Tests', () => {
         const conversationId = createResponse.data.id;
         const stateUpdateEvents: Event[] = [];
 
-        const wsClient = new WebSocketCallbackClient({
-          host: config.agentServerUrl,
-          conversationId,
-          callback: (event) => {
-            if (event.kind === 'ConversationStateUpdateEvent') {
-              stateUpdateEvents.push(event);
-            }
-          },
+        const wsClient = createWebSocketClient(conversationId, (event) => {
+          if (event.kind === 'ConversationStateUpdateEvent') {
+            stateUpdateEvents.push(event);
+          }
         });
 
         wsClient.start();
@@ -565,8 +533,6 @@ describe('WebSocket Integration Tests', () => {
         const firstUpdate = stateUpdateEvents[0];
         expect(firstUpdate).toHaveProperty('key');
         expect(firstUpdate).toHaveProperty('value');
-
-        wsClient.stop();
       },
       config?.testTimeout || 120000
     );
