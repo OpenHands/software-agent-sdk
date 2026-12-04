@@ -39,9 +39,15 @@ def _header_cost(
     hidden = response._hidden_params or {}
     for headers in (headers_from_transport, hidden.get("headers")):
         if isinstance(headers, Mapping):
-            for name, value in headers.items():
-                if isinstance(name, str) and name.lower() == _COST_HEADER:
-                    return reported_cost(value)
+            if (cost := reported_header_cost(headers)) is not None:
+                return cost
+    return None
+
+
+def reported_header_cost(headers: Mapping[str, object]) -> float | None:
+    for name, value in headers.items():
+        if isinstance(name, str) and name.lower() == _COST_HEADER:
+            return reported_cost(value)
     return None
 
 
@@ -154,9 +160,9 @@ def record_response_usage(
         return
     observation = attempt.usage_observation
     tokens: dict[str, int] = {}
-    cost = _header_cost(response)
+    cost = attempt.header_cost
     if cost is None:
-        cost = attempt.header_cost
+        cost = _header_cost(response)
     source = "provider_header" if cost is not None else None
     if observation is not None and observation.response_id in (None, response.id):
         tokens = observation.tokens
