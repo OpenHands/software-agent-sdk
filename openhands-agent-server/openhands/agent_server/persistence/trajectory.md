@@ -89,6 +89,60 @@ and parallel tools, resumes, deployment, and storage failures before
 changing the delivery reader. The proposed observation and rollback gates
 are in [SDK #7036](https://github.com/OpenHands/software-agent-sdk/issues/7036).
 
+## Read captured model calls
+
+Each `attempt_start` gives the call's machine-readable `operation`, its human-readable
+`purpose`, and the request and attempt IDs. Retries share a request ID. For example,
+`title_generation` describes a title request. A manual `/condense` creates a
+`manual_condensation` operation, and its model request belongs to a nested
+`condensation_summary` operation. `ask_agent`, `goal_judge`, `toolshield` and
+`critic` identify other calls that would otherwise resemble ordinary agent turns.
+
+```bash
+jq -c 'select(.record.kind == "attempt_start") | .record |
+  {run_id} + (.data | {operation, purpose, operation_id, child_operation_id,
+                        request_id, attempt_id})' decoded.jsonl
+```
+
+Look up `operation_id` in `operation_start` and `operation_end` for the
+triggering event or action, parent operation and resulting event when known.
+A detached call can have a null run ID. A task or agent-hook child has its own
+conversation and run IDs. Follow `child_operation_id` back to the parent's
+delegation. An ACP prompt records the external-agent boundary and a coverage
+gap for its unseen model calls. A judge running in a separate client process
+needs observations from that process to establish its provider history.
+
+On the Responses path, `attempt_start.parameters.stream` records the request.
+`attempt_transport` records how the SDK received the response and, when observable,
+whether the provider streamed it. A buffered provider response can be surfaced
+as an SDK iterator. For interrupted tools, `tool_outcome` identifies the result
+committed to the transcript. A `tool_late_result` retains the worker's later
+return under its execution ID. An interrupted worker can have uncertain side effects.
+
+## Check independent observations
+
+A version 2 witness records native event order and content, provider attempts,
+and operation boundaries. The comparison checks those facts in the owning
+conversation, including child conversations. Old witnesses remain readable for
+recovery. Delivery requires a version 2 authorization.
+
+To cross-check an independent provider recording, pass
+`--expected-provider-requests provider-hashes.json` to `witness`. Supply a JSON
+array in dispatch order, counting every retry. Each lowercase SHA-256 digest
+covers the UTF-8 JSON array `[model, input_key, input, tools]` using sorted
+object keys, compact separators and unescaped Unicode. Use `messages` for Chat
+Completions, `input` for Responses or the critic, and JSON null for absent tools.
+Use observations at a comparable boundary; asynchronous arrival times alone
+cannot order concurrent dispatches. A supplied inventory is bound into the
+authorization through the admission digest. The report's `provider_requests_verified`
+is null when an independent inventory was omitted.
+
+`compare` prints its JSON report and exits 0 for an eligible archive or 1 for
+a coverage failure. Invalid input or an unreadable archive exits 2. A positive
+comparison covers the supplied run, input and provider inventories. The canary
+needs an independent enrollment inventory to discover a conversation for which
+all local evidence was lost.
+
 ## Migration
 
 Dry-run `select admission.json candidates.json --ingress-receipts ingress-receipts.json`
