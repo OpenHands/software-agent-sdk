@@ -390,6 +390,11 @@ async def test_replacement_sandbox_uploads_unacknowledged_tail_from_checkpoint(
         agent=Agent(llm=LLM(model="gpt-4o")),
     )
     stores = {name: DirectoryStore(tmp_path / name) for name in ("journal", "witness")}
+    starts = {"journal": [], "witness": []}
+    expected_prefix = {"journal": 1, "witness": 2}
+    expected_through = {
+        name: through + 179 for name, through in expected_prefix.items()
+    }
     async with service:
         await service.save_meta()
         assert service._conversation is not None
@@ -403,13 +408,15 @@ async def test_replacement_sandbox_uploads_unacknowledged_tail_from_checkpoint(
         ):
             journal.append("test_record", {}, payloads=("shared",))
             data, _ = batch_after(journal, 0)
-            assert commit_batch(stores[name], str(conversation_id), 1, data) == 1
+            assert (
+                commit_batch(stores[name], str(conversation_id), 1, data)
+                == expected_prefix[name]
+            )
             for index in range(179):
                 journal.append("test_record", {"index": index}, payloads=("shared",))
 
     rmtree(ephemeral)
     real_client = httpx.AsyncClient
-    starts = {"journal": [], "witness": []}
     caught_up = set()
     uploaded = asyncio.Event()
 
@@ -425,7 +432,7 @@ async def test_replacement_sandbox_uploads_unacknowledged_tail_from_checkpoint(
             first = int(request.url.params["first"])
             starts[stream].append(first)
             result = commit_batch(store, str(conversation_id), first, request.content)
-            if result == 180:
+            if result == expected_through[stream]:
                 caught_up.add(stream)
                 if caught_up == stores.keys():
                     uploaded.set()
@@ -468,13 +475,18 @@ async def test_replacement_sandbox_uploads_unacknowledged_tail_from_checkpoint(
     async with replacement:
         await asyncio.wait_for(uploaded.wait(), 10)
         assert bool(held_attempts) == lease_held
-        assert starts == {"journal": [2, 130], "witness": [2, 130]}
-        for store in stores.values():
+        assert starts == {"journal": [2, 130], "witness": [3, 131]}
+        for name, store in stores.items():
             head = store.head(f"{archive_prefix(str(conversation_id))}/head.json")
             assert head is not None
             seal = read_seal(store, ObjectRef.model_validate_json(head.data))
             records = list(read_segments(store, seal))
-            assert [item.record.sequence for item in records] == list(range(1, 181))
+            assert [item.record.sequence for item in records] == list(
+                range(1, expected_through[name] + 1)
+            )
+            if name == "witness":
+                contract, *records = records
+                assert contract.record.kind == "capture_contract"
             assert all(item.payloads == ("shared",) for item in records)
 
 
@@ -575,9 +587,17 @@ async def test_auth_failure_retries_a_backlog_after_writes_stop(
     requests = []
     delays = []
     store = DirectoryStore(tmp_path / "archive")
+    witness_store = DirectoryStore(tmp_path / "witness-archive")
 
     def handle(request):
         assert request.headers.get("X-Session-API-Key") == "session-key"
+        if request.url.path.endswith("/witness"):
+            through = (
+                commit_batch(witness_store, identifier, 1, request.content)
+                if request.method == "POST"
+                else archive_through(witness_store, identifier)
+            )
+            return httpx.Response(200, json={"acked_through": through})
         assert request.url.path.endswith("/journal")
         requests.append(request.method)
         if request.method == denied_method and requests.count(denied_method) <= 3:
@@ -614,6 +634,7 @@ async def test_auth_failure_retries_a_backlog_after_writes_stop(
         2,
     )
     assert archive_through(store, identifier) == 1
+    assert archive_through(witness_store, identifier) == 1
     assert requests == ["GET"] * (4 if denied_method == "GET" else 1) + ["POST"] * (
         4 if denied_method == "POST" else 1
     )

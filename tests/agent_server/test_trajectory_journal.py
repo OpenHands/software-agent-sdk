@@ -292,7 +292,7 @@ def test_checkpoint_advances_stale_spools_and_fences_overlapping_writers(
     with ZipFile(persistent / _CHECKPOINT_FILE) as archive:
         manifest = json.loads(archive.read("watermarks.json"))
     assert manifest["final"]
-    assert manifest["shadow"] == manifest["witness"] == 2
+    assert (manifest["shadow"], manifest["witness"]) == (2, 3)
     for location in ("standby", "fresh"):
         replacement = _checkpoint_capture(tmp_path / location, persistent, monkeypatch)
         assert replacement.capture_id == active.capture_id
@@ -300,8 +300,13 @@ def test_checkpoint_advances_stale_spools_and_fences_overlapping_writers(
         with replacement.journal.read() as (head, rows):
             assert head == 2
             assert [record.data["gap_id"] for record, _ in rows] == ["first", "second"]
-        with replacement.witness.read() as (head, _):
-            assert head == 2
+        with replacement.witness.read() as (head, rows):
+            assert head == 3
+            assert [record.kind for record, _ in rows] == [
+                "capture_contract",
+                "receipt",
+                "receipt",
+            ]
         replacement.close()
 
     active.close()
@@ -314,7 +319,7 @@ def test_checkpoint_advances_stale_spools_and_fences_overlapping_writers(
     with ZipFile(persistent / _CHECKPOINT_FILE) as archive:
         manifest = json.loads(archive.read("watermarks.json"))
     assert manifest["capture_id"] == active.capture_id
-    assert manifest["shadow"] == manifest["witness"] == 3
+    assert (manifest["shadow"], manifest["witness"]) == (3, 4)
 
 
 @pytest.mark.parametrize("conflict", ["identity", "shadow", "witness", None])
@@ -351,7 +356,7 @@ def test_checkpoint_rejects_spool_divergence_and_keeps_compatible_tail(
         with restored.journal.read() as (head, _):
             assert head == 2
         with restored.witness.read() as (head, _):
-            assert head == 2
+            assert head == 3
     restored.close()
 
 
@@ -383,7 +388,7 @@ def test_durable_checkpoint_propagates_backup_failure_and_refuses_stale_replacem
     with ZipFile(persistent / _CHECKPOINT_FILE) as archive:
         manifest = json.loads(archive.read("watermarks.json"))
     assert manifest["final"]
-    assert manifest["shadow"] == manifest["witness"] == 2
+    assert (manifest["shadow"], manifest["witness"]) == (2, 3)
     standby.close()
     active.close()
 
