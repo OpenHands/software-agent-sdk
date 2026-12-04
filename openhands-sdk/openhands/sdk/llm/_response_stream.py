@@ -18,7 +18,7 @@ from litellm.types.llms.openai import (
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from openhands.sdk.llm.exceptions import LLMNoResponseError
-from openhands.sdk.llm.utils.trajectory_usage import reported_header_cost
+from openhands.sdk.llm.utils.trajectory_usage import observed_cost_header
 from openhands.sdk.observability.trajectory_capture import (
     active_usage_attempt,
     transport_delivery,
@@ -51,7 +51,9 @@ def record_responses_delivery(response: object) -> None:
     ):
         headers = response.response.headers
         wire_mode = _wire_mode(headers)
-        attempt.header_cost = reported_header_cost(headers)
+        attempt.header_cost_observed, attempt.header_cost = observed_cost_header(
+            headers
+        )
     elif isinstance(
         response, MockResponsesAPIStreamingIterator
     ) and response.call_type in {"responses", "aresponses"}:

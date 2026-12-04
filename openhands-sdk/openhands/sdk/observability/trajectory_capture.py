@@ -851,6 +851,7 @@ class Attempt:
     openai_adapter: bool = False
     streaming: bool = False
     usage_observation: UsageObservation | None = None
+    header_cost_observed: bool = False
     header_cost: float | None = None
     received: bool = False
     stream_index: int = 0
@@ -1099,10 +1100,13 @@ def _response_snapshot(response: BaseModel | dict[str, Any]) -> dict[str, Any]:
         if isinstance(response, BaseModel)
         else response
     )
-    if "usage" in body:
-        body = {**body, "usage": _finite_usage(body["usage"])}
-    if isinstance(nested := body.get("response"), dict) and "usage" in nested:
-        body = {**body, "response": {**nested, "usage": _finite_usage(nested["usage"])}}
+    if (usage := body.get("usage")) is not None:
+        body = {**body, "usage": _finite_usage(usage)}
+    if (
+        isinstance(nested := body.get("response"), dict)
+        and (usage := nested.get("usage")) is not None
+    ):
+        body = {**body, "response": {**nested, "usage": _finite_usage(usage)}}
     return body
 
 

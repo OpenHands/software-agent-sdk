@@ -3,6 +3,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 
 import pytest
+from litellm import ModelResponse
 
 from openhands.sdk import LLM
 from openhands.sdk.llm import Message, TextContent
@@ -153,3 +154,30 @@ def test_invalid_stream_usage_preserves_capture_and_valid_wire_charge(
     with witness.read() as (_, records):
         keys = [record.data.get("key", "") for record, _ in records]
     assert sum(key.startswith("attempt_response:") for key in keys) == 6
+
+
+@pytest.mark.parametrize(("raw", "expected"), [(None, 0.23), ("nan", None), ("0", 0.0)])
+def test_cost_header_uses_first_present_source(tmp_path, monkeypatch, raw, expected):
+    response = ModelResponse(
+        model="gpt-4o",
+        choices=[{"index": 0, "message": {"role": "assistant", "content": "OK"}}],
+    )
+    if raw is not None:
+        response._response_headers = {"X-LiteLLM-Response-Cost": raw}
+    response._hidden_params["headers"] = {"x-litellm-response-cost": "0.23"}
+    monkeypatch.setattr(
+        "openhands.sdk.llm.llm.litellm_completion", lambda **_: response
+    )
+    journal = Journal(tmp_path / "shadow", "usage")
+    capture = ShadowCapture(journal)
+    with capture_run(capture, lambda: None, lambda: "finished"):
+        LLM(model="openai/gpt-4o", api_key="local").completion(
+            [Message(role="system", content=[TextContent(text="Reply briefly")])]
+        )
+    capture.close()
+    with journal.read() as (_, records):
+        (usage,) = (
+            record.data for record, _ in records if record.kind == "attempt_usage"
+        )
+    assert usage["cost_usd"] == expected
+    assert usage["cost_source"] == ("provider_header" if expected is not None else None)
