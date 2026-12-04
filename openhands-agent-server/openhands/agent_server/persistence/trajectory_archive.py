@@ -894,7 +894,7 @@ def coverage(
                                     request.get("model"),
                                     key,
                                     request[key],
-                                    request["tools"],
+                                    request.get("tools"),
                                 ]
                             )
                         )

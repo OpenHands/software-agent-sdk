@@ -30,6 +30,22 @@ def respond(request_id, result=None, error=None):
     sys.stdout.flush()
 
 
+def prompt(request_id: int, session_id: str) -> None:
+    message = {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": session_id,
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "OK"},
+            },
+        },
+    }
+    sys.stdout.write(json.dumps(message) + "\n")
+    respond(request_id, {"stopReason": "end_turn"})
+
+
 def model_select(current: str) -> dict[str, Any]:
     return {
         "id": "model",
@@ -104,6 +120,10 @@ def main():
         elif method == "session/new":
             result, error = new_session()
             respond(request_id, result, error)
+        elif method == "session/fork":
+            respond(request_id, {"sessionId": "fake-fork"})
+        elif method == "session/prompt":
+            prompt(request_id, params["sessionId"])
         elif method == "session/set_model":
             if params.get("modelId") not in MODELS:
                 respond(request_id, error={"code": -32602, "message": "Unknown model"})

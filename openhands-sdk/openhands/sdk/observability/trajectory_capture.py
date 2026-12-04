@@ -469,6 +469,22 @@ def active_capture() -> ShadowCapture | None:
     return run.capture if run is not None and run.capture.enabled else None
 
 
+def record_capture_gap(
+    kind: str, error_type: str, *, operation_id: str | None = None
+) -> None:
+    capture = active_capture()
+    if capture is not None:
+        capture.append(
+            "capture_gap",
+            {
+                "gap_id": uuid4().hex,
+                "kind": kind,
+                "error_type": error_type,
+                **({"operation_id": operation_id} if operation_id is not None else {}),
+            },
+        )
+
+
 @contextmanager
 def capture_operation(
     operation: str,
@@ -855,6 +871,9 @@ def transport_request(
     attempt.streaming = kwargs.get("stream") is True
     attempt.request.attempts += 1
     operation = attempt.request.operation
+    payloads = (tools, *(inputs if isinstance(inputs, list) else []))
+    if adapter == "critic":
+        payloads = (inputs,)
     attempt.request.capture.append(
         "attempt_start",
         {
@@ -864,7 +883,9 @@ def transport_request(
             "attempt": attempt.number,
             "input_key": input_key,
             "input_count": len(inputs) if isinstance(inputs, list) else None,
-            "input_value": None if isinstance(inputs, list) else inputs,
+            "input_value": None
+            if isinstance(inputs, list) or adapter == "critic"
+            else inputs,
             "parameters": request,
             "unsupported_options": sorted(unsupported),
             "operation": operation.kind if operation else "agent_turn",
@@ -873,7 +894,7 @@ def transport_request(
             else "Generate the agent's next response or actions",
             **({"operation_id": operation.id} if operation else {}),
         },
-        payloads=(tools, *(inputs if isinstance(inputs, list) else [])),
+        payloads=payloads,
     )
 
 
@@ -886,6 +907,25 @@ def witness_transport_attempt() -> None:
         {"request_id": attempt.request.id, "attempt_id": attempt.id},
         f"provider_attempt:{attempt.id}",
     )
+
+
+def transport_delivery(
+    delivery_mode: Literal["streaming", "non_streaming"],
+    *,
+    boundary: Literal["litellm_return", "http_response"],
+    http_status: int | None = None,
+) -> None:
+    attempt = active_usage_attempt()
+    if attempt is not None:
+        attempt.request.capture.append(
+            "attempt_transport",
+            {
+                "attempt_id": attempt.id,
+                "delivery_mode": delivery_mode,
+                "boundary": boundary,
+                **({"http_status": http_status} if http_status is not None else {}),
+            },
+        )
 
 
 def _readable_reasoning(value: Any) -> bool:
@@ -907,11 +947,15 @@ def _readable_reasoning(value: Any) -> bool:
     return isinstance(value, list) and any(map(_readable_reasoning, value))
 
 
-def transport_response(response: BaseModel) -> None:
+def transport_response(response: BaseModel | dict[str, Any]) -> None:
     attempt = _ATTEMPT.get()
     if attempt is not None and attempt.usage_scope is not None:
         with attempt.request.capture._guard("attempt_response"):
-            body = response.model_dump(mode="json")
+            body = (
+                response.model_dump(mode="json")
+                if isinstance(response, BaseModel)
+                else response
+            )
             attempt.received = True
             attempt.request.capture.append(
                 "attempt_response",
