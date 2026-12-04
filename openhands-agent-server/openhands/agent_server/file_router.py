@@ -36,6 +36,7 @@ from openhands.agent_server._secret_redaction import (
 from openhands.agent_server.config import Config
 from openhands.agent_server.dependencies import get_config
 from openhands.agent_server.models import FileUploadResult, Success
+from openhands.agent_server.persistence.trajectory_ingress import SETTLED_INGRESS_PREFIX
 from openhands.agent_server.server_details_router import update_last_execution_time
 from openhands.sdk.errors import (
     DomainError,
@@ -220,6 +221,7 @@ def _create_zip_from_directory(source_dir: Path, output_path: Path) -> None:
                 if (
                     parts[0] in _TRAJECTORY_EXCLUDED_TOP_DIRS
                     or _TRAJECTORY_CHECKPOINT.fullmatch(parts[0])
+                    or parts[0].startswith(SETTLED_INGRESS_PREFIX)
                     or _TRAJECTORY_SPOOL.fullmatch(path.name)
                     or any(
                         part.startswith(SHADOW_CHECKPOINT_STAGING_PREFIX)

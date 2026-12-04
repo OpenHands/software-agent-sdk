@@ -440,6 +440,7 @@ def test_download_trajectory_omits_acp_credential_dir(client, monkeypatch, tmp_p
         f".trajectory-{conversation_id}.zip",
         f".trajectory-{conversation_id}.zip.writer.lock",
         f".trajectory-ingress-{reference.hex}-accepted.json",
+        ".trajectory-settled-ingress-1.json",
         f".trajectory-input-run-{reference}",
         f"{conversation_id}.sqlite3",
         f"{conversation_id}.sqlite3-wal",

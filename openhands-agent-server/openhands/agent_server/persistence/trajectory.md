@@ -42,6 +42,11 @@ enables the conversation IDs with `OPENHANDS_TRAJECTORY_CLOUD_IDS`. The receiver
 uses Enterprise's configured GCS or S3-compatible event store. Set both spool
 paths to private POSIX directories on the sandbox's local disk, such as
 directories under `/tmp`. SQLite WAL needs a local filesystem.
+Enroll the conversation on both sides. A marked Cloud 404 settles receipts
+locally and stops Cloud uploads for that service lifetime. A marked Agent
+Server 412 identifies a forwarded request whose sandbox lacks enrollment.
+Both use `X-OpenHands-Trajectory-Error: capture-disabled`. Unmarked Cloud 404s
+remain retryable.
 
 Agent Server wakes the publisher when a journal or witness write commits.
 An accepted message checkpoints the spools into the persistent conversation
@@ -72,6 +77,16 @@ archive. Retain the persistent conversation volume and its outbox across
 replacement. Use the outbox inventory when verifying whether every admission
 reached Cloud. Missing checkpoint, outbox, or independent Cloud evidence can
 leave a capture incomplete after storage loss.
+
+Pending delivery can protect an idle runtime or conversation from eviction for
+up to five minutes. After eviction, the next startup or conversation access
+uses the retained spools, checkpoint and outbox to resume delivery. Settled
+receipt files can be consolidated in fixed-size packs that preserve
+idempotency. Deploy compatible readers to the sandbox fleet and retain a
+compatible rollback image before enabling `OPENHANDS_TRAJECTORY_COMPACT_RECEIPTS=1`.
+Keep the packs alongside pending receipt files when moving a volume. Readers
+use existing packs with compaction turned off. Use a pack-compatible image on
+any volume where compaction has run.
 
 Cloud verifies referenced payloads before advancing the archive head. Large
 records upload in bounded fragments. The receiver verifies fragment generations
