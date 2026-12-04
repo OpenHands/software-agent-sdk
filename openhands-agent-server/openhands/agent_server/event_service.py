@@ -3148,9 +3148,10 @@ class EventService:
 
         def run() -> R:
             with start_lock:
+                # Closing must see every worker that can pass the shutdown check.
+                started.set()
                 if self._closing or abandoned:
                     raise ServiceInactive()
-                started.set()
             return fn(*args)
 
         future = asyncio.get_running_loop().run_in_executor(executor, run)
