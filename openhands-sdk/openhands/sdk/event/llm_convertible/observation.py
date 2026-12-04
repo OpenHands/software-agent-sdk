@@ -154,13 +154,9 @@ class AgentErrorEvent(ObservationBaseEvent):
     error: str = Field(..., description="The error message from the scaffold")
     action_id: EventID | None = Field(
         default=None,
+        strict=True,
         exclude_if=lambda value: value is None,
         description="The action id that this error is responding to, when known",
-    )
-    cancelled: bool = Field(
-        default=False,
-        exclude_if=lambda value: not value,
-        description="Whether the SDK synthesized this result for a tool interruption",
     )
     classification: ErrorClassification | None = Field(
         default=None,
@@ -174,6 +170,12 @@ class AgentErrorEvent(ObservationBaseEvent):
     validation_errors: list[ToolValidationError] | None = Field(
         default=None,
         description="Validation locations and codes for detecting repeated failures.",
+    )
+    cancelled: bool = Field(
+        default=False,
+        strict=True,
+        exclude_if=lambda value: not value,
+        description="Whether the SDK synthesized this result for a tool interruption.",
     )
 
     @model_validator(mode="after")

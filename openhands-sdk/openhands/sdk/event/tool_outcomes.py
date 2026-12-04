@@ -81,7 +81,12 @@ def iter_tool_outcome_candidates(
             event, (AgentErrorEvent, ObservationEvent, UserRejectObservation)
         ):
             if event.action_id is not None:
-                action_ids = (event.action_id,)
+                action = actions.get(event.action_id)
+                action_ids = (
+                    (event.action_id,)
+                    if action is None or action.tool_call_id == event.tool_call_id
+                    else ()
+                )
             else:
                 assert isinstance(event, AgentErrorEvent)
                 parent = actions.get(event.parent_id) if event.parent_id else None

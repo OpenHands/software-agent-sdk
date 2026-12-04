@@ -1279,3 +1279,186 @@ def test_committed_event_authorization(tmp_path, case, gap, worker_timing):
         assert report["shadow_eligible"], report["shadow_gaps"]
         assert report["delivery_authorization"]["schema_version"] == 3
         assert observed.actions["action"] == [status]
+
+
+@pytest.mark.parametrize(
+    ("case", "gap"),
+    [
+        ("complete", None),
+        ("raced_interrupt", None),
+        ("worker_error", None),
+        ("missing", "interrupted_tool_execution:action"),
+        ("missing_cancel", "late_worker_outcome:late"),
+        ("unmarked_cancel", "late_worker_outcome:late"),
+        ("missing_execution", "late_worker_outcome:late"),
+        ("unknown_execution", "execution:unseen"),
+        ("wrong_run", "execution_owner:execution"),
+        ("wrong_action", "worker_outcome:late"),
+        ("wrong_child_scope", "late_worker_outcome:late"),
+        ("wrong_tool", "late_worker_outcome:late"),
+        ("wrong_call_id", "late_worker_outcome:late"),
+        ("reused_event_id", "late_worker_outcome:cancelled"),
+        ("start_after_interrupt", "late_worker_outcome:late"),
+        ("duplicate_result", "duplicate_execution_result:execution"),
+        ("unlisted_result", "late_worker_outcome:late"),
+        ("uncertain_sibling", "interrupted_tool_execution:sibling"),
+        ("mislabelled_normal", "duplicate_worker_outcome:late"),
+        ("finished_run", "late_worker_outcome:late"),
+        ("changed_late_bytes", None),
+        ("unwitnessed", None),
+    ],
+)
+def test_authorizes_only_complete_witnessed_interrupted_workers(tmp_path, case, gap):
+    journal = Journal(tmp_path / "spool", "conversation")
+    store = DirectoryStore(tmp_path / "archive")
+    action_id, execution_id, run_id = "action", "execution", "run"
+    tool = {"tool_name": "fixture", "tool_call_id": "provider-id"}
+    identity = {"action_id": action_id, **tool}
+    cancelled = AgentErrorEvent(
+        id="cancelled",
+        parent_id=action_id,
+        error="Interrupted tool call",
+        cancelled=case != "unmarked_cancel",
+        action_id=action_id,
+        tool_name=tool["tool_name"],
+        tool_call_id=tool["tool_call_id"],
+    )
+    cancelled_body = cancelled.model_dump(mode="json")
+    late_status = "error" if case == "worker_error" else "success"
+    late_id = cancelled.id if case == "reused_event_id" else "late"
+    late_body: dict[str, object] = {
+        "id": late_id,
+        "kind": "ObservationEvent",
+        **identity,
+        "observation": {"is_error": late_status == "error", "content": ["returned"]},
+    }
+    late_data: dict[str, str | None] = {
+        "action_id": action_id,
+        "execution_id": execution_id,
+        "event_id": late_id,
+        "status": late_status,
+    }
+    late_kind = "tool_result" if case == "mislabelled_normal" else "tool_late_result"
+    late_run = "other" if case == "wrong_run" else run_id
+    expected_late_evidence = boundary_evidence(
+        late_kind, late_run, late_data, (late_body,)
+    )
+    assert expected_late_evidence is not None
+    if case == "missing_execution":
+        late_data["execution_id"] = None
+    if case == "unknown_execution":
+        late_data["execution_id"] = "unseen"
+    if case == "wrong_action":
+        late_body["action_id"] = "sibling"
+    if case == "wrong_child_scope":
+        late_data["child_operation_id"] = "other-operation"
+        late_data["child_conversation_id"] = "other-conversation"
+    if case == "wrong_tool":
+        late_body["tool_name"] = "other-tool"
+    if case == "wrong_call_id":
+        late_body["tool_call_id"] = "other-call"
+    if case == "changed_late_bytes":
+        late_body["observation"] = {"is_error": False, "content": ["changed"]}
+
+    def append_late():
+        journal.append(late_kind, late_data, run_id=late_run, payloads=(late_body,))
+
+    journal.append("run_start", {}, run_id=run_id)
+    journal.append(
+        "event",
+        {
+            "event_id": action_id,
+            "event_kind": "ActionEvent",
+            "parent_id": None,
+            "action_id": None,
+        },
+        run_id=run_id,
+        payloads=({"id": action_id, "kind": "ActionEvent", **tool},),
+    )
+    start_data = {"action_id": action_id, "execution_id": execution_id}
+    if case != "start_after_interrupt":
+        journal.append("tool_start", start_data, run_id=run_id)
+    if case == "raced_interrupt":
+        append_late()
+    pending = [action_id, "sibling"] if case == "uncertain_sibling" else [action_id]
+    journal.append(
+        "tool_batch_interrupted",
+        {
+            "interrupt_id": "interrupt",
+            "pending_action_ids": pending,
+            "uncertain_action_ids": [] if case == "unlisted_result" else pending,
+        },
+        run_id=run_id,
+    )
+    if case == "start_after_interrupt":
+        journal.append("tool_start", start_data, run_id=run_id)
+    if case != "missing_cancel":
+        disposition = {
+            "action_id": action_id,
+            "event_id": cancelled.id,
+            "status": "cancelled",
+        }
+        journal.append(
+            "tool_result",
+            {**disposition, "execution_id": None},
+            run_id=run_id,
+            payloads=({**cancelled_body, "parent_id": None},),
+        )
+        event_data: dict[str, object] = {
+            "event_id": cancelled.id,
+            "event_kind": cancelled.kind,
+            "parent_id": action_id,
+            "action_id": action_id,
+        }
+        if case != "unmarked_cancel":
+            event_data["tool_outcome"] = {"status": "cancelled", "execution_id": None}
+        journal.append("event", event_data, run_id=run_id, payloads=(cancelled_body,))
+        if case == "unmarked_cancel":
+            journal.append("tool_outcome", disposition, run_id=run_id)
+    run_status = "finished" if case == "finished_run" else "paused"
+    journal.append("run_end", {"status": run_status}, run_id=run_id)
+    if case not in {"missing", "raced_interrupt"}:
+        append_late()
+    if case == "duplicate_result":
+        duplicate = {**late_body, "id": "duplicate"}
+        journal.append(
+            late_kind,
+            {**late_data, "event_id": "duplicate"},
+            run_id=late_run,
+            payloads=(duplicate,),
+        )
+
+    ref = seal_journal(journal, store)
+    observed = coverage(read_segments(store, read_seal(store, ref)))
+    evidence = observed.evidence.copy()
+    if case == "changed_late_bytes":
+        evidence[expected_late_evidence[0]] = expected_late_evidence[1]
+    if case == "unwitnessed":
+        evidence.pop(expected_late_evidence[0])
+    admission = Admission(
+        conversation_id="conversation",
+        origin="interactive",
+        run_ids={run_id},
+        externally_enumerated=True,
+        external_run_ids={run_id},
+        expected_through=observed.through,
+        expected_provider_requests=[],
+        evidence=evidence,
+        witness=WitnessFacts(
+            version=2, native_events=observed.native_events, provider_attempts={}
+        ),
+    )
+    report = compare_verified_archive(store, ref, admission.model_dump_json().encode())
+    if gap is not None:
+        assert gap in report["shadow_gaps"]
+    if case == "changed_late_bytes":
+        assert report["stores"]["shadow"]["conflicting"] == ["tool_late_result:late"]
+    if case == "unwitnessed":
+        assert report["stores"]["shadow"]["unwitnessed"] == ["tool_late_result:late"]
+    if gap is not None or case in {"changed_late_bytes", "unwitnessed"}:
+        assert report["delivery_authorization"] is None
+    else:
+        assert report["shadow_eligible"], report["shadow_gaps"]
+        assert report["delivery_authorization"]["schema_version"] == 3
+        assert observed.actions == {action_id: ["cancelled"]}
+        assert observed.executions == {execution_id: late_status}

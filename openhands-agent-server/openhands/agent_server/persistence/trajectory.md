@@ -146,8 +146,8 @@ export OPENHANDS_SUPPRESS_BANNER=1
 python -m openhands.agent_server.persistence.trajectory seal "$SPOOL" "$CONVERSATION" "$STORE" > seal.json
 python -m openhands.agent_server.persistence.trajectory witness "$WITNESS" "$CONVERSATION" \
   --origin interactive --admitted-runs admitted-run-ids.json \
-  --expected-inputs expected-inputs.json --expected-provider-requests provider-hashes.json \
-  --expected-through "$FINAL_WATERMARK" > admission.json
+  --expected-inputs expected-inputs.json --expected-through "$FINAL_WATERMARK" \
+  --expected-provider-requests provider-hashes.json > admission.json
 python -m openhands.agent_server.persistence.trajectory compare "$STORE" seal.json admission.json \
   --ingress-receipts ingress-receipts.json --legacy verified-legacy.json > comparison.json
 ```
@@ -232,18 +232,37 @@ returned before transcript policy, and a `tool_late_result` retains a worker's
 later return under its execution ID. An interrupted worker can have uncertain
 side effects. Historical journals can carry a separate `tool_outcome` record.
 
-The SDK marks synthetic interruption errors with `AgentErrorEvent.cancelled`.
-Ordinary errors omit that field. Deploy compatible Python clients and Agent
-Server readers before the new writer. A server that cannot read the field may
-replay an already-cancelled tool on resume. This applies to every conversation
-volume written by that server, including unenrolled volumes. Keep the compatible
-image digest available for restores and rollbacks.
+A witnessed late result can resolve an interruption for delivery when its
+original execution started before the interruption and the same paused run
+committed a native cancellation for that action. The transcript retains the
+cancellation and the journal retains the worker's result separately.
 
-## Check independent observations
+For completed Responses attempts delivered as SDK streams, the comparison lists
+attempt IDs without trusted input and output token counts in
+`shadow.responses_stream_tokens_unavailable`. LiteLLM can synthesize counts
+before yielding the terminal event, so counts in private stream fragments
+cannot establish provider-reported usage. In `attempt_usage`, `tokens: null`
+means unavailable, while a recorded counter of zero is numeric evidence. This
+status is informational. Delivery eligibility covers the configured trajectory
+evidence. Observed wire cost headers retain their provenance.
+
+The SDK records native tool-error ownership in `AgentErrorEvent.action_id` and
+marks synthetic interruption errors with `AgentErrorEvent.cancelled`. First
+release and deploy the [reader-only change](https://github.com/OpenHands/software-agent-sdk/pull/7296)
+to Agent Server and strict Python clients. It accepts both fields and continues
+to write the previous event shape. Retain its immutable image digest and
+verify that it can reopen an upgraded volume before deploying a writer.
+SDK 1.66.0 can treat a new error event as unreadable and execute the action
+again on resume. This rollout applies to unenrolled conversations too.
+
+## Compare the journal with separate observations
 
 A version 2 witness records native event order and content, provider attempts,
-and operation boundaries. The comparison checks those facts in the owning
-conversation, including child conversations. Old witnesses remain readable for
+and operation boundaries. The SDK writes each provider attempt to the witness and
+journal from the same capture hook. Separate storage can expose a missing or
+changed journal record. A call that bypasses the hook can be absent from both.
+An independent transport observer is needed to detect that omission, including
+for child and auxiliary calls. Old witnesses remain readable for
 recovery. Delivery uses version 3 authorization when an event carries committed
 tool outcome metadata and version 2 for historical archives without this metadata.
 Upgrade exporters before enabling delivery from newer archives.
@@ -265,7 +284,10 @@ overlapping SDK attempt intervals can arrive in either order. The comparator
 rejects a reversed pair when one attempt ended before the other started. The
 authorization binds the inventory through the admission digest and includes
 `provider_requests_verified: true`. An omitted or null inventory yields a
-failed comparison and limits selection to recovery.
+failed comparison and limits selection to recovery. For a direct-to-provider
+conversation, including one using a customer's own key, retain the private
+archive when an independent inventory is unavailable. Use an empty array
+only when an observer covered the entire conversation and saw zero requests.
 
 `compare` prints its JSON report and exits 0 for an eligible archive or 1 for
 a coverage failure. Invalid input or an unreadable archive exits 2. A positive

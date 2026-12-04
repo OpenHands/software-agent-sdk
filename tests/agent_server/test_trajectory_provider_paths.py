@@ -1,9 +1,10 @@
+import asyncio
 import json
 import sys
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -11,6 +12,8 @@ import httpx
 import pytest
 from litellm import ModelResponse
 
+from openhands.agent_server.conversation_service import ConversationService
+from openhands.agent_server.models import StartConversationRequest
 from openhands.agent_server.persistence.trajectory_archive import (
     DirectoryStore,
     coverage,
@@ -32,6 +35,7 @@ from openhands.sdk.observability.trajectory_capture import (
     use_admission,
 )
 from openhands.sdk.observability.trajectory_journal import Journal
+from openhands.sdk.workspace import LocalWorkspace
 
 
 def _read_archive(journal, tmp_path):
@@ -45,6 +49,59 @@ def _enroll(monkeypatch, tmp_path):
     monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_SPOOL", str(root))
     monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_IDS", str(conversation_id))
     return conversation_id, root
+
+
+@pytest.mark.asyncio
+async def test_idle_eviction_records_a_gap_for_a_running_title(tmp_path, monkeypatch):
+    conversation_id, root = _enroll(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        "openhands.agent_server.event_service._TITLE_CLOSE_GRACE_SECONDS", 0.01
+    )
+    started = asyncio.Event()
+    release = Event()
+    loop = asyncio.get_running_loop()
+
+    def completion(**kwargs):
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(5)
+        return ModelResponse(
+            id="late-title",
+            model=kwargs["model"],
+            choices=[
+                {"index": 0, "message": {"role": "assistant", "content": "Late title"}}
+            ],
+        )
+
+    monkeypatch.setattr("openhands.sdk.llm.llm.litellm_completion", completion)
+    request = StartConversationRequest(
+        conversation_id=conversation_id,
+        agent=Agent(llm=LLM(model="gpt-4o"), tools=[]),
+        workspace=LocalWorkspace(working_dir=tmp_path / "workspace"),
+    )
+    async with ConversationService(
+        conversations_dir=tmp_path / "conversations"
+    ) as service:
+        await service.start_conversation(request)
+        events = await service.get_event_service(conversation_id)
+        assert events is not None
+        try:
+            await events.send_message(
+                Message(role="user", content=[TextContent(text="Wait for title")]),
+                run=False,
+            )
+            await asyncio.wait_for(started.wait(), timeout=2)
+            await asyncio.wait_for(service._evict_idle_conversations(0), timeout=2)
+            assert not events.is_open()
+            assert events.stored.title is None
+
+            with Journal(root, str(conversation_id)).read() as (_, records):
+                entries = [(record.kind, record.data) for record, _ in records]
+            (gap,) = [data for kind, data in entries if kind == "capture_gap"]
+            assert gap["kind"] == "title_generation"
+            assert gap["error_type"] == "TimeoutError"
+            assert any(kind == "attempt_start" for kind, _ in entries)
+        finally:
+            release.set()
 
 
 def test_critic_records_exact_json_and_separate_http_attempts(tmp_path, monkeypatch):
@@ -158,6 +215,7 @@ def responses_provider():
                 "created_at": 1,
                 "model": request["model"],
                 "status": "completed",
+                "usage": {"input_tokens": 10, "output_tokens": 0, "total_tokens": 10},
                 "output": [
                     {
                         "type": "message",
@@ -251,6 +309,18 @@ async def test_responses_witnesses_delivery_separate_from_request_stream(
     assert (
         any(row.record.kind == "stream_fragment" for row in records) is request_stream
     )
+    (usage,) = (
+        row.record.data["tokens"]
+        for row in records
+        if row.record.kind == "attempt_usage"
+    )
+    reported = coverage(iter(records)).responses_stream_tokens_unavailable
+    if wire_stream:
+        assert usage is None
+        assert reported == [attempt_id]
+    elif not request_stream:
+        assert usage == {"prompt_tokens": 10, "completion_tokens": 0}
+        assert reported == []
     with witness.read() as (_, items):
         assert any(
             record.data.get("key") == f"attempt_transport:{attempt_id}"
@@ -324,7 +394,9 @@ def test_responses_provider_census_verifies_instructions(
 
     if wire_override is not None:
         monkeypatch.setattr(llm_module, "litellm_responses", override_instructions)
-    llm = LLM(model="openai/gpt-4o", base_url=url, api_key="local", num_retries=0)
+    llm = LLM(
+        model="openai/gpt-4o", base_url=url, api_key="local", num_retries=0, stream=True
+    )
     journal = Journal(tmp_path / "spool", "conversation")
     witness = Journal(tmp_path / "witness", "conversation")
     capture = ShadowCapture(journal, witness, origin="evaluation")
@@ -339,7 +411,8 @@ def test_responses_provider_census_verifies_instructions(
                 [
                     Message(role="system", content=[TextContent(text=instructions)]),
                     Message(role="user", content=[TextContent(text="Say OK")]),
-                ]
+                ],
+                on_token=lambda _: None,
             )
     finally:
         capture.close()
@@ -398,6 +471,9 @@ def test_responses_provider_census_verifies_instructions(
     report = compare_fields(fields)
     assert report["provider_requests_verified"] is (wire_override is None)
     assert report["shadow_eligible"] is (wire_override is None)
+    assert report["shadow"]["responses_stream_tokens_unavailable"] == [
+        start.record.data["attempt_id"]
+    ]
     if wire_override is None:
         assert report["delivery_authorization"] is not None
     else:

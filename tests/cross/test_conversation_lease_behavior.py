@@ -1,10 +1,21 @@
 """Integration-like tests for conversation lease ownership."""
 
+import asyncio
 import json
+import multiprocessing
+import signal
+import sys
+import time
+from collections.abc import Sequence
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Thread
+from typing import Self
+from uuid import UUID
 
 import pytest
 from litellm.types.utils import ChatCompletionMessageToolCall, Function
+from pydantic import SecretStr
 
 from openhands.agent_server.conversation_lease import (
     LEASE_FILE_NAME,
@@ -12,7 +23,7 @@ from openhands.agent_server.conversation_lease import (
 )
 from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.models import StartConversationRequest
-from openhands.sdk import LLM, Agent
+from openhands.sdk import LLM, Action, Agent, Observation, Tool
 from openhands.sdk.context.view import View, get_observation_dispositions
 from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.event import (
@@ -27,6 +38,9 @@ from openhands.sdk.event.error_classification import FailureKind
 from openhands.sdk.llm import Message, MessageToolCall, TextContent
 from openhands.sdk.security.confirmation_policy import NeverConfirm
 from openhands.sdk.security.risk import SecurityRisk
+from openhands.sdk.tool import ToolDefinition, ToolExecutor, register_tool
+from openhands.sdk.tool.tool import DeclaredResources
+from openhands.sdk.utils.cipher import Cipher
 from openhands.sdk.workspace import LocalWorkspace
 from openhands.tools.terminal.definition import TerminalAction, TerminalObservation
 
@@ -203,7 +217,7 @@ async def test_crash_recovery_error_is_on_active_branch_for_next_turn(
         if with_completed_sibling:
             sibling = _create_running_terminal_action(
                 running_action.tool_call_id
-            ).model_copy(update={"llm_response_id": running_action.llm_response_id})
+            ).model_copy(update={"thought": []})
             conversation._on_event(sibling)
             sibling_result = _terminal_observation(sibling, "sibling completed")
             conversation._on_event(sibling_result)
@@ -267,3 +281,240 @@ async def test_crash_recovery_error_is_on_active_branch_for_next_turn(
             # Must not raise: the next turn/condenser needs a valid tool-call
             # boundary in the active branch.
             recovered_state.view.manipulation_indices
+
+
+class RestartBatchAction(Action):
+    index: int
+
+
+class RestartBatchObservation(Observation):
+    pass
+
+
+class RestartBatchExecutor(ToolExecutor[RestartBatchAction, RestartBatchObservation]):
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def __call__(
+        self, action: RestartBatchAction, conversation=None
+    ) -> RestartBatchObservation:
+        with (self.path / f"tool-{action.index}.log").open("a") as log:
+            log.write("executed\n")
+        until = time.monotonic() + 30
+        while not (self.path / "release").exists() and time.monotonic() < until:
+            time.sleep(0.02)
+        return RestartBatchObservation.from_text("Done")
+
+
+class RestartBatchTool(ToolDefinition[RestartBatchAction, RestartBatchObservation]):
+    @classmethod
+    def create(cls, conv_state, path: str) -> Sequence[Self]:
+        return [
+            cls(
+                description="Record a tool execution and wait for release.",
+                action_type=RestartBatchAction,
+                observation_type=RestartBatchObservation,
+                executor=RestartBatchExecutor(Path(path)),
+            )
+        ]
+
+    def declared_resources(self, action: Action) -> DeclaredResources:
+        return DeclaredResources(keys=(), declared=True)
+
+
+async def _start_crash_batch(
+    conversations_dir: Path, workspace_dir: Path, provider_url: str, workers: int
+) -> None:
+    register_tool(RestartBatchTool.name, RestartBatchTool)
+    request = StartConversationRequest(
+        agent=Agent(
+            llm=LLM(
+                model="openai/gpt-4o-mini",
+                api_key=SecretStr("test"),
+                base_url=provider_url,
+                usage_id="agent",
+            ),
+            tools=[
+                Tool(name=RestartBatchTool.name, params={"path": str(workspace_dir)})
+            ],
+            tool_concurrency_limit=workers,
+        ),
+        workspace=LocalWorkspace(working_dir=str(workspace_dir)),
+        confirmation_policy=NeverConfirm(),
+        autotitle=False,
+    )
+    async with ConversationService(
+        conversations_dir=conversations_dir, cipher=Cipher("restart-batch-test")
+    ) as service:
+        info, _ = await service.start_conversation(request)
+        assert service._event_services is not None
+        events = service._event_services[info.id]
+        (workspace_dir / "conversation-id").write_text(info.id.hex)
+        await events.send_message(
+            Message(role="user", content=[TextContent(text="Run all three tools.")]),
+            run=True,
+        )
+        await events.wait_for_run_completion(timeout=30)
+
+
+def _crash_batch_process(
+    conversations_dir: Path, workspace_dir: Path, provider_url: str, workers: int
+) -> None:
+    asyncio.run(
+        _start_crash_batch(conversations_dir, workspace_dir, provider_url, workers)
+    )
+
+
+@pytest.fixture
+def crash_batch_provider():
+    requests = []
+
+    class Provider(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append(payload["messages"])
+            message = {"role": "assistant", "content": "Continued."}
+            if len(requests) == 1:
+                message = {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": f"call_{i}",
+                            "type": "function",
+                            "function": {
+                                "name": RestartBatchTool.name,
+                                "arguments": json.dumps({"index": i}),
+                            },
+                        }
+                        for i in range(1, 4)
+                    ],
+                }
+            body = json.dumps(
+                {
+                    "id": f"chatcmpl-restart-{len(requests)}",
+                    "object": "chat.completion",
+                    "created": int(time.time()),
+                    "model": "gpt-4o-mini",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": message,
+                            "finish_reason": "tool_calls"
+                            if "tool_calls" in message
+                            else "stop",
+                        },
+                    ],
+                    "usage": {
+                        "prompt_tokens": 10,
+                        "completion_tokens": 5,
+                        "total_tokens": 15,
+                    },
+                }
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}/v1", requests
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires SIGKILL")
+@pytest.mark.parametrize("workers, saved_batch_head", [(1, False), (3, True)])
+async def test_killed_tool_batch_resumes_before_fresh_user_input(
+    tmp_path, crash_batch_provider, workers: int, saved_batch_head: bool
+):
+    conversations_dir = tmp_path / "conversations"
+    workspace_dir = tmp_path / "workspace"
+    workspace_dir.mkdir()
+    provider_url, requests = crash_batch_provider
+    process = multiprocessing.get_context("spawn").Process(
+        target=_crash_batch_process,
+        args=(conversations_dir, workspace_dir, provider_url, workers),
+    )
+    process.start()
+    try:
+        async with asyncio.timeout(30):
+            while len(list(workspace_dir.glob("tool-*.log"))) < workers:
+                assert process.is_alive()
+                await asyncio.sleep(0.02)
+    finally:
+        if process.is_alive():
+            process.kill()
+        process.join(timeout=10)
+    assert process.exitcode == -signal.SIGKILL
+    conversation_id = UUID(hex=(workspace_dir / "conversation-id").read_text())
+    conversation_dir = conversations_dir / conversation_id.hex
+    actions = [
+        event
+        for event in _load_disk_events(conversation_dir)
+        if isinstance(event, ActionEvent)
+    ]
+    assert [action.tool_call_id for action in actions] == ["call_1", "call_2", "call_3"]
+    base_state_path = conversation_dir / "base_state.json"
+    base_state = json.loads(base_state_path.read_text())
+    assert base_state["execution_status"] == "running"
+    if saved_batch_head:
+        base_state["leaf_event_id"] = actions[-1].id
+        base_state_path.write_text(json.dumps(base_state))
+    _expire_lease(conversation_dir)
+    (workspace_dir / "release").touch()
+    tool_logs = {
+        path.name: path.read_text() for path in workspace_dir.glob("tool-*.log")
+    }
+
+    register_tool(RestartBatchTool.name, RestartBatchTool)
+    async with ConversationService(
+        conversations_dir=conversations_dir, cipher=Cipher("restart-batch-test")
+    ) as service:
+        assert service._event_services is not None
+        recovered = service._event_services[conversation_id]
+        await recovered.send_message(
+            Message(
+                role="user", content=[TextContent(text="Continue after the restart.")]
+            ),
+            run=True,
+        )
+        assert await recovered.wait_for_run_completion(timeout=15) == (
+            ConversationExecutionStatus.FINISHED
+        )
+        state = await recovered.get_state()
+        branch = state.active_branch()
+
+    assert len(requests) == 2
+    messages = requests[-1]
+    assert [message["role"] for message in messages] == [
+        "system",
+        "user",
+        "assistant",
+        "tool",
+        "tool",
+        "tool",
+        "user",
+    ]
+    call_ids = [call["id"] for call in messages[2]["tool_calls"]]
+    assert call_ids == ["call_1", "call_2", "call_3"]
+    assert [message["tool_call_id"] for message in messages[3:6]] == call_ids
+    assert "Continue after the restart." in str(messages[-1]["content"])
+    assert state.view.events == View.from_events(branch).events
+    assert state.get_unmatched_actions(branch) == []
+    assert {
+        path.name: path.read_text() for path in workspace_dir.glob("tool-*.log")
+    } == tool_logs
+    errors = [event for event in branch if isinstance(event, AgentErrorEvent)]
+    assert [(error.action_id, error.tool_call_id) for error in errors] == [
+        (action.id, action.tool_call_id) for action in actions
+    ]
+    assert all(error.recovery_reason == "server_restart" for error in errors)
