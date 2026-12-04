@@ -458,7 +458,7 @@ async def test_stalled_writer_defers_sender_lease_release(tmp_path, monkeypatch)
             assert release.wait(5)
             return result
 
-        monkeypatch.setattr(trajectory_writer, "_WAIT_SECONDS", 0.1)
+        monkeypatch.setattr(trajectory_writer, "_STALL_SECONDS", 0.1)
         monkeypatch.setattr(journal, "_insert_batch", stall_before_commit)
         owner.trajectory_webhook = ("http://unused", {})
         owner._start_trajectory_upload(capture)

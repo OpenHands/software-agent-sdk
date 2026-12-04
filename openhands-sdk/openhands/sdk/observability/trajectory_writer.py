@@ -15,7 +15,9 @@ _BATCH_SECONDS = 0.05
 _PENDING_BYTES = 16 * 1024 * 1024
 _PENDING_RECORDS = 128
 _IDLE_SECONDS = 1.0
-_WAIT_SECONDS = 1.0
+_SQLITE_BUSY_SECONDS = 1.5
+_STALL_SECONDS = 2.0
+_MAX_WAIT_SECONDS = 5.0
 logger = get_logger(__name__)
 
 
@@ -30,16 +32,22 @@ class CaptureWrite:
 
 
 class JournalSessions(ExitStack):
-    def __init__(self) -> None:
+    def __init__(self, write_finished: Callable[[], None]) -> None:
         super().__init__()
+        self._write_finished = write_finished
         self._writers: dict[Journal, Callable[[Sequence[JournalEntry]], list[int]]] = {}
 
     def write(self, journal: Journal, entries: Sequence[JournalEntry]) -> None:
         if not entries:
             return
-        if journal not in self._writers:
-            self._writers[journal] = self.enter_context(journal.batch_writer())
-        self._writers[journal](entries)
+        try:
+            if journal not in self._writers:
+                self._writers[journal] = self.enter_context(
+                    journal.batch_writer(timeout=_SQLITE_BUSY_SECONDS)
+                )
+            self._writers[journal](entries)
+        finally:
+            self._write_finished()
 
 
 class TrajectoryWriter:
@@ -54,6 +62,7 @@ class TrajectoryWriter:
         self._stop_callbacks: list[Callable[[], None]] = []
         self._submitted = 0
         self._finished = 0
+        self._journal_writes_finished = 0
         self._pending_bytes = 0
         self._flush_through = 0
         self._failed = False
@@ -120,8 +129,24 @@ class TrajectoryWriter:
         callback()
 
     def _wait_for(self, ready: Callable[[], bool], operation: str) -> None:
-        if not self._condition.wait_for(ready, timeout=_WAIT_SECONDS):
-            self._fail(f"timed out waiting for {operation}")
+        deadline = monotonic() + _MAX_WAIT_SECONDS
+        while not ready():
+            finished = (self._finished, self._journal_writes_finished)
+            timeout = min(_STALL_SECONDS, deadline - monotonic())
+            if timeout <= 0 or not self._condition.wait_for(
+                lambda: (
+                    ready()
+                    or (self._finished, self._journal_writes_finished) != finished
+                ),
+                timeout=timeout,
+            ):
+                self._fail(f"timed out waiting for {operation}")
+                return
+
+    def _journal_write_finished(self) -> None:
+        with self._condition:
+            self._journal_writes_finished += 1
+            self._condition.notify_all()
 
     def _fail(self, reason: str) -> None:
         if self._failed:
@@ -135,7 +160,7 @@ class TrajectoryWriter:
     def _run(self) -> None:
         try:
             while True:
-                with JournalSessions() as sessions:
+                with JournalSessions(self._journal_write_finished) as sessions:
                     while (batch := self._next_batch()) is not None:
                         self._write(sessions, batch)
                         with self._condition:

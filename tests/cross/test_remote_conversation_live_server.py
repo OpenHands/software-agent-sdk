@@ -16,8 +16,11 @@ import time
 import zipfile
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from queue import Queue
 from typing import cast
 from uuid import UUID, uuid4
 
@@ -1079,6 +1082,101 @@ def test_slow_auto_title_does_not_block_creation_or_websocket(tmp_path, monkeypa
                 assert run_completed.wait(3)
         finally:
             release_title.set()
+
+
+def test_slow_and_queued_auto_titles_are_saved(tmp_path, monkeypatch):
+    calls = Queue()
+    release_slow_titles = threading.Event()
+
+    class TitleProvider(BaseHTTPRequestHandler):
+        def do_POST(self):
+            payload = self.rfile.read(int(self.headers["Content-Length"])).decode()
+            slow = "Slow title" in payload
+            calls.put(slow)
+            if slow:
+                release_slow_titles.wait(12.5)
+            body = json.dumps(
+                {
+                    "id": "test-title",
+                    "model": "gpt-4o-mini",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": "Generated title",
+                            },
+                        }
+                    ],
+                }
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            with suppress(BrokenPipeError, ConnectionResetError):
+                self.wfile.write(body)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), TitleProvider) as provider:
+        thread = threading.Thread(target=provider.serve_forever)
+        thread.start()
+        try:
+            llm = LLM(
+                model="gpt-4o-mini",
+                api_key=SecretStr("test"),
+                base_url=f"http://127.0.0.1:{provider.server_port}/v1",
+            )
+            agent = Agent(llm=llm, tools=[])
+            with (
+                live_server_env(tmp_path, monkeypatch) as env,
+                httpx.Client(base_url=env["host"], timeout=3) as client,
+            ):
+
+                def start_title(message):
+                    conversation = client.post(
+                        "/api/conversations",
+                        json={
+                            "agent": agent.model_dump(
+                                mode="json", context={"expose_secrets": True}
+                            ),
+                            "workspace": {"working_dir": str(env["workspace_path"])},
+                        },
+                    ).raise_for_status()
+                    path = f"/api/conversations/{conversation.json()['id']}"
+                    client.post(
+                        f"{path}/events",
+                        json={
+                            "role": "user",
+                            "content": [{"type": "text", "text": message}],
+                            "run": False,
+                        },
+                    ).raise_for_status()
+                    return path
+
+                slow = []
+                for index in range(4):
+                    slow.append(start_title(f"Slow title {index}"))
+                    assert calls.get(timeout=3)
+                queued = start_title("Queued title")
+                client.patch(slow[0], json={"title": "Manual title"}).raise_for_status()
+
+                def get_title(path):
+                    return client.get(path).raise_for_status().json()["title"]
+
+                deadline = time.monotonic() + 18
+                for path in [*slow[1:], queued]:
+                    while (title := get_title(path)) is None:
+                        assert time.monotonic() < deadline, path
+                        time.sleep(0.1)
+                    assert title == "Generated title", path
+
+                assert calls.get(timeout=1) is False
+                assert get_title(slow[0]) == "Manual title"
+        finally:
+            release_slow_titles.set()
+            provider.shutdown()
+            thread.join()
 
 
 def test_websocket_attach_wait_does_not_block_ready_endpoint(server_env):

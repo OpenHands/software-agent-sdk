@@ -25,12 +25,15 @@ starts a partial batch after 50 ms. The queue applies backpressure at 128 record
 or 16 MiB and can accept one oversized record at a time. Admission, run
 boundaries, standalone operation boundaries, tool results, checkpoints, and
 shutdown flush the pending prefix. Waiting for queue capacity, flush, or close
-is limited to one second. A timeout disables capture and upload for the current
-writer and drops queued records. The sender preserves the preceding checkpoint
-and holds the spool locks until the in-flight SQLite writer exits. It then
-releases the conversation lease if it still owns the generation. Upload and
-replay read committed records. A hard process kill can lose pending records,
-leaving the last run or standalone operation unfinished.
+ends after two seconds without write progress or five seconds total. SQLite
+lock contention gets up to 1.5 seconds per busy wait. A SQLite write error
+disables its store and lets the other store continue. A writer timeout disables
+both stores and upload for the current writer and drops queued records. The
+sender preserves the preceding checkpoint and holds the spool locks until the
+in-flight SQLite writer exits. It then releases the conversation lease if it
+still owns the generation. Upload and replay read committed records. A hard
+process kill can lose pending records, leaving the last run or standalone
+operation unfinished.
 
 Use local POSIX storage for the active SQLite databases. Protect the spools
 from tool processes and keep each database and its WAL together. Cloud Storage
