@@ -219,20 +219,22 @@ class ShadowCapture:
         result: BaseModel,
         *,
         execution_id: str | None = None,
+        late: bool = False,
     ) -> None:
         if not self.enabled:
             return
-        with self._guard("tool_result"):
+        kind = "tool_late_result" if late else "tool_result"
+        with self._guard(kind):
             body = result.model_dump(mode="json")
             self.append(
-                "tool_result",
+                kind,
                 {
                     "action_id": action_id,
                     "status": status,
                     "event_id": body["id"],
                     "execution_id": execution_id,
                 },
-                record_id=f"tool_result:{body['id']}",
+                record_id=f"{kind}:{body['id']}",
                 payloads=(body,),
             )
 

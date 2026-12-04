@@ -16,7 +16,7 @@ from pydantic import PrivateAttr
 from openhands.sdk import Action, Agent, Observation, Tool, ToolDefinition
 from openhands.sdk.agent import parallel_executor
 from openhands.sdk.conversation import LocalConversation
-from openhands.sdk.event import AgentErrorEvent, ObservationEvent
+from openhands.sdk.event import ActionEvent, AgentErrorEvent, ObservationEvent
 from openhands.sdk.llm import (
     LLM,
     LLMCallContext,
@@ -161,11 +161,12 @@ async def test_completed_results_survive_interrupt_and_resume(
     conversation_id = uuid4()
     capture_write_entered = threading.Event()
     release_capture = threading.Event()
-    if block_capture:
+    if not cooperative:
         monkeypatch.setenv(
             "OPENHANDS_TRAJECTORY_SHADOW_SPOOL", str(tmp_path / "shadow")
         )
         monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_IDS", str(conversation_id))
+    if block_capture:
         append = ShadowCapture.append
         append_result = ShadowCapture.append_tool_result
 
@@ -241,7 +242,9 @@ async def test_completed_results_survive_interrupt_and_resume(
         if not cooperative:
             assert not executor.wait_finished.is_set()
             executor.release.set()
-        assert await asyncio.to_thread(executor.wait_finished.wait, 5)
+        wait_results = await asyncio.wait_for(
+            asyncio.wrap_future(completed_pool_calls[order.index("wait")]), 5
+        )
         conversation_id = conversation.state.id
         conversation.close()
         resumed_llm = RecordingLLM.from_messages(
@@ -277,19 +280,65 @@ async def test_completed_results_survive_interrupt_and_resume(
         else:
             assert isinstance(write_result, AgentErrorEvent)
             assert not receipt.exists()
-        if block_capture:
+        if not cooperative:
             wait_result = next(e for e in results if e.tool_call_id == "wait")
+            wait_action = next(
+                e
+                for e in resumed.state.events
+                if isinstance(e, ActionEvent) and e.tool_call_id == "wait"
+            )
             with Journal(tmp_path / "shadow", str(conversation_id)).read() as (
                 _,
                 records,
             ):
-                outcomes = {
-                    record.data["event_id"]: record.data
-                    for record, _ in records
-                    if record.kind == "tool_outcome"
-                }
-            assert outcomes[write_result.id]["status"] == "success"
-            assert outcomes[wait_result.id]["status"] == "cancelled"
+                journal = list(records)
+            for kind in ("tool_result", "tool_outcome"):
+                assert sorted(
+                    (row.data["event_id"], row.data["status"])
+                    for row, _ in journal
+                    if row.kind == kind
+                ) == sorted(
+                    [(write_result.id, "success"), (wait_result.id, "cancelled")]
+                )
+            assert {
+                row.data["event_id"]: payloads[row.data["payload_refs"][0]]
+                for row, payloads in journal
+                if row.kind == "event"
+                and row.data["event_id"] in {write_result.id, wait_result.id}
+            } == {
+                event.id: event.model_dump(mode="json")
+                for event in (write_result, wait_result)
+            }
+            ((late_row, late_payloads),) = [
+                (row, payloads)
+                for row, payloads in journal
+                if row.kind == "tool_late_result"
+            ]
+            (late_result,) = wait_results
+            assert late_row.data["event_id"] == late_result.id
+            assert late_row.data["action_id"] == wait_action.id
+            assert late_row.data["status"] == "success"
+            assert late_payloads[
+                late_row.data["payload_refs"][0]
+            ] == late_result.model_dump(mode="json")
+            (start,) = [
+                row
+                for row, _ in journal
+                if row.kind == "tool_start" and row.data["action_id"] == wait_action.id
+            ]
+            (interrupt_row,) = [
+                row for row, _ in journal if row.kind == "tool_batch_interrupted"
+            ]
+            (end,) = [row for row, _ in journal if row.kind == "run_end"]
+            assert interrupt_row.data["uncertain_action_ids"] == [wait_action.id]
+            assert late_row.data["execution_id"] == start.data["execution_id"]
+            assert start.run_id == interrupt_row.run_id == end.run_id == late_row.run_id
+            assert (
+                start.sequence
+                < interrupt_row.sequence
+                < end.sequence
+                < late_row.sequence
+            )
         if not interrupt:
             assert [e.tool_call_id for e in results] == list(order)
             assert all(isinstance(e, ObservationEvent) for e in results)
