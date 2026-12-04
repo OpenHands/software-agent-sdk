@@ -69,11 +69,20 @@ def _records(journal: Journal, root: Path):
     return list(read_segments(store, read_seal(store, ref)))
 
 
-def test_conversation_shadow_preserves_legacy_and_model_input(tmp_path, monkeypatch):
+@pytest.mark.parametrize("spelling", ["canonical", "upper", "hex", "padded"])
+def test_conversation_shadow_preserves_legacy_and_model_input(
+    tmp_path, monkeypatch, spelling
+):
     ids = [uuid4(), uuid4()]
     root = tmp_path / "spool"
     monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_SPOOL", str(root))
-    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_IDS", str(ids[1]))
+    enrolled = {
+        "canonical": str(ids[1]),
+        "upper": str(ids[1]).upper(),
+        "hex": ids[1].hex,
+        "padded": f" {ids[1]} ",
+    }[spelling]
+    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_IDS", f"invalid,,{enrolled}")
     wire = []
 
     def provider(**kwargs):

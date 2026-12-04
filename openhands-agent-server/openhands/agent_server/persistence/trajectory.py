@@ -57,6 +57,7 @@ def main() -> None:
             "--admitted-runs", type=Path, required=command is archived_witness
         )
         command.add_argument("--expected-inputs", type=Path)
+        command.add_argument("--expected-provider-requests", type=Path)
         command.add_argument("--expected-through", type=int)
     read = commands.add_parser("read")
     read.add_argument("store")
@@ -137,6 +138,13 @@ def main() -> None:
         admission = admission.model_copy(
             update={
                 "expected_inputs": inputs,
+                "expected_provider_requests": (
+                    TypeAdapter(list[Hash]).validate_json(
+                        args.expected_provider_requests.read_bytes()
+                    )
+                    if args.expected_provider_requests
+                    else None
+                ),
                 "expected_through": args.expected_through,
             }
         )

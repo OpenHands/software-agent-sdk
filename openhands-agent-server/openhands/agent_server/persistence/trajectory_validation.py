@@ -77,6 +77,7 @@ class Admission(BaseModel):
     external_run_ids: set[str] | None = None
     expected_inputs: dict[str, Hash] = Field(default_factory=dict)
     expected_through: NonNegativeInt | None = None
+    expected_provider_requests: list[Hash] | None = None
 
 
 class IngressReceipt(BaseModel):
@@ -452,6 +453,24 @@ def compare(
     unregistered = sorted(shadow_runs - scope.runs)
     unenumerated = sorted(scope.runs - scope.independent_runs)
     gaps = _partial_state(shadow)
+    expected_requests = admission.expected_provider_requests
+    provider_requests_verified = None
+    if expected_requests is not None:
+        observed = shadow.provider_requests
+        provider_requests_verified = expected_requests == observed
+        if observed is None:
+            gaps.append("unverified_provider_requests")
+        elif len(expected_requests) != len(observed):
+            gaps.append(
+                f"provider_request_count:{len(observed)}/{len(expected_requests)}"
+            )
+        elif expected_requests != observed:
+            first = next(
+                i
+                for i, pair in enumerate(zip(expected_requests, observed))
+                if pair[0] != pair[1]
+            )
+            gaps.append(f"provider_request_mismatch:{first + 1}")
     if len(shadow_runs) != len(shadow.runs):
         gaps.append("duplicate_run_identity")
     expected_inputs = _input_index(admission.expected_inputs)
@@ -486,6 +505,7 @@ def compare(
         "conversation_id": admission.conversation_id,
         "origin": admission.origin,
         "externally_enumerated": admission.externally_enumerated,
+        "provider_requests_verified": provider_requests_verified,
         "missing_runs": missing,
         "unregistered_runs": unregistered,
         "unenumerated_runs": unenumerated,
@@ -549,9 +569,11 @@ def compare_verified_archive(
             )
             yield item
 
-    report = compare(
-        admission, coverage(decoded_records()), legacy, ingress_receipts=ingress
+    shadow = coverage(
+        decoded_records(),
+        collect_provider_requests=admission.expected_provider_requests is not None,
     )
+    report = compare(admission, shadow, legacy, ingress_receipts=ingress)
     report["shadow_archive"] = {
         "watermark": seal.through,
         "segments": len(seal.segments),

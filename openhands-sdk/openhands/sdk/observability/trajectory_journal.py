@@ -340,6 +340,9 @@ def boundary_evidence(
     match kind:
         case "run_start" | "run_end":
             key = run_id
+        case "operation_start" | "operation_end":
+            key = data["operation_id"]
+            values = {**values, "run_id": run_id}
         case "attempt_start":
             key = data["attempt_id"]
             values = {
@@ -350,6 +353,11 @@ def boundary_evidence(
                 "input": model_input(data, payloads),
                 "unsupported_options": data.get("unsupported_options", []),
             }
+            values.update(
+                (name, data[name])
+                for name in ("operation_id", "operation", "purpose")
+                if name in data
+            )
         case "attempt_response":
             key = data["attempt_id"]
             values = payloads[0]
@@ -362,18 +370,34 @@ def boundary_evidence(
             values = payloads[0]
         case "request_end":
             key = data["request_id"]
-        case "event" | "model_event" | "tool_result" | "tool_outcome":
+        case (
+            "event"
+            | "model_event"
+            | "tool_result"
+            | "tool_late_result"
+            | "tool_outcome"
+        ):
             key = data["event_id"]
             if kind == "event":
                 values = payloads[0]
-            elif kind == "tool_result":
+            elif kind in {"tool_result", "tool_late_result"}:
                 values = {**values, "value": payloads[0]}
         case "tool_start":
             key = data["execution_id"]
         case "tool_batch_interrupted":
             key = data["interrupt_id"]
+        case "child_operation":
+            key = data["operation_id"]
+        case "child_operation_end":
+            key = data["child_operation_id"]
         case "capture_gap":
             key = data["gap_id"]
         case _:
             return None
+    if "child_operation_id" in data:
+        values = {
+            "child_conversation_id": data["child_conversation_id"],
+            "child_operation_id": data["child_operation_id"],
+            "value": values,
+        }
     return f"{kind}:{key}", digest(encode(values))

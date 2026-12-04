@@ -343,6 +343,7 @@ class Coverage:
     utility_actions: set[str] = field(default_factory=set)
     executions: dict[str, str] = field(default_factory=dict)
     observed_gaps: list[str] = field(default_factory=list)
+    provider_requests: list[str] | None = None
 
 
 _NATIVE_OUTCOMES = {"AgentErrorEvent", "ObservationEvent", "UserRejectObservation"}
@@ -466,8 +467,10 @@ class _ToolCoverage:
                     self.report.actions.setdefault(action_id, []).append(status)
 
 
-def coverage(records: Iterator[DecodedRecord]) -> Coverage:
-    result = Coverage()
+def coverage(
+    records: Iterator[DecodedRecord], *, collect_provider_requests: bool = False
+) -> Coverage:
+    result = Coverage(provider_requests=[] if collect_provider_requests else None)
     tools = _ToolCoverage(result)
     for item in records:
         record, data = item.record, item.record.data
@@ -488,6 +491,21 @@ def coverage(records: Iterator[DecodedRecord]) -> Coverage:
                     result.missing_links.add(f"run_start:{record.run_id}")
                 result.runs[record.run_id] = data.get("status", "unfinished")
             case "attempt_start":
+                if result.provider_requests is not None:
+                    request = model_input(data, item.payloads)
+                    key = data["input_key"]
+                    result.provider_requests.append(
+                        digest(
+                            encode(
+                                [
+                                    request.get("model"),
+                                    key,
+                                    request[key],
+                                    request["tools"],
+                                ]
+                            )
+                        )
+                    )
                 if data.get("unsupported_options"):
                     result.observed_gaps.append(
                         f"unsupported_options:{data['attempt_id']}"
