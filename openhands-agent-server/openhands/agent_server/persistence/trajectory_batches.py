@@ -1,6 +1,7 @@
 import gzip
 import json
 from collections.abc import Iterable, Iterator
+from hashlib import sha256
 from itertools import islice
 from typing import Annotated, Any, Protocol, runtime_checkable
 
@@ -70,23 +71,47 @@ def _encode_row(record: Record, payloads: dict[str, Any]) -> bytes:
     return encode({"record": record.model_dump(), "payloads": payloads})
 
 
-def extend_prefix(prefix_sha256: str, rows: Iterable[bytes]) -> str:
+def extend_prefix(prefix_sha256: str, rows: Iterable[bytes | memoryview]) -> str:
     for row in rows:
-        prefix_sha256 = digest(bytes.fromhex(prefix_sha256) + row)
+        checksum = sha256(bytes.fromhex(prefix_sha256))
+        checksum.update(row)
+        prefix_sha256 = checksum.hexdigest()
     return prefix_sha256
 
 
-def journal_prefix(journal: Journal, through: int) -> str:
-    with journal.read() as (head, records):
-        if through > head:
+def batch_prefix(prefix_sha256: str, data: bytes) -> str:
+    def rows() -> Iterator[memoryview]:
+        view = memoryview(data)
+        start = 0
+        while start < len(data):
+            end = data.index(b"\n", start)
+            yield view[start:end]
+            start = end + 1
+
+    return extend_prefix(prefix_sha256, rows())
+
+
+def journal_prefix(
+    journal: Journal,
+    through: int,
+    *,
+    after: int = 0,
+    prefix_sha256: str = EMPTY_PREFIX_SHA256,
+) -> str:
+    with journal.read(after=after) as (head, records):
+        if not 0 <= after <= through <= head:
             raise ArchiveGap("Cloud acknowledged records missing from the spool")
-        return extend_prefix(
-            EMPTY_PREFIX_SHA256,
-            (
-                _encode_row(record, payloads)
-                for record, payloads in islice(records, through)
-            ),
-        )
+
+        def rows() -> Iterator[bytes]:
+            sequences = range(after + 1, through + 1)
+            for sequence, (record, payloads) in zip(
+                sequences, islice(records, through - after), strict=True
+            ):
+                if record.sequence != sequence:
+                    raise ArchiveGap("Trajectory journal prefix has a sequence gap")
+                yield _encode_row(record, payloads)
+
+        return extend_prefix(prefix_sha256, rows())
 
 
 def archive_prefix(conversation_id: str) -> str:

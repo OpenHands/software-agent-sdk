@@ -129,6 +129,8 @@ class Journal:
                     body BLOB NOT NULL,
                     first_sequence INTEGER NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS payloads_sequence_hash
+                    ON payloads (first_sequence, hash);
                 CREATE TABLE IF NOT EXISTS metadata (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
@@ -316,19 +318,19 @@ class Journal:
             head = db.execute(
                 "SELECT COALESCE(MAX(sequence), 0) FROM records"
             ).fetchone()[0]
-            rows = db.execute(
-                "SELECT body FROM records WHERE sequence > ? ORDER BY sequence",
-                (after,),
-            )
-            blobs = iter(
-                db.execute(
-                    "SELECT hash, body, first_sequence FROM payloads"
-                    " WHERE first_sequence > ? ORDER BY first_sequence, hash",
-                    (after,),
-                )
-            )
 
             def items() -> Iterator[tuple[Record, dict[str, Any]]]:
+                rows = db.execute(
+                    "SELECT body FROM records WHERE sequence > ? ORDER BY sequence",
+                    (after,),
+                )
+                blobs = iter(
+                    db.execute(
+                        "SELECT hash, body, first_sequence FROM payloads"
+                        " WHERE first_sequence > ? ORDER BY first_sequence, hash",
+                        (after,),
+                    )
+                )
                 blob = next(blobs, None)
                 for (body,) in rows:
                     record = Record.model_validate_json(body)

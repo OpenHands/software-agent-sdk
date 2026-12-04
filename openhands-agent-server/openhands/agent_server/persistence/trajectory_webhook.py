@@ -3,8 +3,10 @@ import logging
 import sqlite3
 from dataclasses import dataclass
 from random import uniform
+from threading import Lock
 from typing import Literal
 from uuid import UUID
+from weakref import WeakKeyDictionary
 
 import httpx
 
@@ -14,7 +16,7 @@ from openhands.agent_server.persistence.trajectory_batches import (
     MAX_BATCH_BYTES,
     FragmentManifest,
     batch_after,
-    extend_prefix,
+    batch_prefix,
     journal_prefix,
 )
 from openhands.sdk.observability.trajectory_capture import (
@@ -56,40 +58,58 @@ def _ack(response: httpx.Response) -> int:
     return value
 
 
-async def _watermark(client: httpx.AsyncClient, url: str, journal: Journal) -> int:
+@dataclass(frozen=True)
+class _Prefix:
+    through: int
+    sha256: str
+
+
+_EMPTY_PREFIX = _Prefix(0, EMPTY_PREFIX_SHA256)
+_prefixes: WeakKeyDictionary[Journal, _Prefix] = WeakKeyDictionary()
+_prefix_lock = Lock()
+
+
+def _remember_prefix(journal: Journal, prefix: _Prefix) -> None:
+    with _prefix_lock:
+        _prefixes[journal] = prefix
+
+
+async def _local_prefix(journal: Journal, through: int) -> _Prefix:
+    with _prefix_lock:
+        previous = _prefixes.get(journal, _EMPTY_PREFIX)
+    if through == previous.through:
+        return previous
+    if through < previous.through:
+        previous = _EMPTY_PREFIX
+    checksum = await asyncio.to_thread(
+        journal_prefix,
+        journal,
+        through,
+        after=previous.through,
+        prefix_sha256=previous.sha256,
+    )
+    return _Prefix(through, checksum)
+
+
+async def _watermark(client: httpx.AsyncClient, url: str, journal: Journal) -> _Prefix:
     response = await client.get(url, params={"prefix": "true"})
     after = _ack(response)
     if not after:
-        return 0
-    expected = await asyncio.to_thread(journal_prefix, journal, after)
+        return _EMPTY_PREFIX
+    expected = await _local_prefix(journal, after)
     received = response.json().get("prefix_sha256")
     if received is None:
-        return 0
-    if received != expected:
+        return _EMPTY_PREFIX
+    if received != expected.sha256:
         raise ValueError("Cloud trajectory prefix conflicts with the spool")
-    return after
+    _remember_prefix(journal, expected)
+    return expected
 
 
 async def _drain(
     client: httpx.AsyncClient, url: str, journal: Journal, *, after: int | None = None
 ) -> tuple[int, bool]:
-    if after is None:
-        after = await _watermark(client, url, journal)
-    prefix = (
-        await asyncio.to_thread(journal_prefix, journal, after)
-        if after
-        else EMPTY_PREFIX_SHA256
-    )
-    for _ in range(4):
-        data, through = await asyncio.to_thread(batch_after, journal, after)
-        if not data:
-            return after, True
-        response = await _post_batch(client, url, after + 1, data, prefix)
-        if _ack(response) != through:
-            raise ValueError("Cloud acknowledged a different trajectory range")
-        after = through
-        prefix = extend_prefix(prefix, data.splitlines())
-    return after, False
+    return await _Stream(url, journal, after=after).drain(client)
 
 
 async def _post_batch(
@@ -163,18 +183,46 @@ class _Stream:
     caught_up: bool = False
     stopped: bool = False
 
+    def recheck_prefix(self) -> None:
+        with _prefix_lock:
+            _prefixes.pop(self.journal, None)
+        self.after = None
+        self.caught_up = False
+
+    async def drain(self, client: httpx.AsyncClient) -> tuple[int, bool]:
+        prefix = (
+            await _watermark(client, self.url, self.journal)
+            if self.after is None
+            else await _local_prefix(self.journal, self.after)
+        )
+        self.after = prefix.through
+        for _ in range(4):
+            data, through = await asyncio.to_thread(
+                batch_after, self.journal, prefix.through
+            )
+            if not data:
+                return prefix.through, True
+            response = await _post_batch(
+                client, self.url, prefix.through + 1, data, prefix.sha256
+            )
+            if _ack(response) != through:
+                raise ValueError("Cloud acknowledged a different trajectory range")
+            checksum = await asyncio.to_thread(batch_prefix, prefix.sha256, data)
+            prefix = _Prefix(through, checksum)
+            self.after = through
+            _remember_prefix(self.journal, prefix)
+        return prefix.through, False
+
     async def flush(self, client: httpx.AsyncClient, now: float) -> None:
         if self.stopped or now < self.retry_at:
             return
         try:
-            if self.after is None:
-                if not await asyncio.to_thread(_has_records, self.journal):
-                    self.caught_up = True
-                    return
-                self.after = await _watermark(client, self.url, self.journal)
-            self.after, self.caught_up = await _drain(
-                client, self.url, self.journal, after=self.after
-            )
+            if self.after is None and not await asyncio.to_thread(
+                _has_records, self.journal
+            ):
+                self.caught_up = True
+                return
+            _, self.caught_up = await self.drain(client)
         except (httpx.HTTPError, sqlite3.Error, ValueError, OSError) as error:
             self.caught_up = False
             self.failures += 1
@@ -212,8 +260,13 @@ async def publish(
         streams.append(_Stream(f"{url}/witness", capture.witness))
 
     loop = asyncio.get_running_loop()
+    final_check = False
     async with httpx.AsyncClient(headers=headers, timeout=12) as client:
         while True:
+            if not final_check and capture.fenced:
+                final_check = True
+                for stream in streams:
+                    stream.recheck_prefix()
             changed = dirty is None or dirty.is_set()
             if dirty is not None:
                 dirty.clear()
@@ -228,6 +281,8 @@ async def publish(
             )
             if all(stream.stopped for stream in streams):
                 return
+            if not final_check and capture.fenced:
+                continue
             is_idle = idle.is_set()
             if is_idle:
                 if not was_idle or (dirty is not None and dirty.is_set()):
