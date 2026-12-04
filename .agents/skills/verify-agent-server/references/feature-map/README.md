@@ -10,7 +10,7 @@ recipe.
 
 Maintenance baseline: main@f57204b8af4e881de493d813cb6a389ab9609e57 (2026-11-30). The next maintenance pass starts from this commit, a pass proposes the next baseline in its PR, and merging that PR accepts it.
 
-The map has **1122 sub-features**.
+The map has **1140 sub-features**.
 
 ## Baseline preconditions
 
@@ -85,7 +85,7 @@ them honest: [../maintenance.md](../maintenance.md).
 | F18 | [Server settings, settings schemas and the secrets store](F18-settings-and-secrets.md) | persisted settings with redacted, plaintext and encrypted exposure, sparse PATCH, settings schemas, the named secrets store, encryption at rest, cipher-key changes, the experimental feature switches (list, switch, persist, edits on disk) | `GET`/`PATCH /api/settings`, `/api/settings/agent-schema`, `/conversation-schema`, `/api/settings/secrets[/{name}]`, `GET /api/settings/experimental`, `PATCH /api/settings/experimental/{key}` | git, node | 36 |
 | F19 | [MCP server settings, connection test and OAuth](F19-mcp.md) | MCP server settings CRUD, connection tests (stdio and HTTP), install-time OAuth jobs and token refresh, a model-driven MCP tool call, MCP servers added to a running conversation, conversations that start before a slow MCP server is ready | `/api/settings/mcp/{key}`, `POST /api/mcp/test`, `/api/mcp/oauth/*`, `POST /api/conversations/{id}/mcp` | llm; launch `--webhook-sink` | 41 |
 | F20 | [LLM profiles](F20-llm-profiles.md) | LLM profiles: save, read, validate against real and stubbed providers, activate, rename, delete, name rules, limits, store contention, restart | `/api/profiles[/{name}]`, `/validate`, `/activate`, `/rename` | llm, node | 37 |
-| F21 | [Agent profiles](F21-agent-profiles.md) | agent profiles (OpenHands and ACP kinds): CRUD, default seed, activation, rename, delete, materialize, conversations started from a profile, store contention | `/api/agent-profiles[/{name}]`, `/rename`, `/{id}/activate`, `/materialize` | llm | 34 |
+| F21 | [Agent profiles](F21-agent-profiles.md) | agent profiles (OpenHands and ACP kinds): CRUD, default seed, activation, rename, delete, materialize, conversations started from a profile, store contention | `/api/agent-profiles[/{name}]`, `/rename`, `/{id}/activate`, `/materialize` | llm | 35 |
 | F22 | [Meta-profiles (model router)](F22-meta-profiles.md) | meta-profiles (model router): save, read, activate, delete, settings reflection, routing in a conversation | `/api/meta-profiles[/{name}]`, `/activate` | llm, node | 25 |
 | F23 | [LLM catalog and provider connections](F23-llm-catalog-and-connections.md) | provider and model catalogs, verified models, provider connections (create, rotate, delete, references from profiles), live ACP discovery and errors | `GET /api/llm/providers`, `/api/llm/models[/verified]`, `/api/llm/provider-connections[/{id}]`, `POST /api/acp/models` | llm, node, network | 29 |
 | F24 | [OpenAI ChatGPT subscription device flow](F24-openai-subscription.md) | the ChatGPT subscription device flow: models, status, device start and poll, logout, upstream failures | `/api/llm/subscription/openai/*` | node, network | 20 |
@@ -104,6 +104,7 @@ them honest: [../maintenance.md](../maintenance.md).
 | F38 | [Conversation mentions](F38-conversation-mentions.md) | the `conversation_mentions` feature flag, the agent's read-only `find_conversations` and `read_conversation` tools, mention links `[Title](conversation:<id>)` in its answers | behavior only: agent tools (the flag's routes are F18's) | llm | 5 |
 | F39 | [Message edits](F39-message-edits.md) | the `message_edits` feature flag, the agent's `edit_message` tool (`str_replace` on its own earlier messages), the `MessageEditEvent` clients show in place, what the model sees, reactions on an edited message | behavior only: `edit_message` tool, `MessageEditEvent` (the flag's routes are F18's) | llm | 5 |
 | F40 | [Decision cards (ask_user)](F40-ask-user.md) | the `ask_user` feature flag (stored and runtime env), the agent's question (`ask_user` ActionEvent and AskUserObservation), answering on the card over REST and the TypeScript client, refusals, answering in the chat, Stop hooks and `/goal` waiting on a pending question, a question on an abandoned branch stopping `/goal` | `POST /api/conversations/{id}/ask_user/answer` (the flag's routes are F18's) | llm | 10 |
+| F41 | [Marketplaces: sources, combined catalog and trusted installs](F41-marketplaces.md) | instance (default extensions marketplace, `EXTENSIONS_PATH`, `OH_REGISTERED_MARKETPLACES`, `OH_PUBLIC_CATALOG_ENABLED`) and personal marketplaces: add, unreachable sources, validation, trust and auto-load, the combined catalog (kinds, `runs_code`, install state, errors), installs of skills, plugins, Apps and MCP servers behind trust, refresh, remove, unreadable settings, restart, auto-load in profile launches, `MarketplacesClient` | `GET`/`POST /api/marketplaces`, `PATCH`/`DELETE /api/marketplaces/{name}`, `POST .../{name}/refresh`, `POST .../{name}/install`, `GET /api/marketplaces/catalog` | git; recipes: node | 17 |
 
 ## Not mapped
 
