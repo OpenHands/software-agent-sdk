@@ -115,6 +115,7 @@ from openhands.sdk.observability.trajectory_capture import (
     Run,
     ShadowCapture,
     bind_tool_error,
+    capture_operation,
     capture_run,
 )
 from openhands.sdk.observability.utils import extract_action_name
@@ -538,24 +539,11 @@ class LocalConversation(BaseConversation):
                 self._state.ambient_plugin_skills = []
                 self._state.ambient_plugin_mcp_servers = []
         self.agent = agent
-        self._trajectory = _delegated_trajectory or (
-            ShadowCapture.from_environment(
-                str(desired_id),
-                self._state.persistence_dir,
-                resume=self._state._restored,
-            )
-            if not isinstance(agent, ACPAgent)
-            else None
+        self._trajectory = _delegated_trajectory or ShadowCapture.from_environment(
+            str(desired_id),
+            self._state.persistence_dir,
+            resume=self._state._restored,
         )
-        if _delegated_trajectory is not None and isinstance(agent, ACPAgent):
-            _delegated_trajectory.append(
-                "capture_gap",
-                {
-                    "gap_id": uuid.uuid4().hex,
-                    "kind": "child_operation",
-                    "error_type": "unsupported_acp_agent",
-                },
-            )
 
         # Default callback: persist every event to state
         def _default_callback(e):
@@ -566,6 +554,7 @@ class LocalConversation(BaseConversation):
             # swapped in downstream of _tree_stamping) and advances HEAD.
             if self._trajectory is not None:
                 stamped = self._state._stamp_parent_id(e)
+                self._trajectory.witness_event(stamped)
                 self._state.append_event(stamped)
                 action_id = (
                     stamped.action_id
@@ -1161,6 +1150,8 @@ class LocalConversation(BaseConversation):
 
             for event in source_events:
                 copied = _copy_event_for_fork(event, self._state.events)
+                if fork_conv._trajectory is not None:
+                    fork_conv._trajectory.witness_event(copied)
                 fork_conv._state.events.append(copied)
                 if fork_conv._trajectory is not None:
                     action_id = (
@@ -1662,6 +1653,7 @@ class LocalConversation(BaseConversation):
                 persistence_dir=hook_persistence_dir,
                 visualizer=self._visualizer,
                 conversation_stats=self._state.stats,
+                trajectory=self._trajectory,
             )
             self._on_event = self._tree_stamping(self._rules_injecting(raw_on_event))
             self._hook_processor.set_conversation_state(self._state)
@@ -1756,6 +1748,7 @@ class LocalConversation(BaseConversation):
             persistence_dir=hook_persistence_dir,
             visualizer=self._visualizer,
             conversation_stats=self._state.stats,
+            trajectory=self._trajectory,
         )
         self._on_event = self._tree_stamping(self._rules_injecting(raw_on_event))
         self._hook_processor.set_conversation_state(self._state)
@@ -3828,7 +3821,16 @@ class LocalConversation(BaseConversation):
         self._ensure_agent_ready()
 
         # Try agent-specific override first (e.g. ACPAgent uses fork_session)
-        agent_response = self.agent.ask_agent(question)
+        if isinstance(self.agent, ACPAgent):
+            with capture_operation(
+                "ask_agent",
+                "Answer a follow-up question using the conversation history",
+                capture=self._trajectory,
+                expected_provider=False,
+            ):
+                agent_response = self.agent.ask_agent(question)
+        else:
+            agent_response = self.agent.ask_agent(question)
         if agent_response is not None:
             return agent_response
 
@@ -3868,13 +3870,18 @@ class LocalConversation(BaseConversation):
             self.llm_registry.add(question_llm)
 
         # Tool schemas are part of the cached prefix even for a text-only question.
-        response = question_llm.generate(
-            messages=messages,
-            tools=list(self.agent.tools_map.values()),
-            add_security_risk_prediction=True,
-            store=False,
-            call_context=self._llm_call_context,
-        )
+        with capture_operation(
+            "ask_agent",
+            "Answer a follow-up question using the conversation history",
+            capture=self._trajectory,
+        ):
+            response = question_llm.generate(
+                messages=messages,
+                tools=list(self.agent.tools_map.values()),
+                add_security_risk_prediction=True,
+                store=False,
+                call_context=self._llm_call_context,
+            )
         # The call recorded its usage inside ``state.stats``; nothing else
         # changes here that would save it.
         self._state.save_soon()
@@ -3919,6 +3926,7 @@ class LocalConversation(BaseConversation):
             llm=effective_llm,
             max_length=max_length,
             call_context=self._llm_call_context,
+            trajectory=self._trajectory,
         )
 
     def condense(self) -> None:
@@ -3966,7 +3974,8 @@ class LocalConversation(BaseConversation):
         # Call the condenser directly: an agent step would first run any actions
         # still awaiting confirmation.
         with self._state:
-            self._on_event(CondensationRequest())
+            request = CondensationRequest()
+            self._on_event(request)
             view = self._state.view
             # Only condense history before the actions awaiting confirmation, cut at
             # a safe boundary, so their eventual results still follow their calls.
@@ -3987,9 +3996,20 @@ class LocalConversation(BaseConversation):
             # Match Agent._step: resolve the routed context window before the
             # condenser picks a token target.
             self.agent.llm.resolve_runtime_metadata()
-            condensation = self.agent.condenser.condense(view, agent_llm=self.agent.llm)
-            if isinstance(condensation, Condensation):
-                self._on_event(condensation)
+            with capture_operation(
+                "manual_condensation",
+                "Condense the conversation history at the user's request",
+                capture=self._trajectory,
+                event_id=request.id,
+                expected_provider=False,
+            ) as operation:
+                condensation = self.agent.condenser.condense(
+                    view, agent_llm=self.agent.llm
+                )
+                if isinstance(condensation, Condensation):
+                    self._on_event(condensation)
+                    if operation is not None:
+                        operation.result_event_id = condensation.id
 
         logger.info("Condensation request processed")
 
@@ -4073,7 +4093,14 @@ class LocalConversation(BaseConversation):
             # Execute the tool with the original action
             try:
                 logger.info(f"Rerunning action {action_count}: {tool_name}")
-                observation = tool(event.action, self)
+                with capture_operation(
+                    "rerun_tool_action",
+                    "Replay a tool action from the conversation history",
+                    capture=self._trajectory,
+                    action_id=event.id,
+                    expected_provider=False,
+                ):
+                    observation = tool(event.action, self)
 
                 # Log the action and observation incrementally
                 if rerun_log is not None:
@@ -4141,7 +4168,13 @@ class LocalConversation(BaseConversation):
         # Execute the tool
         if not tool.executor:
             raise NotImplementedError(f"Tool '{tool_name}' has no executor")
-        return tool(action, self)
+        with capture_operation(
+            "direct_tool_execution",
+            f"Execute the {tool_name} tool on request",
+            capture=self._trajectory,
+            expected_provider=False,
+        ):
+            return tool(action, self)
 
     def __del__(self) -> None:
         """Ensure cleanup happens when conversation is destroyed."""

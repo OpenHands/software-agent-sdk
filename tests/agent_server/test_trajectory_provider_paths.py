@@ -1,0 +1,292 @@
+import json
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Thread
+from unittest.mock import Mock
+from uuid import uuid4
+
+import httpx
+import pytest
+from litellm import ModelResponse
+
+from openhands.agent_server.persistence.trajectory_archive import (
+    DirectoryStore,
+    coverage,
+    read_seal,
+    read_segments,
+    seal_journal,
+)
+from openhands.sdk import LLM, Agent, LocalConversation
+from openhands.sdk.agent.acp_agent import ACPAgent
+from openhands.sdk.critic import APIBasedCritic
+from openhands.sdk.llm import Message, TextContent
+from openhands.sdk.observability.trajectory_capture import ShadowCapture, capture_run
+from openhands.sdk.observability.trajectory_journal import Journal
+
+
+def _read_archive(journal, tmp_path):
+    store = DirectoryStore(tmp_path / "archive")
+    return list(read_segments(store, read_seal(store, seal_journal(journal, store))))
+
+
+def _enroll(monkeypatch, tmp_path):
+    conversation_id = uuid4()
+    root = tmp_path / "spool"
+    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_SPOOL", str(root))
+    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_IDS", str(conversation_id))
+    return conversation_id, root
+
+
+def test_critic_records_exact_json_and_separate_http_attempts(tmp_path, monkeypatch):
+    conversation_id, root = _enroll(monkeypatch, tmp_path)
+    critic = APIBasedCritic(
+        api_key="critic-transport-credential", mode="finish_and_message"
+    )
+    critic._template_renderer = Mock()
+    critic._template_renderer.apply_chat_template.return_value = "rendered prompt"
+    reply = {
+        "id": "classification",
+        "model": "actual-critic",
+        "data": [{"probs": [0.8] * len(critic.all_labels)}],
+        "usage": {"prompt_tokens": 9},
+    }
+    requests = []
+
+    def classify(request):
+        assert request.url.path.endswith("/classify")
+        assert request.headers["Authorization"] == "Bearer critic-transport-credential"
+        requests.append(json.loads(request.content))
+        if len(requests) == 1:
+            return httpx.Response(500, text="critic-transport-credential")
+        return httpx.Response(200, json=reply)
+
+    def completion(**kwargs):
+        return ModelResponse(
+            id="chat_1",
+            model="gpt-4o",
+            choices=[{"index": 0, "message": {"role": "assistant", "content": "done"}}],
+        )
+
+    monkeypatch.setattr("openhands.sdk.llm.llm.litellm_completion", completion)
+    with httpx.Client(transport=httpx.MockTransport(classify)) as client:
+        critic._client = client
+        conversation = LocalConversation(
+            Agent(llm=LLM(model="openai/gpt-4o", api_key="local"), critic=critic),
+            workspace=str(tmp_path),
+            conversation_id=conversation_id,
+            visualizer=None,
+        )
+        try:
+            conversation.send_message("Please check the result")
+            conversation.run()
+        finally:
+            conversation.close()
+
+    records = _read_archive(Journal(root, str(conversation_id)), tmp_path)
+    (operation,) = (
+        row.record.data
+        for row in records
+        if row.record.kind == "operation_start"
+        and row.record.data["operation"] == "critic"
+    )
+    starts = [
+        row
+        for row in records
+        if row.record.kind == "attempt_start" and row.record.data["adapter"] == "critic"
+    ]
+    assert [row.model_input() for row in starts] == requests
+    assert len(starts) == 2
+    assert {row.record.data["operation_id"] for row in starts} == {
+        operation["operation_id"]
+    }
+    attempts = [row.record.data["attempt_id"] for row in starts]
+    assert [
+        row.record.data["http_status"]
+        for row in records
+        if row.record.kind == "attempt_transport"
+        and row.record.data["attempt_id"] in attempts
+    ] == [500, 200]
+    assert [
+        row.record.data["status"]
+        for row in records
+        if row.record.kind == "attempt_end"
+        and row.record.data["attempt_id"] in attempts
+    ] == ["failed", "completed"]
+    (response,) = (
+        row.payloads[0]
+        for row in records
+        if row.record.kind == "attempt_response"
+        and row.record.data["attempt_id"] in attempts
+    )
+    assert response == reply
+    (usage,) = (
+        row.record.data
+        for row in records
+        if row.record.kind == "attempt_usage"
+        and row.record.data["attempt_id"] in attempts
+    )
+    assert usage["tokens"] == {"prompt_tokens": 9}
+    assert usage["served_model"] == "actual-critic"
+    assert usage["cost_usd"] is usage["cost_source"] is None
+    assert "critic-transport-credential" not in str(records)
+
+
+@pytest.fixture
+def responses_provider():
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append((self.path, request))
+            response = {
+                "id": "resp_probe",
+                "object": "response",
+                "created_at": 1,
+                "model": request["model"],
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "message",
+                        "id": "msg_probe",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [
+                            {"type": "output_text", "text": "OK", "annotations": []}
+                        ],
+                    }
+                ],
+            }
+            if request.get("stream"):
+                event = {
+                    "type": "response.completed",
+                    "response": response,
+                    "sequence_number": 1,
+                }
+                body = f"data: {json.dumps(event)}\n\n".encode()
+                content_type = "text/event-stream"
+            else:
+                body = json.dumps(response).encode()
+                content_type = "application/json"
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}/v1", requests
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    ("model", "request_stream", "wire_stream"),
+    [
+        ("gpt-4o", True, True),
+        ("gpt-4o", False, False),
+        ("trajectory-unknown-model", True, False),
+    ],
+)
+async def test_responses_witnesses_delivery_separate_from_request_stream(
+    responses_provider, tmp_path, model, request_stream, wire_stream, use_async
+):
+    url, requests = responses_provider
+    llm = LLM(
+        model=f"openai/{model}",
+        base_url=url,
+        api_key="local",
+        stream=request_stream,
+        num_retries=0,
+        max_output_tokens=16,
+    )
+    messages = [
+        Message(role="system", content=[TextContent(text="Reply briefly")]),
+        Message(role="user", content=[TextContent(text="Say OK")]),
+    ]
+    journal = Journal(tmp_path / "spool", "conversation")
+    witness = Journal(tmp_path / "witness", "conversation")
+    with capture_run(ShadowCapture(journal, witness), lambda: None, lambda: "finished"):
+        if use_async:
+            await llm.aresponses(messages, on_token=lambda _: None)
+        else:
+            llm.responses(messages, on_token=lambda _: None)
+
+    ((path, wire_request),) = requests
+    assert path == "/v1/responses"
+    assert bool(wire_request.get("stream")) is wire_stream
+    records = _read_archive(journal, tmp_path)
+    (start,) = (row for row in records if row.record.kind == "attempt_start")
+    (delivery,) = (
+        row.record.data for row in records if row.record.kind == "attempt_transport"
+    )
+    attempt_id = start.record.data["attempt_id"]
+    assert bool(start.model_input().get("stream")) is request_stream
+    assert delivery == {
+        "attempt_id": attempt_id,
+        "boundary": "litellm_return",
+        "delivery_mode": "streaming" if request_stream else "non_streaming",
+        "wire_mode": "streaming" if wire_stream else "non_streaming",
+    }
+    assert (
+        any(row.record.kind == "stream_fragment" for row in records) is request_stream
+    )
+    with witness.read() as (_, items):
+        assert any(
+            record.data.get("key") == f"attempt_transport:{attempt_id}"
+            for record, _ in items
+        )
+
+
+@pytest.mark.asyncio
+async def test_enrolled_acp_turn_and_ask_expose_opaque_provider_gap(
+    tmp_path, monkeypatch
+):
+    conversation_id, root = _enroll(monkeypatch, tmp_path)
+    fake_server = (
+        Path(__file__).parents[1] / "sdk" / "agent" / "fake_acp_models_server.py"
+    )
+    monkeypatch.setattr("openhands.sdk.agent.acp_agent._USAGE_UPDATE_TIMEOUT", 0)
+    conversation = LocalConversation(
+        ACPAgent(acp_command=[sys.executable, str(fake_server)]),
+        workspace=str(tmp_path),
+        conversation_id=conversation_id,
+        visualizer=None,
+    )
+    try:
+        conversation.send_message("Use the remote agent")
+        await conversation.arun()
+        assert conversation.ask_agent("Check the remote session") == "OK"
+    finally:
+        conversation.close()
+
+    records = _read_archive(Journal(root, str(conversation_id)), tmp_path)
+    starts = {
+        row.record.data["operation_id"]: row.record.data["purpose"]
+        for row in records
+        if row.record.kind == "operation_start"
+        and row.record.data["operation"] == "acp_prompt"
+    }
+    gaps = [
+        row.record.data
+        for row in records
+        if row.record.kind == "capture_gap"
+        and row.record.data["kind"] == "acp_internal_model_calls"
+    ]
+    assert [starts[gap["operation_id"]] for gap in gaps] == ["agent_step", "ask_agent"]
+    assert not any(row.record.kind == "attempt_start" for row in records)
+    assert coverage(iter(records)).observed_gaps == [
+        "acp_internal_model_calls:UnobservableProvider",
+        "acp_internal_model_calls:UnobservableProvider",
+    ]

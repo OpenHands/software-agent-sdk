@@ -46,6 +46,7 @@ from openhands.sdk.llm._response_stream import (
     ResponseStreamEvent,
     async_response_events,
     completed_response as get_completed_response,
+    record_responses_delivery,
     response_events,
 )
 from openhands.sdk.llm._tokenizer import (
@@ -80,6 +81,7 @@ from openhands.sdk.observability.trajectory_capture import (
     transport_fragment,
     transport_request,
     transport_response,
+    witness_transport_attempt,
 )
 from openhands.sdk.settings.metadata import SettingProminence, field_meta
 from openhands.sdk.utils.deprecation import warn_deprecated
@@ -2330,9 +2332,11 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 usage_scope=self.usage_id,
                 requested_model=self.model,
             )
+            witness_transport_attempt()
             ret = litellm_responses(**litellm_kwargs)
 
             if isinstance(ret, ResponsesAPIResponse):
+                record_responses_delivery(ret)
                 transport_response(ret)
                 if user_enable_streaming:
                     logger.warning(
@@ -2362,6 +2366,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 completed_response = get_completed_response(ret)
                 if not isinstance(ret, Iterable):
                     raise TypeError(f"Expected a response stream, got {type(ret)}")
+                record_responses_delivery(ret)
                 for event in response_events(self._capture_fragments(ret)):
                     if isinstance(event, ResponseCompletedEvent):
                         completed_response = event
@@ -2516,9 +2521,11 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 usage_scope=self.usage_id,
                 requested_model=self.model,
             )
+            witness_transport_attempt()
             ret = await litellm_aresponses(**litellm_kwargs)
 
             if isinstance(ret, ResponsesAPIResponse):
+                record_responses_delivery(ret)
                 transport_response(ret)
                 if user_enable_streaming:
                     logger.warning(
@@ -2548,6 +2555,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 collected_output_items: list[object] = []
                 completed_response = get_completed_response(ret)
                 if isinstance(ret, AsyncIterable):
+                    record_responses_delivery(ret)
                     async for event in async_response_events(
                         self._acapture_fragments(self._aiter_with_idle_timeout(ret))
                     ):
@@ -2563,6 +2571,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 else:
                     if not isinstance(ret, Iterable):
                         raise TypeError(f"Expected a response stream, got {type(ret)}")
+                    record_responses_delivery(ret)
                     events = await asyncio.to_thread(
                         list, response_events(self._capture_fragments(ret))
                     )
@@ -2835,6 +2844,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 usage_scope=self.usage_id,
                 requested_model=self.model,
             )
+            witness_transport_attempt()
             ret = litellm_completion(**observe_chat_usage(transport_kwargs))
             if enable_streaming and on_token is not None:
                 chunks: list[ModelResponseStream] = []
@@ -2881,6 +2891,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                     usage_scope=self.usage_id,
                     requested_model=self.model,
                 )
+                witness_transport_attempt()
                 ret = await litellm_acompletion(**observe_chat_usage(transport_kwargs))
 
                 if enable_streaming and on_token is not None:

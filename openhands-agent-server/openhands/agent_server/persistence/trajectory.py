@@ -1,8 +1,9 @@
 import argparse
 import json
+import sqlite3
 from pathlib import Path
 
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 from openhands.agent_server.persistence.trajectory_archive import (
     DirectoryStore,
@@ -75,14 +76,28 @@ def main() -> None:
     migrate.add_argument("candidates", type=Path)
     migrate.add_argument("--ingress-receipts", type=Path)
     args = parser.parse_args()
+    try:
+        _run(args, parser)
+    except ValidationError as exc:
+        parser.error(f"Invalid {exc.title} input")
+    except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, IndexError) as exc:
+        parser.error(str(exc))
 
+
+def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     if args.command == "select":
         admission = Admission.model_validate_json(args.admission.read_bytes())
         sources = TypeAdapter(list[CandidateSource]).validate_json(
             args.candidates.read_bytes()
         )
         candidates = [
-            verify_candidate(_store(source.store), source, admission.conversation_id)
+            verify_candidate(
+                _store(source.store),
+                source,
+                admission.conversation_id,
+                collect_provider_requests=admission.expected_provider_requests
+                is not None,
+            )
             for source in sources
         ]
         ingress = (
@@ -178,6 +193,8 @@ def main() -> None:
             store, ref, admission_bytes, legacy, ingress_receipt_bytes=ingress_bytes
         )
         print(json.dumps(report, sort_keys=True))
+        if not report["shadow_eligible"]:
+            raise SystemExit(1)
         return
 
     snapshot = read_seal(store, ref)

@@ -326,6 +326,9 @@ def _inventory(db: sqlite3.Connection) -> tuple[str, int]:
 
 
 def model_input(data: dict[str, Any], payloads: tuple[Any, ...]) -> dict[str, Any]:
+    if data["adapter"] == "critic":
+        (input_value,) = payloads
+        return {**data["parameters"], "input": input_value}
     tools, *inputs = payloads
     count = data["input_count"]
     if count is not None and len(inputs) != count:
@@ -365,7 +368,7 @@ def boundary_evidence(
         case "attempt_response":
             key = data["attempt_id"]
             values = payloads[0]
-        case "attempt_end" | "stream_limit":
+        case "attempt_end" | "attempt_transport" | "stream_limit":
             key = data["attempt_id"]
         case "attempt_usage":
             key = f"{data['attempt_id']}:{data['scope']}"

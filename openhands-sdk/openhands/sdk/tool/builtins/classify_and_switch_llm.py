@@ -23,6 +23,7 @@ from openhands.sdk.llm import LLM, Message, TextContent
 from openhands.sdk.llm.auth.openai import create_subscription_llm_from_config
 from openhands.sdk.llm.meta_profile_store import MetaProfile, MetaProfileStore
 from openhands.sdk.logger import get_logger
+from openhands.sdk.observability.trajectory_capture import capture_operation
 from openhands.sdk.tool.registry import register_tool
 from openhands.sdk.tool.tool import (
     Action,
@@ -484,10 +485,14 @@ class ClassifyAndSwitchLLMExecutor(ToolExecutor):
             else build_classifier_messages(meta, transcript)
         )
         try:
-            response = classifier_llm.completion(
-                messages,
-                call_context=conversation.get_llm_call_context(),
-            )
+            with capture_operation(
+                "model_classifier",
+                "Classify the conversation to choose its next model",
+            ):
+                response = classifier_llm.completion(
+                    messages,
+                    call_context=conversation.get_llm_call_context(),
+                )
         except Exception as exc:
             return ClassifyAndSwitchLLMObservation.from_text(
                 text=f"Classifier call failed: {type(exc).__name__}: {exc}",
