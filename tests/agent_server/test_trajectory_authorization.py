@@ -80,6 +80,52 @@ def enrolled_archive(tmp_path):
     return store, seal_journal(journal, store), admission, receipts, capture, witness
 
 
+def test_provider_inventory_finds_a_call_missing_from_both_spools(enrolled_archive):
+    store, ref, admission, receipts, _, _ = enrolled_archive
+    expected = digest(encode(["mock", "input", "generate a title", None]))
+    for requests in ([], [expected]):
+        manifest = admission.model_copy(update={"expected_provider_requests": requests})
+        report = compare_verified_archive(
+            store,
+            ref,
+            manifest.model_dump_json().encode(),
+            ingress_receipt_bytes=json.dumps(receipts).encode(),
+        )
+        assert report["provider_requests_verified"] is (not requests)
+        if requests:
+            assert "provider_request_count:0/1" in report["shadow_gaps"]
+            assert report["shadow_eligible"] is False
+            assert report["delivery_authorization"] is None
+
+
+def test_provider_inventory_preserves_retries_inputs_and_tools(tmp_path):
+    journal = Journal(tmp_path / "shadow", "conversation")
+    messages = [{"role": "user", "content": "hello"}]
+    tools = [{"type": "function", "function": {"name": "lookup"}}]
+    for idx, available in enumerate((tools, tools, None), 1):
+        journal.append(
+            "attempt_start",
+            {
+                "request_id": "request",
+                "attempt_id": str(idx),
+                "attempt": idx,
+                "input_key": "messages",
+                "input_count": 1,
+                "input_value": None,
+                "parameters": {"model": "mock"},
+                "adapter": "chat",
+            },
+            run_id="run",
+            payloads=(available, *messages),
+        )
+    store = DirectoryStore(tmp_path / "store")
+    seal = read_seal(store, seal_journal(journal, store))
+    actual = coverage(read_segments(store, seal), collect_provider_requests=True)
+    with_tools = digest(encode(["mock", "messages", messages, tools]))
+    without_tools = digest(encode(["mock", "messages", messages, None]))
+    assert actual.provider_requests == [with_tools, with_tools, without_tools]
+
+
 def test_comparison_binds_accepted_ingress_and_decoded_archive(
     tmp_path, monkeypatch, capsys, enrolled_archive
 ):
