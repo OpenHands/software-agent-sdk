@@ -957,29 +957,38 @@ def test_preloaded_custom_tool_resolves_in_live_server(
 def test_slow_auto_title_does_not_block_creation_or_websocket(tmp_path, monkeypatch):
     title_started = threading.Event()
     release_title = threading.Event()
+    run_completed = threading.Event()
     serve = Server.serve
 
     async def serve_with_one_default_worker(server, sockets=None):
         asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(1))
         await serve(server, sockets)
 
-    def complete_title(**kwargs):
-        title_started.set()
-        assert release_title.wait(10)
+    def completion(model: str, content: str) -> ModelResponse:
         return ModelResponse(
-            id="title-response",
-            model=kwargs["model"],
+            id="test-response",
+            model=model,
             choices=[
                 Choices(
                     index=0,
                     finish_reason="stop",
-                    message=LiteLLMMessage(role="assistant", content="Generated title"),
+                    message=LiteLLMMessage(role="assistant", content=content),
                 )
             ],
         )
 
+    def complete_title(**kwargs):
+        title_started.set()
+        assert release_title.wait(10)
+        return completion(kwargs["model"], "Generated title")
+
+    async def complete_run(**kwargs):
+        run_completed.set()
+        return completion(kwargs["model"], "Agent response")
+
     monkeypatch.setattr(Server, "serve", serve_with_one_default_worker)
     monkeypatch.setattr("openhands.sdk.llm.llm.litellm_completion", complete_title)
+    monkeypatch.setattr("openhands.sdk.llm.llm.litellm_acompletion", complete_run)
     agent = Agent(llm=LLM(model="gpt-4o-mini", api_key=SecretStr("test")), tools=[])
     with (
         live_server_env(tmp_path, monkeypatch) as env,
@@ -1002,10 +1011,17 @@ def test_slow_auto_title_does_not_block_creation_or_websocket(tmp_path, monkeypa
 
             second = client.post("/api/conversations", json=request)
             assert second.status_code == 201, second.text
+            second_id = second.json()["id"]
             ws_host = env["host"].replace("http://", "ws://")
-            with connect(f"{ws_host}/sockets/events/{second.json()['id']}") as socket:
+            with connect(f"{ws_host}/sockets/events/{second_id}") as socket:
                 event = json.loads(socket.recv(timeout=3))
                 assert event["kind"] == "ConversationStateUpdateEvent"
+                client.post(
+                    f"/api/conversations/{second_id}/events",
+                    json={**message, "run": False},
+                ).raise_for_status()
+                client.post(f"/api/conversations/{second_id}/run").raise_for_status()
+                assert run_completed.wait(3)
         finally:
             release_title.set()
 
