@@ -475,11 +475,12 @@ async def test_parallel_error_and_success_keep_their_native_actions(
         assert sorted(calls) == ["wait", "write"]
         assert isinstance(llm, RecordingLLM)
         replies = [message for message in llm.inputs[-1] if message.role == "tool"]
-        assert [reply.tool_call_id for reply in replies] == ["shared", "shared"]
-        assert sum("fixture error" in reply.model_dump_json() for reply in replies) == 1
-        assert (
-            sum("fixture success" in reply.model_dump_json() for reply in replies) == 1
-        )
+        for operation, reply in zip(("write", "wait"), replies, strict=True):
+            assert reply.tool_call_id == "shared"
+            text = (
+                "fixture error" if operation == failed_operation else "fixture success"
+            )
+            assert text in reply.model_dump_json()
 
     with closing(open_conversation(conversation_id)) as reopened:
         events = list(reopened.state.events)

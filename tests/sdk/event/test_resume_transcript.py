@@ -22,6 +22,20 @@ from openhands.sdk.tool.builtins.finish import FinishAction
 from openhands.sdk.tool.schema import Action
 
 
+class CustomActionWithMessage(Action):
+    message: str = "custom summary here"
+
+
+class PropertyMessageAction(Action):
+    @property
+    def message(self) -> str:
+        return "property summary here"
+
+
+class CustomActionWithoutMessage(Action):
+    data: str = "custom"
+
+
 def _user(text: str) -> MessageEvent:
     return MessageEvent(
         source="user",
@@ -793,9 +807,6 @@ def test_action_event_message_property_and_custom_action_transcript() -> None:
     assert transcript is not None
     assert "[AGENT]: Task finished successfully." in transcript
 
-    class CustomActionWithMessage(Action):
-        message: str = "custom summary here"
-
     custom_msg_event = ActionEvent(
         source="agent",
         thought=[TextContent(text="calling custom with message")],
@@ -817,11 +828,6 @@ def test_action_event_message_property_and_custom_action_transcript() -> None:
     assert custom_transcript is not None
     assert "[AGENT]: custom summary here" in custom_transcript
 
-    class PropertyMessageAction(Action):
-        @property
-        def message(self) -> str:
-            return "property summary here"
-
     property_event = ActionEvent(
         source="agent",
         thought=[TextContent(text="calling property message")],
@@ -840,9 +846,6 @@ def test_action_event_message_property_and_custom_action_transcript() -> None:
     property_transcript = render_resume_transcript([property_event])
     assert property_transcript is not None
     assert "[AGENT]: property summary here" in property_transcript
-
-    class CustomActionWithoutMessage(Action):
-        data: str = "custom"
 
     custom_event = ActionEvent(
         source="agent",
