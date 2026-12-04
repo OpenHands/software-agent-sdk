@@ -24,7 +24,7 @@ from openhands.agent_server.persistence.trajectory_validation import (
     select,
     verify_candidate,
 )
-from openhands.sdk.event import MessageEvent
+from openhands.sdk.event import Condensation, MessageEvent
 from openhands.sdk.llm import LLM, Message, TextContent
 from openhands.sdk.observability.trajectory_capture import (
     ShadowCapture,
@@ -206,6 +206,96 @@ def test_comparison_rejects_reordered_native_events(tmp_path, enrolled_archive):
     assert not any(report["stores"]["shadow"].values())
     assert report["shadow_gaps"] == ["native_event_inventory_mismatch"]
     assert report["delivery_authorization"] is None
+
+
+@pytest.mark.parametrize("premature_end", ["summary", "manual"])
+def test_coverage_rejects_premature_operation_end(tmp_path, premature_end):
+    journal = Journal(tmp_path / "spool", "conversation")
+    capture = ShadowCapture(journal)
+    with capture_run(capture, lambda: None, lambda: "finished"):
+        capture.append(
+            "operation_start",
+            {
+                "operation_id": "manual",
+                "operation": "manual_condensation",
+                "expected_provider": False,
+            },
+        )
+        capture.append(
+            "operation_start",
+            {
+                "operation_id": "summary",
+                "operation": "condensation_summary",
+                "expected_provider": True,
+                "parent_operation_id": "manual",
+            },
+        )
+        capture.append(
+            "attempt_start",
+            {
+                "attempt_id": "attempt",
+                "request_id": "request",
+                "operation_id": "summary",
+                "adapter": "chat",
+                "parameters": {},
+                "input_key": "messages",
+                "input_count": 0,
+            },
+            payloads=(None,),
+        )
+        capture.append(
+            "attempt_response",
+            {"attempt_id": "attempt", "readable_reasoning": "unavailable"},
+            payloads=({"id": "provider"},),
+        )
+        capture.append("attempt_end", {"attempt_id": "attempt", "status": "completed"})
+        capture.append(
+            "request_end",
+            {
+                "request_id": "request",
+                "operation_id": "summary",
+                "status": "completed",
+                "selected_attempt": "attempt",
+            },
+        )
+        event = Condensation(id="result", llm_response_id="provider")
+        capture.append(
+            "operation_end",
+            {
+                "operation_id": "summary",
+                "status": "completed",
+                "result_event_id": event.id,
+            },
+        )
+        capture.append_event(event, action_id=None)
+        capture.append(
+            "operation_end", {"operation_id": "manual", "status": "completed"}
+        )
+    store = DirectoryStore(tmp_path / "archive")
+    ref = seal_journal(journal, store)
+    items = list(read_segments(store, read_seal(store, ref)))
+    assert not coverage(iter(items)).observed_gaps
+    index = next(
+        index
+        for index, item in enumerate(items)
+        if item.record.kind == "operation_end"
+        and item.record.data["operation_id"] == premature_end
+    )
+    moved = items.pop(index)
+    response_index = next(
+        index
+        for index, item in enumerate(items)
+        if item.record.kind == "attempt_response"
+    )
+    items.insert(response_index, moved)
+    store, ref = _rewrite_archive(tmp_path, items, "conversation")
+    report = coverage(read_segments(store, read_seal(store, ref)))
+    assert f"operation_closed_with_pending_work:{premature_end}" in report.observed_gaps
+    if premature_end == "summary":
+        assert "attempt_outside_operation:attempt" in report.observed_gaps
+        assert "request_outside_operation:request" in report.observed_gaps
+    else:
+        assert "operation_outside_parent:summary" in report.observed_gaps
 
 
 @pytest.mark.parametrize("mutation", ["remove_capture", "reorder_requests"])
