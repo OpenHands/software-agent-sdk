@@ -12,6 +12,9 @@ from typing import Annotated, Any, Literal, Protocol
 from filelock import FileLock
 from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, PositiveInt
 
+from openhands.agent_server.persistence.trajectory_provider_census import (
+    provider_request_fingerprint,
+)
 from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.observability.trajectory_journal import (
     SCHEMA_VERSION,
@@ -830,14 +833,11 @@ class _ModelCoverage:
         if intervals is None:
             return
         record, request = item.record, item.model_input()
-        key = record.data["input_key"]
-        fields = [request.get("model"), key, request[key], request.get("tools")]
-        if (
-            record.data["adapter"] == "responses"
-            and (instructions := request.get("instructions")) is not None
-        ):
-            fields.append({"instructions": instructions})
-        signature = digest(encode(fields))
+        signature = provider_request_fingerprint(
+            request,
+            record.data["input_key"],
+            responses=record.data["adapter"] == "responses",
+        )
         interval = ProviderInterval(signature, record.sequence)
         intervals.append(interval)
         self.provider_intervals.setdefault(record.data["attempt_id"], interval)
