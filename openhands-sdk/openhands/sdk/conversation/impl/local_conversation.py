@@ -4,6 +4,7 @@ import contextlib
 import copy
 import json
 import threading
+import time
 import uuid
 from collections.abc import Collection, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
@@ -29,6 +30,11 @@ from openhands.sdk.conversation.state import (
 )
 from openhands.sdk.conversation.stuck_detector import StuckDetector
 from openhands.sdk.conversation.title_utils import generate_conversation_title
+from openhands.sdk.conversation.turn_pickup import (
+    PickupResult,
+    TurnPickup,
+    TurnPickupHook,
+)
 from openhands.sdk.conversation.types import (
     ConversationCallbackType,
     ConversationID,
@@ -69,6 +75,7 @@ from openhands.sdk.event.reaction import (
     find_reaction_target,
     reaction_target_text,
 )
+from openhands.sdk.event.turn_pickup import TurnPickupEvent
 from openhands.sdk.hooks import (
     HookConfig,
     HookEventProcessor,
@@ -323,6 +330,7 @@ class LocalConversation(BaseConversation):
         mcp_startup_budget: float | None = None,
         _parent_llm_call_context: LLMCallContext | None = None,
         _mcp_config_from_parent: bool = False,
+        _allow_tools_before_pickup: bool = False,
         **_: object,
     ):
         """Initialize the conversation.
@@ -608,11 +616,20 @@ class LocalConversation(BaseConversation):
         # Compose the base callback chain (visualizer -> default -> user callbacks)
         base_callback = BaseConversation.compose_callbacks(composed_list)
         self._base_callback = base_callback  # Store for _ensure_plugins_loaded
+        self._allow_tools_before_pickup = (
+            _allow_tools_before_pickup and visualizer is None and file_store is None
+        )
 
         # Defer all hook setup to _ensure_plugins_loaded() for consistency
         # This runs on first run()/send_message() call and handles both
         # explicit hooks and plugin hooks in one place
         self._hook_processor = None
+        self._turn_pickup_hook = TurnPickupHook.from_env()
+        self._turn_pickup: TurnPickup | None = None
+        self._pickup_messages: dict[EventID, int] = {}
+        if self._turn_pickup_hook is not None and not isinstance(agent, ACPAgent):
+            with self._state, contextlib.suppress(Exception):
+                self._recover_pickup_messages()
         self._on_event = self._tree_stamping(self._rules_injecting(base_callback))
         self._on_token = (
             BaseConversation.compose_callbacks(token_callbacks)
@@ -2549,6 +2566,11 @@ class LocalConversation(BaseConversation):
                 sender=sender,
             )
             self._on_event(user_msg_event)
+            if self._turn_pickup_hook is not None and not isinstance(
+                self.agent, ACPAgent
+            ):
+                with contextlib.suppress(Exception):
+                    self._queue_pickup_message(user_msg_event.id)
 
     def react(
         self,
@@ -2674,6 +2696,11 @@ class LocalConversation(BaseConversation):
         made by another thread meanwhile (e.g. ``pause()``) is written to
         ``base_state.json`` at once instead of at the end of the step.
         """
+        with self._released_state_lock():
+            yield
+
+    @contextlib.contextmanager
+    def _released_state_lock(self):
         state = self._state
         lock = state._lock
         if not lock.owned():
@@ -2693,6 +2720,139 @@ class LocalConversation(BaseConversation):
             lock.reacquire(depth)
             state._save_depth = save_depth
             self._step_holds_state_lock = held_flag
+
+    def _queue_pickup_message(self, message_id: EventID) -> None:
+        events = self._state.events
+        if message_id in events and message_id not in self._state.blocked_messages:
+            self._pickup_messages[message_id] = events.get_index(message_id)
+
+    def _recover_pickup_messages(self) -> None:
+        state = self._state
+        if (
+            state.execution_status != ConversationExecutionStatus.IDLE
+            or state.last_user_message_id is None
+        ):
+            return
+        messages: list[EventID] = []
+        consumed: set[EventID] = set()
+        for event in state.walk_back():
+            if isinstance(event, TurnPickupEvent):
+                consumed.update(event.message_ids)
+            if isinstance(event, ActionEvent):
+                break
+            if isinstance(event, MessageEvent):
+                if event.source == "agent":
+                    break
+                if event.source == "user":
+                    messages.append(event.id)
+        if messages and messages[0] == state.last_user_message_id:
+            events = state.events
+            oldest_seq = events.get_seq(events.get_index(messages[-1]))
+            for _, pickup in events._read_pickups(oldest_seq):
+                consumed.update(pickup.message_ids)
+            for message_id in reversed(messages):
+                if message_id not in consumed:
+                    self._queue_pickup_message(message_id)
+
+    def _on_native_pickup(self, prompt_events: Sequence[Event]) -> None:
+        if not self._pickup_messages:
+            return
+        try:
+            events = self._state.events
+            oldest = next(iter(self._pickup_messages.values()))
+            message_ids: list[EventID] = []
+            for event in reversed(prompt_events):
+                if self._pickup_messages.pop(event.id, None) is not None:
+                    message_ids.append(event.id)
+                if event.id in events and events.get_index(event.id) <= oldest:
+                    break
+            if message_ids:
+                self._start_turn_pickup(message_ids[::-1])
+        except Exception:
+            logger.debug("Could not notify hook of native turn pickup", exc_info=True)
+
+    def _on_acp_pickup(self, prompt_message: MessageEvent) -> None:
+        if self._turn_pickup_hook is not None and prompt_message.source == "user":
+            with self._state:
+                with contextlib.suppress(Exception):
+                    if any(
+                        event.id == prompt_message.id
+                        for event in self._state.walk_back(until=prompt_message.id)
+                    ):
+                        self._start_turn_pickup([prompt_message.id])
+
+    def _start_turn_pickup(self, message_ids: list[EventID]) -> None:
+        hook = self._turn_pickup_hook
+        if hook is None or self._cleanup_initiated:
+            return
+        try:
+            pickup_realtime_ns = time.time_ns()
+            events = self._state.events
+            parent_id = message_ids[-1]
+            if parent_id not in events:
+                return
+            previous_pickup = self._turn_pickup
+            if previous_pickup is not None:
+                previous_pickup.retire_gate()
+            pickup_seq = events.get_seq(-1)
+            timestamp = datetime.now().isoformat()
+
+            secret_registry = self._state.secret_registry
+
+            def record(result: PickupResult) -> None:
+                event = TurnPickupEvent(
+                    timestamp=timestamp,
+                    parent_id=parent_id,
+                    message_ids=message_ids,
+                    pickup_realtime_ns=pickup_realtime_ns,
+                    **result,
+                )
+                events.record_turn_pickup(
+                    pickup_seq, secret_registry.mask_secrets_in_model(event)
+                )
+
+            pickup = hook.start(
+                str(self._state.id), message_ids, pickup_realtime_ns, record
+            )
+            if pickup is not None:
+                self._turn_pickup = pickup
+                if self._cleanup_initiated:
+                    self._abandon_turn_pickup("conversation closed")
+        except Exception:
+            logger.debug("Could not start turn pickup hook", exc_info=True)
+
+    def _wait_for_turn_pickup(self, *, skip_wait_on_event_loop: bool = False) -> None:
+        pickup = self._turn_pickup
+        if pickup is None or not pickup.pending:
+            return
+        if not pickup.gated:
+            pickup.release_before_mutation()
+            return
+        if skip_wait_on_event_loop:
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                pass
+            else:
+                pickup.release_before_mutation()
+                return
+        with self._released_state_lock():
+            pickup.wait_before_mutation()
+
+    async def _await_turn_pickup(self) -> None:
+        pickup = self._turn_pickup
+        if pickup is None or not pickup.pending:
+            return
+        if pickup.gated:
+            async with self._released_state_lock_during_io():
+                await pickup.await_before_mutation()
+        else:
+            pickup.release_before_mutation()
+
+    def _abandon_turn_pickup(self, reason: str) -> None:
+        pickup, self._turn_pickup = self._turn_pickup, None
+        if pickup is not None:
+            pickup.abandon(reason)
 
     @observe(name="conversation.run")
     def run(self) -> None:
@@ -2752,6 +2912,7 @@ class LocalConversation(BaseConversation):
                         if find_pending_ask_back(self._state.walk_back()) is not None:
                             break
                         if self._hook_processor is not None:
+                            self._wait_for_turn_pickup()
                             should_stop, feedback = self._hook_processor.run_stop(
                                 reason="agent_finished"
                             )
@@ -2992,6 +3153,7 @@ class LocalConversation(BaseConversation):
                         if find_pending_ask_back(self._state.walk_back()) is not None:
                             break
                         if self._hook_processor is not None:
+                            await self._await_turn_pickup()
                             should_stop, feedback = self._hook_processor.run_stop(
                                 reason="agent_finished"
                             )
@@ -3671,6 +3833,7 @@ class LocalConversation(BaseConversation):
                 logger.debug(f"Could not register accumulated cost: {e}")
 
             logger.debug("Closing conversation and cleaning up tool executors")
+            self._abandon_turn_pickup("conversation closed")
             hook_processor = self._hook_processor
             if hook_processor is not None:
                 hook_processor.run_session_end()
@@ -3904,6 +4067,10 @@ class LocalConversation(BaseConversation):
         re-executes them using their original action parameters. Execution
         stops immediately if any tool call fails.
 
+        Replay already in progress at turn pickup is an external writer.
+        On an asyncio event-loop thread, replay releases a pending capture
+        without waiting.
+
         WARNING: This is an advanced feature intended for specific use cases
         such as reproducing environment state from a saved conversation. Many
         tool operations are NOT idempotent:
@@ -3930,6 +4097,7 @@ class LocalConversation(BaseConversation):
             KeyError: If a tool from the original conversation is not available.
                 This is a configuration error (different from execution failure).
         """
+        self._wait_for_turn_pickup(skip_wait_on_event_loop=True)
         # Ensure agent is initialized (loads plugins and initializes tools)
         self._ensure_agent_ready()
 
@@ -4008,6 +4176,10 @@ class LocalConversation(BaseConversation):
         conversation.run() flow. It handles agent initialization automatically,
         so tools can be executed before the first run() call.
 
+        Tool calls already in progress at turn pickup are external writers.
+        On an asyncio event-loop thread, execution releases a pending capture
+        without waiting.
+
         Note: This method bypasses the agent loop, including confirmation
         policies and security analyzer checks. Callers are responsible for
         applying any safeguards before executing potentially destructive tools.
@@ -4028,6 +4200,7 @@ class LocalConversation(BaseConversation):
             KeyError: If the tool is not found in the agent's tools
             NotImplementedError: If the tool has no executor
         """
+        self._wait_for_turn_pickup(skip_wait_on_event_loop=True)
         # Ensure agent is initialized (loads plugins and initializes tools)
         self._ensure_agent_ready()
 

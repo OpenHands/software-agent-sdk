@@ -82,6 +82,7 @@ from openhands.sdk.observability.laminar import (
     should_enable_observability,
 )
 from openhands.sdk.observability.utils import extract_action_name
+from openhands.sdk.secret import StaticSecret
 from openhands.sdk.tool import (
     Action,
     Observation,
@@ -96,6 +97,9 @@ from openhands.sdk.tool.builtins import (
     FinishAction,
     FinishTool,
     ThinkAction,
+    ThinkExecutor,
+    ThinkObservation,
+    ThinkTool,
 )
 from openhands.sdk.tool.builtins.vision_inspect import VISION_INSPECT_TOOL_NAME
 
@@ -774,6 +778,40 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
     def _mark_conversation_finished(state: ConversationState) -> None:
         state.transition(ConversationExecutionStatus.FINISHED, "agent finished")
 
+    def _can_dispatch_before_turn_pickup(
+        self,
+        conversation: LocalConversation,
+        message: Message,
+        on_event: ConversationCallbackType,
+    ) -> bool:
+        pickup = conversation._turn_pickup
+        if (
+            type(self) is not Agent
+            or not conversation._allow_tools_before_pickup
+            or pickup is None
+            or not pickup.pending
+            or not conversation._step_holds_state_lock
+            or on_event is not conversation._on_event
+            or conversation._hook_processor is not None
+            or self.critic is not None
+            or message.tool_calls is None
+            or len(message.tool_calls) != 1
+            or message.tool_calls[0].name != ThinkTool.name
+        ):
+            return False
+        tool = self.tools_map.get(ThinkTool.name)
+        return (
+            type(tool) is ThinkTool
+            and type(tool.executor) is ThinkExecutor
+            and tool.action_type is ThinkAction
+            and tool.observation_type is ThinkObservation
+            and tool.response_schema is None
+            and all(
+                type(source) is StaticSecret
+                for source in conversation.state.secret_registry.secret_sources.values()
+            )
+        )
+
     def _execute_actions(
         self,
         conversation: LocalConversation,
@@ -805,6 +843,8 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         conversation: LocalConversation,
         action_events: list[ActionEvent],
         on_event: ConversationCallbackType,
+        *,
+        before_pickup: bool = False,
     ) -> None:
         """Async variant of :meth:`_execute_actions`.
 
@@ -813,17 +853,19 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         loop an ``await`` boundary between every tool invocation.
         """
         state = conversation.state
-        # Each tool masks its observation in a worker thread while arun() holds
-        # the state lock. A lookup made there may call a server on this event
-        # loop that registers secrets on the conversation, which needs that lock
-        # (#6642). Resolve lookups first with the lock released, as astep does
-        # for agent messages, so masking under the lock finds them cached.
-        while True:
-            sources = dict(state.secret_registry.secret_sources)
-            async with conversation._released_state_lock_during_io():
-                await asyncio.to_thread(state.secret_registry.resolve_uncached_values)
-            if sources == state.secret_registry.secret_sources:
-                break
+        if before_pickup:
+            # Keep the checked static sources stable until the tool exits.
+            state.secret_registry.resolve_uncached_values()
+        else:
+            # A secret lookup may register secrets back on this conversation (#6642).
+            while True:
+                sources = dict(state.secret_registry.secret_sources)
+                async with conversation._released_state_lock_during_io():
+                    await asyncio.to_thread(
+                        state.secret_registry.resolve_uncached_values
+                    )
+                if sources == state.secret_registry.secret_sources:
+                    break
         batch = await _ActionBatch.aprepare(
             action_events,
             state=state,
@@ -871,6 +913,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                 "Confirmation mode: Executing %d pending action(s)",
                 len(pending_actions),
             )
+            conversation._wait_for_turn_pickup()
             self._execute_actions(conversation, pending_actions, on_event)
             return
 
@@ -902,7 +945,10 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         # Prepare LLM messages from the cached, incrementally-maintained view.
         # See https://github.com/OpenHands/software-agent-sdk/issues/3053.
         _messages_or_condensation = prepare_llm_messages(
-            state.view, condenser=self.condenser, llm=self.llm
+            state.view,
+            condenser=self.condenser,
+            llm=self.llm,
+            on_pickup=conversation._on_native_pickup,
         )
 
         # Process condensation event before agent sampels another action
@@ -1093,6 +1139,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                 "Confirmation mode: Executing %d pending action(s)",
                 len(pending_actions),
             )
+            await conversation._await_turn_pickup()
             await self._aexecute_actions(conversation, pending_actions, on_event)
             return
 
@@ -1120,7 +1167,10 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         # Prepare LLM messages from the cached, incrementally-maintained view.
         # See https://github.com/OpenHands/software-agent-sdk/issues/3053.
         _messages_or_condensation = await aprepare_llm_messages(
-            state.view, condenser=self.condenser, llm=self.llm
+            state.view,
+            condenser=self.condenser,
+            llm=self.llm,
+            on_pickup=conversation._on_native_pickup,
         )
 
         if isinstance(_messages_or_condensation, Condensation):
