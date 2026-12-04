@@ -10,7 +10,7 @@ from openhands.sdk.llm import LLM, Message, TextContent
 from openhands.sdk.llm.call_context import LLMCallContext
 from openhands.sdk.logger import get_logger
 from openhands.sdk.observability.trajectory_capture import (
-    ShadowCapture,
+    OperationOwner,
     capture_operation,
 )
 
@@ -80,7 +80,7 @@ def generate_title_with_llm(
     call_context: LLMCallContext | None = None,
     on_error: Callable[[Exception], None] | None = None,
     prompt: str | None = None,
-    trajectory: ShadowCapture | None = None,
+    trajectory: OperationOwner = "active",
     event_id: str | None = None,
 ) -> str | None:
     """Generate a conversation title using LLM.
@@ -213,7 +213,7 @@ def generate_title_from_message(
     call_context: LLMCallContext | None = None,
     on_error: Callable[[Exception], None] | None = None,
     prompt: str | None = None,
-    trajectory: ShadowCapture | None = None,
+    trajectory: OperationOwner = "active",
     event_id: str | None = None,
 ) -> str:
     """Generate a title from an already-extracted user message."""
@@ -246,7 +246,7 @@ def generate_conversation_title(
     *,
     call_context: LLMCallContext | None = None,
     on_error: Callable[[Exception], None] | None = None,
-    trajectory: ShadowCapture | None = None,
+    trajectory: OperationOwner = "active",
 ) -> str:
     """Generate a title for a conversation based on the first user message.
 

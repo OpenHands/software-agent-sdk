@@ -46,8 +46,7 @@ from openhands.sdk.llm.llm_profile_store import LLMProfileStore
 from openhands.sdk.llm.message import Message, TextContent
 from openhands.sdk.logger import get_logger
 from openhands.sdk.observability.trajectory_capture import (
-    ShadowCapture,
-    active_capture,
+    OperationOwner,
     capture_operation,
 )
 
@@ -316,7 +315,7 @@ class LLMDecisionModel(DecisionModel):
 
     llm: LLM = Field(description="The chat LLM that answers.")
     model: str = Field(default="llm", description="Name used for metrics and spans.")
-    _trajectory: ShadowCapture | None = PrivateAttr(default=None)
+    _trajectory: OperationOwner = PrivateAttr(default="active")
     _reply_event_id: str | None = PrivateAttr(default=None)
 
     def send(self, state: Any, questions: Mapping[str, Question]) -> DecisionReply:
@@ -330,7 +329,7 @@ class LLMDecisionModel(DecisionModel):
         with capture_operation(
             "resolution_judge",
             "Answer decision questions about the outcome of a conversation",
-            capture=self._trajectory or active_capture(),
+            capture=self._trajectory,
             event_id=self._reply_event_id,
         ):
             response = self.llm.completion(messages=messages)

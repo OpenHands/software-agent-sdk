@@ -20,6 +20,11 @@ from openhands.sdk.event import MessageEvent
 from openhands.sdk.event.condenser import Condensation, CondensationRequest
 from openhands.sdk.llm import LLM, Message, TextContent
 from openhands.sdk.llm.meta_profile_store import MetaProfileStore
+from openhands.sdk.observability.trajectory_capture import (
+    ShadowCapture,
+    capture_operation,
+    capture_run,
+)
 from openhands.sdk.observability.trajectory_journal import Journal
 from openhands.sdk.tool.builtins import (
     ClassifyAndSwitchLLMAction,
@@ -69,6 +74,37 @@ def _script_provider(monkeypatch, replies):
 def _records(root, conversation_id):
     with Journal(root, str(conversation_id)).read() as (_, items):
         return [record for record, _ in items]
+
+
+def test_unowned_title_does_not_inherit_the_enrolled_run(
+    tmp_path, monkeypatch, enrolled
+):
+    conversation_id, root = enrolled
+    wire = _script_provider(monkeypatch, iter(["Private title", "Recorded reply"]))
+    capture = ShadowCapture.from_environment(str(conversation_id))
+    assert capture is not None
+    other_conversation_id = uuid4()
+    with closing(
+        LocalConversation(
+            Agent(llm=_llm("agent")),
+            workspace=str(tmp_path),
+            conversation_id=other_conversation_id,
+            visualizer=None,
+        )
+    ) as conversation:
+        conversation.send_message("An unenrolled conversation's message")
+        with capture_run(capture, lambda: None, lambda: "finished"):
+            assert conversation.generate_title() == "Private title"
+            with capture_operation("test_operation", "Capture an inherited call"):
+                _llm("inherited").completion(
+                    messages=[Message(role="user", content=[TextContent(text="Reply")])]
+                )
+
+    assert len(wire) == 2
+    assert not (root / f"{other_conversation_id}.sqlite3").exists()
+    records = _records(root, conversation_id)
+    (attempt,) = [record for record in records if record.kind == "attempt_start"]
+    assert attempt.data["operation"] == "test_operation"
 
 
 @pytest.mark.parametrize("capture", [False, True])

@@ -66,7 +66,9 @@ def run_goal(
                 event_id=conversation._trajectory_head(),
             )
         else:
-            step = controller.on_run_finished(conversation.state.events)
+            step = controller.on_run_finished(
+                conversation.state.events, trajectory=None
+            )
         if isinstance(step, GoalDone):
             return step.outcome
         if isinstance(step, GoalAsked):

@@ -485,12 +485,15 @@ def record_capture_gap(
         )
 
 
+type OperationOwner = ShadowCapture | Literal["active"] | None
+
+
 @contextmanager
 def capture_operation(
     operation: str,
     purpose: str,
     *,
-    capture: ShadowCapture | Literal["active"] | None = "active",
+    capture: OperationOwner = "active",
     expected_provider: bool = True,
     event_id: str | None = None,
     action_id: str | None = None,
@@ -498,8 +501,12 @@ def capture_operation(
 ) -> Iterator[Operation | None]:
     if isinstance(capture, str):
         capture = active_capture()
+        if capture is None:
+            yield None
+            return
     if capture is None or not capture.enabled:
-        yield None
+        with _suspend_capture():
+            yield None
         return
     parent = _OPERATION.get()
     run = _RUN.get()
