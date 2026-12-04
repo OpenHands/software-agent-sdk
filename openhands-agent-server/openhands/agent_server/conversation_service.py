@@ -3037,7 +3037,9 @@ class AutoTitleSubscriber(Subscriber):
             title_llm = await run_store(self._load_title_llm)
             if title_llm is None and conversation is not None:
                 title_llm = conversation.agent.llm
-            title = await self.service._run_title(partial(_generate, title_llm))
+            title = await self.service._run_title(
+                partial(_generate, title_llm), allow_queue=True
+            )
             return title if title is not None else generate_fallback_title(message_text)
 
         self.service.schedule_auto_title(_generate_with_profile)

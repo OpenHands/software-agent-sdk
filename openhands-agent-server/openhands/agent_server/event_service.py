@@ -38,7 +38,11 @@ from openhands.agent_server.models import (
 )
 from openhands.agent_server.pub_sub import PubSub, Subscriber
 from openhands.agent_server.server_details_router import update_last_execution_time
-from openhands.agent_server.title_executor import TitleExecutor, bound_title_llm
+from openhands.agent_server.title_executor import (
+    TITLE_PROVIDER_TIMEOUT_SECONDS,
+    TitleExecutor,
+    bound_title_llm,
+)
 from openhands.agent_server.utils import utc_now
 from openhands.sdk import LLM, AgentBase, Event, Message, TextContent, get_logger
 from openhands.sdk.agent import ACPAgent
@@ -130,7 +134,7 @@ INITIAL_STATE_PUSH_TIMEOUT_SECONDS = 0.5
 # join the agent once they are ready.
 MCP_STARTUP_BUDGET_SECONDS = 1.0
 _TITLE_CLOSE_GRACE_SECONDS = 1.0
-_TITLE_RESULT_WAIT_SECONDS = 12.0
+_TITLE_RESULT_WAIT_SECONDS = TITLE_PROVIDER_TIMEOUT_SECONDS + 2.0
 
 
 logger = get_logger(__name__)
@@ -2707,7 +2711,9 @@ class EventService:
 
         self._auto_title_task = asyncio.create_task(generate_and_save())
 
-    async def _run_title[R](self, generate: Callable[[], R]) -> R | None:
+    async def _run_title[R](
+        self, generate: Callable[[], R], *, allow_queue: bool = False
+    ) -> R | None:
         if self._closing:
             raise ServiceInactive()
         if self._title_executor is None:
@@ -2718,7 +2724,7 @@ class EventService:
                 raise ServiceInactive()
             return generate()
 
-        worker = self._title_executor.try_submit(run)
+        worker = await self._title_executor.try_submit(run, allow_queue=allow_queue)
         if worker is None:
             return None
         future = asyncio.wrap_future(worker)

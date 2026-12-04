@@ -4001,11 +4001,21 @@ class TestAutoTitle:
                     hung = [await send(f"Hung title {i}") for i in range(4)]
                     await asyncio.wait_for(saturated.wait(), timeout=3)
 
-                    automatic = await send("Automatic fallback")
+                    automatic = [await send(f"Waiting title {i}") for i in range(5)]
                     await self._drain_title_task(
-                        lambda: automatic.stored.title is not None
+                        lambda: any(events.stored.title for events in automatic)
                     )
-                    assert automatic.stored.title == "Automatic fallback"
+                    fallback = [
+                        (index, events.stored.title)
+                        for index, events in enumerate(automatic)
+                        if events.stored.title is not None
+                    ]
+                    assert len(fallback) == 1
+                    index, title = fallback[0]
+                    assert title == f"Waiting title {index}"
+                    waiting = hung + [
+                        events for events in automatic if events.stored.title is None
+                    ]
 
                     explicit = await send("Explicit fallback", autotitle=False)
                     title = await asyncio.wait_for(
@@ -4020,8 +4030,8 @@ class TestAutoTitle:
                     await asyncio.wait_for(
                         conversation_service._evict_idle_conversations(0), timeout=3
                     )
-                    assert all(not events.is_open() for events in hung)
-                    assert all(events.stored.title is None for events in hung)
+                    assert all(not events.is_open() for events in waiting)
+                    assert all(events.stored.title is None for events in waiting)
                 finally:
                     release_titles.set()
 
@@ -4060,7 +4070,7 @@ class TestAutoTitle:
                 release_title.set()
         service.save_meta.assert_awaited_once()
 
-    @pytest.mark.parametrize(("timeout", "title_timeout"), [(None, 10), (3, 3)])
+    @pytest.mark.parametrize(("timeout", "title_timeout"), [(None, 30), (3, 3)])
     async def test_autotitle_limits_provider_timeouts_and_retries(
         self, timeout, title_timeout
     ):
