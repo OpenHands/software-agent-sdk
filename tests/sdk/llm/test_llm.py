@@ -2148,3 +2148,15 @@ def test_proxy_routing_for_vendor_prefixed_model():
         "model": "anthropic/claude-sonnet-4-5-20250929",
         "api_base": "https://api.anthropic.com",
     }
+    assert litellm_call_kwargs("minimax/minimax-m4", None) == {
+        "model": "minimax/MiniMax-M4",
+        "api_base": None,
+    }
+    assert litellm_call_kwargs("minimax/MiniMax-M4", "https://api.minimax.io/v1") == {
+        "model": "minimax/MiniMax-M4",
+        "api_base": "https://api.minimax.io/v1",
+    }
+    assert litellm_call_kwargs("minimax/minimax-m3", None) == {
+        "model": "minimax/minimax-m3",
+        "api_base": None,
+    }

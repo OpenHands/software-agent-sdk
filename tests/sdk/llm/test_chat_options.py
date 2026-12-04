@@ -53,6 +53,32 @@ class DummyLLM:
         return self.max_output_tokens
 
 
+def test_minimax_m4_sends_adaptive_thinking_and_omits_none():
+    llm = DummyLLM(
+        model="minimax/MiniMax-M4",
+        top_p=0.9,
+        temperature=0.2,
+        reasoning_effort="max",
+        max_output_tokens=131_072,
+    )
+    out = select_chat_options(llm, user_kwargs={}, has_tools=True)
+    assert out["thinking"] == {"type": "adaptive"}
+    assert out["reasoning_effort"] == "max"
+    assert out["max_completion_tokens"] == 131_072
+    assert "temperature" not in out
+    assert "top_p" not in out
+    assert "reasoning_effort" in out["allowed_openai_params"]
+    assert "thinking" in out["allowed_openai_params"]
+
+    omitted = DummyLLM(model="minimax-m4", reasoning_effort="none")
+    dropped = select_chat_options(omitted, user_kwargs={}, has_tools=False)
+    assert "reasoning_effort" not in dropped
+    assert dropped["thinking"] == {"type": "adaptive"}
+
+    off = DummyLLM(model="openhands/minimax-m4", reasoning_effort="off")
+    assert "reasoning_effort" not in select_chat_options(off, {}, has_tools=False)
+
+
 def test_opus_4_5_uses_reasoning_effort_and_strips_temp_top_p():
     llm = DummyLLM(
         model="claude-opus-4-5-20251101",

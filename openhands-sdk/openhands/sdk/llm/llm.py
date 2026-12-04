@@ -163,6 +163,12 @@ from openhands.sdk.llm.utils.openhands_provider import (
 )
 from openhands.sdk.llm.utils.retry_mixin import RetryMixin, transient_error_condition
 from openhands.sdk.llm.utils.telemetry import Telemetry
+from openhands.sdk.llm.utils.verified_models import (
+    MINIMAX_M4_CONTEXT_WINDOW,
+    MINIMAX_M4_DEFAULT_REASONING_EFFORT,
+    MINIMAX_M4_MAX_OUTPUT_TOKENS,
+    is_minimax_m4_model,
+)
 from openhands.sdk.llm.utils.vertex_preflight import assert_vertex_sdk_available
 from openhands.sdk.logger import ENV_LOG_DIR, get_logger
 
@@ -804,6 +810,11 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             base = d.get("base_url")
             if base == "https://api.openai.com" or base == "https://api.openai.com/":
                 d["base_url"] = None  # Let LiteLLM use its default which includes /v1
+
+        if is_minimax_m4_model(model_val):
+            d.setdefault("reasoning_effort", MINIMAX_M4_DEFAULT_REASONING_EFFORT)
+            d.setdefault("max_output_tokens", MINIMAX_M4_MAX_OUTPUT_TOKENS)
+            d.setdefault("max_input_tokens", MINIMAX_M4_CONTEXT_WINDOW)
 
         return d
 

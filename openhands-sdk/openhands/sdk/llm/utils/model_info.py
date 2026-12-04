@@ -12,6 +12,10 @@ from pydantic import SecretStr
 
 from openhands.sdk.llm.utils.model_features import ALLOWED_OPENAI_PARAMS_KEY
 from openhands.sdk.llm.utils.openhands_provider import litellm_call_kwargs
+from openhands.sdk.llm.utils.verified_models import (
+    MINIMAX_M4_CONTEXT_WINDOW,
+    MINIMAX_M4_MAX_OUTPUT_TOKENS,
+)
 
 
 logger = getLogger(__name__)
@@ -175,9 +179,28 @@ def _get_model_info_from_litellm_proxy(
         )
 
 
+def _register_minimax_m4_model_info() -> None:
+    """Register MiniMax-M4 context and output limits."""
+    entry = {
+        "max_input_tokens": MINIMAX_M4_CONTEXT_WINDOW,
+        "max_output_tokens": MINIMAX_M4_MAX_OUTPUT_TOKENS,
+        "mode": "chat",
+        "litellm_provider": "minimax",
+        "supports_reasoning": True,
+    }
+    missing = {
+        key: entry
+        for key in ("minimax/MiniMax-M4", "MiniMax-M4", "minimax-m4")
+        if key not in model_cost
+    }
+    if missing:
+        litellm.register_model(missing)
+
+
 def get_litellm_model_info(
     secret_api_key: SecretStr | str | None, base_url: str | None, model: str
 ) -> dict[str, Any] | None:
+    _register_minimax_m4_model_info()
     call_kwargs = litellm_call_kwargs(model, base_url)
     model = call_kwargs["model"]
     base_url = call_kwargs["api_base"]

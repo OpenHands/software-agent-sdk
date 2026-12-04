@@ -12,6 +12,10 @@ from openhands.sdk.llm.options.common import (
     apply_extra_headers,
     is_openrouter,
 )
+from openhands.sdk.llm.utils.verified_models import (
+    MINIMAX_M4_REASONING_EFFORTS,
+    is_minimax_m4_model,
+)
 
 
 if TYPE_CHECKING:
@@ -72,6 +76,19 @@ def select_chat_options(
         out.pop("temperature", None)
         out.pop("top_p", None)
         out.pop("top_k", None)
+
+    if is_minimax_m4_model(model_name):
+        effort = out.get("reasoning_effort")
+        if effort in MINIMAX_M4_REASONING_EFFORTS:
+            out["reasoning_effort"] = effort
+            allowed = list(out.get("allowed_openai_params") or [])
+            for param in ("reasoning_effort", "thinking"):
+                if param not in allowed:
+                    allowed.append(param)
+            out["allowed_openai_params"] = allowed
+        else:
+            out.pop("reasoning_effort", None)
+        out["thinking"] = {"type": "adaptive"}
 
     if model_features.thinking_mode == "manual":
         if llm.extended_thinking_budget and max_output_tokens:
