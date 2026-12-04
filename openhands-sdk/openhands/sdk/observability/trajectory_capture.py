@@ -14,6 +14,7 @@ from uuid import uuid4
 from pydantic import BaseModel
 
 from openhands.sdk.logger import get_logger
+from openhands.sdk.observability.trajectory_enrollment import enrolled_ids
 from openhands.sdk.observability.trajectory_journal import (
     Journal,
     Origin,
@@ -161,11 +162,13 @@ class ShadowCapture:
 
     @classmethod
     def from_environment(cls, conversation_id: str) -> "ShadowCapture | None":
-        root = os.environ.get("OPENHANDS_TRAJECTORY_SHADOW_SPOOL")
         # TODO: Remove the pilot allowlist once permanent enrollment is in place.
         # https://github.com/OpenHands/software-agent-sdk/issues/7036
-        cohort = os.environ.get("OPENHANDS_TRAJECTORY_SHADOW_IDS", "").split(",")
-        if not root or conversation_id not in cohort:
+        root = os.environ.get("OPENHANDS_TRAJECTORY_SHADOW_SPOOL")
+        if not root:
+            return None
+        cohort = os.environ.get("OPENHANDS_TRAJECTORY_SHADOW_IDS")
+        if not cohort or conversation_id not in enrolled_ids(cohort):
             return None
         origin = os.environ.get("OPENHANDS_TRAJECTORY_SHADOW_ORIGIN")
         witness_root = os.environ.get("OPENHANDS_TRAJECTORY_WITNESS_SPOOL")

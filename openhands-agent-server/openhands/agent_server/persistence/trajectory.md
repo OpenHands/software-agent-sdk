@@ -8,8 +8,9 @@ duplicate entries. Transport credentials and headers are excluded. Model and
 tool content can contain private data. Keep the spool, witness, archive, and
 decoded journal private.
 
-Set `OPENHANDS_TRAJECTORY_SHADOW_IDS` to the comma-separated, hyphenated UUIDs
-of enrolled conversations. Set `OPENHANDS_TRAJECTORY_SHADOW_SPOOL` and
+Set `OPENHANDS_TRAJECTORY_SHADOW_IDS` to the comma-separated UUIDs of enrolled
+conversations. UUIDs may use either case and omit hyphens. Surrounding whitespace
+and invalid entries are ignored. Set `OPENHANDS_TRAJECTORY_SHADOW_SPOOL` and
 `OPENHANDS_TRAJECTORY_WITNESS_SPOOL` to separately retained directories. Agent
 Server records an admitted run in the witness before scheduling it. The SDK
 adds boundary checksums to the witness before writing the shadow records. Set
