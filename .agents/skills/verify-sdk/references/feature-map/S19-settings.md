@@ -35,6 +35,7 @@ Examples: `examples/01_standalone_sdk/46_agent_settings.py`
 - `S19.profile-refs`: renaming an LLM profile cascades to every agent profile that cites it, atomically; deleting a referenced LLM profile raises `ProfileReferenced` naming the referrers. Unit: `tests/sdk/profiles/test_profile_refs.py`, `tests/sdk/profiles/test_store_protocol_hoists.py`. Example: none. Real-LLM: none.
 - `S19.profile-seed`: `build_seed_profile(settings)` derives the default profile from current settings (persona, explicit tools, ACP branch, no disabled skills); `save_profile_preserving_identity` keeps the id and bumps `revision`. Unit: `tests/sdk/profiles/test_store_protocol_hoists.py`. Example: none. Real-LLM: none.
 - `S19.profile-sandbox`: both profile variants take an optional `sandbox=ProfileSandboxSettings(spec_id=...)` (exported from `openhands.sdk.profiles`): a sandbox spec id the host that provisions sandboxes reads; it round-trips through `validate_agent_profile` and `AgentProfileStore`, a stored profile without it loads with `sandbox` `None`, an empty `spec_id`, a missing `spec_id`, an extra key or a non-object is refused, and `resolve()` gives exactly the same `AgentSettings` with or without it. Unit: `tests/sdk/profiles/test_agent_profile.py::test_sandbox_defaults_to_none_and_older_payloads_load`, `::test_sandbox_round_trips_on_both_variants`, `::test_sandbox_rejects_empty_or_unknown_fields`, `tests/sdk/launch/test_resolve.py::test_sandbox_metadata_does_not_change_the_resolved_settings`. Example: none. Real-LLM: none.
+- `S19.profile-sandbox-grouping`: both profile variants take an optional `sandbox_grouping_strategy: str | None` (since #7249), beside `sandbox` and settable without a sandbox spec: how the host places a new conversation among the user's running sandboxes, in values the host defines (`None` = the host's default). A stored profile without it loads with `None`, it round-trips through `validate_agent_profile` and `AgentProfileStore`, an empty string is refused (min length 1), and `resolve()` never copies it into `AgentSettings`. Unit: `tests/sdk/profiles/test_agent_profile.py::test_sandbox_grouping_strategy_defaults_to_none_and_older_payloads_load`, `::test_sandbox_grouping_strategy_round_trips_without_a_sandbox_spec`, `::test_sandbox_grouping_strategy_rejects_an_empty_value`, `tests/sdk/launch/test_resolve.py::test_sandbox_grouping_strategy_does_not_change_the_resolved_settings`. Example: none. Real-LLM: none.
 - `S19.credential-binding`: `HttpVersionedCredentialBinding(url, headers).load()` GETs `{value, version}`, `replace(expected_version, value)` PUTs and returns the new version; 404 and 400/422 raise `CredentialNeedsReauthentication`, 409 `CredentialConflict`, 401/403 `CredentialAuthorizationRejected`, 501 `CredentialBindingUnsupported`, invalid URLs `CredentialInvalidResponse`; `reauthorize()` swaps headers for the same URL. Unit: `tests/sdk/test_credential.py`. Example: none. Real-LLM: none.
 
 ## How to get to it (agent POV)
@@ -208,6 +209,20 @@ Preconditions:
     --check resolve.same_settings eq true --check resolve.settings_mention_spec eq false
   ```
   Expected: an older payload loads with no sandbox; the spec id survives validation, a dump-and-load and the store on both variants; the bad shapes are refused with those error types; and the resolved settings are identical with and without the sandbox, which never appears in them.
+- **Sandbox grouping strategy on a profile (`S19.profile-sandbox-grouping`).** A v4 payload without the field, both variants with a strategy and no sandbox spec, an empty string and a number, a save and load through the run's `AgentProfileStore`, and `resolve()` of the same profile with and without the field. No model call.
+  ```sh
+  export SDK_VERIFY_RUN=$(control-sdk new --field run)
+  control-sdk program S19/profile_grouping \
+    --check old_payload_strategy eq null --check old_payload_sandbox eq null \
+    --check variants.openhands.strategy eq qa-s19-group-by-repo --check variants.openhands.sandbox eq null \
+    --check variants.openhands.dumped_strategy eq qa-s19-group-by-repo --check variants.openhands.round_trip eq true \
+    --check variants.acp.type eq ACPAgentProfile --check variants.acp.strategy eq qa-s19-group-by-repo \
+    --check variants.acp.sandbox eq null --check variants.acp.round_trip eq true \
+    --check refused.empty eq string_too_short --check refused.number eq string_type \
+    --check store.strategy eq qa-s19-group-by-repo --check store.sandbox eq null --check store.on_disk eq 1 \
+    --check resolve.same_settings eq true --check resolve.settings_mention_strategy eq false
+  ```
+  Expected: an older payload loads with the strategy unset; the strategy survives validation, a dump-and-load and the store on both variants with no sandbox spec; an empty or non-string value is refused; and the resolved settings are identical with and without it, which never appears in them.
 - **Credential binding (`S19.credential-binding`).** A versioned credential source served on localhost (Bearer auth, 409 on a stale version, fixed status paths), loaded and replaced through `HttpVersionedCredentialBinding`.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)
