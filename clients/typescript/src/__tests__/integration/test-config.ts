@@ -61,9 +61,11 @@ export function skipIfNoConfig(): boolean {
 
 export function createTestLLMConfig() {
   const config = getTestConfig();
+  const checksModelOutput = process.env.SKIP_FLAKY_TESTS === 'false';
   return {
     model: config.llmModel,
     api_key: config.llmApiKey,
+    ...(!checksModelOutput && { num_retries: 1, timeout: 45 }),
     ...(config.llmBaseUrl && { base_url: config.llmBaseUrl }),
   };
 }
