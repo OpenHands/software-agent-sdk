@@ -1103,6 +1103,7 @@ def test_archived_witness_preserves_independent_inventory(
         ("missing_worker", "committed_worker_result:result"),
         ("null_execution_with_worker", "committed_worker_result:result"),
         ("contradictory_status", "invalid_committed_outcome:result"),
+        ("invalid_native_cancellation", "invalid_native_cancellation:result"),
         ("duplicate_link", "canonical_outcome:result"),
         ("stripped", None),
     ],
@@ -1110,7 +1111,11 @@ def test_archived_witness_preserves_independent_inventory(
 def test_committed_event_authorization(tmp_path, case, gap):
     journal = Journal(tmp_path / "spool", "conversation")
     store = DirectoryStore(tmp_path / "archive")
-    cancelled = case in {"cancelled", "contradictory_status"}
+    cancelled = case in {
+        "cancelled",
+        "contradictory_status",
+        "invalid_native_cancellation",
+    }
     kind = "AgentErrorEvent" if cancelled else "ObservationEvent"
     status = (
         "cancelled" if cancelled else "error" if case == "policy_error" else "success"
@@ -1122,7 +1127,7 @@ def test_committed_event_authorization(tmp_path, case, gap):
         "action_id": "action",
     }
     if cancelled:
-        event["cancelled"] = True
+        event["cancelled"] = 1 if case == "invalid_native_cancellation" else True
     else:
         event["observation"] = {"is_error": case == "policy_error"}
     fields: dict[str, object] = {
@@ -1132,7 +1137,9 @@ def test_committed_event_authorization(tmp_path, case, gap):
         "action_id": "action",
     }
     outcome = {
-        "status": "error" if case == "contradictory_status" else status,
+        "status": "error"
+        if case in {"contradictory_status", "invalid_native_cancellation"}
+        else status,
         "execution_id": {
             "crossed": "other_execution",
             "null_execution_with_worker": None,

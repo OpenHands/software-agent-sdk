@@ -568,19 +568,19 @@ def test_only_the_first_question_in_a_response_is_asked(tmp_path, monkeypatch):
         }
     raw, raw_payloads = captured["tool_result"]
     native, native_payloads = captured["event"]
-    final, final_payloads = captured["tool_outcome"]
+    assert "tool_outcome" not in captured
     assert raw.data["status"] == "success"
     assert not raw_payloads[raw.data["payload_refs"][0]]["observation"]["is_error"]
     assert native_payloads[native.data["payload_refs"][0]] == rejected.model_dump(
         mode="json"
     )
-    assert final.sequence == native.sequence + 1
-    assert final.data == {
-        "action_id": rejected.action_id,
-        "event_id": rejected.id,
+    assert raw.sequence < native.sequence
+    assert native.data["action_id"] == rejected.action_id
+    assert raw.data["execution_id"] is not None
+    assert native.data["tool_outcome"] == {
         "status": "error",
+        "execution_id": raw.data["execution_id"],
     }
-    assert final_payloads == {}
 
 
 def test_asking_needs_no_confirmation_even_when_every_action_does(tmp_path):

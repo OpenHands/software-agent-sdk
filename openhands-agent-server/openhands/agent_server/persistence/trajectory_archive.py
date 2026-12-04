@@ -416,6 +416,10 @@ class _ToolCoverage:
                     f"invalid_committed_outcome:{event_id}"
                 )
             return
+        cancelled = event.get("cancelled", False)
+        if event["kind"] == "AgentErrorEvent" and type(cancelled) is not bool:
+            self.report.observed_gaps.append(f"invalid_native_cancellation:{event_id}")
+            return
         if event["kind"] == "AgentErrorEvent" and action_id is None:
             self.report.proof_gaps.append(f"unbound_agent_error:{event_id}")
         if event.get("action_id", action_id) != action_id:
@@ -424,14 +428,14 @@ class _ToolCoverage:
         self.native[event_id] = (action_id, native_status, run_id)
         self.native_values[event_id] = _worker_digest(event)
         if not explicit:
-            if event["kind"] == "AgentErrorEvent" and event.get("cancelled") is True:
+            if event["kind"] == "AgentErrorEvent" and cancelled:
                 self.report.proof_gaps.append(
                     f"missing_committed_cancellation:{event_id}"
                 )
             return
         status = (
             "cancelled"
-            if event["kind"] == "AgentErrorEvent" and event.get("cancelled") is True
+            if event["kind"] == "AgentErrorEvent" and cancelled
             else native_status
         )
         outcome = record.data["tool_outcome"]
@@ -483,6 +487,14 @@ class _ToolCoverage:
             or payload.get("action_id", action_id) != action_id
             or payload.get("kind") not in _NATIVE_OUTCOMES
             or not _matches_status(status, _outcome_status(payload))
+            or (
+                payload["kind"] == "AgentErrorEvent"
+                and "cancelled" in payload
+                and (
+                    type(payload["cancelled"]) is not bool
+                    or payload["cancelled"] != (status == "cancelled")
+                )
+            )
             or (execution_id is None and status == "success")
         ):
             self.report.observed_gaps.append(f"worker_outcome:{event_id}")

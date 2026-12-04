@@ -137,7 +137,7 @@ INGRESS_RECEIPTS = TypeAdapter(list[IngressReceipt])
 class DeliveryAuthorization(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    schema_version: Literal[2, 3]
+    schema_version: Literal[2, 3] = 2
     conversation_id: str
     seal_ref: ObjectRef
     through: NonNegativeInt
