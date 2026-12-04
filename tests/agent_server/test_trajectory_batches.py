@@ -8,8 +8,18 @@ from zipfile import ZipFile
 import httpx
 import pytest
 
+from openhands.agent_server.config import load_config
+from openhands.agent_server.conversation_lease import (
+    ConversationLease,
+    ConversationLeaseHeldError,
+)
+from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.event_service import EventService, StoredConversation
-from openhands.agent_server.persistence import trajectory_batches, trajectory_webhook
+from openhands.agent_server.persistence import (
+    ServerStores,
+    trajectory_batches,
+    trajectory_webhook,
+)
 from openhands.agent_server.persistence.trajectory_archive import (
     ArchiveGap,
     DirectoryStore,
@@ -255,15 +265,20 @@ async def test_deferred_inputs_publish_and_checkpoint_without_a_run(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lease_held", [False, True])
 async def test_replacement_sandbox_uploads_unacknowledged_tail_from_checkpoint(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, lease_held
 ):
     conversation_id = uuid4()
     workspace = tmp_path / "workspace"
     ephemeral = tmp_path / "local"
+    cloud_url = "https://cloud.test"
     monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_IDS", str(conversation_id))
     monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_SPOOL", str(ephemeral / "journal"))
     monkeypatch.setenv("OPENHANDS_TRAJECTORY_WITNESS_SPOOL", str(ephemeral / "witness"))
+    monkeypatch.setenv("OPENHANDS_TRAJECTORY_CLOUD_URL", cloud_url)
+    monkeypatch.setenv("OH_WEBHOOKS_0_BASE_URL", cloud_url)
+    monkeypatch.setenv("OH_PERSISTENCE_DIR", str(workspace / ".openhands"))
     stored = StoredConversation(
         id=conversation_id,
         workspace=LocalWorkspace(working_dir=str(workspace / "project")),
@@ -272,6 +287,8 @@ async def test_replacement_sandbox_uploads_unacknowledged_tail_from_checkpoint(
         updated_at=datetime.now(UTC),
     )
     conversation_dir = workspace / "conversations"
+    monkeypatch.setenv("OH_CONVERSATIONS_PATH", str(conversation_dir))
+    monkeypatch.setenv("OH_SECRET_KEY", "old-key")
     service = EventService(
         stored=stored,
         conversations_dir=conversation_dir,
@@ -279,12 +296,12 @@ async def test_replacement_sandbox_uploads_unacknowledged_tail_from_checkpoint(
     )
     stores = {name: DirectoryStore(tmp_path / name) for name in ("journal", "witness")}
     async with service:
+        await service.save_meta()
         assert service._conversation is not None
         capture = service._conversation._trajectory
         assert capture is not None
         assert capture.journal is not None and capture.witness is not None
         instance = capture.journal.instance_id
-        witness_instance = capture.witness.instance_id
         for name, journal in (
             ("journal", capture.journal),
             ("witness", capture.witness),
@@ -298,9 +315,14 @@ async def test_replacement_sandbox_uploads_unacknowledged_tail_from_checkpoint(
     rmtree(ephemeral)
     real_client = httpx.AsyncClient
     starts = {"journal": [], "witness": []}
+    caught_up = set()
+    uploaded = asyncio.Event()
 
     def handle(request):
-        assert request.headers["X-Session-API-Key"] == "rotated-key"
+        if request.headers.get("X-Session-API-Key") != "rotated-key":
+            return httpx.Response(401)
+        if not request.url.path.startswith("/trajectories/"):
+            return httpx.Response(200)
         assert request.url.path.split("/")[-2] == instance
         stream = request.url.path.split("/")[-1]
         store = stores[stream]
@@ -308,6 +330,10 @@ async def test_replacement_sandbox_uploads_unacknowledged_tail_from_checkpoint(
             first = int(request.url.params["first"])
             starts[stream].append(first)
             result = commit_batch(store, str(conversation_id), first, request.content)
+            if result == 180:
+                caught_up.add(stream)
+                if caught_up == stores.keys():
+                    uploaded.set()
         else:
             result = archive_through(store, str(conversation_id))
         return httpx.Response(200, json={"acked_through": result})
@@ -317,20 +343,33 @@ async def test_replacement_sandbox_uploads_unacknowledged_tail_from_checkpoint(
         "AsyncClient",
         lambda **kwargs: real_client(transport=httpx.MockTransport(handle), **kwargs),
     )
-    replacement = EventService(stored=stored, conversations_dir=conversation_dir)
-    replacement.trajectory_webhook = (
-        "https://cloud.test",
-        {"X-Session-API-Key": "rotated-key"},
+    monkeypatch.setenv("SESSION_API_KEY", "rotated-key")
+    config = load_config(tmp_path / "no-config.json")
+    replacement = ConversationService.get_instance(
+        config, ServerStores.from_config(config)
     )
+    held_attempts = []
+    if lease_held:
+        prior_owner = ConversationLease(
+            conversation_dir=conversation_dir / conversation_id.hex,
+            owner_instance_id="prior-owner",
+            ttl_seconds=1,
+        )
+        claim = ConversationLease.claim
+
+        def claim_after_prior_owner(lease):
+            if not held_attempts:
+                claim(prior_owner)
+            try:
+                return claim(lease)
+            except ConversationLeaseHeldError as exc:
+                held_attempts.append(exc)
+                raise
+
+        monkeypatch.setattr(ConversationLease, "claim", claim_after_prior_owner)
     async with replacement:
-        assert replacement._conversation is not None
-        resumed = replacement._conversation._trajectory
-        assert resumed is not None
-        assert resumed.journal is not None and resumed.witness is not None
-        assert resumed.journal.instance_id == instance
-        assert resumed.witness.instance_id == witness_instance
-        assert replacement._trajectory_upload is not None
-        await asyncio.wait_for(replacement._trajectory_upload, 10)
+        await asyncio.wait_for(uploaded.wait(), 10)
+        assert bool(held_attempts) == lease_held
         assert starts == {"journal": [2, 130], "witness": [2, 130]}
         for store in stores.values():
             head = store.head(f"{archive_prefix(str(conversation_id))}/head.json")
@@ -382,6 +421,68 @@ async def test_retries_after_the_run_finishes(tmp_path, monkeypatch):
     assert delays[0] == 3
     assert delays[1] >= 3
     assert len(uploads) == 3 and len(set(uploads)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("denied_method", "status"), [("GET", 401), ("POST", 403)])
+async def test_auth_failure_retries_a_backlog_after_writes_stop(
+    tmp_path, monkeypatch, denied_method, status
+):
+    identifier = str(uuid4())
+    journal = Journal(tmp_path / "spool", identifier)
+    witness = Journal(tmp_path / "witness", identifier)
+    journal.append("run_end", {"status": "finished"}, run_id=uuid4().hex)
+    idle = asyncio.Event()
+    idle.set()
+    dirty = asyncio.Event()
+    requests = []
+    delays = []
+    store = DirectoryStore(tmp_path / "archive")
+
+    def handle(request):
+        assert request.headers.get("X-Session-API-Key") == "session-key"
+        assert request.url.path.endswith("/journal")
+        requests.append(request.method)
+        if request.method == denied_method and requests.count(denied_method) <= 3:
+            assert archive_through(store, identifier) == 0
+            return httpx.Response(status)
+        if request.method == "POST":
+            through = commit_batch(store, identifier, 1, request.content)
+        else:
+            through = archive_through(store, identifier)
+        return httpx.Response(200, json={"acked_through": through})
+
+    retry_delay = trajectory_webhook._retry_delay
+
+    def expedite(error, failures):
+        delays.append(retry_delay(error, failures))
+        return 0
+
+    client_type = httpx.AsyncClient
+    monkeypatch.setattr(
+        trajectory_webhook.httpx,
+        "AsyncClient",
+        lambda **kwargs: client_type(transport=httpx.MockTransport(handle), **kwargs),
+    )
+    monkeypatch.setattr(trajectory_webhook, "_retry_delay", expedite)
+    monkeypatch.setattr(trajectory_webhook, "_INTERVAL", 0)
+    await asyncio.wait_for(
+        trajectory_webhook.publish(
+            ShadowCapture(journal, witness),
+            "https://cloud.test",
+            {"X-Session-API-Key": "session-key"},
+            idle,
+            dirty,
+        ),
+        2,
+    )
+    assert archive_through(store, identifier) == 1
+    assert requests == ["GET"] * (4 if denied_method == "GET" else 1) + ["POST"] * (
+        4 if denied_method == "POST" else 1
+    )
+    assert len(delays) == 3
+    assert 15 <= delays[0] <= 30
+    assert all(30 <= delay <= 60 for delay in delays[1:])
 
 
 @pytest.mark.asyncio

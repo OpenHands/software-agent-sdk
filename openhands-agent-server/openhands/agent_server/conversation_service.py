@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
+from time import time
 from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID, uuid4
 from weakref import WeakValueDictionary
@@ -123,8 +124,10 @@ from openhands.sdk.mcp.utils import MCPToolProvider
 from openhands.sdk.observability import OPERATION_METADATA_KEY, observe
 from openhands.sdk.observability.trajectory_capture import (
     current_ingress_reference,
+    shadow_checkpoint_path,
     shadow_spool_for,
 )
+from openhands.sdk.observability.trajectory_journal import Journal
 from openhands.sdk.tool.client_tool import register_client_tools
 from openhands.sdk.tool.registry import get_tool_module_qualnames, is_tool_available
 from openhands.sdk.utils.cipher import Cipher
@@ -646,6 +649,9 @@ class ConversationService:
     )
     _lease_renewal_task: asyncio.Task | None = field(default=None, init=False)
     _eviction_task: asyncio.Task | None = field(default=None, init=False)
+    _trajectory_recovery_task: asyncio.Task[None] | None = field(
+        default=None, init=False
+    )
     # Set by get_instance(), once the projects store has its config: catch up
     # on coordinator updates a restart left undelivered.
     reconcile_projects_on_start: bool = False
@@ -1212,6 +1218,7 @@ class ConversationService:
         *,
         require_runtime_bindings: bool = True,
         agent: AgentBase | None = None,
+        raise_on_held: bool = False,
     ) -> EventService | None:
         event_services = self._event_services
         if event_services is None:
@@ -1240,6 +1247,8 @@ class ConversationService:
         try:
             return await self._start_event_service(record.stored, persisted_agent=agent)
         except ConversationLeaseHeldError as exc:
+            if raise_on_held:
+                raise
             logger.debug(
                 "Skipping active conversation %s owned by %s until %s",
                 conversation_id,
@@ -2561,8 +2570,55 @@ class ConversationService:
             )
         if self.reconcile_projects_on_start:
             self.projects.catch_up()
+        if self._trajectory_webhook_configuration() is not None:
+            saved_ids = await asyncio.to_thread(
+                self._saved_trajectory_ids, tuple(self._conversation_records)
+            )
+            if saved_ids:
+                self._trajectory_recovery_task = asyncio.create_task(
+                    self._recover_saved_trajectories(saved_ids)
+                )
 
         return self
+
+    def _saved_trajectory_ids(self, conversation_ids: tuple[UUID, ...]) -> list[UUID]:
+        saved = []
+        for conversation_id in conversation_ids:
+            canonical_id = str(conversation_id)
+            root = shadow_spool_for(canonical_id)
+            if root is None:
+                continue
+            directory = self.conversations_dir / conversation_id.hex
+            if (
+                shadow_checkpoint_path(directory, canonical_id).is_file()
+                or Journal.spool_path(Path(root), canonical_id).is_file()
+            ):
+                saved.append(conversation_id)
+        return saved
+
+    async def _recover_saved_trajectories(self, conversation_ids: list[UUID]) -> None:
+        await asyncio.gather(
+            *(
+                self._recover_saved_trajectory(identifier)
+                for identifier in conversation_ids
+            )
+        )
+
+    async def _recover_saved_trajectory(self, conversation_id: UUID) -> None:
+        while True:
+            try:
+                async with self._conversation_lifecycle(conversation_id):
+                    await self._get_or_load_event_service_locked(
+                        conversation_id, raise_on_held=True
+                    )
+                return
+            except ConversationLeaseHeldError as error:
+                await asyncio.sleep(max(0.01, error.expires_at - time()))
+            except Exception:
+                logger.exception(
+                    "Error recovering saved trajectory for %s", conversation_id
+                )
+                return
 
     async def _renew_all_leases_loop(self) -> None:
         """Single background task that renews leases for all active conversations.
@@ -2650,6 +2706,11 @@ class ConversationService:
                         pending.setdefault(secret_name, binding)
 
     async def __aexit__(self, exc_type, exc_value, traceback):
+        if self._trajectory_recovery_task is not None:
+            self._trajectory_recovery_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._trajectory_recovery_task
+            self._trajectory_recovery_task = None
         await self.projects.close()
         if self._eviction_task is not None:
             self._eviction_task.cancel()

@@ -49,7 +49,11 @@ must enforce conditional object writes for both creation and head updates.
 Storage outages
 and Cloud backpressure return HTTP 503 with `Retry-After`. Agent Server retries
 temporary failures with jittered exponential backoff and continues draining
-after a run finishes while the conversation service is alive. A lost reply
+after a run finishes while the conversation service is alive. Journal and
+witness uploads also retry authentication failures using the configured session
+key. A resumed sandbox uses its newly provisioned session key and starts upload
+from retained spools or a checkpoint, even when the conversation stays idle.
+A lost reply
 can be recovered by replaying the range. The receiver verifies overlapping
 bytes and appends the remaining records. A hard kill can still lose
 unacknowledged records after the last checkpoint. The archive retains its

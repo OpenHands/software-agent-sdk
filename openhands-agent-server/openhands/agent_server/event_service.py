@@ -3218,10 +3218,14 @@ class EventService:
         goal_active = (
             self._goal_loop_task is not None and not self._goal_loop_task.done()
         )
+        upload_active = (
+            self._trajectory_upload is not None and not self._trajectory_upload.done()
+        )
         if (
             self._closing
             or run_active
             or goal_active
+            or upload_active
             or self._rerun_requested
             or self._acp_internal_rerun_requested
             or self.has_external_subscribers()

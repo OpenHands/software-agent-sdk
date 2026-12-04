@@ -142,7 +142,17 @@ def _retryable(error: Exception) -> bool:
     return isinstance(error, (httpx.RequestError, sqlite3.OperationalError))
 
 
+def _auth_failure(error: Exception) -> bool:
+    return isinstance(error, httpx.HTTPStatusError) and error.response.status_code in (
+        401,
+        403,
+    )
+
+
 def _retry_delay(error: Exception, failures: int) -> float:
+    if _auth_failure(error):
+        cap = 30 if failures == 1 else 60
+        return uniform(cap / 2, cap)
     cap = min(60, 2 ** min(failures, 6))
     delay = uniform(cap / 2, cap)
     if isinstance(error, httpx.HTTPStatusError):
@@ -150,6 +160,11 @@ def _retry_delay(error: Exception, failures: int) -> float:
         if len(header) <= 6 and header.isascii() and header.isdecimal():
             delay = max(delay, int(header))
     return delay
+
+
+def _has_records(journal: Journal) -> bool:
+    with journal.read() as (head, _):
+        return head > 0
 
 
 @dataclass
@@ -167,6 +182,9 @@ class _Stream:
             return
         try:
             if self.after is None:
+                if not await asyncio.to_thread(_has_records, self.journal):
+                    self.caught_up = True
+                    return
                 self.after = _ack(await client.get(self.url))
             self.after, self.caught_up = await _drain(
                 client, self.url, self.journal, after=self.after
@@ -174,7 +192,7 @@ class _Stream:
         except (httpx.HTTPError, sqlite3.Error, ValueError, OSError) as error:
             self.caught_up = False
             self.failures += 1
-            self.stopped = not _retryable(error)
+            self.stopped = not (_auth_failure(error) or _retryable(error))
             self.retry_at = asyncio.get_running_loop().time() + _retry_delay(
                 error, self.failures
             )
@@ -182,7 +200,9 @@ class _Stream:
                 logger.warning(
                     "Cloud trajectory upload failed for %s (%s, retry=%s)",
                     self.journal.conversation_id,
-                    type(error).__name__,
+                    error.response.status_code
+                    if isinstance(error, httpx.HTTPStatusError)
+                    else type(error).__name__,
                     not self.stopped,
                 )
         else:
@@ -235,30 +255,36 @@ async def publish(
     loop = asyncio.get_running_loop()
     async with httpx.AsyncClient(headers=headers, timeout=12) as client:
         while True:
+            changed = dirty is None or dirty.is_set()
             if dirty is not None:
                 dirty.clear()
             was_idle = idle.is_set()
             now = loop.time()
-            await asyncio.gather(*(stream.flush(client, now) for stream in streams))
+            await asyncio.gather(
+                *(
+                    stream.flush(client, now)
+                    for stream in streams
+                    if changed or not was_idle or not stream.caught_up
+                )
+            )
             if all(stream.stopped for stream in streams):
                 return
-            if (
-                was_idle
-                and idle.is_set()
-                and all(stream.caught_up or stream.stopped for stream in streams)
-            ):
-                if dirty is not None and dirty.is_set():
+            is_idle = idle.is_set()
+            if is_idle:
+                if not was_idle or (dirty is not None and dirty.is_set()):
                     continue
-                return
+                if all(stream.caught_up or stream.stopped for stream in streams):
+                    return
             delay = min(
                 max(_INTERVAL, stream.retry_at - loop.time())
                 for stream in streams
-                if not stream.stopped
+                if not stream.stopped and (not is_idle or not stream.caught_up)
             )
-            if idle.is_set():
+            signal = dirty if is_idle else idle
+            if signal is None:
                 await asyncio.sleep(delay)
             else:
                 try:
-                    await asyncio.wait_for(idle.wait(), delay)
+                    await asyncio.wait_for(signal.wait(), delay)
                 except TimeoutError:
                     pass

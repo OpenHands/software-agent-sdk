@@ -150,6 +150,10 @@ def shadow_spool_for(conversation_id: str) -> str | None:
     return None
 
 
+def shadow_checkpoint_path(persistence_dir: Path, conversation_id: str) -> Path:
+    return persistence_dir / f".trajectory-{conversation_id}.zip"
+
+
 @cache
 def _sdk_version() -> str | None:
     try:
@@ -210,7 +214,7 @@ class ShadowCapture:
             logger.error("Trajectory witness and shadow require distinct spools")
             witness_root = None
         checkpoint = (
-            Path(persistence_dir) / f".trajectory-{conversation_id}.zip"
+            shadow_checkpoint_path(Path(persistence_dir), conversation_id)
             if persistence_dir
             else None
         )
