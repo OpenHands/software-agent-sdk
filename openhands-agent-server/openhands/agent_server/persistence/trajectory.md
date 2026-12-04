@@ -226,8 +226,11 @@ later return under its execution ID. An interrupted worker can have uncertain
 side effects. Historical journals can carry a separate `tool_outcome` record.
 
 The SDK marks synthetic interruption errors with `AgentErrorEvent.cancelled`.
-Ordinary errors omit that field. Deploy compatible strict event readers before
-servers that can write the new field.
+Ordinary errors omit that field. Deploy compatible Python clients and Agent
+Server readers before the new writer. A server that cannot read the field may
+replay an already-cancelled tool on resume. This applies to every conversation
+volume written by that server, including unenrolled volumes. Keep the compatible
+image digest available for restores and rollbacks.
 
 ## Check independent observations
 
