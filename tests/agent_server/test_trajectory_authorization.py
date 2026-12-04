@@ -1058,19 +1058,31 @@ def test_coverage_separates_worker_completion_from_native_outcome(tmp_path, outc
     ("case", "gap"),
     [
         ("bound", None),
-        ("bound_after_run", None),
+        ("extended_content", None),
         ("policy_error", None),
         ("cancelled", None),
         ("crossed", "committed_execution_owner:result"),
+        ("crossed_worker_action", "execution_owner:execution"),
+        ("crossed_worker_run", "execution_owner:execution"),
         ("missing_worker", "committed_worker_result:result"),
         ("null_execution_with_worker", "committed_worker_result:result"),
+        ("changed_worker_tool", "committed_worker_payload:result"),
+        ("changed_worker_parent", "committed_worker_payload:result"),
+        ("changed_observation", "committed_worker_payload:result"),
+        ("replaced_extended_content", "committed_worker_payload:result"),
+        ("policy_error_changed_event", "committed_worker_payload:result"),
+        ("false_worker_success", "worker_outcome:result"),
         ("contradictory_status", "invalid_committed_outcome:result"),
         ("invalid_native_cancellation", "invalid_native_cancellation:result"),
+        ("wrong_envelope_parent", "invalid_committed_outcome:result"),
         ("duplicate_link", "canonical_outcome:result"),
+        ("interrupted_worker", "interrupted_outcome:result"),
+        ("late_worker", "late_worker_outcome:result"),
         ("stripped", None),
     ],
 )
-def test_committed_event_authorization(tmp_path, case, gap):
+@pytest.mark.parametrize("worker_timing", ("before_native", "before_end", "after_end"))
+def test_committed_event_authorization(tmp_path, case, gap, worker_timing):
     journal = Journal(tmp_path / "spool", "conversation")
     store = DirectoryStore(tmp_path / "archive")
     cancelled = case in {
@@ -1079,23 +1091,30 @@ def test_committed_event_authorization(tmp_path, case, gap):
         "invalid_native_cancellation",
     }
     kind = "AgentErrorEvent" if cancelled else "ObservationEvent"
-    status = (
-        "cancelled" if cancelled else "error" if case == "policy_error" else "success"
-    )
+    rewritten = case in {"policy_error", "policy_error_changed_event"}
+    status = "cancelled" if cancelled else "error" if rewritten else "success"
     execution_id = None if cancelled else "execution"
     event: dict[str, object] = {
         "id": "result",
         "kind": kind,
         "action_id": "action",
+        "parent_id": "action",
+        "tool_name": "fixture",
     }
     if cancelled:
         event["cancelled"] = 1 if case == "invalid_native_cancellation" else True
     else:
-        event["observation"] = {"is_error": case == "policy_error"}
+        event["observation"] = {"is_error": rewritten, "content": ["committed"]}
+        event["extended_content"] = [{"type": "text", "text": "initial"}]
+    if case == "extended_content":
+        event["extended_content"] = [
+            {"type": "text", "text": "initial"},
+            {"type": "text", "text": "added after the worker"},
+        ]
     fields: dict[str, object] = {
         "event_id": "result",
         "event_kind": kind,
-        "parent_id": "action",
+        "parent_id": None if case == "wrong_envelope_parent" else "action",
         "action_id": "action",
     }
     outcome = {
@@ -1112,23 +1131,76 @@ def test_committed_event_authorization(tmp_path, case, gap):
     )
     assert witnessed is not None
     journal.append("run_start", {}, run_id="run")
-    journal.append(
-        "event",
-        {
-            "event_id": "action",
-            "event_kind": "ActionEvent",
-            "parent_id": None,
-            "action_id": None,
-        },
-        run_id="run",
-        payloads=({"id": "action", "kind": "ActionEvent", "tool_name": "fixture"},),
+    action_ids = (
+        ("action", "other-action") if case == "crossed_worker_action" else ("action",)
     )
+    for action_id in action_ids:
+        journal.append(
+            "event",
+            {
+                "event_id": action_id,
+                "event_kind": "ActionEvent",
+                "parent_id": None,
+                "action_id": None,
+            },
+            run_id="run",
+            payloads=(
+                {"id": action_id, "kind": "ActionEvent", "tool_name": "fixture"},
+            ),
+        )
     if execution_id is not None:
         journal.append(
             "tool_start",
             {"action_id": "action", "execution_id": execution_id},
             run_id="run",
         )
+    if case == "interrupted_worker":
+        journal.append(
+            "tool_batch_interrupted",
+            {"interrupt_id": "interrupt", "pending_action_ids": ["action"]},
+            run_id="run",
+        )
+
+    def append_worker():
+        if execution_id is None or case == "missing_worker":
+            return
+        worker_action = "other-action" if case == "crossed_worker_action" else "action"
+        worker_run = "other-run" if case == "crossed_worker_run" else "run"
+        worker_event = {
+            **event,
+            "action_id": worker_action,
+            "parent_id": "other-action" if case == "changed_worker_parent" else None,
+            "observation": {
+                "is_error": case == "false_worker_success",
+                "content": ["worker"]
+                if rewritten or case == "changed_observation"
+                else ["committed"],
+            },
+            "extended_content": [
+                {
+                    "type": "text",
+                    "text": "replaced"
+                    if case == "replaced_extended_content"
+                    else "initial",
+                }
+            ],
+        }
+        if case in {"changed_worker_tool", "policy_error_changed_event"}:
+            worker_event["tool_name"] = "other-tool"
+        journal.append(
+            "tool_late_result" if case == "late_worker" else "tool_result",
+            {
+                "action_id": worker_action,
+                "event_id": "result",
+                "status": "success",
+                "execution_id": execution_id,
+            },
+            run_id=worker_run,
+            payloads=(worker_event,),
+        )
+
+    if worker_timing == "before_native":
+        append_worker()
     if case != "stripped":
         fields["tool_outcome"] = outcome
     journal.append("event", fields, run_id="run", payloads=(event,))
@@ -1138,23 +1210,11 @@ def test_committed_event_authorization(tmp_path, case, gap):
             {"action_id": "action", "event_id": "result", "status": status},
             run_id="run",
         )
-    if case == "bound_after_run":
-        journal.append("run_end", {"status": "finished"}, run_id="run")
-    if execution_id is not None and case != "missing_worker":
-        worker_event = {**event, "observation": {"is_error": False}}
-        journal.append(
-            "tool_result",
-            {
-                "action_id": "action",
-                "event_id": "result",
-                "status": "success",
-                "execution_id": execution_id,
-            },
-            run_id="run",
-            payloads=(worker_event,),
-        )
-    if case != "bound_after_run":
-        journal.append("run_end", {"status": "finished"}, run_id="run")
+    if worker_timing == "before_end":
+        append_worker()
+    journal.append("run_end", {"status": "finished"}, run_id="run")
+    if worker_timing == "after_end":
+        append_worker()
     ref = seal_journal(journal, store)
     observed = coverage(read_segments(store, read_seal(store, ref)))
     admission = Admission(
@@ -1178,6 +1238,6 @@ def test_committed_event_authorization(tmp_path, case, gap):
     if gap is not None or case == "stripped":
         assert report["delivery_authorization"] is None
     else:
-        assert report["shadow_eligible"]
+        assert report["shadow_eligible"], report["shadow_gaps"]
         assert report["delivery_authorization"]["schema_version"] == 3
         assert observed.actions["action"] == [status]

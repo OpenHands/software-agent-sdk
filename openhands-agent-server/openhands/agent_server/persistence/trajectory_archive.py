@@ -380,6 +380,47 @@ def _matches_status(status: str, native_status: str) -> bool:
     return status == native_status or (status, native_status) == ("cancelled", "error")
 
 
+@dataclass(frozen=True, slots=True)
+class _ToolPayload:
+    parent_id: str | None
+    body: str
+    observation: str | None
+    extended_content: tuple[str, ...] | None
+
+    @classmethod
+    def from_event(cls, record: Record, event: dict[str, Any]) -> "_ToolPayload":
+        body = event.copy()
+        parent_id = body.pop("parent_id", None)
+        observation = None
+        extended_content = None
+        if body["kind"] == "ObservationEvent":
+            observation = digest(encode(body.pop("observation")))
+            if isinstance(body.get("extended_content"), list):
+                extended_content = tuple(
+                    digest(encode(item)) for item in body.pop("extended_content")
+                )
+        scope = (
+            record.data.get("child_operation_id"),
+            record.data.get("child_conversation_id"),
+        )
+        return cls(
+            parent_id, digest(encode([scope, body])), observation, extended_content
+        )
+
+    def matches(self, committed: "_ToolPayload", *, rewritten_as_error: bool) -> bool:
+        initial = self.extended_content or ()
+        final = committed.extended_content
+        return (
+            self.body == committed.body
+            and self.parent_id in (None, committed.parent_id)
+            and (self.observation == committed.observation or rewritten_as_error)
+            and (
+                self.extended_content == final
+                or (final is not None and final[: len(initial)] == initial)
+            )
+        )
+
+
 @dataclass
 class _ToolCoverage:
     report: Coverage
@@ -387,10 +428,10 @@ class _ToolCoverage:
     native: dict[str, tuple[str | None, str, str | None]] = field(default_factory=dict)
     native_values: dict[str, str] = field(default_factory=dict)
     outcomes: dict[str, tuple[str, str, str | None]] = field(default_factory=dict)
-    results: dict[str, tuple[str, str, str | None, str | None]] = field(
+    results: dict[str, tuple[str, str, str | None, str | None, _ToolPayload]] = field(
         default_factory=dict
     )
-    committed_executions: dict[str, str | None] = field(default_factory=dict)
+    committed: dict[str, tuple[str | None, _ToolPayload]] = field(default_factory=dict)
     outcome_actions: set[tuple[str, str | None]] = field(default_factory=set)
     result_actions: set[tuple[str, str | None]] = field(default_factory=set)
     post_run_results: dict[str, str] = field(default_factory=dict)
@@ -438,6 +479,7 @@ class _ToolCoverage:
             or not isinstance(action_id, str)
             or not action_id
             or event.get("action_id") != action_id
+            or event.get("parent_id") != record.data["parent_id"]
         ):
             self.report.observed_gaps.append(f"invalid_committed_outcome:{event_id}")
             return
@@ -448,7 +490,10 @@ class _ToolCoverage:
         ):
             self.report.observed_gaps.append(f"committed_execution_owner:{event_id}")
             return
-        self.committed_executions[event_id] = execution_id
+        self.committed[event_id] = (
+            execution_id,
+            _ToolPayload.from_event(record, event),
+        )
         self.outcome(action_id, event_id, status, run_id)
 
     def start(self, action_id: str, execution_id: str, run_id: str | None) -> None:
@@ -510,7 +555,13 @@ class _ToolCoverage:
             self.report.observed_gaps.append(f"duplicate_worker_outcome:{event_id}")
             return
         self.result_actions.add((action_id, run_id))
-        self.results[event_id] = (action_id, status, run_id, execution_id)
+        self.results[event_id] = (
+            action_id,
+            status,
+            run_id,
+            execution_id,
+            _ToolPayload.from_event(record, payload),
+        )
         if finish is not None and finish != "unfinished":
             self.post_run_results[event_id] = _worker_digest(payload)
 
@@ -533,17 +584,18 @@ class _ToolCoverage:
         self.outcome_actions.add((action_id, run_id))
 
     def finish(self) -> None:
-        for event_id, execution_id in self.committed_executions.items():
+        for event_id, (execution_id, _) in self.committed.items():
             result = self.results.get(event_id)
             if (result is None and execution_id is not None) or (
                 result is not None and result[3] != execution_id
             ):
                 self.report.observed_gaps.append(f"committed_worker_result:{event_id}")
-        for event_id, (action_id, status, run_id, _) in self.results.items():
+        for event_id, (action_id, status, run_id, _, worker) in self.results.items():
             native = self.native.get(event_id)
             canonical = self.outcomes.get(event_id)
-            policy_error = (
-                event_id in self.committed_executions
+            committed = self.committed.get(event_id)
+            rewritten_as_error = (
+                committed is not None
                 and canonical == (action_id, "error", run_id)
                 and status == "success"
                 and self.report.events[event_id] == "ObservationEvent"
@@ -555,15 +607,23 @@ class _ToolCoverage:
                     or not _matches_status(status, native[1])
                 )
             ) or (canonical is not None and canonical != (action_id, status, run_id))
-            if crossed and not policy_error:
+            if crossed and not rewritten_as_error:
                 self.report.observed_gaps.append(f"crossed_outcome:{event_id}")
+                continue
+            if committed is not None and not worker.matches(
+                committed[1], rewritten_as_error=rewritten_as_error
+            ):
+                self.report.observed_gaps.append(f"committed_worker_payload:{event_id}")
                 continue
             if canonical is None:
                 self.report.observed_gaps.append(f"unbound_worker_outcome:{event_id}")
             elif event_id in self.post_run_results and (
-                self.post_run_results[event_id] != self.native_values[event_id]
-                or status == "cancelled"
+                status == "cancelled"
                 or (run_id, action_id) in self.interrupted
+                or (
+                    committed is None
+                    and self.post_run_results[event_id] != self.native_values[event_id]
+                )
             ):
                 self.report.observed_gaps.append(f"late_worker_outcome:{event_id}")
             if canonical is None and (
