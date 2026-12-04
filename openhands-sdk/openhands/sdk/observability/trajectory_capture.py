@@ -149,13 +149,15 @@ class ShadowCapture:
     ) -> None:
         self.journal = journal
         self.witness = witness
-        self.origin = origin
+        self.origin: Origin = origin
         self.shadow_failed = journal is None
         self.last_run: tuple[str, str] | None = None
+        self._sink: ShadowCapture = self
+        self.child_scope_data: dict[str, str] = {}
 
     @property
     def enabled(self) -> bool:
-        return not self.shadow_failed or self.witness is not None
+        return not self._sink.shadow_failed or self._sink.witness is not None
 
     @classmethod
     def from_environment(cls, conversation_id: str) -> "ShadowCapture | None":
@@ -225,6 +227,15 @@ class ShadowCapture:
                     record_id=f"tool_outcome:{event_id}",
                 )
 
+    def for_child(self, conversation_id: str, operation_id: str) -> "ShadowCapture":
+        child = ShadowCapture(None, origin=self.origin)
+        child._sink = self._sink
+        child.child_scope_data = {
+            "child_conversation_id": conversation_id,
+            "child_operation_id": operation_id,
+        }
+        return child
+
     def append_tool_result(
         self,
         action_id: str,
@@ -292,7 +303,9 @@ class ShadowCapture:
     ) -> None:
         run = _RUN.get()
         run_id = run.run_id if run is not None and run.capture is self else None
-        witness = self.witness
+        data = {**data, **self.child_scope_data}
+        sink = self._sink
+        witness = sink.witness
         if witness is not None:
             try:
                 evidence = boundary_evidence(kind, run_id, data, payloads)
@@ -300,20 +313,20 @@ class ShadowCapture:
                     key, checksum = evidence
                     witness.append(
                         "receipt",
-                        {"key": key, "sha256": checksum},
+                        {"key": key, "sha256": checksum, **self.child_scope_data},
                         run_id=run_id,
                         record_id=key,
                     )
             except Exception as exc:
-                self.witness = None
+                sink.witness = None
                 logger.error(
                     "Trajectory witness failed for %s at %s (%s)",
                     witness.conversation_id,
                     kind,
                     type(exc).__name__,
                 )
-        journal = self.journal
-        if journal is not None and not self.shadow_failed:
+        journal = sink.journal
+        if journal is not None and not sink.shadow_failed:
             try:
                 journal.append(
                     kind,
@@ -323,7 +336,7 @@ class ShadowCapture:
                     payloads=payloads,
                 )
             except Exception as exc:
-                self.shadow_failed = True
+                sink.shadow_failed = True
                 logger.error(
                     "Trajectory shadow failed for %s at %s (%s)",
                     journal.conversation_id,
@@ -378,6 +391,32 @@ class Operation:
 _OPERATION: ContextVar[Operation | None] = ContextVar(
     "trajectory_operation", default=None
 )
+
+
+@dataclass(frozen=True)
+class ToolExecution:
+    run: Run | None
+    action: object
+    action_id: str
+    execution_id: str
+
+
+_TOOL_EXECUTION: ContextVar[ToolExecution | None] = ContextVar(
+    "trajectory_tool_execution", default=None
+)
+
+
+@contextmanager
+def bind_tool_execution(
+    action: object, action_id: str, execution_id: str
+) -> Iterator[None]:
+    token = _TOOL_EXECUTION.set(
+        ToolExecution(_RUN.get(), action, action_id, execution_id)
+    )
+    try:
+        yield
+    finally:
+        _TOOL_EXECUTION.reset(token)
 
 
 def active_capture() -> ShadowCapture | None:
@@ -448,6 +487,84 @@ def capture_operation(
         _ATTEMPT.reset(attempt_token)
         _REQUEST.reset(request_token)
         _OPERATION.reset(operation_token)
+
+
+@contextmanager
+def _suspend_capture() -> Iterator[None]:
+    variables: list[ContextVar[Any]] = [
+        _RUN,
+        _ADMISSION,
+        _INGRESS,
+        _REQUEST,
+        _ATTEMPT,
+        _TOOL_ERROR,
+        _TOOL_EXECUTION,
+        _TOOL_ACTION,
+        _OPERATION,
+    ]
+    tokens = [variable.set(None) for variable in variables]
+    try:
+        yield
+    finally:
+        for token in reversed(tokens):
+            token.var.reset(token)
+
+
+@contextmanager
+def capture_child(
+    parent: ShadowCapture | None,
+    action: object | None,
+    task_id: str,
+    conversation_id: str,
+    *,
+    capture_history: bool,
+) -> Iterator[ShadowCapture | None]:
+    child = None
+    execution = _TOOL_EXECUTION.get()
+    run = _RUN.get()
+    if (
+        parent is not None
+        and parent.enabled
+        and run is not None
+        and run.capture is parent
+        and action is not None
+        and execution is not None
+        and execution.run is run
+        and execution.action is action
+    ):
+        operation_id = uuid4().hex
+        parent.append(
+            "child_operation",
+            {
+                "operation_id": operation_id,
+                "action_id": execution.action_id,
+                "execution_id": execution.execution_id,
+                "task_id": task_id,
+                "child_id": conversation_id,
+            },
+        )
+        child = parent.for_child(conversation_id, operation_id)
+        if not capture_history:
+            child.append(
+                "capture_gap",
+                {
+                    "gap_id": uuid4().hex,
+                    "kind": "child_operation",
+                    "error_type": "uncaptured_child_history",
+                },
+            )
+    with _suspend_capture():
+        status = "completed"
+        try:
+            yield child if capture_history else None
+        except BaseException as error:
+            status = (
+                "cancelled" if isinstance(error, asyncio.CancelledError) else "error"
+            )
+            raise
+        finally:
+            if child is not None:
+                child.append("child_operation_end", {"status": status})
 
 
 @contextmanager

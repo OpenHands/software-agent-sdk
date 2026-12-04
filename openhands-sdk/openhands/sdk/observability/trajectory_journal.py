@@ -219,8 +219,18 @@ def boundary_evidence(
             key = data["execution_id"]
         case "tool_batch_interrupted":
             key = data["interrupt_id"]
+        case "child_operation":
+            key = data["operation_id"]
+        case "child_operation_end":
+            key = data["child_operation_id"]
         case "capture_gap":
             key = data["gap_id"]
         case _:
             return None
+    if "child_operation_id" in data:
+        values = {
+            "child_conversation_id": data["child_conversation_id"],
+            "child_operation_id": data["child_operation_id"],
+            "value": values,
+        }
     return f"{kind}:{key}", digest(encode(values))

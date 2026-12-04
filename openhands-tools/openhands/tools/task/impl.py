@@ -35,12 +35,19 @@ class TaskExecutor(ToolExecutor):
                 description=action.description,
                 resume=action.resume,
                 conversation=conversation,
+                _action=action,
+            )
+            child_conversation_id = (
+                str(task.conversation_id)
+                if self._manager._capture_for_parent(conversation) is not None
+                else None
             )
             match task.status:
                 case TaskStatus.COMPLETED:
                     return TaskObservation.from_text(
                         text=task.result or "Task completed with no result.",
                         task_id=task.id,
+                        child_conversation_id=child_conversation_id,
                         subagent=action.subagent_type,
                         status=task.status,
                     )
@@ -48,6 +55,7 @@ class TaskExecutor(ToolExecutor):
                     return TaskObservation.from_text(
                         text=task.error or "Task failed.",
                         task_id=task.id,
+                        child_conversation_id=child_conversation_id,
                         subagent=action.subagent_type,
                         status=task.status,
                         is_error=True,

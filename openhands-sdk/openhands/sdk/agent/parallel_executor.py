@@ -36,7 +36,10 @@ from openhands.sdk.event.error_classification import (
 from openhands.sdk.event.llm_convertible import AgentErrorEvent, ObservationEvent
 from openhands.sdk.logger import get_logger
 from openhands.sdk.observability.laminar import record_tool_result
-from openhands.sdk.observability.trajectory_capture import active_capture
+from openhands.sdk.observability.trajectory_capture import (
+    active_capture,
+    bind_tool_execution,
+)
 from openhands.sdk.observability.utils import extract_action_name
 
 
@@ -343,7 +346,8 @@ class ParallelToolExecutor:
                         "tool_start",
                         {"action_id": action.id, "execution_id": execution_id},
                     )
-                    return tool_runner(action)
+                    with bind_tool_execution(action.action, action.id, execution_id):
+                        return tool_runner(action)
 
                 execute = execute_with_start
             results = self._run_locked(action, execute, tool)
