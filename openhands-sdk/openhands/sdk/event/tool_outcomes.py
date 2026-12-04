@@ -36,25 +36,30 @@ class CommittedToolOutcome(TypedDict):
     execution_id: str | None
 
 
+def tool_outcome_status(event: ToolOutcome) -> ToolStatus:
+    if isinstance(event, ObservationEvent):
+        return "error" if event.observation.is_error else "success"
+    if isinstance(event, AgentErrorEvent):
+        return "cancelled" if event.cancelled else "error"
+    return "rejected"
+
+
 def committed_tool_outcome(
     event: Event, *, copied: bool = False
 ) -> CommittedToolOutcome | None:
+    if not isinstance(
+        event, (ObservationEvent, AgentErrorEvent, UserRejectObservation)
+    ):
+        return None
+    if isinstance(event, AgentErrorEvent) and (
+        event.action_id is None or (copied and not event.cancelled)
+    ):
+        return None
     binding = _TOOL_RESULT_EXECUTION.get() if not copied else None
     execution_id = (
         binding[1] if binding is not None and binding[0] == event.id else None
     )
-    status: ToolStatus
-    if isinstance(event, ObservationEvent):
-        status = "error" if event.observation.is_error else "success"
-    elif isinstance(event, AgentErrorEvent):
-        if event.action_id is None or (copied and not event.cancelled):
-            return None
-        status = "cancelled" if event.cancelled else "error"
-    elif isinstance(event, UserRejectObservation):
-        status = "rejected"
-    else:
-        return None
-    return {"status": status, "execution_id": execution_id}
+    return {"status": tool_outcome_status(event), "execution_id": execution_id}
 
 
 def iter_tool_outcome_candidates(

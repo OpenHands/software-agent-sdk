@@ -34,6 +34,7 @@ from openhands.sdk.event.error_classification import (
     FailureKind,
 )
 from openhands.sdk.event.llm_convertible import AgentErrorEvent, ObservationEvent
+from openhands.sdk.event.tool_outcomes import tool_outcome_status
 from openhands.sdk.logger import get_logger
 from openhands.sdk.observability.laminar import record_tool_result
 from openhands.sdk.observability.trajectory_capture import (
@@ -369,16 +370,7 @@ class ParallelToolExecutor:
         if capture is not None and not (late and cancelled):
             for result in results:
                 if isinstance(result, (AgentErrorEvent, ObservationEvent)):
-                    status = (
-                        "cancelled"
-                        if cancelled
-                        else (
-                            "success"
-                            if isinstance(result, ObservationEvent)
-                            and not result.observation.is_error
-                            else "error"
-                        )
-                    )
+                    status = tool_outcome_status(result)
                     capture.append_tool_result(
                         action.id, status, result, execution_id=execution_id, late=late
                     )
