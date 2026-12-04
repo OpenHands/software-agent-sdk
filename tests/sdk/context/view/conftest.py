@@ -64,7 +64,7 @@ def create_action_event(
 
 
 def create_observation_event(
-    tool_call_id: str,
+    action: ActionEvent | str,
     content: str = "Success",
     tool_name: str = "test_tool",
 ) -> ObservationEvent:
@@ -76,7 +76,7 @@ def create_observation_event(
     return ObservationEvent(
         observation=observation,
         tool_name=tool_name,
-        tool_call_id=tool_call_id,
-        action_id="action_event_id",
+        tool_call_id=action.tool_call_id if isinstance(action, ActionEvent) else action,
+        action_id=action.id if isinstance(action, ActionEvent) else "action_event_id",
         source="environment",
     )
