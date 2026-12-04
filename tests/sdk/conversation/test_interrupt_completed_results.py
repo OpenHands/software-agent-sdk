@@ -15,6 +15,7 @@ from pydantic import PrivateAttr
 
 from openhands.sdk import Action, Agent, Observation, Tool, ToolDefinition
 from openhands.sdk.agent import parallel_executor
+from openhands.sdk.context.view import View
 from openhands.sdk.conversation import LocalConversation
 from openhands.sdk.event import ActionEvent, AgentErrorEvent, ObservationEvent
 from openhands.sdk.llm import (
@@ -421,3 +422,86 @@ def test_reused_tool_id_keeps_both_results_after_cold_resume(tmp_path):
     assert [message.tool_call_id for message in results] == ["reused-id", "reused-id"]
     assert "Error validating tool" in results[0].model_dump_json()
     assert results[1].content == [TextContent(text="Receipt committed successfully")]
+
+
+@pytest.mark.parametrize("failed_operation", ["write", "wait"])
+async def test_parallel_error_and_success_keep_their_native_actions(
+    tmp_path, monkeypatch, failed_operation
+):
+    calls = []
+
+    def fixture_outcome(self, action, conversation=None):
+        calls.append(action.operation)
+        if action.operation == failed_operation:
+            raise ValueError("fixture error")
+        return ReceiptObservation.from_text("fixture success")
+
+    monkeypatch.setattr(ReceiptExecutor, "__call__", fixture_outcome)
+    register_tool(ReceiptTool.name, ReceiptTool)
+    batch = [
+        MessageToolCall(
+            id="shared",
+            name=ReceiptTool.name,
+            arguments=json.dumps({"operation": operation, "path": "unused"}),
+            origin="completion",
+        )
+        for operation in ("write", "wait")
+    ]
+    llm = RecordingLLM.from_messages(
+        [
+            Message(role="assistant", content=[], tool_calls=batch),
+            Message(role="assistant", content=[TextContent(text="Done.")]),
+        ]
+    )
+    agent = Agent(
+        llm=llm, tools=[Tool(name=ReceiptTool.name)], tool_concurrency_limit=2
+    )
+
+    def open_conversation(conversation_id: UUID | None = None):
+        return LocalConversation(
+            agent,
+            conversation_id=conversation_id,
+            workspace=tmp_path,
+            persistence_dir=tmp_path / "state",
+            visualizer=None,
+            delete_on_close=False,
+            max_iteration_per_run=2,
+        )
+
+    with closing(open_conversation()) as conversation:
+        conversation_id = conversation.state.id
+        conversation.send_message("Check both fixture outcomes.")
+        await conversation.arun()
+        assert sorted(calls) == ["wait", "write"]
+        assert isinstance(llm, RecordingLLM)
+        replies = [message for message in llm.inputs[-1] if message.role == "tool"]
+        assert [reply.tool_call_id for reply in replies] == ["shared", "shared"]
+        assert sum("fixture error" in reply.model_dump_json() for reply in replies) == 1
+        assert (
+            sum("fixture success" in reply.model_dump_json() for reply in replies) == 1
+        )
+
+    with closing(open_conversation(conversation_id)) as reopened:
+        events = list(reopened.state.events)
+        assert not reopened.state.get_unmatched_actions(events)
+        view = View.from_events(events)
+        actions = {
+            event.id: event for event in events if isinstance(event, ActionEvent)
+        }
+        assert len(actions) == 2
+        (error,) = [
+            event for event in view.events if isinstance(event, AgentErrorEvent)
+        ]
+        (result,) = [
+            event for event in view.events if isinstance(event, ObservationEvent)
+        ]
+        assert error.action_id is not None
+        assert {error.action_id, result.action_id} == actions.keys()
+        failed_action = actions[error.action_id].action
+        assert isinstance(failed_action, ReceiptAction)
+        assert failed_action.operation == failed_operation
+        assert "fixture error" in error.error
+        assert isinstance(result.observation, ReceiptObservation)
+        assert result.observation.to_llm_content[0] == TextContent(
+            text="fixture success"
+        )
