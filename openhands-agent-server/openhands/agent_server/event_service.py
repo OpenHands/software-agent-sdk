@@ -308,6 +308,7 @@ class _RunDispatch:
     generation: int
     started: asyncio.Future[bool]
     start_head: str | None = None
+    task: asyncio.Task | None = None
     inputs: set[str] = field(default_factory=set)
     changed: asyncio.Event = field(default_factory=asyncio.Event)
     ended: bool = False
@@ -1268,7 +1269,7 @@ class EventService:
                             current.changed.clear()
                             await current.changed.wait()
                             continue
-                    task = self._run_task
+                    task = current.task
                     if task is None:
                         break
                     await asyncio.wait({task})
@@ -1385,12 +1386,25 @@ class EventService:
         try:
             with self._input_run_write_lock:
                 stored = self._input_run_path(event_id).read_text()
-                if stored in {"pending", f"attempt:{run_id}"}:
+                if stored == "pending" or stored.startswith("attempt:"):
                     self._save_input_run(event_id, f"seen:{run_id}")
         except FileNotFoundError:
             return
         except (OSError, ValueError, Unavailable, ConversationOwnershipLostError):
             logger.warning("Trajectory input observation could not be persisted")
+
+    def _unresolved_input_dispatches(self, capture_id: str) -> set[str]:
+        outbox = self._trajectory_ingress
+        assert outbox is not None
+        pending = set()
+        for event_id in outbox.unresolved_input_runs(capture_id):
+            with suppress(OSError, ValueError):
+                if str(UUID(event_id)) != event_id:
+                    continue
+                stored = self._input_run_path(event_id).read_text()
+                if stored == "pending" or stored.startswith("attempt:"):
+                    pending.add(event_id)
+        return pending
 
     def _claim_input_run(
         self, receipt: IngressReceipt, event_id: str, newly_saved: bool
@@ -2109,6 +2123,10 @@ class EventService:
                 raise Unavailable(
                     "Trajectory ingress checkpoint is unavailable"
                 ) from error
+            if base_state_exists:
+                self._input_dispatch_watch = await self.run_state_op(
+                    self._unresolved_input_dispatches, capture.capture_id
+                )
             if self._trajectory_ingress.has_capture_gap(capture.capture_id):
                 await self.run_state_op(capture.mark_checkpoint_gap)
             self._start_trajectory_receipts()
@@ -2541,21 +2559,30 @@ class EventService:
             )
             self._run_dispatch = dispatch
 
+            def persist_observed_input(run_id: str, event_id: str) -> None:
+                loop.run_in_executor(
+                    self._state_executor,
+                    self._record_native_input,
+                    run_id,
+                    event_id,
+                )
+
             def mark_dispatch(started: bool, head: str | None = None) -> None:
                 if dispatch is not None and not dispatch.started.done():
                     dispatch.start_head = head
                     dispatch.observe_input(head)
                     dispatch.started.set_result(started)
+                    if (
+                        head is not None
+                        and head != input_id
+                        and head in self._input_dispatch_watch
+                    ):
+                        persist_observed_input(dispatch.ticket.run_id, head)
 
             def observe_input(event_id: str) -> None:
                 if dispatch is not None and event_id not in dispatch.inputs:
                     dispatch.observe_input(event_id)
-                    loop.run_in_executor(
-                        self._state_executor,
-                        self._record_native_input,
-                        dispatch.ticket.run_id,
-                        event_id,
-                    )
+                    persist_observed_input(dispatch.ticket.run_id, event_id)
 
             ticket = admission
             if admission is not None and dispatch is not None:
@@ -2781,7 +2808,13 @@ class EventService:
             # coroutine enters its own try/finally.
             self._run_task.add_done_callback(settle)
             if dispatch is not None:
-                self._run_task.add_done_callback(lambda _: mark_dispatch(False))
+                dispatch.task = self._run_task
+
+                def finish_dispatch(_task: asyncio.Task) -> None:
+                    dispatch.finish()
+                    mark_dispatch(False)
+
+                self._run_task.add_done_callback(finish_dispatch)
         if input_id is not None and on_admitted is not None and dispatch is not None:
             if not await asyncio.shield(dispatch.started):
                 return False

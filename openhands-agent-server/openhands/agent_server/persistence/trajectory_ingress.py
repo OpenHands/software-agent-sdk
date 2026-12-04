@@ -262,6 +262,20 @@ class IngressOutbox:
         with self._lock:
             return (reference, "completed") in self._entries
 
+    def unresolved_input_runs(self, capture_id: str) -> set[str]:
+        with self._lock:
+            return {
+                event_id
+                for (reference, phase), entry in self._entries.items()
+                if phase == "accepted"
+                and entry.receipt.capture_id == capture_id
+                and entry.receipt.body.get("kind") == "input"
+                and entry.receipt.body.get("run_requested") is True
+                and (reference, "completed") not in self._entries
+                and reference not in self._conflicts
+                and isinstance(event_id := entry.receipt.body.get("event_id"), str)
+            }
+
     def stopped_after_request(self, reference: str) -> bool:
         with self._lock:
             requested = self._entries[reference, "requested"]
