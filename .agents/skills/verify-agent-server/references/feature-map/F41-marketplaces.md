@@ -597,6 +597,14 @@ Preconditions:
 
 ## Gotchas
 
+- Agent Canvas does not call these routes yet and pins an Agent Server
+  release that predates them; the Canvas side is OpenHands/OpenHands#20199
+  (add marketplaces from other repositories) and #20198 (one Marketplace for
+  the whole catalog), under OpenHands/OpenHands#20050. The default
+  marketplace lists `mcp`, `app` and `automation` entries only once the
+  extensions repository declares its `catalogs` (OpenHands/extensions#1029);
+  until then it lists skills and plugins.
+
 - `EXTENSIONS_PATH` and `OH_REGISTERED_MARKETPLACES` are read by the server
   process, so the family sets them with `restart --env` once the fixture
   paths exist; `OH_PUBLIC_CATALOG_ENABLED` is read per request but also
