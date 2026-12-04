@@ -1252,6 +1252,7 @@ class Attempt:
     usage_observation: UsageObservation | None = None
     header_cost_observed: bool = False
     header_cost: float | None = None
+    usage_recorded: bool = False
     received: bool = False
     stream_index: int = 0
     stream_bytes: int = 0
@@ -1352,6 +1353,18 @@ def capture_attempt() -> Iterator[None]:
             if attempt.usage_scope is not None:
                 if status == "completed":
                     request.selected_attempt = attempt.id
+                elif (
+                    status == "failed"
+                    and attempt.streaming
+                    and not attempt.usage_recorded
+                    and attempt.header_cost is not None
+                ):
+                    record_usage(
+                        served_model=None,
+                        tokens=None,
+                        cost=attempt.header_cost,
+                        cost_source="provider_header",
+                    )
                 request.capture.append(
                     "attempt_end",
                     {
@@ -1538,6 +1551,7 @@ def record_usage(
     attempt = active_usage_attempt()
     if attempt is None:
         return
+    attempt.usage_recorded = True
     scope = attempt.usage_scope
     attempt.request.capture.append(
         "attempt_usage",

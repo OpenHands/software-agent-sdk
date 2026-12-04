@@ -1,5 +1,6 @@
 import json
 from collections import deque
+from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 
@@ -40,6 +41,7 @@ def _responses_reply(model, usage):
 def usage_provider():
     calls = []
     failure_headers = deque()
+    stream_replies = deque()
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
@@ -59,7 +61,11 @@ def usage_provider():
                 return
             model = request["model"]
             stream = request.get("stream")
+            empty = None
             header = _COST_HEADERS[len(calls) % len(_COST_HEADERS)] if stream else None
+            if stream and stream_replies:
+                header, empty = stream_replies.popleft()
+            interrupted = empty is not None
             calls.append(header)
             tokens = (-8, 0) if stream else (10, 5)
             usage: dict[str, int | float] = {
@@ -71,6 +77,14 @@ def usage_provider():
                 usage.update(input_tokens=tokens[0], output_tokens=tokens[1])
                 reply = _responses_reply(model, usage)
                 events = [{"type": "response.completed", "response": reply}]
+                partial = {
+                    "type": "response.output_text.delta",
+                    "item_id": "msg_probe",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "sequence_number": 1,
+                    "delta": "Partial",
+                }
             else:
                 usage.update(prompt_tokens=tokens[0], completion_tokens=tokens[1])
                 base = {"id": "chat_probe", "model": model, "created": 1}
@@ -93,21 +107,30 @@ def usage_provider():
                     },
                     {**chunk, "choices": [], "usage": usage},
                 ]
+                partial = {
+                    **chunk,
+                    "choices": [{"index": 0, "delta": message, "finish_reason": None}],
+                }
             if stream:
+                if interrupted:
+                    events = [] if empty else [partial]
                 body = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
                 content_type = "text/event-stream"
             else:
                 body = json.dumps(reply)
                 content_type = "application/json"
-            self.reply(200, content_type, body, header)
+            self.reply(200, content_type, body, header, interrupted=interrupted)
 
-        def reply(self, status, content_type, body, header):
+        def reply(self, status, content_type, body, header, *, interrupted=False):
             content = body.encode()
             self.send_response(status)
             self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(content)))
+            self.send_header(
+                "Content-Length", str(len(content) + (100 if interrupted else 0))
+            )
             if header is not None:
-                self.send_header("x-litellm-response-cost", header)
+                for value in header if isinstance(header, tuple) else (header,):
+                    self.send_header("x-litellm-response-cost", value)
             self.end_headers()
             self.wfile.write(content)
 
@@ -115,7 +138,12 @@ def usage_provider():
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        yield f"http://127.0.0.1:{server.server_port}/v1", calls, failure_headers
+        yield (
+            f"http://127.0.0.1:{server.server_port}/v1",
+            calls,
+            failure_headers,
+            stream_replies,
+        )
     finally:
         server.shutdown()
         server.server_close()
@@ -126,7 +154,7 @@ def usage_provider():
 def test_invalid_stream_usage_preserves_capture_and_valid_wire_charge(
     usage_provider, tmp_path, api
 ):
-    base_url, calls, _ = usage_provider
+    base_url, calls, _, _ = usage_provider
     llm = LLM(model="openai/gpt-4o", base_url=base_url, api_key="local", num_retries=0)
     messages = [
         Message(role="system", content=[TextContent(text="Reply briefly")]),
@@ -179,7 +207,7 @@ def test_invalid_stream_usage_preserves_capture_and_valid_wire_charge(
 async def test_failed_attempt_records_its_http_cost(
     usage_provider, tmp_path, api, stream
 ):
-    base_url, calls, failures = usage_provider
+    base_url, calls, failures, _ = usage_provider
     failures.extend(["0.02", None, "nan", "0"])
     llm = LLM(
         model="openai/gpt-4o",
@@ -217,7 +245,7 @@ async def test_failed_attempt_records_its_http_cost(
 
 
 def test_fallback_does_not_inherit_the_primary_attempt_cost(usage_provider, tmp_path):
-    base_url, calls, failures = usage_provider
+    base_url, calls, failures, _ = usage_provider
     failures.extend(["0.02", None])
     fallback = LLM(
         model="openai/gpt-4o", base_url=base_url, api_key="local", num_retries=0
@@ -255,7 +283,7 @@ def test_fallback_does_not_inherit_the_primary_attempt_cost(usage_provider, tmp_
 def test_unrelated_http_errors_do_not_supply_a_charge(
     usage_provider, tmp_path, monkeypatch, conflicting
 ):
-    base_url, _, failures = usage_provider
+    base_url, _, failures, _ = usage_provider
     failures.extend(["0.02", "0.03"])
 
     def fail(**_):
@@ -279,6 +307,67 @@ def test_unrelated_http_errors_do_not_supply_a_charge(
 
     with journal.read() as (_, records):
         assert all(record.kind != "attempt_usage" for record, _ in records)
+
+
+@pytest.mark.parametrize(
+    "api", ["completion", "acompletion", "responses", "aresponses"]
+)
+@pytest.mark.parametrize(
+    "header,empty,expected",
+    [
+        ("0.02", False, 0.02),
+        ("0", True, 0.0),
+        (("0.02", "0.06"), False, None),
+        (None, True, None),
+    ],
+)
+async def test_interrupted_stream_cost(
+    usage_provider, tmp_path, api, header, empty, expected
+):
+    base_url, calls, _, stream_replies = usage_provider
+    stream_replies.extend([(header, empty), ("0.25", None)])
+    llm = LLM(
+        model="openai/gpt-4o",
+        base_url=base_url,
+        api_key="local",
+        num_retries=2,
+        retry_min_wait=0,
+        retry_max_wait=0,
+    )
+    journal = Journal(tmp_path / "shadow", "usage")
+    capture = ShadowCapture(journal)
+    messages = [Message(role="user", content=[TextContent(text="Say OK")])]
+    terminal = api in {"responses", "aresponses"} and not empty
+    error = pytest.raises(httpx.TransportError) if terminal else nullcontext()
+    with error, capture_run(capture, lambda: None, lambda: "finished"):
+        result = getattr(llm, api)(messages, stream=True, on_token=lambda _: None)
+        if api.startswith("a"):
+            result = await result
+        assert result.message.content[0].text == "OK"
+    capture.close()
+
+    assert calls == ([header] if terminal else [header, "0.25"])
+    with journal.read() as (_, records):
+        rows = [record for record, _ in records]
+    ends = [row.data for row in rows if row.kind == "attempt_end"]
+    assert [row["status"] for row in ends] == (
+        ["failed"] if terminal else ["failed", "completed"]
+    )
+    assert (
+        any(
+            row.kind == "stream_fragment"
+            and row.data["attempt_id"] == ends[0]["attempt_id"]
+            for row in rows
+        )
+        is not empty
+    )
+    evidence = [row.data for row in rows if row.kind == "attempt_usage"]
+    expected_costs = [] if terminal else [(ends[-1]["attempt_id"], 0.25)]
+    if expected is not None:
+        expected_costs.insert(0, (ends[0]["attempt_id"], expected))
+    assert [(row["attempt_id"], row["cost_usd"]) for row in evidence] == expected_costs
+    assert all(row["cost_source"] == "provider_header" for row in evidence)
+    assert all(row["tokens"] is None for row in evidence)
 
 
 @pytest.mark.parametrize(("raw", "expected"), [(None, 0.23), ("nan", None), ("0", 0.0)])

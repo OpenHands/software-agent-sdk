@@ -178,13 +178,14 @@ def observe_chat_usage(kwargs: dict[str, Any]) -> dict[str, Any]:
     return {**kwargs, "logger_fn": observe}
 
 
-def observe_chat_stream(stream: object) -> None:
+def observe_chat_stream(stream: object, *, collect_usage: bool = True) -> None:
     attempt = active_usage_attempt()
     if attempt is None or not isinstance(stream, CustomStreamWrapper):
         return
     attempt.header_cost_observed, attempt.header_cost = _header_cost(stream)
     if (
-        not attempt.openai_adapter
+        not collect_usage
+        or not attempt.openai_adapter
         or type(stream) is not CustomStreamWrapper
         or stream.custom_llm_provider != "openai"
     ):
