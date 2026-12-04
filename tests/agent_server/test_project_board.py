@@ -1261,13 +1261,20 @@ def _signals(tracker: TurnTracker, *events: Event) -> list:
 
 def test_tracker_reads_a_turn_from_its_events():
     tracker = TurnTracker()
+    reply = _message("agent", "Postgres or SQLite?")
+    judged = ResolutionState(
+        request="Pick a database.",
+        reply="Postgres or SQLite?",
+        actions=["terminal: ls"],
+    )
+    judged._reply_event_id = reply.id
 
     signals = _signals(
         tracker,
         _message("user", "Pick a database.", sender="conversation:cat"),
         _status("running"),
         _action("terminal", "ls"),
-        _message("agent", "Postgres or SQLite?"),
+        reply,
         _status("finished"),
     )
 
@@ -1280,11 +1287,7 @@ def test_tracker_reads_a_turn_from_its_events():
             text="Postgres or SQLite?",
             sender="conversation:cat",
             sender_known=True,
-            judged=ResolutionState(
-                request="Pick a database.",
-                reply="Postgres or SQLite?",
-                actions=["terminal: ls"],
-            ),
+            judged=judged,
         ),
     ]
 

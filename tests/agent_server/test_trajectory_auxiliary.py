@@ -1,0 +1,209 @@
+import json
+from contextlib import closing
+from uuid import uuid4
+
+import pytest
+from litellm import ModelResponse
+from pydantic import SecretStr
+
+from openhands.sdk import Agent, LocalConversation
+from openhands.sdk.context.condenser import LLMSummarizingCondenser
+from openhands.sdk.conversation.goal import GoalOutcome, run_goal
+from openhands.sdk.event import MessageEvent
+from openhands.sdk.event.condenser import Condensation, CondensationRequest
+from openhands.sdk.llm import LLM
+from openhands.sdk.llm.meta_profile_store import MetaProfileStore
+from openhands.sdk.observability.trajectory_journal import Journal
+from openhands.sdk.tool.builtins import (
+    ClassifyAndSwitchLLMAction,
+    ClassifyAndSwitchLLMObservation,
+    ClassifyAndSwitchLLMTool,
+)
+
+
+@pytest.fixture
+def enrolled(tmp_path, monkeypatch):
+    conversation_id = uuid4()
+    root = tmp_path / "shadow"
+    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_SPOOL", str(root))
+    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_IDS", str(conversation_id))
+    return conversation_id, root
+
+
+def _llm(usage_id):
+    return LLM(model="gpt-4o", api_key=SecretStr("key"), usage_id=usage_id)
+
+
+def _script_provider(monkeypatch, replies):
+    calls = []
+
+    def provider(**kwargs):
+        calls.append(kwargs["messages"])
+        return ModelResponse(
+            id="provider-response",
+            model="gpt-4o",
+            choices=[
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": next(replies)},
+                }
+            ],
+        )
+
+    monkeypatch.setattr("openhands.sdk.llm.llm.litellm_completion", provider)
+    return calls
+
+
+def _records(root, conversation_id):
+    with Journal(root, str(conversation_id)).read() as (_, items):
+        return [record for record, _ in items]
+
+
+@pytest.mark.parametrize("capture", [False, True])
+def test_title_ask_and_manual_condense_record_detached_attempts(
+    tmp_path, monkeypatch, enrolled, capture
+):
+    conversation_id, root = enrolled
+    if not capture:
+        conversation_id = uuid4()
+    wire = _script_provider(monkeypatch, iter(["Recorded title", "Answer", "Summary"]))
+    agent = Agent(
+        llm=_llm("agent"),
+        condenser=LLMSummarizingCondenser(
+            llm=_llm("summarizer"), max_size=30, keep_first=1
+        ),
+    )
+    with closing(
+        LocalConversation(
+            agent,
+            workspace=str(tmp_path),
+            conversation_id=conversation_id,
+            visualizer=None,
+        )
+    ) as conversation:
+        for index in range(8):
+            conversation.send_message(f"Request {index}")
+        assert conversation.generate_title() == "Recorded title"
+        assert conversation.ask_agent("What did I ask?") == "Answer"
+        conversation.condense()
+        events = list(conversation.state.events)
+    assert len(wire) == 3
+    if not capture:
+        assert not root.exists()
+        return
+
+    records = _records(root, conversation_id)
+    starts = {
+        record.data["operation"]: record.data
+        for record in records
+        if record.kind == "operation_start"
+    }
+    assert starts.keys() == {
+        "title_generation",
+        "ask_agent",
+        "manual_condensation",
+        "condensation_summary",
+    }
+    assert starts["title_generation"]["event_id"] == next(
+        event.id
+        for event in events
+        if isinstance(event, MessageEvent) and event.source == "user"
+    )
+    assert starts["manual_condensation"]["event_id"] == next(
+        event.id for event in events if isinstance(event, CondensationRequest)
+    )
+    assert not starts["manual_condensation"]["expected_provider"]
+    summary = starts["condensation_summary"]
+    assert (
+        summary["parent_operation_id"] == starts["manual_condensation"]["operation_id"]
+    )
+    summary_end = next(
+        record.data
+        for record in records
+        if record.kind == "operation_end"
+        and record.data["operation_id"] == summary["operation_id"]
+    )
+    assert summary_end["result_event_id"] == next(
+        event.id for event in events if isinstance(event, Condensation)
+    )
+    attempts = [record for record in records if record.kind == "attempt_start"]
+    assert [record.data["operation"] for record in attempts] == [
+        "title_generation",
+        "ask_agent",
+        "condensation_summary",
+    ]
+    assert all(record.run_id is None for record in attempts)
+    for record in attempts:
+        operation = starts[record.data["operation"]]
+        assert record.data["operation_id"] == operation["operation_id"]
+        assert record.data["purpose"] == operation["purpose"]
+
+
+def test_goal_judge_links_to_the_finished_run(tmp_path, monkeypatch, enrolled):
+    conversation_id, root = enrolled
+    verdict = json.dumps({"score": 1, "complete": True, "missing": ""})
+    wire = _script_provider(monkeypatch, iter(["Done", verdict]))
+    with closing(
+        LocalConversation(
+            Agent(llm=_llm("agent")),
+            workspace=str(tmp_path),
+            conversation_id=conversation_id,
+            visualizer=None,
+        )
+    ) as conversation:
+        outcome = run_goal(conversation, "Complete the goal", _llm("judge"))
+        assert isinstance(outcome, GoalOutcome)
+        assert outcome.status == "complete"
+    assert len(wire) == 2
+    records = _records(root, conversation_id)
+    (run_end,) = [record for record in records if record.kind == "run_end"]
+    (operation,) = [record for record in records if record.kind == "operation_start"]
+    assert operation.run_id is None
+    assert operation.data["parent_run_id"] == run_end.run_id
+    assert operation.data["event_id"] == run_end.data["branch_head"]
+    attempts = [record for record in records if record.kind == "attempt_start"]
+    assert [record.data["operation"] for record in attempts] == [
+        "agent_turn",
+        "goal_judge",
+    ]
+    assert attempts[1].data["operation_id"] == operation.data["operation_id"]
+
+
+def test_direct_tool_call_keeps_classifier_provenance(tmp_path, monkeypatch, enrolled):
+    conversation_id, root = enrolled
+    wire = _script_provider(monkeypatch, iter(["1"]))
+    (tool,) = ClassifyAndSwitchLLMTool.create(
+        active_meta_profile="fixture",
+        meta_profile={
+            "classifier_model": "classifier",
+            "classes": [{"description": "Review", "model": "fast"}],
+        },
+        meta_profile_llms={"classifier": _llm("classifier"), "fast": _llm("fast")},
+        meta_profile_store=MetaProfileStore(base_dir=tmp_path / "profiles"),
+    )
+    with closing(
+        LocalConversation(
+            Agent(llm=_llm("agent")),
+            workspace=str(tmp_path),
+            conversation_id=conversation_id,
+            visualizer=None,
+        )
+    ) as conversation:
+        conversation._ensure_agent_ready()
+        conversation.agent.add_runtime_tools([tool])
+        result = conversation.execute_tool(
+            "route_task_to_model", ClassifyAndSwitchLLMAction()
+        )
+        assert isinstance(result, ClassifyAndSwitchLLMObservation)
+        assert not result.is_error
+    assert len(wire) == 1
+    records = _records(root, conversation_id)
+    starts = [record for record in records if record.kind == "operation_start"]
+    assert [record.data["operation"] for record in starts] == [
+        "direct_tool_execution",
+        "model_classifier",
+    ]
+    assert starts[1].data["parent_operation_id"] == starts[0].data["operation_id"]
+    (attempt,) = [record for record in records if record.kind == "attempt_start"]
+    assert attempt.data["operation_id"] == starts[1].data["operation_id"]
+    assert attempt.run_id is None

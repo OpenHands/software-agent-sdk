@@ -2090,7 +2090,10 @@ class EventService:
             # call) with the lock released -- both on this worker thread.
             with conversation._state:
                 events = list(conversation._state.events)
-            return controller.on_run_finished(events)
+                head = conversation._state.leaf_event_id
+            return controller.on_run_finished(
+                events, trajectory=conversation._trajectory, event_id=head
+            )
 
         def _user(text: str) -> Message:
             return Message(role="user", content=[TextContent(text=text)])

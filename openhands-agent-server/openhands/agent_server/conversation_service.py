@@ -2970,6 +2970,7 @@ def _generate_title_traced(
     max_length: int,
     on_error: Callable[[Exception], None] | None = None,
     prompt: str | None = None,
+    event_id: str | None = None,
 ) -> str:
     call_context = (
         conversation.get_llm_call_context() if conversation else LLMCallContext()
@@ -2981,6 +2982,10 @@ def _generate_title_traced(
         call_context=call_context,
         on_error=on_error,
         prompt=prompt,
+        trajectory=conversation._trajectory
+        if isinstance(conversation, LocalConversation)
+        else None,
+        event_id=event_id,
     )
 
 
@@ -3031,6 +3036,7 @@ class AutoTitleSubscriber(Subscriber):
                     50,
                     _on_title_error,
                     self.service.stored.prompt,
+                    event.id,
                 )
                 if title and self.service.stored.title is None:
                     await self.service.save_meta(

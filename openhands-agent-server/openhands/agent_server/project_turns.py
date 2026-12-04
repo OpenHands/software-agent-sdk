@@ -240,6 +240,7 @@ class TurnTracker:
     _turn_request: str | None = field(default=None, init=False)
     _turn_actions: list[str] = field(default_factory=list, init=False)
     _last_text: str | None = field(default=None, init=False)
+    _last_text_event_id: str | None = field(default=None, init=False)
     _last_score: float | None = field(default=None, init=False)
     _seen_agent_output: bool = field(default=False, init=False)
     # The question of the ``ask_user`` card the turn ended on: the user owes
@@ -355,6 +356,14 @@ class TurnTracker:
         # A card asks the user by construction; any other reply is the
         # judge's to read, and counts as finished until it has.
         turn: TurnOutcome = "asking" if card else "finished"
+        resolution = None
+        if card is None:
+            resolution = ResolutionState(
+                request=self._turn_request,
+                reply=self._last_text,
+                actions=self._turn_actions,
+            )
+            resolution._reply_event_id = self._last_text_event_id
         ended = TurnEnded(
             turn=turn,
             ask=card,
@@ -362,13 +371,7 @@ class TurnTracker:
             text=self._last_text,
             sender=self._turn_sender,
             sender_known=self._turn_known,
-            judged=None
-            if card is not None
-            else ResolutionState(
-                request=self._turn_request,
-                reply=self._last_text,
-                actions=self._turn_actions,
-            ),
+            judged=resolution,
         )
         self._reset()
         self._turn_open = False
@@ -397,11 +400,13 @@ class TurnTracker:
         self._turn_open = True
         if text:
             self._last_text = text
+            self._last_text_event_id = event.id
         if event.critic_result is not None:
             self._last_score = event.critic_result.score
 
     def _reset(self) -> None:
         self._last_text = None
+        self._last_text_event_id = None
         self._last_score = None
         self._seen_agent_output = False
         self._card = None

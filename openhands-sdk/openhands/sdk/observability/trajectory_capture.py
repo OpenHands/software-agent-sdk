@@ -8,9 +8,10 @@ from functools import cache, wraps
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from threading import Lock
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
+from litellm.llms.base_llm.base_utils import type_to_response_format_param
 from pydantic import BaseModel
 
 from openhands.sdk.logger import get_logger
@@ -388,6 +389,7 @@ class Operation:
     id: str
     kind: str
     purpose: str
+    action_id: str | None
     result_event_id: str | None = None
 
 
@@ -417,7 +419,8 @@ def bind_tool_execution(
         ToolExecution(_RUN.get(), action, action_id, execution_id)
     )
     try:
-        yield
+        with bind_tool_action(action_id):
+            yield
     finally:
         _TOOL_EXECUTION.reset(token)
 
@@ -435,23 +438,28 @@ def capture_operation(
     operation: str,
     purpose: str,
     *,
-    capture: ShadowCapture | None = None,
+    capture: ShadowCapture | Literal["active"] | None = "active",
     expected_provider: bool = True,
     event_id: str | None = None,
     action_id: str | None = None,
     parent_run_id: str | None = None,
 ) -> Iterator[Operation | None]:
-    capture = capture if capture is not None else active_capture()
+    if isinstance(capture, str):
+        capture = active_capture()
     if capture is None or not capture.enabled:
         yield None
         return
     parent = _OPERATION.get()
     run = _RUN.get()
+    if parent is not None and parent.capture is not capture:
+        parent = None
     if run is not None and run.capture is capture:
         action_id = action_id or _TOOL_ACTION.get()
     elif capture.last_run is not None and event_id == capture.last_run[1]:
         parent_run_id = parent_run_id or capture.last_run[0]
-    current = Operation(capture, uuid4().hex, operation, purpose)
+    if parent is not None:
+        action_id = action_id or parent.action_id
+    current = Operation(capture, uuid4().hex, operation, purpose, action_id)
     operation_token = _OPERATION.set(current)
     request_token = _REQUEST.set(None)
     attempt_token = _ATTEMPT.set(None)
@@ -462,9 +470,7 @@ def capture_operation(
             "operation": operation,
             "purpose": purpose,
             "expected_provider": expected_provider,
-            "parent_operation_id": parent.id
-            if parent is not None and parent.capture is capture
-            else None,
+            "parent_operation_id": parent.id if parent is not None else None,
             "parent_run_id": parent_run_id,
             "event_id": event_id,
             "action_id": action_id,
@@ -786,6 +792,13 @@ def transport_request(
     request = {key: value for key, value in kwargs.items() if key in _REQUEST_FIELDS}
     extras = kwargs.get("extra_body")
     unsupported = set(kwargs) - _REQUEST_FIELDS - _TRANSPORT_FIELDS - {"extra_body"}
+    response_format = request.get("response_format")
+    if isinstance(response_format, type) and issubclass(response_format, BaseModel):
+        try:
+            request["response_format"] = type_to_response_format_param(response_format)
+        except Exception:
+            request.pop("response_format")
+            unsupported.add("response_format")
     if isinstance(extras, dict):
         request["extra_body"] = {
             k: v for k, v in extras.items() if k in _EXTRA_BODY_FIELDS

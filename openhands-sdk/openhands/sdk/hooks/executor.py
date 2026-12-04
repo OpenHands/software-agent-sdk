@@ -17,6 +17,7 @@ from openhands.sdk.hooks.config import HookDefinition, HookType
 from openhands.sdk.hooks.types import HookDecision, HookEvent
 from openhands.sdk.llm import Message, TextContent, content_to_str
 from openhands.sdk.observability.laminar import observe
+from openhands.sdk.observability.trajectory_capture import capture_operation
 from openhands.sdk.utils import sanitized_env
 
 
@@ -26,6 +27,7 @@ if TYPE_CHECKING:
     from openhands.sdk.llm import LLM
     from openhands.sdk.llm.call_context import LLMCallContext
     from openhands.sdk.llm.utils.metrics import Metrics
+    from openhands.sdk.observability.trajectory_capture import ShadowCapture
 
 
 class HookResult(BaseModel):
@@ -173,6 +175,7 @@ class HookExecutor:
         | ConversationVisualizerBase
         | None = None,
         conversation_stats: "ConversationStats | None" = None,
+        trajectory: "ShadowCapture | None" = None,
     ):
         self.working_dir = working_dir or os.getcwd()
         self.async_process_manager = async_process_manager or AsyncProcessManager()
@@ -185,6 +188,7 @@ class HookExecutor:
         self.persistence_dir = persistence_dir
         self.visualizer = visualizer
         self.conversation_stats = conversation_stats
+        self._trajectory = trajectory
 
     @property
     def llm(self) -> "LLM | None":
@@ -361,11 +365,16 @@ class HookExecutor:
         ]
 
         try:
-            response = hook_llm.generate(
-                messages=messages,
-                store=False,
-                call_context=self.llm_call_context,
-            )
+            with capture_operation(
+                "prompt_hook",
+                f"Evaluate the {event_type} hook event against its policy",
+                capture=self._trajectory,
+            ):
+                response = hook_llm.generate(
+                    messages=messages,
+                    store=False,
+                    call_context=self.llm_call_context,
+                )
             raw = "\n".join(content_to_str(response.message.content))
         except Exception as e:
             logger.warning(
