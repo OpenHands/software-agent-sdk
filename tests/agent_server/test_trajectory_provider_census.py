@@ -182,7 +182,11 @@ def test_scoped_gaps_prevent_a_final_checkpoint(tmp_path, method, path, body, st
 
 @pytest.mark.parametrize(
     "path",
-    ["/v1/chat/completions", f"/_trajectory/{uuid4()}/v1/responses", "/v1/messages"],
+    [
+        "/v1/chat/completions",
+        "/_trajectory/00000000-0000-0000-0000-000000000000/v1/responses",
+        "/v1/messages",
+    ],
 )
 def test_unscoped_posts_do_not_reach_upstream_or_allow_a_seal(tmp_path, path):
     conversation_id = uuid4()
