@@ -8,6 +8,7 @@ without dependencies on the openhands.sdk module.
 import asyncio
 import json
 import tempfile
+from functools import partial
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
@@ -1074,6 +1075,76 @@ async def test_queue_drops_oldest_events_past_serialized_byte_limit(
         assert subscriber._dropped_events == 1
     finally:
         subscriber._cancel_flush_timer()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 403])
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "trajectory_close",
+        "trajectory_open",
+        "unenrolled_close",
+        "other_receiver_close",
+        "other_credentials_close",
+    ],
+)
+async def test_auth_failure_retry_scope(
+    monkeypatch, mock_event_service, sample_event, status, scenario
+):
+    receiver = "https://example.com/webhooks"
+    headers = {"X-Session-API-Key": "trajectory-key"}
+    mock_event_service.trajectory_webhook = (receiver, headers)
+    monkeypatch.setattr(
+        EventService,
+        "trajectory_ingress_enabled",
+        property(lambda _: scenario != "unenrolled_close"),
+    )
+    before_close = scenario == "trajectory_open"
+    subscriber = WebhookSubscriber(
+        conversation_id=mock_event_service.stored.id,
+        service=mock_event_service,
+        spec=WebhookSpec(
+            base_url=(
+                "https://other.example.com"
+                if scenario == "other_receiver_close"
+                else receiver + "/"
+            ),
+            event_buffer_size=1 if before_close else 2,
+            num_retries=2,
+            retry_delay=0,
+        ),
+        session_api_key=(
+            "other-key" if scenario == "other_credentials_close" else "trajectory-key"
+        ),
+    )
+    attempts: list[int] = []
+
+    def respond(request):
+        assert json.loads(request.content)[0]["id"] == sample_event.id
+        revoked = scenario == "trajectory_close"
+        response = 204 if attempts and not revoked else status
+        attempts.append(response)
+        return httpx.Response(response)
+
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        partial(httpx.AsyncClient, transport=httpx.MockTransport(respond)),
+    )
+    await subscriber(sample_event)
+    if before_close:
+        await _await_post(subscriber)
+        assert attempts == [status, 204]
+    await subscriber.close()
+
+    if scenario == "trajectory_close":
+        assert attempts == [status]
+        assert subscriber.queue == [sample_event]
+    else:
+        assert attempts == [status, 204]
+        assert subscriber.queue == []
+    assert subscriber._flush_timer is None
 
 
 class TestWebhookSubscriberErrorHandling:
