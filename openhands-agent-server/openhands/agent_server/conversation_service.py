@@ -83,6 +83,7 @@ from openhands.agent_server.telemetry import (
     get_telemetry_sink,
 )
 from openhands.agent_server.telemetry.sanitizer import model_family, safe_token
+from openhands.agent_server.title_executor import TitleExecutor, bound_title_llm
 from openhands.agent_server.utils import safe_rmtree, utc_now
 from openhands.sdk import LLM, Event, Message, TextContent
 from openhands.sdk.agent import ACPAgent
@@ -99,6 +100,7 @@ from openhands.sdk.conversation.state import (
 )
 from openhands.sdk.conversation.title_utils import (
     extract_message_text,
+    generate_fallback_title,
     generate_title_from_message,
 )
 from openhands.sdk.conversation.types import (
@@ -646,7 +648,7 @@ class ConversationService:
     reconcile_projects_on_start: bool = False
     projects: ProjectService = field(init=False)
     _run_executor: ThreadPoolExecutor | None = field(default=None, init=False)
-    _title_executor: ThreadPoolExecutor | None = field(default=None, init=False)
+    _title_executor: TitleExecutor | None = field(default=None, init=False)
     _run_semaphore: asyncio.Semaphore | None = field(default=None, init=False)
     _credential_bindings: dict[UUID, dict[str, VersionedCredentialBinding]] = field(
         default_factory=dict, init=False
@@ -2501,9 +2503,7 @@ class ConversationService:
             max_workers=self.max_concurrent_runs,
             thread_name_prefix="conversation-run",
         )
-        self._title_executor = ThreadPoolExecutor(
-            max_workers=4, thread_name_prefix="conversation-title"
-        )
+        self._title_executor = TitleExecutor()
         self._run_semaphore = asyncio.Semaphore(self.max_concurrent_runs)
         self._event_services = {}
         self._conversation_records, self._broken_metadata = await asyncio.to_thread(
@@ -3005,14 +3005,18 @@ class AutoTitleSubscriber(Subscriber):
     # Where ``title_llm_profile`` is looked up; ``None`` leaves titling to the
     # agent's own LLM.
     llm_profile_store: LLMProfileStore | None = None
-    executor: ThreadPoolExecutor | None = None
+    executor: TitleExecutor | None = None
     _task: asyncio.Task[None] | None = field(default=None, init=False)
     _closed: bool = field(default=False, init=False)
 
     async def __call__(self, event: Event) -> None:
         if not isinstance(event, MessageEvent) or event.source != "user":
             return
-        if self._closed or self.service.stored.title is not None:
+        if (
+            self.service._closing
+            or self._closed
+            or self.service.stored.title is not None
+        ):
             return
         if self._task is not None and not self._task.done():
             return
@@ -3024,7 +3028,11 @@ class AutoTitleSubscriber(Subscriber):
         conversation = self.service._conversation
 
         def _on_title_error(exc: Exception) -> None:
-            if not self._closed:
+            if (
+                not self.service._closing
+                and not self._closed
+                and self.service.stored.title is None
+            ):
                 self.service._publish_error_event_sync(exc)
 
         def _generate(title_llm: LLM | None) -> str | None:
@@ -3033,7 +3041,7 @@ class AutoTitleSubscriber(Subscriber):
             return _generate_title_traced(
                 conversation,
                 message_text,
-                title_llm,
+                bound_title_llm(title_llm),
                 50,
                 _on_title_error,
                 self.service.stored.prompt,
@@ -3046,9 +3054,16 @@ class AutoTitleSubscriber(Subscriber):
                 if title_llm is None and conversation is not None:
                     title_llm = conversation.agent.llm
                 title = await self.service._run_title(
-                    self.executor, _generate, title_llm
+                    self.executor, partial(_generate, title_llm)
                 )
-                if title and not self._closed and self.service.stored.title is None:
+                if title is None:
+                    title = generate_fallback_title(message_text)
+                if (
+                    title
+                    and not self.service._closing
+                    and not self._closed
+                    and self.service.stored.title is None
+                ):
                     await self.service.save_meta(
                         self.service.stored.model_copy(
                             update={"title": title, "updated_at": utc_now()}

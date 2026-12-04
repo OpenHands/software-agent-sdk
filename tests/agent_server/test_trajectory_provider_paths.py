@@ -1,9 +1,10 @@
+import asyncio
 import json
 import sys
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -11,6 +12,8 @@ import httpx
 import pytest
 from litellm import ModelResponse
 
+from openhands.agent_server.conversation_service import ConversationService
+from openhands.agent_server.models import StartConversationRequest
 from openhands.agent_server.persistence.trajectory_archive import (
     DirectoryStore,
     coverage,
@@ -32,6 +35,7 @@ from openhands.sdk.observability.trajectory_capture import (
     use_admission,
 )
 from openhands.sdk.observability.trajectory_journal import Journal
+from openhands.sdk.workspace import LocalWorkspace
 
 
 def _read_archive(journal, tmp_path):
@@ -45,6 +49,59 @@ def _enroll(monkeypatch, tmp_path):
     monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_SPOOL", str(root))
     monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_IDS", str(conversation_id))
     return conversation_id, root
+
+
+@pytest.mark.asyncio
+async def test_idle_eviction_records_a_gap_for_a_running_title(tmp_path, monkeypatch):
+    conversation_id, root = _enroll(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        "openhands.agent_server.event_service._TITLE_CLOSE_GRACE_SECONDS", 0.01
+    )
+    started = asyncio.Event()
+    release = Event()
+    loop = asyncio.get_running_loop()
+
+    def completion(**kwargs):
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(5)
+        return ModelResponse(
+            id="late-title",
+            model=kwargs["model"],
+            choices=[
+                {"index": 0, "message": {"role": "assistant", "content": "Late title"}}
+            ],
+        )
+
+    monkeypatch.setattr("openhands.sdk.llm.llm.litellm_completion", completion)
+    request = StartConversationRequest(
+        conversation_id=conversation_id,
+        agent=Agent(llm=LLM(model="gpt-4o"), tools=[]),
+        workspace=LocalWorkspace(working_dir=tmp_path / "workspace"),
+    )
+    async with ConversationService(
+        conversations_dir=tmp_path / "conversations"
+    ) as service:
+        await service.start_conversation(request)
+        events = await service.get_event_service(conversation_id)
+        assert events is not None
+        try:
+            await events.send_message(
+                Message(role="user", content=[TextContent(text="Wait for title")]),
+                run=False,
+            )
+            await asyncio.wait_for(started.wait(), timeout=2)
+            await asyncio.wait_for(service._evict_idle_conversations(0), timeout=2)
+            assert not events.is_open()
+            assert events.stored.title is None
+
+            with Journal(root, str(conversation_id)).read() as (_, records):
+                entries = [(record.kind, record.data) for record, _ in records]
+            (gap,) = [data for kind, data in entries if kind == "capture_gap"]
+            assert gap["kind"] == "title_generation"
+            assert gap["error_type"] == "TimeoutError"
+            assert any(kind == "attempt_start" for kind, _ in entries)
+        finally:
+            release.set()
 
 
 def test_critic_records_exact_json_and_separate_http_attempts(tmp_path, monkeypatch):

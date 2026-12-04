@@ -29,6 +29,7 @@ from litellm.types.utils import Choices, Message as LiteLLMMessage, ModelRespons
 from openai import InternalServerError, OpenAI
 from openai.types.responses import ResponseInputItemParam
 from pydantic import SecretStr
+from uvicorn import Server
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 from websockets.sync.client import connect
 
@@ -951,6 +952,78 @@ def test_preloaded_custom_tool_resolves_in_live_server(
         tool_registry._USABILITY_REG.update(usability_snapshot)
         tool_registry._TOOL_CLASSES.clear()
         tool_registry._TOOL_CLASSES.update(tool_class_snapshot)
+
+
+def test_slow_auto_title_does_not_block_creation_or_websocket(tmp_path, monkeypatch):
+    title_started = threading.Event()
+    release_title = threading.Event()
+    run_completed = threading.Event()
+    serve = Server.serve
+
+    async def serve_with_one_default_worker(server, sockets=None):
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(1))
+        await serve(server, sockets)
+
+    def completion(model: str, content: str) -> ModelResponse:
+        return ModelResponse(
+            id="test-response",
+            model=model,
+            choices=[
+                Choices(
+                    index=0,
+                    finish_reason="stop",
+                    message=LiteLLMMessage(role="assistant", content=content),
+                )
+            ],
+        )
+
+    def complete_title(**kwargs):
+        title_started.set()
+        assert release_title.wait(10)
+        return completion(kwargs["model"], "Generated title")
+
+    async def complete_run(**kwargs):
+        run_completed.set()
+        return completion(kwargs["model"], "Agent response")
+
+    monkeypatch.setattr(Server, "serve", serve_with_one_default_worker)
+    monkeypatch.setattr("openhands.sdk.llm.llm.litellm_completion", complete_title)
+    monkeypatch.setattr("openhands.sdk.llm.llm.litellm_acompletion", complete_run)
+    agent = Agent(llm=LLM(model="gpt-4o-mini", api_key=SecretStr("test")), tools=[])
+    with (
+        live_server_env(tmp_path, monkeypatch) as env,
+        httpx.Client(base_url=env["host"], timeout=3) as client,
+    ):
+        request = {
+            "agent": agent.model_dump(mode="json", context={"expose_secrets": True}),
+            "workspace": {"working_dir": str(env["workspace_path"])},
+        }
+        first = client.post("/api/conversations", json=request)
+        assert first.status_code == 201, first.text
+        message = {"role": "user", "content": [{"type": "text", "text": "Title me"}]}
+        try:
+            response = client.post(
+                f"/api/conversations/{first.json()['id']}/events",
+                json={**message, "run": False},
+            )
+            response.raise_for_status()
+            assert title_started.wait(3)
+
+            second = client.post("/api/conversations", json=request)
+            assert second.status_code == 201, second.text
+            second_id = second.json()["id"]
+            ws_host = env["host"].replace("http://", "ws://")
+            with connect(f"{ws_host}/sockets/events/{second_id}") as socket:
+                event = json.loads(socket.recv(timeout=3))
+                assert event["kind"] == "ConversationStateUpdateEvent"
+                client.post(
+                    f"/api/conversations/{second_id}/events",
+                    json={**message, "run": False},
+                ).raise_for_status()
+                client.post(f"/api/conversations/{second_id}/run").raise_for_status()
+                assert run_completed.wait(3)
+        finally:
+            release_title.set()
 
 
 def test_websocket_attach_wait_does_not_block_ready_endpoint(server_env):
