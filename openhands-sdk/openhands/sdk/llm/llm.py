@@ -71,6 +71,7 @@ from openhands.sdk.llm.utils.runtime_metadata import (
 from openhands.sdk.llm.utils.trajectory_usage import (
     observe_chat_stream,
     observe_chat_usage,
+    observe_transport_error,
 )
 from openhands.sdk.observability.trajectory_capture import (
     record_async_attempt,
@@ -2333,7 +2334,8 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 requested_model=self.model,
             )
             witness_transport_attempt()
-            ret = litellm_responses(**litellm_kwargs)
+            with observe_transport_error():
+                ret = litellm_responses(**litellm_kwargs)
 
             if isinstance(ret, ResponsesAPIResponse):
                 record_responses_delivery(ret)
@@ -2522,7 +2524,8 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 requested_model=self.model,
             )
             witness_transport_attempt()
-            ret = await litellm_aresponses(**litellm_kwargs)
+            with observe_transport_error():
+                ret = await litellm_aresponses(**litellm_kwargs)
 
             if isinstance(ret, ResponsesAPIResponse):
                 record_responses_delivery(ret)
@@ -2845,7 +2848,8 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 requested_model=self.model,
             )
             witness_transport_attempt()
-            ret = litellm_completion(**observe_chat_usage(transport_kwargs))
+            with observe_transport_error():
+                ret = litellm_completion(**observe_chat_usage(transport_kwargs))
             if enable_streaming and on_token is not None:
                 chunks: list[ModelResponseStream] = []
                 stream = cast(Iterable[ModelResponseStream], ret)
@@ -2892,7 +2896,10 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                     requested_model=self.model,
                 )
                 witness_transport_attempt()
-                ret = await litellm_acompletion(**observe_chat_usage(transport_kwargs))
+                with observe_transport_error():
+                    ret = await litellm_acompletion(
+                        **observe_chat_usage(transport_kwargs)
+                    )
 
                 if enable_streaming and on_token is not None:
                     chunks: list[ModelResponseStream] = []

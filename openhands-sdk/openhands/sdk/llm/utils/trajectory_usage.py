@@ -1,11 +1,16 @@
 import json
 import math
-from collections.abc import Mapping
+import sys
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from typing import Any
 
+import httpx
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.utils import ModelResponse, ModelResponseStream
+from openai import APIStatusError
 
 from openhands.sdk.observability.trajectory_capture import (
     UsageObservation,
@@ -50,6 +55,53 @@ def observed_cost_header(headers: Mapping[str, object]) -> tuple[bool, float | N
         if isinstance(name, str) and name.lower() == _COST_HEADER:
             return True, reported_cost(value)
     return False, None
+
+
+def _failed_response_cost(
+    error: BaseException, enclosing_error: BaseException | None
+) -> float | None:
+    seen: set[int] = set()
+    response = None
+    current: BaseException | None = error
+    while (
+        current is not enclosing_error
+        and isinstance(
+            current, (APIStatusError, BaseLLMException, httpx.HTTPStatusError)
+        )
+        and id(current) not in seen
+    ):
+        seen.add(id(current))
+        # LiteLLM may replace the wire response when translating an HTTP error.
+        if type(current) is httpx.HTTPStatusError or (
+            isinstance(current, APIStatusError) and type(current).__module__ == "openai"
+        ):
+            candidate = current.response
+            if (
+                not isinstance(candidate, httpx.Response)
+                or not candidate.is_error
+                or (response is not None and candidate is not response)
+            ):
+                return None
+            response = candidate
+        current = current.__cause__ or current.__context__
+    return observed_cost_header(response.headers)[1] if response is not None else None
+
+
+@contextmanager
+def observe_transport_error() -> Iterator[None]:
+    if active_usage_attempt() is None:
+        yield
+        return
+    enclosing_error = sys.exception()
+    try:
+        yield
+    except Exception as error:
+        cost = _failed_response_cost(error, enclosing_error)
+        if cost is not None:
+            record_usage(
+                served_model=None, tokens=None, cost=cost, cost_source="provider_header"
+            )
+        raise
 
 
 def _fields(
