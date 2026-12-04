@@ -165,7 +165,7 @@ def _download_file(path: str) -> FileResponse:
 
 _TRAJECTORY_EXCLUDED_TOP_DIRS = frozenset({"acp"})
 _TRAJECTORY_CHECKPOINT = re.compile(
-    r"\.trajectory-(?:[a-f0-9-]{36}\.zip|input-run-[a-f0-9]{32}"
+    r"\.trajectory-(?:[a-f0-9-]{36}\.zip(?:\.writer\.lock)?|input-run-[a-f0-9-]{36}"
     r"|ingress-[a-f0-9]{32}-(?:requested|accepted|completed|cancelled|admitted)\.json)"
 )
 _TRAJECTORY_TEMP_ZIP_NAME = re.compile(r"\.[0-9a-f]{32}-\w+\.zip")

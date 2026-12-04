@@ -435,10 +435,11 @@ def test_download_trajectory_omits_acp_credential_dir(client, monkeypatch, tmp_p
     (conversation_dir / "meta.json").write_text("{}")
     (conversation_dir / "acp_notes.json").write_text("{}")
     (acp_dir / "auth.json").write_text('{"refresh_token": "rt-secret-123"}')
-    reference = uuid4().hex
+    reference = uuid4()
     checkpoints = {
         f".trajectory-{conversation_id}.zip",
-        f".trajectory-ingress-{reference}-accepted.json",
+        f".trajectory-{conversation_id}.zip.writer.lock",
+        f".trajectory-ingress-{reference.hex}-accepted.json",
         f".trajectory-input-run-{reference}",
     }
     for checkpoint in checkpoints:
