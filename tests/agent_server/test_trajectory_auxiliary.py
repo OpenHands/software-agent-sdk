@@ -1,3 +1,4 @@
+import asyncio
 import json
 from contextlib import closing
 from uuid import uuid4
@@ -6,12 +7,18 @@ import pytest
 from litellm import ModelResponse
 from pydantic import SecretStr
 
+from openhands.agent_server.conversation_service import AutoTitleSubscriber
+from openhands.agent_server.event_service import EventService
+from openhands.agent_server.models import StoredConversation
+from openhands.agent_server.persistence import ServerStores
+from openhands.agent_server.resolution_judge import make_resolution_judge
 from openhands.sdk import Agent, LocalConversation
 from openhands.sdk.context.condenser import LLMSummarizingCondenser
 from openhands.sdk.conversation.goal import GoalOutcome, run_goal
+from openhands.sdk.conversation.resolution import RESOLUTION_QUESTIONS, ResolutionState
 from openhands.sdk.event import MessageEvent
 from openhands.sdk.event.condenser import Condensation, CondensationRequest
-from openhands.sdk.llm import LLM
+from openhands.sdk.llm import LLM, Message, TextContent
 from openhands.sdk.llm.meta_profile_store import MetaProfileStore
 from openhands.sdk.observability.trajectory_journal import Journal
 from openhands.sdk.tool.builtins import (
@@ -19,6 +26,7 @@ from openhands.sdk.tool.builtins import (
     ClassifyAndSwitchLLMObservation,
     ClassifyAndSwitchLLMTool,
 )
+from openhands.sdk.workspace import LocalWorkspace
 
 
 @pytest.fixture
@@ -50,7 +58,11 @@ def _script_provider(monkeypatch, replies):
             ],
         )
 
+    async def aprovider(**kwargs):
+        return provider(**kwargs)
+
     monkeypatch.setattr("openhands.sdk.llm.llm.litellm_completion", provider)
+    monkeypatch.setattr("openhands.sdk.llm.llm.litellm_acompletion", aprovider)
     return calls
 
 
@@ -207,3 +219,112 @@ def test_direct_tool_call_keeps_classifier_provenance(tmp_path, monkeypatch, enr
     (attempt,) = [record for record in records if record.kind == "attempt_start"]
     assert attempt.data["operation_id"] == starts[1].data["operation_id"]
     assert attempt.run_id is None
+
+
+async def test_agent_server_auto_title_and_goal_capture(
+    tmp_path, monkeypatch, enrolled
+):
+    conversation_id, root = enrolled
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    service = EventService(
+        stored=StoredConversation(
+            id=conversation_id, workspace=LocalWorkspace(working_dir=str(workspace))
+        ),
+        conversations_dir=tmp_path / "conversations",
+        agent=Agent(llm=_llm("agent"), tools=[]),
+    )
+    verdict = json.dumps({"score": 1, "complete": True, "missing": ""})
+    wire = _script_provider(monkeypatch, iter(["Server title", "Done", verdict]))
+    await service.start()
+    try:
+        await service.subscribe_internal(AutoTitleSubscriber(service))
+        await service.send_message(
+            Message(role="user", content=[TextContent(text="Name this work")]),
+            run=False,
+        )
+        async with asyncio.timeout(5):
+            while service.stored.title is None:
+                await asyncio.sleep(0.01)
+        assert service.stored.title == "Server title"
+        await service.start_goal_loop("Finish this work", judge_llm=_llm("judge"))
+        goal_task = service._goal_loop_task
+        assert goal_task is not None
+        await asyncio.wait_for(goal_task, timeout=10)
+        assert service._goal_loop_outcome is not None
+        assert service._goal_loop_outcome.status == "complete"
+    finally:
+        await service.close()
+
+    assert len(wire) == 3
+    records = _records(root, conversation_id)
+    starts = [record for record in records if record.kind == "operation_start"]
+    assert [record.data["operation"] for record in starts] == [
+        "title_generation",
+        "goal_judge",
+    ]
+    first_input = next(
+        record.data["event_id"] for record in records if record.data.get("input_role")
+    )
+    assert starts[0].data["event_id"] == first_input
+    assert starts[1].data["parent_run_id"] == next(
+        record.run_id for record in records if record.kind == "run_end"
+    )
+    attempts = [record for record in records if record.kind == "attempt_start"]
+    assert [record.data["operation"] for record in attempts] == [
+        "title_generation",
+        "agent_turn",
+        "goal_judge",
+    ]
+
+
+async def test_server_resolution_judge_captures_provider_request(
+    tmp_path, monkeypatch, enrolled
+):
+    conversation_id, root = enrolled
+    verdict = json.dumps(
+        {
+            key: {"probability": int(key in {"handled", "task_done"})}
+            for key in RESOLUTION_QUESTIONS
+        }
+    )
+    wire = _script_provider(monkeypatch, iter(["Done", verdict]))
+    stores = ServerStores(
+        cipher=None, profile_dir=tmp_path / "profile", workspace_dir=tmp_path
+    )
+    with closing(
+        LocalConversation(
+            Agent(llm=_llm("agent")),
+            workspace=str(tmp_path),
+            conversation_id=conversation_id,
+            visualizer=None,
+        )
+    ) as conversation:
+        conversation.send_message("Do the work")
+        await conversation.arun()
+        reply = next(
+            event
+            for event in conversation.state.events
+            if isinstance(event, MessageEvent) and event.source == "agent"
+        )
+        state = ResolutionState(request="Do the work", reply="Done")
+        state._reply_event_id = reply.id
+        judge = make_resolution_judge(
+            lambda: conversation.agent.llm,
+            lambda: stores,
+            trajectory=lambda: conversation._trajectory,
+        )
+        result = await judge(state)
+        assert result is not None and result.resolved
+
+    assert len(wire) == 2
+    records = _records(root, conversation_id)
+    (start,) = [record for record in records if record.kind == "operation_start"]
+    assert start.data["event_id"] == reply.id
+    assert start.data["operation"] == "resolution_judge"
+    (attempt,) = [
+        record
+        for record in records
+        if record.kind == "attempt_start" and record.run_id is None
+    ]
+    assert attempt.data["operation_id"] == start.data["operation_id"]
