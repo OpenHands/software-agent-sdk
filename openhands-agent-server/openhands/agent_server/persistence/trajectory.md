@@ -46,6 +46,11 @@ enables the conversation IDs with `OPENHANDS_TRAJECTORY_CLOUD_IDS`. The receiver
 uses Enterprise's configured GCS or S3-compatible event store. Set both spool
 paths to private POSIX directories on the sandbox's local disk, such as
 directories under `/tmp`. SQLite WAL needs a local filesystem.
+Enroll the conversation on both sides. A marked Cloud 404 settles receipts
+locally and stops Cloud uploads for that service lifetime. A marked Agent
+Server 412 identifies a forwarded request whose sandbox lacks enrollment.
+Both use `X-OpenHands-Trajectory-Error: capture-disabled`. Unmarked Cloud 404s
+remain retryable.
 
 Agent Server wakes the publisher when a journal or witness write commits.
 An accepted message checkpoints the spools into the persistent conversation
@@ -79,6 +84,20 @@ archive. Retain the persistent conversation volume and its outbox across
 replacement. Use the outbox inventory when verifying whether every admission
 reached Cloud. Missing checkpoint, outbox, or independent Cloud evidence can
 leave a capture incomplete after storage loss.
+
+Pending delivery can protect an idle runtime or conversation from eviction for
+up to five minutes. After eviction, the next startup or conversation access
+uses the retained spools, checkpoint and outbox to resume delivery. Acknowledged
+run admissions and completed input receipts are consolidated in fixed-size
+packs. Keep the packs when moving a volume. The original request and acceptance,
+conflicts, pending receipts, and a recent sequence remain in the loose files
+for rollback compatibility. For an enrolled sender volume, keep a rollback
+image that reads and enforces the local `gap` and `stop` phases. Sender commit
+`6bbbfae6db0a7bf35d5eb5558de44d13a4c93314` is a compatible rollback target and
+writes both phases itself. Earlier sender readers reject volumes containing
+these phases. Retain the local markers to preserve the delivery hold and the
+decision to stop dispatch. For native logs from unenrolled conversations, use
+the native-event reader described below.
 
 Cloud verifies referenced payloads before advancing the archive head. Large
 records upload in bounded fragments. The receiver verifies fragment generations

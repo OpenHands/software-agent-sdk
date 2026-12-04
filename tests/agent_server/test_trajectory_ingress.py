@@ -1,7 +1,8 @@
 import asyncio
 import json
 from collections import Counter
-from dataclasses import dataclass, field
+from contextlib import nullcontext
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from threading import Event as ThreadEvent
@@ -26,7 +27,7 @@ from openhands.agent_server.server_context import server_context_of
 from openhands.sdk import LLM, Agent, LocalWorkspace, Message
 from openhands.sdk.conversation.impl.local_conversation import LocalConversation
 from openhands.sdk.conversation.state import ConversationExecutionStatus
-from openhands.sdk.errors import Unavailable
+from openhands.sdk.errors import Conflict, Unavailable
 from openhands.sdk.event.llm_convertible import MessageEvent
 from openhands.sdk.observability.trajectory_journal import Journal
 
@@ -39,6 +40,8 @@ class Receiver:
     admission_started: ThreadEvent = field(default_factory=ThreadEvent)
     ingress_refused: ThreadEvent = field(default_factory=ThreadEvent)
     ingress_status: int | None = None
+    ingress_disabled: bool = False
+    ingress_attempts: int = 0
     stall_ingress: bool = False
     run_finished: ThreadEvent = field(default_factory=ThreadEvent)
 
@@ -46,11 +49,17 @@ class Receiver:
         parts = request.url.path.strip("/").split("/")
         _, _, conversation, capture, stream, *reference = parts
         if stream in {"ingress", "admissions"}:
+            self.ingress_attempts += 1
             while self.stall_ingress:
                 await asyncio.sleep(0.01)
             if self.ingress_status is not None:
                 self.ingress_refused.set()
-                return httpx.Response(self.ingress_status)
+                headers = (
+                    {"X-OpenHands-Trajectory-Error": "capture-disabled"}
+                    if self.ingress_disabled
+                    else {}
+                )
+                return httpx.Response(self.ingress_status, headers=headers)
         if stream == "ingress":
             body = json.loads(request.content)
             self.receipts.setdefault(reference[0], []).append(body)
@@ -258,6 +267,7 @@ def test_invalid_forwarded_reference_returns_412_before_saving(pilot, route, tmp
 
     response = client.post(path, json=request, headers=headers)
     assert response.status_code == 412
+    assert "X-OpenHands-Trajectory-Error" not in response.headers
     assert response.json()["detail"] == "Conversation trajectory ingress is unavailable"
     assert not receiver.receipts
     assert not receiver.admissions
@@ -266,6 +276,197 @@ def test_invalid_forwarded_reference_returns_412_before_saving(pilot, route, tmp
     else:
         state = client.portal.call(service.get_state)
         assert not any(isinstance(event, MessageEvent) for event in state.events)
+
+
+@pytest.mark.parametrize("route", ["create", "events"])
+def test_forwarded_unenrolled_conversation_names_agent_server(pilot, route, tmp_path):
+    client, receiver, _ = pilot
+    identifier = uuid4()
+    message = user_message(uuid4(), run=False)
+    headers = {"X-OpenHands-Trajectory-Ingress": str(uuid4())}
+    launch = {
+        "conversation_id": str(identifier),
+        "agent": Agent(llm=LLM(model="gpt-4o")).model_dump(mode="json"),
+        "workspace": LocalWorkspace(working_dir=str(tmp_path)).model_dump(),
+        "autotitle": False,
+    }
+    if route == "create":
+        response = client.post(
+            "/api/conversations",
+            json={**launch, "initial_message": message},
+            headers=headers,
+        )
+    else:
+        assert client.post("/api/conversations", json=launch).status_code == 201
+        response = client.post(
+            f"/api/conversations/{identifier}/events", json=message, headers=headers
+        )
+    assert response.status_code == 412
+    assert response.headers["X-OpenHands-Trajectory-Error"] == "capture-disabled"
+    assert response.json()["detail"] == "Trajectory capture is disabled in Agent Server"
+    assert not receiver.receipts
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+def test_only_marked_cloud_404_settles_receipts(pilot, monkeypatch, disabled):
+    client, receiver, service = pilot
+    receiver.ingress_status = 404
+    receiver.ingress_disabled = disabled
+    monkeypatch.setattr(trajectory_ingress, "_retry_delay", lambda *_: 0.01)
+    route = f"/api/conversations/{service.stored.id}/events"
+
+    def submit(reference):
+        return client.post(
+            route,
+            json=user_message(reference, run=False),
+            headers={"Idempotency-Key": str(reference)},
+        )
+
+    reference = uuid4()
+    assert submit(reference).status_code == 200
+    assert receiver.ingress_refused.wait(5)
+    if disabled:
+
+        def locally_settled():
+            receipts = receipts_on_disk(service, reference)
+            return len(receipts) == 2 and all(
+                r["delivery"] == "local" and r.get("reason") == "capture-disabled"
+                for r in receipts.values()
+            )
+
+        wait_for(locally_settled)
+        assert submit(reference).status_code == 200
+        assert submit(uuid4()).status_code == 200
+        assert receiver.ingress_attempts == 1
+        assert not receiver.receipts
+    else:
+        assert trajectory_ingress.has_pending(service.conversation_dir)
+        receiver.ingress_status = None
+        wait_for(lambda: len(receiver.receipts.get(reference.hex, [])) == 2)
+
+
+@pytest.mark.asyncio
+async def test_compacted_acknowledgments_preserve_replay_and_pending_entries(
+    tmp_path, monkeypatch
+):
+    outbox = trajectory_ingress.IngressOutbox(tmp_path, nullcontext)
+    receipt = trajectory_webhook.IngressReceipt(
+        uuid4().hex, "agent_server_api", "input", True, "checksum"
+    )
+    conflicting = replace(receipt, reference=uuid4().hex)
+    capture = uuid4().hex
+    event_id = str(UUID(receipt.reference))
+    outbox.record(capture, receipt, "requested")
+    outbox.record(capture, receipt, "accepted", event_id=event_id)
+    outbox.record(capture, receipt, "completed", event_id=event_id)
+    outbox.admit(capture, uuid4().hex, "interactive")
+    outbox.admit(capture, uuid4().hex, "interactive")
+    outbox.record(capture, conflicting, "requested")
+    monkeypatch.setattr(trajectory_ingress, "_COMPACT_AFTER", 2)
+    requests = []
+
+    def handle(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(
+            409 if request.url.path.endswith(conflicting.reference) else 204
+        )
+
+    transport = httpx.MockTransport(handle)
+    monkeypatch.setattr(
+        trajectory_ingress.httpx,
+        "AsyncClient",
+        partial(httpx.AsyncClient, transport=transport),
+    )
+    webhook = ("https://cloud.example/webhooks", {})
+    identifier = str(uuid4())
+    atomic_write = trajectory_ingress.atomic_write_text
+
+    def fail_compaction(path, contents):
+        if path.name.startswith(trajectory_ingress.SETTLED_INGRESS_PREFIX):
+            raise OSError("compact checkpoint unavailable")
+        atomic_write(path, contents)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(trajectory_ingress, "atomic_write_text", fail_compaction)
+        await outbox.publish(identifier, webhook, asyncio.Event())
+    assert len(list(tmp_path.glob(".trajectory-ingress-*.json"))) == 6
+    assert not list(tmp_path.glob(".trajectory-checkpoint-settled-ingress-*.json"))
+    assert not trajectory_ingress.has_pending(tmp_path)
+    (loose,) = tmp_path.glob(".trajectory-ingress-*-completed.json")
+    loose_contents = loose.read_bytes()
+
+    run = uuid4().hex
+    outbox.admit(capture, run, "interactive")
+    outbox._compact()
+    assert len(list(tmp_path.glob(".trajectory-ingress-*.json"))) == 5
+    assert not loose.exists()
+    assert trajectory_ingress.has_pending(tmp_path)
+    (first_pack,) = tmp_path.glob(".trajectory-checkpoint-settled-ingress-*.json")
+    content = first_pack.read_bytes()
+    loose.write_bytes(loose_contents)
+    restored = trajectory_ingress.IngressOutbox(tmp_path, nullcontext)
+    assert not restored.record(capture, receipt, "requested")
+    with pytest.raises(Conflict):
+        restored.record(capture, replace(receipt, run_requested=False), "requested")
+    with pytest.raises(Conflict):
+        restored.record(capture, conflicting, "requested")
+    await restored.publish(identifier, webhook, asyncio.Event())
+    restored.admit(capture, uuid4().hex, "interactive")
+    await restored.publish(identifier, webhook, asyncio.Event())
+    assert (
+        len(list(tmp_path.glob(".trajectory-checkpoint-settled-ingress-*.json"))) == 2
+    )
+    assert first_pack.read_bytes() == content
+    remaining = [
+        json.loads(path.read_bytes())
+        for path in tmp_path.glob(".trajectory-ingress-*.json")
+    ]
+    assert Counter(entry["receipt"]["phase"] for entry in remaining) == {
+        "requested": 2,
+        "accepted": 1,
+        "admitted": 1,
+    }
+    high = max(entry["sequence"] for entry in remaining)
+    for pack in tmp_path.glob(".trajectory-checkpoint-settled-ingress-*.json"):
+        assert all(entry["sequence"] < high for entry in json.loads(pack.read_bytes()))
+
+    replay = {**json.loads(loose_contents), "sequence": high + 1, "delivery": "pending"}
+    loose.write_text(json.dumps(replay))
+    restarted = trajectory_ingress.IngressOutbox(tmp_path, nullcontext)
+    await restarted.publish(identifier, webhook, asyncio.Event())
+    assert [request.get("phase") for request in requests] == [
+        "requested",
+        "accepted",
+        "completed",
+        None,
+        None,
+        "requested",
+        None,
+        None,
+        "completed",
+    ]
+    assert requests[-1] == requests[2]
+    assert not trajectory_ingress.has_pending(tmp_path)
+
+
+def test_aged_receiver_outage_stops_protecting_idle_service(pilot):
+    client, receiver, service = pilot
+    receiver.ingress_status = 503
+    reference = uuid4()
+    path = f"/api/conversations/{service.stored.id}/events"
+    response = client.post(
+        path,
+        json=user_message(reference, run=False),
+        headers={"Idempotency-Key": str(reference)},
+    )
+    assert response.status_code == 200
+    assert receiver.ingress_refused.wait(5)
+    assert client.portal is not None
+    assert not client.portal.call(service.is_idle_evictable)
+    service._trajectory_keepalive_until = -1
+    assert client.portal.call(service.is_idle_evictable)
+    client.portal.call(service.close)
+    assert trajectory_ingress.has_pending(service.conversation_dir)
 
 
 @pytest.mark.parametrize("status", [401, 503])
@@ -331,13 +532,13 @@ def test_launch_retries_initial_checkpoint_and_deduplicates(
     def fail(_journal, _path):
         raise OSError("checkpoint unavailable")
 
+    receiver.stall_ingress = True
     with monkeypatch.context() as fault:
         fault.setattr(Journal, "backup", fail)
         assert (
             client.post("/api/conversations", json=request, headers=headers).status_code
             == 503
         )
-    receiver.stall_ingress = True
     response = client.post("/api/conversations", json=request, headers=headers)
     assert response.status_code == 200
     if forwarded:

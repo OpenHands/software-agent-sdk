@@ -34,6 +34,7 @@ from openhands.agent_server.exceptions import (
     CredentialBindingActivationRequired,
     InvalidParentConversation,
     ServiceInactive,
+    TrajectoryCaptureDisabled,
     UnavailableAgentTool,
 )
 from openhands.agent_server.experimental_features import (
@@ -1668,12 +1669,13 @@ class ConversationService:
         if self._event_services is None:
             raise ServiceInactive()
         conversation_id = request.conversation_id or uuid4()
-        if current_ingress_reference() is not None and (
-            request.conversation_id is None
-            or shadow_spool_for(str(conversation_id)) is None
-            or self._trajectory_webhook_configuration() is None
-        ):
-            raise Unavailable("Conversation trajectory ingress is unavailable")
+        if current_ingress_reference() is not None:
+            if request.conversation_id is None:
+                raise Unavailable("Conversation trajectory ingress is unavailable")
+            if shadow_spool_for(str(conversation_id)) is None:
+                raise TrajectoryCaptureDisabled()
+            if self._trajectory_webhook_configuration() is None:
+                raise Unavailable("Conversation trajectory ingress is unavailable")
         if self._has_conversation(conversation_id):
             async with self._conversation_lifecycle(conversation_id):
                 return await self._reuse_existing_conversation_locked(

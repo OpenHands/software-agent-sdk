@@ -27,7 +27,7 @@ from openhands.agent_server.dependencies import (
 )
 from openhands.agent_server.errors import GatewayTimeout, error_responses
 from openhands.agent_server.event_service import EventService
-from openhands.agent_server.exceptions import ServiceInactive
+from openhands.agent_server.exceptions import ServiceInactive, TrajectoryCaptureDisabled
 from openhands.agent_server.experimental_features import (
     host_experimental_features,
     is_enabled,
@@ -64,7 +64,7 @@ from openhands.sdk.errors import (
 )
 from openhands.sdk.event import Event, ReactionEvent
 from openhands.sdk.event.ask_user import AskUserAnswerEvent
-from openhands.sdk.observability.trajectory_capture import use_ingress
+from openhands.sdk.observability.trajectory_capture import shadow_spool_for, use_ingress
 
 
 event_read_router = APIRouter(
@@ -333,8 +333,17 @@ async def send_message(
             isinstance(event_service, EventService)
             and event_service.trajectory_ingress_enabled is True
         )
-        if forwarded is not None and (forwarded_ref is None or not ingress_enabled):
-            raise PreconditionFailed("Conversation trajectory ingress is unavailable")
+        if forwarded is not None:
+            if forwarded_ref is None:
+                raise PreconditionFailed(
+                    "Conversation trajectory ingress is unavailable"
+                )
+            if not ingress_enabled:
+                if shadow_spool_for(str(conversation_id)) is None:
+                    raise TrajectoryCaptureDisabled()
+                raise PreconditionFailed(
+                    "Conversation trajectory ingress is unavailable"
+                )
         if not ingress_enabled:
             await event_service.send_message(message, request.run, sender=sender)
             return Success()

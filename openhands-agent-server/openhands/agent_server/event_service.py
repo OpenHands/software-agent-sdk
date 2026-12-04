@@ -37,7 +37,10 @@ from openhands.agent_server.models import (
     StoredConversation,
 )
 from openhands.agent_server.persistence import trajectory_webhook
-from openhands.agent_server.persistence.trajectory_ingress import IngressOutbox
+from openhands.agent_server.persistence.trajectory_ingress import (
+    DELIVERY_GRACE_SECONDS,
+    IngressOutbox,
+)
 from openhands.agent_server.persistence.trajectory_webhook import (
     IngressChannel,
     IngressReceipt,
@@ -323,6 +326,10 @@ class EventService:
     _trajectory_upload: asyncio.Task | None = field(default=None, init=False)
     _trajectory_idle: asyncio.Event = field(default_factory=asyncio.Event, init=False)
     _trajectory_dirty: asyncio.Event = field(default_factory=asyncio.Event, init=False)
+    _trajectory_cloud_disabled: asyncio.Event = field(
+        default_factory=asyncio.Event, init=False
+    )
+    _trajectory_keepalive_until: float = field(default=0, init=False)
     _trajectory_ingress: IngressOutbox | None = field(default=None, init=False)
     _trajectory_receipt_task: asyncio.Task | None = field(default=None, init=False)
     _trajectory_receipt_dirty: asyncio.Event = field(
@@ -2047,9 +2054,13 @@ class EventService:
             self._trajectory_receipt_task is None
             or self._trajectory_receipt_task.done()
         ):
+            self._trajectory_keepalive_until = time.monotonic() + DELIVERY_GRACE_SECONDS
             self._trajectory_receipt_task = asyncio.create_task(
                 outbox.publish(
-                    str(self.stored.id), webhook, self._trajectory_receipt_dirty
+                    str(self.stored.id),
+                    webhook,
+                    self._trajectory_receipt_dirty,
+                    self._trajectory_cloud_disabled,
                 )
             )
 
@@ -2062,6 +2073,7 @@ class EventService:
         if (
             capture.writer_failed
             or self.trajectory_webhook is None
+            or self._trajectory_cloud_disabled.is_set()
             or (
                 self._trajectory_upload is not None
                 and not self._trajectory_upload.done()
@@ -2069,6 +2081,7 @@ class EventService:
         ):
             return
         base_url, headers = self.trajectory_webhook
+        self._trajectory_keepalive_until = time.monotonic() + DELIVERY_GRACE_SECONDS
         self._trajectory_upload = asyncio.create_task(
             self._publish_trajectory(capture, base_url, headers)
         )
@@ -2083,6 +2096,7 @@ class EventService:
                 headers,
                 self._trajectory_idle,
                 self._trajectory_dirty,
+                self._trajectory_cloud_disabled,
             )
         except Exception as error:
             logger.warning(
@@ -3490,25 +3504,18 @@ class EventService:
         goal_active = (
             self._goal_loop_task is not None and not self._goal_loop_task.done()
         )
-        upload_active = (
-            self._trajectory_upload is not None and not self._trajectory_upload.done()
+        delivery_active = time.monotonic() < self._trajectory_keepalive_until and any(
+            task is not None and not task.done()
+            for task in (self._trajectory_upload, self._trajectory_receipt_task)
         )
         if (
             self._closing
             or run_active
             or goal_active
-            or upload_active
+            or delivery_active
             or self._rerun_requested
             or self._acp_internal_rerun_requested
             or self._trajectory_input_lock.locked()
-            or (
-                self._trajectory_receipt_task is not None
-                and not self._trajectory_receipt_task.done()
-            )
-            or (
-                self._trajectory_ingress is not None
-                and self._trajectory_ingress.pending
-            )
             or self.has_external_subscribers()
         ):
             return False

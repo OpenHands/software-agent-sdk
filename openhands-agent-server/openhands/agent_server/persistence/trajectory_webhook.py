@@ -1,7 +1,7 @@
 import asyncio
 import logging
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from random import uniform
 from threading import Lock
 from typing import Literal
@@ -27,6 +27,8 @@ from openhands.sdk.observability.trajectory_journal import Journal, digest
 
 logger = logging.getLogger(__name__)
 _INTERVAL = 2
+TRAJECTORY_ERROR_HEADER = "X-OpenHands-Trajectory-Error"
+CAPTURE_DISABLED = "capture-disabled"
 IngressChannel = Literal["websocket", "agent_server_api"]
 
 
@@ -37,6 +39,21 @@ def ingress_reference(value: str | None) -> str | None:
         return UUID(value).hex
     except ValueError:
         return None
+
+
+def capture_disabled(response: httpx.Response) -> bool:
+    return (
+        response.status_code == 404
+        and response.headers.get(TRAJECTORY_ERROR_HEADER) == CAPTURE_DISABLED
+    )
+
+
+def disable_cloud_capture(conversation_id: str, disabled: asyncio.Event) -> None:
+    if not disabled.is_set():
+        disabled.set()
+        logger.warning(
+            "Trajectory capture is disabled in Cloud for %s", conversation_id
+        )
 
 
 @dataclass(frozen=True)
@@ -144,7 +161,7 @@ async def _post_batch(
 def _retryable(error: Exception) -> bool:
     if isinstance(error, httpx.HTTPStatusError):
         status = error.response.status_code
-        return status in (408, 429) or status >= 500
+        return status in (404, 408, 429) or status >= 500
     return isinstance(error, (httpx.RequestError, sqlite3.OperationalError))
 
 
@@ -182,6 +199,7 @@ class _Stream:
     retry_at: float = 0
     caught_up: bool = False
     stopped: bool = False
+    cloud_disabled: asyncio.Event = field(default_factory=asyncio.Event)
 
     def recheck_prefix(self) -> None:
         with _prefix_lock:
@@ -224,6 +242,12 @@ class _Stream:
                 return
             _, self.caught_up = await self.drain(client)
         except (httpx.HTTPError, sqlite3.Error, ValueError, OSError) as error:
+            if isinstance(error, httpx.HTTPStatusError) and capture_disabled(
+                error.response
+            ):
+                disable_cloud_capture(self.journal.conversation_id, self.cloud_disabled)
+                self.stopped = True
+                return
             self.caught_up = False
             self.failures += 1
             self.stopped = not (_auth_failure(error) or _retryable(error))
@@ -250,19 +274,24 @@ async def publish(
     headers: dict[str, str],
     idle: asyncio.Event,
     dirty: asyncio.Event | None = None,
+    cloud_disabled: asyncio.Event | None = None,
 ) -> None:
     if capture.journal is None or capture.writer_failed:
         return
     journal = capture.journal
     url = f"{base_url}/trajectories/{journal.conversation_id}/{journal.instance_id}"
-    streams = [_Stream(f"{url}/journal", journal)]
+    if cloud_disabled is None:
+        cloud_disabled = asyncio.Event()
+    streams = [_Stream(f"{url}/journal", journal, cloud_disabled=cloud_disabled)]
     if capture.witness is not None:
-        streams.append(_Stream(f"{url}/witness", capture.witness))
+        streams.append(
+            _Stream(f"{url}/witness", capture.witness, cloud_disabled=cloud_disabled)
+        )
 
     loop = asyncio.get_running_loop()
     final_check = False
     async with httpx.AsyncClient(headers=headers, timeout=12) as client:
-        while not capture.writer_failed:
+        while not capture.writer_failed and not cloud_disabled.is_set():
             if not final_check and capture.fenced:
                 final_check = True
                 for stream in streams:
@@ -279,7 +308,7 @@ async def publish(
                     if changed or not was_idle or not stream.caught_up
                 )
             )
-            if all(stream.stopped for stream in streams):
+            if cloud_disabled.is_set() or all(stream.stopped for stream in streams):
                 return
             if not final_check and capture.fenced:
                 continue

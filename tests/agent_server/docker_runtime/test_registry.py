@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import shutil
 import subprocess
 import threading
@@ -22,7 +23,11 @@ from openhands.agent_server.docker_runtime.registry import (
 )
 from openhands.agent_server.models import StartConversationRequest
 from openhands.agent_server.persistence import PersistedSettings, ServerStores
-from openhands.agent_server.persistence.trajectory_ingress import IngressOutbox
+from openhands.agent_server.persistence.trajectory_ingress import (
+    DELIVERY_GRACE_SECONDS,
+    IngressOutbox,
+    has_pending,
+)
 from openhands.agent_server.storage import trash as trash_module
 from openhands.sdk import LLM, Agent, Message, TextContent
 from openhands.sdk.conversation.request import ConversationContainerOptions
@@ -238,8 +243,9 @@ async def test_terminal_idle_runtime_is_stopped(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("settled", [True, False])
 async def test_terminal_idle_runtime_keeps_pending_trajectory_receipts(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, settled
 ):
     runtime = registry(tmp_path, monkeypatch)
     conversation_id = uuid4()
@@ -258,11 +264,17 @@ async def test_terminal_idle_runtime_keeps_pending_trajectory_receipts(
     assert runtime.get(conversation_id) is active
     assert not stopped
 
-    entry = outbox._next()
-    assert entry is not None
-    outbox._settle(entry, "sent")
+    if settled:
+        entry = outbox._next()
+        assert entry is not None
+        outbox._settle(entry, "sent")
+    else:
+        (pending,) = directory.glob(".trajectory-ingress-*.json")
+        expired = pending.stat().st_mtime - DELIVERY_GRACE_SECONDS - 1
+        os.utime(pending, (expired, expired))
     assert await runtime.stop_if_idle(conversation_id, 0)
     assert stopped == [active]
+    assert has_pending(directory) is not settled
 
 
 @pytest.mark.asyncio

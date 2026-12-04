@@ -538,7 +538,7 @@ async def test_retries_after_the_run_finishes(tmp_path, monkeypatch):
     journal.append("run_end", {"status": "finished"}, run_id=ticket.run_id)
     done = asyncio.Event()
     done.set()
-    replies = iter([429, 503, 200])
+    replies = iter([429, 404, 503, 200])
     delays = []
     uploads = []
 
@@ -571,7 +571,7 @@ async def test_retries_after_the_run_finishes(tmp_path, monkeypatch):
     )
     assert delays[0] == 3
     assert delays[1] >= 3
-    assert len(uploads) == 3 and len(set(uploads)) == 1
+    assert len(uploads) == 4 and len(set(uploads)) == 1
 
 
 @pytest.mark.asyncio
@@ -643,6 +643,41 @@ async def test_auth_failure_retries_a_backlog_after_writes_stop(
     assert len(delays) == 3
     assert 15 <= delays[0] <= 30
     assert all(30 <= delay <= 60 for delay in delays[1:])
+
+
+@pytest.mark.asyncio
+async def test_marked_capture_disabled_stops_upload_with_spool_retained(
+    tmp_path, monkeypatch
+):
+    journal = Journal(tmp_path / "spool", str(uuid4()))
+    journal.append("run_start", {}, run_id=uuid4().hex)
+    requests = []
+
+    def handle(request):
+        requests.append(request.method)
+        return httpx.Response(
+            404, headers={"X-OpenHands-Trajectory-Error": "capture-disabled"}
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    monkeypatch.setattr(trajectory_webhook.httpx, "AsyncClient", lambda **_: client)
+    disabled = asyncio.Event()
+    idle = asyncio.Event()
+    idle.set()
+    await asyncio.wait_for(
+        trajectory_webhook.publish(
+            ShadowCapture(journal),
+            "https://cloud.test",
+            {},
+            idle,
+            cloud_disabled=disabled,
+        ),
+        2,
+    )
+    assert disabled.is_set()
+    assert requests == ["GET"]
+    with journal.read() as (head, _):
+        assert head == 1
 
 
 @pytest.mark.asyncio
