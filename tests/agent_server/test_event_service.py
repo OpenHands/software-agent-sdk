@@ -3386,6 +3386,48 @@ class _SyncOnlyAgent(AgentBase):
         pass
 
 
+@pytest.mark.asyncio
+async def test_close_cancels_queued_title_and_drains_running_title(event_service):
+    conversation = MagicMock()
+    event_service._conversation = conversation
+    event_service.save_meta = AsyncMock()
+    loop = asyncio.get_running_loop()
+    title_started = asyncio.Event()
+    release_title = threading.Event()
+
+    def generate_title():
+        loop.call_soon_threadsafe(title_started.set)
+        assert release_title.wait(5)
+        return "Generated Title"
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        event_service._title_executor = executor
+        event_service.schedule_auto_title(
+            lambda: event_service._run_title(generate_title)
+        )
+        try:
+            await asyncio.wait_for(title_started.wait(), timeout=2)
+            assert not event_service.is_idle_evictable()
+            queued = asyncio.create_task(event_service.generate_title())
+            await asyncio.sleep(0)
+            close = asyncio.create_task(event_service.close())
+            try:
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(asyncio.shield(queued), timeout=2)
+                assert not close.done()
+                conversation.close.assert_not_called()
+            finally:
+                release_title.set()
+                await close
+                await asyncio.gather(queued, return_exceptions=True)
+        finally:
+            release_title.set()
+
+    conversation.generate_title.assert_not_called()
+    conversation.close.assert_called_once()
+    event_service.save_meta.assert_not_called()
+
+
 class TestEventServiceClose:
     """Tests for EventService.close() awaiting conversation teardown."""
 

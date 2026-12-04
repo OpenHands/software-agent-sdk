@@ -3827,6 +3827,13 @@ class TestAutoTitle:
         )
         service = AsyncMock(spec=EventService)
         service.stored = stored
+        service._closing = False
+        service._auto_title_task = None
+        service._title_executor = None
+        service.schedule_auto_title.side_effect = partial(
+            EventService.schedule_auto_title, service
+        )
+        service._run_title.side_effect = partial(EventService._run_title, service)
         _adopt_saved_meta(service)
 
         mock_conversation = MagicMock()
@@ -3871,6 +3878,66 @@ class TestAutoTitle:
 
         assert service.stored.title == "✨ Generated Title"
         service.save_meta.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_autotitle_claims_first_message_before_loading_profile(self):
+        service = self._make_service()
+        subscriber = AutoTitleSubscriber(service=service)
+        profile_started = asyncio.Event()
+        release_profile = asyncio.Event()
+
+        async def load_profile(_load):
+            profile_started.set()
+            await release_profile.wait()
+
+        with (
+            patch(
+                "openhands.agent_server.conversation_service.run_store",
+                side_effect=load_profile,
+            ) as load,
+            patch(self._GENERATE_TITLE_PATH, return_value="First Title") as generate,
+        ):
+            try:
+                await asyncio.wait_for(
+                    subscriber(self._user_message_event("First")), timeout=2
+                )
+                await asyncio.wait_for(profile_started.wait(), timeout=2)
+                await asyncio.wait_for(
+                    subscriber(self._user_message_event("Second")), timeout=2
+                )
+            finally:
+                release_profile.set()
+                await self._drain_title_task(lambda: service.stored.title is not None)
+            load.assert_awaited_once()
+            generate.assert_called_once()
+            assert generate.call_args.args[0] == "First"
+
+    @pytest.mark.asyncio
+    async def test_autotitle_preserves_manual_title_set_during_generation(self):
+        service = self._make_service()
+        subscriber = AutoTitleSubscriber(service=service)
+        loop = asyncio.get_running_loop()
+        title_started = asyncio.Event()
+        release_title = threading.Event()
+
+        def generate_title(*_args, **_kwargs):
+            loop.call_soon_threadsafe(title_started.set)
+            assert release_title.wait(5)
+            return "Generated Title"
+
+        with patch(self._GENERATE_TITLE_PATH, side_effect=generate_title):
+            await subscriber(self._user_message_event())
+            try:
+                await asyncio.wait_for(title_started.wait(), timeout=2)
+                await service.save_meta(
+                    service.stored.model_copy(update={"title": "Manual Title"})
+                )
+            finally:
+                release_title.set()
+                await self._drain_title_task(lambda: service._auto_title_task is None)
+
+        service.save_meta.assert_awaited_once()
+        assert service.stored.title == "Manual Title"
 
     @pytest.mark.asyncio
     async def test_autotitle_passes_custom_prompt_to_title_generation(self):
@@ -3943,11 +4010,13 @@ class TestAutoTitle:
         """A failed title generation is logged as a warning and not re-raised."""
         service = self._make_service()
 
-        with patch(self._GENERATE_TITLE_PATH, side_effect=Exception("LLM unavailable")):
+        with patch(
+            self._GENERATE_TITLE_PATH, side_effect=Exception("LLM unavailable")
+        ) as generate:
             subscriber = AutoTitleSubscriber(service=service)
-            # Should not raise
             await subscriber(self._user_message_event())
-            await asyncio.sleep(0)
+            await self._drain_title_task(lambda: service._auto_title_task is None)
+            generate.assert_called_once()
 
         # Title remains unset; save_meta was never called
         assert service.stored.title is None
