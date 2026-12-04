@@ -728,7 +728,10 @@ def test_capacity_refusal_can_retry_saved_input(pilot, monkeypatch):
     assert sum(receiver.admissions.values()) == 1
 
 
-def test_queued_input_waits_for_followup_dispatch(pilot, monkeypatch):
+@pytest.mark.parametrize("wait_for_followup", [True, False])
+def test_queued_input_waits_for_followup_dispatch(
+    pilot, monkeypatch, wait_for_followup
+):
     client, receiver, service = pilot
     reference = uuid4()
     route = f"/api/conversations/{service.stored.id}"
@@ -745,6 +748,11 @@ def test_queued_input_waits_for_followup_dispatch(pilot, monkeypatch):
         return original_wait(callback_wrapper, timeout)
 
     monkeypatch.setattr(type(wrapper), "wait_for_pending", wait_for_pending)
+    monkeypatch.setattr(
+        event_service_module,
+        "QUEUED_INPUT_DISPATCH_TIMEOUT_SECONDS",
+        4 if wait_for_followup else 0.05,
+    )
     assert client.post(f"{route}/run").status_code == 200
     assert previous_tail.wait(5)
 
@@ -757,15 +765,37 @@ def test_queued_input_waits_for_followup_dispatch(pilot, monkeypatch):
         )
         try:
             wait_for(lambda: "accepted" in receipts_on_disk(service, reference))
-            assert not response.done()
             assert "completed" not in receipts_on_disk(service, reference)
+            if wait_for_followup:
+                assert not response.done()
+            else:
+                assert response.result(timeout=5).status_code == 503
         finally:
             release_previous.set()
-        assert response.result(timeout=5).status_code == 200
+        if wait_for_followup:
+            assert response.result(timeout=5).status_code == 200
     wait_for(lambda: sum(receiver.admissions.values()) == 2)
+    if not wait_for_followup:
+        wait_for(
+            lambda: (
+                service._input_run_path(str(reference)).read_text().startswith("seen:")
+            )
+        )
+        client.portal.call(service.wait_for_run_completion)
+        client.portal.call(reload_events, client, service)
+        response = client.post(
+            f"{route}/events",
+            json=user_message(reference, run=True),
+            headers={"Idempotency-Key": str(reference)},
+        )
+        assert response.status_code == 200
+        assert sum(receiver.admissions.values()) == 2
 
 
-@pytest.mark.parametrize("outcome", ["interrupt", "next_step", "after_timeout"])
+@pytest.mark.parametrize(
+    "outcome",
+    ["interrupt", "next_step", "after_timeout", "restart_before_explicit_run"],
+)
 def test_followup_requires_its_own_native_dispatch(pilot, monkeypatch, outcome):
     client, receiver, service = pilot
     route = f"/api/conversations/{service.stored.id}"
@@ -800,7 +830,7 @@ def test_followup_requires_its_own_native_dispatch(pilot, monkeypatch, outcome):
     monkeypatch.setattr(
         event_service_module,
         "QUEUED_INPUT_DISPATCH_TIMEOUT_SECONDS",
-        0.05 if outcome == "after_timeout" else 4,
+        0.05 if outcome in {"after_timeout", "restart_before_explicit_run"} else 4,
     )
 
     first, followup = uuid4(), uuid4()
@@ -836,8 +866,10 @@ def test_followup_requires_its_own_native_dispatch(pilot, monkeypatch, outcome):
                 assert not followup_provider.is_set()
                 assert "completed" not in receipts_on_disk(service, followup)
                 return
-            if outcome == "after_timeout":
+            if outcome in {"after_timeout", "restart_before_explicit_run"}:
                 assert request.result(timeout=5).status_code == 503
+                if outcome == "restart_before_explicit_run":
+                    service = client.portal.call(reload_events, client, service)
                 queued = uuid4()
                 queued_message = user_message(queued, run=False)
                 queued_message["content"][0]["text"] = "run false input"
@@ -852,6 +884,8 @@ def test_followup_requires_its_own_native_dispatch(pilot, monkeypatch, outcome):
                     "requested",
                     "accepted",
                 }
+            if outcome == "restart_before_explicit_run":
+                assert client.post(f"{route}/run").status_code == 200
             release_first.set()
             assert followup_provider.wait(5)
             if outcome == "next_step":
@@ -859,7 +893,7 @@ def test_followup_requires_its_own_native_dispatch(pilot, monkeypatch, outcome):
 
         client.portal.call(service.wait_for_run_completion)
         assert "followup input" in calls[1]
-        if outcome == "after_timeout":
+        if outcome in {"after_timeout", "restart_before_explicit_run"}:
             assert "run false input" in calls[1]
             wait_for(
                 lambda: (
@@ -874,7 +908,9 @@ def test_followup_requires_its_own_native_dispatch(pilot, monkeypatch, outcome):
             assert response.status_code == 200
         wait_for(lambda: len(receiver.receipts.get(followup.hex, [])) == 3)
         assert len(calls) == 2
-        assert sum(receiver.admissions.values()) == 1
+        assert sum(receiver.admissions.values()) == (
+            2 if outcome == "restart_before_explicit_run" else 1
+        )
     finally:
         release_first.set()
 
