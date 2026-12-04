@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import multiprocessing
 import signal
 import sys
 import time
@@ -357,14 +356,6 @@ async def _start_crash_batch(
         await events.wait_for_run_completion(timeout=30)
 
 
-def _crash_batch_process(
-    conversations_dir: Path, workspace_dir: Path, provider_url: str, workers: int
-) -> None:
-    asyncio.run(
-        _start_crash_batch(conversations_dir, workspace_dir, provider_url, workers)
-    )
-
-
 @pytest.fixture
 def crash_batch_provider():
     requests = []
@@ -440,21 +431,27 @@ async def test_killed_tool_batch_resumes_before_fresh_user_input(
     workspace_dir = tmp_path / "workspace"
     workspace_dir.mkdir()
     provider_url, requests = crash_batch_provider
-    process = multiprocessing.get_context("spawn").Process(
-        target=_crash_batch_process,
-        args=(conversations_dir, workspace_dir, provider_url, workers),
+    # Start with a fresh import path even if earlier tests loaded browser_use.
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-m",
+        "tests.cross.test_conversation_lease_behavior",
+        str(conversations_dir),
+        str(workspace_dir),
+        provider_url,
+        str(workers),
+        cwd=Path(__file__).resolve().parents[2],
     )
-    process.start()
     try:
         async with asyncio.timeout(30):
             while len(list(workspace_dir.glob("tool-*.log"))) < workers:
-                assert process.is_alive()
+                assert process.returncode is None, "Tool batch worker exited early"
                 await asyncio.sleep(0.02)
     finally:
-        if process.is_alive():
+        if process.returncode is None:
             process.kill()
-        process.join(timeout=10)
-    assert process.exitcode == -signal.SIGKILL
+        await asyncio.wait_for(process.wait(), timeout=10)
+    assert process.returncode == -signal.SIGKILL
     conversation_id = UUID(hex=(workspace_dir / "conversation-id").read_text())
     conversation_dir = conversations_dir / conversation_id.hex
     actions = [
@@ -518,3 +515,12 @@ async def test_killed_tool_batch_resumes_before_fresh_user_input(
         (action.id, action.tool_call_id) for action in actions
     ]
     assert all(error.recovery_reason == "server_restart" for error in errors)
+
+
+if __name__ == "__main__":
+    conversations, workspace, provider, worker_count = sys.argv[1:]
+    asyncio.run(
+        _start_crash_batch(
+            Path(conversations), Path(workspace), provider, int(worker_count)
+        )
+    )
