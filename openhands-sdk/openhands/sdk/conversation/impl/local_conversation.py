@@ -62,6 +62,7 @@ from openhands.sdk.event.ask_user import (
     find_pending_ask_back,
 )
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
+from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.event.error_classification import AGENT_OUTCOME
 from openhands.sdk.event.message_edit import message_text
 from openhands.sdk.event.reaction import (
@@ -2554,14 +2555,7 @@ class LocalConversation(BaseConversation):
             "Only user messages are allowed to be sent to the agent."
         )
         with self._state:
-            if self._state.execution_status in (
-                ConversationExecutionStatus.FINISHED,
-                ConversationExecutionStatus.STUCK,
-            ):
-                self._state.transition(
-                    ConversationExecutionStatus.IDLE,
-                    "new user message after the run ended",
-                )  # new message resets terminal states
+            self._reset_status_for_user_message()
 
             activated_skill_names: list[str] = []
             extended_content: list[TextContent] = []
@@ -2594,6 +2588,36 @@ class LocalConversation(BaseConversation):
                 sender=sender,
             )
             self._on_event(user_msg_event)
+
+    def _reset_status_for_user_message(self) -> None:
+        if self._state.execution_status in (
+            ConversationExecutionStatus.FINISHED,
+            ConversationExecutionStatus.STUCK,
+        ):
+            self._state.transition(
+                ConversationExecutionStatus.IDLE, "new user message after the run ended"
+            )
+
+    def _restore_saved_user_message(self, message: MessageEvent) -> None:
+        state = self._state
+        leaf = state._resolve_active_leaf()
+        parent = None if message.parent_id == ROOT_PARENT_ID else message.parent_id
+        if (
+            state.last_user_message_id == message.id
+            or leaf not in (parent, message.id)
+            or any(
+                not isinstance(event, ConversationStateUpdateEvent)
+                for event in state.events[state.events.get_index(message.id) + 1 :]
+            )
+        ):
+            return
+        self._reset_status_for_user_message()
+        state.leaf_event_id = message.id
+        state.head_is_empty = False
+        state.last_user_message_id = message.id
+        state.activated_knowledge_skills = list(
+            dict.fromkeys(state.activated_knowledge_skills + message.activated_skills)
+        )
 
     def react(
         self,

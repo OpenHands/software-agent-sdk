@@ -62,7 +62,10 @@ dispositions, and Cloud delivery status separately from the journal databases
 and their checkpoint. Forwarded launches retain their Cloud-owned receipts.
 The SDK also checkpoints the captured input before acknowledging it. Enrolled
 ingress fails with an availability error when this local storage cannot persist
-the required evidence.
+the required evidence. If an open capture stream fails, the server records a
+durable capture gap before accepting more input or admitting runs. Native
+conversation writes and the admission outbox can still succeed, and the gap
+prevents an incomplete capture from receiving a final watermark.
 
 The receipt publisher replays pending operations in order without delaying
 input or execution. Temporary receiver failures, including authentication
