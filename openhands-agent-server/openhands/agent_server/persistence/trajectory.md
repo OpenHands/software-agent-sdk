@@ -111,6 +111,7 @@ A missing final watermark blocks delivery.
 python -m openhands.agent_server.persistence.trajectory witness-archive \
   "$WITNESS_STORE" witness-seal.json --admitted-runs admitted-run-ids.json \
   --origin interactive --expected-inputs expected-inputs.json \
+  --expected-provider-requests provider-hashes.json \
   --expected-through "$FINAL_WATERMARK" > admission.json
 python -m openhands.agent_server.persistence.trajectory compare \
   "$JOURNAL_STORE" journal-seal.json admission.json \
@@ -138,7 +139,8 @@ export OPENHANDS_SUPPRESS_BANNER=1
 python -m openhands.agent_server.persistence.trajectory seal "$SPOOL" "$CONVERSATION" "$STORE" > seal.json
 python -m openhands.agent_server.persistence.trajectory witness "$WITNESS" "$CONVERSATION" \
   --origin interactive --admitted-runs admitted-run-ids.json \
-  --expected-inputs expected-inputs.json --expected-through "$FINAL_WATERMARK" > admission.json
+  --expected-inputs expected-inputs.json --expected-provider-requests provider-hashes.json \
+  --expected-through "$FINAL_WATERMARK" > admission.json
 python -m openhands.agent_server.persistence.trajectory compare "$STORE" seal.json admission.json \
   --ingress-receipts ingress-receipts.json --legacy verified-legacy.json > comparison.json
 ```
@@ -227,16 +229,24 @@ and operation boundaries. The comparison checks those facts in the owning
 conversation, including child conversations. Old witnesses remain readable for
 recovery. Delivery requires a version 2 authorization.
 
-To cross-check an independent provider recording, pass
+For delivery, pass an independent provider recording with
 `--expected-provider-requests provider-hashes.json` to `witness`. Supply a JSON
-array in dispatch order, counting every retry. Each lowercase SHA-256 digest
-covers the UTF-8 JSON array `[model, input_key, input, tools]` using sorted
-object keys, compact separators and unescaped Unicode. Use `messages` for Chat
-Completions, `input` for Responses or the critic, and JSON null for absent tools.
-Use observations at a comparable boundary; asynchronous arrival times alone
-cannot order concurrent dispatches. A supplied inventory is bound into the
-authorization through the admission digest. The report's `provider_requests_verified`
-is null when an independent inventory was omitted.
+array in the observer's request order, counting every retry. Use `[]` when the observer saw no
+requests. Each lowercase SHA-256 digest covers the UTF-8 JSON array
+`[model, input_key, input, tools]` using sorted object keys, compact separators
+and unescaped Unicode. Use `messages` for Chat Completions, `input` for Responses
+or the critic, and JSON null for absent tools. For Responses with a non-null
+top-level `instructions` field, append `{"instructions": value}` as the fifth
+item, including when the value is an empty string. Refresh any older four-field
+inventory entries for those requests from the independent recordings.
+
+Use observations at a comparable boundary. Provider options and transformations
+outside the fingerprint fields require separate observation. Requests with
+overlapping SDK attempt intervals can arrive in either order. The comparator
+rejects a reversed pair when one attempt ended before the other started. The
+authorization binds the inventory through the admission digest and includes
+`provider_requests_verified: true`. An omitted or null inventory yields a
+failed comparison and limits selection to recovery.
 
 `compare` prints its JSON report and exits 0 for an eligible archive or 1 for
 a coverage failure. Invalid input or an unreadable archive exits 2. A positive

@@ -144,6 +144,7 @@ class DeliveryAuthorization(BaseModel):
     admission_sha256: Hash
     ingress_receipts_sha256: Hash
     decoded_sha256: Hash
+    provider_requests_verified: Literal[True]
 
 
 def _identity(value: str) -> str:
@@ -580,7 +581,9 @@ def compare(
     gaps = _partial_state(shadow) + shadow.proof_gaps
     expected_requests = admission.expected_provider_requests
     provider_requests_verified = None
-    if expected_requests is not None:
+    if expected_requests is None:
+        gaps.append("missing_provider_request_inventory")
+    else:
         provider_gap = _provider_census_gap(
             expected_requests, shadow.provider_intervals
         )
@@ -639,6 +642,12 @@ def compare(
         "origin": admission.origin,
         "externally_enumerated": admission.externally_enumerated,
         "provider_requests_verified": provider_requests_verified,
+        "provider_request_fingerprint_base_fields": [
+            "model",
+            "input_key",
+            "input",
+            "tools",
+        ],
         "missing_runs": missing,
         "unregistered_runs": unregistered,
         "unenumerated_runs": unenumerated,
@@ -720,6 +729,7 @@ def compare_verified_archive(
             admission_sha256=digest(admission_bytes),
             ingress_receipts_sha256=digest(ingress_receipt_bytes),
             decoded_sha256=checksum.hexdigest(),
+            provider_requests_verified=True,
         ).model_dump()
         if report["shadow_eligible"]
         else None
@@ -801,6 +811,7 @@ def select(
                 and admission.externally_enumerated
                 and admission.external_run_ids is not None
                 and (not admission.expected_inputs or ingress_receipts is not None)
+                and admission.expected_provider_requests is not None
                 and admission.witness is not None
                 and item.facts == admission.witness
                 and not item.proof_gaps
