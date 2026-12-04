@@ -284,7 +284,10 @@ async def test_enrolled_acp_turn_and_ask_expose_opaque_provider_gap(
         if row.record.kind == "capture_gap"
         and row.record.data["kind"] == "acp_internal_model_calls"
     ]
-    assert [starts[gap["operation_id"]] for gap in gaps] == ["agent_step", "ask_agent"]
+    assert [starts[gap["operation_id"]] for gap in gaps] == [
+        "Run the next turn in the ACP agent",
+        "Answer a follow-up question using the ACP session",
+    ]
     assert not any(row.record.kind == "attempt_start" for row in records)
     assert coverage(iter(records)).observed_gaps == [
         "acp_internal_model_calls:UnobservableProvider",

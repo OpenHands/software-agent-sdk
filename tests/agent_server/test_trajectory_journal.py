@@ -120,6 +120,9 @@ def test_conversation_shadow_preserves_legacy_and_model_input(
             for event in conversation.state.events
         )
         conversation.close()
+        if cid == ids[1]:
+            assert conversation._trajectory is not None
+            assert not conversation._trajectory.enabled
 
     assert sorted(path.stem for path in root.glob("*.sqlite3")) == [str(ids[1])]
     records = _records(Journal(root, str(ids[1])), tmp_path / "archive")

@@ -103,7 +103,11 @@ class APIBasedCritic(CriticBase, CriticClient):
 
         # Convert ToolDefinition objects to ChatCompletionToolParam format
         tools_for_api = [tool.to_openai_tool() for tool in tools]
-        with capture_operation("critic", "critic", event_id=events[-1].id):
+        with capture_operation(
+            "critic",
+            "Assess task success from the conversation",
+            event_id=events[-1].id,
+        ):
             response = self.classify_trace(formatted_messages, tools_for_api)
         prob_map = self.extract_prob_map(response)
 

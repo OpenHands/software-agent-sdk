@@ -4004,7 +4004,10 @@ class ACPAgent(AgentBase):
         session_id = self._session_id
         usage_sync = self._client.prepare_usage_sync(session_id)
         response = await self._prompt_acp_session(
-            conn, session_id, prompt_blocks, purpose="agent_step"
+            conn,
+            session_id,
+            prompt_blocks,
+            purpose="Run the next turn in the ACP agent",
         )
         if self._client.get_turn_usage_update(session_id) is None:
             try:
@@ -4752,7 +4755,7 @@ class ACPAgent(AgentBase):
                     conn,
                     fork_session_id,
                     [TextContentBlock(text=question)],
-                    purpose="ask_agent",
+                    purpose="Answer a follow-up question using the ACP session",
                 )
                 if client.get_turn_usage_update(fork_session_id) is None:
                     try:

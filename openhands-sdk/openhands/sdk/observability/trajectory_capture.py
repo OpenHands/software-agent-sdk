@@ -197,6 +197,8 @@ class ShadowCapture:
         origin: Origin = "unknown",
         checkpoint_path: Path | None = None,
         conversation_id: str | None = None,
+        *,
+        _sink: "ShadowCapture | None" = None,
     ) -> None:
         self.journal = journal
         self.witness = witness
@@ -215,12 +217,15 @@ class ShadowCapture:
         self._closed = False
         self._incomplete = False
         self._final_checkpointed = False
-        self._writer = TrajectoryWriter(self._persist_writes)
         self.on_write: Callable[[], None] | None = None
         self.last_run: tuple[str, str] | None = None
-        self._sink: ShadowCapture = self
+        self._sink = _sink if _sink is not None else self
         self.child_scope_data: dict[str, str] = {}
-        self._append_witness("capture_contract", {"version": 2}, "capture_contract:v2")
+        if _sink is None:
+            self._writer = TrajectoryWriter(self._persist_writes)
+            self._append_witness(
+                "capture_contract", {"version": 2}, "capture_contract:v2"
+            )
 
     @property
     def enabled(self) -> bool:
@@ -348,8 +353,9 @@ class ShadowCapture:
                     ) from exc
 
     def mark_incomplete(self, error: BaseException) -> None:
-        with self._write_lock:
-            self._incomplete = True
+        sink = self._sink
+        with sink._write_lock:
+            sink._incomplete = True
             self.append(
                 "capture_gap",
                 {
@@ -361,6 +367,7 @@ class ShadowCapture:
 
     def close(self) -> None:
         if self._sink is not self:
+            self.flush()
             return
         with self._write_lock:
             try:
@@ -495,8 +502,7 @@ class ShadowCapture:
                 )
 
     def for_child(self, conversation_id: str, operation_id: str) -> "ShadowCapture":
-        child = ShadowCapture(None, origin=self.origin)
-        child._sink = self._sink
+        child = ShadowCapture(None, origin=self.origin, _sink=self._sink)
         child.child_scope_data = {
             "child_conversation_id": conversation_id,
             "child_operation_id": operation_id,

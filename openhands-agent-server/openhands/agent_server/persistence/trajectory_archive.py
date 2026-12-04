@@ -332,6 +332,13 @@ def read_segments(store: ObjectStore, seal: Seal) -> Iterator[DecodedRecord]:
 
 
 @dataclass
+class ProviderInterval:
+    digest: Hash
+    start: PositiveInt
+    end: PositiveInt | None = None
+
+
+@dataclass
 class Coverage:
     through: int = 0
     runs: dict[str, str] = field(default_factory=dict)
@@ -354,8 +361,14 @@ class Coverage:
     operation_order: dict[str, list[str]] = field(default_factory=dict)
     child_runs: set[str] = field(default_factory=set)
     observed_gaps: list[str] = field(default_factory=list)
-    provider_requests: list[str] | None = None
+    provider_intervals: list[ProviderInterval] | None = None
     proof_gaps: list[str] = field(default_factory=list)
+
+    @property
+    def provider_requests(self) -> list[str] | None:
+        if self.provider_intervals is None:
+            return None
+        return [interval.digest for interval in self.provider_intervals]
 
 
 _NATIVE_OUTCOMES = {"AgentErrorEvent", "ObservationEvent", "UserRejectObservation"}
@@ -548,6 +561,20 @@ class _ModelCoverage:
     open_operations: dict[str, set[str]] = field(default_factory=dict)
     condensation_events: set[str] = field(default_factory=set)
     condensation_results: set[str] = field(default_factory=set)
+    provider_intervals: dict[str, ProviderInterval] = field(default_factory=dict)
+
+    def provider_start(self, item: DecodedRecord) -> None:
+        intervals = self.report.provider_intervals
+        if intervals is None:
+            return
+        record, request = item.record, item.model_input()
+        key = record.data["input_key"]
+        signature = digest(
+            encode([request.get("model"), key, request[key], request.get("tools")])
+        )
+        interval = ProviderInterval(signature, record.sequence)
+        intervals.append(interval)
+        self.provider_intervals.setdefault(record.data["attempt_id"], interval)
 
     def attempt_start(self, record: Record) -> None:
         data, run_id = record.data, record.run_id
@@ -638,6 +665,8 @@ class _ModelCoverage:
                 self.report.observed_gaps.append(f"truncated_stream:{attempt_id}")
             case "attempt_end":
                 self.finish_attempt(data, attempt_id, adapter)
+                if (interval := self.provider_intervals.get(attempt_id)) is not None:
+                    interval.end = record.sequence
 
     def finish_attempt(
         self, data: dict[str, Any], attempt_id: str, adapter: str
@@ -892,7 +921,7 @@ class _ChildCoverage:
 def coverage(
     records: Iterator[DecodedRecord], *, collect_provider_requests: bool = False
 ) -> Coverage:
-    result = Coverage(provider_requests=[] if collect_provider_requests else None)
+    result = Coverage(provider_intervals=[] if collect_provider_requests else None)
     tools = _ToolCoverage(result)
     models = _ModelCoverage(result)
     children = _ChildCoverage(result, tools, models)
@@ -935,21 +964,7 @@ def coverage(
                     result.child_runs.add(record.run_id)
                 result.runs[record.run_id] = data.get("status", "unfinished")
             case "attempt_start":
-                if result.provider_requests is not None:
-                    request = model_input(data, item.payloads)
-                    key = data["input_key"]
-                    result.provider_requests.append(
-                        digest(
-                            encode(
-                                [
-                                    request.get("model"),
-                                    key,
-                                    request[key],
-                                    request.get("tools"),
-                                ]
-                            )
-                        )
-                    )
+                models.provider_start(item)
                 models.attempt_start(record)
             case (
                 "attempt_end"

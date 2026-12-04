@@ -19,6 +19,21 @@ adds boundary checksums to the witness before writing the shadow records. Set
 `evaluation` when the enrolled cohort shares a known origin. Otherwise the
 journal records `unknown`.
 
+The capture writer reuses SQLite connections and commits journal and witness
+batches with `synchronous=FULL`. It groups up to 32 records per transaction and
+starts a partial batch after 50 ms. The queue applies backpressure at 128 records
+or 16 MiB and can accept one oversized record at a time. Admission, run
+boundaries, standalone operation boundaries, tool results, checkpoints, and
+shutdown flush the pending prefix. Upload and replay read committed records.
+A hard process kill can lose pending records, leaving the last run or
+standalone operation unfinished.
+
+Use local POSIX storage for the active SQLite databases. Protect the spools
+from tool processes and keep each database and its WAL together. Cloud Storage
+FUSE and network filesystems lack the required SQLite WAL guarantees. For
+local sealing, retain both spools across sandbox loss or hand them off before
+teardown.
+
 ## Cloud shadow upload
 
 Set `OPENHANDS_TRAJECTORY_CLOUD_URL` to the configured Cloud webhook base URL.
@@ -27,14 +42,6 @@ enables the conversation IDs with `OPENHANDS_TRAJECTORY_CLOUD_IDS`. The receiver
 uses Enterprise's configured GCS or S3-compatible event store. Set both spool
 paths to private POSIX directories on the sandbox's local disk, such as
 directories under `/tmp`. SQLite WAL needs a local filesystem.
-
-The capture writer reuses SQLite connections and commits journal and witness batches
-with `synchronous=FULL`. During a run it groups up to 32 records per transaction
-and starts a partial batch after 50 ms. The queue applies backpressure at 128
-records or 16 MiB, and can accept one oversized record at a time. Admission, run
-boundaries, tool results, checkpoints, and shutdown flush the pending prefix.
-Upload and replay read committed records. A hard process kill can lose pending
-records, leaving the durable run start without a matching end.
 
 Agent Server wakes the publisher when a journal or witness write commits.
 An accepted message checkpoints the spools into the persistent conversation
@@ -182,6 +189,60 @@ time to seal. Exercise sandbox termination, retries, interrupts, rejected
 and parallel tools, resumes, deployment, and storage failures before
 changing the delivery reader. The proposed observation and rollback gates
 are in [SDK #7036](https://github.com/OpenHands/software-agent-sdk/issues/7036).
+
+## Read captured model calls
+
+Each `attempt_start` gives the call's machine-readable `operation`, its human-readable
+`purpose`, and the request and attempt IDs. Retries share a request ID. For example,
+`title_generation` describes a title request. A manual `/condense` creates a
+`manual_condensation` operation, and its model request belongs to a nested
+`condensation_summary` operation. `ask_agent`, `goal_judge`, `toolshield` and
+`critic` identify other calls that would otherwise resemble ordinary agent turns.
+
+```bash
+jq -c 'select(.record.kind == "attempt_start") | .record |
+  {run_id} + (.data | {operation, purpose, operation_id, child_operation_id,
+                        request_id, attempt_id})' decoded.jsonl
+```
+
+Look up `operation_id` in `operation_start` and `operation_end` for the
+triggering event or action, parent operation and resulting event when known.
+A detached call can have a null run ID. A task or agent-hook child has its own
+conversation and run IDs. Follow `child_operation_id` back to the parent's
+delegation. An ACP prompt records the external-agent boundary and a coverage
+gap for its unseen model calls. A judge running in a separate client process
+needs observations from that process to establish its provider history.
+
+On the Responses path, `attempt_start.parameters.stream` records the request.
+`attempt_transport` records how the SDK received the response and, when observable,
+whether the provider streamed it. A buffered provider response can be surfaced
+as an SDK iterator. For interrupted tools, `tool_outcome` identifies the result
+committed to the transcript. A `tool_late_result` retains the worker's later
+return under its execution ID. An interrupted worker can have uncertain side effects.
+
+## Check independent observations
+
+A version 2 witness records native event order and content, provider attempts,
+and operation boundaries. The comparison checks those facts in the owning
+conversation, including child conversations. Old witnesses remain readable for
+recovery. Delivery requires a version 2 authorization.
+
+To cross-check an independent provider recording, pass
+`--expected-provider-requests provider-hashes.json` to `witness`. Supply a JSON
+array in dispatch order, counting every retry. Each lowercase SHA-256 digest
+covers the UTF-8 JSON array `[model, input_key, input, tools]` using sorted
+object keys, compact separators and unescaped Unicode. Use `messages` for Chat
+Completions, `input` for Responses or the critic, and JSON null for absent tools.
+Use observations at a comparable boundary; asynchronous arrival times alone
+cannot order concurrent dispatches. A supplied inventory is bound into the
+authorization through the admission digest. The report's `provider_requests_verified`
+is null when an independent inventory was omitted.
+
+`compare` prints its JSON report and exits 0 for an eligible archive or 1 for
+a coverage failure. Invalid input or an unreadable archive exits 2. A positive
+comparison covers the supplied run, input and provider inventories. The canary
+needs an independent enrollment inventory to discover a conversation for which
+all local evidence was lost.
 
 ## Migration
 
