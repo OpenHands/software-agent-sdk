@@ -98,6 +98,9 @@ _INGRESS: ContextVar[str | None] = ContextVar("trajectory_ingress", default=None
 _TOOL_ERROR: ContextVar[tuple[str, str, bool] | None] = ContextVar(
     "trajectory_tool_error", default=None
 )
+_TOOL_ACTION: ContextVar[str | None] = ContextVar(
+    "trajectory_tool_action", default=None
+)
 
 
 @contextmanager
@@ -120,6 +123,15 @@ def bind_tool_error(
         _TOOL_ERROR.reset(token)
 
 
+@contextmanager
+def bind_tool_action(action_id: str) -> Iterator[None]:
+    token = _TOOL_ACTION.set(action_id)
+    try:
+        yield
+    finally:
+        _TOOL_ACTION.reset(token)
+
+
 @cache
 def _sdk_version() -> str | None:
     try:
@@ -139,6 +151,7 @@ class ShadowCapture:
         self.witness = witness
         self.origin = origin
         self.shadow_failed = journal is None
+        self.last_run: tuple[str, str] | None = None
 
     @property
     def enabled(self) -> bool:
@@ -353,9 +366,88 @@ def use_admission(ticket: Run | None) -> Iterator[None]:
 _RUN: ContextVar[Run | None] = ContextVar("trajectory_run", default=None)
 
 
+@dataclass
+class Operation:
+    capture: ShadowCapture
+    id: str
+    kind: str
+    purpose: str
+    result_event_id: str | None = None
+
+
+_OPERATION: ContextVar[Operation | None] = ContextVar(
+    "trajectory_operation", default=None
+)
+
+
 def active_capture() -> ShadowCapture | None:
+    operation = _OPERATION.get()
+    if operation is not None:
+        return operation.capture if operation.capture.enabled else None
     run = _RUN.get()
     return run.capture if run is not None and run.capture.enabled else None
+
+
+@contextmanager
+def capture_operation(
+    operation: str,
+    purpose: str,
+    *,
+    capture: ShadowCapture | None = None,
+    expected_provider: bool = True,
+    event_id: str | None = None,
+    action_id: str | None = None,
+    parent_run_id: str | None = None,
+) -> Iterator[Operation | None]:
+    capture = capture if capture is not None else active_capture()
+    if capture is None or not capture.enabled:
+        yield None
+        return
+    parent = _OPERATION.get()
+    run = _RUN.get()
+    if run is not None and run.capture is capture:
+        action_id = action_id or _TOOL_ACTION.get()
+    elif capture.last_run is not None and event_id == capture.last_run[1]:
+        parent_run_id = parent_run_id or capture.last_run[0]
+    current = Operation(capture, uuid4().hex, operation, purpose)
+    operation_token = _OPERATION.set(current)
+    request_token = _REQUEST.set(None)
+    attempt_token = _ATTEMPT.set(None)
+    capture.append(
+        "operation_start",
+        {
+            "operation_id": current.id,
+            "operation": operation,
+            "purpose": purpose,
+            "expected_provider": expected_provider,
+            "parent_operation_id": parent.id
+            if parent is not None and parent.capture is capture
+            else None,
+            "parent_run_id": parent_run_id,
+            "event_id": event_id,
+            "action_id": action_id,
+        },
+        record_id=f"operation_start:{current.id}",
+    )
+    status = "completed"
+    try:
+        yield current
+    except BaseException as error:
+        status = "aborted" if isinstance(error, asyncio.CancelledError) else "failed"
+        raise
+    finally:
+        capture.append(
+            "operation_end",
+            {
+                "operation_id": current.id,
+                "status": status,
+                "result_event_id": current.result_event_id,
+            },
+            record_id=f"operation_end:{current.id}",
+        )
+        _ATTEMPT.reset(attempt_token)
+        _REQUEST.reset(request_token)
+        _OPERATION.reset(operation_token)
 
 
 @contextmanager
@@ -373,6 +465,8 @@ def capture_run(
             else Run(capture, uuid4().hex)
         )
     run_token = _RUN.set(run)
+    operation_token = _OPERATION.set(None)
+    action_token = _TOOL_ACTION.set(None)
     request_token = _REQUEST.set(None)
     attempt_token = _ATTEMPT.set(None)
     try:
@@ -387,21 +481,28 @@ def capture_run(
                 "sdk_version": _sdk_version(),
             },
         )
+
+        def finish(status: str) -> None:
+            head = branch_head()
+            capture.append("run_end", {"status": status, "branch_head": head})
+            if run is not None and head is not None:
+                capture.last_run = (run.run_id, head)
+
         try:
             yield
         except BaseException as error:
             status = (
                 "cancelled" if isinstance(error, asyncio.CancelledError) else "error"
             )
-            capture.append("run_end", {"status": status, "branch_head": branch_head()})
+            finish(status)
             raise
         else:
-            capture.append(
-                "run_end", {"status": outcome(), "branch_head": branch_head()}
-            )
+            finish(outcome())
     finally:
         _ATTEMPT.reset(attempt_token)
         _REQUEST.reset(request_token)
+        _TOOL_ACTION.reset(action_token)
+        _OPERATION.reset(operation_token)
         _RUN.reset(run_token)
 
 
@@ -409,8 +510,13 @@ def capture_run(
 class Request:
     capture: ShadowCapture
     id: str
+    operation: Operation | None = None
     attempts: int = 0
     selected_attempt: str | None = None
+
+    @property
+    def operation_id(self) -> str | None:
+        return self.operation.id if self.operation is not None else None
 
 
 @dataclass(frozen=True)
@@ -462,7 +568,7 @@ def _request_scope() -> Iterator[None]:
     if capture is None or (existing is not None and existing.capture is capture):
         yield
         return
-    request = Request(capture, uuid4().hex)
+    request = Request(capture, uuid4().hex, _OPERATION.get())
     token = _REQUEST.set(request)
     status = "completed"
     try:
@@ -480,6 +586,11 @@ def _request_scope() -> Iterator[None]:
                     "selected_attempt": request.selected_attempt
                     if status == "completed"
                     else None,
+                    **(
+                        {"operation_id": request.operation_id}
+                        if request.operation_id
+                        else {}
+                    ),
                 },
             )
         _REQUEST.reset(token)
@@ -574,6 +685,7 @@ def transport_request(
     ) == "openai" and not kwargs.get("use_chat_completions_api")
     attempt.streaming = kwargs.get("stream") is True
     attempt.request.attempts += 1
+    operation = attempt.request.operation
     attempt.request.capture.append(
         "attempt_start",
         {
@@ -586,6 +698,11 @@ def transport_request(
             "input_value": None if isinstance(inputs, list) else inputs,
             "parameters": request,
             "unsupported_options": sorted(unsupported),
+            "operation": operation.kind if operation else "agent_turn",
+            "purpose": operation.purpose
+            if operation
+            else "Generate the agent's next response or actions",
+            **({"operation_id": operation.id} if operation else {}),
         },
         payloads=(tools, *(inputs if isinstance(inputs, list) else [])),
     )

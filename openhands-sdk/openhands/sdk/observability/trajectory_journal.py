@@ -173,6 +173,9 @@ def boundary_evidence(
     match kind:
         case "run_start" | "run_end":
             key = run_id
+        case "operation_start" | "operation_end":
+            key = data["operation_id"]
+            values = {**values, "run_id": run_id}
         case "attempt_start":
             key = data["attempt_id"]
             values = {
@@ -183,6 +186,11 @@ def boundary_evidence(
                 "input": model_input(data, payloads),
                 "unsupported_options": data.get("unsupported_options", []),
             }
+            values.update(
+                (name, data[name])
+                for name in ("operation_id", "operation", "purpose")
+                if name in data
+            )
         case "attempt_response":
             key = data["attempt_id"]
             values = payloads[0]
