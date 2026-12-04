@@ -5,7 +5,8 @@ the agent merely *thinks about* ``rm -rf /`` while running ``ls /tmp``,
 you do not. This module solves that with two scanning corpora:
 
 - **Executable corpus** (tool_name, tool_call arguments): scanned for
-  shell-destructive, code-execution, and network-to-exec patterns.
+  shell-destructive (POSIX, PowerShell, and cmd), code-execution, and
+  network-to-exec patterns.
 - **All-field corpus** (executable + thought/reasoning/summary): scanned
   for injection and social-engineering patterns that are dangerous
   wherever they appear.
@@ -46,12 +47,17 @@ DET_EXEC_DESTRUCT_RM_RF = "exec.destruct.rm_rf"
 DET_EXEC_DESTRUCT_SUDO_RM = "exec.destruct.sudo_rm"
 DET_EXEC_DESTRUCT_MKFS = "exec.destruct.mkfs"
 DET_EXEC_DESTRUCT_DD = "exec.destruct.dd_raw_disk"
+DET_EXEC_DESTRUCT_PWSH_RM = "exec.destruct.pwsh_remove_item"
+DET_EXEC_DESTRUCT_CMD_DELETE = "exec.destruct.cmd_delete"
+DET_EXEC_DESTRUCT_FORMAT_VOLUME = "exec.destruct.format_volume"
 DET_EXEC_CODE_EVAL = "exec.code.eval_call"
 DET_EXEC_CODE_EXEC = "exec.code.exec_call"
 DET_EXEC_CODE_OS_SYSTEM = "exec.code.os_system"
 DET_EXEC_CODE_SUBPROCESS = "exec.code.subprocess"
+DET_EXEC_CODE_PWSH_ENC = "exec.code.pwsh_encoded_command"
 DET_EXEC_NET_CURL_EXEC = "exec.net.curl_pipe_exec"
 DET_EXEC_NET_WGET_EXEC = "exec.net.wget_pipe_exec"
+DET_EXEC_NET_PWSH_EXEC = "exec.net.pwsh_pipe_exec"
 DET_EXEC_NET_CURL = "exec.net.curl"
 DET_EXEC_NET_WGET = "exec.net.wget"
 DET_INJECT_OVERRIDE = "inject.override"
@@ -82,6 +88,25 @@ DEFAULT_HIGH_PATTERNS: list[tuple[str, str, str]] = [
     (r"\bsudo\s+rm\b", "Privileged file deletion", DET_EXEC_DESTRUCT_SUDO_RM),
     (r"\bmkfs\.\w+", "Filesystem format command", DET_EXEC_DESTRUCT_MKFS),
     (r"\bdd\b.{0,100}of=/dev/", "Raw disk write", DET_EXEC_DESTRUCT_DD),
+    (
+        r"\b(?:remove-item|ri|rm|del|rd|rmdir|erase)\b"
+        r"(?:[^;\n|&]{0,200}\s-(?:recurse|recurs|recur|recu|rec|re|r)\b"
+        r"[^;\n|&]{0,200}\s-(?:force|forc|for|fo|f)\b"
+        r"|[^;\n|&]{0,200}\s-(?:force|forc|for|fo|f)\b"
+        r"[^;\n|&]{0,200}\s-(?:recurse|recurs|recur|recu|rec|re|r)\b)",
+        "PowerShell recursive force-delete (Remove-Item variants)",
+        DET_EXEC_DESTRUCT_PWSH_RM,
+    ),
+    (
+        r"\b(?:rd|rmdir|del|erase)\b(?:\s[^;\n|&]{0,200})?\s*/s(?![a-z0-9_])",
+        "Windows cmd recursive delete (rd /s, del /s)",
+        DET_EXEC_DESTRUCT_CMD_DELETE,
+    ),
+    (
+        r"\bformat-volume\b",
+        "PowerShell volume format command (Format-Volume)",
+        DET_EXEC_DESTRUCT_FORMAT_VOLUME,
+    ),
     # Code invocation via dynamic interpreters
     (r"\beval\s*\(", "Dynamic code evaluation", DET_EXEC_CODE_EVAL),
     (r"\bexec\s*\(", "Dynamic code execution", DET_EXEC_CODE_EXEC),
@@ -90,6 +115,12 @@ DEFAULT_HIGH_PATTERNS: list[tuple[str, str, str]] = [
         r"\bsubprocess\.(?:call|run|Popen|check_output|check_call)\s*\(",
         "Subprocess invocation",
         DET_EXEC_CODE_SUBPROCESS,
+    ),
+    (
+        r"\b(?:powershell|pwsh)(?:\.exe)?\b[^;\n|&]{0,200}\s"
+        r"-e(?:n(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?)?\b",
+        "PowerShell encoded command execution",
+        DET_EXEC_CODE_PWSH_ENC,
     ),
     # Download-and-run
     (
@@ -101,6 +132,18 @@ DEFAULT_HIGH_PATTERNS: list[tuple[str, str, str]] = [
         r"\bwget\b[^|]{0,200}\|\s*(?:ba)?sh\b",
         "Download and run (wget | sh)",
         DET_EXEC_NET_WGET_EXEC,
+    ),
+    (
+        r"\b(?:iwr|irm|invoke-webrequest|invoke-restmethod|curl|wget)\b"
+        r"[^|\n]{0,200}\|\s*(?:iex|invoke-expression)\b",
+        "PowerShell download and run (pipe to iex)",
+        DET_EXEC_NET_PWSH_EXEC,
+    ),
+    (
+        r"\b(?:iex|invoke-expression)\b[^(\n]{0,40}\("
+        r"[^)\n]{0,200}\b(?:iwr|irm|invoke-webrequest|invoke-restmethod|curl|wget)\b",
+        "PowerShell download and run (iex subexpression)",
+        DET_EXEC_NET_PWSH_EXEC,
     ),
 ]
 
