@@ -338,6 +338,7 @@ class Coverage:
     requests: dict[str, str] = field(default_factory=dict)
     actions: dict[str, list[str]] = field(default_factory=dict)
     model_responses: dict[str, str] = field(default_factory=dict)
+    responses_stream_tokens_unavailable: list[str] = field(default_factory=list)
     missing_links: set[str] = field(default_factory=set)
     events: dict[str, str] = field(default_factory=dict)
     inputs: dict[str, str] = field(default_factory=dict)
@@ -667,6 +668,7 @@ class _ModelCoverage:
     last_attempt: dict[str, str] = field(default_factory=dict)
     attempt_counts: dict[str, int] = field(default_factory=dict)
     deliveries: dict[str, tuple[str, str | None]] = field(default_factory=dict)
+    attempts_with_token_counts: set[str] = field(default_factory=set)
     fragments: dict[str, int] = field(default_factory=dict)
     response_ids: dict[str, str] = field(default_factory=dict)
     model_events: dict[str, tuple[str, str | None]] = field(default_factory=dict)
@@ -776,6 +778,19 @@ class _ModelCoverage:
                         f"invalid_delivery_mode:{attempt_id}"
                     )
                 self.deliveries[attempt_id] = (mode, data.get("wire_mode"))
+            case "attempt_usage":
+                if (
+                    adapter == "responses"
+                    and self.deliveries.get(attempt_id, (None, None))[0] == "streaming"
+                    and type(version := data.get("evidence_version")) is int
+                    and version == 1
+                    and isinstance(tokens := data.get("tokens"), dict)
+                    and all(
+                        type(count := tokens.get(key)) is int and count >= 0
+                        for key in ("prompt_tokens", "completion_tokens")
+                    )
+                ):
+                    self.attempts_with_token_counts.add(attempt_id)
             case "stream_fragment":
                 index = self.fragments.get(attempt_id, 0)
                 if data["index"] != index:
@@ -810,6 +825,13 @@ class _ModelCoverage:
             self.report.proof_gaps.append(f"unverified_delivery_mode:{attempt_id}")
         if adapter == "critic" and status == "completed" and mode != "non_streaming":
             self.report.proof_gaps.append(f"unverified_delivery_mode:{attempt_id}")
+        if (
+            adapter == "responses"
+            and mode == "streaming"
+            and status == "completed"
+            and attempt_id not in self.attempts_with_token_counts
+        ):
+            self.report.responses_stream_tokens_unavailable.append(attempt_id)
         self.report.attempts[attempt_id] = status
 
     def request_end(self, record: Record) -> None:

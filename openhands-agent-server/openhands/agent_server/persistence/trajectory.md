@@ -132,6 +132,15 @@ returned before transcript policy, and a `tool_late_result` retains a worker's
 later return under its execution ID. An interrupted worker can have uncertain
 side effects. Historical journals can carry a separate `tool_outcome` record.
 
+For completed Responses attempts delivered as SDK streams, the comparison lists
+attempt IDs without trusted input and output token counts in
+`shadow.responses_stream_tokens_unavailable`. LiteLLM can synthesize counts
+before yielding the terminal event, so counts in private stream fragments
+cannot establish provider-reported usage. In `attempt_usage`, `tokens: null`
+means unavailable, while a recorded counter of zero is numeric evidence. This
+status is informational. Delivery eligibility covers the configured trajectory
+evidence. Observed wire cost headers retain their provenance.
+
 The SDK marks synthetic interruption errors with `AgentErrorEvent.cancelled`.
 Ordinary errors omit that field. Deploy compatible Python clients and Agent
 Server readers before the new writer. A server that cannot read the field may

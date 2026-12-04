@@ -158,6 +158,7 @@ def responses_provider():
                 "created_at": 1,
                 "model": request["model"],
                 "status": "completed",
+                "usage": {"input_tokens": 10, "output_tokens": 0, "total_tokens": 10},
                 "output": [
                     {
                         "type": "message",
@@ -251,6 +252,18 @@ async def test_responses_witnesses_delivery_separate_from_request_stream(
     assert (
         any(row.record.kind == "stream_fragment" for row in records) is request_stream
     )
+    (usage,) = (
+        row.record.data["tokens"]
+        for row in records
+        if row.record.kind == "attempt_usage"
+    )
+    reported = coverage(iter(records)).responses_stream_tokens_unavailable
+    if wire_stream:
+        assert usage is None
+        assert reported == [attempt_id]
+    elif not request_stream:
+        assert usage == {"prompt_tokens": 10, "completion_tokens": 0}
+        assert reported == []
     with witness.read() as (_, items):
         assert any(
             record.data.get("key") == f"attempt_transport:{attempt_id}"
@@ -324,7 +337,9 @@ def test_responses_provider_census_verifies_instructions(
 
     if wire_override is not None:
         monkeypatch.setattr(llm_module, "litellm_responses", override_instructions)
-    llm = LLM(model="openai/gpt-4o", base_url=url, api_key="local", num_retries=0)
+    llm = LLM(
+        model="openai/gpt-4o", base_url=url, api_key="local", num_retries=0, stream=True
+    )
     journal = Journal(tmp_path / "spool", "conversation")
     witness = Journal(tmp_path / "witness", "conversation")
     capture = ShadowCapture(journal, witness, origin="evaluation")
@@ -339,7 +354,8 @@ def test_responses_provider_census_verifies_instructions(
                 [
                     Message(role="system", content=[TextContent(text=instructions)]),
                     Message(role="user", content=[TextContent(text="Say OK")]),
-                ]
+                ],
+                on_token=lambda _: None,
             )
     finally:
         capture.close()
@@ -398,6 +414,9 @@ def test_responses_provider_census_verifies_instructions(
     report = compare_fields(fields)
     assert report["provider_requests_verified"] is (wire_override is None)
     assert report["shadow_eligible"] is (wire_override is None)
+    assert report["shadow"]["responses_stream_tokens_unavailable"] == [
+        start.record.data["attempt_id"]
+    ]
     if wire_override is None:
         assert report["delivery_authorization"] is not None
     else:
