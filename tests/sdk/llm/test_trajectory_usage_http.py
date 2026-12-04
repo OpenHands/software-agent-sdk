@@ -1,11 +1,13 @@
 import json
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 
+import httpx
 import pytest
 from litellm import ModelResponse
 
-from openhands.sdk import LLM
+from openhands.sdk import LLM, FallbackStrategy, LLMProfileStore
 from openhands.sdk.llm import Message, TextContent
 from openhands.sdk.observability.trajectory_capture import ShadowCapture, capture_run
 from openhands.sdk.observability.trajectory_journal import Journal
@@ -37,6 +39,7 @@ def _responses_reply(model, usage):
 @pytest.fixture
 def usage_provider():
     calls = []
+    failure_headers = deque()
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
@@ -44,6 +47,16 @@ def usage_provider():
 
         def do_POST(self):
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if failure_headers:
+                header = failure_headers.popleft()
+                calls.append(header)
+                self.reply(
+                    429,
+                    "application/json",
+                    json.dumps({"error": {"message": "Retry fixture"}}),
+                    header,
+                )
+                return
             model = request["model"]
             stream = request.get("stream")
             header = _COST_HEADERS[len(calls) % len(_COST_HEADERS)] if stream else None
@@ -86,8 +99,11 @@ def usage_provider():
             else:
                 body = json.dumps(reply)
                 content_type = "application/json"
+            self.reply(200, content_type, body, header)
+
+        def reply(self, status, content_type, body, header):
             content = body.encode()
-            self.send_response(200)
+            self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(content)))
             if header is not None:
@@ -99,7 +115,7 @@ def usage_provider():
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        yield f"http://127.0.0.1:{server.server_port}/v1", calls
+        yield f"http://127.0.0.1:{server.server_port}/v1", calls, failure_headers
     finally:
         server.shutdown()
         server.server_close()
@@ -110,7 +126,7 @@ def usage_provider():
 def test_invalid_stream_usage_preserves_capture_and_valid_wire_charge(
     usage_provider, tmp_path, api
 ):
-    base_url, calls = usage_provider
+    base_url, calls, _ = usage_provider
     llm = LLM(model="openai/gpt-4o", base_url=base_url, api_key="local", num_retries=0)
     messages = [
         Message(role="system", content=[TextContent(text="Reply briefly")]),
@@ -154,6 +170,115 @@ def test_invalid_stream_usage_preserves_capture_and_valid_wire_charge(
     with witness.read() as (_, records):
         keys = [record.data.get("key", "") for record, _ in records]
     assert sum(key.startswith("attempt_response:") for key in keys) == 6
+
+
+@pytest.mark.parametrize(
+    "api", ["completion", "acompletion", "responses", "aresponses"]
+)
+@pytest.mark.parametrize("stream", [False, True])
+async def test_failed_attempt_records_its_http_cost(
+    usage_provider, tmp_path, api, stream
+):
+    base_url, calls, failures = usage_provider
+    failures.extend(["0.02", None, "nan", "0"])
+    llm = LLM(
+        model="openai/gpt-4o",
+        base_url=base_url,
+        api_key="local",
+        num_retries=5,
+        retry_min_wait=0,
+        retry_max_wait=0,
+    )
+    journal = Journal(tmp_path / "shadow", "usage")
+    capture = ShadowCapture(journal)
+    messages = [Message(role="user", content=[TextContent(text="Say OK")])]
+    with capture_run(capture, lambda: None, lambda: "finished"):
+        outcome = getattr(llm, api)(messages, stream=stream, on_token=lambda _: None)
+        if api.startswith("a"):
+            await outcome
+    capture.close()
+
+    assert calls == ["0.02", None, "nan", "0", "0.031" if stream else None]
+    with journal.read() as (_, records):
+        rows = [record for record, _ in records]
+    ends = [row.data for row in rows if row.kind == "attempt_end"]
+    assert [row["status"] for row in ends] == ["failed"] * 4 + ["completed"]
+    evidence = [row.data for row in rows if row.kind == "attempt_usage"]
+    assert [row["attempt_id"] for row in evidence] == [
+        ends[index]["attempt_id"] for index in (0, 3, 4)
+    ]
+    assert [row["cost_usd"] for row in evidence] == [0.02, 0, 0.031 if stream else 0.04]
+    assert [row["cost_source"] for row in evidence] == [
+        "provider_header",
+        "provider_header",
+        "provider_header" if stream else "provider_usage",
+    ]
+    assert all(row["tokens"] is None for row in evidence[:-1])
+
+
+def test_fallback_does_not_inherit_the_primary_attempt_cost(usage_provider, tmp_path):
+    base_url, calls, failures = usage_provider
+    failures.extend(["0.02", None])
+    fallback = LLM(
+        model="openai/gpt-4o", base_url=base_url, api_key="local", num_retries=0
+    )
+    profiles = tmp_path / "profiles"
+    store = LLMProfileStore(profiles)
+    for name in ("fails", "succeeds"):
+        store.save(name, fallback, include_secrets=True)
+    llm = fallback.model_copy(
+        update={
+            "fallback_strategy": FallbackStrategy(
+                fallback_llms=["fails", "succeeds"], profile_store_dir=profiles
+            )
+        }
+    )
+    journal = Journal(tmp_path / "shadow", "usage")
+    capture = ShadowCapture(journal)
+    with capture_run(capture, lambda: None, lambda: "finished"):
+        llm.completion([Message(role="user", content=[TextContent(text="Say OK")])])
+    capture.close()
+
+    assert calls == ["0.02", None, None]
+    with journal.read() as (_, records):
+        rows = [record for record, _ in records]
+    ends = [row.data for row in rows if row.kind == "attempt_end"]
+    assert [row["status"] for row in ends] == ["failed", "failed", "completed"]
+    evidence = [row.data for row in rows if row.kind == "attempt_usage"]
+    assert [(row["attempt_id"], row["cost_usd"]) for row in evidence] == [
+        (ends[0]["attempt_id"], 0.02),
+        (ends[2]["attempt_id"], 0.04),
+    ]
+
+
+@pytest.mark.parametrize("conflicting", [False, True])
+def test_unrelated_http_errors_do_not_supply_a_charge(
+    usage_provider, tmp_path, monkeypatch, conflicting
+):
+    base_url, _, failures = usage_provider
+    failures.extend(["0.02", "0.03"])
+
+    def fail(**_):
+        with httpx.Client() as client:
+            try:
+                client.post(f"{base_url}/first", json={}).raise_for_status()
+            except httpx.HTTPStatusError as previous:
+                if conflicting:
+                    client.post(f"{base_url}/second", json={}).raise_for_status()
+                raise ValueError("Fixture error") from previous
+
+    monkeypatch.setattr("openhands.sdk.llm.llm.litellm_completion", fail)
+    journal = Journal(tmp_path / "shadow", "usage")
+    capture = ShadowCapture(journal)
+    with capture_run(capture, lambda: None, lambda: "finished"):
+        with pytest.raises(httpx.HTTPStatusError if conflicting else ValueError):
+            LLM(
+                model="openai/gpt-4o", base_url=base_url, api_key="local", num_retries=0
+            ).completion([Message(role="user", content=[TextContent(text="Say OK")])])
+    capture.close()
+
+    with journal.read() as (_, records):
+        assert all(record.kind != "attempt_usage" for record, _ in records)
 
 
 @pytest.mark.parametrize(("raw", "expected"), [(None, 0.23), ("nan", None), ("0", 0.0)])
