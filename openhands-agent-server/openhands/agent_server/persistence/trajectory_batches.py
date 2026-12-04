@@ -1,6 +1,7 @@
 import gzip
 import json
 from collections.abc import Iterable, Iterator
+from itertools import islice
 from typing import Annotated, Any, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
@@ -30,6 +31,7 @@ from openhands.sdk.observability.trajectory_journal import (
 
 MAX_BATCH_BYTES = 4 * 1024 * 1024
 MAX_BATCH_RECORDS = 128
+EMPTY_PREFIX_SHA256 = digest(b"")
 _payload_refs = TypeAdapter(list[Hash])
 
 
@@ -52,7 +54,7 @@ def batch_after(journal: Journal, after: int) -> tuple[bytes, int]:
         if after > head:
             raise ArchiveGap("Cloud acknowledged records missing from the spool")
         for record, payloads in records:
-            row = encode({"record": record.model_dump(), "payloads": payloads}) + b"\n"
+            row = _encode_row(record, payloads) + b"\n"
             if not data and len(row) > MAX_BATCH_BYTES:
                 return row, record.sequence
             if len(data) + len(row) > MAX_BATCH_BYTES:
@@ -62,6 +64,29 @@ def batch_after(journal: Journal, after: int) -> tuple[bytes, int]:
             if through - after >= MAX_BATCH_RECORDS:
                 break
     return bytes(data), through
+
+
+def _encode_row(record: Record, payloads: dict[str, Any]) -> bytes:
+    return encode({"record": record.model_dump(), "payloads": payloads})
+
+
+def extend_prefix(prefix_sha256: str, rows: Iterable[bytes]) -> str:
+    for row in rows:
+        prefix_sha256 = digest(bytes.fromhex(prefix_sha256) + row)
+    return prefix_sha256
+
+
+def journal_prefix(journal: Journal, through: int) -> str:
+    with journal.read() as (head, records):
+        if through > head:
+            raise ArchiveGap("Cloud acknowledged records missing from the spool")
+        return extend_prefix(
+            EMPTY_PREFIX_SHA256,
+            (
+                _encode_row(record, payloads)
+                for record, payloads in islice(records, through)
+            ),
+        )
 
 
 def archive_prefix(conversation_id: str) -> str:
@@ -84,7 +109,13 @@ def store_fragment(
 
 
 def commit_fragmented(
-    store: ObjectStore, conversation_id: str, first: int, manifest: bytes
+    store: ObjectStore,
+    conversation_id: str,
+    first: int,
+    manifest: bytes,
+    *,
+    expected_prefix: str | None = None,
+    require_prefix: bool = False,
 ) -> int:
     parsed = FragmentManifest.model_validate_json(manifest)
     fragments = parsed.fragments
@@ -101,22 +132,34 @@ def commit_fragmented(
         raise OSError("Staged trajectory fragment is unavailable") from exc
     if digest(data) != parsed.sha256 or data.count(b"\n") != 1:
         raise ValueError("Invalid fragmented trajectory record")
-    return _commit(store, conversation_id, first, data)
+    return _commit(store, conversation_id, first, data, expected_prefix, require_prefix)
 
 
-def archive_through(store: ObjectStore, conversation_id: str) -> int:
+def _published_seal(store: ObjectStore, conversation_id: str) -> Seal | None:
     prefix = archive_prefix(conversation_id)
     head_key, marker_key = f"{prefix}/head.json", f"{prefix}/published.json"
     head, marker = _head_and_marker(store, head_key, marker_key)
     if head is None:
-        return 0
+        return None
     seal = read_seal(store, ObjectRef.model_validate_json(head.data))
     if seal.conversation_id != conversation_id:
         raise ArchiveGap("Archive head belongs to another conversation")
     _verify_pins(store, (segment.object for segment in seal.segments))
     if marker is None:
         _persist(store, marker_key, encode({"conversation_id": conversation_id}))
-    return seal.through
+    return seal
+
+
+def archive_through(store: ObjectStore, conversation_id: str) -> int:
+    seal = _published_seal(store, conversation_id)
+    return seal.through if seal else 0
+
+
+def archive_checkpoint(store: ObjectStore, conversation_id: str) -> tuple[int, str]:
+    seal = _published_seal(store, conversation_id)
+    return (
+        (seal.through, _seal_prefix(store, seal)) if seal else (0, EMPTY_PREFIX_SHA256)
+    )
 
 
 def _published_head(store: ObjectStore, head_key: str) -> Head:
@@ -141,10 +184,13 @@ def commit_batch(
     conversation_id: str,
     first: int,
     data: bytes,
+    *,
+    expected_prefix: str | None = None,
+    require_prefix: bool = False,
 ) -> int:
     if len(data) > MAX_BATCH_BYTES:
         raise ValueError("Invalid trajectory batch size")
-    return _commit(store, conversation_id, first, data)
+    return _commit(store, conversation_id, first, data, expected_prefix, require_prefix)
 
 
 def _read_row(line: bytes, seal: Seal, sequence: int) -> tuple[Record, dict[str, Any]]:
@@ -176,6 +222,20 @@ def _archived_rows(
         raise ArchiveGap("Archived trajectory range has missing or extra records")
     verified.add(segment.object)
     return enumerate(lines, segment.first)
+
+
+def _seal_prefix(store: ObjectStore, seal: Seal) -> str:
+    if seal.prefix_sha256 is not None:
+        return seal.prefix_sha256
+    verified: set[ObjectRef] = set()
+    return extend_prefix(
+        EMPTY_PREFIX_SHA256,
+        (
+            row
+            for segment in seal.segments
+            for _, row in _archived_rows(store, segment, verified)
+        ),
+    )
 
 
 def _verify_overlap(
@@ -220,7 +280,14 @@ def _verify_payload_refs(
         raise ValueError("Missing referenced trajectory payload")
 
 
-def _commit(store: ObjectStore, conversation_id: str, first: int, data: bytes) -> int:
+def _commit(
+    store: ObjectStore,
+    conversation_id: str,
+    first: int,
+    data: bytes,
+    expected_prefix: str | None,
+    require_prefix: bool,
+) -> int:
     if first < 1 or not data or not data.endswith(b"\n"):
         raise ValueError("Invalid trajectory batch size or start")
     rows = data.splitlines()
@@ -240,6 +307,13 @@ def _commit(store: ObjectStore, conversation_id: str, first: int, data: bytes) -
 
     if first > previous.through + 1:
         raise ArchiveGap("Trajectory batch leaves a sequence gap")
+    previous_prefix = _seal_prefix(store, previous)
+    if (
+        first == previous.through + 1
+        and (expected_prefix is not None or (require_prefix and first > 1))
+        and expected_prefix != previous_prefix
+    ):
+        raise ArchiveGap("Trajectory batch does not extend the acknowledged prefix")
     verified: set[ObjectRef] = set()
     overlap = _verify_overlap(store, previous, first, rows, verified)
 
@@ -289,6 +363,7 @@ def _commit(store: ObjectStore, conversation_id: str, first: int, data: bytes) -
         through=through,
         segments=[*previous.segments, segment],
         runs=runs,
+        prefix_sha256=extend_prefix(previous_prefix, rows[overlap:]),
     )
     sealed = encode(seal.model_dump())
     seal_ref = _persist(

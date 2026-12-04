@@ -10,9 +10,12 @@ import httpx
 
 from openhands.agent_server.persistence.trajectory_archive import ObjectRef
 from openhands.agent_server.persistence.trajectory_batches import (
+    EMPTY_PREFIX_SHA256,
     MAX_BATCH_BYTES,
     FragmentManifest,
     batch_after,
+    extend_prefix,
+    journal_prefix,
 )
 from openhands.sdk.observability.trajectory_capture import (
     ShadowCapture,
@@ -53,29 +56,50 @@ def _ack(response: httpx.Response) -> int:
     return value
 
 
+async def _watermark(client: httpx.AsyncClient, url: str, journal: Journal) -> int:
+    response = await client.get(url, params={"prefix": "true"})
+    after = _ack(response)
+    if not after:
+        return 0
+    expected = await asyncio.to_thread(journal_prefix, journal, after)
+    received = response.json().get("prefix_sha256")
+    if received is None:
+        return 0
+    if received != expected:
+        raise ValueError("Cloud trajectory prefix conflicts with the spool")
+    return after
+
+
 async def _drain(
     client: httpx.AsyncClient, url: str, journal: Journal, *, after: int | None = None
 ) -> tuple[int, bool]:
     if after is None:
-        after = _ack(await client.get(url))
+        after = await _watermark(client, url, journal)
+    prefix = (
+        await asyncio.to_thread(journal_prefix, journal, after)
+        if after
+        else EMPTY_PREFIX_SHA256
+    )
     for _ in range(4):
         data, through = await asyncio.to_thread(batch_after, journal, after)
         if not data:
             return after, True
-        response = await _post_batch(client, url, after + 1, data)
+        response = await _post_batch(client, url, after + 1, data, prefix)
         if _ack(response) != through:
             raise ValueError("Cloud acknowledged a different trajectory range")
         after = through
+        prefix = extend_prefix(prefix, data.splitlines())
     return after, False
 
 
 async def _post_batch(
-    client: httpx.AsyncClient, url: str, first: int, data: bytes
+    client: httpx.AsyncClient, url: str, first: int, data: bytes, prefix: str
 ) -> httpx.Response:
+    params: dict[str, int | str] = {"first": first, "prefix_sha256": prefix}
     if len(data) <= MAX_BATCH_BYTES:
         return await client.post(
             url,
-            params={"first": first},
+            params=params,
             content=data,
             headers={"Content-Type": "application/x-ndjson"},
         )
@@ -92,7 +116,7 @@ async def _post_batch(
     manifest = FragmentManifest(sha256=digest(data), fragments=fragments)
     return await client.post(
         url,
-        params={"first": first, "fragmented": "true"},
+        params={**params, "fragmented": "true"},
         json=manifest.model_dump(),
     )
 
@@ -147,7 +171,7 @@ class _Stream:
                 if not await asyncio.to_thread(_has_records, self.journal):
                     self.caught_up = True
                     return
-                self.after = _ack(await client.get(self.url))
+                self.after = await _watermark(client, self.url, self.journal)
             self.after, self.caught_up = await _drain(
                 client, self.url, self.journal, after=self.after
             )

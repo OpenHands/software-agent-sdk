@@ -55,6 +55,7 @@ class Journal:
         *,
         checkpoint: IO[bytes] | None = None,
         writer: FileLock | None = None,
+        require_existing: bool = False,
     ) -> None:
         if writer is not None and not writer.is_locked:
             raise RuntimeError("Trajectory journal requires writer ownership")
@@ -71,6 +72,9 @@ class Journal:
                     shutil.copyfileobj(checkpoint, file)
                 restored.chmod(0o600)
                 os.replace(restored, self.path)
+        if require_existing:
+            with closing(_read_database(self.path)) as existing:
+                _inventory(existing)
         os.close(os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600))
         with self._connect() as db:
             db.execute("PRAGMA journal_mode = WAL")

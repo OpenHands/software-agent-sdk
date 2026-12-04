@@ -54,6 +54,9 @@ class Seal(BaseModel):
     through: NonNegativeInt
     segments: list[Segment]
     runs: dict[str, str]
+    prefix_sha256: Hash | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 @dataclass(frozen=True)
@@ -606,6 +609,10 @@ def _sync_directory(path: Path) -> None:
 class DirectoryStore:
     def __init__(self, root: Path) -> None:
         self.root = root
+
+    def child_prefixes(self) -> Iterator[str]:
+        if self.root.is_dir():
+            yield from (path.name for path in self.root.iterdir() if path.is_dir())
 
     def put(self, key: str, data: bytes) -> ObjectRef:
         _check_key(key)

@@ -218,7 +218,11 @@ class ShadowCapture:
 
     @classmethod
     def from_environment(
-        cls, conversation_id: str, persistence_dir: str | None = None
+        cls,
+        conversation_id: str,
+        persistence_dir: str | None = None,
+        *,
+        resume: bool = False,
     ) -> "ShadowCapture | None":
         # TODO: Remove the pilot allowlist once permanent enrollment is in place.
         # https://github.com/OpenHands/software-agent-sdk/issues/7036
@@ -249,7 +253,7 @@ class ShadowCapture:
         try:
             with ExitStack() as ownership:
                 shadow, witness, manifest = _open_spools(
-                    root, witness_root, conversation_id, checkpoint, ownership
+                    root, witness_root, conversation_id, checkpoint, ownership, resume
                 )
                 capture._ownership = ownership.pop_all()
         except Exception as exc:
@@ -593,6 +597,7 @@ def _open_spools(
     conversation_id: str,
     checkpoint: Path | None,
     ownership: ExitStack,
+    resume: bool,
 ) -> tuple[Journal, Journal | None, bytes | None]:
     paths = {"shadow": Journal.spool_path(Path(root), conversation_id)}
     if witness_root:
@@ -607,8 +612,12 @@ def _open_spools(
     if checkpoint is not None and checkpoint.exists():
         manifest = _restore_spools(checkpoint, paths)
         logger.info("Restored trajectory checkpoint for %s", conversation_id)
+    if resume and any(not path.is_file() for path in paths.values()):
+        raise ShadowCheckpointError("Trajectory spool is missing on resume")
     streams = {
-        name: Journal(path.parent, conversation_id, writer=writers[name])
+        name: Journal(
+            path.parent, conversation_id, writer=writers[name], require_existing=resume
+        )
         for name, path in paths.items()
     }
     return streams["shadow"], streams.get("witness"), manifest

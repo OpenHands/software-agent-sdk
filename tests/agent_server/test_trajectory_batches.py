@@ -32,6 +32,7 @@ from openhands.agent_server.persistence.trajectory_archive import (
 )
 from openhands.agent_server.persistence.trajectory_batches import (
     FragmentManifest,
+    archive_checkpoint,
     archive_prefix,
     archive_through,
     batch_after,
@@ -263,15 +264,16 @@ async def test_deferred_inputs_publish_and_checkpoint_without_a_run(
 
     def handle(request):
         stream_store = stores[request.url.path.rsplit("/", 1)[-1]]
-        through = (
-            archive_through(stream_store, str(conversation))
-            if request.method == "GET"
-            else commit_batch(
-                stream_store,
-                str(conversation),
-                int(request.url.params["first"]),
-                request.content,
+        if request.method == "GET":
+            through, checksum = archive_checkpoint(stream_store, str(conversation))
+            return httpx.Response(
+                200, json={"acked_through": through, "prefix_sha256": checksum}
             )
+        through = commit_batch(
+            stream_store,
+            str(conversation),
+            int(request.url.params["first"]),
+            request.content,
         )
         return httpx.Response(200, json={"acked_through": through})
 
@@ -428,7 +430,10 @@ async def test_replacement_sandbox_uploads_unacknowledged_tail_from_checkpoint(
                 if caught_up == stores.keys():
                     uploaded.set()
         else:
-            result = archive_through(store, str(conversation_id))
+            result, checksum = archive_checkpoint(store, str(conversation_id))
+            return httpx.Response(
+                200, json={"acked_through": result, "prefix_sha256": checksum}
+            )
         return httpx.Response(200, json={"acked_through": result})
 
     monkeypatch.setattr(
@@ -471,6 +476,45 @@ async def test_replacement_sandbox_uploads_unacknowledged_tail_from_checkpoint(
             records = list(read_segments(store, seal))
             assert [item.record.sequence for item in records] == list(range(1, 181))
             assert all(item.payloads == ("shared",) for item in records)
+
+
+@pytest.mark.asyncio
+async def test_resume_without_spool_or_checkpoint_disables_capture(
+    tmp_path, monkeypatch
+):
+    conversation_id = uuid4()
+    spool = tmp_path / "spool"
+    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_IDS", str(conversation_id))
+    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_SPOOL", str(spool))
+    stored = StoredConversation(
+        id=conversation_id,
+        workspace=LocalWorkspace(working_dir=str(tmp_path / "workspace")),
+        confirmation_policy=NeverConfirm(),
+        created_at=datetime.now(UTC),
+        updated_at=datetime.now(UTC),
+    )
+    conversations_dir = tmp_path / "conversations"
+    service = EventService(
+        stored=stored,
+        conversations_dir=conversations_dir,
+        agent=Agent(llm=LLM(model="gpt-4o")),
+    )
+    async with service:
+        assert service._conversation is not None
+        capture = service._conversation._trajectory
+        assert capture is not None and capture.enabled
+    rmtree(spool)
+    checkpoint = service.conversation_dir / f".trajectory-{conversation_id}.zip"
+    checkpoint.unlink(missing_ok=True)
+
+    async with EventService(
+        stored=stored, conversations_dir=conversations_dir
+    ) as resumed:
+        assert resumed._conversation is not None
+        capture = resumed._conversation._trajectory
+        assert capture is not None and not capture.enabled
+        assert capture.journal is None
+        assert not list(spool.glob("*.sqlite3"))
 
 
 @pytest.mark.asyncio

@@ -539,7 +539,11 @@ class LocalConversation(BaseConversation):
                 self._state.ambient_plugin_mcp_servers = []
         self.agent = agent
         self._trajectory = _delegated_trajectory or (
-            ShadowCapture.from_environment(str(desired_id), self._state.persistence_dir)
+            ShadowCapture.from_environment(
+                str(desired_id),
+                self._state.persistence_dir,
+                resume=self._state._restored,
+            )
             if not isinstance(agent, ACPAgent)
             else None
         )
