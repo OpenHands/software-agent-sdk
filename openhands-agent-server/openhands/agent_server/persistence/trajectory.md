@@ -143,12 +143,14 @@ means unavailable, while a recorded counter of zero is numeric evidence. This
 status is informational. Delivery eligibility covers the configured trajectory
 evidence. Observed wire cost headers retain their provenance.
 
-The SDK marks synthetic interruption errors with `AgentErrorEvent.cancelled`.
-Ordinary errors omit that field. Deploy compatible Python clients and Agent
-Server readers before the new writer. A server that cannot read the field may
-replay an already-cancelled tool on resume. This applies to every conversation
-volume written by that server, including unenrolled volumes. Keep the compatible
-image digest available for restores and rollbacks.
+The SDK records native tool-error ownership in `AgentErrorEvent.action_id` and
+marks synthetic interruption errors with `AgentErrorEvent.cancelled`. First
+release and deploy the [reader-only change](https://github.com/OpenHands/software-agent-sdk/pull/7296)
+to Agent Server and strict Python clients. It accepts both fields and continues
+to write the previous event shape. Retain its immutable image digest and
+verify that it can reopen an upgraded volume before deploying a writer.
+SDK 1.66.0 can treat a new error event as unreadable and execute the action
+again on resume. This rollout applies to unenrolled conversations too.
 
 ## Compare the journal with separate observations
 
