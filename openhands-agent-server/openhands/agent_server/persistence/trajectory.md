@@ -23,9 +23,11 @@ batches with `synchronous=FULL`. It groups up to 32 records per transaction and
 starts a partial batch after 50 ms. The queue applies backpressure at 128 records
 or 16 MiB and can accept one oversized record at a time. Admission, run
 boundaries, standalone operation boundaries, and tool results flush the pending
-prefix. Conversation close drains the writer. Replay reads committed records.
-A hard process kill can lose pending records, leaving the last run or standalone
-operation unfinished.
+prefix. Conversation close drains the writer. Waiting for queue capacity, flush,
+or close is limited to one second. A timeout disables capture for the current
+writer and drops queued records. An in-flight SQLite write can still finish.
+Replay reads committed records. A hard process kill can lose pending records,
+leaving the last run or standalone operation unfinished.
 
 Use local POSIX storage that survives sandbox loss. The platform owns the
 spool and its SQLite WAL files through teardown. Protect both volumes from

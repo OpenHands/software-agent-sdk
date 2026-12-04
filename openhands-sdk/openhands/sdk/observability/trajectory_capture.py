@@ -304,8 +304,8 @@ class ShadowCapture:
             return
         with self._write_lock:
             self._closed = True
-            if not self._writer.close():
-                self._fail_writer()
+        if not self._writer.close():
+            self._fail_writer()
 
     def flush(self, through: int | None = None) -> None:
         sink = self._sink
