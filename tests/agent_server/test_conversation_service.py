@@ -3935,6 +3935,44 @@ class TestAutoTitle:
         service.save_meta.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_close_cancels_title_worker_entering_at_cutoff(self):
+        service = self._make_service()
+        loop = asyncio.get_running_loop()
+        entering = asyncio.Event()
+        release_entry = threading.Event()
+        provider_called = threading.Event()
+
+        class PausedStart:
+            def __init__(self):
+                self.started = threading.Event()
+
+            def set(self):
+                loop.call_soon_threadsafe(entering.set)
+                assert release_entry.wait(5)
+                self.started.set()
+
+            def is_set(self):
+                return self.started.is_set()
+
+        with (
+            ThreadPoolExecutor(max_workers=1) as executor,
+            patch("openhands.agent_server.event_service.threading") as title_threads,
+        ):
+            title_threads.Event.side_effect = PausedStart
+            title_threads.Lock.side_effect = threading.Lock
+            task = asyncio.create_task(
+                service._run_title(executor, provider_called.set)
+            )
+            try:
+                await asyncio.wait_for(entering.wait(), timeout=2)
+                service._closing = True
+                await EventService._drain_title_jobs(service)
+            finally:
+                release_entry.set()
+                await asyncio.gather(task, return_exceptions=True)
+        assert not provider_called.is_set()
+
+    @pytest.mark.asyncio
     async def test_autotitle_does_not_block_another_conversation_create(self, tmp_path):
         loop = asyncio.get_running_loop()
         loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
