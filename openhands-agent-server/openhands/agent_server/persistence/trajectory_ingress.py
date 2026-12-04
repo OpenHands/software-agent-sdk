@@ -258,6 +258,10 @@ class IngressOutbox:
             local=True,
         )
 
+    def has_completed(self, reference: str) -> bool:
+        with self._lock:
+            return (reference, "completed") in self._entries
+
     def stopped_after_request(self, reference: str) -> bool:
         with self._lock:
             requested = self._entries[reference, "requested"]

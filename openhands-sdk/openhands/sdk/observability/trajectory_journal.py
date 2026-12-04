@@ -194,6 +194,13 @@ class Journal:
                 is not None
             )
 
+    def get_record(self, record_id: str) -> Record | None:
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT body FROM records WHERE record_id = ?", (record_id,)
+            ).fetchone()
+        return Record.model_validate_json(row[0]) if row is not None else None
+
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
         self._check_file()

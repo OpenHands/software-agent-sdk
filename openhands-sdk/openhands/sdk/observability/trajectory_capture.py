@@ -877,6 +877,7 @@ def _restore_spools(checkpoint: Path, paths: dict[str, Path]) -> bytes:
 class Run:
     capture: ShadowCapture
     run_id: str
+    on_start: Callable[[], None] | None = None
 
 
 _ADMISSION: ContextVar[Run | None] = ContextVar("trajectory_admission", default=None)
@@ -1175,11 +1176,18 @@ def capture_run(
 
         def finish(status: str) -> None:
             head = branch_head()
-            capture.append("run_end", {"status": status, "branch_head": head})
-            if run is not None and head is not None:
+            assert run is not None
+            capture.append(
+                "run_end",
+                {"status": status, "branch_head": head},
+                record_id=f"run_end:{run.run_id}",
+            )
+            if head is not None:
                 capture.last_run = (run.run_id, head)
 
         try:
+            if run is not None and run.on_start is not None:
+                run.on_start()
             yield
         except BaseException as error:
             status = (

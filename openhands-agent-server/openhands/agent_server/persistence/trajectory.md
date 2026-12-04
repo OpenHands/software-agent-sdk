@@ -71,7 +71,15 @@ dispositions, and Cloud delivery status separately from the journal databases
 and their checkpoint. Forwarded launches retain their Cloud-owned receipts.
 The SDK also checkpoints the captured input before acknowledging it. Enrolled
 ingress fails with an availability error when this local storage cannot persist
-the required evidence. If an open capture stream fails, the server records a
+the required evidence. A successful `run: true` submission acknowledges
+native dispatch. The run can still be active when the server responds. An
+interrupted submission can recover its dispatch acknowledgment from a
+completed receipt, an identified live attempt, or a retained run outcome
+bound to the saved message. When the evidence is incomplete, the message
+remains accepted and the retry returns an availability error. It takes
+independent evidence to resolve the attempt.
+
+If an open capture stream fails, the server records a
 durable capture gap before accepting more input or admitting runs. Native
 conversation writes and the admission outbox can still succeed, and the gap
 prevents an incomplete capture from receiving a final watermark.
