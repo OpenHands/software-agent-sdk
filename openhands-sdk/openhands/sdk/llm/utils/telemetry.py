@@ -1,5 +1,4 @@
 import json
-import math
 import os
 import time
 import traceback
@@ -25,23 +24,18 @@ from pydantic import (
 from openhands.sdk.llm.utils.litellm_provider import LLMProvider
 from openhands.sdk.llm.utils.metrics import Metrics
 from openhands.sdk.llm.utils.openhands_provider import litellm_call_kwargs
+from openhands.sdk.llm.utils.provider_usage import (
+    ObservedCostHeader,
+    json_safe_usage,
+    reported_cost,
+    response_cost_header,
+)
 from openhands.sdk.logger import get_logger
 from openhands.sdk.utils.deprecation import warn_deprecated
 from openhands.sdk.utils.redact import is_secret_key, redact_text_secrets, sanitize_dict
 
 
 logger = get_logger(__name__)
-
-
-def _reported_cost(value: object) -> float | None:
-    """Accept finite nonnegative charges, including numeric HTTP header strings."""
-    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
-        return None
-    try:
-        cost = float(value)
-    except (ValueError, OverflowError):
-        return None
-    return cost if math.isfinite(cost) and cost >= 0 else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -312,6 +306,8 @@ class Telemetry(BaseModel):
         resp: ModelResponse | ResponsesAPIResponse,
         raw_resp: ModelResponse | None = None,
         provider_info: LLMProvider | None = None,
+        *,
+        wire_cost_header: ObservedCostHeader | None = None,
     ) -> Metrics:
         """
         Side-effects:
@@ -326,7 +322,9 @@ class Telemetry(BaseModel):
         )
 
         # 2) cost
-        cost = self._compute_cost(resp, provider_info=provider_info)
+        cost = self._compute_cost(
+            resp, provider_info=provider_info, wire_cost_header=wire_cost_header
+        )
         # A confirmed zero charge is different from unavailable pricing.
         if cost is not None:
             self.metrics.add_cost(cost, model_name=self.model_name)
@@ -494,6 +492,8 @@ class Telemetry(BaseModel):
         self,
         resp: ModelResponse | ResponsesAPIResponse,
         provider_info: LLMProvider | None = None,
+        *,
+        wire_cost_header: ObservedCostHeader | None = None,
     ) -> float | None:
         """Try provider header, reported usage, then pricing; None is unavailable."""
         extra_kwargs = {}
@@ -508,20 +508,12 @@ class Telemetry(BaseModel):
             logger.debug(f"Using custom cost per token: {cost_per_token}")
             extra_kwargs["custom_cost_per_token"] = cost_per_token
 
-        try:
-            hidden = resp._hidden_params or {}
-            headers = hidden.get("additional_headers", {})
-            header_name = "llm_provider-x-litellm-response-cost"
-            if header_name in headers:
-                cost = _reported_cost(headers[header_name])
-                if cost is not None:
-                    return cost
-                logger.debug(
-                    "Failed to get cost from LiteLLM headers: "
-                    "invalid response cost value"
-                )
-        except Exception as e:
-            logger.debug(f"Failed to get cost from LiteLLM headers: {e}")
+        if (header := wire_cost_header or response_cost_header(resp)) is not None:
+            if header.cost is not None:
+                return header.cost
+            logger.debug(
+                "Failed to get cost from LiteLLM headers: invalid response cost value"
+            )
 
         # Final usage can contain a charge for an alias absent from the static
         # price map. Select one total, never add header and usage copies. Explicit
@@ -531,7 +523,7 @@ class Telemetry(BaseModel):
             # Read the typed field directly, without serializing all token details.
             # LiteLLM deletes absent optional Usage attributes after construction.
             try:
-                cost = _reported_cost(usage.cost) if usage is not None else None
+                cost = reported_cost(usage.cost) if usage is not None else None
             except AttributeError:
                 cost = None
             # Zero usage can be a gateway's unavailable-price placeholder. Keep
@@ -548,7 +540,7 @@ class Telemetry(BaseModel):
             )
         extra_kwargs.update(provider_info.as_litellm_call_kwargs())
         try:
-            return float(
+            return reported_cost(
                 litellm_completion_cost(completion_response=resp, **extra_kwargs)
             )
         except Exception as e:
@@ -695,8 +687,11 @@ def _safe_json(obj: Any) -> Any:
         return str(obj)
 
     # Typed LiteLLM responses
-    if isinstance(obj, ModelResponse) or isinstance(obj, ResponsesAPIResponse):
-        return obj.model_dump(mode="json", exclude_none=True)
+    if isinstance(obj, (ModelResponse, ResponsesAPIResponse)):
+        body = obj.model_dump(mode="json", exclude_none=True)
+        if "usage" in body:
+            body["usage"] = json_safe_usage(body["usage"])
+        return body
 
     # Any Pydantic BaseModel (e.g., ToolDefinition, ChatCompletionToolParam, etc.)
     if isinstance(obj, BaseModel):
