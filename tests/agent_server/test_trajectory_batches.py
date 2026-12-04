@@ -1,6 +1,8 @@
 import asyncio
 import json
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from shutil import rmtree
 from threading import Event
@@ -662,3 +664,162 @@ async def test_caught_up_upload_uses_only_local_reads(tmp_path):
         await stream.flush(client, now=2)
     assert stream.caught_up
     assert requests == ["GET", "POST"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ack", ["dropped", "different"])
+async def test_publish_reuses_stream_prefixes_across_tasks(
+    tmp_path, monkeypatch, request, ack
+):
+    identifier = str(uuid4())
+    journal = Journal(tmp_path / "spool", identifier)
+    witness = Journal(tmp_path / "witness", identifier)
+    capture = ShadowCapture(journal, witness)
+    request.addfinalizer(capture.close)
+    stores = {
+        "journal": DirectoryStore(tmp_path / "archive"),
+        "witness": DirectoryStore(tmp_path / "witness-archive"),
+    }
+    consumed = {journal: [], witness: []}
+    uploads = []
+    bad_ack = asyncio.Event()
+    bad_ack_at = None
+    corrupt_watermark = False
+    idle = asyncio.Event()
+    idle.set()
+    read = Journal.read
+
+    @contextmanager
+    def count_reads(self, *, after=0):
+        with read(self, after=after) as (head, records):
+
+            def counted():
+                for record, payloads in records:
+                    consumed[self].append(record.sequence)
+                    yield record, payloads
+
+            yield head, counted()
+
+    def handler(request):
+        stream = request.url.path.rsplit("/", 1)[-1]
+        store = stores[stream]
+        if request.method == "GET":
+            through, checksum = archive_checkpoint(store, identifier)
+            if stream == "journal" and corrupt_watermark:
+                checksum = digest(b"wrong prefix")
+            return httpx.Response(
+                200, json={"acked_through": through, "prefix_sha256": checksum}
+            )
+        first = int(request.url.params["first"])
+        through = commit_batch(
+            store,
+            identifier,
+            first,
+            request.content,
+            expected_prefix=request.url.params["prefix_sha256"],
+            require_prefix=True,
+        )
+        uploads.append((stream, first, through))
+        if stream == "journal" and through == bad_ack_at:
+            bad_ack.set()
+            if ack == "dropped":
+                raise httpx.ReadError("Dropped acknowledgment", request=request)
+            return httpx.Response(200, json={"acked_through": through - 1})
+        return httpx.Response(200, json={"acked_through": through})
+
+    client_type = httpx.AsyncClient
+    monkeypatch.setattr(Journal, "read", count_reads)
+    monkeypatch.setattr(
+        trajectory_webhook.httpx,
+        "AsyncClient",
+        lambda **kwargs: client_type(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    monkeypatch.setattr(trajectory_batches, "MAX_BATCH_RECORDS", 3)
+    monkeypatch.setattr(trajectory_webhook, "_INTERVAL", 0)
+
+    def start_publish():
+        return asyncio.create_task(
+            trajectory_webhook.publish(capture, "https://cloud.test", {}, idle)
+        )
+
+    async def publish():
+        await asyncio.wait_for(start_publish(), 2)
+
+    for sequence in range(1, 6):
+        journal.append("probe", {"index": sequence}, payloads=(str(sequence),))
+    for sequence in range(2, 4):
+        capture._append_witness("probe", {"index": sequence}, uuid4().hex)
+    await publish()
+    assert consumed == {journal: list(range(1, 6)), witness: [1, 2, 3]}
+    head_key = f"{archive_prefix(identifier)}/head.json"
+    original_head = stores["journal"].head(head_key)
+    assert original_head is not None
+    consumed[journal].clear()
+    consumed[witness].clear()
+
+    journal.append("probe", {})
+    capture._append_witness("probe", {}, uuid4().hex)
+    capture._append_witness("probe", {}, uuid4().hex)
+    await publish()
+    assert consumed == {journal: [6], witness: [4, 5]}
+    consumed[journal].clear()
+    consumed[witness].clear()
+
+    bad_ack_at = journal.append("probe", {})
+    interrupted = start_publish()
+    await asyncio.wait_for(bad_ack.wait(), 2)
+    if ack == "dropped":
+        interrupted.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await interrupted
+    else:
+        await asyncio.wait_for(interrupted, 2)
+    bad_ack_at = None
+    assert consumed == {journal: [7], witness: []}
+    consumed[journal].clear()
+    journal.append("probe", {})
+    await publish()
+    assert consumed == {journal: [7, 8], witness: []}
+
+    consumed[journal].clear()
+    uploads.clear()
+    journal_store = stores["journal"]
+    journal_store.advance(head_key, journal_store.head(head_key), original_head.data)
+    monkeypatch.setattr(trajectory_batches, "MAX_BATCH_RECORDS", 2)
+    await publish()
+    assert consumed == {journal: list(range(1, 9)), witness: []}
+    assert uploads == [("journal", 6, 7), ("journal", 8, 8)]
+
+    uploads.clear()
+    corrupt_watermark = True
+    journal.append("probe", {})
+    capture._append_witness("probe", {}, uuid4().hex)
+    await publish()
+    assert uploads == [("witness", 6, 6)]
+    assert archive_through(journal_store, identifier) == 8
+    corrupt_watermark = False
+
+    with closing(sqlite3.connect(journal.path)) as db, db:
+        body = db.execute("SELECT body FROM records WHERE sequence = 1").fetchone()[0]
+        row = json.loads(body)
+        row["data"]["index"] = "corrupt"
+        db.execute(
+            "UPDATE records SET body = ? WHERE sequence = 1",
+            (json.dumps(row).encode(),),
+        )
+    capture.close()
+    consumed[journal].clear()
+    consumed[witness].clear()
+    uploads.clear()
+    await publish()
+    assert consumed == {journal: list(range(1, 9)), witness: list(range(1, 7))}
+    assert uploads == []
+
+    reopened = Journal(tmp_path / "spool", identifier)
+    consumed[reopened] = []
+    capture = ShadowCapture(reopened)
+    request.addfinalizer(capture.close)
+    await publish()
+    assert consumed[reopened] == list(range(1, 9))
+    assert uploads == []
+    assert archive_through(journal_store, identifier) == 8

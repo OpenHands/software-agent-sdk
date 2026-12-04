@@ -228,6 +228,10 @@ class ShadowCapture:
         return not sink._fenced and (not sink.shadow_failed or sink.witness is not None)
 
     @property
+    def fenced(self) -> bool:
+        return self._sink._fenced
+
+    @property
     def checkpoint_available(self) -> bool:
         return self.has_checkpoint_target and self._checkpoint_healthy
 
