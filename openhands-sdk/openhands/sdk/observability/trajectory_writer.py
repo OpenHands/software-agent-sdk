@@ -1,0 +1,147 @@
+import os
+from collections import deque
+from collections.abc import Callable, Sequence
+from contextlib import ExitStack
+from dataclasses import dataclass
+from threading import Condition, Thread
+from time import monotonic
+
+from openhands.sdk.logger import get_logger
+from openhands.sdk.observability.trajectory_journal import Journal, JournalEntry
+
+
+_BATCH_RECORDS = 32
+_BATCH_SECONDS = 0.05
+_PENDING_BYTES = 16 * 1024 * 1024
+_PENDING_RECORDS = 128
+_IDLE_SECONDS = 1.0
+logger = get_logger(__name__)
+
+
+@dataclass(frozen=True)
+class CaptureWrite:
+    shadow: JournalEntry | None
+    witness: JournalEntry | None
+
+    @property
+    def size(self) -> int:
+        return sum(entry.size for entry in (self.shadow, self.witness) if entry)
+
+
+class JournalSessions(ExitStack):
+    def __init__(self) -> None:
+        super().__init__()
+        self._writers: dict[Journal, Callable[[Sequence[JournalEntry]], list[int]]] = {}
+
+    def write(self, journal: Journal, entries: Sequence[JournalEntry]) -> None:
+        if not entries:
+            return
+        if journal not in self._writers:
+            self._writers[journal] = self.enter_context(journal.batch_writer())
+        self._writers[journal](entries)
+
+
+class TrajectoryWriter:
+    def __init__(
+        self, write: Callable[[JournalSessions, list[CaptureWrite]], None]
+    ) -> None:
+        self._write = write
+        self._pid = os.getpid()
+        self._condition = Condition()
+        self._queue: deque[tuple[float, CaptureWrite]] = deque()
+        self._thread: Thread | None = None
+        self._submitted = 0
+        self._finished = 0
+        self._pending_bytes = 0
+        self._flush_through = 0
+        self._failed = False
+        self._closed = False
+
+    def submit(self, entry: CaptureWrite) -> int:
+        if os.getpid() != self._pid:
+            raise RuntimeError("Trajectory writer belongs to another process")
+        with self._condition:
+            while not self._failed and not self._closed and self._full(entry.size):
+                self._flush_through = self._submitted
+                self._condition.notify_all()
+                self._condition.wait()
+            if self._failed or self._closed:
+                raise RuntimeError("Trajectory writer is unavailable")
+            if self._thread is None:
+                thread = Thread(target=self._run, name="trajectory-writer", daemon=True)
+                thread.start()
+                self._thread = thread
+            self._queue.append((monotonic(), entry))
+            self._submitted += 1
+            self._pending_bytes += entry.size
+            self._condition.notify_all()
+            return self._submitted
+
+    def _full(self, size: int) -> bool:
+        pending = self._submitted - self._finished
+        return pending >= _PENDING_RECORDS or (
+            pending > 0 and self._pending_bytes + size > _PENDING_BYTES
+        )
+
+    def flush(self, through: int | None = None) -> bool:
+        if os.getpid() != self._pid:
+            return False
+        with self._condition:
+            through = self._submitted if through is None else through
+            self._flush_through = max(self._flush_through, through)
+            self._condition.notify_all()
+            self._condition.wait_for(lambda: self._failed or self._finished >= through)
+            return not self._failed
+
+    def close(self) -> bool:
+        if os.getpid() != self._pid:
+            return False
+        with self._condition:
+            self._closed = True
+            thread = self._thread
+            self._condition.notify_all()
+        if thread is not None:
+            thread.join()
+        return not self._failed
+
+    def _run(self) -> None:
+        try:
+            while True:
+                with JournalSessions() as sessions:
+                    while (batch := self._next_batch()) is not None:
+                        self._write(sessions, batch)
+                        with self._condition:
+                            self._finished += len(batch)
+                            self._pending_bytes -= sum(entry.size for entry in batch)
+                            self._condition.notify_all()
+                with self._condition:
+                    if not self._queue:
+                        self._thread = None
+                        return
+        except BaseException as error:
+            with self._condition:
+                self._failed = True
+                self._queue.clear()
+                self._thread = None
+                self._condition.notify_all()
+            logger.error("Trajectory writer failed (%s)", type(error).__name__)
+
+    def _next_batch(self) -> list[CaptureWrite] | None:
+        with self._condition:
+            self._condition.wait_for(
+                lambda: self._closed or bool(self._queue), timeout=_IDLE_SECONDS
+            )
+            if not self._queue:
+                return None
+            self._condition.wait_for(
+                lambda: (
+                    self._closed
+                    or self._finished < self._flush_through
+                    or len(self._queue) >= _BATCH_RECORDS
+                ),
+                timeout=max(0.0, self._queue[0][0] + _BATCH_SECONDS - monotonic()),
+            )
+            return [
+                self._queue.popleft()[1]
+                for _ in range(min(len(self._queue), _BATCH_RECORDS))
+            ]

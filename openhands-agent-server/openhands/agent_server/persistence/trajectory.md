@@ -18,6 +18,15 @@ adds boundary checksums to the witness before writing the shadow records. Set
 `evaluation` when the enrolled cohort shares a known origin. Otherwise the
 journal records `unknown`.
 
+The capture writer reuses SQLite connections and commits journal and witness
+batches with `synchronous=FULL`. It groups up to 32 records per transaction and
+starts a partial batch after 50 ms. The queue applies backpressure at 128 records
+or 16 MiB and can accept one oversized record at a time. Admission, run
+boundaries, standalone operation boundaries, and tool results flush the pending
+prefix. Conversation close drains the writer. Replay reads committed records.
+A hard process kill can lose pending records, leaving the last run or standalone
+operation unfinished.
+
 Use local POSIX storage that survives sandbox loss. The platform owns the
 spool and its SQLite WAL files through teardown. Protect both volumes from
 tool processes. Keep each database and its WAL together and use a platform

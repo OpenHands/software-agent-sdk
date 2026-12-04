@@ -2,8 +2,9 @@ import hashlib
 import json
 import os
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -42,6 +43,42 @@ class Record(BaseModel):
     data: dict[str, Any]
 
 
+@dataclass(frozen=True)
+class JournalEntry:
+    record_id: str
+    run_id: str | None
+    kind: str
+    recorded_at: str
+    data: bytes
+    blobs: tuple[tuple[str, bytes], ...]
+
+    @classmethod
+    def prepare(
+        cls,
+        kind: str,
+        data: dict[str, Any],
+        *,
+        run_id: str | None = None,
+        record_id: str | None = None,
+        payloads: tuple[Any, ...] = (),
+    ) -> "JournalEntry":
+        blobs = tuple((digest(body), body) for body in map(encode, payloads))
+        if blobs:
+            data = {**data, "payload_refs": [key for key, _ in blobs]}
+        return cls(
+            record_id if record_id is not None else uuid4().hex,
+            run_id,
+            kind,
+            datetime.now(UTC).isoformat(),
+            encode(data),
+            blobs,
+        )
+
+    @property
+    def size(self) -> int:
+        return len(self.data) + sum(len(body) for _, body in self.blobs)
+
+
 class Journal:
     def __init__(self, root: Path, conversation_id: str) -> None:
         self.conversation_id = conversation_id
@@ -51,7 +88,10 @@ class Journal:
             raise ValueError("Invalid journal conversation ID")
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.path = root / f"{conversation_id}.sqlite3"
+        self._pid = os.getpid()
         os.close(os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600))
+        self._identity = self._file_identity()
+        self._uri = f"{self.path.absolute().as_uri()}?mode=rw"
         with self._connect() as db:
             db.execute("PRAGMA journal_mode = WAL")
             db.executescript("""
@@ -69,9 +109,22 @@ class Journal:
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        with closing(sqlite3.connect(self.path, timeout=1)) as db, db:
+        self._check_file()
+        with closing(sqlite3.connect(self._uri, uri=True, timeout=1)) as db, db:
             db.execute("PRAGMA synchronous = FULL")
             yield db
+
+    def _file_identity(self) -> tuple[int, int]:
+        stat = self.path.stat()
+        return stat.st_dev, stat.st_ino
+
+    def _check_file(self) -> None:
+        if self._file_identity() != self._identity:
+            raise ValueError("Trajectory journal file was replaced")
+
+    def _check_process(self) -> None:
+        if self._pid != os.getpid():
+            raise RuntimeError("Trajectory journal writer belongs to another process")
 
     def append(
         self,
@@ -82,46 +135,78 @@ class Journal:
         record_id: str | None = None,
         payloads: tuple[Any, ...] = (),
     ) -> int:
-        blobs = [encode(payload) for payload in payloads]
-        hashes = [digest(blob) for blob in blobs]
-        if hashes:
-            data = {**data, "payload_refs": hashes}
-        record_id = record_id if record_id is not None else uuid4().hex
+        entry = JournalEntry.prepare(
+            kind, data, run_id=run_id, record_id=record_id, payloads=payloads
+        )
+        with self.batch_writer() as write:
+            return write((entry,))[0]
+
+    @contextmanager
+    def batch_writer(self) -> Iterator[Callable[[Sequence[JournalEntry]], list[int]]]:
+        self._check_process()
         with self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            db.row_factory = sqlite3.Row
-            existing = db.execute(
-                "SELECT sequence, body FROM records WHERE record_id = ?", (record_id,)
-            ).fetchone()
-            if existing:
-                record = Record.model_validate_json(existing["body"])
-                if (record.kind, record.data) != (kind, data):
-                    raise ValueError("Conflicting journal record")
-                return record.sequence
-            sequence = db.execute(
-                "SELECT COALESCE(MAX(sequence), 0) + 1 FROM records"
-            ).fetchone()[0]
-            record = Record(
-                schema_version=SCHEMA_VERSION,
-                sequence=sequence,
-                conversation_id=self.conversation_id,
-                run_id=run_id,
-                kind=kind,
-                recorded_at=datetime.now(UTC).isoformat(),
-                data=data,
-            )
-            db.execute(
-                "INSERT INTO records VALUES (?, ?, ?)",
-                (sequence, record_id, encode(record.model_dump())),
-            )
-            db.executemany(
-                "INSERT OR IGNORE INTO payloads VALUES (?, ?, ?)",
-                [
-                    (key, blob, sequence)
-                    for key, blob in zip(hashes, blobs, strict=True)
-                ],
-            )
-        return sequence
+            yield lambda entries: self._write_batch(db, entries)
+
+    def _write_batch(
+        self, db: sqlite3.Connection, entries: Sequence[JournalEntry]
+    ) -> list[int]:
+        self._check_process()
+        self._check_file()
+        with db:
+            sequences = self._insert_batch(db, entries)
+        self._check_file()
+        return sequences
+
+    def _insert_batch(
+        self, db: sqlite3.Connection, entries: Sequence[JournalEntry]
+    ) -> list[int]:
+        db.execute("BEGIN IMMEDIATE")
+        sequence = db.execute(
+            "SELECT COALESCE(MAX(sequence), 0) FROM records"
+        ).fetchone()[0]
+        sequences = []
+        for entry in entries:
+            existing = self._existing_sequence(db, entry)
+            if existing is not None:
+                sequences.append(existing)
+                continue
+            sequence += 1
+            self._insert_record(db, sequence, entry)
+            sequences.append(sequence)
+        return sequences
+
+    @staticmethod
+    def _existing_sequence(db: sqlite3.Connection, entry: JournalEntry) -> int | None:
+        existing = db.execute(
+            "SELECT body FROM records WHERE record_id = ?", (entry.record_id,)
+        ).fetchone()
+        if existing:
+            record = Record.model_validate_json(existing[0])
+            if (record.kind, record.data) != (entry.kind, json.loads(entry.data)):
+                raise ValueError("Conflicting journal record")
+            return record.sequence
+        return None
+
+    def _insert_record(
+        self, db: sqlite3.Connection, sequence: int, entry: JournalEntry
+    ) -> None:
+        record = Record(
+            schema_version=SCHEMA_VERSION,
+            sequence=sequence,
+            conversation_id=self.conversation_id,
+            run_id=entry.run_id,
+            kind=entry.kind,
+            recorded_at=entry.recorded_at,
+            data=json.loads(entry.data),
+        )
+        db.execute(
+            "INSERT INTO records VALUES (?, ?, ?)",
+            (sequence, entry.record_id, encode(record.model_dump())),
+        )
+        db.executemany(
+            "INSERT OR IGNORE INTO payloads VALUES (?, ?, ?)",
+            ((key, blob, sequence) for key, blob in entry.blobs),
+        )
 
     @contextmanager
     def read(self) -> Iterator[tuple[int, Iterator[tuple[Record, dict[str, Any]]]]]:

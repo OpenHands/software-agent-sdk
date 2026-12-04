@@ -50,6 +50,7 @@ from openhands.sdk.event import (
 from openhands.sdk.llm import LLM, Message, MessageToolCall, TextContent
 from openhands.sdk.observability.trajectory_capture import (
     ShadowCapture,
+    capture_operation,
     capture_run,
     use_admission,
     use_ingress,
@@ -114,6 +115,9 @@ def test_conversation_shadow_preserves_legacy_and_model_input(
             for event in conversation.state.events
         )
         conversation.close()
+        if cid == ids[1]:
+            assert conversation._trajectory is not None
+            assert not conversation._trajectory.enabled
 
     assert sorted(path.stem for path in root.iterdir()) == [str(ids[1])]
     records = _records(Journal(root, str(ids[1])), tmp_path / "archive")
@@ -297,6 +301,79 @@ def test_retry_preserves_attempts_and_repeated_input(tmp_path, monkeypatch):
     report = coverage(iter(records))
     assert list(report.attempts.values()) == ["failed", "completed"]
     assert list(report.model_responses.values()) == ["available"]
+
+
+@pytest.mark.asyncio
+async def test_detached_async_capture_batches_without_waiting_for_sqlite(
+    tmp_path, monkeypatch
+):
+    journal = Journal(tmp_path / "shadow", "conversation")
+    witness = Journal(tmp_path / "witness", "conversation")
+    loop = asyncio.get_running_loop()
+    writing = asyncio.Event()
+    release = threading.Event()
+    arrived = asyncio.Event()
+    original = journal._insert_batch
+    batches = []
+
+    def pause_shadow(db, entries):
+        assert db.execute("PRAGMA synchronous").fetchone()[0] == 2
+        sequences = original(db, entries)
+        kinds = [entry.kind for entry in entries]
+        batches.append(kinds)
+        if "attempt_start" in kinds:
+            loop.call_soon_threadsafe(writing.set)
+            assert release.wait(5)
+        return sequences
+
+    async def stream():
+        await asyncio.wait_for(writing.wait(), 5)
+        for index in range(24):
+            yield ModelResponseStream(
+                id="stream",
+                choices=[StreamingChoices(delta=Delta(content=str(index)), index=0)],
+            )
+        with journal.read() as (head, rows):
+            assert head == 1
+            assert [record.kind for record, _ in rows] == ["operation_start"]
+        release.set()
+        arrived.set()
+        await asyncio.Future()
+
+    async def provider(**_kwargs):
+        return stream()
+
+    monkeypatch.setattr(journal, "_insert_batch", pause_shadow)
+    monkeypatch.setattr("openhands.sdk.llm.llm.litellm_acompletion", provider)
+    llm = LLM(model="gpt-4o", api_key=SecretStr("test"))
+    question = Message(role="user", content=[TextContent(text="stream")])
+    with (
+        closing(ShadowCapture(journal, witness)) as capture,
+        capture_operation("test", "Capture a detached stream", capture=capture) as op,
+    ):
+        assert op is not None
+        task = asyncio.create_task(
+            llm.acompletion([question], on_token=lambda _: None, stream=True)
+        )
+        try:
+            await asyncio.wait_for(arrived.wait(), 5)
+        finally:
+            release.set()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    records = _records(journal, tmp_path / "archive")
+    assert all(item.record.run_id is None for item in records)
+    assert records[-1].record.kind == "operation_end"
+    fragments = [item for item in records if item.record.kind == "stream_fragment"]
+    assert [item.record.data["index"] for item in fragments] == list(range(24))
+    assert max(batch.count("stream_fragment") for batch in batches) > 1
+    with witness.read() as (_, rows):
+        (attempt,) = [record for record, _ in rows if record.kind == "provider_attempt"]
+    assert {attempt.data["attempt_id"]} == {
+        item.record.data["attempt_id"] for item in fragments
+    }
 
 
 @pytest.mark.asyncio
@@ -728,10 +805,10 @@ def test_witness_reports_admission_and_survives_shadow_failure(tmp_path, monkeyp
     ticket = capture.admit()
     assert abandoned is not None and ticket is not None
 
-    def failed_write(kind, data, **kwargs):
+    def failed_write(db, entries):
         raise OSError("shadow disk unavailable")
 
-    monkeypatch.setattr(journal, "append", failed_write)
+    monkeypatch.setattr(journal, "_insert_batch", failed_write)
     with use_admission(ticket), capture_run(capture, lambda: None, lambda: "finished"):
         pass
 
@@ -742,6 +819,41 @@ def test_witness_reports_admission_and_survives_shadow_failure(tmp_path, monkeyp
     assert f"run_start:{ticket.run_id}" in result["stores"]["shadow"]["missing"]
     assert f"run_end:{ticket.run_id}" in result["stores"]["shadow"]["missing"]
     assert f"run_start:{abandoned.run_id}" not in expected.evidence
+
+
+def test_failed_witness_batch_records_gap_and_keeps_captured_payload(
+    tmp_path, monkeypatch
+):
+    journal = Journal(tmp_path / "shadow", "conversation")
+    witness = Journal(tmp_path / "witness", "conversation")
+
+    def failed_write(db, entries):
+        raise OSError("witness disk unavailable")
+
+    with (
+        closing(ShadowCapture(journal, witness)) as capture,
+        capture_run(capture, lambda: None, lambda: "finished"),
+    ):
+        monkeypatch.setattr(witness, "_insert_batch", failed_write)
+        payload = {"delta": ["original"]}
+        capture.append(
+            "stream_fragment", {"attempt_id": "id", "index": 0}, payloads=(payload,)
+        )
+        payload["delta"].append("mutated")
+        capture.flush()
+        assert capture.witness is None
+
+    with journal.read() as (_, rows):
+        records = list(rows)
+    assert [record.kind for record, _ in records] == [
+        "run_start",
+        "stream_fragment",
+        "capture_gap",
+        "run_end",
+    ]
+    assert list(records[1][1].values()) == [{"delta": ["original"]}]
+    assert records[2][0].data["kind"] == "witness"
+    assert records[2][0].data["error_type"] == "OSError"
 
 
 def test_seal_rejects_divergent_prefix_and_appends_only_tail(tmp_path):

@@ -3721,6 +3721,13 @@ class LocalConversation(BaseConversation):
         """Close the conversation and clean up all tool executors."""
         if self._cleanup_complete:
             return
+        try:
+            self._close()
+        finally:
+            if self._trajectory is not None:
+                self._trajectory.close()
+
+    def _close(self) -> None:
         first_attempt = not self._cleanup_initiated
         if first_attempt:
             with self._late_mcp_lock:
