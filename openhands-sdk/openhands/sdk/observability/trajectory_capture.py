@@ -877,7 +877,8 @@ def _restore_spools(checkpoint: Path, paths: dict[str, Path]) -> bytes:
 class Run:
     capture: ShadowCapture
     run_id: str
-    on_start: Callable[[], None] | None = None
+    on_start: Callable[[str | None], None] | None = None
+    on_input: Callable[[str], None] | None = None
 
 
 _ADMISSION: ContextVar[Run | None] = ContextVar("trajectory_admission", default=None)
@@ -893,6 +894,17 @@ def use_admission(ticket: Run | None) -> Iterator[None]:
 
 
 _RUN: ContextVar[Run | None] = ContextVar("trajectory_run", default=None)
+
+
+def run_input_observer() -> Callable[[str], None] | None:
+    run = _RUN.get()
+    return run.on_input if run is not None else None
+
+
+def observe_run_input(event_id: str | None) -> None:
+    observe = run_input_observer()
+    if observe is not None and event_id is not None:
+        observe(event_id)
 
 
 @dataclass
@@ -1162,21 +1174,23 @@ def capture_run(
             yield
             return
         build = os.environ.get("OPENHANDS_BUILD_GIT_SHA", "")
+        assert run is not None
+        start_head = branch_head()
         capture.append(
             "run_start",
             {
-                "branch_head": branch_head(),
+                "branch_head": start_head,
                 "origin": capture.origin,
                 "sdk_version": _sdk_version(),
                 "sdk_build_git_sha": build
                 if re.fullmatch(r"[a-f0-9]{40}", build)
                 else None,
             },
+            record_id=f"run_start:{run.run_id}",
         )
 
         def finish(status: str) -> None:
             head = branch_head()
-            assert run is not None
             capture.append(
                 "run_end",
                 {"status": status, "branch_head": head},
@@ -1186,8 +1200,8 @@ def capture_run(
                 capture.last_run = (run.run_id, head)
 
         try:
-            if run is not None and run.on_start is not None:
-                run.on_start()
+            if run.on_start is not None:
+                run.on_start(start_head)
             yield
         except BaseException as error:
             status = (
