@@ -15,6 +15,7 @@ _BATCH_SECONDS = 0.05
 _PENDING_BYTES = 16 * 1024 * 1024
 _PENDING_RECORDS = 128
 _IDLE_SECONDS = 1.0
+_WAIT_SECONDS = 1.0
 logger = get_logger(__name__)
 
 
@@ -50,6 +51,7 @@ class TrajectoryWriter:
         self._condition = Condition()
         self._queue: deque[tuple[float, CaptureWrite]] = deque()
         self._thread: Thread | None = None
+        self._stop_callbacks: list[Callable[[], None]] = []
         self._submitted = 0
         self._finished = 0
         self._pending_bytes = 0
@@ -60,11 +62,15 @@ class TrajectoryWriter:
     def submit(self, entry: CaptureWrite) -> int:
         if os.getpid() != self._pid:
             raise RuntimeError("Trajectory writer belongs to another process")
+        size = entry.size
         with self._condition:
-            while not self._failed and not self._closed and self._full(entry.size):
+            if self._full(size):
                 self._flush_through = self._submitted
                 self._condition.notify_all()
-                self._condition.wait()
+                self._wait_for(
+                    lambda: self._failed or self._closed or not self._full(size),
+                    "queue capacity",
+                )
             if self._failed or self._closed:
                 raise RuntimeError("Trajectory writer is unavailable")
             if self._thread is None:
@@ -73,7 +79,7 @@ class TrajectoryWriter:
                 self._thread = thread
             self._queue.append((monotonic(), entry))
             self._submitted += 1
-            self._pending_bytes += entry.size
+            self._pending_bytes += size
             self._condition.notify_all()
             return self._submitted
 
@@ -90,7 +96,7 @@ class TrajectoryWriter:
             through = self._submitted if through is None else through
             self._flush_through = max(self._flush_through, through)
             self._condition.notify_all()
-            self._condition.wait_for(lambda: self._failed or self._finished >= through)
+            self._wait_for(lambda: self._failed or self._finished >= through, "flush")
             return not self._failed
 
     def close(self) -> bool:
@@ -98,11 +104,33 @@ class TrajectoryWriter:
             return False
         with self._condition:
             self._closed = True
-            thread = self._thread
             self._condition.notify_all()
-        if thread is not None:
-            thread.join()
-        return not self._failed
+            self._wait_for(lambda: self._failed or self._thread is None, "close")
+            return not self._failed
+
+    def after_stop(self, callback: Callable[[], None]) -> None:
+        if os.getpid() != self._pid:
+            return
+        with self._condition:
+            if not self._closed and not self._failed:
+                raise RuntimeError("Trajectory writer is still open")
+            if self._thread is not None:
+                self._stop_callbacks.append(callback)
+                return
+        callback()
+
+    def _wait_for(self, ready: Callable[[], bool], operation: str) -> None:
+        if not self._condition.wait_for(ready, timeout=_WAIT_SECONDS):
+            self._fail(f"timed out waiting for {operation}")
+
+    def _fail(self, reason: str) -> None:
+        if self._failed:
+            return
+        self._failed = True
+        self._queue.clear()
+        self._pending_bytes = 0
+        self._condition.notify_all()
+        logger.error("Trajectory writer %s", reason)
 
     def _run(self) -> None:
         try:
@@ -111,36 +139,52 @@ class TrajectoryWriter:
                     while (batch := self._next_batch()) is not None:
                         self._write(sessions, batch)
                         with self._condition:
+                            if self._failed:
+                                break
                             self._finished += len(batch)
                             self._pending_bytes -= sum(entry.size for entry in batch)
                             self._condition.notify_all()
                 with self._condition:
                     if not self._queue:
-                        self._thread = None
-                        return
+                        callbacks = self._stopped()
+                        break
         except BaseException as error:
             with self._condition:
-                self._failed = True
-                self._queue.clear()
-                self._thread = None
-                self._condition.notify_all()
-            logger.error("Trajectory writer failed (%s)", type(error).__name__)
+                self._fail(f"failed ({type(error).__name__})")
+                callbacks = self._stopped()
+        for callback in callbacks:
+            try:
+                callback()
+            except Exception as error:
+                logger.error(
+                    "Trajectory writer cleanup failed (%s)", type(error).__name__
+                )
+
+    def _stopped(self) -> list[Callable[[], None]]:
+        self._thread = None
+        callbacks, self._stop_callbacks = self._stop_callbacks, []
+        self._condition.notify_all()
+        return callbacks
 
     def _next_batch(self) -> list[CaptureWrite] | None:
         with self._condition:
             self._condition.wait_for(
-                lambda: self._closed or bool(self._queue), timeout=_IDLE_SECONDS
+                lambda: self._failed or self._closed or bool(self._queue),
+                timeout=_IDLE_SECONDS,
             )
             if not self._queue:
                 return None
             self._condition.wait_for(
                 lambda: (
-                    self._closed
+                    self._failed
+                    or self._closed
                     or self._finished < self._flush_through
                     or len(self._queue) >= _BATCH_RECORDS
                 ),
                 timeout=max(0.0, self._queue[0][0] + _BATCH_SECONDS - monotonic()),
             )
+            if self._failed:
+                return None
             return [
                 self._queue.popleft()[1]
                 for _ in range(min(len(self._queue), _BATCH_RECORDS))

@@ -203,7 +203,7 @@ async def publish(
     idle: asyncio.Event,
     dirty: asyncio.Event | None = None,
 ) -> None:
-    if capture.journal is None:
+    if capture.journal is None or capture.writer_failed:
         return
     journal = capture.journal
     url = f"{base_url}/trajectories/{journal.conversation_id}/{journal.instance_id}"
@@ -213,7 +213,7 @@ async def publish(
 
     loop = asyncio.get_running_loop()
     async with httpx.AsyncClient(headers=headers, timeout=12) as client:
-        while True:
+        while not capture.writer_failed:
             changed = dirty is None or dirty.is_set()
             if dirty is not None:
                 dirty.clear()

@@ -208,6 +208,7 @@ class ShadowCapture:
         self._ownership = ExitStack()
         self._fenced = False
         self._closed = False
+        self.writer_failed = False
         self._incomplete = False
         self._final_checkpointed = False
         self.on_write: Callable[[], None] | None = None
@@ -313,10 +314,9 @@ class ShadowCapture:
             try:
                 if self._closed or (self._fenced and not fence):
                     raise ShadowCheckpointError("Trajectory capture is closed")
-                if fence:
-                    self._fence()
-                else:
-                    self.flush()
+                drained = self._fence() if fence else self.flush()
+                if not drained:
+                    raise ShadowCheckpointError("Trajectory writer did not drain")
                 path, journal = self._checkpoint_path, self.journal
                 if path is None or journal is None:
                     if require_durable:
@@ -363,22 +363,37 @@ class ShadowCapture:
             self.flush()
             return
         with self._write_lock:
+            if self._closed:
+                return
             try:
                 self._fence()
             finally:
                 self._closed = True
-                self._ownership.close()
+                self._writer.after_stop(self._release_ownership)
 
-    def _fence(self) -> None:
+    def after_close(self, callback: Callable[[], None]) -> None:
+        def finish() -> None:
+            self._release_ownership()
+            callback()
+
+        self._writer.after_stop(finish)
+
+    def _release_ownership(self) -> None:
+        with self._write_lock:
+            self._ownership.close()
+
+    def _fence(self) -> bool:
         self._fenced = True
         if not self._writer.close():
             self._fail_writer()
+            return False
         try:
             if self.journal is not None:
                 self.journal.fence()
         finally:
             if self._checkpoint_witness is not None:
                 self._checkpoint_witness.fence()
+        return True
 
     def _checkpoint(
         self,
@@ -548,12 +563,15 @@ class ShadowCapture:
             )
         return run
 
-    def flush(self, through: int | None = None) -> None:
+    def flush(self, through: int | None = None) -> bool:
         sink = self._sink
-        if not sink._writer.flush(through):
-            sink._fail_writer()
+        if sink._writer.flush(through):
+            return True
+        sink._fail_writer()
+        return False
 
     def _fail_writer(self) -> None:
+        self.writer_failed = True
         self._incomplete = True
         self.shadow_failed = True
         self.witness = None

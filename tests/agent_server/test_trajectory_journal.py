@@ -21,6 +21,12 @@ from litellm.exceptions import RateLimitError
 from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices, Usage
 from pydantic import SecretStr
 
+from openhands.agent_server.conversation_lease import (
+    ConversationLease,
+    ConversationLeaseHeldError,
+)
+from openhands.agent_server.conversation_service import ConversationService
+from openhands.agent_server.persistence import trajectory_webhook
 from openhands.agent_server.persistence.trajectory_archive import (
     ArchiveGap,
     DirectoryStore,
@@ -43,6 +49,7 @@ from openhands.agent_server.persistence.trajectory_validation import (
 )
 from openhands.sdk import Agent, LocalConversation
 from openhands.sdk.agent.parallel_executor import ParallelToolExecutor
+from openhands.sdk.conversation.request import StartConversationRequest
 from openhands.sdk.conversation.resource_lock_manager import ResourceLockManager
 from openhands.sdk.event import (
     ActionEvent,
@@ -56,6 +63,7 @@ from openhands.sdk.event.tool_outcomes import (
     committed_tool_outcome,
 )
 from openhands.sdk.llm import LLM, Message, MessageToolCall, TextContent
+from openhands.sdk.observability import trajectory_writer
 from openhands.sdk.observability.trajectory_capture import (
     ShadowCapture,
     ShadowCheckpointError,
@@ -66,6 +74,7 @@ from openhands.sdk.observability.trajectory_capture import (
 )
 from openhands.sdk.observability.trajectory_journal import Journal, JournalEntry, encode
 from openhands.sdk.tool.builtins.think import ThinkObservation, ThinkTool
+from openhands.sdk.workspace import LocalWorkspace
 
 
 def _records(journal: Journal, root: Path):
@@ -390,6 +399,107 @@ def test_failed_batch_never_advances_checkpoint(tmp_path, monkeypatch):
                 assert head == 3
     finally:
         capture.close()
+
+
+@pytest.mark.asyncio
+async def test_stalled_writer_defers_sender_lease_release(tmp_path, monkeypatch):
+    conversation_id = uuid4()
+    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_IDS", str(conversation_id))
+    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_SPOOL", str(tmp_path / "shadow"))
+    monkeypatch.setenv("OPENHANDS_TRAJECTORY_WITNESS_SPOOL", str(tmp_path / "witness"))
+    service = ConversationService(conversations_dir=tmp_path / "conversations")
+    publish_started, publish_stopped = asyncio.Event(), asyncio.Event()
+
+    async def publish(*args):
+        publish_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            publish_stopped.set()
+
+    monkeypatch.setattr(trajectory_webhook, "publish", publish)
+    async with service:
+        await service.start_conversation(
+            StartConversationRequest(
+                conversation_id=conversation_id,
+                agent=Agent(llm=LLM(model="gpt-4o")),
+                workspace=LocalWorkspace(working_dir=str(tmp_path)),
+                autotitle=False,
+            )
+        )
+        owner = await service.get_event_service(conversation_id)
+        assert owner is not None
+        capture = owner.get_conversation()._trajectory
+        assert capture is not None
+        journal, witness = capture.journal, capture.witness
+        assert journal is not None and witness is not None
+        checkpoint = owner.conversation_dir / f".trajectory-{conversation_id}.zip"
+        await asyncio.to_thread(
+            capture.checkpoint, owner._write_guard, require_durable=True
+        )
+        baseline = checkpoint.read_bytes()
+        contender = ConversationLease(
+            conversation_dir=owner.conversation_dir,
+            owner_instance_id="replacement",
+        )
+        same_instance = ConversationLease(
+            conversation_dir=owner.conversation_dir,
+            owner_instance_id=owner.owner_instance_id,
+        )
+        with pytest.raises(ConversationLeaseHeldError):
+            await asyncio.to_thread(contender.claim)
+
+        writing, release = threading.Event(), threading.Event()
+        insert = journal._insert_batch
+
+        def stall_before_commit(db, entries):
+            result = insert(db, entries)
+            writing.set()
+            assert release.wait(5)
+            return result
+
+        monkeypatch.setattr(trajectory_writer, "_WAIT_SECONDS", 0.1)
+        monkeypatch.setattr(journal, "_insert_batch", stall_before_commit)
+        owner.trajectory_webhook = ("http://unused", {})
+        owner._start_trajectory_upload(capture)
+        await asyncio.wait_for(publish_started.wait(), 2)
+        append = asyncio.create_task(
+            asyncio.to_thread(capture.append, "capture_gap", {"gap_id": "stalled"})
+        )
+        closing = None
+        try:
+            assert await asyncio.to_thread(writing.wait, 2)
+            closing = asyncio.create_task(owner.close())
+            await asyncio.wait_for(asyncio.shield(closing), 2)
+            assert publish_stopped.is_set()
+            assert checkpoint.read_bytes() == baseline
+            assert not capture.checkpoint_available
+            for candidate in (same_instance, contender):
+                with pytest.raises(ConversationLeaseHeldError):
+                    await asyncio.to_thread(candidate.claim)
+            for spool in (journal, witness):
+                with pytest.raises(Timeout), Journal.writer_lock(spool.path):
+                    pytest.fail("A replacement acquired an active spool")
+        finally:
+            release.set()
+            await append
+            if closing is not None:
+                await closing
+
+        async with asyncio.timeout(2):
+            while True:
+                try:
+                    claim = await asyncio.to_thread(contender.claim)
+                    break
+                except ConversationLeaseHeldError:
+                    await asyncio.sleep(0.01)
+        try:
+            for spool in (journal, witness):
+                with Journal.writer_lock(spool.path):
+                    pass
+            assert checkpoint.read_bytes() == baseline
+        finally:
+            await asyncio.to_thread(contender.release, claim.generation)
 
 
 def test_checkpoint_advances_stale_spools_and_fences_overlapping_writers(

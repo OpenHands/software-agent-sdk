@@ -1986,8 +1986,13 @@ class EventService:
 
     def _start_trajectory_upload(self, capture: ShadowCapture) -> None:
         self._trajectory_dirty.set()
-        if self.trajectory_webhook is None or (
-            self._trajectory_upload is not None and not self._trajectory_upload.done()
+        if (
+            capture.writer_failed
+            or self.trajectory_webhook is None
+            or (
+                self._trajectory_upload is not None
+                and not self._trajectory_upload.done()
+            )
         ):
             return
         base_url, headers = self.trajectory_webhook
@@ -3088,14 +3093,21 @@ class EventService:
                 receipt_task.cancel()
                 await asyncio.gather(receipt_task, return_exceptions=True)
                 self._trajectory_receipt_task = None
-            if capture is not None:
-                self._trajectory_idle.set()
-                self._start_trajectory_upload(capture)
             try:
-                if self._trajectory_upload is not None:
+                writer_failed = capture is not None and capture.writer_failed
+                if capture is not None and not writer_failed:
                     self._trajectory_idle.set()
-                    with suppress(TimeoutError):
-                        await asyncio.wait_for(self._trajectory_upload, 5)
+                    self._start_trajectory_upload(capture)
+                if self._trajectory_upload is not None:
+                    if writer_failed:
+                        self._trajectory_upload.cancel()
+                        await asyncio.gather(
+                            self._trajectory_upload, return_exceptions=True
+                        )
+                    else:
+                        self._trajectory_idle.set()
+                        with suppress(TimeoutError):
+                            await asyncio.wait_for(self._trajectory_upload, 5)
             finally:
                 self._trajectory_upload = None
                 if self._state_executor is not None:
@@ -3103,10 +3115,18 @@ class EventService:
                     self._state_executor = None
                 self.credential_bindings = {}
 
-                if self._lease is not None and self._lease_generation is not None:
-                    self._lease.release(self._lease_generation)
+                lease, generation = self._lease, self._lease_generation
                 self._lease_generation = None
                 self._lease = None
+                if lease is not None and generation is not None:
+                    if capture is not None and capture.writer_failed:
+                        release = await asyncio.to_thread(
+                            lease.hold_for_cleanup, generation
+                        )
+                        if release is not None:
+                            capture.after_close(release)
+                    else:
+                        lease.release(generation)
 
     async def generate_title(
         self,
