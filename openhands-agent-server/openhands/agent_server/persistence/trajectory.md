@@ -80,13 +80,11 @@ leave a capture incomplete after storage loss.
 
 Pending delivery can protect an idle runtime or conversation from eviction for
 up to five minutes. After eviction, the next startup or conversation access
-uses the retained spools, checkpoint and outbox to resume delivery. Settled
-receipt files can be consolidated in fixed-size packs that preserve
-idempotency. Deploy compatible readers to the sandbox fleet and retain a
-compatible rollback image before enabling `OPENHANDS_TRAJECTORY_COMPACT_RECEIPTS=1`.
-Keep the packs alongside pending receipt files when moving a volume. Readers
-use existing packs with compaction turned off. Use a pack-compatible image on
-any volume where compaction has run.
+uses the retained spools, checkpoint and outbox to resume delivery. Acknowledged
+run admissions and completed input receipts are consolidated in fixed-size
+packs. Keep the packs when moving a volume. The original request and acceptance,
+conflicts, pending receipts, and a recent sequence remain in the loose files
+for rollback compatibility.
 
 Cloud verifies referenced payloads before advancing the archive head. Large
 records upload in bounded fragments. The receiver verifies fragment generations

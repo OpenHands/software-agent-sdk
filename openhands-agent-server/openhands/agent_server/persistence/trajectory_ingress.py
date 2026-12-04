@@ -1,6 +1,5 @@
 import asyncio
 import logging
-import os
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from itertools import islice
@@ -20,12 +19,15 @@ from openhands.agent_server.persistence.trajectory_webhook import (
     disable_cloud_capture,
 )
 from openhands.sdk.errors import Conflict, Unavailable
+from openhands.sdk.observability.trajectory_capture import (
+    SHADOW_CHECKPOINT_STAGING_PREFIX,
+)
 from openhands.sdk.utils.files import atomic_write_text
 
 
 logger = logging.getLogger(__name__)
 _PREFIX = ".trajectory-ingress-"
-SETTLED_INGRESS_PREFIX = ".trajectory-settled-ingress-"
+SETTLED_INGRESS_PREFIX = f"{SHADOW_CHECKPOINT_STAGING_PREFIX}settled-ingress-"
 _COMPACT_AFTER = 64
 DELIVERY_GRACE_SECONDS = 300
 IngressPhase = Literal["requested", "accepted", "completed", "cancelled"]
@@ -41,12 +43,23 @@ class _Receipt(BaseModel, frozen=True):
     phase: _OutboxPhase
     body: dict[str, str | bool | None]
 
+    @property
+    def key(self) -> tuple[str, _OutboxPhase]:
+        return self.reference, self.phase
+
 
 class _Entry(BaseModel, frozen=True):
     sequence: Annotated[int, Field(gt=0)]
     receipt: _Receipt
     delivery: _Delivery
     reason: _DeliveryReason | None = None
+
+    @property
+    def packable(self) -> bool:
+        return self.delivery == "sent" and self.receipt.phase in {
+            "completed",
+            "admitted",
+        }
 
 
 _Entries = TypeAdapter(list[_Entry])
@@ -67,32 +80,32 @@ class IngressOutbox:
         self._pending: dict[int, _Entry] = {}
         self._settled_paths: dict[Path, _Entry] = {}
         self._packed_paths: set[Path] = set()
-        self._compact_enabled = (
-            os.environ.get("OPENHANDS_TRAJECTORY_COMPACT_RECEIPTS") == "1"
-        )
+        self._loose_sequence_watermark = 0
         entries = [
             entry
             for path in directory.glob(f"{SETTLED_INGRESS_PREFIX}*.json")
             for entry in _Entries.validate_json(path.read_bytes())
         ]
-        if any(entry.delivery == "pending" for entry in entries):
-            raise ValueError("Compacted trajectory receipts contain pending entries")
-        packed = {(entry.receipt.reference, entry.receipt.phase) for entry in entries}
+        if any(not entry.packable for entry in entries):
+            raise ValueError("Invalid compacted trajectory receipt")
+        packed = {entry.receipt.key: entry for entry in entries}
+        self._packed_keys = set(packed)
         for path in directory.glob(f"{_PREFIX}*.json"):
             entry = _Entry.model_validate_json(path.read_bytes())
             entries.append(entry)
-            if entry.delivery != "pending":
-                if (entry.receipt.reference, entry.receipt.phase) in packed:
-                    self._packed_paths.add(path)
-                else:
-                    self._settled_paths[path] = entry
+            previous = packed.get(entry.receipt.key)
+            if previous == entry:
+                self._packed_paths.add(path)
+            elif previous is None:
+                self._track_settled(path, entry)
         for entry in sorted(entries, key=lambda entry: entry.sequence):
             receipt = entry.receipt
-            key = receipt.reference, receipt.phase
-            existing = self._entries.get(key)
-            if existing is not None and existing != entry:
+            existing = self._entries.get(receipt.key)
+            if existing is not None and (
+                existing.receipt != receipt or not existing.packable
+            ):
                 raise ValueError("Conflicting trajectory ingress checkpoints")
-            self._entries[key] = entry
+            self._entries[receipt.key] = entry
             self._sequence = max(self._sequence, entry.sequence)
             if entry.delivery == "pending":
                 self._pending[entry.sequence] = entry
@@ -104,28 +117,36 @@ class IngressOutbox:
         path = self.directory / f"{_PREFIX}{receipt.reference}-{receipt.phase}.json"
         with self._write_guard():
             atomic_write_text(path, entry.model_dump_json(exclude_unset=True))
-        self._entries[receipt.reference, receipt.phase] = entry
-        if entry.delivery != "pending":
+        self._entries[receipt.key] = entry
+        self._track_settled(path, entry)
+
+    def _track_settled(self, path: Path, entry: _Entry) -> None:
+        if entry.packable and entry.receipt.key not in self._packed_keys:
             self._settled_paths[path] = entry
+            self._loose_sequence_watermark = max(
+                self._loose_sequence_watermark, entry.sequence
+            )
 
     def _compact(self) -> bool:
-        if not self._compact_enabled:
-            return False
         with self._lock:
-            if not self._packed_paths and len(self._settled_paths) < _COMPACT_AFTER:
+            if not self._packed_paths and len(self._settled_paths) <= _COMPACT_AFTER:
                 return False
             try:
                 with self._write_guard():
-                    if len(self._settled_paths) >= _COMPACT_AFTER:
-                        batch = dict(
-                            islice(self._settled_paths.items(), _COMPACT_AFTER)
+                    if len(self._settled_paths) > _COMPACT_AFTER:
+                        eligible = (
+                            (path, entry)
+                            for path, entry in self._settled_paths.items()
+                            if entry.sequence != self._loose_sequence_watermark
                         )
+                        batch = dict(islice(eligible, _COMPACT_AFTER))
                         entries = list(batch.values())
                         first = min(entry.sequence for entry in entries)
                         atomic_write_text(
                             self.directory / f"{SETTLED_INGRESS_PREFIX}{first}.json",
                             _Entries.dump_json(entries, exclude_unset=True).decode(),
                         )
+                        self._packed_keys.update(entry.receipt.key for entry in entries)
                         self._packed_paths.update(batch)
                         for path in batch:
                             del self._settled_paths[path]
@@ -137,16 +158,13 @@ class IngressOutbox:
                     "Could not compact trajectory receipts in %s", self.directory
                 )
                 return False
-            return bool(
-                self._packed_paths or len(self._settled_paths) >= _COMPACT_AFTER
-            )
+            return bool(self._packed_paths or len(self._settled_paths) > _COMPACT_AFTER)
 
     def _record(self, receipt: _Receipt, *, local: bool = False) -> bool:
         with self._lock:
-            key = (receipt.reference, receipt.phase)
             if receipt.reference in self._conflicts:
                 raise Conflict("Trajectory ingress reference conflicts")
-            existing = self._entries.get(key)
+            existing = self._entries.get(receipt.key)
             if existing is not None:
                 if existing.receipt != receipt:
                     raise Conflict("Trajectory ingress reference conflicts")

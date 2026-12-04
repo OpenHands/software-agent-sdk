@@ -323,20 +323,27 @@ def test_only_marked_cloud_404_settles_receipts(pilot, monkeypatch, disabled):
 async def test_compacted_acknowledgments_preserve_replay_and_pending_entries(
     tmp_path, monkeypatch
 ):
-    monkeypatch.delenv("OPENHANDS_TRAJECTORY_COMPACT_RECEIPTS", raising=False)
     outbox = trajectory_ingress.IngressOutbox(tmp_path, nullcontext)
     receipt = trajectory_webhook.IngressReceipt(
-        uuid4().hex, "agent_server_api", "input", False, "checksum"
+        uuid4().hex, "agent_server_api", "input", True, "checksum"
     )
+    conflicting = replace(receipt, reference=uuid4().hex)
     capture = uuid4().hex
+    event_id = str(UUID(receipt.reference))
     outbox.record(capture, receipt, "requested")
-    outbox.record(capture, receipt, "accepted", event_id=str(UUID(receipt.reference)))
+    outbox.record(capture, receipt, "accepted", event_id=event_id)
+    outbox.record(capture, receipt, "completed", event_id=event_id)
+    outbox.admit(capture, uuid4().hex, "interactive")
+    outbox.admit(capture, uuid4().hex, "interactive")
+    outbox.record(capture, conflicting, "requested")
     monkeypatch.setattr(trajectory_ingress, "_COMPACT_AFTER", 2)
     requests = []
 
     def handle(request):
         requests.append(json.loads(request.content))
-        return httpx.Response(204)
+        return httpx.Response(
+            409 if request.url.path.endswith(conflicting.reference) else 204
+        )
 
     transport = httpx.MockTransport(handle)
     monkeypatch.setattr(
@@ -346,12 +353,6 @@ async def test_compacted_acknowledgments_preserve_replay_and_pending_entries(
     )
     webhook = ("https://cloud.example/webhooks", {})
     identifier = str(uuid4())
-    await outbox.publish(identifier, webhook, asyncio.Event())
-    assert len(list(tmp_path.glob(".trajectory-ingress-*.json"))) == 2
-    assert not list(tmp_path.glob(".trajectory-settled-ingress-*.json"))
-
-    monkeypatch.setenv("OPENHANDS_TRAJECTORY_COMPACT_RECEIPTS", "1")
-    outbox = trajectory_ingress.IngressOutbox(tmp_path, nullcontext)
     atomic_write = trajectory_ingress.atomic_write_text
 
     def fail_compaction(path, contents):
@@ -362,43 +363,64 @@ async def test_compacted_acknowledgments_preserve_replay_and_pending_entries(
     with monkeypatch.context() as patch:
         patch.setattr(trajectory_ingress, "atomic_write_text", fail_compaction)
         await outbox.publish(identifier, webhook, asyncio.Event())
-    assert len(list(tmp_path.glob(".trajectory-ingress-*.json"))) == 2
+    assert len(list(tmp_path.glob(".trajectory-ingress-*.json"))) == 6
+    assert not list(tmp_path.glob(".trajectory-checkpoint-settled-ingress-*.json"))
     assert not trajectory_ingress.has_pending(tmp_path)
-    loose = next(tmp_path.glob(".trajectory-ingress-*.json"))
+    (loose,) = tmp_path.glob(".trajectory-ingress-*-completed.json")
     loose_contents = loose.read_bytes()
 
     run = uuid4().hex
     outbox.admit(capture, run, "interactive")
     outbox._compact()
-    assert len(list(tmp_path.glob(".trajectory-ingress-*.json"))) == 1
+    assert len(list(tmp_path.glob(".trajectory-ingress-*.json"))) == 5
+    assert not loose.exists()
     assert trajectory_ingress.has_pending(tmp_path)
-    (first_pack,) = tmp_path.glob(".trajectory-settled-ingress-*.json")
+    (first_pack,) = tmp_path.glob(".trajectory-checkpoint-settled-ingress-*.json")
     content = first_pack.read_bytes()
     loose.write_bytes(loose_contents)
     restored = trajectory_ingress.IngressOutbox(tmp_path, nullcontext)
     assert not restored.record(capture, receipt, "requested")
     with pytest.raises(Conflict):
-        restored.record(uuid4().hex, receipt, "requested")
+        restored.record(capture, replace(receipt, run_requested=False), "requested")
+    with pytest.raises(Conflict):
+        restored.record(capture, conflicting, "requested")
     await restored.publish(identifier, webhook, asyncio.Event())
     restored.admit(capture, uuid4().hex, "interactive")
     await restored.publish(identifier, webhook, asyncio.Event())
-    assert len(list(tmp_path.glob(".trajectory-settled-ingress-*.json"))) == 2
+    assert (
+        len(list(tmp_path.glob(".trajectory-checkpoint-settled-ingress-*.json"))) == 2
+    )
     assert first_pack.read_bytes() == content
-    assert not list(tmp_path.glob(".trajectory-ingress-*.json"))
+    remaining = [
+        json.loads(path.read_bytes())
+        for path in tmp_path.glob(".trajectory-ingress-*.json")
+    ]
+    assert Counter(entry["receipt"]["phase"] for entry in remaining) == {
+        "requested": 2,
+        "accepted": 1,
+        "admitted": 1,
+    }
+    high = max(entry["sequence"] for entry in remaining)
+    for pack in tmp_path.glob(".trajectory-checkpoint-settled-ingress-*.json"):
+        assert all(entry["sequence"] < high for entry in json.loads(pack.read_bytes()))
+
+    replay = {**json.loads(loose_contents), "sequence": high + 1, "delivery": "pending"}
+    loose.write_text(json.dumps(replay))
+    restarted = trajectory_ingress.IngressOutbox(tmp_path, nullcontext)
+    await restarted.publish(identifier, webhook, asyncio.Event())
     assert [request.get("phase") for request in requests] == [
         "requested",
         "accepted",
+        "completed",
         None,
         None,
+        "requested",
+        None,
+        None,
+        "completed",
     ]
-    assert requests[-1] == {"origin": "interactive"}
+    assert requests[-1] == requests[2]
     assert not trajectory_ingress.has_pending(tmp_path)
-
-    monkeypatch.delenv("OPENHANDS_TRAJECTORY_COMPACT_RECEIPTS")
-    reader = trajectory_ingress.IngressOutbox(tmp_path, nullcontext)
-    assert not reader.record(capture, receipt, "requested")
-    with pytest.raises(Conflict):
-        reader.record(capture, replace(receipt, run_requested=True), "requested")
 
 
 def test_aged_receiver_outage_stops_protecting_idle_service(pilot):
