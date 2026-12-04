@@ -562,6 +562,7 @@ class LocalConversation(BaseConversation):
             # swapped in downstream of _tree_stamping) and advances HEAD.
             if self._trajectory is not None:
                 stamped = self._state._stamp_parent_id(e)
+                self._trajectory.witness_event(stamped)
                 self._state.append_event(stamped)
                 action_id = (
                     stamped.action_id
@@ -1157,6 +1158,8 @@ class LocalConversation(BaseConversation):
 
             for event in source_events:
                 copied = _copy_event_for_fork(event, self._state.events)
+                if fork_conv._trajectory is not None:
+                    fork_conv._trajectory.witness_event(copied)
                 fork_conv._state.events.append(copied)
                 if fork_conv._trajectory is not None:
                     action_id = (

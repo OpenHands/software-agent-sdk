@@ -80,6 +80,7 @@ from openhands.sdk.observability.trajectory_capture import (
     transport_fragment,
     transport_request,
     transport_response,
+    witness_transport_attempt,
 )
 from openhands.sdk.settings.metadata import SettingProminence, field_meta
 from openhands.sdk.utils.deprecation import warn_deprecated
@@ -2330,6 +2331,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 usage_scope=self.usage_id,
                 requested_model=self.model,
             )
+            witness_transport_attempt()
             ret = litellm_responses(**litellm_kwargs)
 
             if isinstance(ret, ResponsesAPIResponse):
@@ -2516,6 +2518,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 usage_scope=self.usage_id,
                 requested_model=self.model,
             )
+            witness_transport_attempt()
             ret = await litellm_aresponses(**litellm_kwargs)
 
             if isinstance(ret, ResponsesAPIResponse):
@@ -2835,6 +2838,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 usage_scope=self.usage_id,
                 requested_model=self.model,
             )
+            witness_transport_attempt()
             ret = litellm_completion(**observe_chat_usage(transport_kwargs))
             if enable_streaming and on_token is not None:
                 chunks: list[ModelResponseStream] = []
@@ -2881,6 +2885,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                     usage_scope=self.usage_id,
                     requested_model=self.model,
                 )
+                witness_transport_attempt()
                 ret = await litellm_acompletion(**observe_chat_usage(transport_kwargs))
 
                 if enable_streaming and on_token is not None:

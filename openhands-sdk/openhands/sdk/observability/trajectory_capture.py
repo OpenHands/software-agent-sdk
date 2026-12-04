@@ -20,6 +20,7 @@ from openhands.sdk.observability.trajectory_journal import (
     Journal,
     Origin,
     boundary_evidence,
+    digest,
     encode,
 )
 
@@ -156,6 +157,7 @@ class ShadowCapture:
         self.last_run: tuple[str, str] | None = None
         self._sink: ShadowCapture = self
         self.child_scope_data: dict[str, str] = {}
+        self._append_witness("capture_contract", {"version": 2}, "capture_contract:v2")
 
     @property
     def enabled(self) -> bool:
@@ -186,6 +188,18 @@ class ShadowCapture:
             if origin in ("interactive", "automation", "evaluation")
             else "unknown",
         )
+
+    def witness_event(self, event: BaseModel) -> None:
+        if self._sink.witness is None:
+            return
+        with self._guard("native_event"):
+            body = event.model_dump(mode="json")
+            event_id = body["id"]
+            self._append_witness(
+                "native_event",
+                {"event_id": event_id, "sha256": digest(encode(body))},
+                f"native_event:{event_id}",
+            )
 
     def append_event(self, event: BaseModel, *, action_id: str | None) -> None:
         if not self.enabled:
@@ -295,6 +309,28 @@ class ShadowCapture:
             self.append(
                 "capture_gap",
                 {"gap_id": uuid4().hex, "kind": kind, "error_type": type(exc).__name__},
+            )
+
+    def _append_witness(self, kind: str, data: dict[str, Any], record_id: str) -> None:
+        witness = self._sink.witness
+        if witness is None:
+            return
+        run = _RUN.get()
+        run_id = run.run_id if run is not None and run.capture is self else None
+        try:
+            witness.append(
+                kind,
+                {**data, **self.child_scope_data},
+                run_id=run_id,
+                record_id=record_id,
+            )
+        except Exception as exc:
+            self._sink.witness = None
+            logger.error(
+                "Trajectory witness failed for %s at %s (%s)",
+                witness.conversation_id,
+                kind,
+                type(exc).__name__,
             )
 
     def append(
@@ -838,6 +874,17 @@ def transport_request(
             **({"operation_id": operation.id} if operation else {}),
         },
         payloads=(tools, *(inputs if isinstance(inputs, list) else [])),
+    )
+
+
+def witness_transport_attempt() -> None:
+    attempt = _ATTEMPT.get()
+    if attempt is None or active_capture() is not attempt.request.capture:
+        return
+    attempt.request.capture._append_witness(
+        "provider_attempt",
+        {"request_id": attempt.request.id, "attempt_id": attempt.id},
+        f"provider_attempt:{attempt.id}",
     )
 
 

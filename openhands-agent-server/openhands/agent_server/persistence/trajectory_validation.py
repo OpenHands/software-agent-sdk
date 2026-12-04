@@ -16,6 +16,7 @@ from pydantic import (
 )
 
 from openhands.agent_server.persistence.trajectory_archive import (
+    _OPERATION_KINDS,
     ArchiveGap,
     Coverage,
     DecodedRecord,
@@ -28,12 +29,23 @@ from openhands.agent_server.persistence.trajectory_archive import (
     verified_bytes,
 )
 from openhands.sdk.observability.trajectory_journal import (
+    SCHEMA_VERSION,
     Journal,
     Origin,
     Record,
     digest,
     encode,
 )
+
+
+class WitnessFacts(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    version: Literal[2]
+    native_events: dict[str, list[tuple[str, Hash]]]
+    provider_attempts: dict[str, list[tuple[str, str, str | None]]]
+    operation_order: dict[str, list[str]] = Field(default_factory=dict)
+    child_runs: list[str] = Field(default_factory=list)
 
 
 class CandidateSource(BaseModel):
@@ -50,12 +62,15 @@ class Candidate(BaseModel):
     conversation_id: str
     source: Literal["legacy", "shadow"]
     archive: ObjectRef
+    provider_requests: list[Hash] | None = None
     evidence: dict[str, Hash] = Field(default_factory=dict)
     runs: dict[str, str] = Field(default_factory=dict)
     inputs: dict[str, Hash] = Field(default_factory=dict)
     input_events: dict[str, str] = Field(default_factory=dict)
     through: NonNegativeInt | None = None
     gaps: list[str] = Field(default_factory=list)
+    proof_gaps: list[str] = Field(default_factory=list)
+    facts: WitnessFacts | None = None
 
 
 class LegacyInventory(BaseModel):
@@ -78,6 +93,7 @@ class Admission(BaseModel):
     expected_inputs: dict[str, Hash] = Field(default_factory=dict)
     expected_through: NonNegativeInt | None = None
     expected_provider_requests: list[Hash] | None = None
+    witness: WitnessFacts | None = None
 
 
 class IngressReceipt(BaseModel):
@@ -117,7 +133,7 @@ INGRESS_RECEIPTS = TypeAdapter(list[IngressReceipt])
 class DeliveryAuthorization(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    schema_version: Literal[1] = 1
+    schema_version: Literal[2] = 2
     conversation_id: str
     seal_ref: ObjectRef
     through: NonNegativeInt
@@ -166,22 +182,53 @@ def read_witness_records(
 ) -> Admission:
     evidence = {}
     run_ids = set(admitted_runs or ())
-    for record in records:
-        if record.conversation_id != conversation_id:
-            raise ValueError("Witness record belongs to another conversation")
+    child_runs = set()
+    native_events: dict[str, list[tuple[str, str]]] = {}
+    provider_attempts: dict[str, list[tuple[str, str, str | None]]] = {}
+    operations: dict[str, list[str]] = {}
+    marker = None
+    for sequence, record in enumerate(records, 1):
+        if (
+            record.conversation_id != conversation_id
+            or record.schema_version != SCHEMA_VERSION
+            or record.sequence != sequence
+        ):
+            raise ArchiveGap(f"Invalid witness record at sequence {sequence}")
+        data = record.data
+        if record.kind == "capture_contract":
+            if data != {"version": 2} or marker is not None or record.run_id:
+                raise ArchiveGap("Invalid witness capture contract")
+            marker = sequence
+            continue
         if record.kind == "admitted" and record.run_id is not None:
             run_ids.add(record.run_id)
             continue
+        child = data.get("child_conversation_id", "")
+        if record.kind == "native_event":
+            native_events.setdefault(child, []).append(
+                (data["event_id"], data["sha256"])
+            )
+            continue
+        if record.kind == "provider_attempt":
+            provider_attempts.setdefault(child, []).append(
+                (data["attempt_id"], data["request_id"], record.run_id)
+            )
+            continue
         if record.kind != "receipt":
-            raise ValueError("Expected a witness spool")
-        key, checksum = record.data["key"], record.data["sha256"]
-        if key in evidence and evidence[key] != checksum:
-            raise ValueError(f"Conflicting witness receipt for {key}")
+            raise ArchiveGap(f"Unexpected witness record at sequence {sequence}")
+        key, checksum = data["key"], data["sha256"]
+        if key in evidence:
+            raise ArchiveGap(f"Duplicate witness receipt for {key}")
         evidence[key] = checksum
+        if key.partition(":")[0] in _OPERATION_KINDS:
+            operations.setdefault(child, []).append(key)
         if key.startswith(("run_start:", "run_end:")):
             if record.run_id is None or key.split(":", 1)[1] != record.run_id:
                 raise ValueError(f"Witness receipt does not bind run {key}")
-            run_ids.add(record.run_id)
+            if child:
+                child_runs.add(record.run_id)
+            else:
+                run_ids.add(record.run_id)
     return Admission(
         conversation_id=conversation_id,
         origin=origin,
@@ -189,6 +236,15 @@ def read_witness_records(
         evidence=evidence,
         externally_enumerated=admitted_runs is not None,
         external_run_ids=admitted_runs,
+        witness=WitnessFacts(
+            version=2,
+            native_events=native_events,
+            provider_attempts=provider_attempts,
+            operation_order=operations,
+            child_runs=sorted(child_runs),
+        )
+        if marker == 1
+        else None,
     )
 
 
@@ -199,6 +255,7 @@ def _partial_state(report: Coverage) -> list[str]:
         ("request", report.requests),
         ("attempt", report.attempts),
         ("execution", report.executions),
+        ("operation", report.operations),
     ):
         gaps.extend(
             f"unfinished_{name}:{key}"
@@ -264,6 +321,8 @@ def verify_candidate(
     store: ObjectStore,
     source: CandidateSource,
     conversation_id: str,
+    *,
+    collect_provider_requests: bool = False,
 ) -> Candidate:
     candidate = Candidate(
         conversation_id=conversation_id,
@@ -275,15 +334,27 @@ def verify_candidate(
             seal = read_seal(store, source.archive)
             if seal.conversation_id != conversation_id:
                 raise ArchiveGap("Shadow archive belongs to another conversation")
-            report = coverage(read_segments(store, seal))
+            report = coverage(
+                read_segments(store, seal),
+                collect_provider_requests=collect_provider_requests,
+            )
             return candidate.model_copy(
                 update={
                     "evidence": report.evidence,
+                    "provider_requests": report.provider_requests,
                     "runs": report.runs,
                     "inputs": report.inputs,
                     "input_events": report.input_events,
                     "through": report.through,
                     "gaps": _partial_state(report),
+                    "proof_gaps": sorted(set(report.proof_gaps)),
+                    "facts": WitnessFacts(
+                        version=2,
+                        native_events=report.native_events,
+                        provider_attempts=report.provider_attempts,
+                        operation_order=report.operation_order,
+                        child_runs=sorted(report.child_runs),
+                    ),
                 }
             )
         inventory = LegacyInventory.model_validate_json(
@@ -293,7 +364,14 @@ def verify_candidate(
             raise ArchiveGap("Legacy archive belongs to another conversation")
         evidence, gaps = _legacy_evidence(store, inventory)
         return candidate.model_copy(update={"evidence": evidence, "gaps": gaps})
-    except (ValueError, OSError, KeyError, TypeError) as exc:
+    except (
+        ValueError,
+        OSError,
+        KeyError,
+        TypeError,
+        IndexError,
+        AttributeError,
+    ) as exc:
         return candidate.model_copy(
             update={"gaps": [f"unverified_archive:{type(exc).__name__}"]}
         )
@@ -316,6 +394,8 @@ def _admission_scope(
         for key in admission.evidence
         if key.startswith(("run_start:", "run_end:"))
     )
+    if admission.witness is not None:
+        witnessed.difference_update(_identities(admission.witness.child_runs))
     external = admission.external_run_ids
     scope = _AdmissionScope(
         runs=_identities(admission.run_ids | (external or set())) | witnessed,
@@ -448,11 +528,11 @@ def compare(
         }
         for name, evidence in verified.items()
     }
-    shadow_runs = _identities(shadow.runs)
+    shadow_runs = _identities(shadow.runs.keys() - shadow.child_runs)
     missing = sorted(scope.runs - shadow_runs)
     unregistered = sorted(shadow_runs - scope.runs)
     unenumerated = sorted(scope.runs - scope.independent_runs)
-    gaps = _partial_state(shadow)
+    gaps = _partial_state(shadow) + shadow.proof_gaps
     expected_requests = admission.expected_provider_requests
     provider_requests_verified = None
     if expected_requests is not None:
@@ -471,8 +551,25 @@ def compare(
                 if pair[0] != pair[1]
             )
             gaps.append(f"provider_request_mismatch:{first + 1}")
-    if len(shadow_runs) != len(shadow.runs):
+    if len(_identities(shadow.runs)) != len(shadow.runs):
         gaps.append("duplicate_run_identity")
+    if admission.witness is None:
+        gaps.append("missing_capture_witness_v2")
+    else:
+        if admission.witness.native_events != shadow.native_events:
+            gaps.append("native_event_inventory_mismatch")
+        if admission.witness.provider_attempts != shadow.provider_attempts:
+            gaps.append("provider_attempt_inventory_mismatch")
+        if admission.witness.operation_order != shadow.operation_order:
+            gaps.append("operation_inventory_mismatch")
+        if set(admission.witness.child_runs) != shadow.child_runs:
+            gaps.append("child_run_inventory_mismatch")
+    if not admission.externally_enumerated or admission.external_run_ids is None:
+        gaps.append("missing_external_run_inventory")
+    if not (scope.runs or admission.expected_inputs):
+        gaps.append("empty_admission_inventory")
+    if admission.expected_inputs and ingress_receipts is None:
+        gaps.append("missing_ingress_inventory")
     expected_inputs = _input_index(admission.expected_inputs)
     inputs = _input_index(shadow.inputs)
     missing_inputs = sorted(expected_inputs.keys() - inputs.keys())
@@ -518,11 +615,9 @@ def compare(
         "ingress_gaps": sorted(set(scope.gaps)),
         "stores": stores,
         "legacy_gaps": legacy.gaps if legacy else ["archive missing"],
-        "shadow_gaps": gaps,
+        "shadow_gaps": sorted(set(gaps)),
         "shadow_eligible": (
-            admission.externally_enumerated
-            and bool(scope.runs or admission.expected_inputs)
-            and not (
+            not (
                 missing
                 or unregistered
                 or unenumerated
@@ -538,6 +633,7 @@ def compare(
         ),
         "shadow": {
             **asdict(shadow),
+            "child_runs": sorted(shadow.child_runs),
             "missing_links": sorted(shadow.missing_links),
             "utility_actions": sorted(shadow.utility_actions),
         },
@@ -633,6 +729,13 @@ def select(
             )
             and not scope.cancelled_runs.intersection(_identities(item.runs))
             and scope.runs <= finished
+            and (
+                admission.expected_provider_requests is None
+                or item.provider_requests is not None
+                and item.provider_requests[: len(admission.expected_provider_requests)]
+                == admission.expected_provider_requests
+            )
+            and _covers_witness_prefix(item, admission.witness)
         )
 
     compatible = [
@@ -658,10 +761,44 @@ def select(
             exact = (
                 admission.expected_through is not None
                 and item.through == admission.expected_through
-                and _identities(item.runs) == scope.runs
+                and _identities(
+                    item.runs.keys() - set(item.facts.child_runs if item.facts else ())
+                )
+                == scope.runs
                 and _input_index(item.inputs) == expected_inputs
-                and (not scope.runs or admission.externally_enumerated)
+                and admission.externally_enumerated
+                and admission.external_run_ids is not None
                 and (not admission.expected_inputs or ingress_receipts is not None)
+                and admission.witness is not None
+                and (
+                    admission.expected_provider_requests is None
+                    or item.provider_requests == admission.expected_provider_requests
+                )
+                and item.facts == admission.witness
+                and not item.proof_gaps
             )
             return item, "verified" if exact else "recoverable_prefix"
     return None, "conflicting_or_incomparable_evidence"
+
+
+def _covers_witness_prefix(candidate: Candidate, witness: WitnessFacts | None) -> bool:
+    if witness is None or candidate.source == "legacy":
+        return True
+    facts = candidate.facts
+    if facts is None or candidate.proof_gaps:
+        return False
+    return (
+        all(
+            list_ == facts.native_events.get(scope, [])[: len(list_)]
+            for scope, list_ in witness.native_events.items()
+        )
+        and all(
+            list_ == facts.provider_attempts.get(scope, [])[: len(list_)]
+            for scope, list_ in witness.provider_attempts.items()
+        )
+        and all(
+            list_ == facts.operation_order.get(scope, [])[: len(list_)]
+            for scope, list_ in witness.operation_order.items()
+        )
+        and set(witness.child_runs) <= set(facts.child_runs)
+    )

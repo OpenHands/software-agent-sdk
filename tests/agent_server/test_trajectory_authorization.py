@@ -3,6 +3,8 @@ import sys
 from uuid import UUID, uuid4
 
 import pytest
+from litellm import ModelResponse
+from pydantic import SecretStr
 
 from openhands.agent_server.persistence.trajectory import main
 from openhands.agent_server.persistence.trajectory_archive import (
@@ -16,13 +18,14 @@ from openhands.agent_server.persistence.trajectory_validation import (
     INGRESS_RECEIPTS,
     Admission,
     CandidateSource,
+    WitnessFacts,
     compare_verified_archive,
     read_witness,
     select,
     verify_candidate,
 )
 from openhands.sdk.event import MessageEvent
-from openhands.sdk.llm import Message, TextContent
+from openhands.sdk.llm import LLM, Message, TextContent
 from openhands.sdk.observability.trajectory_capture import (
     ShadowCapture,
     capture_run,
@@ -42,11 +45,10 @@ def enrolled_archive(tmp_path):
     expected_inputs = {}
     for kind, ingress_id in (("launch", conversation), ("input", uuid4())):
         message = Message(role="user", content=[TextContent(text=kind)])
+        event = MessageEvent(id=str(ingress_id), source="user", llm_message=message)
         with use_ingress(ingress_id.hex):
-            capture.append_event(
-                MessageEvent(id=str(ingress_id), source="user", llm_message=message),
-                action_id=None,
-            )
+            capture.witness_event(event)
+            capture.append_event(event, action_id=None)
         checksum = digest(encode(message.model_dump(include={"role", "content"})))
         expected_inputs[str(ingress_id)] = checksum
         marker = {"conversation_id": conversation.hex, "ingress_ref": str(ingress_id)}
@@ -163,7 +165,7 @@ def test_comparison_binds_accepted_ingress_and_decoded_archive(
     comparison = json.loads(capsys.readouterr().out)
     assert comparison["shadow_eligible"], comparison
     assert comparison["delivery_authorization"] == {
-        "schema_version": 1,
+        "schema_version": 2,
         "conversation_id": admission.conversation_id,
         "seal_ref": ref.model_dump(),
         "through": 4,
@@ -173,6 +175,137 @@ def test_comparison_binds_accepted_ingress_and_decoded_archive(
             b"".join(encode(json.loads(line)) + b"\n" for line in decoded)
         ),
     }
+
+
+def _rewrite_archive(tmp_path, items, conversation_id):
+    replacement = Journal(tmp_path / "replacement", conversation_id)
+    for item in items:
+        record = item.record
+        data = {
+            key: value for key, value in record.data.items() if key != "payload_refs"
+        }
+        replacement.append(
+            record.kind, data, run_id=record.run_id, payloads=item.payloads
+        )
+    store = DirectoryStore(tmp_path / "mutated")
+    return store, seal_journal(replacement, store)
+
+
+def test_comparison_rejects_reordered_native_events(tmp_path, enrolled_archive):
+    store, ref, admission, receipts, _, _ = enrolled_archive
+    first, second, *rest = read_segments(store, read_seal(store, ref))
+    store, ref = _rewrite_archive(
+        tmp_path, [second, first, *rest], admission.conversation_id
+    )
+    report = compare_verified_archive(
+        store,
+        ref,
+        admission.model_dump_json().encode(),
+        ingress_receipt_bytes=encode(receipts),
+    )
+    assert not any(report["stores"]["shadow"].values())
+    assert report["shadow_gaps"] == ["native_event_inventory_mismatch"]
+    assert report["delivery_authorization"] is None
+
+
+@pytest.mark.parametrize("mutation", ["remove_capture", "reorder_requests"])
+def test_comparison_rejects_missing_or_reordered_provider_requests(
+    tmp_path,
+    monkeypatch,
+    mutation,
+):
+    journal = Journal(tmp_path / "spool", "conversation")
+    witness = Journal(tmp_path / "witness", "conversation")
+    capture = ShadowCapture(journal, witness, origin="evaluation")
+    ticket = capture.admit()
+    assert ticket is not None
+    inputs = []
+
+    def provider(**kwargs):
+        inputs.append(kwargs["messages"][-1]["content"])
+        return ModelResponse(
+            id=f"provider-{len(inputs)}",
+            model="gpt-4o",
+            choices=[{"index": 0, "message": {"role": "assistant", "content": "ok"}}],
+        )
+
+    monkeypatch.setattr("openhands.sdk.llm.llm.litellm_completion", provider)
+    llm = LLM(model="gpt-4o", api_key=SecretStr("example"))
+    with use_admission(ticket), capture_run(capture, lambda: None, lambda: "finished"):
+        llm.completion(
+            messages=[Message(role="system", content=[TextContent(text="first")])]
+        )
+        if mutation == "remove_capture":
+            monkeypatch.setattr(
+                "openhands.sdk.llm.llm.transport_request", lambda *_a, **_kw: None
+            )
+        llm.completion(
+            messages=[Message(role="system", content=[TextContent(text="second")])]
+        )
+
+    assert len(inputs) == 2
+    admission = read_witness(witness, "evaluation", {ticket.run_id})
+    store = DirectoryStore(tmp_path / "archive")
+    ref = seal_journal(journal, store)
+    seal = read_seal(store, ref)
+    inventory = (
+        admission.model_copy(update={"expected_through": seal.through})
+        .model_dump_json()
+        .encode()
+    )
+    if mutation == "reorder_requests":
+        positive = compare_verified_archive(store, ref, inventory)
+        assert positive["shadow_eligible"], positive
+        start, *model, end = read_segments(store, seal)
+        midpoint = next(
+            i for i, item in enumerate(model, 1) if item.record.kind == "request_end"
+        )
+        store, ref = _rewrite_archive(
+            tmp_path, [start, *model[midpoint:], *model[:midpoint], end], "conversation"
+        )
+    report = compare_verified_archive(store, ref, inventory)
+    assert not any(report["stores"]["shadow"].values())
+    assert report["shadow_gaps"] == ["provider_attempt_inventory_mismatch"]
+    assert report["delivery_authorization"] is None
+
+
+@pytest.mark.parametrize("malformed", [False, True])
+def test_compare_cli_fails_closed(
+    tmp_path, monkeypatch, capsys, enrolled_archive, malformed
+):
+    store, ref, admission, receipts, _, _ = enrolled_archive
+    ref_file, inventory_file, receipt_file = [
+        tmp_path / name for name in ("seal", "admission", "ingress")
+    ]
+    ref_file.write_text(ref.model_dump_json())
+    receipt_file.write_bytes(encode(receipts))
+    legacy_admission = admission.model_dump(exclude={"witness"}, mode="json")
+    inventory_file.write_bytes(b"not JSON" if malformed else encode(legacy_admission))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "trajectory",
+            "compare",
+            str(store.root),
+            str(ref_file),
+            str(inventory_file),
+            "--ingress-receipts",
+            str(receipt_file),
+        ],
+    )
+    with pytest.raises(SystemExit) as failure:
+        main()
+    output = capsys.readouterr()
+    if malformed:
+        assert failure.value.code == 2
+        assert "Invalid Admission input" in output.err
+        assert not output.out
+    else:
+        assert failure.value.code == 1
+        report = json.loads(output.out)
+        assert report["shadow_gaps"] == ["missing_capture_witness_v2"]
+        assert report["delivery_authorization"] is None
 
 
 @pytest.mark.parametrize(
@@ -379,7 +512,9 @@ def test_migration_requires_inputs_and_final_prefix(enrolled_archive):
         )
 
 
-@pytest.mark.parametrize("outcomes", ["matched", "crossed", "cancelled", "late"])
+@pytest.mark.parametrize(
+    "outcomes", ["matched", "crossed", "cancelled", "late", "bound_after_run"]
+)
 def test_coverage_separates_worker_completion_from_native_outcome(tmp_path, outcomes):
     journal = Journal(tmp_path / "spool", "conversation")
     store = DirectoryStore(tmp_path / "archive")
@@ -401,6 +536,7 @@ def test_coverage_separates_worker_completion_from_native_outcome(tmp_path, outc
             {"action_id": action_id, "execution_id": action_id},
             run_id="run",
         )
+    delayed = []
     for action_id, other in (("left", "right"), ("right", "left")):
         cancelled = action_id == "left" and outcomes in {"cancelled", "late"}
         event_id = f"{action_id}-result"
@@ -438,13 +574,17 @@ def test_coverage_separates_worker_completion_from_native_outcome(tmp_path, outc
                 event_id = f"{action_id}-late"
                 link = {**link, "status": "success", "event_id": event_id}
                 outcome = {**outcome, "id": event_id, "kind": "ObservationEvent"}
-            journal.append(
-                "tool_result",
-                {**link, "execution_id": other if outcomes == "crossed" else action_id},
-                run_id="run",
-                payloads=(outcome,),
-            )
+            result = {
+                **link,
+                "execution_id": other if outcomes == "crossed" else action_id,
+            }
+            if outcomes in {"late", "bound_after_run"} and action_id == "left":
+                delayed.append((result, outcome))
+            else:
+                journal.append("tool_result", result, run_id="run", payloads=(outcome,))
     journal.append("run_end", {"status": "finished"}, run_id="run")
+    for result, outcome in delayed:
+        journal.append("tool_result", result, run_id="run", payloads=(outcome,))
     ref = seal_journal(journal, store)
     observed = coverage(read_segments(store, read_seal(store, ref)))
     admission = Admission(
@@ -455,10 +595,16 @@ def test_coverage_separates_worker_completion_from_native_outcome(tmp_path, outc
         external_run_ids={"run"},
         expected_through=observed.through,
         evidence=observed.evidence,
+        witness=WitnessFacts(
+            version=2, native_events=observed.native_events, provider_attempts={}
+        ),
     )
     report = compare_verified_archive(store, ref, admission.model_dump_json().encode())
-    finished_execution = outcomes in {"matched", "late"}
-    assert report["shadow_eligible"] is finished_execution
+    finished_execution = outcomes in {"matched", "late", "bound_after_run"}
+    assert report["shadow_eligible"] is (outcomes in {"matched", "bound_after_run"})
+    assert ("unbound_worker_outcome:left-late" in report["shadow_gaps"]) is (
+        outcomes == "late"
+    )
     assert ("execution_owner:left" in report["shadow_gaps"]) is (outcomes == "crossed")
     assert observed.executions["left"] == (
         "success" if finished_execution else "unfinished"

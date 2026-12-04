@@ -12,6 +12,7 @@ from typing import Annotated, Any, Literal, Protocol
 from filelock import FileLock
 from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, PositiveInt
 
+from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.observability.trajectory_journal import (
     SCHEMA_VERSION,
     Journal,
@@ -337,8 +338,16 @@ class Coverage:
     evidence: dict[str, str] = field(default_factory=dict)
     utility_actions: set[str] = field(default_factory=set)
     executions: dict[str, str] = field(default_factory=dict)
+    operations: dict[str, str] = field(default_factory=dict)
+    native_events: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
+    provider_attempts: dict[str, list[tuple[str, str, str | None]]] = field(
+        default_factory=dict
+    )
+    operation_order: dict[str, list[str]] = field(default_factory=dict)
+    child_runs: set[str] = field(default_factory=set)
     observed_gaps: list[str] = field(default_factory=list)
     provider_requests: list[str] | None = None
+    proof_gaps: list[str] = field(default_factory=list)
 
 
 _NATIVE_OUTCOMES = {"AgentErrorEvent", "ObservationEvent", "UserRejectObservation"}
@@ -362,8 +371,12 @@ class _ToolCoverage:
     report: Coverage
     owners: dict[str, tuple[str, str | None]] = field(default_factory=dict)
     native: dict[str, tuple[str | None, str, str | None]] = field(default_factory=dict)
+    native_values: dict[str, str] = field(default_factory=dict)
     outcomes: dict[str, tuple[str, str, str | None]] = field(default_factory=dict)
     results: dict[str, tuple[str, str, str | None]] = field(default_factory=dict)
+    outcome_actions: set[tuple[str, str | None]] = field(default_factory=set)
+    result_actions: set[tuple[str, str | None]] = field(default_factory=set)
+    post_run_results: dict[str, str] = field(default_factory=dict)
     interrupted: set[tuple[str | None, str]] = field(default_factory=set)
 
     def event(
@@ -378,6 +391,7 @@ class _ToolCoverage:
         if event.get("action_id", action_id) != action_id:
             self.report.observed_gaps.append(f"native_outcome_action:{event_id}")
         self.native[event_id] = (action_id, _outcome_status(event), run_id)
+        self.native_values[event_id] = _worker_digest(event)
 
     def start(self, action_id: str, execution_id: str, run_id: str | None) -> None:
         if execution_id in self.owners:
@@ -387,14 +401,21 @@ class _ToolCoverage:
         self.report.executions[execution_id] = "unfinished"
 
     def result(
-        self, data: dict[str, Any], run_id: str | None, payload: dict[str, Any]
+        self,
+        record: Record,
+        payload: dict[str, Any],
     ) -> None:
+        data, run_id = record.data, record.run_id
         action_id, event_id, status = (
             data["action_id"],
             data["event_id"],
             data["status"],
         )
         execution_id = data["execution_id"]
+        late = record.kind == "tool_late_result"
+        finish = self.report.runs.get(run_id) if run_id is not None else None
+        if late:
+            self.report.observed_gaps.append(f"late_worker_outcome:{event_id}")
         if (
             payload.get("id") != event_id
             or payload.get("action_id", action_id) != action_id
@@ -411,10 +432,21 @@ class _ToolCoverage:
             if self.owners[execution_id] != (action_id, run_id):
                 self.report.observed_gaps.append(f"execution_owner:{execution_id}")
                 return
+            if self.report.executions[execution_id] != "unfinished":
+                self.report.observed_gaps.append(
+                    f"duplicate_execution_result:{execution_id}"
+                )
+                return
             self.report.executions[execution_id] = status
-        if event_id in self.results:
+        if late:
+            return
+        if event_id in self.results or (action_id, run_id) in self.result_actions:
             self.report.observed_gaps.append(f"duplicate_worker_outcome:{event_id}")
+            return
+        self.result_actions.add((action_id, run_id))
         self.results[event_id] = (action_id, status, run_id)
+        if finish is not None and finish != "unfinished":
+            self.post_run_results[event_id] = _worker_digest(payload)
 
     def outcome(
         self, action_id: str, event_id: str, status: str, run_id: str | None
@@ -422,6 +454,7 @@ class _ToolCoverage:
         native = self.native.get(event_id)
         if (
             event_id in self.outcomes
+            or (action_id, run_id) in self.outcome_actions
             or native is None
             or native[0] != action_id
             or native[2] != run_id
@@ -431,6 +464,7 @@ class _ToolCoverage:
             self.report.observed_gaps.append(f"canonical_outcome:{event_id}")
             return
         self.outcomes[event_id] = (action_id, status, run_id)
+        self.outcome_actions.add((action_id, run_id))
 
     def finish(self) -> None:
         for event_id, (action_id, status, run_id) in self.results.items():
@@ -442,9 +476,17 @@ class _ToolCoverage:
                     (native[0] is not None and native[0] != action_id)
                     or not _matches_status(status, native[1])
                 )
-            ) or (canonical is not None and canonical[:2] != (action_id, status)):
+            ) or (canonical is not None and canonical != (action_id, status, run_id)):
                 self.report.observed_gaps.append(f"crossed_outcome:{event_id}")
                 continue
+            if canonical is None:
+                self.report.observed_gaps.append(f"unbound_worker_outcome:{event_id}")
+            elif event_id in self.post_run_results and (
+                self.post_run_results[event_id] != self.native_values[event_id]
+                or status == "cancelled"
+                or (run_id, action_id) in self.interrupted
+            ):
+                self.report.observed_gaps.append(f"late_worker_outcome:{event_id}")
             if canonical is None and (
                 status == "cancelled" or (run_id, action_id) not in self.interrupted
             ):
@@ -462,20 +504,368 @@ class _ToolCoverage:
                     self.report.actions.setdefault(action_id, []).append(status)
 
 
+def _worker_digest(event: dict[str, Any]) -> str:
+    return digest(
+        encode({key: value for key, value in event.items() if key != "parent_id"})
+    )
+
+
+_MODEL_STATUSES = {"completed", "failed", "aborted"}
+_RUN_OUTCOMES = {status.value for status in ConversationExecutionStatus} | {"cancelled"}
+_OPERATION_KINDS = {
+    "operation_start",
+    "operation_end",
+    "child_operation",
+    "child_operation_end",
+}
+
+
+@dataclass
+class _ModelCoverage:
+    report: Coverage
+    requests: dict[str, tuple[str | None, str | None]] = field(default_factory=dict)
+    attempts: dict[str, tuple[str, str]] = field(default_factory=dict)
+    last_attempt: dict[str, str] = field(default_factory=dict)
+    attempt_counts: dict[str, int] = field(default_factory=dict)
+    deliveries: dict[str, tuple[str, str | None]] = field(default_factory=dict)
+    fragments: dict[str, int] = field(default_factory=dict)
+    response_ids: dict[str, str] = field(default_factory=dict)
+    model_events: dict[str, tuple[str, str | None]] = field(default_factory=dict)
+    native_model_events: dict[str, tuple[str, str | None]] = field(default_factory=dict)
+    operation_starts: dict[str, tuple[str | None, dict[str, Any]]] = field(
+        default_factory=dict
+    )
+    operation_requests: set[str] = field(default_factory=set)
+    condensation_events: set[str] = field(default_factory=set)
+    condensation_results: set[str] = field(default_factory=set)
+
+    def attempt_start(self, record: Record) -> None:
+        data, run_id = record.data, record.run_id
+        attempt_id, request_id = data["attempt_id"], data["request_id"]
+        child = data.get("child_conversation_id", "")
+        self.report.provider_attempts.setdefault(child, []).append(
+            (attempt_id, request_id, run_id)
+        )
+        operation_id = data.get("operation_id")
+        owner = run_id, operation_id
+        previous = self.last_attempt.get(request_id)
+        number = self.attempt_counts.get(request_id, 0) + 1
+        if (
+            attempt_id in self.attempts
+            or self.requests.get(request_id, owner) != owner
+            or self.report.requests.get(request_id, "unfinished") != "unfinished"
+            or data.get("attempt", 1) != number
+            or (previous and self.report.attempts[previous] != "failed")
+        ):
+            self.report.observed_gaps.append(f"invalid_attempt_start:{attempt_id}")
+            return
+        if operation_id is not None:
+            if self.report.operations.get(operation_id) != "unfinished":
+                self.report.missing_links.add(f"operation:{operation_id}")
+            elif self.operation_starts[operation_id][0] != run_id:
+                self.report.observed_gaps.append(f"operation_run:{operation_id}")
+            self.operation_requests.add(operation_id)
+        if data.get("unsupported_options"):
+            self.report.observed_gaps.append(f"unsupported_options:{attempt_id}")
+        self.attempts[attempt_id] = (request_id, data["adapter"])
+        self.last_attempt[request_id] = attempt_id
+        self.attempt_counts[request_id] = number
+        self.requests[request_id] = owner
+        self.report.requests[request_id] = "unfinished"
+        self.report.attempts[attempt_id] = "unfinished"
+
+    def attempt_record(self, record: Record, payloads: tuple[Any, ...]) -> None:
+        data, run_id = record.data, record.run_id
+        attempt_id = data["attempt_id"]
+        if attempt_id not in self.attempts:
+            self.report.missing_links.add(f"attempt:{attempt_id}")
+            return
+        request_id, adapter = self.attempts[attempt_id]
+        if (
+            self.requests[request_id][0] != run_id
+            or self.report.attempts[attempt_id] != "unfinished"
+        ):
+            self.report.observed_gaps.append(f"attempt_record_order:{attempt_id}")
+            return
+        match record.kind:
+            case "attempt_response":
+                self.report.model_responses[attempt_id] = data["readable_reasoning"]
+                (response,) = payloads
+                if not isinstance(response, dict):
+                    raise ArchiveGap(f"Invalid provider response for {attempt_id}")
+                if isinstance(response_id := response.get("id"), str):
+                    self.response_ids[attempt_id] = response_id
+            case "attempt_transport":
+                mode, boundary = data["delivery_mode"], data["boundary"]
+                if (
+                    adapter == "responses"
+                    and (
+                        boundary != "litellm_return"
+                        or mode not in {"streaming", "non_streaming"}
+                    )
+                ) or (
+                    adapter == "critic"
+                    and (boundary != "http_response" or mode != "non_streaming")
+                ):
+                    self.report.observed_gaps.append(
+                        f"invalid_delivery_mode:{attempt_id}"
+                    )
+                self.deliveries[attempt_id] = (mode, data.get("wire_mode"))
+            case "stream_fragment":
+                index = self.fragments.get(attempt_id, 0)
+                if data["index"] != index:
+                    self.report.observed_gaps.append(
+                        f"stream_fragment_order:{attempt_id}"
+                    )
+                self.fragments[attempt_id] = index + 1
+            case "stream_limit":
+                self.report.observed_gaps.append(f"truncated_stream:{attempt_id}")
+            case "attempt_end":
+                self.finish_attempt(data, attempt_id, adapter)
+
+    def finish_attempt(
+        self, data: dict[str, Any], attempt_id: str, adapter: str
+    ) -> None:
+        status = data["status"]
+        received = attempt_id in self.report.model_responses
+        if status not in _MODEL_STATUSES:
+            self.report.observed_gaps.append(f"invalid_attempt_status:{attempt_id}")
+        if status == "completed" and not received:
+            self.report.missing_links.add(f"response:{attempt_id}")
+        mode, wire_mode = self.deliveries.get(attempt_id, (None, None))
+        fragments = self.fragments.get(attempt_id, 0)
+        if adapter == "responses" and (
+            (mode is None and (status == "completed" or received or fragments))
+            or (mode is not None and wire_mode not in {"streaming", "non_streaming"})
+            or (mode == "non_streaming" and fragments)
+            or (mode == "streaming" and status == "completed" and not fragments)
+        ):
+            self.report.proof_gaps.append(f"unverified_delivery_mode:{attempt_id}")
+        if adapter == "critic" and status == "completed" and mode != "non_streaming":
+            self.report.proof_gaps.append(f"unverified_delivery_mode:{attempt_id}")
+        self.report.attempts[attempt_id] = status
+
+    def request_end(self, record: Record) -> None:
+        data = record.data
+        request_id, status = data["request_id"], data["status"]
+        last_attempt = self.last_attempt.get(request_id)
+        last_status = (
+            self.report.attempts[last_attempt] if last_attempt else "unfinished"
+        )
+        if (
+            self.requests.get(request_id) != (record.run_id, data.get("operation_id"))
+            or self.report.requests.get(request_id) != "unfinished"
+            or status not in _MODEL_STATUSES
+            or last_status == "unfinished"
+            or (
+                status == "completed"
+                and (
+                    data.get("selected_attempt") != last_attempt
+                    or last_status != status
+                )
+            )
+            or (status != "completed" and data.get("selected_attempt") is not None)
+        ):
+            self.report.observed_gaps.append(f"invalid_request_end:{request_id}")
+            return
+        self.report.requests[request_id] = status
+
+    def operation(self, record: Record) -> None:
+        data, run_id = record.data, record.run_id
+        operation_id = data["operation_id"]
+        if record.kind == "operation_start":
+            parent_id = data.get("parent_operation_id")
+            if (
+                operation_id in self.operation_starts
+                or type(data["expected_provider"]) is not bool
+                or (
+                    parent_id is not None
+                    and self.report.operations.get(parent_id) != "unfinished"
+                )
+            ):
+                self.report.observed_gaps.append(
+                    f"invalid_operation_start:{operation_id}"
+                )
+            self.operation_starts[operation_id] = (run_id, data)
+            self.report.operations[operation_id] = "unfinished"
+            return
+        start = self.operation_starts.get(operation_id)
+        status = data["status"]
+        if (
+            start is None
+            or start[0] != run_id
+            or self.report.operations[operation_id] != "unfinished"
+            or status not in _MODEL_STATUSES
+        ):
+            self.report.observed_gaps.append(f"invalid_operation_end:{operation_id}")
+            return
+        if (
+            start[1]["expected_provider"]
+            and operation_id not in self.operation_requests
+        ):
+            self.report.missing_links.add(f"operation_provider_attempt:{operation_id}")
+        if start[1]["operation"] == "condensation_summary" and status == "completed":
+            result_event = data.get("result_event_id")
+            if (
+                not isinstance(result_event, str)
+                or result_event in self.condensation_results
+            ):
+                self.report.observed_gaps.append(
+                    f"invalid_condensation_result:{operation_id}"
+                )
+            else:
+                self.condensation_results.add(result_event)
+        self.report.operations[operation_id] = status
+
+    def finish(self) -> None:
+        self.report.proof_gaps.extend(
+            f"condensation_operation:{event_id}"
+            for event_id in self.condensation_events - self.condensation_results
+        )
+        self.report.missing_links.update(
+            f"condensation_event:{event_id}"
+            for event_id in self.condensation_results - self.condensation_events
+        )
+        for event_id in self.native_model_events.keys() | self.model_events.keys():
+            if self.native_model_events.get(event_id) != self.model_events.get(
+                event_id
+            ):
+                self.report.proof_gaps.append(f"model_event_inventory:{event_id}")
+
+
+@dataclass
+class _ChildCoverage:
+    report: Coverage
+    tools: _ToolCoverage
+    models: _ModelCoverage
+    operations: dict[str, tuple[str, str | None, str | None, str | None]] = field(
+        default_factory=dict
+    )
+    closed: set[str] = field(default_factory=set)
+    run_owners: dict[str, str] = field(default_factory=dict)
+    ran: set[str] = field(default_factory=set)
+    task_results: set[tuple[str, str, str, str | None]] = field(default_factory=set)
+
+    def observe(self, record: Record) -> None:
+        data, run_id = record.data, record.run_id
+        child, scope = data.get("child_conversation_id"), data.get("child_operation_id")
+        if child is not None or scope is not None:
+            if not isinstance(child, str) or not isinstance(scope, str):
+                self.report.observed_gaps.append(
+                    f"invalid_child_scope:{record.sequence}"
+                )
+                return
+            owner = self.operations.get(scope)
+            if owner is None or child != owner[0] or scope in self.closed:
+                self.report.observed_gaps.append(
+                    f"invalid_child_scope:{record.sequence}"
+                )
+                return
+            if run_id is not None:
+                if record.kind == "run_start":
+                    self.run_owners[run_id] = scope
+                if self.run_owners.get(run_id) != scope:
+                    self.report.observed_gaps.append(f"child_run_owner:{run_id}")
+                if record.kind == "run_end":
+                    self.ran.add(scope)
+        elif run_id is not None and run_id in self.run_owners:
+            self.report.observed_gaps.append(f"unscoped_child_run:{run_id}")
+
+        if record.kind == "child_operation":
+            self.start(data, run_id)
+        elif record.kind == "child_operation_end":
+            if not isinstance(scope, str) or data["status"] not in {
+                "completed",
+                "cancelled",
+                "error",
+            }:
+                self.report.observed_gaps.append(f"invalid_child_end:{record.sequence}")
+                return
+            self.closed.add(scope)
+            if scope not in self.ran:
+                self.report.missing_links.add(f"child_run:{scope}")
+
+    def start(self, data: dict[str, Any], run_id: str | None) -> None:
+        operation = data["operation_id"]
+        action, execution, task = (
+            data.get(key) for key in ("action_id", "execution_id", "task_id")
+        )
+        if action is None and execution is None and task is None:
+            parent = self.models.operation_starts.get(operation)
+            owned = (
+                parent is not None
+                and parent[0] == run_id
+                and parent[1]["operation"] == "agent_hook"
+                and self.report.operations[operation] == "unfinished"
+            )
+        else:
+            owned = (
+                bool(task and action)
+                and isinstance(execution, str)
+                and self.tools.owners.get(execution) == (action, run_id)
+            )
+        if operation in self.operations or not owned:
+            self.report.observed_gaps.append(f"invalid_child_operation:{operation}")
+        self.operations[operation] = data["child_id"], task, action, run_id
+
+    def event(self, record: Record, event: dict[str, Any]) -> None:
+        if event["kind"] != "ObservationEvent":
+            return
+        observation = event["observation"]
+        if observation.get("kind") != "TaskObservation":
+            return
+        task = observation["task_id"]
+        if task == "unknown":
+            return
+        child, action = (
+            observation.get("child_conversation_id"),
+            record.data["action_id"],
+        )
+        if not child or action is None:
+            self.report.proof_gaps.append(f"missing_child_identity:{event['id']}")
+            return
+        self.task_results.add((child, task, action, record.run_id))
+
+    def finish(self) -> None:
+        expected = set(self.operations.values())
+        self.report.missing_links.update(
+            f"child_operation:{action}:{child}"
+            for child, _, action, _ in self.task_results - expected
+        )
+        self.report.missing_links.update(
+            f"child_operation_end:{operation}"
+            for operation in self.operations.keys() - self.closed
+        )
+
+
 def coverage(
     records: Iterator[DecodedRecord], *, collect_provider_requests: bool = False
 ) -> Coverage:
     result = Coverage(provider_requests=[] if collect_provider_requests else None)
     tools = _ToolCoverage(result)
+    models = _ModelCoverage(result)
+    children = _ChildCoverage(result, tools, models)
     for item in records:
         record, data = item.record, item.record.data
         result.through = record.sequence
+        children.observe(record)
+        if (
+            record.run_id is not None
+            and record.kind not in {"run_start", "tool_result", "tool_late_result"}
+            and result.runs.get(record.run_id) != "unfinished"
+        ):
+            result.observed_gaps.append(f"record_outside_run:{record.sequence}")
         evidence = boundary_evidence(record.kind, record.run_id, data, item.payloads)
         if evidence is not None:
             key, checksum = evidence
             if key in result.evidence and result.evidence[key] != checksum:
                 raise ArchiveGap(f"Conflicting evidence for {key}")
+            if key in result.evidence:
+                result.observed_gaps.append(f"duplicate_evidence:{key}")
             result.evidence[key] = checksum
+            if record.kind in _OPERATION_KINDS:
+                child = data.get("child_conversation_id", "")
+                result.operation_order.setdefault(child, []).append(key)
         match record.kind:
             case "capture_gap":
                 result.observed_gaps.append(f"{data['kind']}:{data['error_type']}")
@@ -484,6 +874,14 @@ def coverage(
                     raise ArchiveGap("Run record is missing a run ID")
                 if record.kind == "run_end" and record.run_id not in result.runs:
                     result.missing_links.add(f"run_start:{record.run_id}")
+                if record.kind == "run_start" and (
+                    record.run_id in result.runs or "status" in data
+                ):
+                    result.observed_gaps.append(f"invalid_run_start:{record.run_id}")
+                if record.kind == "run_end" and data.get("status") not in _RUN_OUTCOMES:
+                    result.observed_gaps.append(f"invalid_run_end:{record.run_id}")
+                if data.get("child_conversation_id"):
+                    result.child_runs.add(record.run_id)
                 result.runs[record.run_id] = data.get("status", "unfinished")
             case "attempt_start":
                 if result.provider_requests is not None:
@@ -501,27 +899,20 @@ def coverage(
                             )
                         )
                     )
-                if data.get("unsupported_options"):
-                    result.observed_gaps.append(
-                        f"unsupported_options:{data['attempt_id']}"
-                    )
-                result.requests.setdefault(data["request_id"], "unfinished")
-                result.attempts[data["attempt_id"]] = "unfinished"
-            case "attempt_end":
-                if data["attempt_id"] not in result.attempts:
-                    result.missing_links.add(f"attempt:{data['attempt_id']}")
-                if (
-                    data["status"] == "completed"
-                    and data["attempt_id"] not in result.model_responses
-                ):
-                    result.missing_links.add(f"response:{data['attempt_id']}")
-                result.attempts[data["attempt_id"]] = data["status"]
-            case "attempt_response":
-                if data["attempt_id"] not in result.attempts:
-                    result.missing_links.add(f"attempt:{data['attempt_id']}")
-                result.model_responses[data["attempt_id"]] = data["readable_reasoning"]
+                models.attempt_start(record)
+            case (
+                "attempt_end"
+                | "attempt_response"
+                | "attempt_transport"
+                | "attempt_usage"
+                | "stream_fragment"
+                | "stream_limit"
+            ):
+                models.attempt_record(record, item.payloads)
             case "request_end":
-                result.requests[data["request_id"]] = data["status"]
+                models.request_end(record)
+            case "operation_start" | "operation_end":
+                models.operation(record)
             case "event":
                 event_id, kind = data["event_id"], data["event_kind"]
                 (event,) = item.payloads
@@ -533,6 +924,20 @@ def coverage(
                 if parent and parent != "__root__" and parent not in result.events:
                     result.missing_links.add(f"parent:{parent}")
                 result.events[event_id] = kind
+                child = data.get("child_conversation_id", "")
+                result.native_events.setdefault(child, []).append(
+                    (event_id, digest(encode(event)))
+                )
+                if kind == "Condensation" and event.get("llm_response_id"):
+                    models.condensation_events.add(event_id)
+                response_id = event.get("llm_response_id")
+                if (
+                    record.run_id is not None
+                    and kind in {"ActionEvent", "MessageEvent"}
+                    and response_id
+                ):
+                    models.native_model_events[event_id] = (response_id, record.run_id)
+                children.event(record, event)
                 if kind == "MessageEvent" and (ref := data.get("ingress_ref")):
                     message = event["llm_message"]
                     if event["source"] != "user" or message["role"] != "user":
@@ -555,7 +960,7 @@ def coverage(
                     if event.get("tool_name") in {"think", "finish"}:
                         result.utility_actions.add(event_id)
                 tools.event(event_id, event, action_id, record.run_id)
-            case "tool_start" | "tool_result" | "tool_outcome":
+            case "tool_start" | "tool_result" | "tool_outcome" | "tool_late_result":
                 action_id = data["action_id"]
                 if action_id not in result.actions:
                     result.missing_links.add(f"action:{action_id}")
@@ -566,16 +971,32 @@ def coverage(
                         action_id, data["event_id"], data["status"], record.run_id
                     )
                 else:
-                    tools.result(data, record.run_id, item.payloads[0])
+                    tools.result(record, item.payloads[0])
             case "tool_batch_interrupted":
+                result.observed_gaps.extend(
+                    f"interrupted_tool_execution:{action_id}"
+                    for action_id in data.get("uncertain_action_ids", [])
+                )
                 for action_id in data["pending_action_ids"]:
                     if action_id not in result.actions:
                         result.missing_links.add(f"action:{action_id}")
                     tools.interrupted.add((record.run_id, action_id))
             case "model_event":
-                if data["attempt_id"] not in result.model_responses:
-                    result.missing_links.add(f"response:{data['attempt_id']}")
+                attempt_id, event_id = data["attempt_id"], data["event_id"]
+                if attempt_id not in models.response_ids:
+                    result.missing_links.add(f"response:{attempt_id}")
+                else:
+                    models.model_events[event_id] = (
+                        models.response_ids[attempt_id],
+                        record.run_id,
+                    )
+            case "fork" | "child_operation" | "child_operation_end":
+                pass
+            case _:
+                result.observed_gaps.append(f"unknown_record:{record.kind}")
     tools.finish()
+    models.finish()
+    children.finish()
     return result
 
 
