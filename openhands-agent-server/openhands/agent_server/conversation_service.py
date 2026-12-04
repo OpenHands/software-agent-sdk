@@ -73,6 +73,7 @@ from openhands.agent_server.persistence import (
     ServerStores,
     run_store,
 )
+from openhands.agent_server.persistence.trajectory_ingress import has_pending
 from openhands.agent_server.project_service import ProjectService
 from openhands.agent_server.project_wake import project_sender_line
 from openhands.agent_server.pub_sub import Subscriber
@@ -2651,6 +2652,7 @@ class ConversationService:
             if (
                 shadow_checkpoint_path(directory, canonical_id).is_file()
                 or Journal.spool_path(Path(root), canonical_id).is_file()
+                or has_pending(directory)
             ):
                 saved.append(conversation_id)
         return saved
@@ -2725,17 +2727,14 @@ class ConversationService:
             event_services = self._event_services
             if event_services is None:
                 return
-            to_evict = [
-                conversation_id
-                for conversation_id, event_service in event_services.items()
-                if event_service.is_open()
-                and event_service.idle_seconds() >= ttl_seconds
-                and event_service.is_idle_evictable()
-            ]
-            for conversation_id in to_evict:
-                event_service = event_services.pop(conversation_id, None)
-                if event_service is None:
+            for conversation_id, event_service in list(event_services.items()):
+                if (
+                    not event_service.is_open()
+                    or event_service.idle_seconds() < ttl_seconds
+                    or not event_service.is_idle_evictable()
+                ):
                     continue
+                del event_services[conversation_id]
                 # Preserve runtime-only state so rehydration is faithful:
                 # sync the catalog to the current stored (switch_acp_model /
                 # secret updates replace it) and hand back credential bindings

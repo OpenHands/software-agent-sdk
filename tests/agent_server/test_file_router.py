@@ -435,8 +435,14 @@ def test_download_trajectory_omits_acp_credential_dir(client, monkeypatch, tmp_p
     (conversation_dir / "meta.json").write_text("{}")
     (conversation_dir / "acp_notes.json").write_text("{}")
     (acp_dir / "auth.json").write_text('{"refresh_token": "rt-secret-123"}')
-    checkpoint = f".trajectory-{conversation_id}.zip"
-    (conversation_dir / checkpoint).write_bytes(b"private trajectory checkpoint")
+    reference = uuid4().hex
+    checkpoints = {
+        f".trajectory-{conversation_id}.zip",
+        f".trajectory-ingress-{reference}-accepted.json",
+        f".trajectory-input-run-{reference}",
+    }
+    for checkpoint in checkpoints:
+        (conversation_dir / checkpoint).write_bytes(b"private trajectory checkpoint")
 
     _use_conversations_path(client, conversations_path)
 
@@ -450,7 +456,7 @@ def test_download_trajectory_omits_acp_credential_dir(client, monkeypatch, tmp_p
     assert f"{conversation_id.hex}/meta.json" in names
     assert f"{conversation_id.hex}/acp_notes.json" in names
     assert not any("/acp/" in n or n.endswith("/acp") for n in names)
-    assert f"{conversation_id.hex}/{checkpoint}" not in names
+    assert checkpoints.isdisjoint(Path(name).name for name in names)
     assert b"rt-secret-123" not in blob
 
 

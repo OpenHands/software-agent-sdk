@@ -3294,9 +3294,14 @@ class EventService:
             or upload_active
             or self._rerun_requested
             or self._acp_internal_rerun_requested
+            or self._trajectory_input_lock.locked()
             or (
                 self._trajectory_receipt_task is not None
                 and not self._trajectory_receipt_task.done()
+            )
+            or (
+                self._trajectory_ingress is not None
+                and self._trajectory_ingress.pending
             )
             or self.has_external_subscribers()
         ):

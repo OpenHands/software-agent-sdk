@@ -16,7 +16,7 @@ from openhands.agent_server.api import create_app
 from openhands.agent_server.config import Config
 from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.event_service import EventService
-from openhands.agent_server.persistence import trajectory_webhook
+from openhands.agent_server.persistence import trajectory_ingress, trajectory_webhook
 from openhands.agent_server.persistence.trajectory_archive import DirectoryStore
 from openhands.agent_server.persistence.trajectory_batches import (
     archive_through,
@@ -37,6 +37,7 @@ class Receiver:
     receipts: dict[str, list[dict]] = field(default_factory=dict)
     admissions: Counter = field(default_factory=Counter)
     admission_started: ThreadEvent = field(default_factory=ThreadEvent)
+    ingress_refused: ThreadEvent = field(default_factory=ThreadEvent)
     ingress_status: int | None = None
     stall_ingress: bool = False
     run_finished: ThreadEvent = field(default_factory=ThreadEvent)
@@ -48,6 +49,7 @@ class Receiver:
             while self.stall_ingress:
                 await asyncio.sleep(0.01)
             if self.ingress_status is not None:
+                self.ingress_refused.set()
                 return httpx.Response(self.ingress_status)
         if stream == "ingress":
             body = json.loads(request.content)
@@ -242,7 +244,9 @@ def test_invalid_forwarded_reference_returns_412_before_saving(pilot, route, tmp
 
 @pytest.mark.parametrize("status", [401, 503])
 @pytest.mark.parametrize("forwarded", [False, True])
-def test_rest_accepts_and_runs_during_receipt_outage(pilot, status, forwarded):
+def test_rest_accepts_and_runs_during_receipt_outage(
+    pilot, status, forwarded, monkeypatch
+):
     client, receiver, service = pilot
     reference = uuid4()
     key = "X-OpenHands-Trajectory-Ingress" if forwarded else "Idempotency-Key"
@@ -250,11 +254,13 @@ def test_rest_accepts_and_runs_during_receipt_outage(pilot, status, forwarded):
     route = f"/api/conversations/{service.stored.id}/events"
     message = user_message(reference, run=True)
     receiver.ingress_status = status
+    monkeypatch.setattr(trajectory_ingress, "_retry_delay", lambda *_: 0.01)
 
     response = client.post(route, json=message, headers=headers)
     assert response.status_code == 200
     assert response.headers["X-OpenHands-Trajectory-Event-ID"] == str(reference)
     assert receiver.run_finished.wait(5)
+    assert receiver.ingress_refused.wait(5)
     assert not receiver.receipts
     assert not receiver.admissions
     assert set(receipts_on_disk(service, reference)) == {

@@ -65,6 +65,10 @@ class IngressOutbox:
             elif entry.delivery == "conflict":
                 self._conflicts.add(receipt.reference)
 
+    @property
+    def pending(self) -> bool:
+        return bool(self._pending)
+
     def _store(self, entry: _Entry) -> None:
         receipt = entry.receipt
         path = self.directory / f"{_PREFIX}{receipt.reference}-{receipt.phase}.json"
