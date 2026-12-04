@@ -165,6 +165,12 @@ class AgentErrorEvent(ObservationBaseEvent):
         default=None,
         description="Validation locations and codes for detecting repeated failures.",
     )
+    cancelled: bool = Field(
+        default=False,
+        strict=True,
+        exclude_if=lambda value: not value,
+        description="Whether the SDK synthesized this result for a tool interruption.",
+    )
 
     @model_validator(mode="after")
     def classify(self) -> "AgentErrorEvent":
