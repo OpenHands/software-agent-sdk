@@ -15,6 +15,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from openhands.agent_server import event_service as event_service_module
 from openhands.agent_server.api import create_app
 from openhands.agent_server.config import Config
 from openhands.agent_server.conversation_service import ConversationService
@@ -33,6 +34,10 @@ from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.errors import Conflict, Unavailable
 from openhands.sdk.event.llm_convertible import MessageEvent
 from openhands.sdk.observability.trajectory_journal import Journal
+from tests.sdk.conversation.test_interrupt import _make_response
+
+
+_REAL_ARUN = LocalConversation._arun
 
 
 @dataclass
@@ -799,6 +804,120 @@ def test_queued_input_waits_for_followup_dispatch(pilot, monkeypatch):
             release_previous.set()
         assert response.result(timeout=5).status_code == 200
     wait_for(lambda: sum(receiver.admissions.values()) == 2)
+
+
+@pytest.mark.parametrize("outcome", ["interrupt", "next_step", "after_timeout"])
+def test_followup_requires_its_own_native_dispatch(pilot, monkeypatch, outcome):
+    client, receiver, service = pilot
+    route = f"/api/conversations/{service.stored.id}"
+    first_provider = ThreadEvent()
+    release_first = ThreadEvent()
+    followup_provider = ThreadEvent()
+    calls = []
+
+    async def resolve_metadata(self):
+        return None
+
+    async def provider(self, messages, **kwargs):
+        calls.append(
+            [
+                content.text
+                for message in messages
+                if message.role == "user"
+                for content in message.content
+            ]
+        )
+        if len(calls) == 1:
+            first_provider.set()
+            while not release_first.is_set():
+                await asyncio.sleep(0.01)
+        else:
+            followup_provider.set()
+        return _make_response()
+
+    monkeypatch.setattr(LLM, "aresolve_runtime_metadata", resolve_metadata)
+    monkeypatch.setattr(LLM, "agenerate", provider)
+    monkeypatch.setattr(LocalConversation, "_arun", _REAL_ARUN)
+    monkeypatch.setattr(
+        event_service_module,
+        "QUEUED_INPUT_DISPATCH_TIMEOUT_SECONDS",
+        0.05 if outcome == "after_timeout" else 4,
+    )
+
+    first, followup = uuid4(), uuid4()
+    b_message = user_message(followup, run=True)
+    b_message["content"][0]["text"] = "followup input"
+    b_headers = {"Idempotency-Key": str(followup)}
+
+    try:
+        assert (
+            client.post(
+                f"{route}/events",
+                json=user_message(first, run=True),
+                headers={"Idempotency-Key": str(first)},
+            ).status_code
+            == 200
+        )
+        assert first_provider.wait(5)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            request = executor.submit(
+                client.post, f"{route}/events", json=b_message, headers=b_headers
+            )
+            wait_for(lambda: "accepted" in receipts_on_disk(service, followup))
+            assert "completed" not in receipts_on_disk(service, followup)
+            assert calls == [["test input"]]
+            if outcome == "interrupt":
+                assert client.post(f"{route}/interrupt").status_code == 200
+                assert request.result(timeout=5).status_code == 503
+                service = client.portal.call(reload_events, client, service)
+                response = client.post(
+                    f"{route}/events", json=b_message, headers=b_headers
+                )
+                assert response.status_code == 503
+                assert not followup_provider.is_set()
+                assert "completed" not in receipts_on_disk(service, followup)
+                return
+            if outcome == "after_timeout":
+                assert request.result(timeout=5).status_code == 503
+                queued = uuid4()
+                queued_message = user_message(queued, run=False)
+                queued_message["content"][0]["text"] = "run false input"
+                response = client.post(
+                    f"{route}/events",
+                    json=queued_message,
+                    headers={"Idempotency-Key": str(queued)},
+                )
+                assert response.status_code == 200
+                assert calls == [["test input"]]
+                assert set(receipts_on_disk(service, queued)) == {
+                    "requested",
+                    "accepted",
+                }
+            release_first.set()
+            assert followup_provider.wait(5)
+            if outcome == "next_step":
+                assert request.result(timeout=5).status_code == 200
+
+        client.portal.call(service.wait_for_run_completion)
+        assert "followup input" in calls[1]
+        if outcome == "after_timeout":
+            assert "run false input" in calls[1]
+            wait_for(
+                lambda: (
+                    service._input_run_path(str(followup))
+                    .read_text()
+                    .startswith("seen:")
+                )
+            )
+            assert "completed" not in receipts_on_disk(service, followup)
+            service = client.portal.call(reload_events, client, service)
+            response = client.post(f"{route}/events", json=b_message, headers=b_headers)
+            assert response.status_code == 200
+        wait_for(lambda: len(receiver.receipts.get(followup.hex, [])) == 3)
+        assert len(calls) == 2
+        assert sum(receiver.admissions.values()) == 1
+    finally:
+        release_first.set()
 
 
 def test_explicit_interrupt_prevents_completed_receipt(pilot, monkeypatch):

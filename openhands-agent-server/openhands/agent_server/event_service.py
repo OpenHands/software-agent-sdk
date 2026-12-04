@@ -156,6 +156,7 @@ INITIAL_STATE_PUSH_TIMEOUT_SECONDS = 0.5
 # How long a conversation start waits for MCP servers; slower servers' tools
 # join the agent once they are ready.
 MCP_STARTUP_BUDGET_SECONDS = 1.0
+QUEUED_INPUT_DISPATCH_TIMEOUT_SECONDS = 1.0
 
 
 logger = get_logger(__name__)
@@ -306,10 +307,19 @@ class _RunDispatch:
     ticket: Run
     generation: int
     started: asyncio.Future[bool]
+    start_head: str | None = None
+    inputs: set[str] = field(default_factory=set)
+    changed: asyncio.Event = field(default_factory=asyncio.Event)
     ended: bool = False
 
-    def is_active(self) -> bool:
-        return not self.ended and self.started.done() and self.started.result()
+    def observe_input(self, event_id: str | None) -> None:
+        if event_id is not None:
+            self.inputs.add(event_id)
+            self.changed.set()
+
+    def finish(self) -> None:
+        self.ended = True
+        self.changed.set()
 
 
 @dataclass
@@ -351,6 +361,10 @@ class EventService:
     _trajectory_receipt_task: asyncio.Task | None = field(default=None, init=False)
     _trajectory_receipt_dirty: asyncio.Event = field(
         default_factory=asyncio.Event, init=False
+    )
+    _input_dispatch_watch: set[str] = field(default_factory=set, init=False)
+    _input_run_write_lock: threading.RLock = field(
+        default_factory=threading.RLock, init=False
     )
     _trajectory_input_lock: asyncio.Lock = field(
         default_factory=asyncio.Lock, init=False
@@ -1151,12 +1165,13 @@ class EventService:
         explicit_interrupt_generation: int,
         run_slot: RunSlot | None,
         *,
-        on_admitted: Callable[[Run], None] | None = None,
+        input_id: str | None = None,
+        on_admitted: Callable[[Run, bool], None] | None = None,
     ) -> bool | None:
         if self._explicit_interrupt_generation != explicit_interrupt_generation:
             return False
         run = (
-            partial(self._run, on_admitted=on_admitted)
+            partial(self._run, input_id=input_id, on_admitted=on_admitted)
             if on_admitted is not None
             else self.run
         )
@@ -1195,9 +1210,9 @@ class EventService:
                 if not active_acp_prompt_has_latest_message:
                     self._rerun_requested = True
                     self._acp_internal_rerun_requested = True
-                if on_admitted is not None:
+                if input_id is not None and on_admitted is not None:
                     return await self._await_trajectory_dispatch(
-                        explicit_interrupt_generation, on_admitted
+                        explicit_interrupt_generation, input_id, on_admitted
                     )
                 return True
             except ValueError:
@@ -1225,40 +1240,45 @@ class EventService:
             except ConversationAlreadyRunning:
                 if not active_acp_prompt_has_latest_message:
                     self._rerun_requested = True
-                if on_admitted is not None:
+                if input_id is not None and on_admitted is not None:
                     return await self._await_trajectory_dispatch(
-                        explicit_interrupt_generation, on_admitted
+                        explicit_interrupt_generation, input_id, on_admitted
                     )
                 return True
             except ValueError:
                 return False
 
     async def _await_trajectory_dispatch(
-        self, interrupt_generation: int, on_admitted: Callable[[Run], None]
+        self,
+        interrupt_generation: int,
+        event_id: str,
+        on_admitted: Callable[[Run, bool], None],
     ) -> bool:
-        current = self._run_dispatch
-        task = self._run_task
-        if task is None or current is None:
-            raise Unavailable("Trajectory input run disposition is unresolved")
-        if current.generation == interrupt_generation:
-            await asyncio.shield(current.started)
-            if current.is_active():
-                if self._explicit_interrupt_generation != interrupt_generation:
-                    return False
-                await self.run_state_op(on_admitted, current.ticket)
-                return True
-        await asyncio.shield(task)
+        try:
+            async with asyncio.timeout(QUEUED_INPUT_DISPATCH_TIMEOUT_SECONDS):
+                while self._explicit_interrupt_generation == interrupt_generation:
+                    current = self._run_dispatch
+                    if current is None:
+                        break
+                    if current.generation == interrupt_generation:
+                        if event_id in current.inputs:
+                            await self.run_state_op(on_admitted, current.ticket, True)
+                            return True
+                        if not current.ended:
+                            current.changed.clear()
+                            await current.changed.wait()
+                            continue
+                    task = self._run_task
+                    if task is None:
+                        break
+                    await asyncio.wait({task})
+                    if self._run_dispatch is current:
+                        break
+        except TimeoutError:
+            pass
         if self._explicit_interrupt_generation != interrupt_generation:
             return False
-        following = self._run_dispatch
-        if following is None or following is current:
-            raise Unavailable("Trajectory input run disposition is unresolved")
-        if following.generation != interrupt_generation or not await asyncio.shield(
-            following.started
-        ):
-            return False
-        await self.run_state_op(on_admitted, following.ticket)
-        return True
+        raise Unavailable("Trajectory input run disposition is unresolved")
 
     async def _receive_trajectory_input(
         self,
@@ -1305,6 +1325,8 @@ class EventService:
                         local=local_only,
                     )
                 )
+                if run:
+                    self._input_dispatch_watch.add(event_id)
                 if stop_goal and await self.get_event(event_id) is None:
                     await self.stop_goal_loop()
                 async with self._run_lock:
@@ -1347,12 +1369,28 @@ class EventService:
 
     def _save_input_run(self, event_id: str, status: str) -> None:
         try:
-            with self._write_guard():
+            with self._input_run_write_lock, self._write_guard():
                 atomic_write_text(self._input_run_path(event_id), status)
         except OSError as error:
             raise Unavailable(
                 "Trajectory input run disposition is unavailable"
             ) from error
+
+    def _record_native_input(self, run_id: str, event_id: str) -> None:
+        try:
+            if str(UUID(event_id)) != event_id:
+                return
+        except ValueError:
+            return
+        try:
+            with self._input_run_write_lock:
+                stored = self._input_run_path(event_id).read_text()
+                if stored in {"pending", f"attempt:{run_id}"}:
+                    self._save_input_run(event_id, f"seen:{run_id}")
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, Unavailable, ConversationOwnershipLostError):
+            logger.warning("Trajectory input observation could not be persisted")
 
     def _claim_input_run(
         self, receipt: IngressReceipt, event_id: str, newly_saved: bool
@@ -1386,9 +1424,16 @@ class EventService:
         capture: ShadowCapture,
         event_id: str,
         run_id: str,
+        seen: bool,
     ) -> bool:
         journal = capture.journal
-        end = journal.get_record(f"run_end:{run_id}") if journal is not None else None
+        if journal is None:
+            return False
+        if not seen:
+            start = journal.get_record(f"run_start:{run_id}")
+            if start is None or start.data.get("branch_head") != event_id:
+                return False
+        end = journal.get_record(f"run_end:{run_id}")
         if end is None or end.data.get("status") not in {
             ConversationExecutionStatus.FINISHED,
             ConversationExecutionStatus.STUCK,
@@ -1416,50 +1461,59 @@ class EventService:
         disposition: str,
     ) -> None:
         if disposition == "completed":
+            self._input_dispatch_watch.discard(event_id)
             return
         if disposition == "not_dispatched":
+            self._input_dispatch_watch.discard(event_id)
             raise Unavailable("Trajectory input run was not dispatched")
         outbox = self._trajectory_ingress
         assert outbox is not None
 
-        def admitted(run: Run) -> None:
-            self._save_input_run(event_id, f"attempt:{run.run_id}")
+        def admitted(run: Run, seen: bool) -> None:
+            phase = "seen" if seen else "attempt"
+            self._save_input_run(event_id, f"{phase}:{run.run_id}")
 
         try:
             if disposition == "claimed":
                 try:
                     dispatched = await self._run_message(
-                        interrupt_generation, run_slot, on_admitted=admitted
+                        interrupt_generation,
+                        run_slot,
+                        input_id=event_id,
+                        on_admitted=admitted,
                     )
                 except ConversationRunLimitExceeded:
+                    self._input_dispatch_watch.discard(event_id)
                     await self.run_state_op(
                         self._save_input_run, event_id, "capacity_refused"
                     )
                     raise
                 if dispatched is not True:
+                    self._input_dispatch_watch.discard(event_id)
                     await self.run_state_op(
                         self._save_input_run, event_id, "not_dispatched"
                     )
                     raise Unavailable("Trajectory input run was not dispatched")
             else:
-                run_id = disposition.removeprefix("attempt:")
+                phase, _, run_id = disposition.partition(":")
                 active = self._run_dispatch
                 matches_active = (
                     active is not None
-                    and active.ticket.run_id == run_id
+                    and event_id in active.inputs
                     and active.generation == interrupt_generation
                     and self._explicit_interrupt_generation == interrupt_generation
-                    and active.is_active()
+                    and (phase == "pending" or active.ticket.run_id == run_id)
                 )
-                if not disposition.startswith("attempt:") or (
-                    not matches_active
-                    and not await self.run_state_op(
-                        self._input_run_reached_outcome,
-                        conversation,
-                        capture,
-                        event_id,
-                        run_id,
-                    )
+                if matches_active:
+                    assert active is not None
+                    await self.run_state_op(admitted, active.ticket, True)
+                elif phase not in {"attempt", "seen"} or not await self.run_state_op(
+                    self._input_run_reached_outcome,
+                    conversation,
+                    capture,
+                    event_id,
+                    run_id,
+                    phase == "seen",
                 ):
                     raise Unavailable("Trajectory input run disposition is unresolved")
 
@@ -1473,6 +1527,7 @@ class EventService:
                     local=local_only,
                 )
             )
+            self._input_dispatch_watch.discard(event_id)
             # Older senders require this marker on replay.
             try:
                 await self.run_state_op(self._save_input_run, event_id, "resolved")
@@ -2295,7 +2350,8 @@ class EventService:
         run_slot: RunSlot | None = None,
         wait_for_capacity: bool = False,
         external_request: bool = False,
-        on_admitted: Callable[[Run], None] | None = None,
+        input_id: str | None = None,
+        on_admitted: Callable[[Run, bool], None] | None = None,
     ) -> bool:
         if not self._conversation or self._closing:
             raise ServiceInactive()
@@ -2451,7 +2507,7 @@ class EventService:
                         )
                     outbox.admit(capture.capture_id, ticket.run_id, capture.origin)
                 if on_admitted is not None and ticket is not None:
-                    on_admitted(ticket)
+                    on_admitted(ticket, False)
                 return ticket
 
             try:
@@ -2485,18 +2541,41 @@ class EventService:
             )
             self._run_dispatch = dispatch
 
-            def mark_dispatch(started: bool) -> None:
+            def mark_dispatch(started: bool, head: str | None = None) -> None:
                 if dispatch is not None and not dispatch.started.done():
+                    dispatch.start_head = head
+                    dispatch.observe_input(head)
                     dispatch.started.set_result(started)
 
-            ticket = (
-                replace(
+            def observe_input(event_id: str) -> None:
+                if dispatch is not None and event_id not in dispatch.inputs:
+                    dispatch.observe_input(event_id)
+                    loop.run_in_executor(
+                        self._state_executor,
+                        self._record_native_input,
+                        dispatch.ticket.run_id,
+                        event_id,
+                    )
+
+            scheduled_observations: set[str] = set()
+
+            def schedule_input_observation(event_id: str) -> None:
+                if (
+                    event_id in self._input_dispatch_watch
+                    and event_id not in scheduled_observations
+                ):
+                    scheduled_observations.add(event_id)
+                    loop.call_soon_threadsafe(observe_input, event_id)
+
+            ticket = admission
+            if admission is not None and dispatch is not None:
+                ticket = replace(
                     admission,
-                    on_start=lambda: loop.call_soon_threadsafe(mark_dispatch, True),
+                    on_start=lambda head: loop.call_soon_threadsafe(
+                        mark_dispatch, True, head
+                    ),
+                    on_input=schedule_input_observation,
                 )
-                if admission is not None and dispatch is not None
-                else admission
-            )
 
             def run_sync() -> None:
                 if dispatch is not None and (
@@ -2555,7 +2634,7 @@ class EventService:
                                 await conversation.arun()
                         finally:
                             if dispatch is not None:
-                                dispatch.ended = True
+                                dispatch.finish()
                             # CAVEAT: on interrupt(), the CancelledError that
                             # stops arun() stops the heartbeat here too, but
                             # Task/Delegate have no real interrupt() (default
@@ -2581,7 +2660,7 @@ class EventService:
                             await asyncio.shield(worker)
                         finally:
                             if dispatch is not None:
-                                dispatch.ended = True
+                                dispatch.finish()
                 except Exception as exc:
                     # Log the traceback as plain text, not via exc_info: the
                     # default Rich console handler takes seconds to render a
@@ -2606,7 +2685,7 @@ class EventService:
                     await self.run_state_op(self._mark_error_status_sync)
                 finally:
                     if dispatch is not None:
-                        dispatch.ended = True
+                        dispatch.finish()
                     # Backstop for exit paths that skip both branches above
                     # (e.g. an exception before dispatch). Only force it when
                     # no thread-pool worker is still actually running -- the
@@ -2698,8 +2777,14 @@ class EventService:
             self._run_task.add_done_callback(settle)
             if dispatch is not None:
                 self._run_task.add_done_callback(lambda _: mark_dispatch(False))
-        if on_admitted is not None and dispatch is not None:
-            return await asyncio.shield(dispatch.started)
+        if input_id is not None and on_admitted is not None and dispatch is not None:
+            if not await asyncio.shield(dispatch.started):
+                return False
+            if input_id == dispatch.start_head:
+                return True
+            return await self._await_trajectory_dispatch(
+                run_generation, input_id, on_admitted
+            )
         return True
 
     # ``timeout`` bounds only the wait for the run task, not the status read

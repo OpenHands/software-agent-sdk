@@ -106,14 +106,20 @@ class LLMConvertibleEvent(Event, ABC):
             return base_str
 
     @staticmethod
-    def events_to_messages(events: list["LLMConvertibleEvent"]) -> list[Message]:
+    def events_to_messages(
+        events: list["LLMConvertibleEvent"], *, user_event_ids: list[str] | None = None
+    ) -> list[Message]:
         """Convert event stream to LLM message stream, handling multi-action batches.
 
         This is a read-only projection over the event log: events are
         immutable once created and appended, so merges build new content
         lists rather than mutating the events' own messages.
         """
-        from openhands.sdk.event.llm_convertible import ActionEvent, AgentErrorEvent
+        from openhands.sdk.event.llm_convertible import (
+            ActionEvent,
+            AgentErrorEvent,
+            MessageEvent,
+        )
 
         messages = []
         i = 0
@@ -167,6 +173,13 @@ class LLMConvertibleEvent(Event, ABC):
             else:
                 # Regular event - direct conversion
                 msg = event.to_llm_message()
+                if (
+                    user_event_ids is not None
+                    and isinstance(event, MessageEvent)
+                    and event.source == "user"
+                    and msg.role == "user"
+                ):
+                    user_event_ids.append(event.id)
                 if messages and _can_merge_user_messages(messages[-1], msg):
                     messages[-1].content = list(messages[-1].content) + list(
                         msg.content

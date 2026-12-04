@@ -118,6 +118,7 @@ from openhands.sdk.observability.trajectory_capture import (
     ShadowCapture,
     capture_operation,
     capture_run,
+    observe_run_input,
 )
 from openhands.sdk.observability.utils import extract_action_name
 from openhands.sdk.plugin import (
@@ -3341,6 +3342,7 @@ class LocalConversation(BaseConversation):
                             ),
                         }
 
+                observe_run_input(acp_step_user_message_id)
                 await self.agent.astep(
                     self,
                     on_event=self._on_event_with_state_lock,
