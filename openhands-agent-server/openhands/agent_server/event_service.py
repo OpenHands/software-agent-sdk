@@ -1135,9 +1135,14 @@ class EventService:
         run_slot: RunSlot | None,
         *,
         wait_for_dispatch: bool = False,
-    ) -> bool:
+    ) -> bool | None:
         if self._explicit_interrupt_generation != explicit_interrupt_generation:
             return False
+        run = (
+            partial(self._run, wait_for_dispatch=True)
+            if wait_for_dispatch
+            else self.run
+        )
         (
             did_mark_acp_prompt_superseded,
             active_acp_prompt_has_latest_message,
@@ -1155,10 +1160,9 @@ class EventService:
                 await self.interrupt(internal_acp_rerun=True)
                 if self._explicit_interrupt_generation != explicit_interrupt_generation:
                     return False
-                dispatched = await self.run(
+                dispatched = await run(
                     acp_internal_rerun_generation=explicit_interrupt_generation,
                     run_slot=run_slot,
-                    wait_for_dispatch=wait_for_dispatch,
                 )
                 self._acp_internal_rerun_requested = False
                 return dispatched
@@ -1184,10 +1188,9 @@ class EventService:
                 self._unpin_run_session()
         else:
             try:
-                dispatched = await self.run(
+                dispatched = await run(
                     acp_internal_rerun_generation=explicit_interrupt_generation,
                     run_slot=run_slot,
-                    wait_for_dispatch=wait_for_dispatch,
                 )
                 self._acp_internal_rerun_requested = False
                 return dispatched
@@ -1324,7 +1327,7 @@ class EventService:
             except ConversationRunLimitExceeded:
                 await self.run_state_op(persist, "capacity_refused")
                 raise
-            if not dispatched:
+            if dispatched is not True:
                 await self.run_state_op(persist, "not_dispatched")
                 raise Unavailable("Trajectory input run was not dispatched")
             await self.run_state_op(persist, "resolved")
@@ -2110,8 +2113,7 @@ class EventService:
         run_slot: RunSlot | None = None,
         wait_for_capacity: bool = False,
         external_request: bool = False,
-        wait_for_dispatch: bool = False,
-    ) -> bool:
+    ) -> None:
         """Run the conversation asynchronously in the background.
 
         This method starts the conversation run in a background task and returns
@@ -2127,6 +2129,22 @@ class EventService:
             ValueError: If the conversation is already running.
             ConversationRunLimitExceeded: If all server run slots are occupied.
         """
+        await self._run(
+            acp_internal_rerun_generation,
+            run_slot=run_slot,
+            wait_for_capacity=wait_for_capacity,
+            external_request=external_request,
+        )
+
+    async def _run(
+        self,
+        acp_internal_rerun_generation: int | None = None,
+        *,
+        run_slot: RunSlot | None = None,
+        wait_for_capacity: bool = False,
+        external_request: bool = False,
+        wait_for_dispatch: bool = False,
+    ) -> bool:
         if not self._conversation or self._closing:
             raise ServiceInactive()
         request_generation = self._explicit_interrupt_generation

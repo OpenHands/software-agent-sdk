@@ -160,6 +160,14 @@ def receipts_on_disk(service: EventService, reference: UUID) -> dict[str, dict]:
     }
 
 
+def test_enrolled_service_run_returns_none_and_dispatches(pilot):
+    client, receiver, service = pilot
+    assert client.portal is not None
+    assert client.portal.call(service.run) is None
+    assert receiver.run_finished.wait(5)
+    wait_for(lambda: sum(receiver.admissions.values()) == 1)
+
+
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize("route", ["events", "session"])
 def test_enrolled_websocket_input_runs_by_default(pilot, route):
