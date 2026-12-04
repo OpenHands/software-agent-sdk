@@ -216,6 +216,22 @@ class ShadowCapture:
         sink = self._sink
         return not sink._fenced and (not sink.shadow_failed or sink.witness is not None)
 
+    @property
+    def checkpoint_available(self) -> bool:
+        return (
+            self._checkpoint_path is not None
+            and not self._fenced
+            and self._checkpoint_healthy
+        )
+
+    @property
+    def _checkpoint_healthy(self) -> bool:
+        return (
+            self.journal is not None
+            and not self.shadow_failed
+            and (not self._witness_required or self.witness is not None)
+        )
+
     @classmethod
     def from_environment(
         cls,
@@ -294,9 +310,7 @@ class ShadowCapture:
                             "Trajectory checkpoint is unavailable"
                         )
                     return
-                healthy = not self.shadow_failed and (
-                    not self._witness_required or self.witness is not None
-                )
+                healthy = self._checkpoint_healthy
                 if require_durable and not healthy:
                     raise ShadowCheckpointError(
                         "Trajectory capture has a failed stream"

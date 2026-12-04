@@ -1195,7 +1195,7 @@ class EventService:
     ) -> str:
         event_id = str(UUID(reference))
         outbox = self._trajectory_ingress
-        if outbox is None:
+        if outbox is None or not capture.checkpoint_available:
             raise Unavailable("Trajectory ingress checkpoint is unavailable")
         receipt = IngressReceipt(
             reference=reference,
@@ -2156,6 +2156,8 @@ class EventService:
             def admit_run() -> Run | None:
                 if capture is None:
                     return None
+                if outbox is not None and not capture.checkpoint_available:
+                    raise Unavailable("Trajectory run checkpoint is unavailable")
                 if direct_run is not None and outbox is not None:
                     outbox.record(
                         capture.capture_id,
