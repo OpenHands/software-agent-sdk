@@ -238,7 +238,7 @@ async def test_failed_attempt_records_its_http_cost(
     assert [row["cost_usd"] for row in evidence] == [0.02, 0, 0.031 if stream else 0.04]
     assert [row["cost_source"] for row in evidence] == [
         "provider_header",
-        "provider_header",
+        "http_error_header",
         "provider_header" if stream else "provider_usage",
     ]
     assert all(row["tokens"] is None for row in evidence[:-1])
@@ -366,6 +366,10 @@ async def test_interrupted_stream_cost(
     if expected is not None:
         expected_costs.insert(0, (ends[0]["attempt_id"], expected))
     assert [(row["attempt_id"], row["cost_usd"]) for row in evidence] == expected_costs
+    assert [row.get("cost_origin") for row in evidence] == (
+        (["stream_response"] if expected is not None else [])
+        + ([] if terminal else [None])
+    )
     assert all(row["cost_source"] == "provider_header" for row in evidence)
     assert all(row["tokens"] is None for row in evidence)
 

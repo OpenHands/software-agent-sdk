@@ -98,8 +98,12 @@ def observe_transport_error() -> Iterator[None]:
     except Exception as error:
         cost = _failed_response_cost(error, enclosing_error)
         if cost is not None:
+            # Proxies can synthesize zero on HTTP errors.
             record_usage(
-                served_model=None, tokens=None, cost=cost, cost_source="provider_header"
+                served_model=None,
+                tokens=None,
+                cost=cost,
+                cost_source="http_error_header" if cost == 0 else "provider_header",
             )
         raise
 
