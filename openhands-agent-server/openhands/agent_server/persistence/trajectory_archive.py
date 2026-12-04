@@ -588,6 +588,8 @@ class _ModelCoverage:
         if request_run != run_id or self.report.attempts[attempt_id] != "unfinished":
             self.report.observed_gaps.append(f"attempt_record_order:{attempt_id}")
             return
+        if "operation_id" in data and data["operation_id"] != operation_id:
+            self.report.observed_gaps.append(f"attempt_operation_owner:{attempt_id}")
         if (
             operation_id is not None
             and self.report.operations.get(operation_id) != "unfinished"
