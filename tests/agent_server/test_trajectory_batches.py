@@ -364,7 +364,9 @@ async def test_replacement_sandbox_uploads_unacknowledged_tail_from_checkpoint(
     workspace = tmp_path / "workspace"
     ephemeral = tmp_path / "local"
     cloud_url = "https://cloud.test"
-    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_IDS", str(conversation_id))
+    monkeypatch.setenv(
+        "OPENHANDS_TRAJECTORY_SHADOW_IDS", f"invalid, {conversation_id.hex.upper()} "
+    )
     monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_SPOOL", str(ephemeral / "journal"))
     monkeypatch.setenv("OPENHANDS_TRAJECTORY_WITNESS_SPOOL", str(ephemeral / "witness"))
     monkeypatch.setenv("OPENHANDS_TRAJECTORY_CLOUD_URL", cloud_url)

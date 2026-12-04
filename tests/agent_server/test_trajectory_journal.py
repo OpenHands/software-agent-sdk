@@ -240,11 +240,17 @@ def test_chat_usage_does_not_promote_unsupported_adapter_values(
     assert usage["cost_usd"] is usage["cost_source"] is None
 
 
+_CHECKPOINT_CONVERSATION_ID = "12345678-9abc-4def-8123-456789abcdef"
+_CHECKPOINT_FILE = f".trajectory-{_CHECKPOINT_CONVERSATION_ID}.zip"
+
+
 def _checkpoint_capture(root, persistent, monkeypatch):
-    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_IDS", "test")
+    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_IDS", _CHECKPOINT_CONVERSATION_ID)
     monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_SPOOL", str(root / "shadow"))
     monkeypatch.setenv("OPENHANDS_TRAJECTORY_WITNESS_SPOOL", str(root / "witness"))
-    capture = ShadowCapture.from_environment("test", str(persistent))
+    capture = ShadowCapture.from_environment(
+        _CHECKPOINT_CONVERSATION_ID, str(persistent)
+    )
     assert capture is not None
     return capture
 
@@ -266,13 +272,15 @@ def test_checkpoint_advances_stale_spools_and_fences_overlapping_writers(
     overlapping = _checkpoint_capture(tmp_path / "active", persistent, monkeypatch)
     assert not overlapping.enabled
     overlapping.append("capture_gap", {"gap_id": "overlap"})
-    competing_journal = Journal(tmp_path / "active" / "shadow", "test")
+    competing_journal = Journal(
+        tmp_path / "active" / "shadow", _CHECKPOINT_CONVERSATION_ID
+    )
     with pytest.raises(Timeout):
         competing_journal.append("capture_gap", {"gap_id": "raw overlap"})
     with pytest.raises(RuntimeError, match="fenced"):
         active.journal.append("capture_gap", {"gap_id": "late"})
 
-    with ZipFile(persistent / ".trajectory-test.zip") as archive:
+    with ZipFile(persistent / _CHECKPOINT_FILE) as archive:
         manifest = json.loads(archive.read("watermarks.json"))
     assert manifest["final"]
     assert manifest["shadow"] == manifest["witness"] == 2
@@ -294,7 +302,7 @@ def test_checkpoint_advances_stale_spools_and_fences_overlapping_writers(
     resumed.append("capture_gap", {"gap_id": "resumed"})
     resumed.checkpoint(None, fence=True, require_durable=True)
     resumed.close()
-    with ZipFile(persistent / ".trajectory-test.zip") as archive:
+    with ZipFile(persistent / _CHECKPOINT_FILE) as archive:
         manifest = json.loads(archive.read("watermarks.json"))
     assert manifest["capture_id"] == active.capture_id
     assert manifest["shadow"] == manifest["witness"] == 3
@@ -355,7 +363,7 @@ def test_durable_checkpoint_propagates_backup_failure_and_refuses_stale_replacem
             active.checkpoint(None, require_durable=True)
         assert isinstance(error.value.__cause__, OSError)
         active.checkpoint(None)
-    assert not (persistent / ".trajectory-test.zip").exists()
+    assert not (persistent / _CHECKPOINT_FILE).exists()
 
     active.checkpoint(None, require_durable=True)
     standby = _checkpoint_capture(tmp_path / "standby", persistent, monkeypatch)
@@ -363,7 +371,7 @@ def test_durable_checkpoint_propagates_backup_failure_and_refuses_stale_replacem
     active.checkpoint(None, fence=True, require_durable=True)
     with pytest.raises(ShadowCheckpointError, match="ownership changed"):
         standby.checkpoint(None, fence=True, require_durable=True)
-    with ZipFile(persistent / ".trajectory-test.zip") as archive:
+    with ZipFile(persistent / _CHECKPOINT_FILE) as archive:
         manifest = json.loads(archive.read("watermarks.json"))
     assert manifest["final"]
     assert manifest["shadow"] == manifest["witness"] == 2

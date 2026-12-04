@@ -19,6 +19,7 @@ from zipfile import ZipFile
 from pydantic import BaseModel
 
 from openhands.sdk.logger import get_logger
+from openhands.sdk.observability.trajectory_enrollment import enrolled_ids
 from openhands.sdk.observability.trajectory_journal import (
     Journal,
     Origin,
@@ -144,10 +145,11 @@ def ingress_event_held(event_id: str) -> bool:
 
 
 def shadow_spool_for(conversation_id: str) -> str | None:
-    cohort = os.environ.get("OPENHANDS_TRAJECTORY_SHADOW_IDS", "").split(",")
-    if conversation_id in cohort:
-        return os.environ.get("OPENHANDS_TRAJECTORY_SHADOW_SPOOL") or None
-    return None
+    root = os.environ.get("OPENHANDS_TRAJECTORY_SHADOW_SPOOL")
+    if not root:
+        return None
+    cohort = os.environ.get("OPENHANDS_TRAJECTORY_SHADOW_IDS")
+    return root if cohort and conversation_id in enrolled_ids(cohort) else None
 
 
 def shadow_checkpoint_path(persistence_dir: Path, conversation_id: str) -> Path:
