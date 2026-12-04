@@ -114,6 +114,11 @@ these phases. Retain the local markers to preserve the delivery hold and the
 decision to stop dispatch. For native logs from unenrolled conversations, use
 the native-event reader described below.
 
+Agent Server rollback can read checkpoints containing `input_dispatch` journal
+and witness records. Keep the updated comparison and delivery tools for those
+archives. Earlier comparators report `unknown_record:input_dispatch` and
+withhold delivery authorization.
+
 Cloud verifies referenced payloads before advancing the archive head. Large
 records upload in bounded fragments. The receiver verifies fragment generations
 and the assembled record digest before committing the record. The S3 backend

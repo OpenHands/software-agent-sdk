@@ -844,7 +844,7 @@ def test_followup_requires_its_own_native_dispatch(pilot, monkeypatch, outcome):
         0.05 if outcome == "after_timeout" else 4,
     )
 
-    first, followup = uuid4(), uuid4()
+    first, followup, queued = uuid4(), uuid4(), uuid4()
     b_message = user_message(followup, run=True)
     b_message["content"][0]["text"] = "followup input"
     b_headers = {"Idempotency-Key": str(followup)}
@@ -859,6 +859,13 @@ def test_followup_requires_its_own_native_dispatch(pilot, monkeypatch, outcome):
             == 200
         )
         assert first_provider.wait(5)
+        wait_for(lambda: receiver.admissions)
+        run_id = next(iter(receiver.admissions))
+        capture = service.get_conversation()._trajectory
+        assert capture is not None
+        journal, witness = capture.journal, capture.witness
+        assert journal is not None and witness is not None
+        marker_key = f"input_dispatch:{run_id}:{followup}"
         with ThreadPoolExecutor(max_workers=1) as executor:
             request = executor.submit(
                 client.post, f"{route}/events", json=b_message, headers=b_headers
@@ -876,10 +883,10 @@ def test_followup_requires_its_own_native_dispatch(pilot, monkeypatch, outcome):
                 assert response.status_code == 503
                 assert not followup_provider.is_set()
                 assert "completed" not in receipts_on_disk(service, followup)
+                assert journal.get_record(marker_key) is None
                 return
             if outcome == "after_timeout":
                 assert request.result(timeout=5).status_code == 503
-                queued = uuid4()
                 queued_message = user_message(queued, run=False)
                 queued_message["content"][0]["text"] = "run false input"
                 response = client.post(
@@ -899,9 +906,14 @@ def test_followup_requires_its_own_native_dispatch(pilot, monkeypatch, outcome):
                 assert request.result(timeout=5).status_code == 200
 
         client.portal.call(service.wait_for_run_completion)
+        marker = journal.get_record(marker_key)
+        assert marker is not None
+        assert marker.run_id == run_id and marker.data == {"event_id": str(followup)}
+        assert witness.get_record(marker_key) is not None
         assert "followup input" in calls[1]
         if outcome == "after_timeout":
             assert "run false input" in calls[1]
+            assert journal.get_record(f"input_dispatch:{run_id}:{queued}") is None
             wait_for(
                 lambda: (
                     service._input_run_path(str(followup))

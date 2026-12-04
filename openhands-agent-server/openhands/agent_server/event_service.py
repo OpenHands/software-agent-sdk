@@ -2557,18 +2557,23 @@ class EventService:
                         event_id,
                     )
 
-            scheduled_observations: set[str] = set()
-
-            def schedule_input_observation(event_id: str) -> None:
-                if (
-                    event_id in self._input_dispatch_watch
-                    and event_id not in scheduled_observations
-                ):
-                    scheduled_observations.add(event_id)
-                    loop.call_soon_threadsafe(observe_input, event_id)
-
             ticket = admission
             if admission is not None and dispatch is not None:
+                scheduled_observations: set[str] = set()
+
+                def schedule_input_observation(event_id: str) -> None:
+                    if (
+                        event_id in self._input_dispatch_watch
+                        and event_id not in scheduled_observations
+                    ):
+                        scheduled_observations.add(event_id)
+                        admission.capture.append(
+                            "input_dispatch",
+                            {"event_id": event_id},
+                            record_id=f"input_dispatch:{admission.run_id}:{event_id}",
+                        )
+                        loop.call_soon_threadsafe(observe_input, event_id)
+
                 ticket = replace(
                     admission,
                     on_start=lambda head: loop.call_soon_threadsafe(
