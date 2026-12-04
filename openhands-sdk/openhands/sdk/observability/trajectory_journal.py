@@ -108,9 +108,9 @@ class Journal:
             """)
 
     @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
+    def _connect(self, *, timeout: float = 1.0) -> Iterator[sqlite3.Connection]:
         self._check_file()
-        with closing(sqlite3.connect(self._uri, uri=True, timeout=1)) as db, db:
+        with closing(sqlite3.connect(self._uri, uri=True, timeout=timeout)) as db, db:
             db.execute("PRAGMA synchronous = FULL")
             yield db
 
@@ -142,9 +142,11 @@ class Journal:
             return write((entry,))[0]
 
     @contextmanager
-    def batch_writer(self) -> Iterator[Callable[[Sequence[JournalEntry]], list[int]]]:
+    def batch_writer(
+        self, *, timeout: float = 1.0
+    ) -> Iterator[Callable[[Sequence[JournalEntry]], list[int]]]:
         self._check_process()
-        with self._connect() as db:
+        with self._connect(timeout=timeout) as db:
             yield lambda entries: self._write_batch(db, entries)
 
     def _write_batch(

@@ -24,8 +24,10 @@ starts a partial batch after 50 ms. The queue applies backpressure at 128 record
 or 16 MiB and can accept one oversized record at a time. Admission, run
 boundaries, standalone operation boundaries, and tool results flush the pending
 prefix. Conversation close drains the writer. Waiting for queue capacity, flush,
-or close is limited to one second. A timeout disables capture for the current
-writer and drops queued records. An in-flight SQLite write can still finish.
+or close ends after two seconds without write progress or five seconds total.
+SQLite lock contention gets up to 1.5 seconds per busy wait. A SQLite write
+error disables its store and lets the other store continue. A writer timeout
+disables both stores and drops queued records. An in-flight write can still finish.
 Replay reads committed records. A hard process kill can lose pending records,
 leaving the last run or standalone operation unfinished.
 
