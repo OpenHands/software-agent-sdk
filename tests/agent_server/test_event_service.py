@@ -2590,7 +2590,7 @@ class TestEventServiceStartWithRunningStatus:
         When a conversation is loaded from disk with RUNNING status, it indicates
         the process crashed or was terminated unexpectedly. The EventService should:
         1. Set execution_status to ERROR
-        2. Add an AgentErrorEvent for the first unmatched action to inform the agent
+        2. Add an AgentErrorEvent for each interrupted action
         """
         from openhands.sdk.event import AgentErrorEvent
         from openhands.sdk.event.llm_convertible import ActionEvent
