@@ -197,6 +197,7 @@ class ShadowCapture:
         self.witness = witness
         self.origin: Origin = origin
         self.shadow_failed = journal is None
+        self._shadow_write_failed = False
         self._checkpoint_path = checkpoint_path
         self._checkpoint_manifest: bytes | None = None
         self._checkpoint_witness = witness
@@ -228,10 +229,14 @@ class ShadowCapture:
 
     @property
     def checkpoint_available(self) -> bool:
+        return self.has_checkpoint_target and self._checkpoint_healthy
+
+    @property
+    def has_checkpoint_target(self) -> bool:
         return (
             self._checkpoint_path is not None
             and not self._fenced
-            and self._checkpoint_healthy
+            and self.journal is not None
         )
 
     @property
@@ -344,6 +349,29 @@ class ShadowCapture:
                     raise ShadowCheckpointError(
                         "Could not persist trajectory checkpoint"
                     ) from exc
+
+    def mark_checkpoint_gap(self) -> None:
+        with self._write_lock:
+            self._incomplete = True
+            journal = self.journal
+            if journal is None or self._fenced:
+                return
+            self.flush()
+            if self.shadow_failed and not self._shadow_write_failed:
+                return
+            entry = JournalEntry.prepare(
+                "capture_gap",
+                {
+                    "gap_id": self.capture_id,
+                    "kind": "checkpoint",
+                    "error_type": "stream_unavailable",
+                },
+                record_id=f"checkpoint_gap:{self.capture_id}",
+            )
+            self.shadow_failed = self._shadow_write_failed = False
+            through = self._submit("capture_gap", CaptureWrite(entry, None))
+            if through is not None:
+                self.flush(through)
 
     def mark_incomplete(self, error: BaseException) -> None:
         sink = self._sink
@@ -574,6 +602,7 @@ class ShadowCapture:
         self.writer_failed = True
         self._incomplete = True
         self.shadow_failed = True
+        self._shadow_write_failed = False
         self.witness = None
 
     @contextmanager
@@ -747,6 +776,7 @@ class ShadowCapture:
                 wrote = True
             except Exception as error:
                 self.shadow_failed = True
+                self._shadow_write_failed = True
                 logger.error(
                     "Trajectory shadow write failed for %s (%s)",
                     self.conversation_id,

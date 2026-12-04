@@ -336,6 +336,7 @@ class EventService:
         default_factory=lambda: PubSub[StreamProgress](max_subscribers=50), init=False
     )
     _run_task: asyncio.Task | None = field(default=None, init=False)
+    _run_dispatch: asyncio.Future[bool] | None = field(default=None, init=False)
     _run_worker: asyncio.Future[None] | None = field(default=None, init=False)
     # Set when a send_message(run=True) is rejected because a run is still
     # wrapping up; consumed by _run_and_publish to re-run the stranded message.
@@ -1116,10 +1117,14 @@ class EventService:
         return None
 
     async def _run_message(
-        self, explicit_interrupt_generation: int, run_slot: RunSlot | None
-    ) -> None:
+        self,
+        explicit_interrupt_generation: int,
+        run_slot: RunSlot | None,
+        *,
+        wait_for_dispatch: bool = False,
+    ) -> bool:
         if self._explicit_interrupt_generation != explicit_interrupt_generation:
-            return
+            return False
         (
             did_mark_acp_prompt_superseded,
             active_acp_prompt_has_latest_message,
@@ -1136,12 +1141,14 @@ class EventService:
             try:
                 await self.interrupt(internal_acp_rerun=True)
                 if self._explicit_interrupt_generation != explicit_interrupt_generation:
-                    return
-                await self.run(
+                    return False
+                dispatched = await self.run(
                     acp_internal_rerun_generation=explicit_interrupt_generation,
                     run_slot=run_slot,
+                    wait_for_dispatch=wait_for_dispatch,
                 )
                 self._acp_internal_rerun_requested = False
+                return dispatched
             except ConversationAlreadyRunning:
                 # If a run is still wrapping up (its wait_for_pending
                 # tail), the message we just appended won't be picked up
@@ -1154,18 +1161,23 @@ class EventService:
                 if not active_acp_prompt_has_latest_message:
                     self._rerun_requested = True
                     self._acp_internal_rerun_requested = True
+                if wait_for_dispatch and self._run_dispatch is not None:
+                    return await asyncio.shield(self._run_dispatch)
+                return True
             except ValueError:
                 # ServiceInactive is terminal and must not re-arm.
-                pass
+                return False
             finally:
                 self._unpin_run_session()
         else:
             try:
-                await self.run(
+                dispatched = await self.run(
                     acp_internal_rerun_generation=explicit_interrupt_generation,
                     run_slot=run_slot,
+                    wait_for_dispatch=wait_for_dispatch,
                 )
                 self._acp_internal_rerun_requested = False
+                return dispatched
             except ConversationRunLimitExceeded as exc:
                 # Nothing was interrupted here, so a capacity refusal is a
                 # clean backpressure signal. The message is already saved,
@@ -1178,8 +1190,11 @@ class EventService:
             except ConversationAlreadyRunning:
                 if not active_acp_prompt_has_latest_message:
                     self._rerun_requested = True
+                if wait_for_dispatch and self._run_dispatch is not None:
+                    return await asyncio.shield(self._run_dispatch)
+                return True
             except ValueError:
-                pass
+                return False
 
     async def _receive_trajectory_input(
         self,
@@ -1198,7 +1213,7 @@ class EventService:
     ) -> str:
         event_id = str(UUID(reference))
         outbox = self._trajectory_ingress
-        if outbox is None or not capture.checkpoint_available:
+        if outbox is None:
             raise Unavailable("Trajectory ingress checkpoint is unavailable")
         receipt = IngressReceipt(
             reference=reference,
@@ -1213,6 +1228,10 @@ class EventService:
         local_only = forwarded and channel is None
         async with self._trajectory_input_lock:
             try:
+                if not capture.checkpoint_available:
+                    await self.run_state_op(
+                        self._prepare_trajectory_checkpoint, capture
+                    )
                 await self.run_state_op(
                     partial(
                         outbox.record,
@@ -1258,6 +1277,8 @@ class EventService:
         self, event_id: str, interrupt_generation: int, run_slot: RunSlot | None
     ) -> None:
         path = self.conversation_dir / f".trajectory-input-run-{event_id}"
+        outbox = self._trajectory_ingress
+        assert outbox is not None
 
         def disposition() -> str:
             try:
@@ -1273,25 +1294,52 @@ class EventService:
             stored = await self.run_state_op(disposition)
             if stored == "resolved":
                 return
+            if stored == "not_dispatched":
+                raise Unavailable("Trajectory input run was not dispatched")
             if stored not in {"new", "capacity_refused"}:
                 raise Unavailable("Trajectory input run disposition is unresolved")
+            if await self.run_state_op(
+                outbox.stopped_after_request, UUID(event_id).hex
+            ):
+                await self.run_state_op(persist, "not_dispatched")
+                raise Unavailable("Trajectory input run was not dispatched")
             await self.run_state_op(persist, "pending")
             try:
-                await self._run_message(interrupt_generation, run_slot)
+                dispatched = await self._run_message(
+                    interrupt_generation, run_slot, wait_for_dispatch=True
+                )
             except ConversationRunLimitExceeded:
                 await self.run_state_op(persist, "capacity_refused")
                 raise
+            if not dispatched:
+                await self.run_state_op(persist, "not_dispatched")
+                raise Unavailable("Trajectory input run was not dispatched")
             await self.run_state_op(persist, "resolved")
         except OSError as error:
             raise Unavailable(
                 "Trajectory input run disposition is unavailable"
             ) from error
 
+    def _prepare_trajectory_checkpoint(self, capture: ShadowCapture) -> None:
+        outbox = self._trajectory_ingress
+        if not capture.has_checkpoint_target or outbox is None:
+            raise Unavailable("Trajectory checkpoint is unavailable")
+        outbox.record_capture_gap(capture.capture_id)
+        capture.mark_checkpoint_gap()
+
     def _checkpoint_trajectory_input(self, capture: ShadowCapture) -> None:
+        if not capture.checkpoint_available:
+            self._prepare_trajectory_checkpoint(capture)
+            if not capture.checkpoint_available:
+                return
         try:
             capture.checkpoint(self._write_guard, require_durable=True)
         except ShadowCheckpointError as error:
-            raise Unavailable("Trajectory input checkpoint is unavailable") from error
+            if capture.checkpoint_available:
+                raise Unavailable(
+                    "Trajectory input checkpoint is unavailable"
+                ) from error
+            self._prepare_trajectory_checkpoint(capture)
 
     def _save_trajectory_input(
         self,
@@ -1323,22 +1371,25 @@ class EventService:
                 or saved.sender != sender
             ):
                 raise Conflict("Trajectory ingress reference conflicts")
-            if (
-                already_saved
-                and capture.journal is not None
-                and not capture.journal.contains(f"event:{event_id}")
-            ):
-                with use_ingress(receipt.reference):
-                    capture.append_event(saved)
+            if already_saved:
+                conversation._restore_saved_user_message(saved)
+                if (
+                    capture.checkpoint_available
+                    and capture.journal is not None
+                    and not capture.journal.contains(f"event:{event_id}")
+                ):
+                    with use_ingress(receipt.reference):
+                        capture.witness_event(saved)
+                        capture.append_event(saved)
             self._checkpoint_trajectory_input(capture)
-            accepted = outbox.record(
-                capture.capture_id,
-                receipt,
-                "accepted",
-                event_id=saved.id,
-                local=local_only,
-            )
-            return saved, accepted
+        accepted = outbox.record(
+            capture.capture_id,
+            receipt,
+            "accepted",
+            event_id=saved.id,
+            local=local_only,
+        )
+        return saved, accepted
 
     async def run_saved_message_when_free(self) -> None:
         """Run for a message already saved, waiting for a free run slot.
@@ -1835,6 +1886,8 @@ class EventService:
                 raise Unavailable(
                     "Trajectory ingress checkpoint is unavailable"
                 ) from error
+            if self._trajectory_ingress.has_capture_gap(capture.capture_id):
+                await self.run_state_op(capture.mark_checkpoint_gap)
             self._start_trajectory_receipts()
 
         # Inert unless the deployment opted in (OH_LLM_API_KEY_REFRESH_URL plus
@@ -2023,7 +2076,8 @@ class EventService:
         run_slot: RunSlot | None = None,
         wait_for_capacity: bool = False,
         external_request: bool = False,
-    ):
+        wait_for_dispatch: bool = False,
+    ) -> bool:
         """Run the conversation asynchronously in the background.
 
         This method starts the conversation run in a background task and returns
@@ -2052,15 +2106,17 @@ class EventService:
                 acp_internal_rerun_generation is not None
                 and self._explicit_interrupt_generation != acp_internal_rerun_generation
             ):
-                return
+                return False
             # _run_task first: a live run holds the state lock across its step
             # (a tool call can last minutes), so reading execution status would
             # block this request behind it instead of answering at once.
-            if (self._run_task is not None and not self._run_task.done()) or (
-                await self._get_execution_status()
-                == ConversationExecutionStatus.RUNNING
-            ):
+            if self._run_task is not None and not self._run_task.done():
                 raise ConversationAlreadyRunning()
+            status = await self._get_execution_status()
+            if status == ConversationExecutionStatus.RUNNING:
+                raise ConversationAlreadyRunning()
+            if wait_for_dispatch and status == ConversationExecutionStatus.FINISHED:
+                return False
             if self._closing:
                 raise ServiceInactive()
             # Re-check: the status read above can yield to a late stop too.
@@ -2068,7 +2124,7 @@ class EventService:
                 acp_internal_rerun_generation is not None
                 and self._explicit_interrupt_generation != acp_internal_rerun_generation
             ):
-                return
+                return False
 
             # Capture conversation reference for the closure
             conversation = self._conversation
@@ -2103,7 +2159,7 @@ class EventService:
             ):
                 if new_owner:
                     owner.release()
-                return
+                return False
             if new_owner:
                 self._run_session_slot = owner
             slot = owner.share()
@@ -2166,7 +2222,7 @@ class EventService:
                 if capture is None:
                     return None
                 if outbox is not None and not capture.checkpoint_available:
-                    raise Unavailable("Trajectory run checkpoint is unavailable")
+                    self._prepare_trajectory_checkpoint(capture)
                 if direct_run is not None and outbox is not None:
                     outbox.record(
                         capture.capture_id,
@@ -2195,7 +2251,7 @@ class EventService:
                     or self._explicit_interrupt_generation != run_generation
                 ):
                     settle()
-                    return
+                    return False
                 admission = (
                     await self.run_state_op(admit_run) if capture is not None else None
                 )
@@ -2206,14 +2262,27 @@ class EventService:
                     await cancel_before_dispatch()
                     self._start_trajectory_receipts()
                     settle()
-                    return
+                    return False
                 self._start_trajectory_receipts()
             except BaseException:
                 self._start_trajectory_receipts()
                 settle()
                 raise
 
+            dispatch = (
+                loop.create_future()
+                if wait_for_dispatch or outbox is not None
+                else None
+            )
+            self._run_dispatch = dispatch
+
+            def mark_dispatch(started: bool) -> None:
+                if dispatch is not None and not dispatch.done():
+                    dispatch.set_result(started)
+
             def run_sync() -> None:
+                if dispatch is not None:
+                    loop.call_soon_threadsafe(mark_dispatch, True)
                 with use_admission(admission):
                     conversation.run()
 
@@ -2260,6 +2329,7 @@ class EventService:
                     )
                     dispatched = True
                     if has_native_arun:
+                        mark_dispatch(True)
                         try:
                             with use_admission(admission):
                                 await conversation.arun()
@@ -2398,6 +2468,11 @@ class EventService:
             # Finally, release even if the task is cancelled before its
             # coroutine enters its own try/finally.
             self._run_task.add_done_callback(settle)
+            if dispatch is not None:
+                self._run_task.add_done_callback(lambda _: mark_dispatch(False))
+        if wait_for_dispatch and dispatch is not None:
+            return await asyncio.shield(dispatch)
+        return True
 
     # ``timeout`` bounds only the wait for the run task, not the status read
     # after it, which a caller-side ``asyncio.timeout`` would also cut off.
@@ -2827,11 +2902,20 @@ class EventService:
             raise ServiceInactive()
         await self.run_state_op(self._conversation.reject_pending_actions, reason)
 
+    async def _record_trajectory_stop(self, conversation: LocalConversation) -> None:
+        outbox = self._trajectory_ingress
+        if outbox is not None and (capture := conversation._trajectory) is not None:
+            try:
+                await asyncio.to_thread(outbox.record_stop, capture.capture_id)
+            except Unavailable:
+                logger.warning("Trajectory stop could not be persisted")
+
     async def pause(self):
         if self._conversation:
             self._explicit_interrupt_generation += 1
             self._rerun_requested = False
             self._acp_internal_rerun_requested = False
+            await self._record_trajectory_stop(self._conversation)
             await self.run_state_op(self._conversation.pause)
             # Publish state update after pause to ensure stats are updated
             await self._publish_state_update()
@@ -2848,6 +2932,7 @@ class EventService:
                 self._explicit_interrupt_generation += 1
                 self._rerun_requested = False
                 self._acp_internal_rerun_requested = False
+                await self._record_trajectory_stop(self._conversation)
             self._conversation.interrupt()
             # Wait for the run task to finish so we can publish the final
             # state update (PAUSED + InterruptEvent) cleanly. The shield keeps

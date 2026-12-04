@@ -23,7 +23,7 @@ from openhands.agent_server.persistence.trajectory_batches import (
     commit_batch,
 )
 from openhands.agent_server.server_context import server_context_of
-from openhands.sdk import LLM, Agent, LocalWorkspace
+from openhands.sdk import LLM, Agent, LocalWorkspace, Message
 from openhands.sdk.conversation.impl.local_conversation import LocalConversation
 from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.errors import Unavailable
@@ -392,8 +392,8 @@ def test_ambiguous_dispatch_keeps_accepted_input_visible_without_rearming(
     route = f"/api/conversations/{service.stored.id}/events"
     original_run = EventService._run_message
 
-    async def lose_disposition(event_service, generation, slot):
-        await original_run(event_service, generation, slot)
+    async def lose_disposition(event_service, generation, slot, **kwargs):
+        await original_run(event_service, generation, slot, **kwargs)
         raise Unavailable("simulated failure before recording run disposition")
 
     monkeypatch.setattr(EventService, "_run_message", lose_disposition)
@@ -412,3 +412,154 @@ def test_ambiguous_dispatch_keeps_accepted_input_visible_without_rearming(
         "accepted",
     }
     assert sum(receiver.admissions.values()) == 1
+
+
+def test_explicit_interrupt_prevents_completed_receipt(pilot, monkeypatch):
+    client, receiver, service = pilot
+    reference = uuid4()
+    identifier = service.stored.id
+    route = f"/api/conversations/{identifier}/events"
+    message = user_message(reference, run=True)
+    headers = {"Idempotency-Key": str(reference)}
+    save = service._save_trajectory_input
+
+    def stop_after_saving(*args):
+        result = save(*args)
+        service._explicit_interrupt_generation += 1
+        return result
+
+    monkeypatch.setattr(service, "_save_trajectory_input", stop_after_saving)
+    response = client.post(route, json=message, headers=headers)
+    assert response.status_code == 503
+    assert "run was not dispatched" in response.text
+    monkeypatch.setattr(service, "_save_trajectory_input", save)
+
+    response = client.post(route, json=message, headers=headers)
+    assert response.status_code == 503
+    assert "run was not dispatched" in response.text
+    assert set(receipts_on_disk(service, reference)) == {"requested", "accepted"}
+    assert not receiver.run_finished.is_set()
+    assert not receiver.admissions
+
+
+@pytest.mark.parametrize("permanent", [False, True])
+def test_shadow_write_failure_records_gap_and_keeps_ingress_available(
+    pilot, monkeypatch, permanent
+):
+    client, receiver, service = pilot
+    capture = service.get_conversation()._trajectory
+    assert capture is not None
+    journal = capture.journal
+    assert journal is not None
+    insert = journal._insert_batch
+    failed = False
+
+    def fail_write(db, entries):
+        nonlocal failed
+        if permanent or not failed:
+            failed = True
+            raise OSError("shadow write unavailable")
+        return insert(db, entries)
+
+    monkeypatch.setattr(journal, "_insert_batch", fail_write)
+    client.portal.call(asyncio.to_thread, capture.append, "audit", {"failure": True})
+    assert capture.shadow_failed
+
+    reference = uuid4()
+    identifier = service.stored.id
+    assert (
+        client.post(
+            f"/api/conversations/{identifier}/events",
+            json=user_message(reference, run=False),
+            headers={"Idempotency-Key": str(reference)},
+        ).status_code
+        == 200
+    )
+    assert set(receipts_on_disk(service, reference)) == {"requested", "accepted"}
+    assert not receiver.run_finished.is_set()
+    assert capture.shadow_failed is permanent
+    gap = receipts_on_disk(service, UUID(capture.capture_id))["gap"]
+    assert gap["delivery"] == "local"
+    if not permanent:
+        assert journal.contains(f"checkpoint_gap:{capture.capture_id}")
+        assert journal.contains(f"event:{reference}")
+
+    response = client.post(f"/api/conversations/{identifier}/run")
+    assert response.status_code == 200
+    assert receiver.run_finished.wait(5)
+    wait_for(lambda: sum(receiver.admissions.values()) == 1)
+
+
+@pytest.mark.parametrize("run", [False, True])
+def test_retry_recovers_event_saved_before_conversation_state(pilot, run):
+    client, receiver, service = pilot
+    assert client.portal is not None
+    conversation = service.get_conversation()
+    identifier, reference = service.stored.id, uuid4()
+    route = f"/api/conversations/{identifier}"
+    assert client.post(f"{route}/run").status_code == 200
+    assert receiver.run_finished.wait(5)
+    client.portal.call(service.wait_for_run_completion)
+    receiver.run_finished.clear()
+    message = user_message(reference, run=run)
+
+    def save_event_only() -> None:
+        with conversation._state as state:
+            saved = MessageEvent(
+                id=str(reference),
+                parent_id=state.leaf_event_id,
+                source="user",
+                llm_message=Message.model_validate(message),
+            )
+            state.events.append(saved)
+            assert state.execution_status == ConversationExecutionStatus.FINISHED
+
+    client.portal.call(service.run_state_op, save_event_only)
+    headers = {"Idempotency-Key": str(reference)}
+    for _ in range(2):
+        response = client.post(f"{route}/events", json=message, headers=headers)
+        assert response.status_code == 200
+        assert response.headers["X-OpenHands-Trajectory-Event-ID"] == str(reference)
+    if run:
+        assert receiver.run_finished.wait(5)
+        client.portal.call(service.wait_for_run_completion)
+    state = client.portal.call(service.get_state)
+    assert state.leaf_event_id == state.last_user_message_id == str(reference)
+    assert sum(event.id == str(reference) for event in state.events) == 1
+    assert receiver.run_finished.is_set() is run
+    phases = (
+        {"requested", "accepted", "completed"} if run else {"requested", "accepted"}
+    )
+    assert set(receipts_on_disk(service, reference)) == phases
+
+
+def test_reloaded_stop_prevents_later_retry_from_dispatching(pilot, monkeypatch):
+    client, receiver, service = pilot
+    reference = uuid4()
+    route = f"/api/conversations/{service.stored.id}"
+    message = user_message(reference, run=True)
+    headers = {"Idempotency-Key": str(reference)}
+
+    async def lose_request(*args):
+        raise Unavailable("simulated disconnect after acceptance")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(service, "_dispatch_trajectory_input", lose_request)
+        assert (
+            client.post(f"{route}/events", json=message, headers=headers).status_code
+            == 503
+        )
+    assert client.post(f"{route}/pause").status_code == 200
+    wait_for(
+        lambda: receipts_on_disk(service, reference)["accepted"]["delivery"] == "sent"
+    )
+    service._trajectory_ingress = trajectory_ingress.IngressOutbox(
+        service.conversation_dir, service._write_guard
+    )
+    service._explicit_interrupt_generation = 0
+
+    response = client.post(f"{route}/events", json=message, headers=headers)
+    assert response.status_code == 503
+    assert "run was not dispatched" in response.text
+    assert set(receipts_on_disk(service, reference)) == {"requested", "accepted"}
+    assert not receiver.run_finished.is_set()

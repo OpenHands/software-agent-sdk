@@ -5,6 +5,7 @@ from contextlib import AbstractContextManager
 from pathlib import Path
 from threading import RLock
 from typing import Annotated, Literal
+from uuid import uuid4
 
 import httpx
 from pydantic import BaseModel, Field
@@ -21,7 +22,9 @@ from openhands.sdk.utils.files import atomic_write_text
 logger = logging.getLogger(__name__)
 _PREFIX = ".trajectory-ingress-"
 IngressPhase = Literal["requested", "accepted", "completed", "cancelled"]
-_OutboxPhase = Literal["requested", "accepted", "completed", "cancelled", "admitted"]
+_OutboxPhase = Literal[
+    "requested", "accepted", "completed", "cancelled", "admitted", "gap", "stop"
+]
 _Delivery = Literal["pending", "local", "sent", "conflict"]
 _HexUUID = Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]
 
@@ -50,6 +53,7 @@ class IngressOutbox:
         self._lock = RLock()
         self._entries: dict[tuple[str, _OutboxPhase], _Entry] = {}
         self._conflicts: set[str] = set()
+        self._last_stops: dict[str, int] = {}
         self._sequence = 0
         self._pending: dict[int, _Entry] = {}
         entries = (
@@ -60,6 +64,8 @@ class IngressOutbox:
             receipt = entry.receipt
             self._entries[receipt.reference, receipt.phase] = entry
             self._sequence = entry.sequence
+            if receipt.phase == "stop":
+                self._last_stops[receipt.capture_id] = entry.sequence
             if entry.delivery == "pending":
                 self._pending[entry.sequence] = entry
             elif entry.delivery == "conflict":
@@ -98,6 +104,8 @@ class IngressOutbox:
                 raise Unavailable(
                     "Trajectory ingress checkpoint is unavailable"
                 ) from error
+            if receipt.phase == "stop":
+                self._last_stops[receipt.capture_id] = entry.sequence
             if not local:
                 self._pending[entry.sequence] = entry
             return True
@@ -140,6 +148,39 @@ class IngressOutbox:
                 body={"origin": origin},
             ),
         )
+
+    def record_capture_gap(self, capture_id: str) -> None:
+        self._record(
+            _Receipt(
+                capture_id=capture_id,
+                reference=capture_id,
+                phase="gap",
+                body={"reason": "capture_stream_unavailable"},
+            ),
+            local=True,
+        )
+
+    def has_capture_gap(self, capture_id: str) -> bool:
+        with self._lock:
+            return (capture_id, "gap") in self._entries
+
+    def record_stop(self, capture_id: str) -> None:
+        self._record(
+            _Receipt(
+                capture_id=capture_id,
+                reference=uuid4().hex,
+                phase="stop",
+                body={},
+            ),
+            local=True,
+        )
+
+    def stopped_after_request(self, reference: str) -> bool:
+        with self._lock:
+            requested = self._entries[reference, "requested"]
+            return self._last_stops.get(requested.receipt.capture_id, 0) > (
+                requested.sequence
+            )
 
     def _next(self) -> _Entry | None:
         with self._lock:
