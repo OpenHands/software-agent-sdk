@@ -335,7 +335,10 @@ class CriticClient(BaseModel):
                 timeout=self.timeout_seconds,
             )
             transport_delivery(
-                "non_streaming", boundary="http_response", http_status=resp.status_code
+                "non_streaming",
+                boundary="http_response",
+                wire_mode="non_streaming",
+                http_status=resp.status_code,
             )
             resp.raise_for_status()
             body = resp.json()

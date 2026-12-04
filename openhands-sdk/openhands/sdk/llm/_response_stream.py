@@ -1,17 +1,59 @@
-from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator
-from typing import Protocol, runtime_checkable
+from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator, Mapping
+from typing import Literal, Protocol, runtime_checkable
 
+from litellm.responses.streaming_iterator import (
+    MockResponsesAPIStreamingIterator,
+    ResponsesAPIStreamingIterator,
+    SyncResponsesAPIStreamingIterator,
+)
 from litellm.types.llms.base import BaseLiteLLMOpenAIResponseObject
 from litellm.types.llms.openai import (
     OutputTextDeltaEvent,
     ReasoningSummaryTextDeltaEvent,
     RefusalDeltaEvent,
     ResponseCompletedEvent,
+    ResponsesAPIResponse,
     ResponsesAPIStreamEvents,
 )
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from openhands.sdk.llm.exceptions import LLMNoResponseError
+from openhands.sdk.observability.trajectory_capture import (
+    active_usage_attempt,
+    transport_delivery,
+)
+
+
+def _wire_mode(headers: object) -> Literal["streaming", "non_streaming", "unknown"]:
+    if isinstance(headers, Mapping):
+        content_type = headers.get("content-type")
+        if isinstance(content_type, str):
+            mime_type = content_type.partition(";")[0].strip().lower()
+            if mime_type == "text/event-stream":
+                return "streaming"
+            if mime_type == "application/json" or mime_type.endswith("+json"):
+                return "non_streaming"
+    return "unknown"
+
+
+def record_responses_delivery(response: object) -> None:
+    if active_usage_attempt() is None:
+        return
+    wire_mode: Literal["streaming", "non_streaming", "unknown"] = "unknown"
+    delivery_mode: Literal["streaming", "non_streaming"] = "streaming"
+    if isinstance(response, ResponsesAPIResponse):
+        delivery_mode = "non_streaming"
+        wire_mode = _wire_mode(response._hidden_params.get("headers"))
+    elif isinstance(
+        response, (ResponsesAPIStreamingIterator, SyncResponsesAPIStreamingIterator)
+    ):
+        wire_mode = _wire_mode(response.response.headers)
+    elif isinstance(
+        response, MockResponsesAPIStreamingIterator
+    ) and response.call_type in {"responses", "aresponses"}:
+        # LiteLLM's HTTP handler sets call_type when wrapping a buffered response.
+        wire_mode = "non_streaming"
+    transport_delivery(delivery_mode, boundary="litellm_return", wire_mode=wire_mode)
 
 
 @runtime_checkable

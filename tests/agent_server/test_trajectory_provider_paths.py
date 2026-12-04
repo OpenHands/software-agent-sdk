@@ -192,18 +192,22 @@ def responses_provider():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_async", [False, True])
 @pytest.mark.parametrize(
-    ("model", "streaming"),
-    [("gpt-4o", True), ("trajectory-unknown-model", False)],
+    ("model", "request_stream", "wire_stream"),
+    [
+        ("gpt-4o", True, True),
+        ("gpt-4o", False, False),
+        ("trajectory-unknown-model", True, False),
+    ],
 )
 async def test_responses_witnesses_delivery_separate_from_request_stream(
-    responses_provider, tmp_path, model, streaming, use_async
+    responses_provider, tmp_path, model, request_stream, wire_stream, use_async
 ):
     url, requests = responses_provider
     llm = LLM(
         model=f"openai/{model}",
         base_url=url,
         api_key="local",
-        stream=True,
+        stream=request_stream,
         num_retries=0,
         max_output_tokens=16,
     )
@@ -221,20 +225,23 @@ async def test_responses_witnesses_delivery_separate_from_request_stream(
 
     ((path, wire_request),) = requests
     assert path == "/v1/responses"
-    assert bool(wire_request.get("stream")) is streaming
+    assert bool(wire_request.get("stream")) is wire_stream
     records = _read_archive(journal, tmp_path)
     (start,) = (row for row in records if row.record.kind == "attempt_start")
     (delivery,) = (
         row.record.data for row in records if row.record.kind == "attempt_transport"
     )
     attempt_id = start.record.data["attempt_id"]
-    assert start.model_input()["stream"] is True
+    assert bool(start.model_input().get("stream")) is request_stream
     assert delivery == {
         "attempt_id": attempt_id,
         "boundary": "litellm_return",
-        "delivery_mode": "streaming" if streaming else "non_streaming",
+        "delivery_mode": "streaming" if request_stream else "non_streaming",
+        "wire_mode": "streaming" if wire_stream else "non_streaming",
     }
-    assert any(row.record.kind == "stream_fragment" for row in records) is streaming
+    assert (
+        any(row.record.kind == "stream_fragment" for row in records) is request_stream
+    )
     with witness.read() as (_, items):
         assert any(
             record.data.get("key") == f"attempt_transport:{attempt_id}"

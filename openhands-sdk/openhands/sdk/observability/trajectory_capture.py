@@ -913,6 +913,7 @@ def transport_delivery(
     delivery_mode: Literal["streaming", "non_streaming"],
     *,
     boundary: Literal["litellm_return", "http_response"],
+    wire_mode: Literal["streaming", "non_streaming", "unknown"],
     http_status: int | None = None,
 ) -> None:
     attempt = active_usage_attempt()
@@ -923,6 +924,7 @@ def transport_delivery(
                 "attempt_id": attempt.id,
                 "delivery_mode": delivery_mode,
                 "boundary": boundary,
+                "wire_mode": wire_mode,
                 **({"http_status": http_status} if http_status is not None else {}),
             },
         )

@@ -538,20 +538,9 @@ class LocalConversation(BaseConversation):
                 self._state.ambient_plugin_skills = []
                 self._state.ambient_plugin_mcp_servers = []
         self.agent = agent
-        self._trajectory = _delegated_trajectory or (
-            ShadowCapture.from_environment(str(desired_id))
-            if not isinstance(agent, ACPAgent)
-            else None
+        self._trajectory = _delegated_trajectory or ShadowCapture.from_environment(
+            str(desired_id)
         )
-        if _delegated_trajectory is not None and isinstance(agent, ACPAgent):
-            _delegated_trajectory.append(
-                "capture_gap",
-                {
-                    "gap_id": uuid.uuid4().hex,
-                    "kind": "child_operation",
-                    "error_type": "unsupported_acp_agent",
-                },
-            )
 
         # Default callback: persist every event to state
         def _default_callback(e):
