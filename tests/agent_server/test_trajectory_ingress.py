@@ -151,6 +151,32 @@ def receipts_on_disk(service: EventService, reference: UUID) -> dict[str, dict]:
     }
 
 
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize("route", ["events", "session"])
+def test_enrolled_websocket_input_runs_by_default(pilot, route):
+    client, receiver, service = pilot
+    with client.websocket_connect(f"/sockets/{route}/{service.stored.id}") as socket:
+        socket.send_json(
+            {"role": "user", "content": [{"type": "text", "text": "test input"}]}
+        )
+        while True:
+            frame = socket.receive_json()
+            assert frame.get("type") not in {
+                "input_receipts",
+                "input_accepted",
+                "error",
+            }
+            event = frame.get("event", frame)
+            assert event.get("kind") != "ServerErrorEvent"
+            if event.get("kind") == "MessageEvent":
+                break
+
+        assert receiver.run_finished.wait(5)
+    reference = UUID(event["id"])
+    accepted = receipts_on_disk(service, reference)["accepted"]["receipt"]["body"]
+    assert accepted["run_requested"] is True
+
+
 @pytest.mark.parametrize("route", ["events", "session"])
 def test_failed_checkpoint_does_not_echo_and_socket_retry_preserves_input(
     pilot, monkeypatch, route

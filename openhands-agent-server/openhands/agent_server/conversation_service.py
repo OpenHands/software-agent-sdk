@@ -3348,9 +3348,8 @@ class WebhookSubscriber(Subscriber):
             headers["X-Session-API-Key"] = self.session_api_key
 
         # Construct events URL
-        events_url = (
-            f"{self.spec.base_url.rstrip('/')}/events/{self.conversation_id.hex}"
-        )
+        base_url = self.spec.base_url.rstrip("/")
+        events_url = f"{base_url}/events/{self.conversation_id.hex}"
 
         # Retry logic
         for attempt in range(self.spec.num_retries + 1):
@@ -3375,6 +3374,8 @@ class WebhookSubscriber(Subscriber):
                     self._closed
                     and isinstance(e, httpx.HTTPStatusError)
                     and e.response.status_code in (401, 403)
+                    and self.service.trajectory_ingress_enabled
+                    and (base_url, headers) == self.service.trajectory_webhook
                 ):
                     break
                 if attempt < self.spec.num_retries:

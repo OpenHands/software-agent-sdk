@@ -75,14 +75,14 @@ class _SocketInput(BaseModel):
 async def deliver_socket_input(
     event_service: EventService, data: Any
 ) -> InputAcceptedFrame | None:
-    options = _SocketInput.model_validate(data)
     message = Message.model_validate(data)
     if (
         not isinstance(event_service, EventService)
         or event_service.trajectory_ingress_enabled is not True
     ):
-        await event_service.send_message(message, options.run)
+        await event_service.send_message(message, True)
         return None
+    options = _SocketInput.model_validate(data)
     event_id = await event_service.send_message(
         message,
         options.run,
