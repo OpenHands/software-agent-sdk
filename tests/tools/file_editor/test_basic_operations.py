@@ -697,6 +697,22 @@ def test_undo_edit(editor):
     assert "test file" in test_file.read_text()  # Original content restored
 
 
+@pytest.mark.parametrize("alias_first", [False, True])
+def test_undo_edit_with_equivalent_paths(tmp_path, alias_first):
+    editor = FileEditor()
+    target = tmp_path / "guide.txt"
+    target.write_text("draft")
+    subdir = tmp_path / "docs"
+    subdir.mkdir()
+    alias = subdir / ".." / target.name
+    edit_path, undo_path = (alias, target) if alias_first else (target, alias)
+
+    editor(command="str_replace", path=str(edit_path), old_str="draft", new_str="ready")
+    assert target.read_text() == "ready"
+    editor(command="undo_edit", path=str(undo_path))
+    assert target.read_text() == "draft"
+
+
 def test_multiple_undo_edits(editor):
     editor, test_file = editor
     # Make an edit to be undone
