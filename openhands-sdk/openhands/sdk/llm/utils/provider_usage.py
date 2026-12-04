@@ -1,5 +1,6 @@
 import math
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
 
@@ -39,9 +40,15 @@ def response_cost_header(
     response: ModelResponse | ResponsesAPIResponse,
 ) -> ObservedCostHeader | None:
     if isinstance(response, ModelResponse):
-        if (header := observed_cost_header(response._response_headers)) is not None:
-            return header
-    hidden = response._hidden_params or {}
+        with suppress(AttributeError):
+            if (header := observed_cost_header(response._response_headers)) is not None:
+                return header
+    try:
+        hidden = response._hidden_params
+    except AttributeError:
+        return None
+    if not isinstance(hidden, Mapping):
+        return None
     return observed_cost_header(hidden.get("headers")) or observed_cost_header(
         hidden.get("additional_headers"), name=f"llm_provider-{_COST_HEADER}"
     )
