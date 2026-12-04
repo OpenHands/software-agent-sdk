@@ -146,6 +146,7 @@ MCP_STARTUP_BUDGET_SECONDS = 1.0
 
 
 logger = get_logger(__name__)
+_TITLE_CLOSE_GRACE_SECONDS = 1.0
 
 _T = TypeVar("_T")
 _GIT_INIT_LOCK = threading.Lock()
@@ -362,6 +363,9 @@ class EventService:
     # waiters starve lock-free work server-wide (other conversations' event
     # reads); here they only queue behind their own conversation.
     _state_executor: ThreadPoolExecutor | None = field(default=None, init=False)
+    _title_jobs: dict[asyncio.Future[Any], threading.Event] = field(
+        default_factory=dict, init=False
+    )
     _run_semaphore: asyncio.Semaphore | None = field(default=None, init=False)
     # Permit for this conversation's current admission session. Held for the
     # whole chain of runs (initial run, any re-arm for stranded input, ACP
@@ -3074,6 +3078,7 @@ class EventService:
         try:
             await self._pub_sub.close()
             await self._stream_pub_sub.close()
+            await self._drain_title_jobs()
             if self._conversation:
                 await self.run_state_op(self._conversation.close)
                 self._conversation = None
@@ -3104,7 +3109,11 @@ class EventService:
                 self._lease = None
 
     async def generate_title(
-        self, llm: "LLM | None" = None, max_length: int = 50
+        self,
+        llm: "LLM | None" = None,
+        max_length: int = 50,
+        *,
+        executor: ThreadPoolExecutor | None = None,
     ) -> str:
         """Generate a title for the conversation.
 
@@ -3124,10 +3133,69 @@ class EventService:
                 self._conversation.llm_registry.add(llm)
                 resolved_llm = llm
 
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            None, self._conversation.generate_title, resolved_llm, max_length
+        return await self._run_title(
+            executor, self._conversation.generate_title, resolved_llm, max_length
         )
+
+    async def _run_title[R](
+        self, executor: ThreadPoolExecutor | None, fn: Callable[..., R], *args: Any
+    ) -> R:
+        if self._closing:
+            raise ServiceInactive()
+        started = threading.Event()
+        start_lock = threading.Lock()
+        abandoned = False
+
+        def run() -> R:
+            with start_lock:
+                if self._closing or abandoned:
+                    raise ServiceInactive()
+                started.set()
+            return fn(*args)
+
+        future = asyncio.get_running_loop().run_in_executor(executor, run)
+        self._title_jobs[future] = started
+
+        def forget(result: asyncio.Future[R]) -> None:
+            self._title_jobs.pop(result, None)
+            if not result.cancelled():
+                result.exception()
+
+        future.add_done_callback(forget)
+        try:
+            return await asyncio.shield(future)
+        except asyncio.CancelledError:
+            with start_lock:
+                if not started.is_set():
+                    abandoned = True
+                    future.cancel()
+            raise
+
+    async def _drain_title_jobs(self) -> None:
+        running = []
+        for future, started in self._title_jobs.items():
+            if started.is_set():
+                running.append(future)
+            else:
+                future.cancel()
+        if running:
+            _, pending = await asyncio.wait(running, timeout=_TITLE_CLOSE_GRACE_SECONDS)
+            for future in pending:
+                future.cancel()
+            if (
+                pending
+                and self._conversation is not None
+                and (capture := self._conversation._trajectory) is not None
+            ):
+                await asyncio.to_thread(
+                    capture.append,
+                    "capture_gap",
+                    {
+                        "gap_id": uuid4().hex,
+                        "kind": "title_generation",
+                        "error_type": "TimeoutError",
+                    },
+                )
 
     async def ask_agent(self, question: str) -> str:
         """Ask the agent a simple question without affecting conversation state.
@@ -3297,6 +3365,7 @@ class EventService:
             or run_active
             or goal_active
             or upload_active
+            or self._title_jobs
             or self._rerun_requested
             or self._acp_internal_rerun_requested
             or self._trajectory_input_lock.locked()
