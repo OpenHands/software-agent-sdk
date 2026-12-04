@@ -52,7 +52,8 @@ export OPENHANDS_SUPPRESS_BANNER=1
 python -m openhands.agent_server.persistence.trajectory seal "$SPOOL" "$CONVERSATION" "$STORE" > seal.json
 python -m openhands.agent_server.persistence.trajectory witness "$WITNESS" "$CONVERSATION" \
   --origin interactive --admitted-runs admitted-run-ids.json \
-  --expected-inputs expected-inputs.json --expected-through "$FINAL_WATERMARK" > admission.json
+  --expected-inputs expected-inputs.json --expected-through "$FINAL_WATERMARK" \
+  --expected-provider-requests provider-hashes.json > admission.json
 python -m openhands.agent_server.persistence.trajectory compare "$STORE" seal.json admission.json \
   --ingress-receipts ingress-receipts.json --legacy verified-legacy.json > comparison.json
 ```
@@ -138,11 +139,14 @@ replay an already-cancelled tool on resume. This applies to every conversation
 volume written by that server, including unenrolled volumes. Keep the compatible
 image digest available for restores and rollbacks.
 
-## Check independent observations
+## Compare the journal with separate observations
 
 A version 2 witness records native event order and content, provider attempts,
-and operation boundaries. The comparison checks those facts in the owning
-conversation, including child conversations. Old witnesses remain readable for
+and operation boundaries. The SDK writes each provider attempt to the witness and
+journal from the same capture hook. Separate storage can expose a missing or
+changed journal record. A call that bypasses the hook can be absent from both.
+An independent transport observer is needed to detect that omission, including
+for child and auxiliary calls. Old witnesses remain readable for
 recovery. Delivery uses version 3 authorization when an event carries committed
 tool outcome metadata and version 2 for historical archives without this metadata.
 Upgrade exporters before enabling delivery from newer archives.
@@ -164,7 +168,10 @@ overlapping SDK attempt intervals can arrive in either order. The comparator
 rejects a reversed pair when one attempt ended before the other started. The
 authorization binds the inventory through the admission digest and includes
 `provider_requests_verified: true`. An omitted or null inventory yields a
-failed comparison and limits selection to recovery.
+failed comparison and limits selection to recovery. For a direct-to-provider
+conversation, including one using a customer's own key, retain the private
+archive when an independent inventory is unavailable. Use an empty array
+only when an observer covered the entire conversation and saw zero requests.
 
 `compare` prints its JSON report and exits 0 for an eligible archive or 1 for
 a coverage failure. Invalid input or an unreadable archive exits 2. A positive
