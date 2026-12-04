@@ -16,6 +16,8 @@ from openhands.agent_server.persistence.trajectory_archive import (
 )
 from openhands.agent_server.persistence.trajectory_gcs import GCSStore
 from openhands.agent_server.persistence.trajectory_provider_census import (
+    ProviderRequestInventory,
+    read_final_hop_inventory,
     read_provider_census,
 )
 from openhands.agent_server.persistence.trajectory_validation import (
@@ -54,10 +56,16 @@ def main() -> None:
     )
     witness.add_argument("--admitted-runs", type=Path)
     witness.add_argument("--expected-inputs", type=Path)
-    witness.add_argument(
+    provider = witness.add_mutually_exclusive_group()
+    provider.add_argument(
         "--expected-provider-requests",
         type=Path,
-        help="Independent provider fingerprints in arrival order as a JSON array",
+        help="Gateway ingress inventory from provider-census for private comparison",
+    )
+    provider.add_argument(
+        "--provider-final-hop-requests",
+        type=Path,
+        help="Independent request recording at the provider-facing boundary",
     )
     witness.add_argument("--expected-through", type=int)
     census = commands.add_parser(
@@ -90,7 +98,7 @@ def main() -> None:
 
 def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     if args.command == "provider-census":
-        print(json.dumps(read_provider_census(args.recording)))
+        print(read_provider_census(args.recording).model_dump_json())
         return
 
     if args.command == "select":
@@ -147,15 +155,25 @@ def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
             if args.expected_inputs
             else {}
         )
+        inventory = None
+        if args.provider_final_hop_requests:
+            inventory = read_final_hop_inventory(args.provider_final_hop_requests)
+        elif args.expected_provider_requests:
+            inventory = ProviderRequestInventory.model_validate_json(
+                args.expected_provider_requests.read_bytes()
+            )
+            if inventory.observation.boundary != "gateway_ingress":
+                parser.error(
+                    "Supply the final-hop recording with --provider-final-hop-requests"
+                )
         admission = admission.model_copy(
             update={
                 "expected_inputs": inputs,
-                "expected_provider_requests": (
-                    TypeAdapter(list[Hash]).validate_json(
-                        args.expected_provider_requests.read_bytes()
-                    )
-                    if args.expected_provider_requests
-                    else None
+                "expected_provider_requests": inventory.fingerprints
+                if inventory
+                else None,
+                "provider_request_observation": (
+                    inventory.observation if inventory else None
                 ),
                 "expected_through": args.expected_through,
             }

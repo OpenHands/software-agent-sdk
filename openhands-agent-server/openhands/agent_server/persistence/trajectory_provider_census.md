@@ -1,4 +1,30 @@
-# Record an independent provider request inventory
+# Observe provider requests independently
+
+Public delivery requires a trusted recording of every dispatch at the final
+provider-facing boundary. A gateway ingress recording supports private
+comparison. Downstream routing, retries, fallbacks, cache hits and provider
+adapters can change which requests reach providers and what they contain.
+
+Collect the final-hop recording from a trusted observer outside the SDK.
+Cover every route used by the enrolled conversation from first dispatch
+through final drain, including direct routes, child agents and auxiliary calls.
+Capture each dispatch as a separate entry in observation order. Use the actual
+endpoint path and the request body after downstream transformations. The reader
+supports the Chat Completions, Responses and classification paths listed below.
+Keep other protocols and routes with unknown coverage in private review.
+
+The protected source is a JSON object with `conversation_id` and ordered
+`requests`. Each entry has a `path` such as `/v1/chat/completions`,
+`/v1/responses` or `/classify`, and the parsed HTTP JSON `body`. With a
+trusted recording, run `witness --provider-final-hop-requests final-hop-requests.json`
+along with the normal admission inputs. Keep the final-hop file private and
+retain it with the original capture. The CLI hashes the file bytes and projects
+the observed model, input, tools and Responses instructions. The comparison
+checks those fields, count and order against the journal. Route coverage,
+capture custody and fields outside the fingerprint depend on the trusted
+observer and rollout configuration. The hash identifies retained bytes.
+
+## Record gateway ingress for private comparison
 
 Run the recorder in front of an external gateway dedicated to one enrolled
 conversation. The gateway must sit outside the SDK sandbox and use durable
@@ -38,11 +64,11 @@ that reservation. Use independent evidence for a genuine zero-request census.
 
 ```bash
 python -m openhands.agent_server.persistence.trajectory provider-census \
-  "$CENSUS_DIR/$CONVERSATION.jsonl" > provider-hashes.json
+  "$CENSUS_DIR/$CONVERSATION.jsonl" > gateway-inventory.json
 ```
 
-Pass `provider-hashes.json` to `witness --expected-provider-requests`. This
-procedure was exercised with a forwarding Uvicorn ASGI app. The hosted LiteLLM
-fleet and customer-key routes are outside that verification. A BYOK call or
-other traffic that bypasses the dedicated listener still needs independent
-evidence. The recorder has no visibility into bypassed traffic.
+Pass `gateway-inventory.json` to `witness --expected-provider-requests` for
+private comparison. The inventory labels its boundary `gateway_ingress`.
+The LiteLLM wrapper observes incoming bodies before gateway processing.
+The forwarding Uvicorn test covers that boundary. Hosted LiteLLM and
+customer-key final hops still need separately verified observation.

@@ -4,7 +4,7 @@ import json
 import os
 from pathlib import Path
 from threading import Lock
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt
@@ -36,6 +36,35 @@ class _Checkpoint(BaseModel):
     sha256: _Hash
 
 
+class ProviderRequestObservation(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    conversation_id: str = Field(min_length=1)
+    boundary: Literal["gateway_ingress", "provider_final_hop"]
+    source_sha256: _Hash
+
+
+class ProviderRequestInventory(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    observation: ProviderRequestObservation
+    fingerprints: list[_Hash]
+
+
+class _FinalHopRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    path: str
+    body: dict[str, Any]
+
+
+class _FinalHopRecording(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    conversation_id: str = Field(min_length=1)
+    requests: list[_FinalHopRequest]
+
+
 def provider_request_fingerprint(
     request: dict[str, Any], input_key: str, *, responses: bool = False
 ) -> str:
@@ -52,15 +81,18 @@ def provider_request_fingerprint(
     return hashlib.sha256(normalized.encode()).hexdigest()
 
 
-def read_provider_census(path: Path) -> list[str]:
+def read_provider_census(path: Path) -> ProviderRequestInventory:
     if path.suffix != ".jsonl":
         raise ValueError("Expected a published provider census .jsonl file")
     with path.open("rb") as source:
-        if source.readline().strip() != json.dumps(_FORMAT).encode():
+        header = source.readline()
+        if header.strip() != json.dumps(_FORMAT).encode():
             raise ValueError("Invalid provider census format")
         fingerprints = []
         checksum = hashlib.sha256()
+        source_digest = hashlib.sha256(header)
         for line in source:
+            source_digest.update(line)
             row = json.loads(line)
             if isinstance(row, dict) and "closed_through" in row:
                 checkpoint = _Checkpoint.model_validate(row)
@@ -70,13 +102,33 @@ def read_provider_census(path: Path) -> list[str]:
                     or source.read(1)
                 ):
                     raise ValueError("Invalid provider census checkpoint")
-                return fingerprints
+                return ProviderRequestInventory(
+                    observation=ProviderRequestObservation(
+                        conversation_id=str(UUID(path.stem)),
+                        boundary="gateway_ingress",
+                        source_sha256=source_digest.hexdigest(),
+                    ),
+                    fingerprints=fingerprints,
+                )
             receipt = _Receipt.model_validate(row)
             if receipt.sequence != len(fingerprints) + 1:
                 raise ValueError("Discontinuous provider census")
             fingerprints.append(receipt.sha256)
             checksum.update(receipt.sha256.encode("ascii"))
     raise ValueError("Provider census is missing its final checkpoint")
+
+
+def read_final_hop_inventory(path: Path) -> ProviderRequestInventory:
+    source = path.read_bytes()
+    recording = _FinalHopRecording.model_validate_json(source)
+    return ProviderRequestInventory(
+        observation=ProviderRequestObservation(
+            conversation_id=recording.conversation_id,
+            boundary="provider_final_hop",
+            source_sha256=hashlib.sha256(source).hexdigest(),
+        ),
+        fingerprints=[_fingerprint(row.path, row.body) for row in recording.requests],
+    )
 
 
 class _ReceiptWriter:
@@ -211,7 +263,7 @@ class ProviderCensusRecorder:
         await self._app(forwarded, replay, send)
 
     def _record(self, path: str, body: bytes) -> None:
-        self._writer.append(_fingerprint(path, body))
+        self._writer.append(_fingerprint(path, json.loads(body)))
 
     async def _lifespan(self, scope: Scope, receive: Receive, send: Send) -> None:
         async def lifecycle_send(message: Message) -> None:
@@ -228,8 +280,9 @@ class ProviderCensusRecorder:
         await self._app(scope, receive, lifecycle_send)
 
 
-def _fingerprint(path: str, body: bytes) -> str:
-    request = json.loads(body)
+def _fingerprint(path: str, request: Any) -> str:
+    if path not in _CHAT | _RESPONSES | _CRITIC:
+        raise ValueError("Unsupported provider request path")
     if not isinstance(request, dict) or not isinstance(request.get("model"), str):
         raise ValueError("Provider request must name a model")
     key = "messages" if path in _CHAT else "input"

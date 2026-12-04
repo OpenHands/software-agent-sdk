@@ -57,7 +57,7 @@ python -m openhands.agent_server.persistence.trajectory seal "$SPOOL" "$CONVERSA
 python -m openhands.agent_server.persistence.trajectory witness "$WITNESS" "$CONVERSATION" \
   --origin interactive --admitted-runs admitted-run-ids.json \
   --expected-inputs expected-inputs.json --expected-through "$FINAL_WATERMARK" \
-  --expected-provider-requests provider-hashes.json > admission.json
+  --provider-final-hop-requests final-hop-requests.json > admission.json
 python -m openhands.agent_server.persistence.trajectory compare "$STORE" seal.json admission.json \
   --ingress-receipts ingress-receipts.json --legacy verified-legacy.json > comparison.json
 ```
@@ -81,7 +81,7 @@ prove stay missing. A comparison records gaps,
 orphaned links, unfinished work, and shadow-only or legacy-only evidence.
 
 For an independently routed capture, see the
-[provider census recorder](trajectory_provider_census.md).
+[provider observation setup](trajectory_provider_census.md).
 
 Use `read STORE seal.json` to read verified JSONL for the dataset exporter.
 The first line contains the seal and its reference. A consumer must require
@@ -174,10 +174,12 @@ recovery. Delivery uses version 3 authorization when an event carries committed
 tool outcome metadata and version 2 for historical archives without this metadata.
 Upgrade exporters before enabling delivery from newer archives.
 
-For delivery, pass an independent provider recording with
-`--expected-provider-requests provider-hashes.json` to `witness`. Supply a JSON
-array in the observer's request order, counting every retry. Use `[]` when the observer saw no
-requests. Each lowercase SHA-256 digest covers the UTF-8 JSON array
+For delivery, pass the trusted, independently observed final-hop recording
+with `--provider-final-hop-requests final-hop-requests.json` to `witness`.
+Include every provider-facing dispatch in the observer's order, including
+retries, fallbacks and child and auxiliary calls. The witness CLI computes
+the request fingerprints from that file and binds the SHA-256 of its exact bytes.
+Each lowercase SHA-256 fingerprint covers the UTF-8 JSON array
 `[model, input_key, input, tools]` using sorted object keys, compact separators
 and unescaped Unicode. Use `messages` for Chat Completions, `input` for Responses
 or the critic, and JSON null for absent tools. For Responses with a non-null
@@ -185,16 +187,18 @@ top-level `instructions` field, append `{"instructions": value}` as the fifth
 item, including when the value is an empty string. Refresh any older four-field
 inventory entries for those requests from the independent recordings.
 
-Use observations at a comparable boundary. Provider options and transformations
-outside the fingerprint fields require separate observation. Requests with
+The final-hop observer and enrollment must cover every route used during the
+conversation. Provider options and transformations outside the fingerprint
+fields require separate evidence. Requests with
 overlapping SDK attempt intervals can arrive in either order. The comparator
 rejects a reversed pair when one attempt ended before the other started. The
 authorization binds the inventory through the admission digest and includes
-`provider_requests_verified: true`. An omitted or null inventory yields a
-failed comparison and limits selection to recovery. For a direct-to-provider
-conversation, including one using a customer's own key, retain the private
-archive when an independent inventory is unavailable. Use an empty array
-only when an observer covered the entire conversation and saw zero requests.
+`provider_requests_verified: true` and `provider_final_hop_source_sha256`.
+Gateway-only observations, untyped legacy inventories and missing observations
+limit selection to private recovery. For direct-provider or customer-key
+traffic, deliver only when the independent observer covered that route.
+Use an empty `requests` array only for a trusted recording that covered the
+entire conversation and saw zero dispatches.
 
 `compare` prints its JSON report and exits 0 for an eligible archive or 1 for
 a coverage failure. Invalid input or an unreadable archive exits 2. A positive

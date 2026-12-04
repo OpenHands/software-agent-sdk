@@ -31,6 +31,9 @@ from openhands.agent_server.persistence.trajectory_archive import (
     read_segments,
     verified_bytes,
 )
+from openhands.agent_server.persistence.trajectory_provider_census import (
+    ProviderRequestObservation,
+)
 from openhands.sdk.observability.trajectory_journal import (
     SCHEMA_VERSION,
     Journal,
@@ -97,6 +100,7 @@ class Admission(BaseModel):
     expected_inputs: dict[str, Hash] = Field(default_factory=dict)
     expected_through: NonNegativeInt | None = None
     expected_provider_requests: list[Hash] | None = None
+    provider_request_observation: ProviderRequestObservation | None = None
     witness: WitnessFacts | None = None
 
 
@@ -145,6 +149,7 @@ class DeliveryAuthorization(BaseModel):
     ingress_receipts_sha256: Hash
     decoded_sha256: Hash
     provider_requests_verified: Literal[True]
+    provider_final_hop_source_sha256: Hash
 
 
 def _identity(value: str) -> str:
@@ -513,6 +518,15 @@ def _unwitnessed_runs(admission: Admission, run_ids: set[str]) -> list[str]:
     return sorted(run_ids - (starts & ends))
 
 
+def _provider_boundary_gap(admission: Admission) -> str | None:
+    observation = admission.provider_request_observation
+    if observation is None or observation.boundary != "provider_final_hop":
+        return "provider_request_boundary_unverified"
+    if _identity(observation.conversation_id) != _identity(admission.conversation_id):
+        return "provider_request_observation_conversation_mismatch"
+    return None
+
+
 def _provider_census_gap(
     expected: list[str],
     observed: list[ProviderInterval] | None,
@@ -584,12 +598,12 @@ def compare(
     if expected_requests is None:
         gaps.append("missing_provider_request_inventory")
     else:
-        provider_gap = _provider_census_gap(
-            expected_requests, shadow.provider_intervals
+        provider_gaps = (
+            _provider_boundary_gap(admission),
+            _provider_census_gap(expected_requests, shadow.provider_intervals),
         )
-        provider_requests_verified = provider_gap is None
-        if provider_gap is not None:
-            gaps.append(provider_gap)
+        provider_requests_verified = not any(provider_gaps)
+        gaps.extend(gap for gap in provider_gaps if gap is not None)
     if len(_identities(shadow.runs)) != len(shadow.runs):
         gaps.append("duplicate_run_identity")
     if admission.witness is None:
@@ -641,6 +655,11 @@ def compare(
         "conversation_id": admission.conversation_id,
         "origin": admission.origin,
         "externally_enumerated": admission.externally_enumerated,
+        "provider_request_observation": (
+            admission.provider_request_observation.model_dump()
+            if admission.provider_request_observation
+            else None
+        ),
         "provider_requests_verified": provider_requests_verified,
         "provider_request_fingerprint_base_fields": [
             "model",
@@ -721,6 +740,7 @@ def compare_verified_archive(
         "segments": len(seal.segments),
         "bytes": seal_ref.size + sum(segment.object.size for segment in seal.segments),
     }
+    observation = admission.provider_request_observation
     report["delivery_authorization"] = (
         DeliveryAuthorization(
             schema_version=3 if shadow.has_committed_tool_outcomes else 2,
@@ -731,8 +751,9 @@ def compare_verified_archive(
             ingress_receipts_sha256=digest(ingress_receipt_bytes),
             decoded_sha256=checksum.hexdigest(),
             provider_requests_verified=True,
+            provider_final_hop_source_sha256=observation.source_sha256,
         ).model_dump()
-        if report["shadow_eligible"]
+        if report["shadow_eligible"] and observation is not None
         else None
     )
     return report
@@ -813,6 +834,7 @@ def select(
                 and admission.external_run_ids is not None
                 and (not admission.expected_inputs or ingress_receipts is not None)
                 and admission.expected_provider_requests is not None
+                and _provider_boundary_gap(admission) is None
                 and admission.witness is not None
                 and item.facts == admission.witness
                 and not item.proof_gaps

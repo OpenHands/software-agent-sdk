@@ -86,7 +86,13 @@ def test_recorder_outputs_only_scoped_fingerprints_and_preserves_wire(
     expected_chat = _fingerprint("chat", "messages", json.loads(chat)["messages"], None)
     monkeypatch.setattr(sys, "argv", ["trajectory", "provider-census", str(closed)])
     main()
-    assert json.loads(capsys.readouterr().out) == [
+    inventory = json.loads(capsys.readouterr().out)
+    assert inventory["observation"] == {
+        "boundary": "gateway_ingress",
+        "conversation_id": str(conversation_id),
+        "source_sha256": hashlib.sha256(closed.read_bytes()).hexdigest(),
+    }
+    assert inventory["fingerprints"] == [
         expected_chat,
         _fingerprint(
             "responses",
@@ -146,7 +152,7 @@ def test_recorder_sequences_concurrent_complete_request_bodies(tmp_path):
         assert client.portal is not None
         client.portal.call(send_concurrently)
 
-    assert read_provider_census(tmp_path / f"{conversation_id}.jsonl") == [
+    assert read_provider_census(tmp_path / f"{conversation_id}.jsonl").fingerprints == [
         _fingerprint("model", "input", "second", None),
         _fingerprint("model", "input", "first", None),
     ]
