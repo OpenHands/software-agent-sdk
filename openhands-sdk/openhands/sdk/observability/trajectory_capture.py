@@ -39,6 +39,7 @@ from openhands.sdk.observability.trajectory_writer import (
 
 
 logger = get_logger(__name__)
+SHADOW_CHECKPOINT_STAGING_PREFIX = ".trajectory-checkpoint-"
 _MAX_STREAM_BYTES = 256 * 1024
 _REQUEST_FIELDS = frozenset(
     {
@@ -394,7 +395,9 @@ class ShadowCapture:
             try:
                 with (
                     ZipFile(file, "w") as archive,
-                    tempfile.TemporaryDirectory(dir=journal.path.parent) as spool,
+                    tempfile.TemporaryDirectory(
+                        dir=journal.path.parent, prefix=SHADOW_CHECKPOINT_STAGING_PREFIX
+                    ) as spool,
                 ):
                     manifest = {
                         "capture_id": journal.instance_id,
@@ -815,7 +818,9 @@ def _restore_spools(checkpoint: Path, paths: dict[str, Path]) -> bytes:
                 capture_id if name == "shadow" else manifest.get("witness_capture_id")
             )
             directory = staging.enter_context(
-                tempfile.TemporaryDirectory(dir=path.parent)
+                tempfile.TemporaryDirectory(
+                    dir=path.parent, prefix=SHADOW_CHECKPOINT_STAGING_PREFIX
+                )
             )
             backup = Path(directory) / path.name
             with archive.open(name) as source, backup.open("wb") as target:

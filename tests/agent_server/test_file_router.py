@@ -441,9 +441,15 @@ def test_download_trajectory_omits_acp_credential_dir(client, monkeypatch, tmp_p
         f".trajectory-{conversation_id}.zip.writer.lock",
         f".trajectory-ingress-{reference.hex}-accepted.json",
         f".trajectory-input-run-{reference}",
+        f"{conversation_id}.sqlite3",
+        f"{conversation_id}.sqlite3-wal",
+        f"{conversation_id}.sqlite3.writer.lock",
     }
     for checkpoint in checkpoints:
         (conversation_dir / checkpoint).write_bytes(b"private trajectory checkpoint")
+    staging = conversation_dir / "nested" / ".trajectory-checkpoint-staging"
+    staging.mkdir(parents=True)
+    (staging / "shadow").write_bytes(b"private checkpoint staging")
 
     _use_conversations_path(client, conversations_path)
 
@@ -458,6 +464,7 @@ def test_download_trajectory_omits_acp_credential_dir(client, monkeypatch, tmp_p
     assert f"{conversation_id.hex}/acp_notes.json" in names
     assert not any("/acp/" in n or n.endswith("/acp") for n in names)
     assert checkpoints.isdisjoint(Path(name).name for name in names)
+    assert not any(staging.name in name for name in names)
     assert b"rt-secret-123" not in blob
 
 
