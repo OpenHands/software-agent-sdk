@@ -482,3 +482,12 @@ class TestToolCallMatchingPropertyManipulationIndices(TestToolCallMatchingBase):
             action.id,
             first.id,
         ]
+
+
+def test_matching_provider_id_does_not_override_observation_owner() -> None:
+    action = create_action_event("response", "shared_call")
+    observation = create_observation_event(action).model_copy(
+        update={"action_id": "missing_action"}
+    )
+
+    assert View.from_events([action, observation]).events == []
