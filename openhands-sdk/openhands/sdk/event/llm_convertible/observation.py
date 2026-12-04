@@ -154,6 +154,7 @@ class AgentErrorEvent(ObservationBaseEvent):
     error: str = Field(..., description="The error message from the scaffold")
     action_id: EventID | None = Field(
         default=None,
+        strict=True,
         exclude_if=lambda value: value is None,
         description="The action id that this error is responding to, when known",
     )
