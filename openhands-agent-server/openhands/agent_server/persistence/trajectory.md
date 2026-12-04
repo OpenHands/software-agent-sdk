@@ -49,8 +49,9 @@ directories under `/tmp`. SQLite WAL needs a local filesystem.
 Enroll the conversation on both sides. A marked Cloud 404 settles receipts
 locally and stops Cloud uploads for that service lifetime. A marked Agent
 Server 412 identifies a forwarded request whose sandbox lacks enrollment.
-Both use `X-OpenHands-Trajectory-Error: capture-disabled`. Unmarked Cloud 404s
-remain retryable.
+Both use `X-OpenHands-Trajectory-Error: capture-disabled`. An unmarked Cloud 404
+keeps delivery pending and uses a jittered 15–30 second first retry followed
+by 30–60 second retries. The sender honors a longer `Retry-After`.
 
 Agent Server wakes the publisher when a journal or witness write commits.
 An accepted message checkpoints the spools into the persistent conversation
@@ -86,12 +87,15 @@ reached Cloud. Missing checkpoint, outbox, or independent Cloud evidence can
 leave a capture incomplete after storage loss.
 
 Pending delivery can protect an idle runtime or conversation from eviction for
-up to five minutes. After eviction, the next startup or conversation access
-uses the retained spools, checkpoint and outbox to resume delivery. Acknowledged
-run admissions and completed input receipts are consolidated in fixed-size
-packs. Keep the packs when moving a volume. The original request and acceptance,
-conflicts, pending receipts, and a recent sequence remain in the loose files
-for rollback compatibility. For an enrolled sender volume, keep a rollback
+up to five minutes. Startup and live conversation access resume delivery from
+the retained spools, checkpoint and outbox. After the Agent Server evicts a
+conversation from memory, fetching its catalog record also queues interrupted
+delivery for background recovery. Acknowledged run admissions and completed
+input receipts are consolidated in fixed-size packs. Keep the packs when
+moving a volume. Prior senders read the original request and acceptance from
+individual files to deduplicate a retry and reject a changed body. Keep those
+files along with conflicts, pending receipts and the latest loose sequence.
+For an enrolled sender volume, keep a rollback
 image that reads and enforces the local `gap` and `stop` phases. Sender commit
 `6bbbfae6db0a7bf35d5eb5558de44d13a4c93314` is a compatible rollback target and
 writes both phases itself. Earlier sender readers reject volumes containing

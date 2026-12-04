@@ -574,6 +574,17 @@ async def test_retries_after_the_run_finishes(tmp_path, monkeypatch):
     assert len(uploads) == 4 and len(set(uploads)) == 1
 
 
+def test_unmarked_receiver_404_uses_sparse_retry_and_honors_retry_after():
+    request = httpx.Request("GET", "https://cloud.test")
+    response = httpx.Response(404, request=request)
+    with pytest.raises(httpx.HTTPStatusError) as error:
+        response.raise_for_status()
+    assert 15 <= trajectory_webhook._retry_delay(error.value, 1) <= 30
+    assert 30 <= trajectory_webhook._retry_delay(error.value, 2) <= 60
+    response.headers["Retry-After"] = "75"
+    assert trajectory_webhook._retry_delay(error.value, 2) == 75
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("denied_method", "status"), [("GET", 401), ("POST", 403)])
 async def test_auth_failure_retries_a_backlog_after_writes_stop(

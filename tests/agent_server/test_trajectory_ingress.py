@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from openhands.agent_server.api import create_app
@@ -43,6 +44,8 @@ class Receiver:
     ingress_disabled: bool = False
     ingress_attempts: int = 0
     stall_ingress: bool = False
+    upload_status: int | None = None
+    upload_refused: ThreadEvent = field(default_factory=ThreadEvent)
     run_finished: ThreadEvent = field(default_factory=ThreadEvent)
 
     async def route(self, request: httpx.Request) -> httpx.Response:
@@ -68,6 +71,9 @@ class Receiver:
             self.admission_started.set()
             self.admissions[reference[0]] += 1
             return httpx.Response(204)
+        if self.upload_status is not None:
+            self.upload_refused.set()
+            return httpx.Response(self.upload_status)
         store = DirectoryStore(self.root / capture / stream)
         if request.method == "GET":
             through = archive_through(store, conversation)
@@ -457,24 +463,60 @@ async def test_compacted_acknowledgments_preserve_replay_and_pending_entries(
     assert not trajectory_ingress.has_pending(tmp_path)
 
 
-def test_aged_receiver_outage_stops_protecting_idle_service(pilot):
+@pytest.mark.parametrize("stream", ["ingress", "journal"])
+def test_catalog_recovers_interrupted_delivery_after_idle_eviction(pilot, stream):
     client, receiver, service = pilot
-    receiver.ingress_status = 503
+    identifier = service.stored.id
+    assert isinstance(client.app, FastAPI)
+    conversations = server_context_of(client.app).conversation_service
+    assert conversations is not None
+    assert client.portal is not None
     reference = uuid4()
-    path = f"/api/conversations/{service.stored.id}/events"
+    path = f"/api/conversations/{identifier}"
+    if stream == "ingress":
+        receiver.ingress_status = 503
+        refused = receiver.ingress_refused
+    else:
+        receiver.upload_status = 503
+        refused = receiver.upload_refused
     response = client.post(
-        path,
+        f"{path}/events",
         json=user_message(reference, run=False),
         headers={"Idempotency-Key": str(reference)},
     )
     assert response.status_code == 200
-    assert receiver.ingress_refused.wait(5)
-    assert client.portal is not None
+    assert refused.wait(5)
     assert not client.portal.call(service.is_idle_evictable)
+    if stream == "journal":
+        wait_for(lambda: len(receiver.receipts.get(reference.hex, [])) == 2)
+
     service._trajectory_keepalive_until = -1
     assert client.portal.call(service.is_idle_evictable)
-    client.portal.call(service.close)
-    assert trajectory_ingress.has_pending(service.conversation_dir)
+    client.portal.call(conversations._evict_idle_conversations, 0)
+    assert conversations._event_services == {}
+    attempts_before = receiver.ingress_attempts
+    if stream == "ingress":
+        assert trajectory_ingress.has_pending(service.conversation_dir)
+        receiver.stall_ingress = True
+        receiver.ingress_status = None
+    else:
+        receiver.upload_status = None
+
+    for _ in range(3):
+        assert client.get(path).status_code == 200
+    if stream == "ingress":
+        wait_for(lambda: receiver.ingress_attempts > attempts_before)
+        assert not receiver.receipts
+        receiver.stall_ingress = False
+    wait_for(lambda: len(receiver.receipts.get(reference.hex, [])) == 2)
+    capture = receipts_on_disk(service, reference)["requested"]["receipt"]["capture_id"]
+    store = DirectoryStore(receiver.root / capture / "journal")
+    wait_for(lambda: archive_through(store, str(identifier)) > 0)
+    assert [receipt["phase"] for receipt in receiver.receipts[reference.hex]] == [
+        "requested",
+        "accepted",
+    ]
+    assert not receiver.run_finished.is_set()
 
 
 @pytest.mark.parametrize("status", [401, 503])
