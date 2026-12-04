@@ -2630,7 +2630,8 @@ class TestEventServiceStartWithRunningStatus:
 
             # Set up mock state with RUNNING status and the unmatched action
             mock_state.execution_status = ConversationExecutionStatus.RUNNING
-            mock_state.events = [unmatched_action]
+            mock_state.events = EventLog(InMemoryFileStore())
+            mock_state.events.append(unmatched_action)
             mock_state.stats = MagicMock()
 
             # Setup mock agent
@@ -2659,6 +2660,8 @@ class TestEventServiceStartWithRunningStatus:
             assert len(error_event_calls) == 1
 
             error_event = error_event_calls[0][0][0]
+            assert error_event.action_id == unmatched_action.id
+            assert error_event.parent_id == unmatched_action.id
             assert error_event.tool_name == "terminal"
             assert error_event.tool_call_id == "call_1"
             assert "restart occurred" in error_event.error
@@ -2769,16 +2772,13 @@ class TestEventServiceStartWithRunningStatus:
             assert len(error_event_calls) == 0
 
     @pytest.mark.asyncio
-    async def test_start_skips_error_event_when_observation_already_exists(
-        self, event_service, tmp_path
+    @pytest.mark.parametrize(
+        "has_completed_sibling",
+        [pytest.param(False, id="same_action"), pytest.param(True, id="sibling")],
+    )
+    async def test_start_recovers_only_actions_without_their_own_observation(
+        self, event_service, tmp_path, has_completed_sibling
     ):
-        """Don't synthesize AgentErrorEvent if the loaded state already carries an
-        ObservationBaseEvent for the unmatched action's tool_call_id.
-
-        Reproduces the gap get_unmatched_actions misses: an ObservationEvent that
-        matches by tool_call_id but not by action_id (e.g. action_id rewritten on
-        replay) — without this guard we'd emit a duplicate observation-like event.
-        """
         event_service.conversations_dir = tmp_path
         conv_dir = tmp_path / event_service.stored.id.hex
         conv_dir.mkdir(parents=True, exist_ok=True)
@@ -2791,7 +2791,7 @@ class TestEventServiceStartWithRunningStatus:
             mock_state = _status_tracking_mock()
             mock_agent = MagicMock()
 
-            unmatched_action = ActionEvent(
+            action = ActionEvent(
                 source="agent",
                 thought=[TextContent(text="run ls")],
                 action=TerminalAction(command="ls"),
@@ -2805,19 +2805,27 @@ class TestEventServiceStartWithRunningStatus:
                 ),
                 llm_response_id="response_1",
             )
-            # Observation matches by tool_call_id but with a different action_id,
-            # so get_unmatched_actions still reports the action as unmatched.
-            stale_observation = ObservationEvent(
+            events = EventLog(InMemoryFileStore())
+            events.append(action)
+            completed_action = action
+            if has_completed_sibling:
+                completed_action = action.model_copy(
+                    update={"id": "sibling", "parent_id": action.id}
+                )
+                events.append(completed_action)
+            observation = ObservationEvent(
+                parent_id=completed_action.id,
                 observation=TerminalObservation.from_text(
                     "done", command="ls", exit_code=0
                 ),
-                action_id="some_other_action_id",
+                action_id=completed_action.id,
                 tool_name="terminal",
                 tool_call_id="call_1",
             )
+            events.append(observation)
 
             mock_state.execution_status = ConversationExecutionStatus.RUNNING
-            mock_state.events = [unmatched_action, stale_observation]
+            mock_state.events = events
             mock_state.stats = MagicMock()
 
             mock_agent.get_all_llms.return_value = []
@@ -2830,12 +2838,17 @@ class TestEventServiceStartWithRunningStatus:
             await event_service.start()
 
             assert mock_state.execution_status == ConversationExecutionStatus.ERROR
-            error_event_calls = [
-                call
+            errors = [
+                call[0][0]
                 for call in mock_conv._on_event.call_args_list
                 if isinstance(call[0][0], AgentErrorEvent)
             ]
-            assert len(error_event_calls) == 0
+            if has_completed_sibling:
+                (error,) = errors
+                assert error.action_id == action.id
+                assert error.parent_id == observation.id
+            else:
+                assert errors == []
 
     @pytest.mark.skipif(not shutil.which("git"), reason="git executable not found")
     @pytest.mark.asyncio
