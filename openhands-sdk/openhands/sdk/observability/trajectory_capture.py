@@ -226,6 +226,20 @@ class ShadowCapture:
         with self._guard("event"):
             body = event.model_dump(mode="json")
             event_id, kind = body["id"], body["kind"]
+            if kind == "AgentErrorEvent":
+                typed_body = event.model_dump(
+                    mode="json", context={"include_native_tool_outcome_fields": True}
+                )
+                if typed_body != body:
+                    self.append(
+                        "capture_gap",
+                        {
+                            "gap_id": event_id,
+                            "kind": "native_tool_outcome",
+                            "error_type": "LegacyEventFormat",
+                        },
+                    )
+                    body = typed_body
             data = {
                 "event_id": event_id,
                 "event_kind": kind,

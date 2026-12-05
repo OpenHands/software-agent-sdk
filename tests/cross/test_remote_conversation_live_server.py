@@ -431,11 +431,20 @@ def test_pending_question_blocks_goal_resume_over_http(
         conversation.close()
 
 
-def test_recovery_provenance_served_over_http_and_websocket(server_env):
+@pytest.mark.parametrize("compatible", [False, True])
+def test_recovery_provenance_served_over_http_and_websocket(
+    server_env, monkeypatch, compatible
+):
+    conversation_id = uuid4()
+    monkeypatch.setenv(
+        "OPENHANDS_NATIVE_TOOL_OUTCOME_COMPATIBLE_IDS",
+        str(conversation_id if compatible else uuid4()),
+    )
     recovery = AgentErrorEvent(
         error="Interrupted execution",
         tool_name="terminal",
         tool_call_id="interrupted_call",
+        action_id=str(uuid4()),
         recovery_reason="server_restart",
         classification=ErrorClassification(kind=FailureKind.INTERNAL, retryable=False),
     )
@@ -451,8 +460,16 @@ def test_recovery_provenance_served_over_http_and_websocket(server_env):
         host=server_env["host"], working_dir=str(server_env["workspace_path"])
     )
     agent = Agent(llm=LLM(model="gpt-4o-mini", api_key=SecretStr("test")), tools=[])
-    conversation: RemoteConversation = Conversation(
-        agent=agent, workspace=workspace, callbacks=[on_event], visualizer=None
+    workspace.client.post(
+        "/api/conversations",
+        json={
+            "conversation_id": str(conversation_id),
+            "agent": agent.model_dump(mode="json", context={"expose_secrets": True}),
+            "workspace": {"working_dir": workspace.working_dir},
+        },
+    ).raise_for_status()
+    conversation = RemoteConversation.attach(
+        workspace, conversation_id, callbacks=[on_event], visualizer=None
     )
     try:
         event_service = server_env["conversation_service"]._event_services[
@@ -463,6 +480,7 @@ def test_recovery_provenance_served_over_http_and_websocket(server_env):
         websocket_event = received[0]
         assert isinstance(websocket_event, AgentErrorEvent)
         assert websocket_event.recovery_reason == "server_restart"
+        assert websocket_event.action_id == (recovery.action_id if compatible else None)
 
         event_path = f"/api/conversations/{conversation.id}/events"
         with httpx.Client(base_url=server_env["host"]) as client:
@@ -474,6 +492,8 @@ def test_recovery_provenance_served_over_http_and_websocket(server_env):
             search.raise_for_status()
 
         assert single.json()["recovery_reason"] == "server_restart"
+        assert ("action_id" in single.json()) is compatible
+        assert ("action_id" in search.json()["items"][0]) is compatible
         assert [Event.model_validate(item) for item in search.json()["items"]] == [
             websocket_event
         ]
