@@ -85,6 +85,32 @@ def test_llm_config_post_init_reasoning_effort_default():
     assert config.reasoning_effort == "xhigh"
 
 
+def test_minimax_m4_defaults_context_output_and_effort():
+    """Unset M4 config uses the official context, output cap, and max effort."""
+    config = LLM(model="minimax/minimax-m4", usage_id="test-llm")
+    assert config.reasoning_effort == "max"
+    assert config.max_input_tokens == 1_000_000
+    assert config.max_output_tokens == 131_072
+    assert config.effective_max_input_tokens == 1_000_000
+    assert config.effective_max_output_tokens == 131_072
+
+    explicit = LLM(
+        model="minimax/MiniMax-M4",
+        reasoning_effort="low",
+        max_output_tokens=1024,
+        max_input_tokens=32_000,
+        usage_id="test-llm",
+    )
+    assert explicit.reasoning_effort == "low"
+    assert explicit.max_output_tokens == 1024
+    assert explicit.max_input_tokens == 32_000
+
+    # ``none`` is not an M4 effort. The caller can still set it; the chat
+    # options path omits it rather than sending a value the API rejects.
+    omitted = LLM(model="MiniMax-M4", reasoning_effort="none", usage_id="test-llm")
+    assert omitted.reasoning_effort == "none"
+
+
 def test_llm_config_post_init_azure_api_version():
     """Test that Azure models get default API version."""
     config = LLM(model="azure/gpt-4o-mini", usage_id="test-llm")

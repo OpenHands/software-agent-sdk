@@ -343,6 +343,21 @@ def test_metadata_drives_adaptive_thinking_and_sampling():
     assert features.supports_prompt_cache is True
 
 
+def test_minimax_m4_thinking_is_adaptive_and_effort_capable():
+    """M4 always uses adaptive thinking and accepts reasoning effort."""
+    for model in (
+        "minimax-m4",
+        "minimax/MiniMax-M4",
+        "minimax/minimax-m4",
+        "openhands/minimax-m4",
+    ):
+        features = get_features(model)
+        assert features.thinking_mode == "adaptive", model
+        assert features.supports_extended_thinking is False, model
+        assert features.supports_reasoning_effort is True, model
+        assert features.sources["thinking_mode"] == "sdk", model
+
+
 def test_claude_sonnet_5_5_uses_adaptive_thinking():
     """Claude Sonnet 5.5 runs adaptive thinking by default and must not be
     forced onto the manual extended-thinking path used by Sonnet 4.5/4.6."""
