@@ -1,17 +1,23 @@
 """Tests for the GraySwanAnalyzer class."""
 
 import json
+import uuid
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
 from pydantic import SecretStr
 
+from openhands.sdk import LLM, Agent
+from openhands.sdk.conversation.state import ConversationState
 from openhands.sdk.event import ActionEvent, MessageEvent, SystemPromptEvent
 from openhands.sdk.llm import Message, MessageToolCall, TextContent
 from openhands.sdk.security.grayswan import GraySwanAnalyzer
 from openhands.sdk.security.risk import SecurityRisk
 from openhands.sdk.tool import Action
+from openhands.sdk.utils.cipher import Cipher
+from openhands.sdk.workspace import LocalWorkspace
 
 
 class GraySwanTestAction(Action):
@@ -137,6 +143,47 @@ class TestGraySwanAnalyzerInit:
                 low_threshold=0.5,
                 medium_threshold=0.5,
             )
+
+
+def test_grayswan_api_key_survives_conversation_resume_with_cipher(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("GRAYSWAN_API_KEY", raising=False)
+    cipher = Cipher(secret_key="grayswan-test-key")
+    conversation_id = uuid.uuid4()
+    workspace = LocalWorkspace(working_dir=str(tmp_path))
+    persistence_dir = str(tmp_path / conversation_id.hex)
+    state = ConversationState.create(
+        id=conversation_id,
+        agent=Agent(llm=LLM(model="gpt-4o-mini", usage_id="actor"), tools=[]),
+        workspace=workspace,
+        persistence_dir=persistence_dir,
+        cipher=cipher,
+    )
+    state.security_analyzer = GraySwanAnalyzer(api_key=SecretStr("gs-secret"))
+
+    resumed = ConversationState.create(
+        id=conversation_id,
+        agent=None,
+        workspace=workspace,
+        persistence_dir=persistence_dir,
+        cipher=cipher,
+    )
+
+    assert isinstance(resumed.security_analyzer, GraySwanAnalyzer)
+    assert resumed.security_analyzer.api_key is not None
+    assert resumed.security_analyzer.api_key.get_secret_value() == "gs-secret"
+
+
+def test_redacted_grayswan_key_is_not_reused_as_a_credential(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GRAYSWAN_API_KEY", raising=False)
+    analyzer = GraySwanAnalyzer(api_key=SecretStr("gs-secret"))
+
+    restored = GraySwanAnalyzer.model_validate_json(analyzer.model_dump_json())
+
+    assert restored.api_key is None
 
 
 class TestGraySwanAnalyzerViolationMapping:
