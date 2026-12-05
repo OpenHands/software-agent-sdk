@@ -217,7 +217,9 @@ class ShadowCapture:
         self._sink = _sink if _sink is not None else self
         self.child_scope_data: dict[str, str] = {}
         if _sink is None:
-            self._writer = TrajectoryWriter(self._persist_writes)
+            self._writer = TrajectoryWriter(
+                self._persist_writes, self._checkpoint_writer_failure
+            )
             self._append_witness(
                 "capture_contract", {"version": 2}, "capture_contract:v2"
             )
@@ -609,6 +611,37 @@ class ShadowCapture:
         self._shadow_write_failed = False
         self.witness = None
 
+    def _checkpoint_writer_failure(self, error_type: str) -> None:
+        self._fail_writer()
+        journal, witness = self.journal, self._checkpoint_witness
+        data = {
+            "gap_id": uuid4().hex,
+            "kind": "checkpoint",
+            "error_type": error_type,
+        }
+        evidence = boundary_evidence("capture_gap", None, data, ())
+        if witness is not None and evidence is not None:
+            key, checksum = evidence
+            try:
+                witness.append(
+                    "receipt", {"key": key, "sha256": checksum}, record_id=key
+                )
+            except Exception as error:
+                logger.error(
+                    "Trajectory witness checkpoint failed for %s (%s)",
+                    self.conversation_id,
+                    type(error).__name__,
+                )
+        if journal is not None:
+            try:
+                journal.append("capture_gap", data)
+            except Exception as error:
+                logger.error(
+                    "Trajectory shadow checkpoint failed for %s (%s)",
+                    self.conversation_id,
+                    type(error).__name__,
+                )
+
     @contextmanager
     def _guard(self, kind: str) -> Iterator[None]:
         try:
@@ -748,12 +781,14 @@ class ShadowCapture:
     def _persist_writes(
         self, sessions: JournalSessions, writes: list[CaptureWrite]
     ) -> None:
+        witness = self.witness
+        journal = self.journal if not self.shadow_failed else None
         receipts = [item.witness for item in writes if item.witness is not None]
         records = [item.shadow for item in writes if item.shadow is not None]
         wrote = False
-        if self.witness is not None and receipts:
+        if witness is not None and receipts:
             try:
-                sessions.write(self.witness, receipts)
+                sessions.write(witness, receipts)
                 wrote = True
             except Exception as error:
                 self.witness = None
@@ -774,9 +809,9 @@ class ShadowCapture:
                     self.conversation_id,
                     type(error).__name__,
                 )
-        if self.journal is not None and not self.shadow_failed and records:
+        if journal is not None and records:
             try:
-                sessions.write(self.journal, records)
+                sessions.write(journal, records)
                 wrote = True
             except Exception as error:
                 self.shadow_failed = True

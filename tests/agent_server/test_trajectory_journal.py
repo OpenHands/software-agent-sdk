@@ -72,7 +72,12 @@ from openhands.sdk.observability.trajectory_capture import (
     use_admission,
     use_ingress,
 )
-from openhands.sdk.observability.trajectory_journal import Journal, JournalEntry, encode
+from openhands.sdk.observability.trajectory_journal import (
+    Journal,
+    JournalEntry,
+    boundary_evidence,
+    encode,
+)
 from openhands.sdk.tool.builtins.think import ThinkObservation, ThinkTool
 from openhands.sdk.workspace import LocalWorkspace
 
@@ -464,7 +469,7 @@ async def test_stalled_writer_defers_sender_lease_release(tmp_path, monkeypatch)
         owner._start_trajectory_upload(capture)
         await asyncio.wait_for(publish_started.wait(), 2)
         append = asyncio.create_task(
-            asyncio.to_thread(capture.append, "capture_gap", {"gap_id": "stalled"})
+            asyncio.to_thread(capture.append, "fork", {"marker": "stalled"})
         )
         closing = None
         try:
@@ -498,6 +503,16 @@ async def test_stalled_writer_defers_sender_lease_release(tmp_path, monkeypatch)
                 with Journal.writer_lock(spool.path):
                     pass
             assert checkpoint.read_bytes() == baseline
+            with journal.read() as (_, rows):
+                (gap,) = (record for record, _ in rows if record.kind == "capture_gap")
+            assert gap.data["kind"] == "checkpoint"
+            assert gap.data["error_type"] == "TimeoutError"
+            evidence = boundary_evidence(gap.kind, gap.run_id, gap.data, ())
+            assert evidence is not None
+            key, checksum = evidence
+            receipt = witness.get_record(key)
+            assert receipt is not None
+            assert receipt.data == {"key": key, "sha256": checksum}
         finally:
             await asyncio.to_thread(contender.release, claim.generation)
 
@@ -1159,6 +1174,93 @@ def test_witness_reports_admission_and_survives_shadow_failure(tmp_path, monkeyp
     assert f"run_start:{ticket.run_id}" in result["stores"]["shadow"]["missing"]
     assert f"run_end:{ticket.run_id}" in result["stores"]["shadow"]["missing"]
     assert f"run_start:{abandoned.run_id}" not in expected.evidence
+
+
+def test_failed_witness_batch_records_gap_and_keeps_captured_payload(
+    tmp_path, monkeypatch
+):
+    journal = Journal(tmp_path / "shadow", "conversation")
+    witness = Journal(tmp_path / "witness", "conversation")
+
+    def failed_write(db, entries):
+        raise OSError("witness disk unavailable")
+
+    with (
+        closing(ShadowCapture(journal, witness)) as capture,
+        capture_run(capture, lambda: None, lambda: "finished"),
+    ):
+        monkeypatch.setattr(witness, "_insert_batch", failed_write)
+        payload = {"delta": ["original"]}
+        capture.append(
+            "stream_fragment", {"attempt_id": "id", "index": 0}, payloads=(payload,)
+        )
+        payload["delta"].append("mutated")
+        capture.flush()
+        assert capture.witness is None
+
+    with journal.read() as (_, rows):
+        records = list(rows)
+    assert [record.kind for record, _ in records] == [
+        "run_start",
+        "stream_fragment",
+        "capture_gap",
+        "run_end",
+    ]
+    assert list(records[1][1].values()) == [{"delta": ["original"]}]
+    assert records[2][0].data["kind"] == "witness"
+    assert records[2][0].data["error_type"] == "OSError"
+
+
+def test_stalled_writer_checkpoints_committed_prefix(tmp_path, monkeypatch):
+    monkeypatch.setattr(trajectory_writer, "_STALL_SECONDS", 0.1)
+    journal = Journal(tmp_path / "shadow", "conversation")
+    witness = Journal(tmp_path / "witness", "conversation")
+    writing = threading.Event()
+    release = threading.Event()
+    insert = journal._insert_batch
+
+    def stall(db, entries):
+        sequences = insert(db, entries)
+        if entries[0].record_id == "in-flight":
+            writing.set()
+            assert release.wait(5)
+        return sequences
+
+    with closing(ShadowCapture(journal, witness, origin="evaluation")) as capture:
+        ticket = capture.admit()
+        assert ticket is not None
+        try:
+            with (
+                use_admission(ticket),
+                capture_run(capture, lambda: None, lambda: "finished"),
+            ):
+                monkeypatch.setattr(journal, "_insert_batch", stall)
+                capture.append("fork", {"marker": "in-flight"}, record_id="in-flight")
+                assert writing.wait(2)
+                capture.append("fork", {"marker": "queued"})
+                capture.flush()
+                assert not capture.enabled
+                with journal.read() as (head, _):
+                    assert head == 1
+        finally:
+            release.set()
+            if (writer := capture._writer._thread) is not None:
+                writer.join(timeout=2)
+                assert not writer.is_alive()
+
+    records = _records(journal, tmp_path / "archive")
+    assert [item.record.kind for item in records] == [
+        "run_start",
+        "fork",
+        "capture_gap",
+    ]
+    assert records[1].record.data == {"marker": "in-flight"}
+    checkpoint = records[2].record.data
+    admission = read_witness(witness, "evaluation", {ticket.run_id})
+    report = compare(admission, coverage(iter(records)), None)
+    assert f"capture_gap:{checkpoint['gap_id']}" in admission.evidence
+    assert "checkpoint:TimeoutError" in report["shadow_gaps"]
+    assert not report["shadow_eligible"]
 
 
 def test_seal_rejects_divergent_prefix_and_appends_only_tail(tmp_path):

@@ -97,29 +97,34 @@ def test_capture_close_times_out_during_session_teardown(tmp_path, monkeypatch):
         thread.join(timeout=2)
 
     assert not thread.is_alive()
-    with journal.read() as (head, _):
-        assert head == 1
+    with journal.read() as (head, rows):
+        assert head == 2
+        record, checkpoint = [record for record, _ in rows]
+    assert record.kind == "record"
+    assert checkpoint.kind == "capture_gap"
+    assert checkpoint.data["kind"] == "checkpoint"
+    assert checkpoint.data["error_type"] == "TimeoutError"
 
 
 @pytest.mark.parametrize(
-    ("wait", "max_wait", "complete"),
+    ("wait", "delay", "max_wait", "complete"),
     [
-        ("submit", 5.0, True),
-        ("flush", 5.0, True),
-        ("close", 5.0, True),
-        ("flush", 0.8, False),
+        ("submit", 0.3, None, True),
+        ("flush", 1.4, None, True),
+        ("close", 0.3, None, True),
+        ("flush", 0.3, 0.8, False),
     ],
 )
 def test_slow_batches_progress_within_wait_budget(
-    tmp_path, monkeypatch, wait, max_wait, complete
+    tmp_path, monkeypatch, wait, delay, max_wait, complete
 ):
-    monkeypatch.setattr(trajectory_writer, "_STALL_SECONDS", 0.7)
-    monkeypatch.setattr(trajectory_writer, "_MAX_WAIT_SECONDS", max_wait)
+    if max_wait is not None:
+        monkeypatch.setattr(trajectory_writer, "_MAX_WAIT_SECONDS", max_wait)
     monkeypatch.setattr(trajectory_writer, "_PENDING_BYTES", 4096)
     journal = Journal(tmp_path, "conversation")
 
     def write(sessions, writes):
-        sleep(0.3)
+        sleep(delay)
         sessions.write(journal, [entry.shadow for entry in writes if entry.shadow])
 
     writer = TrajectoryWriter(write)
