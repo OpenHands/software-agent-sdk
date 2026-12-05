@@ -407,9 +407,10 @@ def test_comparison_binds_accepted_ingress_and_decoded_archive(
     observation = admission.provider_request_observation
     assert observation is not None
     assert comparison["delivery_authorization"] == {
-        "schema_version": 2,
+        "schema_version": 4,
         "provider_requests_verified": True,
         "provider_final_hop_source_sha256": observation.source_sha256,
+        "delivery_limitations": [],
         "ingress_input_dispatches_sha256": digest(
             encode(comparison["ingress_input_dispatches"])
         ),
@@ -728,9 +729,10 @@ def test_comparison_rejects_missing_or_reordered_provider_requests(
         "witness",
         "omitted_census",
         "null_census",
-        "gateway_census",
         "untyped_census",
         "foreign_census",
+        "foreign_gateway",
+        "conflicting_gateway",
     ],
 )
 def test_compare_cli_fails_closed(
@@ -749,12 +751,14 @@ def test_compare_cli_fails_closed(
         del inventory["expected_provider_requests"]
     elif invalid == "null_census":
         inventory["expected_provider_requests"] = None
-    elif invalid == "gateway_census":
-        inventory["provider_request_observation"]["boundary"] = "gateway_ingress"
     elif invalid == "untyped_census":
         del inventory["provider_request_observation"]
-    elif invalid == "foreign_census":
+    elif invalid in {"foreign_census", "foreign_gateway"}:
         inventory["provider_request_observation"]["conversation_id"] = "other"
+    elif invalid == "conflicting_gateway":
+        inventory["expected_provider_requests"] = ["0" * 64]
+    if invalid in {"foreign_gateway", "conflicting_gateway"}:
+        inventory["provider_request_observation"]["boundary"] = "gateway_ingress"
     inventory_file.write_bytes(
         b"not JSON" if invalid == "malformed" else encode(inventory)
     )
@@ -781,21 +785,58 @@ def test_compare_cli_fails_closed(
     else:
         assert failure.value.code == 1
         report = json.loads(output.out)
-        if invalid == "witness":
-            assert report["shadow_gaps"] == ["missing_capture_witness_v2"]
-        elif invalid in {"omitted_census", "null_census"}:
-            assert report["shadow_gaps"] == ["missing_provider_request_inventory"]
-            assert report["provider_requests_verified"] is None
-        else:
-            gap = (
-                "provider_request_observation_conversation_mismatch"
-                if invalid == "foreign_census"
-                else "provider_request_boundary_unverified"
-            )
-            assert report["shadow_gaps"] == [gap]
-            assert report["provider_requests_verified"] is False
+        assert report["shadow_gaps"] == [
+            {
+                "witness": "missing_capture_witness_v2",
+                "omitted_census": "missing_provider_request_inventory",
+                "null_census": "missing_provider_request_inventory",
+                "untyped_census": "missing_provider_request_observation",
+                "foreign_census": "provider_request_observation_conversation_mismatch",
+                "foreign_gateway": "provider_request_observation_conversation_mismatch",
+                "conflicting_gateway": "provider_request_count:0/1",
+            }[invalid]
+        ]
+        assert report["provider_requests_verified"] is (invalid == "witness")
+        assert report["delivery_limitations"] == []
         assert report["shadow_eligible"] is False
         assert report["delivery_authorization"] is None
+
+
+@pytest.mark.parametrize("gateway", [False, True])
+def test_complete_archive_without_final_hop_is_authorized_with_limitation(
+    enrolled_archive, gateway
+):
+    store, ref, admission, receipts, *_ = enrolled_archive
+    inventory = admission.model_dump(mode="json")
+    if gateway:
+        inventory["provider_request_observation"]["boundary"] = "gateway_ingress"
+    else:
+        del inventory["expected_provider_requests"]
+        del inventory["provider_request_observation"]
+
+    def compare(inventory):
+        return compare_verified_archive(
+            store, ref, encode(inventory), ingress_receipt_bytes=encode(receipts)
+        )
+
+    report = compare(inventory)
+    assert report["shadow_eligible"]
+    assert report["shadow_gaps"] == []
+    assert report["delivery_limitations"] == ["provider_request_boundary_unverified"]
+    proof = report["delivery_authorization"]
+    assert proof["schema_version"] == 4
+    assert proof["delivery_limitations"] == report["delivery_limitations"]
+    assert (
+        proof["provider_requests_verified"]
+        is report["provider_requests_verified"]
+        is False
+    )
+    assert proof["provider_final_hop_source_sha256"] is None
+
+    del inventory["witness"]
+    report = compare(inventory)
+    assert report["shadow_gaps"] == ["missing_capture_witness_v2"]
+    assert report["delivery_authorization"] is None
 
 
 @pytest.mark.parametrize(
@@ -995,10 +1036,15 @@ def test_migration_requires_inputs_and_final_prefix(enrolled_archive):
         "verified",
     )
     assert select(admission, [verified]) == (verified, "recoverable_prefix")
-    missing_census = admission.model_copy(update={"expected_provider_requests": None})
+    missing_census = admission.model_copy(
+        update={
+            "expected_provider_requests": None,
+            "provider_request_observation": None,
+        }
+    )
     assert select(missing_census, [verified], ingress_receipts=ingress) == (
         verified,
-        "recoverable_prefix",
+        "verified_with_limitations",
     )
     newer = verified.model_copy(update={"through": 5})
     assert select(admission, [newer], ingress_receipts=ingress) == (
@@ -1173,7 +1219,7 @@ def test_coverage_separates_worker_completion_from_native_outcome(tmp_path, outc
     assert report["shadow_eligible"] is eligible
     assert (report["delivery_authorization"] is not None) is eligible
     if eligible:
-        assert report["delivery_authorization"]["schema_version"] == 2
+        assert report["delivery_authorization"]["schema_version"] == 4
     assert ("unbound_agent_error:extra-error" in report["shadow_gaps"]) is (
         outcomes == "orphan_tool_error"
     )
@@ -1186,7 +1232,11 @@ def test_coverage_separates_worker_completion_from_native_outcome(tmp_path, outc
             "conversation",
         )
         old_admission = admission.model_copy(
-            update={"witness": None, "expected_provider_requests": None}
+            update={
+                "witness": None,
+                "expected_provider_requests": None,
+                "provider_request_observation": None,
+            }
         )
         assert select(old_admission, [candidate]) == (candidate, "recoverable_prefix")
     assert ("unbound_worker_outcome:left-late" in report["shadow_gaps"]) is (
@@ -1391,7 +1441,7 @@ def test_committed_event_authorization(tmp_path, case, gap, worker_timing):
         assert report["delivery_authorization"] is None
     else:
         assert report["shadow_eligible"], report["shadow_gaps"]
-        assert report["delivery_authorization"]["schema_version"] == 3
+        assert report["delivery_authorization"]["schema_version"] == 5
         assert observed.actions["action"] == [status]
 
 
@@ -1574,6 +1624,6 @@ def test_authorizes_only_complete_witnessed_interrupted_workers(tmp_path, case, 
         assert report["delivery_authorization"] is None
     else:
         assert report["shadow_eligible"], report["shadow_gaps"]
-        assert report["delivery_authorization"]["schema_version"] == 3
+        assert report["delivery_authorization"]["schema_version"] == 5
         assert observed.actions == {action_id: ["cancelled"]}
         assert observed.executions == {execution_id: late_status}

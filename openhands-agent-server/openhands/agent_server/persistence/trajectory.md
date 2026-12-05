@@ -183,11 +183,12 @@ journal from the same capture hook. Separate storage can expose a missing or
 changed journal record. A call that bypasses the hook can be absent from both.
 An independent transport observer is needed to detect that omission, including
 for child and auxiliary calls. Old witnesses remain readable for
-recovery. Delivery uses version 3 authorization when an event carries committed
-tool outcome metadata and version 2 for historical archives without this metadata.
-Upgrade exporters before enabling delivery from newer archives.
+recovery. New comparisons use version 5 authorization for archives with committed
+tool outcome metadata and version 4 for archives without it. Versions 2 and 3
+only represented delivery with a bound final-hop recording. Upgrade exporters
+before using the new comparisons.
 
-For delivery, pass the trusted, independently observed final-hop recording
+When available, pass the trusted, independently observed final-hop recording
 with `--provider-final-hop-requests final-hop-requests.json` to `witness`.
 Include every provider-facing dispatch in the observer's order, including
 retries, fallbacks and child and auxiliary calls. The witness CLI computes
@@ -207,9 +208,14 @@ overlapping SDK attempt intervals can arrive in either order. The comparator
 rejects a reversed pair when one attempt ended before the other started. The
 authorization binds the inventory through the admission digest and includes
 `provider_requests_verified: true` and `provider_final_hop_source_sha256`.
-Gateway-only observations, untyped legacy inventories and missing observations
-limit selection to private recovery. For direct-provider or customer-key
-traffic, deliver only when the independent observer covered that route.
+An otherwise eligible archive without a final-hop recording can be delivered
+with the explicit limitation `provider_request_boundary_unverified`. A matching
+gateway-only census carries the same limitation. The comparison and authorization
+both retain the limitation, set `provider_requests_verified` to false, and leave
+the authorization's final-hop digest null. Contradictory or invalid supplied
+evidence still blocks delivery. Recompute untyped legacy inventories from their
+original recordings to compare them under this policy. The limitation also
+applies when direct-provider or customer-key traffic lacks a final-hop observer.
 Use an empty `requests` array only for a trusted recording that covered the
 entire conversation and saw zero dispatches.
 
@@ -239,10 +245,11 @@ produces a hold.
 `verified` identifies an exact match to the independently supplied final
 watermark, with independent run enumeration and matching ingress receipts when
 applicable.
-`recoverable_prefix` identifies a candidate covering the available inventory
-when the final boundary is unverified or the candidate runs beyond it. Use the
-latter to preserve recoverable history. Both selection statuses serve migration
-review. Delivery requires a separate positive comparison receipt.
+`verified_with_limitations` identifies an otherwise exact match when the provider
+final hop is unverified. `recoverable_prefix` identifies a candidate covering
+the available inventory when the final archive watermark is unverified or the
+candidate runs beyond it. Use these statuses for migration review. Delivery
+requires a separate positive comparison receipt.
 
 Publish an immutable version of the selection manifest and preserve the
 references used by earlier deliveries. Verify each referenced object and

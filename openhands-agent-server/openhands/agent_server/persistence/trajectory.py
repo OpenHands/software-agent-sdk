@@ -60,7 +60,7 @@ def main() -> None:
     provider.add_argument(
         "--expected-provider-requests",
         type=Path,
-        help="Gateway ingress inventory from provider-census for private comparison",
+        help="Gateway ingress inventory from provider-census (boundary unverified)",
     )
     provider.add_argument(
         "--provider-final-hop-requests",
