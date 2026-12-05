@@ -6,7 +6,7 @@ from itertools import islice
 from pathlib import Path
 from threading import RLock
 from typing import Annotated, Literal
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 from pydantic import BaseModel, Field, TypeAdapter
@@ -263,6 +263,13 @@ class IngressOutbox:
         with self._lock:
             return (reference, "completed") in self._entries
 
+    def has_admissions(self, capture_id: str) -> bool:
+        with self._lock:
+            return any(
+                phase == "admitted" and entry.receipt.capture_id == capture_id
+                for (_, phase), entry in self._entries.items()
+            )
+
     def unresolved_input_runs(self, capture_id: str) -> set[str]:
         with self._lock:
             return {
@@ -276,6 +283,29 @@ class IngressOutbox:
                 and reference not in self._conflicts
                 and isinstance(event_id := entry.receipt.body.get("event_id"), str)
             }
+
+    def complete_resumed_input(self, capture_id: str, event_id: str) -> bool:
+        reference = UUID(event_id).hex
+        with self._lock:
+            accepted = self._entries.get((reference, "accepted"))
+            if (
+                accepted is None
+                or accepted.receipt.capture_id != capture_id
+                or accepted.receipt.body.get("kind") != "input"
+                or accepted.receipt.body.get("run_requested") is not True
+                or accepted.receipt.body.get("event_id") != event_id
+                or (reference, "completed") in self._entries
+            ):
+                return False
+            return self._record(
+                accepted.receipt.model_copy(
+                    update={
+                        "phase": "completed",
+                        "body": {**accepted.receipt.body, "phase": "completed"},
+                    }
+                ),
+                local=accepted.delivery == "local",
+            )
 
     def stopped_after_request(self, reference: str) -> bool:
         with self._lock:
@@ -358,6 +388,20 @@ class IngressOutbox:
                             )
                             return
                         route_probe = response.status_code == 404
+                        if (
+                            response.status_code == 422
+                            and receipt.phase == "completed"
+                            and receipt.body.get("forwarded") is True
+                        ):
+                            # Older receivers accept only forwarded acceptance.
+                            await asyncio.to_thread(self._settle, entry, "local")
+                            logger.warning(
+                                "Cloud declined resumed input %s for %s. "
+                                "Retry the original request key.",
+                                receipt.reference,
+                                conversation_id,
+                            )
+                            continue
                         if response.status_code not in {400, 409, 422}:
                             raise
                         await asyncio.to_thread(self._settle, entry, "conflict")

@@ -322,6 +322,10 @@ class _RunDispatch:
         self.changed.set()
 
 
+class _SavedInputMoved(Exception):
+    pass
+
+
 @dataclass
 class EventService:
     """
@@ -1345,7 +1349,11 @@ class EventService:
                         self._callback_wrapper(saved)
                     disposition = (
                         await self.run_state_op(
-                            self._claim_input_run, receipt, event_id, newly_saved
+                            self._claim_input_run,
+                            capture.capture_id,
+                            receipt,
+                            event_id,
+                            newly_saved,
                         )
                         if run
                         else None
@@ -1360,6 +1368,7 @@ class EventService:
                         run_slot,
                         local_only,
                         disposition,
+                        newly_saved,
                     )
             finally:
                 self._start_trajectory_receipts()
@@ -1386,7 +1395,9 @@ class EventService:
         try:
             with self._input_run_write_lock:
                 stored = self._input_run_path(event_id).read_text()
-                if stored == "pending" or stored.startswith("attempt:"):
+                if stored in {"pending", "ready", "capacity_refused"} or stored == (
+                    f"attempt:{run_id}"
+                ):
                     self._save_input_run(event_id, f"seen:{run_id}")
         except FileNotFoundError:
             return
@@ -1398,16 +1409,13 @@ class EventService:
         assert outbox is not None
         pending = set()
         for event_id in outbox.unresolved_input_runs(capture_id):
-            with suppress(OSError, ValueError):
-                if str(UUID(event_id)) != event_id:
-                    continue
-                stored = self._input_run_path(event_id).read_text()
-                if stored == "pending" or stored.startswith("attempt:"):
+            with suppress(ValueError):
+                if str(UUID(event_id)) == event_id:
                     pending.add(event_id)
         return pending
 
     def _claim_input_run(
-        self, receipt: IngressReceipt, event_id: str, newly_saved: bool
+        self, capture_id: str, receipt: IngressReceipt, event_id: str, newly_saved: bool
     ) -> str:
         outbox = self._trajectory_ingress
         assert outbox is not None
@@ -1421,16 +1429,30 @@ class EventService:
             raise Unavailable(
                 "Trajectory input run disposition is unavailable"
             ) from error
-        if stored not in {"new", "capacity_refused"} and (
-            stored != "pending" or not newly_saved
+        if stored in {"new", "ready", "pending", "capacity_refused"} and (
+            outbox.stopped_after_request(receipt.reference)
         ):
-            return stored if stored not in {"claimed", "completed"} else "ambiguous"
-        if outbox.stopped_after_request(receipt.reference):
             self._save_input_run(event_id, "not_dispatched")
             return "not_dispatched"
-        if stored != "pending":
-            self._save_input_run(event_id, "pending")
+        unadmitted = stored == "pending" and (
+            newly_saved or not outbox.has_admissions(capture_id)
+        )
+        if stored not in {"new", "ready", "capacity_refused"} and not unadmitted:
+            return (
+                "ambiguous"
+                if stored in {"claimed", "completed", "resolved"}
+                else stored
+            )
+        if stored in {"new", "capacity_refused"}:
+            self._save_input_run(event_id, "ready")
         return "claimed"
+
+    def _unresolved_input_conflict(self) -> Conflict:
+        return Conflict(
+            "Trajectory input run disposition is unresolved. Review the conversation "
+            f"and resume with POST /api/conversations/{self.stored.id}/run.",
+            extra={"trajectory_run_unresolved": True},
+        )
 
     @staticmethod
     def _input_run_reached_outcome(
@@ -1438,14 +1460,20 @@ class EventService:
         capture: ShadowCapture,
         event_id: str,
         run_id: str,
-        seen: bool,
     ) -> bool:
         journal = capture.journal
         if journal is None:
             return False
-        if not seen:
-            start = journal.get_record(f"run_start:{run_id}")
-            if start is None or start.data.get("branch_head") != event_id:
+        start = journal.get_record(f"run_start:{run_id}")
+        if start is None:
+            return False
+        if start.data.get("branch_head") != event_id:
+            observed = journal.get_record(f"input_dispatch:{run_id}:{event_id}")
+            if (
+                observed is None
+                or observed.run_id != run_id
+                or observed.data.get("event_id") != event_id
+            ):
                 return False
         end = journal.get_record(f"run_end:{run_id}")
         if end is None or end.data.get("status") not in {
@@ -1473,12 +1501,12 @@ class EventService:
         run_slot: RunSlot | None,
         local_only: bool,
         disposition: str,
+        newly_saved: bool,
     ) -> None:
         if disposition == "completed":
             self._input_dispatch_watch.discard(event_id)
             return
         if disposition == "not_dispatched":
-            self._input_dispatch_watch.discard(event_id)
             raise Unavailable("Trajectory input run was not dispatched")
         outbox = self._trajectory_ingress
         assert outbox is not None
@@ -1490,20 +1518,32 @@ class EventService:
         try:
             if disposition == "claimed":
                 try:
-                    dispatched = await self._run_message(
-                        interrupt_generation,
-                        run_slot,
-                        input_id=event_id,
-                        on_admitted=admitted,
-                    )
+                    if newly_saved:
+                        dispatched = await self._run_message(
+                            interrupt_generation,
+                            run_slot,
+                            input_id=event_id,
+                            on_admitted=admitted,
+                        )
+                    else:
+                        try:
+                            dispatched = await self._run(
+                                acp_internal_rerun_generation=interrupt_generation,
+                                run_slot=run_slot,
+                                input_id=event_id,
+                                on_admitted=admitted,
+                                recover_saved_input=True,
+                            )
+                        except ConversationAlreadyRunning:
+                            dispatched = await self._await_trajectory_dispatch(
+                                interrupt_generation, event_id, admitted
+                            )
                 except ConversationRunLimitExceeded:
-                    self._input_dispatch_watch.discard(event_id)
                     await self.run_state_op(
                         self._save_input_run, event_id, "capacity_refused"
                     )
                     raise
                 if dispatched is not True:
-                    self._input_dispatch_watch.discard(event_id)
                     await self.run_state_op(
                         self._save_input_run, event_id, "not_dispatched"
                     )
@@ -1517,18 +1557,25 @@ class EventService:
                     and active.generation == interrupt_generation
                     and self._explicit_interrupt_generation == interrupt_generation
                     and (phase == "pending" or active.ticket.run_id == run_id)
+                    and phase != "resume"
+                    and not active.ended
                 )
                 if matches_active:
                     assert active is not None
                     await self.run_state_op(admitted, active.ticket, True)
-                elif phase not in {"attempt", "seen"} or not await self.run_state_op(
+                elif phase not in {
+                    "attempt",
+                    "seen",
+                    "resume",
+                } or not await self.run_state_op(
                     self._input_run_reached_outcome,
                     conversation,
                     capture,
                     event_id,
                     run_id,
-                    phase == "seen",
                 ):
+                    if active is None or active.ended:
+                        raise self._unresolved_input_conflict()
                     raise Unavailable("Trajectory input run disposition is unresolved")
 
             await self.run_state_op(
@@ -1553,6 +1600,67 @@ class EventService:
             raise Unavailable(
                 "Trajectory input run disposition is unavailable"
             ) from error
+
+    def _record_resumed_input(
+        self,
+        conversation: LocalConversation,
+        capture: ShadowCapture,
+        run_id: str,
+        head: str | None,
+    ) -> str | None:
+        if head is None or not self._input_dispatch_watch:
+            return None
+        with conversation._state as state:
+            if head not in state.events:
+                return None
+            saved = next(
+                (
+                    event
+                    for event in state.events.walk_back(head)
+                    if isinstance(event, MessageEvent) and event.source == "user"
+                ),
+                None,
+            )
+        if saved is None or saved.id not in self._input_dispatch_watch:
+            return None
+        stored = "new"
+        with suppress(FileNotFoundError):
+            stored = self._input_run_path(saved.id).read_text()
+        phase, _, previous_run = stored.partition(":")
+        if phase not in {"attempt", "seen", "resume"} or not (
+            self._input_run_reached_outcome(
+                conversation, capture, saved.id, previous_run
+            )
+        ):
+            self._save_input_run(saved.id, f"resume:{run_id}")
+        return saved.id
+
+    def _complete_resumed_input(
+        self,
+        conversation: LocalConversation,
+        capture: ShadowCapture,
+        run_id: str,
+        event_id: str,
+    ) -> bool:
+        outbox = self._trajectory_ingress
+        if (
+            outbox is None
+            or not capture.checkpoint_available
+            or not self._input_run_reached_outcome(
+                conversation, capture, event_id, run_id
+            )
+        ):
+            return False
+        self._checkpoint_trajectory_input(capture)
+        if not capture.checkpoint_available or not outbox.complete_resumed_input(
+            capture.capture_id, event_id
+        ):
+            return False
+        try:
+            self._save_input_run(event_id, "resolved")
+        except Unavailable:
+            logger.warning("Trajectory input rollback marker could not be persisted")
+        return True
 
     def _prepare_trajectory_checkpoint(self, capture: ShadowCapture) -> None:
         outbox = self._trajectory_ingress
@@ -1594,8 +1702,11 @@ class EventService:
             already_saved = event_id in events
             if not already_saved:
                 task = self._run_task
-                if receipt.run_requested and task is not None and not task.done():
-                    self._save_input_run(event_id, "pending")
+                if receipt.run_requested:
+                    disposition = (
+                        "pending" if task is not None and not task.done() else "ready"
+                    )
+                    self._save_input_run(event_id, disposition)
                 with use_ingress(receipt.reference, hold_event_id=event_id):
                     conversation.send_message(
                         message, sender=sender, message_event_id=event_id
@@ -2380,6 +2491,7 @@ class EventService:
         external_request: bool = False,
         input_id: str | None = None,
         on_admitted: Callable[[Run, bool], None] | None = None,
+        recover_saved_input: bool = False,
     ) -> bool:
         if not self._conversation or self._closing:
             raise ServiceInactive()
@@ -2403,6 +2515,13 @@ class EventService:
             status = await self._get_execution_status()
             if status == ConversationExecutionStatus.RUNNING:
                 raise ConversationAlreadyRunning()
+            if recover_saved_input and (
+                status != ConversationExecutionStatus.IDLE
+                or not isinstance(self._conversation, LocalConversation)
+                or await self.run_state_op(self._conversation._trajectory_head)
+                != input_id
+            ):
+                raise self._unresolved_input_conflict()
             if (
                 on_admitted is not None
                 and status == ConversationExecutionStatus.FINISHED
@@ -2521,7 +2640,10 @@ class EventService:
                         "requested",
                         run_id=direct_run.reference,
                     )
-                ticket = capture.admit(direct_run.reference if direct_run else None)
+                run_id = direct_run.reference if direct_run else uuid4().hex
+                if on_admitted is not None:
+                    on_admitted(Run(capture, run_id), False)
+                ticket = capture.admit(run_id)
                 if outbox is not None:
                     if ticket is None:
                         raise Unavailable("Trajectory run checkpoint is unavailable")
@@ -2534,8 +2656,6 @@ class EventService:
                             run_id=direct_run.reference,
                         )
                     outbox.admit(capture.capture_id, ticket.run_id, capture.origin)
-                if on_admitted is not None and ticket is not None:
-                    on_admitted(ticket, False)
                 return ticket
 
             try:
@@ -2568,6 +2688,7 @@ class EventService:
                 else None
             )
             self._run_dispatch = dispatch
+            resumed_input: str | None = None
 
             def persist_observed_input(run_id: str, event_id: str) -> None:
                 loop.run_in_executor(
@@ -2594,6 +2715,31 @@ class EventService:
                     dispatch.observe_input(event_id)
                     persist_observed_input(dispatch.ticket.run_id, event_id)
 
+            def start_dispatch(head: str | None) -> None:
+                nonlocal resumed_input
+                if recover_saved_input and head != input_id:
+                    loop.call_soon_threadsafe(mark_dispatch, False)
+                    raise _SavedInputMoved()
+                if (
+                    direct_run is not None
+                    and capture is not None
+                    and isinstance(conversation, LocalConversation)
+                    and status != ConversationExecutionStatus.FINISHED
+                ):
+                    try:
+                        resumed_input = self._record_resumed_input(
+                            conversation, capture, direct_run.reference, head
+                        )
+                    except (
+                        Unavailable,
+                        OSError,
+                        ValueError,
+                        sqlite3.Error,
+                        ConversationOwnershipLostError,
+                    ):
+                        logger.warning("Resumed trajectory input could not be recorded")
+                loop.call_soon_threadsafe(mark_dispatch, True, head)
+
             ticket = admission
             if admission is not None and dispatch is not None:
                 scheduled_observations: set[str] = set()
@@ -2613,9 +2759,7 @@ class EventService:
 
                 ticket = replace(
                     admission,
-                    on_start=lambda head: loop.call_soon_threadsafe(
-                        mark_dispatch, True, head
-                    ),
+                    on_start=start_dispatch,
                     on_input=schedule_input_observation,
                 )
 
@@ -2703,6 +2847,37 @@ class EventService:
                         finally:
                             if dispatch is not None:
                                 dispatch.finish()
+                    if (
+                        direct_run is not None
+                        and capture is not None
+                        and isinstance(conversation, LocalConversation)
+                        and resumed_input is not None
+                        and self._explicit_interrupt_generation == run_generation
+                    ):
+                        try:
+                            completed = await self.run_state_op(
+                                self._complete_resumed_input,
+                                conversation,
+                                capture,
+                                direct_run.reference,
+                                resumed_input,
+                            )
+                            if completed:
+                                self._input_dispatch_watch.discard(resumed_input)
+                                self._start_trajectory_receipts()
+                        except (
+                            Conflict,
+                            Unavailable,
+                            OSError,
+                            ValueError,
+                            sqlite3.Error,
+                            ConversationOwnershipLostError,
+                        ):
+                            logger.warning(
+                                "Resumed trajectory input completion was not recorded"
+                            )
+                except _SavedInputMoved:
+                    pass
                 except Exception as exc:
                     # Log the traceback as plain text, not via exc_info: the
                     # default Rich console handler takes seconds to render a
@@ -2827,6 +3002,11 @@ class EventService:
                 self._run_task.add_done_callback(finish_dispatch)
         if input_id is not None and on_admitted is not None and dispatch is not None:
             if not await asyncio.shield(dispatch.started):
+                if (
+                    recover_saved_input
+                    and self._explicit_interrupt_generation == run_generation
+                ):
+                    raise self._unresolved_input_conflict()
                 return False
             if input_id == dispatch.start_head:
                 return True
