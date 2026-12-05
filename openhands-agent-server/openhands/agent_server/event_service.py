@@ -371,7 +371,6 @@ class EventService:
     _trajectory_cloud_disabled: asyncio.Event = field(
         default_factory=asyncio.Event, init=False
     )
-    _trajectory_missing_streams: set[str] = field(default_factory=set, init=False)
     _trajectory_keepalive_until: float = field(default=0, init=False)
     _trajectory_ingress: IngressOutbox | None = field(default=None, init=False)
     _trajectory_receipt_task: asyncio.Task | None = field(default=None, init=False)
@@ -2436,8 +2435,6 @@ class EventService:
         outbox, webhook = self._trajectory_ingress, self.trajectory_webhook
         if self._closing or outbox is None or webhook is None:
             return
-        if outbox.receiver_missing and not self._trajectory_cloud_disabled.is_set():
-            return
         self._trajectory_receipt_dirty.set()
         if (
             self._trajectory_receipt_task is None
@@ -2464,13 +2461,6 @@ class EventService:
             or self.trajectory_webhook is None
             or self._trajectory_cloud_disabled.is_set()
             or (
-                "journal" in self._trajectory_missing_streams
-                and (
-                    capture.witness is None
-                    or "witness" in self._trajectory_missing_streams
-                )
-            )
-            or (
                 self._trajectory_upload is not None
                 and not self._trajectory_upload.done()
             )
@@ -2493,7 +2483,6 @@ class EventService:
                 self._trajectory_idle,
                 self._trajectory_dirty,
                 self._trajectory_cloud_disabled,
-                self._trajectory_missing_streams,
             )
         except Exception as error:
             logger.warning(

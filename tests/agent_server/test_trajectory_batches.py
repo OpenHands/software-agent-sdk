@@ -575,7 +575,7 @@ async def test_retries_after_the_run_finishes(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_unmarked_receiver_404_stops_only_the_missing_stream(
+async def test_unmarked_receiver_404_keeps_retrying_the_missing_stream(
     tmp_path, monkeypatch
 ):
     identifier = str(uuid4())
@@ -586,20 +586,21 @@ async def test_unmarked_receiver_404_stops_only_the_missing_stream(
     capture = ShadowCapture(journal, witness=witness)
     idle = asyncio.Event()
     idle.set()
-    missing = set()
     denied = []
-    accepted = []
+    accepted = {"journal": [], "witness": []}
 
     def handle(request):
-        if request.url.path.endswith("/witness"):
+        stream = request.url.path.rsplit("/", 1)[-1]
+        if stream == "witness" and len(denied) < 4:
             denied.append(request)
-            return httpx.Response(404, headers={"Retry-After": "75"})
+            headers = {"Retry-After": "75"} if len(denied) == 1 else {}
+            return httpx.Response(404, headers=headers)
         if request.method == "POST":
-            accepted.append(request.content)
-        if not accepted:
+            accepted[stream].append(request.content)
+        if not accepted[stream]:
             return httpx.Response(200, json={"acked_through": 0})
         prefix = trajectory_batches.batch_prefix(
-            trajectory_batches.EMPTY_PREFIX_SHA256, accepted[0]
+            trajectory_batches.EMPTY_PREFIX_SHA256, accepted[stream][0]
         )
         return httpx.Response(200, json={"acked_through": 1, "prefix_sha256": prefix})
 
@@ -619,22 +620,13 @@ async def test_unmarked_receiver_404_stops_only_the_missing_stream(
     monkeypatch.setattr(trajectory_webhook, "_retry_delay", observe_delay)
     monkeypatch.setattr(trajectory_webhook, "_INTERVAL", 0)
     await asyncio.wait_for(
-        trajectory_webhook.publish(
-            capture, "https://cloud.test", {}, idle, missing_streams=missing
-        ),
-        2,
+        trajectory_webhook.publish(capture, "https://cloud.test", {}, idle), 2
     )
-    assert missing == {"witness"}
-    assert len(accepted) == 1
-    await asyncio.wait_for(
-        trajectory_webhook.publish(
-            capture, "https://cloud.test", {}, idle, missing_streams=missing
-        ),
-        2,
-    )
-    assert delays == [75]
-    assert len(denied) == 2
-    assert len(accepted) == 1
+    assert len(denied) == 4
+    assert delays[0] == 75
+    assert 30 <= delays[1] <= 60
+    assert all(60 <= delay <= 120 for delay in delays[2:])
+    assert [len(sent) for sent in accepted.values()] == [1, 1]
 
 
 @pytest.mark.asyncio

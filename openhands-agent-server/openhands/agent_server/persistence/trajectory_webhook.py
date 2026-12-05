@@ -161,7 +161,7 @@ async def _post_batch(
 def _retryable(error: Exception) -> bool:
     if isinstance(error, httpx.HTTPStatusError):
         status = error.response.status_code
-        return status in (408, 429) or status >= 500
+        return status in (404, 408, 429) or status >= 500
     return isinstance(error, (httpx.RequestError, sqlite3.OperationalError))
 
 
@@ -180,7 +180,7 @@ def _retry_delay(error: Exception, failures: int) -> float:
     minimum = 0
     if isinstance(error, httpx.HTTPStatusError):
         if error.response.status_code == 404:
-            cap = 30
+            cap = 15 * 2 ** min(failures, 3)
         header = error.response.headers.get("Retry-After", "")
         if len(header) <= 6 and header.isascii() and header.isdecimal():
             minimum = int(header)
@@ -201,7 +201,6 @@ class _Stream:
     retry_at: float = 0
     caught_up: bool = False
     stopped: bool = False
-    receiver_missing: bool = False
     cloud_disabled: asyncio.Event = field(default_factory=asyncio.Event)
 
     def recheck_prefix(self) -> None:
@@ -253,14 +252,7 @@ class _Stream:
                 return
             self.caught_up = False
             self.failures += 1
-            missing = (
-                isinstance(error, httpx.HTTPStatusError)
-                and error.response.status_code == 404
-            )
-            probe = missing and not self.receiver_missing
-            self.stopped = not (probe or _auth_failure(error) or _retryable(error))
-            if self.stopped or missing:
-                self.receiver_missing = missing
+            self.stopped = not (_auth_failure(error) or _retryable(error))
             if not self.stopped:
                 self.retry_at = asyncio.get_running_loop().time() + _retry_delay(
                     error, self.failures
@@ -277,7 +269,6 @@ class _Stream:
         else:
             self.failures = 0
             self.retry_at = 0
-            self.receiver_missing = False
 
 
 async def publish(
@@ -287,7 +278,6 @@ async def publish(
     idle: asyncio.Event,
     dirty: asyncio.Event | None = None,
     cloud_disabled: asyncio.Event | None = None,
-    missing_streams: set[str] | None = None,
 ) -> None:
     if capture.journal is None or capture.writer_failed:
         return
@@ -295,15 +285,11 @@ async def publish(
     url = f"{base_url}/trajectories/{journal.conversation_id}/{journal.instance_id}"
     if cloud_disabled is None:
         cloud_disabled = asyncio.Event()
-    if missing_streams is None:
-        missing_streams = set()
-    streams = {
-        name: _Stream(f"{url}/{name}", source, cloud_disabled=cloud_disabled)
+    streams = [
+        _Stream(f"{url}/{name}", source, cloud_disabled=cloud_disabled)
         for name, source in (("journal", journal), ("witness", capture.witness))
-        if source is not None and name not in missing_streams
-    }
-    if not streams:
-        return
+        if source is not None
+    ]
 
     loop = asyncio.get_running_loop()
     final_check = False
@@ -311,7 +297,7 @@ async def publish(
         while not capture.writer_failed and not cloud_disabled.is_set():
             if not final_check and capture.fenced:
                 final_check = True
-                for stream in streams.values():
+                for stream in streams:
                     stream.recheck_prefix()
             changed = dirty is None or dirty.is_set()
             if dirty is not None:
@@ -321,18 +307,11 @@ async def publish(
             await asyncio.gather(
                 *(
                     stream.flush(client, now)
-                    for stream in streams.values()
+                    for stream in streams
                     if changed or not was_idle or not stream.caught_up
                 )
             )
-            missing_streams.update(
-                name
-                for name, stream in streams.items()
-                if stream.stopped and stream.receiver_missing
-            )
-            if cloud_disabled.is_set() or all(
-                stream.stopped for stream in streams.values()
-            ):
+            if cloud_disabled.is_set() or all(stream.stopped for stream in streams):
                 return
             if not final_check and capture.fenced:
                 continue
@@ -340,13 +319,11 @@ async def publish(
             if is_idle:
                 if not was_idle or (dirty is not None and dirty.is_set()):
                     continue
-                if all(
-                    stream.caught_up or stream.stopped for stream in streams.values()
-                ):
+                if all(stream.caught_up or stream.stopped for stream in streams):
                     return
             delay = min(
                 max(_INTERVAL, stream.retry_at - loop.time())
-                for stream in streams.values()
+                for stream in streams
                 if not stream.stopped and (not is_idle or not stream.caught_up)
             )
             signal = dirty if is_idle else idle
