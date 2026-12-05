@@ -78,7 +78,6 @@ class IngressOutbox:
         self._write_guard = write_guard
         self._lock = RLock()
         self._entries: dict[tuple[str, _OutboxPhase], _Entry] = {}
-        self.receiver_missing = False
         self._conflicts: set[str] = set()
         self._last_stops: dict[str, int] = {}
         self._sequence = 0
@@ -340,11 +339,10 @@ class IngressOutbox:
     ) -> None:
         base_url, headers = webhook
         failures = 0
-        route_probe = False
         if cloud_disabled is None:
             cloud_disabled = asyncio.Event()
         async with httpx.AsyncClient(headers=headers, timeout=5) as client:
-            while not self.receiver_missing or cloud_disabled.is_set():
+            while True:
                 dirty.clear()
                 entry = await asyncio.to_thread(self._next)
                 if entry is None:
@@ -380,14 +378,6 @@ class IngressOutbox:
                         if capture_disabled(response):
                             disable_cloud_capture(conversation_id, cloud_disabled)
                             continue
-                        if response.status_code == 404 and route_probe:
-                            self.receiver_missing = True
-                            logger.warning(
-                                "Cloud trajectory receipt endpoint is missing for %s",
-                                conversation_id,
-                            )
-                            return
-                        route_probe = response.status_code == 404
                         if (
                             response.status_code == 422
                             and receipt.phase == "completed"
@@ -413,7 +403,6 @@ class IngressOutbox:
                             error.response.status_code,
                         )
                     else:
-                        route_probe = False
                         await asyncio.to_thread(self._settle, entry, "sent")
                 except ConversationOwnershipLostError:
                     return

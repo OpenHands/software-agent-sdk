@@ -54,7 +54,7 @@ Enroll the conversation on both sides. A marked Cloud 404 settles receipts
 locally and stops Cloud uploads for that service lifetime. A marked Agent
 Server 412 identifies a forwarded request whose sandbox lacks enrollment.
 Both use `X-OpenHands-Trajectory-Error: capture-disabled`. An unmarked Cloud 404
-leaves delivery pending and gets one retry after 15–30 seconds or the longer
+leaves delivery pending and retries after 15–30 seconds or the longer
 `Retry-After` delay.
 
 Agent Server wakes the publisher when a journal or witness write commits.
@@ -94,10 +94,10 @@ prevents an incomplete capture from receiving a final watermark.
 
 The receipt publisher replays pending operations in order without delaying
 input or execution. Temporary receiver failures, including authentication
-outages, leave the records pending. After an unmarked 404, the affected
-publisher probes the route once with backoff. A second unmarked 404 stops
-that publisher until the conversation reloads and leaves the local evidence
-pending. An explicit `capture-disabled` 404 settles receipts locally.
+outages, leave the records pending. An unmarked 404 retries with jittered
+backoff even while the conversation is idle. The delay grows to 60–120
+seconds per stream, or longer if requested by `Retry-After`.
+An explicit `capture-disabled` 404 settles receipts locally.
 Conflicting receiver responses leave retained conflict records and require
 investigation before authorizing an archive. Retain the persistent
 conversation volume and its outbox across
