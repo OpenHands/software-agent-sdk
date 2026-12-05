@@ -106,6 +106,11 @@ come back as a newly found (enabled) extension. A metadata file it cannot read
 loads no extensions; a file it can read but not parse loads the directories it
 finds, as the rebuild would record them.
 
+The Canvas loader, `load_installed_canvas_extensions()` in the agent server, is
+the exception: it goes through the locked listing, so it records discovered
+directories disabled, and it can wait for the lock and time out
+(`InstallationMetadataLockTimeoutError`). Nothing in the server calls it.
+
 ## Extension naming
 
 Extension names must be **kebab-case** (`^[a-z0-9]+(-[a-z0-9]+)*$`).  This is
