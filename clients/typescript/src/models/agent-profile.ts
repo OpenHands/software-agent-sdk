@@ -29,6 +29,12 @@ export interface ProfileVerificationSettings {
   critic_model_name: string | null;
 }
 
+/** Sandbox launch metadata read by the host that provisions sandboxes. */
+export interface ProfileSandboxSettings {
+  /** Id of a sandbox spec advertised by the host. */
+  spec_id: string;
+}
+
 /** A tool selected by name, with optional `create()` params. */
 export interface ProfileToolSpec {
   name: string;
@@ -62,6 +68,14 @@ interface AgentProfileBase {
    * `[]` = none; a non-null list = filter to the named integrations.
    */
   integration_refs?: string[] | null;
+  /** `null` or absent leaves image selection to the host's defaults. */
+  sandbox?: ProfileSandboxSettings | null;
+  /**
+   * How the host places a new conversation among the user's running
+   * sandboxes. The values are the host's own; `null` or absent = the host's
+   * default strategy.
+   */
+  sandbox_grouping_strategy?: string | null;
 }
 
 /** `agent_kind="openhands"` variant — references an LLM profile by name. */

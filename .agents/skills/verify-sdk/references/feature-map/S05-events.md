@@ -13,7 +13,7 @@ Examples: `examples/01_standalone_sdk/36_event_json_to_openai_messages.py`
 - `S05.event-base`: every event gets a fresh id and ISO timestamp, is frozen (assignment raises), rejects unknown fields, and rejects the reserved id `__root__`. Unit: `tests/sdk/event/test_event_immutability.py`, `tests/sdk/event/test_event_serialization.py::test_extra_fields_forbidden`, `tests/sdk/conversation/test_event_tree.py::test_event_id_cannot_equal_reserved_root_sentinel`. Example: none. Real-LLM: none.
 - `S05.json-roundtrip`: each event type dumps to JSON with its `kind` and `Event.model_validate_json` restores the same subclass and fields (system prompt, action, observation, message, agent error, condensation in both the current and the legacy list format, condensation request). Unit: `tests/sdk/event/test_event_serialization.py`, `tests/sdk/utils/test_discriminated_union.py`. Example: `examples/01_standalone_sdk/36_event_json_to_openai_messages.py`. Real-LLM: none.
 - `S05.to-llm-message`: each `LLMConvertibleEvent` turns into one `Message` with the right role; an `ActionEvent` whose `action` is `None` (non-executable) still round-trips and matches its observation. Unit: `tests/sdk/event/test_events_to_messages.py`, `tests/sdk/event/test_non_executable_action_event.py`. Example: `examples/01_standalone_sdk/06_interactive_terminal_w_reasoning.py`. Real-LLM: none.
-- `S05.events-to-messages`: `events_to_messages` merges `ActionEvent`s sharing an `llm_response_id` into one assistant message (keeping the first event's reasoning and Responses reasoning item), merges consecutive plain user messages (not ones with tool calls, a tool call id or a name), and merges a condensation summary into the adjacent user message. Unit: `tests/sdk/event/test_events_to_messages.py`. Example: `examples/01_standalone_sdk/36_event_json_to_openai_messages.py`. Real-LLM: `tests/integration/tests/a01_unmatched_tool_use.py` through `a08_parallel_wrong_order.py` (API compliance of the produced history).
+- `S05.events-to-messages`: `events_to_messages` merges `ActionEvent`s sharing an `llm_response_id` into one assistant message (keeping the first event's reasoning and Responses reasoning item), merges consecutive plain user messages (not ones with tool calls, a tool call id or a name), and merges a condensation summary into the adjacent user message. A call of the batch that failed argument validation (an `ActionEvent` with no action, followed by its `AgentErrorEvent`, between sibling actions) does not split it: the batch stays one assistant message carrying every call, and the error becomes that call's tool result next to its siblings' results, so a saved history with such a batch reopens into a request providers accept. Unit: `tests/sdk/event/test_events_to_messages.py`, `tests/cross/test_validation_error_batch_resume.py`. Example: `examples/01_standalone_sdk/36_event_json_to_openai_messages.py`. Real-LLM: `tests/integration/tests/a01_unmatched_tool_use.py` through `a08_parallel_wrong_order.py` (API compliance of the produced history).
 - `S05.system-prompt-blocks`: a `SystemPromptEvent` with static and dynamic context becomes system content blocks in a fixed order, so the static block stays cacheable. Unit: `tests/sdk/event/test_dynamic_context_message_sequence.py`. Example: none. Real-LLM: none.
 - `S05.openai-format`: the `Message` list from saved events formats into Chat Completions messages (`llm.format_messages_for_llm`) or Responses `instructions` plus input items (`llm.format_messages_for_responses`). Unit: `tests/sdk/llm/test_responses_serialization.py`. Example: `examples/01_standalone_sdk/36_event_json_to_openai_messages.py`. Real-LLM: none.
 - `S05.unmatched-actions`: `ConversationState.get_unmatched_actions(events)` lists actions with no observation, rejection or matching `AgentErrorEvent`, ignores non-executable actions, and so prevents re-running a finished action after a crash. Unit: `tests/sdk/conversation/test_get_unmatched_actions.py`. Example: none. Real-LLM: none.
@@ -23,7 +23,7 @@ Examples: `examples/01_standalone_sdk/36_event_json_to_openai_messages.py`
 - `S05.event-cache`: deserialized events are cached, so repeated iteration does not re-read and re-parse files. Unit: `tests/sdk/conversation/test_event_store.py::test_event_cache_eliminates_repeated_deserialization`, `::test_event_cache_survives_across_multiple_iterations`. Example: none. Real-LLM: none.
 - `S05.event-tree`: events carry `parent_id`; `path_to_root` walks a branch, detects cycles, and `append` rejects a parent that does not exist. Unit: `tests/sdk/conversation/test_event_tree.py`. Example: none. Real-LLM: none. (Branch navigation from the conversation API is `S04.fork-branch`.)
 - `S05.visualize`: each event has a Rich `visualize` rendering: action summaries, truncated system-prompt tool parameters, without mutating the event. Unit: `tests/sdk/event/test_action_event_summary.py`, `tests/sdk/event/test_system_prompt_event_visualize.py`, `tests/sdk/conversation/test_visualizer.py`. Example: `examples/01_standalone_sdk/26_custom_visualizer.py`. Real-LLM: none.
-- `S05.error-classification`: `ConversationErrorEvent` and `AgentErrorEvent` carry a `FailureKind` classification derived from the error code before the detail text; a sensitive detail is classified without being serialized. Unit: `tests/sdk/event/test_error_classification.py`. Example: none. Real-LLM: none.
+- `S05.error-classification`: `ConversationErrorEvent` and `AgentErrorEvent` carry a `FailureKind` classification derived from the error code before the detail text; a sensitive detail is classified without being serialized. An `LLMTimeoutError` whose detail is a hard timeout (`LLM hard timeout after ...`) or carries the exhausted-timeout summary (`did not return a complete response within the LLM timeout`, `S02.timeouts`) is `config`, not retryable, `user_action=settings`; a timeout that did not use the whole LLM timeout (`Connection timed out.`, `Request timed out.`) stays `transient`, retryable, `user_action=retry`, and so does an `LLMNoResponseError` from a run whose replies were all content-free. Unit: `tests/sdk/event/test_error_classification.py` (`test_exhausted_llm_timeout_points_to_settings_not_retry` and the timeout cases for the timeouts), `tests/sdk/llm/test_llm_timeout.py::test_hard_timeouts_stop_retrying_after_the_timeout_budget`, `tests/sdk/conversation/local/test_empty_response_retry.py::test_exhausted_empty_completions_end_as_retryable_error`. Example: none. Real-LLM: none.
 - `S05.streaming-delta`: `StreamingDeltaEvent` holds a `content` and `reasoning_content` token delta, dumps with its `kind` and round-trips through JSON; it is transient (published by the agent server for WebSocket clients, never appended to the event log). Unit: `tests/sdk/event/test_streaming.py`. Example: none. Real-LLM: none.
 - `S05.completion-log-event`: `LLMCompletionLogEvent` carries a completion log (filename, JSON data, model, usage id) as an event; the agent server emits it for remote conversations. Unit: `tests/sdk/event/test_llm_completion_log_event.py`. Example: none. Real-LLM: none.
 - `S05.token-event`: with `litellm_extra_body={"return_token_ids": True}` (vLLM), the agent emits a `TokenEvent` with prompt and response token ids. Unit: **none (untested)**. Example: none. Real-LLM: none.
@@ -65,6 +65,18 @@ Preconditions:
     --check unmatched_actions eq 0 --check transcript_mentions_command eq true
   ```
   Ten event files named `event-NNNNN-<id>.json`, each restoring to an equal event of the same kind; four actions from three LLM responses fold into three assistant messages with tool calls; the Chat Completions payload starts with the system message and the Responses payload carries `instructions` and `function_call_output` items; nothing is left unmatched.
+- **A parallel batch with a call that fails validation (`S05.events-to-messages`, `S06.view-atomicity`).** A scripted agent asks for three tools in one LLM response; the middle `file_editor` call has no `path`, so it fails validation and its `AgentErrorEvent` sits between the sibling actions. A program reopens the saved log and builds the next request from it.
+  ```sh
+  export SDK_VERIFY_RUN=$(control-sdk new --field run)
+  CID=$(control-sdk conversation new --script-json '[{"tools":[{"tool":"terminal","args":{"command":"echo one"}},{"tool":"file_editor","args":{"command":"view"}},{"tool":"terminal","args":{"command":"echo three"}}]},{"finish":"done"}]' --field id)
+  control-sdk conversation send "$CID" --text "Run the three tools" --run --check execution_status eq finished
+  control-sdk program S05/batch_errors --arg "$CID" \
+    --check batch_calls eq 3 --check rejected_calls eq 1 --check error_matches_rejected eq true \
+    --check batch_assistant_messages eq 1 --check batch_assistant_tool_calls eq 3 \
+    --check answered_right_after eq true --check every_call_answered_in_order eq true \
+    --check view_cuts_inside_batch eq 0
+  ```
+  One assistant message carries all three calls and is followed by their three tool messages (the validation error is one of them), and every call is answered before the next assistant turn. The view offers no condensation cut inside the batch (`S06.view-atomicity`).
 - **Control-flow and telemetry events (`S05.error-classification`, `S05.streaming-delta`, `S05.completion-log-event`).** A scripted authentication failure ends the run with a classified `ConversationErrorEvent`; the other event types round-trip.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)
@@ -78,6 +90,30 @@ Preconditions:
     --check auth_kind eq auth --check rate_limit_kind eq rate_limit --check code_beats_detail eq internal \
     --check secret_in_classification eq false
   ```
+- **LLM failures that end a run (`S05.error-classification`).** A conversation whose real `LLM` (`openai/gpt-4o-mini`) talks to `programs/S02/fake_provider.py`: an endpoint that never answers (`timeout=1`, `num_retries=5`), and an endpoint whose every reply is content-free (`num_retries=2`); then `classify_error` on the text of one quick timeout.
+  ```sh
+  export SDK_VERIFY_RUN=$(control-sdk new --field run)
+  control-sdk program S05/llm_failures --arg exhausted \
+    --check hard_timeout.status eq error --check hard_timeout.requests eq 2 --check hard_timeout.errors eq 1 \
+    --check hard_timeout.code eq LLMTimeoutError --check hard_timeout.detail contains "within the LLM timeout of 1s" \
+    --check hard_timeout.classification.kind eq config --check hard_timeout.classification.retryable eq false \
+    --check hard_timeout.classification.user_action eq settings \
+    --check content_free.status eq error --check content_free.errors eq 1 --check content_free.code eq LLMNoResponseError \
+    --check content_free.classification.kind eq transient --check content_free.classification.retryable eq true \
+    --check content_free.classification.user_action eq retry \
+    --check single_quick_timeout.kind eq transient --check single_quick_timeout.retryable eq true
+  ```
+  The timed-out run's `ConversationErrorEvent` points the user at the LLM settings rather than at another identical attempt; the content-free run's event stays a retryable transient failure.
+- **A run of quick timeouts (`S05.error-classification`).** The same conversation with a streamed `LLM` whose every stream stalls past `stream_idle_timeout=0.3`, far inside `timeout=30` (`num_retries=3`, `await conversation.arun()`).
+  ```sh
+  export SDK_VERIFY_RUN=$(control-sdk new --field run)
+  control-sdk program S05/llm_failures --arg quick \
+    --check quick_timeout.status eq error --check quick_timeout.requests eq 3 --check quick_timeout.errors eq 1 \
+    --check quick_timeout.code eq LLMTimeoutError \
+    --check quick_timeout.classification.kind eq transient --check quick_timeout.classification.retryable eq true \
+    --check quick_timeout.classification.user_action eq retry
+  ```
+  Expected: the stalls never come near the LLM timeout, so the event stays `transient`, retryable, `user_action=retry`, like any timeout that did not use the whole LLM timeout.
 - **Concurrent appends (`S05.event-log-append`).** Four threads append 40 events to a finished conversation's log, as two parts of one program would.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)
@@ -102,7 +138,7 @@ Preconditions:
   control-sdk program S05/damaged_log --arg "$CID" --arg delete \
     --check reopen_error missing --check lost_beyond_damaged eq 0
   ```
-  Expected: the conversation reopens with every readable event, and the damaged file is reported once in the log. Before #6649, reopening over a corrupted file failed with a pydantic `ValidationError` ("Invalid JSON"), and over an empty file with `FileNotFoundError: Missing event file`; a deleted file has recovered since #6197. The event log now reads an unreadable file as a `ConversationErrorEvent` stand-in (code `UnreadableEventFile`) with the same id and place, so the event count is unchanged.
+  Expected: the conversation reopens with every readable event, and the damaged file is reported once in the log. A corrupted, empty or deleted event file does not stop the reopen. The event log reads an unreadable file as a `ConversationErrorEvent` stand-in (code `UnreadableEventFile`) with the same id and place, so the event count is unchanged.
 - **The same, live (`S05.json-roundtrip`, `S05.events-to-messages`, `S05.openai-format`).** A real model does the task its own way; the reload must hold for whatever it produced.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --llm deepseek-flash --field run)
