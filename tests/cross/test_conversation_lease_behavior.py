@@ -178,7 +178,7 @@ async def test_expired_lease_takeover_fences_stale_writer_with_disk_events(tmp_p
 @pytest.mark.asyncio
 @pytest.mark.parametrize("with_completed_sibling", [False, True])
 async def test_crash_recovery_error_is_on_active_branch_for_next_turn(
-    tmp_path, with_completed_sibling: bool
+    tmp_path, monkeypatch, with_completed_sibling: bool
 ):
     conversations_dir = tmp_path / "conversations"
     workspace_dir = tmp_path / "workspace"
@@ -228,6 +228,9 @@ async def test_crash_recovery_error_is_on_active_branch_for_next_turn(
         base_state["leaf_event_id"] = stale_leaf
         base_state_path.write_text(json.dumps(base_state))
         _expire_lease(conversation_dir)
+        monkeypatch.setenv(
+            "OPENHANDS_NATIVE_TOOL_OUTCOME_COMPATIBLE_IDS", str(conversation_info.id)
+        )
 
         async with ConversationService(
             conversations_dir=conversations_dir
@@ -515,6 +518,13 @@ async def test_killed_tool_batch_resumes_before_fresh_user_input(
         (action.id, action.tool_call_id) for action in actions
     ]
     assert all(error.recovery_reason == "server_restart" for error in errors)
+    disk_errors = [
+        event
+        for event in _load_disk_events(conversation_dir)
+        if isinstance(event, AgentErrorEvent)
+    ]
+    assert [error.id for error in disk_errors] == [error.id for error in errors]
+    assert all(error.action_id is None for error in disk_errors)
 
 
 if __name__ == "__main__":

@@ -4,14 +4,14 @@ from contextlib import closing
 from pathlib import Path
 from threading import Barrier
 from typing import Any, Literal, Self
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
-from pydantic import PrivateAttr
+from pydantic import PrivateAttr, TypeAdapter
 
 from openhands.sdk import Action, Agent, LocalConversation, Observation, Tool
 from openhands.sdk.context.view import View
-from openhands.sdk.event import ActionEvent, AgentErrorEvent, ObservationEvent
+from openhands.sdk.event import ActionEvent, AgentErrorEvent, Event, ObservationEvent
 from openhands.sdk.llm import (
     LLMCallContext,
     LLMResponse,
@@ -138,31 +138,72 @@ def _recording_llm(*messages: Message) -> RecordingLLM:
 
 
 @pytest.mark.parametrize("outcomes", [("error", "success"), ("success", "error")])
-async def test_parallel_reused_provider_id_survives_reload(tmp_path, outcomes):
+@pytest.mark.parametrize("emit_fields", [False, True])
+async def test_parallel_reused_provider_id_survives_reload(
+    tmp_path, monkeypatch, outcomes, emit_fields
+):
+    conversation_id = uuid4()
+    compatible_ids = str(uuid4())
+    if emit_fields:
+        compatible_ids += f", {conversation_id}"
+    monkeypatch.setenv("OPENHANDS_NATIVE_TOOL_OUTCOME_COMPATIBLE_IDS", compatible_ids)
     llm = _recording_llm(_call_tools(*outcomes))
-    with closing(_open_conversation(tmp_path, llm, parallel=True)) as original:
-        conversation_id = original.state.id
+    with closing(
+        _open_conversation(tmp_path, llm, conversation_id, parallel=True)
+    ) as original:
         original.send_message("Run both fixture outcomes.")
         await original.arun()
         replies = llm.tool_messages
         assert [reply.tool_call_id for reply in replies] == ["shared-provider-id"] * 2
         for outcome, reply in zip(outcomes, replies, strict=True):
             assert f"fixture worker {outcome}" in reply.model_dump_json()
+        (error,) = [
+            event
+            for event in original.state.events
+            if isinstance(event, AgentErrorEvent)
+        ]
+        assert error.action_id is not None
+        assert ("action_id" in error.model_dump(mode="json")) is emit_fields
+        (wire_error,) = TypeAdapter(list[Event]).dump_python([error], mode="json")
+        assert ("action_id" in wire_error) is emit_fields
+        recorder_error = error.model_dump(
+            mode="json", context={"include_native_tool_outcome_fields": True}
+        )
+        assert recorder_error["action_id"] == error.action_id
+
+    event_dir = tmp_path / "state" / conversation_id.hex / "events"
+    events_before_resume = {
+        path: path.read_bytes() for path in event_dir.glob("event-*.json")
+    }
+    (raw_error,) = [
+        event
+        for raw in events_before_resume.values()
+        if (event := json.loads(raw))["kind"] == "AgentErrorEvent"
+    ]
+    assert ("action_id" in raw_error) is emit_fields
 
     resumed_llm = _recording_llm()
+    monkeypatch.delenv("OPENHANDS_NATIVE_TOOL_OUTCOME_COMPATIBLE_IDS")
     with closing(_open_conversation(tmp_path, resumed_llm, conversation_id)) as resumed:
         resumed.send_message("Describe both outcomes.")
         await resumed.arun()
-        assert resumed_llm.tool_messages == replies
         events = resumed.state.active_branch()
         assert resumed.state.get_unmatched_actions(events) == []
+        (error,) = [event for event in events if isinstance(event, AgentErrorEvent)]
+        assert ("action_id" in error.model_dump(mode="json")) is emit_fields
+        assert all(
+            path.read_bytes() == raw for path, raw in events_before_resume.items()
+        )
+        if not emit_fields:
+            assert error.action_id is None
+            assert resumed_llm.tool_messages == []
+            return
+
+        assert resumed_llm.tool_messages == replies
         view = View.from_events(events)
         actions = {
             event.id: event for event in view.events if isinstance(event, ActionEvent)
         }
-        (error,) = [
-            event for event in view.events if isinstance(event, AgentErrorEvent)
-        ]
         (result,) = [
             event for event in view.events if isinstance(event, ObservationEvent)
         ]
@@ -187,13 +228,12 @@ def test_legacy_validation_error_and_reused_id_survive_reload(tmp_path):
         original.run()
 
     event_dir = tmp_path / "state" / conversation_id.hex / "events"
-    ((event_file, payload),) = [
-        (path, payload)
+    (payload,) = [
+        payload
         for path in event_dir.glob("event-*.json")
         if (payload := json.loads(path.read_text()))["kind"] == "AgentErrorEvent"
     ]
-    payload.pop("action_id", None)
-    event_file.write_text(json.dumps(payload))
+    assert "action_id" not in payload
 
     resumed_llm = _recording_llm()
     with closing(_open_conversation(tmp_path, resumed_llm, conversation_id)) as resumed:
