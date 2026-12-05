@@ -301,15 +301,10 @@ class HookEventProcessor:
             new_extended_content = list(event.extended_content) + [
                 TextContent(text=additional_context)
             ]
-            # MessageEvent is frozen, so create a new one
-            event = MessageEvent(
-                source=event.source,
-                llm_message=event.llm_message,
-                llm_response_id=event.llm_response_id,
-                activated_skills=event.activated_skills,
-                extended_content=new_extended_content,
-                sender=event.sender,
-            )
+            # MessageEvent is frozen, so copy it. The copy keeps the original
+            # id and timestamp: a block recorded above is keyed by event.id,
+            # and the timestamp keeps the message ahead of its hook events.
+            event = event.model_copy(update={"extended_content": new_extended_content})
 
         return event
 
