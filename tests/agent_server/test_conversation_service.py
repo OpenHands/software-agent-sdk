@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import json
 import socket
 import tempfile
@@ -16,6 +17,7 @@ import pytest
 from litellm.types.utils import ChatCompletionMessageToolCall, Function
 from pydantic import SecretStr
 
+from openhands.agent_server.config import WebhookSpec
 from openhands.agent_server.conversation_lease import (
     LEASE_FILE_NAME,
     ConversationOwnershipLostError,
@@ -4323,6 +4325,127 @@ class TestAutoTitle:
 
         assert seen_keys == ["plaintext-title-key"], (
             f"Expected title LLM to receive decrypted key, got: {seen_keys}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_autotitle_task_survives_gc_and_is_released_when_done(self):
+        service = self._make_service()
+        release = threading.Event()
+
+        def slow_title(*args, **kwargs):
+            release.wait(timeout=5)
+            return "Held Title"
+
+        with patch(self._GENERATE_TITLE_PATH, side_effect=slow_title):
+            subscriber = AutoTitleSubscriber(service=service)
+            await subscriber(self._user_message_event())
+            gc.collect()
+            release.set()
+            await self._drain_title_task(lambda: service.stored.title is not None)
+            await self._drain_title_task(lambda: not subscriber._title_tasks)
+
+        assert service.stored.title == "Held Title"
+        assert not subscriber._title_tasks
+
+    @pytest.mark.asyncio
+    async def test_autotitle_close_cancels_pending_title_without_saving(self):
+        service = self._make_service()
+        release = threading.Event()
+
+        def slow_title(*args, **kwargs):
+            release.wait(timeout=5)
+            return "Late Title"
+
+        try:
+            with patch(self._GENERATE_TITLE_PATH, side_effect=slow_title):
+                subscriber = AutoTitleSubscriber(service=service)
+                await subscriber(self._user_message_event())
+                await subscriber.close()
+        finally:
+            release.set()
+
+        assert not subscriber._title_tasks
+        service.save_meta.assert_not_called()
+
+
+class _RecordingWebhookSubscriber:
+    """Stands in for ConversationWebhookSubscriber at its network boundary."""
+
+    def __init__(self, base_url: str, gate: asyncio.Event | None = None, fail=False):
+        self.spec = WebhookSpec(base_url=base_url)
+        self.gate = gate
+        self.fail = fail
+        self.delivered: list[Any] = []
+
+    async def post_conversation_info(self, conversation_info) -> None:
+        if self.gate is not None:
+            await self.gate.wait()
+        if self.fail:
+            raise RuntimeError("boom")
+        self.delivered.append(conversation_info)
+
+
+class TestConversationWebhookNotificationTasks:
+    @pytest.mark.asyncio
+    async def test_notification_survives_gc_and_reference_is_released(
+        self, conversation_service
+    ):
+        gate = asyncio.Event()
+        subscriber = _RecordingWebhookSubscriber("http://hook.test", gate)
+        conversation_service._conversation_webhook_subscribers = [subscriber]
+
+        await conversation_service._notify_conversation_webhooks(
+            WebhookSpec(base_url="http://payload.test")
+        )
+        gc.collect()
+        await asyncio.sleep(0)
+        gate.set()
+        for _ in range(50):
+            if not conversation_service._webhook_notification_tasks:
+                break
+            await asyncio.sleep(0.01)
+
+        assert len(subscriber.delivered) == 1
+        assert not conversation_service._webhook_notification_tasks
+
+    @pytest.mark.asyncio
+    async def test_aexit_waits_for_in_flight_notification(self, conversation_service):
+        gate = asyncio.Event()
+        subscriber = _RecordingWebhookSubscriber("http://hook.test", gate)
+        conversation_service._conversation_webhook_subscribers = [subscriber]
+        await conversation_service._notify_conversation_webhooks(
+            WebhookSpec(base_url="http://payload.test")
+        )
+
+        exit_task = asyncio.create_task(
+            conversation_service.__aexit__(None, None, None)
+        )
+        await asyncio.sleep(0.05)
+        assert not exit_task.done()
+        assert subscriber.delivered == []
+
+        gate.set()
+        await asyncio.wait_for(exit_task, timeout=5)
+
+        assert len(subscriber.delivered) == 1
+
+    @pytest.mark.asyncio
+    async def test_failing_subscriber_is_logged_and_does_not_block_others(
+        self, conversation_service, caplog
+    ):
+        failing = _RecordingWebhookSubscriber("http://bad.test", fail=True)
+        healthy = _RecordingWebhookSubscriber("http://good.test")
+        conversation_service._conversation_webhook_subscribers = [failing, healthy]
+
+        await conversation_service._notify_conversation_webhooks(
+            WebhookSpec(base_url="http://payload.test")
+        )
+        await conversation_service.__aexit__(None, None, None)
+
+        assert len(healthy.delivered) == 1
+        assert (
+            f"Failed to notify conversation webhook {failing.spec.base_url}: boom"
+            in caplog.text
         )
 
 
