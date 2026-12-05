@@ -90,22 +90,29 @@ prevents an incomplete capture from receiving a final watermark.
 
 The receipt publisher replays pending operations in order without delaying
 input or execution. Temporary receiver failures, including authentication
-outages, leave the records pending. Conflicting receiver responses leave
-retained conflict records and require investigation before authorizing an
-archive. Retain the persistent conversation volume and its outbox across
+outages, leave the records pending. After an unmarked 404, the affected
+publisher probes the route once with backoff. A second unmarked 404 stops
+that publisher until the conversation reloads and leaves the local evidence
+pending. An explicit `capture-disabled` 404 settles receipts locally.
+Conflicting receiver responses leave retained conflict records and require
+investigation before authorizing an archive. Retain the persistent
+conversation volume and its outbox across
 replacement. Use the outbox inventory when verifying whether every admission
 reached Cloud. Missing checkpoint, outbox, or independent Cloud evidence can
 leave a capture incomplete after storage loss.
 
 Pending delivery can protect an idle runtime or conversation from eviction for
 up to five minutes. Startup and live conversation access resume delivery from
-the retained spools, checkpoint and outbox. After the Agent Server evicts a
-conversation from memory, fetching its catalog record also queues interrupted
-delivery for background recovery. Acknowledged run admissions and completed
+the retained spools, checkpoint and outbox. Idle eviction queues interrupted
+delivery for background recovery after 30 seconds. Fetching the catalog
+record can start that recovery earlier. Acknowledged run admissions and completed
 input receipts are consolidated in fixed-size packs. Keep the packs when
 moving a volume. Prior senders read the original request and acceptance from
-individual files to deduplicate a retry and reject a changed body. Keep those
-files along with conflicts, pending receipts and the latest loose sequence.
+individual files to deduplicate a retry and reject a changed body. They also
+read the loose input-run disposition to prevent a completed input from running
+again. Compacting these files requires deploying compatible readers and retaining
+a compatible rollback image first. Keep those files along with conflicts,
+pending receipts and the latest loose sequence.
 For an enrolled sender volume, keep a rollback
 image that reads and enforces the local `gap` and `stop` phases. Sender commit
 `6bbbfae6db0a7bf35d5eb5558de44d13a4c93314` is a compatible rollback target and

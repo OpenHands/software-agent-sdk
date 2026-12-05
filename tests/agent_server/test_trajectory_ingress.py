@@ -15,7 +15,10 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from openhands.agent_server import event_service as event_service_module
+from openhands.agent_server import (
+    conversation_service as conversation_service_module,
+    event_service as event_service_module,
+)
 from openhands.agent_server.api import create_app
 from openhands.agent_server.config import Config
 from openhands.agent_server.conversation_service import ConversationService
@@ -328,12 +331,12 @@ def test_forwarded_unenrolled_conversation_names_agent_server(pilot, route, tmp_
     assert not receiver.receipts
 
 
-@pytest.mark.parametrize("disabled", [False, True])
-def test_only_marked_cloud_404_settles_receipts(pilot, monkeypatch, disabled):
+@pytest.mark.parametrize("mode", ["missing", "temporary", "disabled"])
+def test_cloud_404_receipt_outcomes(pilot, monkeypatch, mode):
     client, receiver, service = pilot
     receiver.ingress_status = 404
-    receiver.ingress_disabled = disabled
-    monkeypatch.setattr(trajectory_ingress, "_retry_delay", lambda *_: 0.01)
+    receiver.ingress_disabled = mode == "disabled"
+    monkeypatch.setattr(trajectory_ingress, "_retry_delay", lambda *_: 0.1)
     route = f"/api/conversations/{service.stored.id}/events"
 
     def submit(reference):
@@ -346,7 +349,7 @@ def test_only_marked_cloud_404_settles_receipts(pilot, monkeypatch, disabled):
     reference = uuid4()
     assert submit(reference).status_code == 200
     assert receiver.ingress_refused.wait(5)
-    if disabled:
+    if mode == "disabled":
 
         def locally_settled():
             receipts = receipts_on_disk(service, reference)
@@ -360,10 +363,36 @@ def test_only_marked_cloud_404_settles_receipts(pilot, monkeypatch, disabled):
         assert submit(uuid4()).status_code == 200
         assert receiver.ingress_attempts == 1
         assert not receiver.receipts
-    else:
-        assert trajectory_ingress.has_pending(service.conversation_dir)
+    elif mode == "temporary":
         receiver.ingress_status = None
         wait_for(lambda: len(receiver.receipts.get(reference.hex, [])) == 2)
+        assert receiver.ingress_attempts == 3
+    else:
+        wait_for(lambda: service._trajectory_receipt_task.done())
+        assert service._trajectory_ingress.receiver_missing
+        second = uuid4()
+        assert submit(second).status_code == 200
+        for key in (reference, second):
+            entries = receipts_on_disk(service, key)
+            assert len(entries) == 2
+            assert all(entry["delivery"] == "pending" for entry in entries.values())
+        assert receiver.ingress_attempts == 2
+        receiver.ingress_status = None
+        assert isinstance(client.app, FastAPI)
+        conversations = server_context_of(client.app).conversation_service
+        assert conversations is not None
+        assert client.portal is not None
+        service._trajectory_keepalive_until = -1
+        client.portal.call(conversations._evict_idle_conversations, 0)
+        assert conversations._event_services == {}
+        assert client.get(f"{route}/search").is_success
+        wait_for(lambda: len(receiver.receipts.get(second.hex, [])) == 2)
+        for key in (reference, second):
+            assert [entry["phase"] for entry in receiver.receipts[key.hex]] == [
+                "requested",
+                "accepted",
+            ]
+        assert receiver.ingress_attempts == 6
 
 
 @pytest.mark.asyncio
@@ -471,7 +500,14 @@ async def test_compacted_acknowledgments_preserve_replay_and_pending_entries(
 
 
 @pytest.mark.parametrize("stream", ["ingress", "journal"])
-def test_catalog_recovers_interrupted_delivery_after_idle_eviction(pilot, stream):
+@pytest.mark.parametrize("catalog_access", [False, True])
+def test_recovers_interrupted_delivery_after_idle_eviction(
+    pilot, stream, catalog_access, monkeypatch
+):
+    if not catalog_access:
+        monkeypatch.setattr(
+            conversation_service_module, "_CATALOG_TRAJECTORY_RETRY_SECONDS", 0.05
+        )
     client, receiver, service = pilot
     identifier = service.stored.id
     assert isinstance(client.app, FastAPI)
@@ -509,8 +545,9 @@ def test_catalog_recovers_interrupted_delivery_after_idle_eviction(pilot, stream
     else:
         receiver.upload_status = None
 
-    for _ in range(3):
-        assert client.get(path).status_code == 200
+    if catalog_access:
+        for _ in range(3):
+            assert client.get(path).status_code == 200
     if stream == "ingress":
         wait_for(lambda: receiver.ingress_attempts > attempts_before)
         assert not receiver.receipts
