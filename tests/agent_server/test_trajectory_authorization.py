@@ -1277,6 +1277,7 @@ def test_archived_witness_preserves_independent_inventory(
                 conversation_id=expected.conversation_id,
                 boundary="provider_final_hop",
                 source_sha256=digest(requests_file.read_bytes()),
+                fingerprint_version=2,
             ),
         }
     )
