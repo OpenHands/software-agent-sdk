@@ -16,8 +16,8 @@ from openhands.agent_server.persistence.trajectory_archive import (
 )
 from openhands.agent_server.persistence.trajectory_gcs import GCSStore
 from openhands.agent_server.persistence.trajectory_provider_census import (
-    ProviderRequestInventory,
     read_final_hop_inventory,
+    read_gateway_inventory,
     read_provider_census,
 )
 from openhands.agent_server.persistence.trajectory_validation import (
@@ -68,6 +68,11 @@ def main() -> None:
             "--expected-provider-requests",
             type=Path,
             help="Gateway ingress inventory from provider-census (boundary unverified)",
+        )
+        provider.add_argument(
+            "--provider-census-recording",
+            type=Path,
+            help="Closed gateway recorder .jsonl (boundary unverified)",
         )
         provider.add_argument(
             "--provider-final-hop-requests",
@@ -177,14 +182,10 @@ def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
         inventory = None
         if args.provider_final_hop_requests:
             inventory = read_final_hop_inventory(args.provider_final_hop_requests)
+        elif args.provider_census_recording:
+            inventory = read_provider_census(args.provider_census_recording)
         elif args.expected_provider_requests:
-            inventory = ProviderRequestInventory.model_validate_json(
-                args.expected_provider_requests.read_bytes()
-            )
-            if inventory.observation.boundary != "gateway_ingress":
-                parser.error(
-                    "Supply the final-hop recording with --provider-final-hop-requests"
-                )
+            inventory = read_gateway_inventory(args.expected_provider_requests)
         admission = admission.model_copy(
             update={
                 "expected_inputs": inputs,

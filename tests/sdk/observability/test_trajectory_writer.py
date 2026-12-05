@@ -1,7 +1,7 @@
 import sqlite3
 from contextlib import closing, contextmanager
-from threading import Event, Timer
-from time import sleep
+from threading import Event, Thread, Timer
+from time import monotonic, sleep
 
 import pytest
 
@@ -103,6 +103,67 @@ def test_capture_close_times_out_during_session_teardown(tmp_path, monkeypatch):
     assert record.kind == "record"
     assert checkpoint.kind == "capture_gap"
     assert checkpoint.data["kind"] == "checkpoint"
+    assert checkpoint.data["error_type"] == "TimeoutError"
+
+
+def test_close_deadline_limits_a_flush_already_in_progress(tmp_path, monkeypatch):
+    monkeypatch.setattr(trajectory_writer, "_CLOSE_WAIT_SECONDS", 0.3)
+    monkeypatch.setattr(trajectory_writer, "_BATCH_RECORDS", 1)
+    journal = Journal(tmp_path, "conversation")
+    writing = Event()
+    commits = []
+
+    def write(sessions, writes):
+        writing.set()
+        sleep(0.1)
+        sessions.write(journal, [entry.shadow for entry in writes if entry.shadow])
+        commits.append(monotonic())
+
+    writer = TrajectoryWriter(write)
+    for index in range(12):
+        writer.submit(
+            CaptureWrite(JournalEntry.prepare("record", {"index": index}), None)
+        )
+    results = []
+    flushing = Thread(target=lambda: results.append(writer.flush()), daemon=True)
+    flushing.start()
+    worker = writer._thread
+    assert worker is not None
+    try:
+        assert writing.wait(2)
+        deadline = writer.begin_shutdown()
+        sleep(0.15)
+        assert writer.begin_shutdown() == deadline
+        assert not writer.close()
+        assert monotonic() - deadline < 0.4
+        assert len(commits) >= 1
+    finally:
+        flushing.join(timeout=2)
+        worker.join(timeout=2)
+
+    assert results == [False]
+    assert not worker.is_alive()
+    with journal.read() as (head, rows):
+        assert 0 < head < 12
+        assert [row.data["index"] for row, _ in rows] == list(range(head))
+
+
+def test_close_times_out_acquiring_capture_lock_and_records_gap(tmp_path, monkeypatch):
+    monkeypatch.setattr(trajectory_writer, "_CLOSE_WAIT_SECONDS", 0.1)
+    journal = Journal(tmp_path, "conversation")
+    capture = ShadowCapture(journal)
+    with capture._write_lock:
+        start = monotonic()
+        capture.begin_shutdown()
+        capture.close()
+        assert monotonic() - start < 0.5
+        assert not capture.enabled
+    if (worker := capture._writer._thread) is not None:
+        worker.join(timeout=2)
+        assert not worker.is_alive()
+    with journal.read() as (_, rows):
+        (checkpoint,) = [row for row, _ in rows]
+    assert checkpoint.kind == "capture_gap"
     assert checkpoint.data["error_type"] == "TimeoutError"
 
 

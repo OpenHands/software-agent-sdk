@@ -3746,11 +3746,16 @@ class LocalConversation(BaseConversation):
         with self._state:
             self._state.security_analyzer = analyzer
 
+    def _begin_trajectory_shutdown(self) -> None:
+        if self._trajectory is not None:
+            self._trajectory.begin_shutdown()
+
     def close(self) -> None:
         """Close the conversation and clean up all tool executors."""
         with self._close_lock:
             if self._cleanup_complete:
                 return
+            self._begin_trajectory_shutdown()
             capture = self._trajectory
             try:
                 self._close()

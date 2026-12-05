@@ -407,7 +407,10 @@ def test_failed_batch_never_advances_checkpoint(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_stalled_writer_defers_sender_lease_release(tmp_path, monkeypatch):
+@pytest.mark.parametrize("blocked", ["batch", "checkpoint"])
+async def test_stalled_writer_defers_sender_lease_release(
+    tmp_path, monkeypatch, blocked
+):
     conversation_id = uuid4()
     monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_IDS", str(conversation_id))
     monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_SPOOL", str(tmp_path / "shadow"))
@@ -455,27 +458,48 @@ async def test_stalled_writer_defers_sender_lease_release(tmp_path, monkeypatch)
             await asyncio.to_thread(contender.claim)
 
         writing, release = threading.Event(), threading.Event()
-        insert = journal._insert_batch
+        deadlines = []
+        save_checkpoint = capture.checkpoint
 
-        def stall_before_commit(db, entries):
-            result = insert(db, entries)
-            writing.set()
-            assert release.wait(5)
-            return result
+        def checkpoint_with_deadline(*args, **kwargs):
+            if owner._closing:
+                deadlines.append(capture._writer.shutdown_deadline)
+            save_checkpoint(*args, **kwargs)
 
-        monkeypatch.setattr(trajectory_writer, "_STALL_SECONDS", 0.1)
-        monkeypatch.setattr(journal, "_insert_batch", stall_before_commit)
+        monkeypatch.setattr(trajectory_writer, "_CLOSE_WAIT_SECONDS", 0.15)
+        monkeypatch.setattr(capture, "checkpoint", checkpoint_with_deadline)
         owner.trajectory_webhook = ("http://unused", {})
         owner._start_trajectory_upload(capture)
         await asyncio.wait_for(publish_started.wait(), 2)
-        append = asyncio.create_task(
-            asyncio.to_thread(capture.append, "fork", {"marker": "stalled"})
-        )
+        if blocked == "batch":
+            insert = journal._insert_batch
+
+            def stall_before_commit(db, entries):
+                result = insert(db, entries)
+                writing.set()
+                assert release.wait(5)
+                return result
+
+            monkeypatch.setattr(journal, "_insert_batch", stall_before_commit)
+            write = asyncio.to_thread(capture.append, "fork", {"marker": "stalled"})
+        else:
+            backup = journal.backup
+
+            def stall_before_backup(destination):
+                writing.set()
+                assert release.wait(5)
+                return backup(destination)
+
+            monkeypatch.setattr(journal, "backup", stall_before_backup)
+            write = asyncio.to_thread(capture.checkpoint, owner._write_guard)
+        pending_write = asyncio.create_task(write)
         closing = None
         try:
             assert await asyncio.to_thread(writing.wait, 2)
             closing = asyncio.create_task(owner.close())
             await asyncio.wait_for(asyncio.shield(closing), 2)
+            assert len(deadlines) == 2
+            assert deadlines[0] == deadlines[1] < float("inf")
             assert publish_stopped.is_set()
             assert checkpoint.read_bytes() == baseline
             assert not capture.checkpoint_available
@@ -487,7 +511,7 @@ async def test_stalled_writer_defers_sender_lease_release(tmp_path, monkeypatch)
                     pytest.fail("A replacement acquired an active spool")
         finally:
             release.set()
-            await append
+            await pending_write
             if closing is not None:
                 await closing
 

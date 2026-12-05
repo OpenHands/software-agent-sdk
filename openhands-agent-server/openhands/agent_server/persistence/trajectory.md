@@ -25,8 +25,10 @@ starts a partial batch after 50 ms. The queue applies backpressure at 128 record
 or 16 MiB and can accept one oversized record at a time. Admission, run
 boundaries, standalone operation boundaries, tool results, checkpoints, and
 shutdown flush the pending prefix. Waits end after two seconds without write
-progress. Queue capacity also has a five-second ceiling. Flush and close allow
-up to 34 seconds for a full queue with progress. SQLite lock contention gets up
+progress. Queue capacity has a five-second ceiling, and ordinary flush allows
+up to 34 seconds with progress. Conversation teardown shares one ten-second
+deadline across trajectory waits, including the early snapshot and final fence.
+An incomplete checkpoint keeps the previous ZIP. SQLite lock contention gets up
 to 1.5 seconds per busy wait. A SQLite write error disables its store and lets
 the other store continue. A writer timeout disables both stores and upload for
 the current writer and drops queued records. The sender preserves the preceding

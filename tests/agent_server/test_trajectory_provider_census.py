@@ -17,12 +17,17 @@ from starlette.websockets import WebSocketDisconnect
 
 from openhands.agent_server.persistence import trajectory_provider_census
 from openhands.agent_server.persistence.trajectory import main
+from openhands.agent_server.persistence.trajectory_archive import (
+    DirectoryStore,
+    seal_journal,
+)
 from openhands.agent_server.persistence.trajectory_provider_census import (
     ProviderCensusRecorder,
     provider_request_fingerprint,
     read_final_hop_inventory,
     read_provider_census,
 )
+from openhands.sdk.observability.trajectory_journal import Journal
 
 
 def _fingerprint(*fields):
@@ -129,14 +134,31 @@ def test_recorder_outputs_only_scoped_fingerprints_and_preserves_wire(
         read_provider_census(closed)
 
 
-def test_read_historical_gateway_census(tmp_path):
-    path = tmp_path / f"{uuid4()}.jsonl"
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("command", ["witness", "witness-archive"])
+def test_witness_validates_gateway_inventory_source(
+    tmp_path, monkeypatch, capsys, version, command
+):
+    conversation = str(uuid4())
+    path = tmp_path / f"{conversation}.jsonl"
+    spool = tmp_path / "witness"
+    journal = Journal(spool, conversation)
+    journal.append("capture_contract", {"version": 2})
+    if command == "witness-archive":
+        store = DirectoryStore(tmp_path / "archive")
+        seal = tmp_path / "seal.json"
+        seal.write_text(seal_journal(journal, store).model_dump_json())
+        runs = tmp_path / "runs.json"
+        runs.write_text("[]")
+        arguments = [str(store.root), str(seal), "--admitted-runs", str(runs)]
+    else:
+        arguments = [str(spool), conversation]
     fingerprint = _fingerprint("model", "input", "request", None)
     path.write_text(
         "\n".join(
             json.dumps(row)
             for row in (
-                {"provider_census": 1},
+                {"provider_census": version},
                 {"sequence": 1, "sha256": fingerprint},
                 {
                     "closed_through": 1,
@@ -147,8 +169,61 @@ def test_read_historical_gateway_census(tmp_path):
         + "\n"
     )
     inventory = read_provider_census(path)
-    assert inventory.observation.fingerprint_version == 1
-    assert inventory.fingerprints == [fingerprint]
+    exported = tmp_path / "inventory.json"
+    data = inventory.model_dump()
+    if version == 1:
+        del data["observation"]["fingerprint_version"]
+    exported.write_text(json.dumps(data))
+
+    def witness(option, source, *extra):
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["trajectory", command, *arguments, option, str(source), *extra],
+        )
+        main()
+        return json.loads(capsys.readouterr().out)
+
+    admission = witness("--expected-provider-requests", exported)
+    assert admission == witness("--provider-census-recording", path)
+    assert admission["expected_provider_requests"] == [fingerprint]
+    assert (
+        admission["provider_request_observation"] == inventory.observation.model_dump()
+    )
+    with pytest.raises(SystemExit) as failure:
+        witness(
+            "--expected-provider-requests",
+            exported,
+            "--provider-census-recording",
+            str(path),
+        )
+    assert failure.value.code == 2
+    assert "not allowed with argument" in capsys.readouterr().err
+
+    for changed in (
+        {**data, "observation": {**data["observation"], "source_sha256": "0" * 64}},
+        {**data, "fingerprints": ["0" * 64]},
+    ):
+        exported.write_text(json.dumps(changed))
+        with pytest.raises(SystemExit) as failure:
+            witness("--expected-provider-requests", exported)
+        assert failure.value.code == 2
+        assert "does not match its source SHA-256" in capsys.readouterr().err
+
+    path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
+    admission = witness("--provider-census-recording", path)
+    assert admission["expected_provider_requests"] == [fingerprint]
+    assert (
+        admission["provider_request_observation"]["source_sha256"]
+        == hashlib.sha256(path.read_bytes()).hexdigest()
+    )
+
+    with path.open("ab") as stream:
+        stream.write(b"\n")
+    with pytest.raises(SystemExit) as failure:
+        witness("--provider-census-recording", path)
+    assert failure.value.code == 2
+    assert "Invalid provider census checkpoint" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(

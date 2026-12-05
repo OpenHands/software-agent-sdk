@@ -204,6 +204,41 @@ def read_final_hop_inventory(path: Path) -> ProviderRequestInventory:
     )
 
 
+def read_gateway_inventory(path: Path) -> ProviderRequestInventory:
+    inventory = ProviderRequestInventory.model_validate_json(path.read_bytes())
+    observation = inventory.observation
+    if observation.boundary != "gateway_ingress":
+        raise ValueError(
+            "Supply the final-hop recording with --provider-final-hop-requests"
+        )
+    if not inventory.fingerprints:
+        raise ValueError("A published gateway census must contain requests")
+    source_digest = hashlib.sha256(
+        _receipt_line({"provider_census": observation.fingerprint_version})
+    )
+    checksum = hashlib.sha256()
+    for sequence, fingerprint in enumerate(inventory.fingerprints, 1):
+        source_digest.update(
+            _receipt_line({"sequence": sequence, "sha256": fingerprint})
+        )
+        checksum.update(fingerprint.encode("ascii"))
+    source_digest.update(
+        _receipt_line(
+            {
+                "closed_through": len(inventory.fingerprints),
+                "sha256": checksum.hexdigest(),
+            }
+        )
+    )
+    if source_digest.hexdigest() != observation.source_sha256:
+        raise ValueError("Gateway census inventory does not match its source SHA-256")
+    return inventory
+
+
+def _receipt_line(record: dict[str, int | str]) -> bytes:
+    return json.dumps(record).encode() + b"\n"
+
+
 class _ReceiptWriter:
     def __init__(self, path: Path) -> None:
         self._pid = os.getpid()
@@ -215,9 +250,7 @@ class _ReceiptWriter:
         self._closed = False
         fd = os.open(self._path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "wb") as stream:
-            stream.write(
-                json.dumps({"provider_census": _CURRENT_FINGERPRINT}).encode() + b"\n"
-            )
+            stream.write(_receipt_line({"provider_census": _CURRENT_FINGERPRINT}))
             stream.flush()
             os.fsync(stream.fileno())
         directory = os.open(path.parent, os.O_RDONLY)
@@ -258,7 +291,7 @@ class _ReceiptWriter:
 
     def _write(self, record: dict[str, int | str]) -> None:
         with self._path.open("ab") as stream:
-            stream.write(json.dumps(record).encode() + b"\n")
+            stream.write(_receipt_line(record))
             stream.flush()
             os.fsync(stream.fileno())
 

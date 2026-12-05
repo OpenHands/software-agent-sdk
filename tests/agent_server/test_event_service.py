@@ -3469,8 +3469,11 @@ class TestEventServiceClose:
         """close() must pause an in-flight run before calling conversation.close().
         If close() ran first, the still-active run loop would race with executor
         teardown — closing MCP clients while a tool call is in flight."""
-        conversation = MagicMock(spec=Conversation)
+        conversation = MagicMock(spec=LocalConversation)
         call_order: list[str] = []
+        conversation._begin_trajectory_shutdown.side_effect = lambda: call_order.append(
+            "trajectory_shutdown"
+        )
 
         def record_pause():
             call_order.append("pause")
@@ -3490,9 +3493,7 @@ class TestEventServiceClose:
 
         await event_service.close()
 
-        assert call_order == ["pause", "close"], (
-            f"Expected pause before close, got {call_order}"
-        )
+        assert call_order == ["trajectory_shutdown", "pause", "close"]
         assert event_service._run_task is None
 
     @pytest.mark.asyncio

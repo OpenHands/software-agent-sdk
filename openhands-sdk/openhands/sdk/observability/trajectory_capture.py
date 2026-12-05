@@ -14,7 +14,8 @@ from functools import cache, wraps
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from shutil import copyfileobj
-from threading import Lock, RLock
+from threading import Lock, RLock, Thread
+from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 from zipfile import ZipFile
@@ -48,6 +49,7 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 SHADOW_CHECKPOINT_STAGING_PREFIX = ".trajectory-checkpoint-"
 _MAX_STREAM_BYTES = 256 * 1024
+_WRITE_LOCK_POLL_SECONDS = 1.0
 _REQUEST_FIELDS = frozenset(
     {
         "model",
@@ -319,10 +321,12 @@ class ShadowCapture:
     ) -> None:
         if self._sink is not self:
             return
-        with self._write_lock:
+        with self._lock_for_write() as acquired:
             if fence and self._final_checkpointed:
                 return
             try:
+                if not acquired:
+                    raise ShadowCheckpointError("Trajectory writer did not drain")
                 if self._closed or (self._fenced and not fence):
                     raise ShadowCheckpointError("Trajectory capture is closed")
                 drained = self._fence() if fence else self.flush()
@@ -340,6 +344,8 @@ class ShadowCapture:
                     raise ShadowCheckpointError(
                         "Trajectory capture has a failed stream"
                     )
+                if monotonic() >= self._writer.shutdown_deadline:
+                    raise ShadowCheckpointError("Trajectory shutdown budget expired")
                 final = fence and healthy and not self._incomplete
                 self._checkpoint(path, journal, write_guard, final=final)
                 self._final_checkpointed = fence
@@ -357,10 +363,10 @@ class ShadowCapture:
                     ) from exc
 
     def mark_checkpoint_gap(self) -> None:
-        with self._write_lock:
+        with self._lock_for_write() as acquired:
             self._incomplete = True
             journal = self.journal
-            if journal is None or self._fenced:
+            if not acquired or journal is None or self._fenced:
                 return
             self.flush()
             if self.shadow_failed and not self._shadow_write_failed:
@@ -381,7 +387,9 @@ class ShadowCapture:
 
     def mark_incomplete(self, error: BaseException) -> None:
         sink = self._sink
-        with sink._write_lock:
+        with sink._lock_for_write() as acquired:
+            if not acquired:
+                return
             sink._incomplete = True
             self.append(
                 "capture_gap",
@@ -396,25 +404,38 @@ class ShadowCapture:
         if self._sink is not self:
             self.flush()
             return
-        with self._write_lock:
+        self.begin_shutdown()
+        with self._lock_for_write() as acquired:
             if self._closed:
                 return
             try:
-                self._fence()
+                if acquired:
+                    self._fence()
             finally:
                 self._closed = True
                 self._writer.after_stop(self._release_ownership)
 
     def after_close(self, callback: Callable[[], None]) -> None:
-        def finish() -> None:
-            self._release_ownership()
-            callback()
+        self._writer.after_stop(lambda: self._release_ownership(callback))
 
-        self._writer.after_stop(finish)
-
-    def _release_ownership(self) -> None:
-        with self._write_lock:
+    def _release_ownership(
+        self, callback: Callable[[], None] | None = None, *, wait: bool = False
+    ) -> None:
+        if not self._write_lock.acquire(blocking=wait):
+            Thread(
+                target=self._release_ownership,
+                args=(callback,),
+                kwargs={"wait": True},
+                name="trajectory-cleanup",
+                daemon=True,
+            ).start()
+            return
+        try:
             self._ownership.close()
+        finally:
+            self._write_lock.release()
+        if callback is not None:
+            callback()
 
     def _fence(self) -> bool:
         self._fenced = True
@@ -472,6 +493,13 @@ class ShadowCapture:
                 os.fsync(file.fileno())
                 file.close()
                 with write_guard() if write_guard else Journal.writer_lock(path):
+                    if (
+                        self.writer_failed
+                        or monotonic() >= self._writer.shutdown_deadline
+                    ):
+                        raise ShadowCheckpointError(
+                            "Trajectory shutdown budget expired"
+                        )
                     if _read_manifest(path) != self._checkpoint_manifest:
                         raise ShadowCheckpointError(
                             "Trajectory checkpoint ownership changed"
@@ -568,8 +596,10 @@ class ShadowCapture:
             )
 
     def admit(self, run_id: str | None = None) -> Run | None:
-        with self._write_lock:
-            return self._admit(run_id) if not self._fenced else None
+        with self._lock_for_write() as acquired:
+            if not acquired or self._fenced or self._closed:
+                return None
+            return self._admit(run_id)
 
     def _admit(self, run_id: str | None) -> Run | None:
         witness = self.witness
@@ -596,6 +626,29 @@ class ShadowCapture:
                 type(exc).__name__,
             )
         return run
+
+    def begin_shutdown(self) -> None:
+        if self._sink is self:
+            self._writer.begin_shutdown()
+
+    @contextmanager
+    def _lock_for_write(self) -> Iterator[bool]:
+        acquired = self._write_lock.acquire(blocking=False)
+        while not acquired:
+            remaining = self._writer.shutdown_deadline - monotonic()
+            if remaining <= 0:
+                break
+            acquired = self._write_lock.acquire(
+                timeout=min(_WRITE_LOCK_POLL_SECONDS, remaining)
+            )
+        if not acquired:
+            self._writer.close(incomplete=True)
+            self._fail_writer()
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                self._write_lock.release()
 
     def flush(self, through: int | None = None) -> bool:
         sink = self._sink
@@ -665,9 +718,9 @@ class ShadowCapture:
     def _append_witness(self, kind: str, data: dict[str, Any], record_id: str) -> None:
         sink = self._sink
         run_id, scoped = self._scope()
-        with sink._write_lock:
+        with sink._lock_for_write() as acquired:
             witness = sink.witness
-            if witness is None or sink._fenced:
+            if not acquired or witness is None or sink._fenced or sink._closed:
                 return
             try:
                 entry = JournalEntry.prepare(
@@ -701,8 +754,8 @@ class ShadowCapture:
     ) -> None:
         sink = self._sink
         run_id, scoped = self._scope()
-        with sink._write_lock:
-            if sink._fenced:
+        with sink._lock_for_write() as acquired:
+            if not acquired or sink._fenced or sink._closed:
                 return
             through = self._append(kind, data, record_id, payloads, run_id)
         if through is not None and (
