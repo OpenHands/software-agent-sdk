@@ -2590,7 +2590,7 @@ class TestEventServiceStartWithRunningStatus:
         When a conversation is loaded from disk with RUNNING status, it indicates
         the process crashed or was terminated unexpectedly. The EventService should:
         1. Set execution_status to ERROR
-        2. Add an AgentErrorEvent for the first unmatched action to inform the agent
+        2. Add an AgentErrorEvent for each interrupted action
         """
         from openhands.sdk.event import AgentErrorEvent
         from openhands.sdk.event.llm_convertible import ActionEvent
@@ -2630,7 +2630,8 @@ class TestEventServiceStartWithRunningStatus:
 
             # Set up mock state with RUNNING status and the unmatched action
             mock_state.execution_status = ConversationExecutionStatus.RUNNING
-            mock_state.events = [unmatched_action]
+            mock_state.events = EventLog(InMemoryFileStore())
+            mock_state.events.append(unmatched_action)
             mock_state.stats = MagicMock()
 
             # Setup mock agent
@@ -2817,7 +2818,9 @@ class TestEventServiceStartWithRunningStatus:
             )
 
             mock_state.execution_status = ConversationExecutionStatus.RUNNING
-            mock_state.events = [unmatched_action, stale_observation]
+            mock_state.events = EventLog(InMemoryFileStore())
+            mock_state.events.append(unmatched_action)
+            mock_state.events.append(stale_observation)
             mock_state.stats = MagicMock()
 
             mock_agent.get_all_llms.return_value = []

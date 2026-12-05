@@ -87,10 +87,12 @@ from openhands.sdk.credential import (
     VersionedCredentialBinding,
 )
 from openhands.sdk.event import (
+    ActionEvent,
     AgentErrorEvent,
-    ObservationBaseEvent,
+    ObservationEvent,
     ReactionEvent,
     StreamingDeltaEvent,
+    UserRejectObservation,
 )
 from openhands.sdk.event.ask_user import (
     AskUserAnswerEvent,
@@ -1578,53 +1580,7 @@ class EventService:
         # the pod during long conn.prompt() calls.
         self._setup_acp_activity_heartbeat(self._conversation.agent)
 
-        # Any conversation loaded from disk with RUNNING status is stale. Active
-        # split-brain resumes are prevented earlier by the lease claim itself, so if
-        # we made it this far there is no live owner and the interrupted tool call
-        # should be surfaced back to the agent.
-        state = self._conversation.state
-        if state.execution_status == ConversationExecutionStatus.RUNNING:
-            state.transition(
-                ConversationExecutionStatus.ERROR, "stale running status on load"
-            )
-            # Crash recovery scans the full log, not the active branch: the
-            # process may have died between writing an event file and persisting
-            # the advanced HEAD, so the leaf can lag the on-disk events. (Remote
-            # branching is unsupported — #3749 — so there are no abandoned
-            # branches to exclude here anyway.)
-            unmatched_actions = ConversationState.get_unmatched_actions(state.events)
-            if unmatched_actions:
-                first_action = unmatched_actions[0]
-                # Skip if any observation-like event already exists for this
-                # tool_call_id, to avoid duplicate observations when an
-                # observation matches by tool_call_id but not action_id.
-                already_observed = any(
-                    isinstance(e, ObservationBaseEvent)
-                    and e.tool_call_id == first_action.tool_call_id
-                    for e in state.events
-                )
-                if not already_observed:
-                    # The persisted HEAD can lag this action when the process
-                    # dies after writing the event file but before autosaving
-                    # leaf_event_id. Parent the recovery result to the action
-                    # explicitly; otherwise normal tree stamping attaches it to
-                    # the stale HEAD, making the action and result siblings and
-                    # leaving an orphan tool result on the active branch.
-                    error_event = AgentErrorEvent(
-                        parent_id=first_action.id,
-                        tool_name=first_action.tool_name,
-                        tool_call_id=first_action.tool_call_id,
-                        error=(
-                            "A restart occurred while this tool was in progress. "
-                            "This may indicate a fatal memory error or system crash. "
-                            "The tool execution was interrupted and did not complete."
-                        ),
-                        classification=ErrorClassification(
-                            kind=FailureKind.INTERNAL, retryable=False
-                        ),
-                        recovery_reason="server_restart",
-                    )
-                    self._conversation._on_event(error_event)
+        await self.run_state_op(self._recover_stale_running_status)
 
         # Likewise, no goal loop survives a reload: a last goal status that is
         # still active was left by a shutdown or crash mid-loop (close() skips
@@ -1634,6 +1590,67 @@ class EventService:
 
         # Publish initial state update
         await self._publish_state_update()
+
+    def _recover_stale_running_status(self) -> None:
+        conversation = self.get_conversation()
+        state = conversation.state
+        with state:
+            if state.execution_status != ConversationExecutionStatus.RUNNING:
+                return
+
+            # HEAD may lag the latest action or sibling result after a crash.
+            parent_id = next(
+                (
+                    event.id
+                    for event in reversed(state.events)
+                    if not isinstance(
+                        event, (ConversationStateUpdateEvent, ConversationErrorEvent)
+                    )
+                ),
+                None,
+            )
+            branch = state.events.path_to_root(parent_id) if parent_id else []
+            actions = [event for event in branch if isinstance(event, ActionEvent)]
+            if actions:
+                batch_id = actions[-1].llm_response_id
+                action_ids = {action.id for action in actions}
+                # Replayed observations can reference a replaced action ID.
+                dangling_calls = {
+                    (event.tool_call_id, event.tool_name)
+                    for event in branch
+                    if isinstance(event, (ObservationEvent, UserRejectObservation))
+                    and event.action_id not in action_ids
+                }
+                interrupted = [
+                    action
+                    for action in ConversationState.get_unmatched_actions(branch)
+                    if action.llm_response_id == batch_id
+                    and (action.tool_call_id, action.tool_name) not in dangling_calls
+                ]
+                for action in interrupted:
+                    error_event = AgentErrorEvent(
+                        parent_id=parent_id,
+                        action_id=action.id,
+                        tool_name=action.tool_name,
+                        tool_call_id=action.tool_call_id,
+                        error=(
+                            "A restart occurred before the tool result was recorded. "
+                            "This may indicate a fatal memory error or system crash."
+                        ),
+                        classification=ErrorClassification(
+                            kind=FailureKind.INTERNAL, retryable=False
+                        ),
+                        recovery_reason="server_restart",
+                    )
+                    conversation._on_event(error_event)
+                    parent_id = error_event.id
+                if interrupted:
+                    # Each repaired pair must enter the view together.
+                    state.rebuild_view()
+
+            state.transition(
+                ConversationExecutionStatus.ERROR, "stale running status on load"
+            )
 
     def _pin_run_session(self) -> None:
         """Keep the session permit alive across a run-free continuation.

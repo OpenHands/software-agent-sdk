@@ -1511,6 +1511,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             stream.commit()
         error_event = AgentErrorEvent(
             error=error,
+            action_id=tc_event.id,
             tool_name=tool_name,
             tool_call_id=tool_call.id,
             classification=AGENT_OUTCOME,
@@ -1744,6 +1745,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             logger.warning(err)
             error_event = AgentErrorEvent(
                 error=err,
+                action_id=action_event.id,
                 tool_name=tool.name,
                 tool_call_id=action_event.tool_call.id,
                 classification=AGENT_OUTCOME,
