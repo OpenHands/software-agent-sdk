@@ -1030,6 +1030,9 @@ def test_slow_auto_title_does_not_block_creation_or_websocket(tmp_path, monkeypa
 
 
 def test_slow_and_queued_auto_titles_are_saved(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "openhands.agent_server.title_executor.process_cpu_count", lambda: 6
+    )
     calls = Queue()
     release_slow_titles = threading.Event()
     retry_started = threading.Event()
@@ -1123,14 +1126,14 @@ def test_slow_and_queued_auto_titles_are_saved(tmp_path, monkeypatch):
                         assert calls.get(timeout=10)
                     return paths
 
-                slow = start_slow_titles(range(4))
+                slow = start_slow_titles(range(8))
                 release_after = time.monotonic() + 12.5
-                fifth = start_title("Retry title")
-                check_title(fifth, time.monotonic() + 8)
+                ninth = start_title("Retry title")
+                check_title(ninth, time.monotonic() + 8)
                 assert calls.get(timeout=1) is False
                 assert calls.get(timeout=1) is False
 
-                slow.extend(start_slow_titles(range(4, 8)))
+                slow.extend(start_slow_titles(range(8, 10)))
                 queued = start_title("Queued title")
                 client.patch(slow[0], json={"title": "Manual title"}).raise_for_status()
 

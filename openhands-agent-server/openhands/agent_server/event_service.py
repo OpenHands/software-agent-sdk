@@ -39,9 +39,8 @@ from openhands.agent_server.models import (
 from openhands.agent_server.pub_sub import PubSub, Subscriber
 from openhands.agent_server.server_details_router import update_last_execution_time
 from openhands.agent_server.title_executor import (
-    TITLE_RESULT_WAIT_SECONDS,
     TitleExecutor,
-    bound_title_llm,
+    prepare_title_llm,
 )
 from openhands.agent_server.utils import utc_now
 from openhands.sdk import LLM, AgentBase, Event, Message, TextContent, get_logger
@@ -2665,9 +2664,12 @@ class EventService:
                 conversation.llm_registry.add(llm)
                 resolved_llm = llm
 
-        title_llm = bound_title_llm(resolved_llm or conversation.agent.llm)
+        title_llm, result_wait_seconds = prepare_title_llm(
+            resolved_llm or conversation.agent.llm
+        )
         title = await self._run_title(
-            partial(conversation.generate_title, title_llm, max_length)
+            partial(conversation.generate_title, title_llm, max_length),
+            result_wait_seconds=result_wait_seconds,
         )
         if title is not None:
             return title
@@ -2711,7 +2713,11 @@ class EventService:
         self._auto_title_task = asyncio.create_task(generate_and_save())
 
     async def _run_title[R](
-        self, generate: Callable[[], R], *, allow_queue: bool = False
+        self,
+        generate: Callable[[], R],
+        *,
+        result_wait_seconds: float,
+        allow_queue: bool = False,
     ) -> R | None:
         if self._closing:
             raise ServiceInactive()
@@ -2736,7 +2742,7 @@ class EventService:
 
         future.add_done_callback(forget)
         try:
-            done, _ = await asyncio.wait((future,), timeout=TITLE_RESULT_WAIT_SECONDS)
+            done, _ = await asyncio.wait((future,), timeout=result_wait_seconds)
             return future.result() if done else None
         except asyncio.CancelledError:
             worker.cancel()

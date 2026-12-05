@@ -3947,6 +3947,9 @@ class TestAutoTitle:
         self, tmp_path, monkeypatch
     ):
         monkeypatch.setattr(
+            "openhands.agent_server.title_executor.process_cpu_count", lambda: 4
+        )
+        monkeypatch.setattr(
             "openhands.agent_server.event_service._TITLE_CLOSE_GRACE_SECONDS", 0.01
         )
         loop = asyncio.get_running_loop()
@@ -4046,7 +4049,8 @@ class TestAutoTitle:
         self, monkeypatch
     ):
         monkeypatch.setattr(
-            "openhands.agent_server.event_service.TITLE_RESULT_WAIT_SECONDS", 0.05
+            "openhands.agent_server.conversation_service.prepare_title_llm",
+            lambda llm: (llm, 0.05),
         )
         service = self._make_service()
         service._title_jobs = {}
@@ -4073,7 +4077,7 @@ class TestAutoTitle:
 
     @pytest.mark.parametrize(
         ("timeout", "num_retries", "title_timeout", "attempts"),
-        [(None, 5, 60, 2), (3, 1, 3, 1), (3, 0, 3, 1)],
+        [(None, 5, 300, 2), (180, 2, 180, 2), (3, 1, 3, 1), (3, 0, 3, 1)],
     )
     async def test_autotitle_limits_provider_timeouts_and_retries(
         self, timeout, num_retries, title_timeout, attempts
@@ -4100,6 +4104,9 @@ class TestAutoTitle:
             await self._drain_title_task(lambda: service.stored.title is not None)
 
         assert call.call_count == attempts
+        assert service._run_title.call_args.kwargs["result_wait_seconds"] == (
+            title_timeout * attempts + 8 * (attempts - 1) + 2
+        )
         for attempt in call.call_args_list:
             assert attempt.kwargs["timeout"] == title_timeout
             assert attempt.kwargs["api_key"] == "test"
