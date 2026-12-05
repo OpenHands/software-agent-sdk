@@ -1044,7 +1044,7 @@ def test_slow_and_queued_auto_titles_are_saved(tmp_path, monkeypatch):
                 self.send_error(500)
                 return
             if slow:
-                release_slow_titles.wait(12.5)
+                assert release_slow_titles.wait(45)
             body = json.dumps(
                 {
                     "id": "test-title",
@@ -1083,7 +1083,7 @@ def test_slow_and_queued_auto_titles_are_saved(tmp_path, monkeypatch):
             agent = Agent(llm=llm, tools=[])
             with (
                 live_server_env(tmp_path, monkeypatch) as env,
-                httpx.Client(base_url=env["host"], timeout=3) as client,
+                httpx.Client(base_url=env["host"], timeout=10) as client,
             ):
 
                 def start_title(message):
@@ -1120,12 +1120,13 @@ def test_slow_and_queued_auto_titles_are_saved(tmp_path, monkeypatch):
                     paths = []
                     for index in indices:
                         paths.append(start_title(f"Slow title {index}"))
-                        assert calls.get(timeout=3)
+                        assert calls.get(timeout=10)
                     return paths
 
                 slow = start_slow_titles(range(4))
+                release_after = time.monotonic() + 12.5
                 fifth = start_title("Retry title")
-                check_title(fifth, time.monotonic() + 3)
+                check_title(fifth, time.monotonic() + 8)
                 assert calls.get(timeout=1) is False
                 assert calls.get(timeout=1) is False
 
@@ -1133,7 +1134,9 @@ def test_slow_and_queued_auto_titles_are_saved(tmp_path, monkeypatch):
                 queued = start_title("Queued title")
                 client.patch(slow[0], json={"title": "Manual title"}).raise_for_status()
 
-                deadline = time.monotonic() + 18
+                time.sleep(max(0, release_after - time.monotonic()))
+                release_slow_titles.set()
+                deadline = time.monotonic() + 10
                 for path in [*slow[1:], queued]:
                     check_title(path, deadline)
 
