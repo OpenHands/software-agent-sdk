@@ -210,6 +210,22 @@ def test_witness_validates_gateway_inventory_source(
         assert failure.value.code == 2
         assert "does not match its source SHA-256" in capsys.readouterr().err
 
+    for duplicate, conflicting_value in (
+        ("source_sha256", "0" * 64),
+        ("fingerprints", ["0" * 64]),
+        ("observation", {**data["observation"], "boundary": "provider_final_hop"}),
+    ):
+        exported.write_text(
+            json.dumps(data).replace(
+                f'"{duplicate}":',
+                f'"{duplicate}": {json.dumps(conflicting_value)}, "{duplicate}":',
+            )
+        )
+        with pytest.raises(SystemExit) as failure:
+            witness("--expected-provider-requests", exported)
+        assert failure.value.code == 2
+        assert "Duplicate field" in capsys.readouterr().err
+
     path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
     admission = witness("--provider-census-recording", path)
     assert admission["expected_provider_requests"] == [fingerprint]
