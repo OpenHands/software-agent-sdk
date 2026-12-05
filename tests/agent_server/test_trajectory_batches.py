@@ -538,7 +538,7 @@ async def test_retries_after_the_run_finishes(tmp_path, monkeypatch):
     journal.append("run_end", {"status": "finished"}, run_id=ticket.run_id)
     done = asyncio.Event()
     done.set()
-    replies = iter([429, 404, 503, 200])
+    replies = iter([429, 503, 200])
     delays = []
     uploads = []
 
@@ -571,18 +571,70 @@ async def test_retries_after_the_run_finishes(tmp_path, monkeypatch):
     )
     assert delays[0] == 3
     assert delays[1] >= 3
-    assert len(uploads) == 4 and len(set(uploads)) == 1
+    assert len(uploads) == 3 and len(set(uploads)) == 1
 
 
-def test_unmarked_receiver_404_uses_sparse_retry_and_honors_retry_after():
-    request = httpx.Request("GET", "https://cloud.test")
-    response = httpx.Response(404, request=request)
-    with pytest.raises(httpx.HTTPStatusError) as error:
-        response.raise_for_status()
-    assert 15 <= trajectory_webhook._retry_delay(error.value, 1) <= 30
-    assert 30 <= trajectory_webhook._retry_delay(error.value, 2) <= 60
-    response.headers["Retry-After"] = "75"
-    assert trajectory_webhook._retry_delay(error.value, 2) == 75
+@pytest.mark.asyncio
+async def test_unmarked_receiver_404_stops_only_the_missing_stream(
+    tmp_path, monkeypatch
+):
+    identifier = str(uuid4())
+    journal = Journal(tmp_path / "spool", identifier)
+    witness = Journal(tmp_path / "witness", identifier)
+    journal.append("run_end", {"status": "finished"}, run_id=uuid4().hex)
+    witness.append("run_end", {"status": "finished"}, run_id=uuid4().hex)
+    capture = ShadowCapture(journal, witness=witness)
+    idle = asyncio.Event()
+    idle.set()
+    missing = set()
+    denied = []
+    accepted = []
+
+    def handle(request):
+        if request.url.path.endswith("/witness"):
+            denied.append(request)
+            return httpx.Response(404, headers={"Retry-After": "75"})
+        if request.method == "POST":
+            accepted.append(request.content)
+        if not accepted:
+            return httpx.Response(200, json={"acked_through": 0})
+        prefix = trajectory_batches.batch_prefix(
+            trajectory_batches.EMPTY_PREFIX_SHA256, accepted[0]
+        )
+        return httpx.Response(200, json={"acked_through": 1, "prefix_sha256": prefix})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(
+        trajectory_webhook.httpx,
+        "AsyncClient",
+        lambda **kwargs: client(transport=httpx.MockTransport(handle), **kwargs),
+    )
+    delays = []
+    retry_delay = trajectory_webhook._retry_delay
+
+    def observe_delay(error, attempt):
+        delays.append(retry_delay(error, attempt))
+        return 0
+
+    monkeypatch.setattr(trajectory_webhook, "_retry_delay", observe_delay)
+    monkeypatch.setattr(trajectory_webhook, "_INTERVAL", 0)
+    await asyncio.wait_for(
+        trajectory_webhook.publish(
+            capture, "https://cloud.test", {}, idle, missing_streams=missing
+        ),
+        2,
+    )
+    assert missing == {"witness"}
+    assert len(accepted) == 1
+    await asyncio.wait_for(
+        trajectory_webhook.publish(
+            capture, "https://cloud.test", {}, idle, missing_streams=missing
+        ),
+        2,
+    )
+    assert delays == [75]
+    assert len(denied) == 2
+    assert len(accepted) == 1
 
 
 @pytest.mark.asyncio
