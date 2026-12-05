@@ -7,7 +7,8 @@ conditions as deterministic rules evaluated per-segment, so that
 tokens from different executable fields cannot
 accidentally satisfy a composed condition.
 
-v1 ships three rails: fetch-to-exec, raw-disk-op, catastrophic-delete.
+v1 ships rails for fetch-to-exec, raw-disk-op, catastrophic-delete, and
+encoded-exec across POSIX, PowerShell, and cmd commands.
 A matching rail maps to ``SecurityRisk.HIGH`` at the SDK boundary. Relevant
 unresolved shell structure maps to ``SecurityRisk.UNKNOWN``. The confirmation
 policy decides whether to prompt the user.
@@ -53,6 +54,7 @@ logger = get_logger(__name__)
 RAIL_FETCH_TO_EXEC = "fetch-to-exec"
 RAIL_RAW_DISK_OP = "raw-disk-op"
 RAIL_CATASTROPHIC_DELETE = "catastrophic-delete"
+RAIL_ENCODED_EXEC = "encoded-exec"
 
 
 # ---------------------------------------------------------------------------
@@ -78,7 +80,14 @@ class RailDecision:
 
 _PASS = RailDecision(outcome=SecurityRisk.LOW)
 
-_FETCH_COMMANDS = frozenset({"curl", "wget"})
+_FETCH_COMMANDS = frozenset(
+    {"curl", "wget", "iwr", "irm", "invoke-webrequest", "invoke-restmethod"}
+)
+_PWSH_EXEC_COMMANDS = frozenset({"iex", "invoke-expression"})
+_PWSH_DELETE_COMMANDS = frozenset({"remove-item", "ri"})
+_CMD_DELETE_COMMANDS = frozenset({"rd", "rmdir", "del", "erase"})
+_PWSH_RUNNERS = frozenset({"powershell", "powershell.exe", "pwsh", "pwsh.exe"})
+_CMD_RUNNERS = frozenset({"cmd", "cmd.exe"})
 _FETCH_OUTPUT_FORWARDERS = frozenset({"echo"})
 _CRITICAL_ROOTS = ("/etc", "/usr", "/var", "/home", "/boot")
 _WRAPPER_OPTIONS = {
@@ -135,6 +144,7 @@ class _RailSignals:
     fetch_to_exec: bool = False
     raw_disk_reason: str = ""
     catastrophic_delete: bool = False
+    encoded_exec: bool = False
     uncertain: bool = False
 
 
@@ -191,6 +201,12 @@ def _evaluate_segment(segment: str) -> RailDecision:
             RAIL_CATASTROPHIC_DELETE,
             "Recursive force-delete targeting critical path",
         )
+    if signals.encoded_exec:
+        return RailDecision(
+            SecurityRisk.HIGH,
+            RAIL_ENCODED_EXEC,
+            "Encoded PowerShell command execution",
+        )
     if signals.uncertain:
         return RailDecision(
             SecurityRisk.UNKNOWN,
@@ -215,6 +231,7 @@ def _scan_program(
     if _has_unmodeled_compound_source(program, commands):
         signals.uncertain = True
     _scan_fetch_pipelines(program, commands, depth, signals)
+    _scan_pwsh_fetch_subexpressions(commands, signals)
     if inherited_input is not None:
         _scan_inherited_shell_input(
             program,
@@ -227,6 +244,7 @@ def _scan_program(
     for command, semantics in commands:
         _scan_raw_disk(semantics, signals)
         _scan_catastrophic_delete(semantics, signals)
+        _scan_encoded_exec(semantics, signals)
 
         has_script, script, script_uncertain = static_executable_shell_source(
             command,
@@ -304,7 +322,16 @@ def _scan_nested_source(
 
 
 def _resolve_wrappers(command: CommandSemantics) -> CommandSemantics:
-    while command.basename in _WRAPPER_OPTIONS:
+    while True:
+        basename_folded = command.basename.casefold() if command.basename else None
+        if basename_folded in _CMD_RUNNERS:
+            unwrapped = _unwrap_cmd_runner(command)
+            if unwrapped is None:
+                break
+            command = unwrapped
+            continue
+        if command.basename not in _WRAPPER_OPTIONS:
+            break
         if (
             command.basename in {"builtin", "command"}
             and not command.can_invoke_shell_builtin
@@ -421,6 +448,42 @@ def _resolve_wrappers(command: CommandSemantics) -> CommandSemantics:
             ),
         )
     return command
+
+
+def _unwrap_cmd_runner(command: CommandSemantics) -> CommandSemantics | None:
+    """Unwrap ``cmd /c <target> ...`` or ``cmd /k <target> ...``."""
+    index = 0
+    while index < len(command.arguments):
+        argument = command.arguments[index]
+        if argument is None:
+            return None
+        folded = argument.casefold()
+        if folded in {"/c", "/k"}:
+            index += 1
+            break
+        if folded.startswith("/"):
+            index += 1
+            continue
+        return None
+    else:
+        return None
+
+    if index >= len(command.arguments):
+        return None
+    target = command.arguments[index]
+    if target is None or argument_arity_is_uncertain(
+        target,
+        command.argument_words[index],
+    ):
+        return replace(command, uncertain=True)
+    return replace(
+        command,
+        basename=posixpath.basename(target),
+        arguments=command.arguments[index + 1 :],
+        argument_words=command.argument_words[index + 1 :],
+        can_invoke_shell_builtin=False,
+        can_invoke_shell_keyword=False,
+    )
 
 
 def _wrapper_option_value_count(
@@ -778,6 +841,48 @@ def _redirect_has_inline_source(redirect: Node) -> bool:
     )
 
 
+def _scan_pwsh_fetch_subexpressions(
+    commands: list[tuple[ast_view.ShellCommand, CommandSemantics]],
+    signals: _RailSignals,
+) -> None:
+    """Detect ``iex (irm ...)`` / ``Invoke-Expression (Invoke-WebRequest ...)``."""
+    fetch_spans = [
+        (cmd.node.start_byte, cmd.node.end_byte)
+        for cmd, semantics in commands
+        if _is_fetch(semantics)
+    ]
+    if not fetch_spans:
+        return
+    for _cmd, semantics in commands:
+        basename = semantics.basename.casefold() if semantics.basename else ""
+        if basename not in _PWSH_EXEC_COMMANDS:
+            continue
+        for word in semantics.argument_words:
+            w_start = word.node.start_byte
+            w_end = word.node.end_byte
+            if any(
+                f_start >= w_start and f_end <= w_end for f_start, f_end in fetch_spans
+            ):
+                signals.fetch_to_exec = True
+                return
+
+
+def _scan_encoded_exec(command: CommandSemantics, signals: _RailSignals) -> None:
+    """Detect ``powershell`` / ``pwsh`` invoked with ``-EncodedCommand`` / ``-enc``."""
+    basename = command.basename.casefold() if command.basename else ""
+    if basename not in _PWSH_RUNNERS:
+        return
+    for argument in command.arguments:
+        if argument is None:
+            continue
+        folded = argument.casefold()
+        if folded == "-e" or (
+            folded.startswith("-en") and "-encodedcommand".startswith(folded)
+        ):
+            signals.encoded_exec = True
+            return
+
+
 def _is_fetch(command: CommandSemantics) -> bool:
     return (command.basename or "").casefold() in _FETCH_COMMANDS
 
@@ -786,6 +891,9 @@ def _scan_raw_disk(command: CommandSemantics, signals: _RailSignals) -> None:
     basename = command.basename.casefold() if command.basename is not None else None
     if basename == "mkfs" or (basename is not None and basename.startswith("mkfs.")):
         signals.raw_disk_reason = "Filesystem format via mkfs"
+        return
+    if basename == "format-volume":
+        signals.raw_disk_reason = "Volume format via Format-Volume"
         return
     for argument, word in zip(command.arguments, command.argument_words, strict=True):
         if argument is None:
@@ -805,10 +913,71 @@ def _scan_raw_disk(command: CommandSemantics, signals: _RailSignals) -> None:
             signals.uncertain = True
 
 
+def _is_pwsh_recursive_flag(folded_arg: str) -> bool:
+    return folded_arg.startswith("-r") and "-recurse".startswith(folded_arg)
+
+
+def _is_pwsh_force_flag(folded_arg: str) -> bool:
+    return folded_arg.startswith("-f") and "-force".startswith(folded_arg)
+
+
+def _has_pwsh_recursive_force_flags(
+    arguments: tuple[str | None, ...],
+    *,
+    require_distinct_pwsh_spelling: bool = False,
+) -> bool:
+    has_rec = False
+    has_force = False
+    has_pwsh_specific = False
+    for argument in arguments:
+        if argument is None:
+            continue
+        folded = argument.casefold()
+        if _is_pwsh_recursive_flag(folded):
+            has_rec = True
+            if len(folded) > 2:
+                has_pwsh_specific = True
+        elif _is_pwsh_force_flag(folded):
+            has_force = True
+            if len(folded) > 2:
+                has_pwsh_specific = True
+    if not (has_rec and has_force):
+        return False
+    return has_pwsh_specific if require_distinct_pwsh_spelling else True
+
+
+def _has_cmd_recursive_flag(arguments: tuple[str | None, ...]) -> bool:
+    for argument in arguments:
+        if argument is None:
+            continue
+        folded = argument.casefold()
+        if folded == "/s" or folded.startswith("/s/"):
+            return True
+    return False
+
+
 def _scan_catastrophic_delete(
     command: CommandSemantics,
     signals: _RailSignals,
 ) -> None:
+    basename = command.basename.casefold() if command.basename is not None else None
+    if basename in _PWSH_DELETE_COMMANDS and _has_pwsh_recursive_force_flags(
+        command.arguments
+    ):
+        signals.catastrophic_delete = True
+        return
+    if basename in _CMD_DELETE_COMMANDS and (
+        _has_cmd_recursive_flag(command.arguments)
+        or _has_pwsh_recursive_force_flags(command.arguments)
+    ):
+        signals.catastrophic_delete = True
+        return
+    if basename == "rm" and _has_pwsh_recursive_force_flags(
+        command.arguments, require_distinct_pwsh_spelling=True
+    ):
+        signals.catastrophic_delete = True
+        return
+
     options_ended = False
     has_critical_target = False
     has_unresolved_argument = False
