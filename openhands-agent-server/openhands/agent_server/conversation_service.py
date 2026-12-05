@@ -83,7 +83,7 @@ from openhands.agent_server.telemetry import (
     get_telemetry_sink,
 )
 from openhands.agent_server.telemetry.sanitizer import model_family, safe_token
-from openhands.agent_server.title_executor import TitleExecutor, bound_title_llm
+from openhands.agent_server.title_executor import TitleExecutor, prepare_title_llm
 from openhands.agent_server.utils import safe_rmtree, utc_now
 from openhands.sdk import LLM, Event, Message, TextContent
 from openhands.sdk.agent import ACPAgent
@@ -3041,7 +3041,7 @@ class AutoTitleSubscriber(Subscriber):
             return _generate_title_traced(
                 conversation,
                 message_text,
-                bound_title_llm(title_llm),
+                title_llm,
                 50,
                 _on_title_error,
                 self.service.stored.prompt,
@@ -3053,8 +3053,12 @@ class AutoTitleSubscriber(Subscriber):
                 title_llm = await run_store(self._load_title_llm)
                 if title_llm is None and conversation is not None:
                     title_llm = conversation.agent.llm
+                title_llm, result_wait_seconds = prepare_title_llm(title_llm)
                 title = await self.service._run_title(
-                    self.executor, partial(_generate, title_llm), allow_queue=True
+                    self.executor,
+                    partial(_generate, title_llm),
+                    result_wait_seconds=result_wait_seconds,
+                    allow_queue=True,
                 )
                 if title is None:
                     title = generate_fallback_title(message_text)
