@@ -10,6 +10,7 @@ from fastapi import (
     Depends,
     Header,
     Query,
+    Request,
     Response,
     status,
 )
@@ -61,6 +62,7 @@ from openhands.agent_server.models import (
     trim_conversation_response_skills,
 )
 from openhands.agent_server.persistence import run_store
+from openhands.agent_server.persistence.trajectory_webhook import ingress_reference
 from openhands.sdk import LLM
 from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.conversation.types import (
@@ -73,7 +75,9 @@ from openhands.sdk.errors import (
     Conflict,
     Invalid,
     NotFound,
+    PreconditionFailed,
     RateLimited,
+    Unavailable,
     Unprocessable,
     UpstreamTimeout,
 )
@@ -90,6 +94,7 @@ from openhands.sdk.marketplace.registry import (
     PluginResolutionError,
 )
 from openhands.sdk.mcp.exceptions import MCPServerStartError
+from openhands.sdk.observability.trajectory_capture import use_ingress
 from openhands.sdk.plugin import PluginFetchError
 from openhands.sdk.profiles.resolver import ProfileNotFound
 from openhands.sdk.tool.client_tool import ClientToolRegistrationError
@@ -344,6 +349,7 @@ async def start_conversation(
         StartConversationRequest, Body(examples=START_CONVERSATION_EXAMPLES)
     ],
     response: Response,
+    http_request: Request,
     include_skills: Annotated[bool, Query(title=INCLUDE_SKILLS_PARAM_TITLE)] = False,
     x_openhands_observability_span_name: Annotated[
         str | None, Header(alias="X-OpenHands-Observability-Span-Name")
@@ -370,8 +376,37 @@ async def start_conversation(
         metadata=x_openhands_observability_metadata,
         parent_span_context=x_openhands_observability_parent_span_context,
     )
+    forwarded = http_request.headers.get("X-OpenHands-Trajectory-Ingress")
+    reference = ingress_reference(forwarded)
+    if forwarded is not None and (
+        reference is None
+        or (
+            request.initial_message is not None
+            and request.initial_message.sender_conversation_id is not None
+        )
+    ):
+        raise PreconditionFailed("Conversation trajectory ingress is unavailable")
     try:
-        info, is_new = await conversation_service.start_conversation(request)
+        with use_ingress(reference):
+            info, is_new = await conversation_service.start_conversation(request)
+            if reference is not None and request.initial_message is not None:
+                event_id = str(UUID(reference))
+                event_service = await conversation_service.get_event_service(info.id)
+                if event_service is None:
+                    raise Unavailable("Conversation trajectory ingress is unavailable")
+                if not is_new:
+                    await event_service.send_message(
+                        request.initial_message.create_message(),
+                        run=True,
+                        keep_goal_loop=True,
+                    )
+                if await event_service.get_event(event_id) is None:
+                    raise Unavailable("Conversation trajectory input is unavailable")
+                response.headers["X-OpenHands-Trajectory-Event-ID"] = event_id
+            elif not is_new and request.initial_message is not None:
+                await conversation_service.retry_initial_trajectory_input(
+                    info.id, request.initial_message
+                )
     except (ProfileNotFound, AgentLaunchError, LaunchStoreError) as e:
         raise launch_error(e) from e
     except ClientToolRegistrationError as e:
@@ -452,7 +487,7 @@ async def run_conversation(
         raise NotFound()
 
     try:
-        await event_service.run()
+        await event_service.run(external_request=True)
     except ConversationAlreadyRunning:
         raise Conflict(
             "Conversation already running. Wait for completion or pause first."

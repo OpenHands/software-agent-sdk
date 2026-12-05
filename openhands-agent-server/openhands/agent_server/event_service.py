@@ -1,12 +1,13 @@
 import asyncio
 import contextvars
+import sqlite3
 import threading
 import time
 import traceback
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -35,6 +36,15 @@ from openhands.agent_server.models import (
     EventPage,
     EventSortOrder,
     StoredConversation,
+)
+from openhands.agent_server.persistence import trajectory_webhook
+from openhands.agent_server.persistence.trajectory_ingress import (
+    DELIVERY_GRACE_SECONDS,
+    IngressOutbox,
+)
+from openhands.agent_server.persistence.trajectory_webhook import (
+    IngressChannel,
+    IngressReceipt,
 )
 from openhands.agent_server.pub_sub import PubSub, Subscriber
 from openhands.agent_server.server_details_router import update_last_execution_time
@@ -91,6 +101,7 @@ from openhands.sdk.credential import (
     HttpVersionedCredentialBinding,
     VersionedCredentialBinding,
 )
+from openhands.sdk.errors import Conflict, Unavailable
 from openhands.sdk.event import (
     ActionEvent,
     AgentErrorEvent,
@@ -111,13 +122,23 @@ from openhands.sdk.event.conversation_state import (
 )
 from openhands.sdk.event.error_classification import ErrorClassification, FailureKind
 from openhands.sdk.event.llm_completion_log import LLMCompletionLogEvent
+from openhands.sdk.event.llm_convertible import MessageEvent
 from openhands.sdk.git.exceptions import GitCommandError, GitRepositoryError
 from openhands.sdk.git.utils import run_git_command, validate_git_repository
 from openhands.sdk.io import LocalFileStore
 from openhands.sdk.llm.streaming import LLMStreamChunk
 from openhands.sdk.mcp.config import MCPServer
 from openhands.sdk.mcp.utils import MCPToolProvider
-from openhands.sdk.observability.trajectory_capture import use_admission
+from openhands.sdk.observability.trajectory_capture import (
+    Run,
+    ShadowCapture,
+    ShadowCheckpointError,
+    current_ingress_reference,
+    ingress_event_held,
+    use_admission,
+    use_ingress,
+)
+from openhands.sdk.observability.trajectory_journal import digest, encode
 from openhands.sdk.security.analyzer import SecurityAnalyzerBase
 from openhands.sdk.security.confirmation_policy import ConfirmationPolicyBase
 from openhands.sdk.utils.async_utils import AsyncCallbackWrapper
@@ -134,6 +155,7 @@ INITIAL_STATE_PUSH_TIMEOUT_SECONDS = 0.5
 # How long a conversation start waits for MCP servers; slower servers' tools
 # join the agent once they are ready.
 MCP_STARTUP_BUDGET_SECONDS = 1.0
+QUEUED_INPUT_DISPATCH_TIMEOUT_SECONDS = 1.0
 
 
 logger = get_logger(__name__)
@@ -279,6 +301,46 @@ def _without_agent_context_secret(
 
 
 @dataclass
+class _RunDispatch:
+    ticket: Run
+    generation: int
+    started: asyncio.Future[bool]
+    start_head: str | None = None
+    task: asyncio.Task | None = None
+    inputs: set[str] = field(default_factory=set)
+    changed: asyncio.Event = field(default_factory=asyncio.Event)
+    ended: bool = False
+
+    def observe_input(self, event_id: str | None) -> None:
+        if event_id is not None:
+            self.inputs.add(event_id)
+            self.changed.set()
+
+    def finish(self) -> None:
+        self.ended = True
+        self.changed.set()
+
+
+def _latest_user_input(events: EventLog, head: str) -> str | None:
+    return next(
+        (
+            event.id
+            for event in events.walk_back(head)
+            if isinstance(event, MessageEvent) and event.source == "user"
+        ),
+        None,
+    )
+
+
+def _input_checksum(message: Message) -> str:
+    return digest(encode(message.model_dump(mode="json", include={"role", "content"})))
+
+
+class _SavedInputMoved(Exception):
+    pass
+
+
+@dataclass
 class EventService:
     """
     Event service for a conversation running locally, analogous to a conversation
@@ -302,6 +364,29 @@ class EventService:
     bash_event_service: BashEventService | None = field(default=None, init=False)
     owner_instance_id: str = field(default_factory=lambda: uuid4().hex)
     lease_ttl_seconds: float = DEFAULT_LEASE_TTL_SECONDS
+    trajectory_webhook: tuple[str, dict[str, str]] | None = field(
+        default=None, kw_only=True
+    )
+    trajectory_delivery_interrupted: bool = field(default=False, init=False)
+    _trajectory_upload: asyncio.Task | None = field(default=None, init=False)
+    _trajectory_idle: asyncio.Event = field(default_factory=asyncio.Event, init=False)
+    _trajectory_dirty: asyncio.Event = field(default_factory=asyncio.Event, init=False)
+    _trajectory_cloud_disabled: asyncio.Event = field(
+        default_factory=asyncio.Event, init=False
+    )
+    _trajectory_keepalive_until: float = field(default=0, init=False)
+    _trajectory_ingress: IngressOutbox | None = field(default=None, init=False)
+    _trajectory_receipt_task: asyncio.Task | None = field(default=None, init=False)
+    _trajectory_receipt_dirty: asyncio.Event = field(
+        default_factory=asyncio.Event, init=False
+    )
+    _input_dispatch_watch: set[str] = field(default_factory=set, init=False)
+    _input_run_write_lock: threading.RLock = field(
+        default_factory=threading.RLock, init=False
+    )
+    _trajectory_input_lock: asyncio.Lock = field(
+        default_factory=asyncio.Lock, init=False
+    )
     _conversation: LocalConversation | None = field(default=None, init=False)
     _persisted_events: EventLog | None = field(default=None, init=False)
     _pub_sub: PubSub[Event] = field(
@@ -313,6 +398,8 @@ class EventService:
         default_factory=lambda: PubSub[StreamProgress](max_subscribers=50), init=False
     )
     _run_task: asyncio.Task | None = field(default=None, init=False)
+    _run_dispatch: _RunDispatch | None = field(default=None, init=False)
+    _run_worker: asyncio.Future[None] | None = field(default=None, init=False)
     # Set when a send_message(run=True) is rejected because a run is still
     # wrapping up; consumed by _run_and_publish to re-run the stranded message.
     _rerun_requested: bool = field(default=False, init=False)
@@ -370,6 +457,15 @@ class EventService:
     @property
     def conversation_dir(self):
         return self.conversations_dir / self.stored.id.hex
+
+    @property
+    def trajectory_ingress_enabled(self) -> bool:
+        conversation = self._conversation
+        return (
+            self.trajectory_webhook is not None
+            and isinstance(conversation, LocalConversation)
+            and conversation._trajectory is not None
+        )
 
     async def run_state_op[R](self, fn: Callable[..., R], *args: Any) -> R:
         """Run ``fn``, which acquires the state lock, off the event loop."""
@@ -1012,7 +1108,9 @@ class EventService:
         run_slot: RunSlot | None = None,
         sender: str | None = None,
         keep_goal_loop: bool = False,
-    ):
+        ingress_channel: IngressChannel | None = None,
+        request_id: str | None = None,
+    ) -> str | None:
         """Append a message and, with ``run``, start a run to handle it.
 
         ``sender`` is recorded on the saved event; see
@@ -1021,87 +1119,723 @@ class EventService:
         ``keep_goal_loop`` leaves an active ``/goal`` loop running, for
         messages the server delivers rather than the user writes.
         """
-        if not self._conversation:
+        conversation = self._conversation
+        if conversation is None or self._closing:
             raise ServiceInactive()
+        forwarded_ref = current_ingress_reference()
+        if forwarded_ref is not None and not self.trajectory_ingress_enabled:
+            raise Unavailable("Conversation trajectory ingress is unavailable")
         # A normal user message supersedes any active /goal loop in this
         # conversation. The goal loop's own messages pass _from_goal_loop=True.
-        if not (_from_goal_loop or keep_goal_loop):
-            await self.stop_goal_loop()
+        stop_goal = not (_from_goal_loop or keep_goal_loop)
         explicit_interrupt_generation = self._explicit_interrupt_generation
         if _from_goal_loop and sender is None:
             sender = GOAL_LOOP_SENDER
         send_message = (
-            partial(self._conversation.send_message, sender=sender)
+            partial(conversation.send_message, sender=sender)
             if sender is not None
-            else self._conversation.send_message
+            else conversation.send_message
         )
-        await self.run_state_op(send_message, message)
+        capture = (
+            conversation._trajectory
+            if isinstance(conversation, LocalConversation)
+            else None
+        )
+        if capture is not None and (
+            forwarded_ref is not None
+            or (ingress_channel is not None and self.trajectory_webhook is not None)
+        ):
+            assert isinstance(conversation, LocalConversation)
+            reference = forwarded_ref or request_id or uuid4().hex
+            return await self._receive_trajectory_input(
+                conversation,
+                capture,
+                reference,
+                message,
+                sender,
+                run=run,
+                run_slot=run_slot,
+                interrupt_generation=explicit_interrupt_generation,
+                channel=ingress_channel,
+                forwarded=forwarded_ref is not None,
+                stop_goal=stop_goal,
+            )
+        if stop_goal:
+            await self.stop_goal_loop()
+        if capture is None:
+            await self.run_state_op(send_message, message)
+        else:
+
+            def save_input() -> None:
+                with conversation._state, capture._write_lock:
+                    if self._closing:
+                        raise ServiceInactive()
+                    send_message(message)
+                    capture.checkpoint(self._write_guard)
+
+            await self.run_state_op(contextvars.copy_context().run, save_input)
         if run:
-            if self._explicit_interrupt_generation != explicit_interrupt_generation:
+            await self._run_message(explicit_interrupt_generation, run_slot)
+        return None
+
+    async def _run_message(
+        self,
+        explicit_interrupt_generation: int,
+        run_slot: RunSlot | None,
+        *,
+        input_id: str | None = None,
+        on_admitted: Callable[[Run, bool], None] | None = None,
+    ) -> bool | None:
+        if self._explicit_interrupt_generation != explicit_interrupt_generation:
+            return False
+        run = (
+            partial(self._run, input_id=input_id, on_admitted=on_admitted)
+            if on_admitted is not None
+            else self.run
+        )
+        (
+            did_mark_acp_prompt_superseded,
+            active_acp_prompt_has_latest_message,
+        ) = await self._mark_running_acp_prompt_superseded()
+        if did_mark_acp_prompt_superseded:
+            # Pin the session permit *before* killing the in-flight prompt.
+            # The interrupt below makes that run yield its permit on the way
+            # out; if the replacement run then had to acquire a fresh one it
+            # could be refused (429) after we already destroyed the
+            # conversation's working run. The pin keeps the permit the
+            # outgoing run holds alive across the supersede window.
+            self._pin_run_session()
+            self._acp_internal_rerun_requested = True
+            try:
+                await self.interrupt(internal_acp_rerun=True)
+                if self._explicit_interrupt_generation != explicit_interrupt_generation:
+                    return False
+                dispatched = await run(
+                    acp_internal_rerun_generation=explicit_interrupt_generation,
+                    run_slot=run_slot,
+                )
+                self._acp_internal_rerun_requested = False
+                return dispatched
+            except ConversationAlreadyRunning:
+                # If a run is still wrapping up (its wait_for_pending
+                # tail), the message we just appended won't be picked up
+                # by it, so record explicit run intent for
+                # _run_and_publish to honor once that task clears. Tracking
+                # the request — rather than inferring it later from an IDLE
+                # status — is what keeps a deliberate run=False append, or an
+                # IDLE reached via another path, from triggering an unwanted
+                # run.
+                if not active_acp_prompt_has_latest_message:
+                    self._rerun_requested = True
+                    self._acp_internal_rerun_requested = True
+                if input_id is not None and on_admitted is not None:
+                    return await self._await_trajectory_dispatch(
+                        explicit_interrupt_generation, input_id, on_admitted
+                    )
+                return True
+            except ValueError:
+                # ServiceInactive is terminal and must not re-arm.
+                return False
+            finally:
+                self._unpin_run_session()
+        else:
+            try:
+                dispatched = await run(
+                    acp_internal_rerun_generation=explicit_interrupt_generation,
+                    run_slot=run_slot,
+                )
+                self._acp_internal_rerun_requested = False
+                return dispatched
+            except ConversationRunLimitExceeded as exc:
+                # Nothing was interrupted here, so a capacity refusal is a
+                # clean backpressure signal. The message is already saved,
+                # so tell the caller to retry /run without resending.
+                raise ConversationRunLimitExceeded(
+                    "Message saved, but the conversation run limit was "
+                    "reached. Retry POST /api/conversations/"
+                    f"{self.stored.id}/run without resending the message."
+                ) from exc
+            except ConversationAlreadyRunning:
+                if not active_acp_prompt_has_latest_message:
+                    self._rerun_requested = True
+                if input_id is not None and on_admitted is not None:
+                    return await self._await_trajectory_dispatch(
+                        explicit_interrupt_generation, input_id, on_admitted
+                    )
+                return True
+            except ValueError:
+                return False
+
+    async def _await_trajectory_dispatch(
+        self,
+        interrupt_generation: int,
+        event_id: str,
+        on_admitted: Callable[[Run, bool], None],
+    ) -> bool:
+        try:
+            async with asyncio.timeout(QUEUED_INPUT_DISPATCH_TIMEOUT_SECONDS):
+                while self._explicit_interrupt_generation == interrupt_generation:
+                    current = self._run_dispatch
+                    if current is None:
+                        break
+                    if current.generation == interrupt_generation:
+                        if event_id in current.inputs:
+                            await self.run_state_op(on_admitted, current.ticket, True)
+                            return True
+                        if not current.ended:
+                            current.changed.clear()
+                            await current.changed.wait()
+                            continue
+                    task = current.task
+                    if task is None:
+                        break
+                    await asyncio.wait({task})
+                    if self._run_dispatch is current:
+                        break
+        except TimeoutError:
+            pass
+        if self._explicit_interrupt_generation != interrupt_generation:
+            return False
+        raise Unavailable("Trajectory input run disposition is unresolved")
+
+    async def _receive_trajectory_input(
+        self,
+        conversation: LocalConversation,
+        capture: ShadowCapture,
+        reference: str,
+        message: Message,
+        sender: str | None,
+        *,
+        run: bool,
+        run_slot: RunSlot | None,
+        interrupt_generation: int,
+        channel: IngressChannel | None,
+        forwarded: bool,
+        stop_goal: bool,
+    ) -> str:
+        event_id = str(UUID(reference))
+        outbox = self._trajectory_ingress
+        if outbox is None:
+            raise Unavailable("Trajectory ingress checkpoint is unavailable")
+        receipt = IngressReceipt(
+            reference=reference,
+            kind="input",
+            channel=channel or "agent_server_api",
+            input_sha256=_input_checksum(message),
+            run_requested=run,
+            forwarded=forwarded,
+        )
+        local_only = forwarded and channel is None
+        async with self._trajectory_input_lock:
+            try:
+                if not capture.checkpoint_available:
+                    await self.run_state_op(
+                        self._prepare_trajectory_checkpoint, capture
+                    )
+                await self.run_state_op(
+                    partial(
+                        outbox.record,
+                        capture.capture_id,
+                        receipt,
+                        "requested",
+                        local=local_only,
+                    )
+                )
+                if run:
+                    self._input_dispatch_watch.add(event_id)
+                if stop_goal and await self.get_event(event_id) is None:
+                    await self.stop_goal_loop()
+                async with self._run_lock:
+                    saved, newly_accepted, newly_saved = await self.run_state_op(
+                        self._save_trajectory_input,
+                        conversation,
+                        capture,
+                        receipt,
+                        event_id,
+                        message,
+                        sender,
+                        local_only,
+                    )
+                    if newly_accepted and self._callback_wrapper is not None:
+                        self._callback_wrapper(saved)
+                    disposition = (
+                        await self.run_state_op(
+                            self._claim_input_run,
+                            capture.capture_id,
+                            receipt,
+                            event_id,
+                            newly_saved,
+                        )
+                        if run
+                        else None
+                    )
+                if disposition is not None:
+                    await self._dispatch_trajectory_input(
+                        conversation,
+                        capture,
+                        receipt,
+                        event_id,
+                        interrupt_generation,
+                        run_slot,
+                        local_only,
+                        disposition,
+                        newly_saved,
+                    )
+            finally:
+                self._start_trajectory_receipts()
+        return saved.id
+
+    def _input_run_path(self, event_id: str) -> Path:
+        return self.conversation_dir / f".trajectory-input-run-{event_id}"
+
+    def _save_input_run(self, event_id: str, status: str) -> None:
+        try:
+            with self._input_run_write_lock, self._write_guard():
+                atomic_write_text(self._input_run_path(event_id), status)
+        except OSError as error:
+            raise Unavailable(
+                "Trajectory input run disposition is unavailable"
+            ) from error
+
+    def _record_native_input(self, run_id: str, event_id: str) -> None:
+        try:
+            if str(UUID(event_id)) != event_id:
                 return
-            (
-                did_mark_acp_prompt_superseded,
-                active_acp_prompt_has_latest_message,
-            ) = await self._mark_running_acp_prompt_superseded()
-            if did_mark_acp_prompt_superseded:
-                # Pin the session permit *before* killing the in-flight prompt.
-                # The interrupt below makes that run yield its permit on the way
-                # out; if the replacement run then had to acquire a fresh one it
-                # could be refused (429) after we already destroyed the
-                # conversation's working run. The pin keeps the permit the
-                # outgoing run holds alive across the supersede window.
-                self._pin_run_session()
-                self._acp_internal_rerun_requested = True
-                try:
-                    await self.interrupt(internal_acp_rerun=True)
+        except ValueError:
+            return
+        try:
+            with self._input_run_write_lock:
+                stored = self._input_run_path(event_id).read_text()
+                if stored in {"pending", "ready", "capacity_refused"} or stored == (
+                    f"attempt:{run_id}"
+                ):
+                    self._save_input_run(event_id, f"seen:{run_id}")
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, Unavailable, ConversationOwnershipLostError):
+            logger.warning("Trajectory input observation could not be persisted")
+
+    def _unresolved_input_dispatches(self, capture_id: str) -> set[str]:
+        outbox = self._trajectory_ingress
+        assert outbox is not None
+        pending = set()
+        for event_id in outbox.unresolved_input_runs(capture_id):
+            with suppress(ValueError):
+                if str(UUID(event_id)) == event_id:
+                    pending.add(event_id)
+        return pending
+
+    def _claim_input_run(
+        self, capture_id: str, receipt: IngressReceipt, event_id: str, newly_saved: bool
+    ) -> str:
+        outbox = self._trajectory_ingress
+        assert outbox is not None
+        if outbox.has_completed(receipt.reference):
+            return "completed"
+        try:
+            stored = self._input_run_path(event_id).read_text()
+        except FileNotFoundError:
+            stored = "new"
+        except (OSError, ValueError) as error:
+            raise Unavailable(
+                "Trajectory input run disposition is unavailable"
+            ) from error
+        if stored in {"new", "ready", "pending", "capacity_refused"} and (
+            outbox.stopped_after_request(receipt.reference)
+        ):
+            self._save_input_run(event_id, "not_dispatched")
+            return "not_dispatched"
+        unadmitted = stored == "pending" and (
+            newly_saved or not outbox.has_admissions(capture_id)
+        )
+        if stored not in {"new", "ready", "capacity_refused"} and not unadmitted:
+            return (
+                "ambiguous"
+                if stored in {"claimed", "completed", "resolved"}
+                else stored
+            )
+        if stored in {"new", "capacity_refused"}:
+            self._save_input_run(event_id, "ready")
+        return "claimed"
+
+    def _unresolved_input_conflict(self) -> Conflict:
+        return Conflict(
+            "Trajectory input run disposition is unresolved. Review the conversation "
+            f"and resume with POST /api/conversations/{self.stored.id}/run.",
+            extra={"trajectory_run_unresolved": True},
+        )
+
+    @staticmethod
+    def _input_run_reached_outcome(
+        conversation: LocalConversation,
+        capture: ShadowCapture,
+        event_id: str,
+        run_id: str,
+        resumed: bool = False,
+    ) -> bool:
+        journal = capture.journal
+        if journal is None:
+            return False
+        start = journal.get_record(f"run_start:{run_id}")
+        if start is None:
+            return False
+        start_head = start.data.get("branch_head")
+        acp = isinstance(conversation.agent, ACPAgent)
+        observed = None
+        if start_head != event_id or (resumed and acp):
+            observed = journal.get_record(f"input_dispatch:{run_id}:{event_id}")
+            if (
+                observed is None
+                or observed.run_id != run_id
+                or observed.data.get("event_id") != event_id
+            ):
+                return False
+        end = journal.get_record(f"run_end:{run_id}")
+        if end is None or end.data.get("status") not in {
+            ConversationExecutionStatus.FINISHED,
+            ConversationExecutionStatus.STUCK,
+            ConversationExecutionStatus.WAITING_FOR_CONFIRMATION,
+        }:
+            return False
+        if observed is not None and not (
+            start.sequence < observed.sequence < end.sequence
+        ):
+            return False
+        head = end.data.get("branch_head")
+        if not isinstance(head, str):
+            return False
+        with conversation._state as state:
+            if event_id not in state.events or head not in state.events:
+                return False
+            if not acp and start_head != event_id:
+                if isinstance(start_head, str) and start_head in state.events:
                     if (
-                        self._explicit_interrupt_generation
-                        != explicit_interrupt_generation
+                        state.events.get_index(event_id)
+                        <= state.events.get_index(start_head)
+                        and _latest_user_input(state.events, start_head) != event_id
                     ):
-                        return
-                    await self.run(
-                        acp_internal_rerun_generation=explicit_interrupt_generation,
-                        run_slot=run_slot,
-                    )
-                    self._acp_internal_rerun_requested = False
-                except ConversationAlreadyRunning:
-                    # If a run is still wrapping up (its wait_for_pending
-                    # tail), the message we just appended won't be picked up
-                    # by it, so record explicit run intent for
-                    # _run_and_publish to honor once that task clears. Tracking
-                    # the request — rather than inferring it later from an IDLE
-                    # status — is what keeps a deliberate run=False append, or an
-                    # IDLE reached via another path, from triggering an unwanted
-                    # run.
-                    if not active_acp_prompt_has_latest_message:
-                        self._rerun_requested = True
-                        self._acp_internal_rerun_requested = True
-                except ValueError:
-                    # ServiceInactive is terminal and must not re-arm.
-                    pass
-                finally:
-                    self._unpin_run_session()
-            else:
+                        return False
+                elif start_head is None:
+                    saved = journal.get_record(f"event:{event_id}")
+                    if saved is None or saved.sequence <= start.sequence:
+                        return False
+                else:
+                    return False
+            return any(
+                event.id == event_id
+                for event in state.events.walk_back(head, until=event_id)
+            )
+
+    async def _dispatch_trajectory_input(
+        self,
+        conversation: LocalConversation,
+        capture: ShadowCapture,
+        receipt: IngressReceipt,
+        event_id: str,
+        interrupt_generation: int,
+        run_slot: RunSlot | None,
+        local_only: bool,
+        disposition: str,
+        newly_saved: bool,
+    ) -> None:
+        if disposition == "completed":
+            self._input_dispatch_watch.discard(event_id)
+            return
+        if disposition == "not_dispatched":
+            raise Unavailable("Trajectory input run was not dispatched")
+        outbox = self._trajectory_ingress
+        assert outbox is not None
+
+        def admitted(run: Run, seen: bool) -> None:
+            with self._input_run_write_lock:
+                if seen:
+                    with suppress(FileNotFoundError):
+                        stored = self._input_run_path(event_id).read_text()
+                        if stored.startswith("resume:"):
+                            raise self._unresolved_input_conflict()
+                        if stored == "resolved":
+                            return
+                phase = "seen" if seen else "attempt"
+                self._save_input_run(event_id, f"{phase}:{run.run_id}")
+
+        try:
+            if disposition == "claimed":
                 try:
-                    await self.run(
-                        acp_internal_rerun_generation=explicit_interrupt_generation,
-                        run_slot=run_slot,
+                    if newly_saved:
+                        dispatched = await self._run_message(
+                            interrupt_generation,
+                            run_slot,
+                            input_id=event_id,
+                            on_admitted=admitted,
+                        )
+                    else:
+                        try:
+                            dispatched = await self._run(
+                                acp_internal_rerun_generation=interrupt_generation,
+                                run_slot=run_slot,
+                                input_id=event_id,
+                                on_admitted=admitted,
+                                recover_saved_input=True,
+                            )
+                        except ConversationAlreadyRunning:
+                            dispatched = await self._await_trajectory_dispatch(
+                                interrupt_generation, event_id, admitted
+                            )
+                except ConversationRunLimitExceeded:
+                    await self.run_state_op(
+                        self._save_input_run, event_id, "capacity_refused"
                     )
-                    self._acp_internal_rerun_requested = False
-                except ConversationRunLimitExceeded as exc:
-                    # Nothing was interrupted here, so a capacity refusal is a
-                    # clean backpressure signal. The message is already saved,
-                    # so tell the caller to retry /run without resending.
-                    raise ConversationRunLimitExceeded(
-                        "Message saved, but the conversation run limit was "
-                        "reached. Retry POST /api/conversations/"
-                        f"{self.stored.id}/run without resending the message."
-                    ) from exc
-                except ConversationAlreadyRunning:
-                    if not active_acp_prompt_has_latest_message:
-                        self._rerun_requested = True
-                except ValueError:
-                    pass
+                    raise
+                if dispatched is not True:
+                    await self.run_state_op(
+                        self._save_input_run, event_id, "not_dispatched"
+                    )
+                    raise Unavailable("Trajectory input run was not dispatched")
+            else:
+                phase, _, run_id = disposition.partition(":")
+                active = self._run_dispatch
+                matches_active = (
+                    active is not None
+                    and event_id in active.inputs
+                    and active.generation == interrupt_generation
+                    and self._explicit_interrupt_generation == interrupt_generation
+                    and (phase == "pending" or active.ticket.run_id == run_id)
+                    and phase != "resume"
+                    and not active.ended
+                )
+                if matches_active:
+                    assert active is not None
+                    await self.run_state_op(admitted, active.ticket, True)
+                elif phase not in {
+                    "attempt",
+                    "seen",
+                    "resume",
+                } or not await self.run_state_op(
+                    self._input_run_reached_outcome,
+                    conversation,
+                    capture,
+                    event_id,
+                    run_id,
+                    phase == "resume",
+                ):
+                    if phase in {"attempt", "seen", "resume"} or (
+                        active is None or active.ended
+                    ):
+                        raise self._unresolved_input_conflict()
+                    raise Unavailable("Trajectory input run disposition is unresolved")
+
+            if disposition.startswith("resume:"):
+                completed = await self.run_state_op(
+                    outbox.complete_resumed_input, capture.capture_id, event_id
+                )
+                if not completed and not outbox.has_completed(receipt.reference):
+                    raise Unavailable("Trajectory input run disposition is unavailable")
+            else:
+                await self.run_state_op(
+                    partial(
+                        outbox.record,
+                        capture.capture_id,
+                        receipt,
+                        "completed",
+                        event_id=event_id,
+                        local=local_only,
+                    )
+                )
+            self._input_dispatch_watch.discard(event_id)
+            # Older senders require this marker on replay.
+            try:
+                await self.run_state_op(self._save_input_run, event_id, "resolved")
+            except Unavailable:
+                logger.warning(
+                    "Trajectory input rollback marker could not be persisted"
+                )
+        except (OSError, ValueError, sqlite3.Error) as error:
+            raise Unavailable(
+                "Trajectory input run disposition is unavailable"
+            ) from error
+
+    def _native_input_at_start(
+        self,
+        conversation: LocalConversation,
+        head: str | None,
+        explicit: bool = False,
+    ) -> tuple[int, str | None]:
+        with conversation._state as state:
+            if head is None or head not in state.events:
+                return len(state.events) - 1, None
+            index = state.events.get_index(head)
+            if (
+                explicit or self._input_dispatch_watch
+            ) and state.execution_status != ConversationExecutionStatus.FINISHED:
+                if head in self._input_dispatch_watch:
+                    return index, head
+                latest = _latest_user_input(state.events, head)
+                if explicit or latest in self._input_dispatch_watch:
+                    return index, latest
+            return index, None
+
+    @staticmethod
+    def _matches_requested_input(
+        conversation: LocalConversation,
+        capture: ShadowCapture,
+        event_id: str,
+        input_sha256: str,
+    ) -> bool:
+        journal = capture.journal
+        if journal is None:
+            return False
+        recorded = journal.get_record(f"event:{event_id}")
+        if (
+            recorded is None
+            or recorded.kind != "event"
+            or recorded.data.get("event_kind") != "MessageEvent"
+            or recorded.data.get("ingress_ref") != UUID(event_id).hex
+            or recorded.data.get("event_id") != event_id
+        ):
+            return False
+        with conversation._state as state:
+            if event_id not in state.events:
+                return False
+            saved = state.events[state.events.get_index(event_id)]
+            return (
+                isinstance(saved, MessageEvent)
+                and saved.source == "user"
+                and _input_checksum(saved.llm_message) == input_sha256
+            )
+
+    def _record_resumed_input(
+        self,
+        conversation: LocalConversation,
+        capture: ShadowCapture,
+        run_id: str,
+        event_id: str,
+    ) -> tuple[bool, str | None]:
+        outbox = self._trajectory_ingress
+        assert outbox is not None
+        request = outbox.resumable_input(capture.capture_id, event_id)
+        if request is None:
+            return False, None
+        accepted, input_sha256 = request
+        if not accepted and not self._matches_requested_input(
+            conversation, capture, event_id, input_sha256
+        ):
+            return False, None
+        stored = "new"
+        with suppress(FileNotFoundError):
+            stored = self._input_run_path(event_id).read_text()
+        phase, _, previous_run = stored.partition(":")
+        if phase not in {"attempt", "seen", "resume"} or not (
+            self._input_run_reached_outcome(
+                conversation, capture, event_id, previous_run, phase == "resume"
+            )
+        ):
+            self._save_input_run(event_id, f"resume:{run_id}")
+        return True, None if accepted else input_sha256
+
+    def _complete_resumed_input(
+        self,
+        conversation: LocalConversation,
+        capture: ShadowCapture,
+        run_id: str,
+        event_id: str,
+        input_sha256: str | None,
+    ) -> bool:
+        outbox = self._trajectory_ingress
+        if (
+            outbox is None
+            or not capture.checkpoint_available
+            or not self._input_run_reached_outcome(
+                conversation, capture, event_id, run_id, resumed=True
+            )
+        ):
+            return False
+        self._checkpoint_trajectory_input(capture)
+        if not capture.checkpoint_available or not outbox.complete_resumed_input(
+            capture.capture_id, event_id, input_sha256
+        ):
+            return False
+        try:
+            self._save_input_run(event_id, "resolved")
+        except Unavailable:
+            logger.warning("Trajectory input rollback marker could not be persisted")
+        return True
+
+    def _prepare_trajectory_checkpoint(self, capture: ShadowCapture) -> None:
+        outbox = self._trajectory_ingress
+        if not capture.has_checkpoint_target or outbox is None:
+            raise Unavailable("Trajectory checkpoint is unavailable")
+        outbox.record_capture_gap(capture.capture_id)
+        capture.mark_checkpoint_gap()
+
+    def _checkpoint_trajectory_input(self, capture: ShadowCapture) -> None:
+        if not capture.checkpoint_available:
+            self._prepare_trajectory_checkpoint(capture)
+            if not capture.checkpoint_available:
+                return
+        try:
+            capture.checkpoint(self._write_guard, require_durable=True)
+        except ShadowCheckpointError as error:
+            if capture.checkpoint_available:
+                raise Unavailable(
+                    "Trajectory input checkpoint is unavailable"
+                ) from error
+            self._prepare_trajectory_checkpoint(capture)
+
+    def _save_trajectory_input(
+        self,
+        conversation: LocalConversation,
+        capture: ShadowCapture,
+        receipt: IngressReceipt,
+        event_id: str,
+        message: Message,
+        sender: str | None,
+        local_only: bool,
+    ) -> tuple[MessageEvent, bool, bool]:
+        outbox = self._trajectory_ingress
+        assert outbox is not None
+        with conversation._state, capture._write_lock:
+            if self._closing:
+                raise ServiceInactive()
+            events = conversation._state.events
+            already_saved = event_id in events
+            if not already_saved:
+                task = self._run_task
+                if receipt.run_requested:
+                    disposition = (
+                        "pending" if task is not None and not task.done() else "ready"
+                    )
+                    self._save_input_run(event_id, disposition)
+                with use_ingress(receipt.reference, hold_event_id=event_id):
+                    conversation.send_message(
+                        message, sender=sender, message_event_id=event_id
+                    )
+            saved = events[events.get_index(event_id)]
+            if (
+                not isinstance(saved, MessageEvent)
+                or saved.source != "user"
+                or saved.llm_message != message
+                or saved.sender != sender
+            ):
+                raise Conflict("Trajectory ingress reference conflicts")
+            if already_saved:
+                conversation._restore_saved_user_message(saved)
+                if (
+                    capture.checkpoint_available
+                    and capture.journal is not None
+                    and not capture.journal.contains(f"event:{event_id}")
+                ):
+                    with use_ingress(receipt.reference):
+                        capture.witness_event(saved)
+                        capture.append_event(saved)
+            self._checkpoint_trajectory_input(capture)
+        accepted = outbox.record(
+            capture.capture_id,
+            receipt,
+            "accepted",
+            event_id=saved.id,
+            local=local_only,
+        )
+        return saved, accepted, not already_saved
 
     async def run_saved_message_when_free(self) -> None:
         """Run for a message already saved, waiting for a free run slot.
@@ -1449,9 +2183,14 @@ class EventService:
         # on block (PreToolUse), unlike Claude Code's parallel execution model.
 
         # Create and store callback wrapper to allow flushing pending events
-        self._callback_wrapper = AsyncCallbackWrapper(
+        publish = AsyncCallbackWrapper(
             self._publish_to_subscribers, loop=asyncio.get_running_loop()
         )
+        self._callback_wrapper = publish
+
+        def publish_event(event: Event) -> None:
+            if not ingress_event_held(event.id):
+                publish(event)
 
         # Token streaming is wired only for agents that can actually emit token
         # callbacks (SDK LLM agents with stream=True, or ACP agents). For a NEW
@@ -1524,7 +2263,7 @@ class EventService:
             plugins=self.stored.plugins,
             persistence_dir=str(self.conversations_dir),
             conversation_id=self.stored.id,
-            callbacks=[self._callback_wrapper],
+            callbacks=[publish_event],
             token_callbacks=([_token_streaming_callback] if streaming_enabled else []),
             stream_callbacks=[_publish_stream_progress],
             max_iteration_per_run=self.stored.max_iterations,
@@ -1558,13 +2297,48 @@ class EventService:
             if not streaming_enabled:
                 conversation.set_token_callbacks(None)
         self._conversation = conversation
+        if (capture := conversation._trajectory) is not None:
+            self._trajectory_idle.set()
+            if self.trajectory_webhook is not None:
+                loop = asyncio.get_running_loop()
+
+                def wake_publisher() -> None:
+                    with suppress(RuntimeError):
+                        loop.call_soon_threadsafe(self._wake_trajectory_upload, capture)
+
+                capture.on_write = wake_publisher
+            if base_state_exists:
+                self._start_trajectory_upload(capture)
         if isinstance(conversation.agent, ACPAgent):
             for secret_name, binding in self.credential_bindings.items():
                 conversation.agent.activate_file_credential_binding(
                     secret_name,
                     binding,
                 )
-        self._conversation._state.set_write_guard(self._write_guard)
+        native_write_guard = (
+            partial(self._lease.guarded_write, self._lease_generation)
+            if self._lease is not None and self._lease_generation is not None
+            else None
+        )
+        self._conversation._state.set_write_guard(native_write_guard)
+        if capture is not None and self.trajectory_webhook is not None:
+            try:
+                self._trajectory_ingress = await asyncio.to_thread(
+                    IngressOutbox,
+                    self.conversation_dir,
+                    native_write_guard or nullcontext,
+                )
+            except (OSError, ValueError) as error:
+                raise Unavailable(
+                    "Trajectory ingress checkpoint is unavailable"
+                ) from error
+            if base_state_exists:
+                self._input_dispatch_watch = await self.run_state_op(
+                    self._unresolved_input_dispatches, capture.capture_id
+                )
+            if self._trajectory_ingress.has_capture_gap(capture.capture_id):
+                await self.run_state_op(capture.mark_checkpoint_gap)
+            self._start_trajectory_receipts()
 
         # Inert unless the deployment opted in (OH_LLM_API_KEY_REFRESH_URL plus
         # OH_LLM_API_KEY_REFRESH_BASE_URLS); see #5189.
@@ -1708,13 +2482,72 @@ class EventService:
         self._run_session_slot = None
         owner.release()
 
+    def _start_trajectory_receipts(self) -> None:
+        outbox, webhook = self._trajectory_ingress, self.trajectory_webhook
+        if self._closing or outbox is None or webhook is None:
+            return
+        self._trajectory_receipt_dirty.set()
+        if (
+            self._trajectory_receipt_task is None
+            or self._trajectory_receipt_task.done()
+        ):
+            self._trajectory_keepalive_until = time.monotonic() + DELIVERY_GRACE_SECONDS
+            self._trajectory_receipt_task = asyncio.create_task(
+                outbox.publish(
+                    str(self.stored.id),
+                    webhook,
+                    self._trajectory_receipt_dirty,
+                    self._trajectory_cloud_disabled,
+                )
+            )
+
+    def _wake_trajectory_upload(self, capture: ShadowCapture) -> None:
+        if not self._closing:
+            self._start_trajectory_upload(capture)
+
+    def _start_trajectory_upload(self, capture: ShadowCapture) -> None:
+        self._trajectory_dirty.set()
+        if (
+            capture.writer_failed
+            or self.trajectory_webhook is None
+            or self._trajectory_cloud_disabled.is_set()
+            or (
+                self._trajectory_upload is not None
+                and not self._trajectory_upload.done()
+            )
+        ):
+            return
+        base_url, headers = self.trajectory_webhook
+        self._trajectory_keepalive_until = time.monotonic() + DELIVERY_GRACE_SECONDS
+        self._trajectory_upload = asyncio.create_task(
+            self._publish_trajectory(capture, base_url, headers)
+        )
+
+    async def _publish_trajectory(
+        self, capture: ShadowCapture, base_url: str, headers: dict[str, str]
+    ) -> None:
+        try:
+            await trajectory_webhook.publish(
+                capture,
+                base_url,
+                headers,
+                self._trajectory_idle,
+                self._trajectory_dirty,
+                self._trajectory_cloud_disabled,
+            )
+        except Exception as error:
+            logger.warning(
+                "Cloud trajectory uploader stopped (%s)", type(error).__name__
+            )
+
     async def run(
         self,
         acp_internal_rerun_generation: int | None = None,
         *,
         run_slot: RunSlot | None = None,
         wait_for_capacity: bool = False,
-    ):
+        external_request: bool = False,
+    ) -> None:
         """Run the conversation asynchronously in the background.
 
         This method starts the conversation run in a background task and returns
@@ -1730,6 +2563,24 @@ class EventService:
             ValueError: If the conversation is already running.
             ConversationRunLimitExceeded: If all server run slots are occupied.
         """
+        await self._run(
+            acp_internal_rerun_generation,
+            run_slot=run_slot,
+            wait_for_capacity=wait_for_capacity,
+            external_request=external_request,
+        )
+
+    async def _run(
+        self,
+        acp_internal_rerun_generation: int | None = None,
+        *,
+        run_slot: RunSlot | None = None,
+        wait_for_capacity: bool = False,
+        external_request: bool = False,
+        input_id: str | None = None,
+        on_admitted: Callable[[Run, bool], None] | None = None,
+        recover_saved_input: bool = False,
+    ) -> bool:
         if not self._conversation or self._closing:
             raise ServiceInactive()
         request_generation = self._explicit_interrupt_generation
@@ -1743,15 +2594,27 @@ class EventService:
                 acp_internal_rerun_generation is not None
                 and self._explicit_interrupt_generation != acp_internal_rerun_generation
             ):
-                return
+                return False
             # _run_task first: a live run holds the state lock across its step
             # (a tool call can last minutes), so reading execution status would
             # block this request behind it instead of answering at once.
-            if (self._run_task is not None and not self._run_task.done()) or (
-                await self._get_execution_status()
-                == ConversationExecutionStatus.RUNNING
-            ):
+            if self._run_task is not None and not self._run_task.done():
                 raise ConversationAlreadyRunning()
+            status = await self._get_execution_status()
+            if status == ConversationExecutionStatus.RUNNING:
+                raise ConversationAlreadyRunning()
+            if recover_saved_input and (
+                status != ConversationExecutionStatus.IDLE
+                or not isinstance(self._conversation, LocalConversation)
+                or await self.run_state_op(self._conversation._trajectory_head)
+                != input_id
+            ):
+                raise self._unresolved_input_conflict()
+            if (
+                on_admitted is not None
+                and status == ConversationExecutionStatus.FINISHED
+            ):
+                raise Unavailable("Trajectory input run disposition is unresolved")
             if self._closing:
                 raise ServiceInactive()
             # Re-check: the status read above can yield to a late stop too.
@@ -1759,7 +2622,7 @@ class EventService:
                 acp_internal_rerun_generation is not None
                 and self._explicit_interrupt_generation != acp_internal_rerun_generation
             ):
-                return
+                return False
 
             # Capture conversation reference for the closure
             conversation = self._conversation
@@ -1794,7 +2657,7 @@ class EventService:
             ):
                 if new_owner:
                     owner.release()
-                return
+                return False
             if new_owner:
                 self._run_session_slot = owner
             slot = owner.share()
@@ -1807,6 +2670,8 @@ class EventService:
                 if done is worker and worker is not None and not worker.cancelled():
                     # Retrieve errors even if the waiter was cancelled.
                     worker.exception()
+                if done is not None and done is self._run_worker:
+                    self._run_worker = None
                 if worker is not None and not worker.done():
                     # A sync worker is still executing; its own done callback
                     # releases this handle once the thread actually exits.
@@ -1815,18 +2680,217 @@ class EventService:
                 self._maybe_end_run_session()
 
             run_generation = self._explicit_interrupt_generation
-            admission = (
-                conversation._admit_trajectory_run()
+            direct_run = None
+            capture = (
+                conversation._trajectory
                 if isinstance(conversation, LocalConversation)
                 else None
             )
+            outbox = self._trajectory_ingress
+            if external_request and capture is not None and outbox is not None:
+                direct_run = IngressReceipt(
+                    reference=uuid4().hex,
+                    kind="run",
+                    channel="agent_server_api",
+                    run_requested=True,
+                )
+
+            async def cancel_before_dispatch() -> None:
+                if (
+                    direct_run is not None
+                    and capture is not None
+                    and outbox is not None
+                ):
+                    try:
+                        await self.run_state_op(
+                            partial(
+                                outbox.record,
+                                capture.capture_id,
+                                direct_run,
+                                "cancelled",
+                                run_id=direct_run.reference,
+                            )
+                        )
+                    except (Conflict, Unavailable):
+                        logger.warning(
+                            "Trajectory run cancellation could not be recorded"
+                        )
+
+            def admit_run() -> Run | None:
+                if capture is None:
+                    return None
+                if outbox is not None and not capture.checkpoint_available:
+                    self._prepare_trajectory_checkpoint(capture)
+                if direct_run is not None and outbox is not None:
+                    outbox.record(
+                        capture.capture_id,
+                        direct_run,
+                        "requested",
+                        run_id=direct_run.reference,
+                    )
+                run_id = direct_run.reference if direct_run else uuid4().hex
+                if on_admitted is not None:
+                    on_admitted(Run(capture, run_id), False)
+                ticket = capture.admit(run_id)
+                if outbox is not None:
+                    if ticket is None:
+                        raise Unavailable("Trajectory run checkpoint is unavailable")
+                    self._checkpoint_trajectory_input(capture)
+                    if direct_run is not None:
+                        outbox.record(
+                            capture.capture_id,
+                            direct_run,
+                            "accepted",
+                            run_id=direct_run.reference,
+                        )
+                    outbox.admit(capture.capture_id, ticket.run_id, capture.origin)
+                return ticket
+
+            try:
+                if (
+                    self._closing
+                    or self._explicit_interrupt_generation != run_generation
+                ):
+                    settle()
+                    return False
+                admission = (
+                    await self.run_state_op(admit_run) if capture is not None else None
+                )
+                if (
+                    self._closing
+                    or self._explicit_interrupt_generation != run_generation
+                ):
+                    await cancel_before_dispatch()
+                    self._start_trajectory_receipts()
+                    settle()
+                    return False
+                self._start_trajectory_receipts()
+            except BaseException:
+                self._start_trajectory_receipts()
+                settle()
+                raise
+
+            dispatch = (
+                _RunDispatch(admission, run_generation, loop.create_future())
+                if outbox is not None and admission is not None
+                else None
+            )
+            self._run_dispatch = dispatch
+            resumed_input: str | None = None
+            resumed_input_sha256: str | None = None
+            native_start_index: int | None = None
+            native_start_input: str | None = None
+
+            def persist_observed_input(run_id: str, event_id: str) -> None:
+                loop.run_in_executor(
+                    self._state_executor,
+                    self._record_native_input,
+                    run_id,
+                    event_id,
+                )
+
+            def mark_dispatch(started: bool, head: str | None = None) -> None:
+                if dispatch is not None and not dispatch.started.done():
+                    dispatch.start_head = head
+                    dispatch.observe_input(head)
+                    dispatch.started.set_result(started)
+                    if (
+                        head is not None
+                        and head != input_id
+                        and head in self._input_dispatch_watch
+                    ):
+                        persist_observed_input(dispatch.ticket.run_id, head)
+
+            def observe_input(event_id: str) -> None:
+                if dispatch is not None and event_id not in dispatch.inputs:
+                    dispatch.observe_input(event_id)
+                    persist_observed_input(dispatch.ticket.run_id, event_id)
+
+            def start_dispatch(head: str | None) -> None:
+                nonlocal resumed_input, resumed_input_sha256
+                nonlocal native_start_index, native_start_input
+                if recover_saved_input and head != input_id:
+                    loop.call_soon_threadsafe(mark_dispatch, False)
+                    raise _SavedInputMoved()
+                if isinstance(conversation, LocalConversation):
+                    native_start_index, native_start_input = (
+                        self._native_input_at_start(
+                            conversation, head, direct_run is not None
+                        )
+                    )
+                if (
+                    direct_run is not None
+                    and capture is not None
+                    and isinstance(conversation, LocalConversation)
+                    and native_start_input is not None
+                ):
+                    try:
+                        resumed, resumed_input_sha256 = self._record_resumed_input(
+                            conversation,
+                            capture,
+                            direct_run.reference,
+                            native_start_input,
+                        )
+                        resumed_input = native_start_input if resumed else None
+                    except (
+                        Unavailable,
+                        OSError,
+                        ValueError,
+                        sqlite3.Error,
+                        ConversationOwnershipLostError,
+                    ):
+                        logger.warning("Resumed trajectory input could not be recorded")
+                    native_start_input = resumed_input
+                if head in self._input_dispatch_watch and head != native_start_input:
+                    head = None
+                loop.call_soon_threadsafe(mark_dispatch, True, head)
+
+            ticket = admission
+            if admission is not None and dispatch is not None:
+                scheduled_observations: set[str] = set()
+
+                def schedule_input_observation(event_id: str) -> None:
+                    if (
+                        event_id not in self._input_dispatch_watch
+                        and event_id != resumed_input
+                    ) or event_id in scheduled_observations:
+                        return
+                    if (
+                        native_start_index is not None
+                        and event_id != native_start_input
+                        and isinstance(conversation, LocalConversation)
+                        and not isinstance(conversation.agent, ACPAgent)
+                    ):
+                        # The native model call observes older messages as context.
+                        with conversation._state as state:
+                            if state.events.get_index(event_id) <= native_start_index:
+                                return
+                    scheduled_observations.add(event_id)
+                    admission.capture.append(
+                        "input_dispatch",
+                        {"event_id": event_id},
+                        record_id=f"input_dispatch:{admission.run_id}:{event_id}",
+                    )
+                    loop.call_soon_threadsafe(observe_input, event_id)
+
+                ticket = replace(
+                    admission,
+                    on_start=start_dispatch,
+                    on_input=schedule_input_observation,
+                )
 
             def run_sync() -> None:
-                with use_admission(admission):
+                if dispatch is not None and (
+                    self._closing
+                    or self._explicit_interrupt_generation != run_generation
+                ):
+                    return
+                with use_admission(ticket):
                     conversation.run()
 
             async def _run_and_publish():
                 nonlocal worker, heartbeat_stop
+                dispatched = False
                 try:
                     # Prefer the native async path when available so the event
                     # loop is free during LLM I/O.  Fall back to thread-pool
@@ -1852,6 +2916,9 @@ class EventService:
                     )
                     if self._explicit_interrupt_generation != run_generation:
                         return
+                    if admission is not None and self.trajectory_webhook is not None:
+                        self._trajectory_idle.clear()
+                        self._start_trajectory_upload(admission.capture)
 
                     # A Task/Delegate dispatch blocks on a child conversation
                     # without emitting a durable event or touching this
@@ -1862,11 +2929,14 @@ class EventService:
                     self._run_heartbeat_task = asyncio.create_task(
                         _pulse_execution_activity(heartbeat_stop)
                     )
+                    dispatched = True
                     if has_native_arun:
                         try:
-                            with use_admission(admission):
+                            with use_admission(ticket):
                                 await conversation.arun()
                         finally:
+                            if dispatch is not None:
+                                dispatch.finish()
                             # CAVEAT: on interrupt(), the CancelledError that
                             # stops arun() stops the heartbeat here too, but
                             # Task/Delegate have no real interrupt() (default
@@ -1878,6 +2948,7 @@ class EventService:
                             heartbeat_stop.set()
                     else:
                         worker = loop.run_in_executor(self._run_executor, run_sync)
+                        self._run_worker = worker
                         worker.add_done_callback(settle)
                         # Tied to the worker future itself (not the shielded
                         # await below) so a cancellation of this coroutine
@@ -1887,7 +2958,43 @@ class EventService:
                         # reset to None elsewhere.
                         stop = heartbeat_stop
                         worker.add_done_callback(lambda _f: stop.set())
-                        await asyncio.shield(worker)
+                        try:
+                            await asyncio.shield(worker)
+                        finally:
+                            if dispatch is not None:
+                                dispatch.finish()
+                    if (
+                        direct_run is not None
+                        and capture is not None
+                        and isinstance(conversation, LocalConversation)
+                        and resumed_input is not None
+                        and self._explicit_interrupt_generation == run_generation
+                    ):
+                        try:
+                            completed = await self.run_state_op(
+                                self._complete_resumed_input,
+                                conversation,
+                                capture,
+                                direct_run.reference,
+                                resumed_input,
+                                resumed_input_sha256,
+                            )
+                            if completed:
+                                self._input_dispatch_watch.discard(resumed_input)
+                                self._start_trajectory_receipts()
+                        except (
+                            Conflict,
+                            Unavailable,
+                            OSError,
+                            ValueError,
+                            sqlite3.Error,
+                            ConversationOwnershipLostError,
+                        ):
+                            logger.warning(
+                                "Resumed trajectory input completion was not recorded"
+                            )
+                except _SavedInputMoved:
+                    pass
                 except Exception as exc:
                     # Log the traceback as plain text, not via exc_info: the
                     # default Rich console handler takes seconds to render a
@@ -1911,6 +3018,8 @@ class EventService:
                         await self.run_state_op(self._publish_error_event_sync, exc)
                     await self.run_state_op(self._mark_error_status_sync)
                 finally:
+                    if dispatch is not None:
+                        dispatch.finish()
                     # Backstop for exit paths that skip both branches above
                     # (e.g. an exception before dispatch). Only force it when
                     # no thread-pool worker is still actually running -- the
@@ -1918,6 +3027,10 @@ class EventService:
                     if heartbeat_stop is not None and (worker is None or worker.done()):
                         heartbeat_stop.set()
                     settle()
+                    self._trajectory_idle.set()
+                    if not dispatched:
+                        await cancel_before_dispatch()
+                        self._start_trajectory_receipts()
                     # Wait for all pending events to be published via
                     # AsyncCallbackWrapper before publishing the final state update.
                     # This prevents a race condition where the conversation status
@@ -1996,6 +3109,28 @@ class EventService:
             # Finally, release even if the task is cancelled before its
             # coroutine enters its own try/finally.
             self._run_task.add_done_callback(settle)
+            if dispatch is not None:
+                dispatch.task = self._run_task
+
+                def finish_dispatch(_task: asyncio.Task) -> None:
+                    dispatch.finish()
+                    mark_dispatch(False)
+
+                self._run_task.add_done_callback(finish_dispatch)
+        if input_id is not None and on_admitted is not None and dispatch is not None:
+            if not await asyncio.shield(dispatch.started):
+                if (
+                    recover_saved_input
+                    and self._explicit_interrupt_generation == run_generation
+                ):
+                    raise self._unresolved_input_conflict()
+                return False
+            if input_id == dispatch.start_head:
+                return True
+            return await self._await_trajectory_dispatch(
+                run_generation, input_id, on_admitted
+            )
+        return True
 
     # ``timeout`` bounds only the wait for the run task, not the status read
     # after it, which a caller-side ``asyncio.timeout`` would also cut off.
@@ -2425,11 +3560,20 @@ class EventService:
             raise ServiceInactive()
         await self.run_state_op(self._conversation.reject_pending_actions, reason)
 
+    async def _record_trajectory_stop(self, conversation: LocalConversation) -> None:
+        outbox = self._trajectory_ingress
+        if outbox is not None and (capture := conversation._trajectory) is not None:
+            try:
+                await asyncio.to_thread(outbox.record_stop, capture.capture_id)
+            except Unavailable:
+                logger.warning("Trajectory stop could not be persisted")
+
     async def pause(self):
         if self._conversation:
             self._explicit_interrupt_generation += 1
             self._rerun_requested = False
             self._acp_internal_rerun_requested = False
+            await self._record_trajectory_stop(self._conversation)
             await self.run_state_op(self._conversation.pause)
             # Publish state update after pause to ensure stats are updated
             await self._publish_state_update()
@@ -2446,6 +3590,7 @@ class EventService:
                 self._explicit_interrupt_generation += 1
                 self._rerun_requested = False
                 self._acp_internal_rerun_requested = False
+                await self._record_trajectory_stop(self._conversation)
             self._conversation.interrupt()
             # Wait for the run task to finish so we can publish the final
             # state update (PAUSED + InterruptEvent) cleanly. The shield keeps
@@ -2594,8 +3739,14 @@ class EventService:
 
     async def close(self):
         self._closing = True
-        if isinstance(self._conversation, LocalConversation):
-            self._conversation._begin_trajectory_shutdown()
+        capture = (
+            self._conversation._trajectory
+            if isinstance(self._conversation, LocalConversation)
+            else None
+        )
+        if capture is not None:
+            capture.begin_shutdown()
+            await asyncio.to_thread(capture.checkpoint, self._write_guard)
         if self.bash_event_service is not None:
             await self.bash_event_service.close()
         self._explicit_interrupt_generation += 1
@@ -2627,8 +3778,15 @@ class EventService:
         if run_task is not None and not run_task.done():
             if self._conversation is not None:
                 try:
-                    await self.run_state_op(self._conversation.pause)
-                except Exception:
+                    if capture is None:
+                        await self.run_state_op(self._conversation.pause)
+                    else:
+                        await asyncio.wait_for(
+                            self.run_state_op(self._conversation.pause), timeout=2
+                        )
+                except Exception as exc:
+                    if capture is not None:
+                        await asyncio.to_thread(capture.mark_incomplete, exc)
                     logger.warning(
                         "Failed to pause conversation during close", exc_info=True
                     )
@@ -2638,32 +3796,84 @@ class EventService:
             # task still settles, unblocking the wait below.
             run_task.cancel()
             try:
-                await asyncio.wait_for(run_task, timeout=10.0)
+                if capture is None:
+                    await asyncio.wait_for(run_task, timeout=10.0)
+                else:
+                    done, _ = await asyncio.wait({run_task}, timeout=10.0)
+                    if not done:
+                        raise TimeoutError("trajectory shutdown budget expired")
+                    run_task.result()
             except asyncio.CancelledError:
                 pass  # Expected after cancel()
             except Exception as exc:
+                if capture is not None:
+                    await asyncio.to_thread(capture.mark_incomplete, exc)
                 logger.warning("Run task did not exit cleanly during close: %s", exc)
             self._run_task = None
+
+        worker = self._run_worker
+        if capture is not None and worker is not None and not worker.done():
+            done, _ = await asyncio.wait({worker}, timeout=2)
+            if not done:
+                await asyncio.to_thread(
+                    capture.mark_incomplete,
+                    TimeoutError("Conversation worker is still running"),
+                )
 
         # The run(s) above have yielded their chain handles; return the session
         # permit now that teardown has dropped any pin.
         self._maybe_end_run_session()
 
-        await self._pub_sub.close()
-        await self._stream_pub_sub.close()
-        await self._drain_title_jobs()
-        if self._conversation:
-            await self.run_state_op(self._conversation.close)
-            self._conversation = None
-        if self._state_executor is not None:
-            self._state_executor.shutdown(wait=False)
-            self._state_executor = None
-        self.credential_bindings = {}
+        try:
+            await self._pub_sub.close()
+            await self._stream_pub_sub.close()
+            await self._drain_title_jobs()
+            if self._conversation:
+                await self.run_state_op(self._conversation.close)
+                self._conversation = None
+        finally:
+            receipt_task = self._trajectory_receipt_task
+            if receipt_task is not None:
+                self.trajectory_delivery_interrupted |= not receipt_task.done()
+                receipt_task.cancel()
+                await asyncio.gather(receipt_task, return_exceptions=True)
+                self._trajectory_receipt_task = None
+            try:
+                writer_failed = capture is not None and capture.writer_failed
+                if capture is not None and not writer_failed:
+                    self._trajectory_idle.set()
+                    self._start_trajectory_upload(capture)
+                if self._trajectory_upload is not None:
+                    if writer_failed:
+                        self._trajectory_upload.cancel()
+                        await asyncio.gather(
+                            self._trajectory_upload, return_exceptions=True
+                        )
+                    else:
+                        self._trajectory_idle.set()
+                        try:
+                            await asyncio.wait_for(self._trajectory_upload, 5)
+                        except TimeoutError:
+                            self.trajectory_delivery_interrupted = True
+            finally:
+                self._trajectory_upload = None
+                if self._state_executor is not None:
+                    self._state_executor.shutdown(wait=False)
+                    self._state_executor = None
+                self.credential_bindings = {}
 
-        if self._lease is not None and self._lease_generation is not None:
-            self._lease.release(self._lease_generation)
-        self._lease_generation = None
-        self._lease = None
+                lease, generation = self._lease, self._lease_generation
+                self._lease_generation = None
+                self._lease = None
+                if lease is not None and generation is not None:
+                    if capture is not None and capture.writer_failed:
+                        release = await asyncio.to_thread(
+                            lease.hold_for_cleanup, generation
+                        )
+                        if release is not None:
+                            capture.after_close(release)
+                    else:
+                        lease.release(generation)
 
     async def generate_title(
         self,
@@ -2931,12 +4141,18 @@ class EventService:
         goal_active = (
             self._goal_loop_task is not None and not self._goal_loop_task.done()
         )
+        delivery_active = time.monotonic() < self._trajectory_keepalive_until and any(
+            task is not None and not task.done()
+            for task in (self._trajectory_upload, self._trajectory_receipt_task)
+        )
         if (
             self._closing
             or run_active
             or goal_active
+            or delivery_active
             or self._rerun_requested
             or self._acp_internal_rerun_requested
+            or self._trajectory_input_lock.locked()
             or self.has_external_subscribers()
         ):
             return False

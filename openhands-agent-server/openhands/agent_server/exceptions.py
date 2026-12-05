@@ -6,7 +6,7 @@ subclass an ``openhands.sdk.errors`` category get their HTTP status from
 routes map them where they are caught.
 """
 
-from openhands.sdk.errors import Conflict, RateLimited
+from openhands.sdk.errors import Conflict, PreconditionFailed, RateLimited
 
 
 class ServiceInactive(ValueError):
@@ -22,6 +22,11 @@ class ServiceInactive(ValueError):
 
 class ConversationRunLimitExceeded(RateLimited, RuntimeError):
     """The server has no capacity to start another conversation run."""
+
+
+class TrajectoryCaptureDisabled(PreconditionFailed):
+    def __init__(self) -> None:
+        super().__init__("Trajectory capture is disabled in Agent Server")
 
 
 class ConversationAlreadyRunning(ValueError):

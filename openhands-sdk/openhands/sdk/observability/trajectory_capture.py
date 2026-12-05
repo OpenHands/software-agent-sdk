@@ -1,19 +1,24 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import os
+import re
+import tempfile
 from collections.abc import Awaitable, Callable, Coroutine, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import cache, wraps
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from threading import Lock
+from shutil import copyfileobj
+from threading import Lock, RLock, Thread
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
+from zipfile import ZipFile
 
 from litellm.llms.base_llm.base_utils import type_to_response_format_param
 from pydantic import BaseModel
@@ -25,8 +30,10 @@ from openhands.sdk.observability.trajectory_journal import (
     JournalEntry,
     Origin,
     boundary_evidence,
+    checkpoint_extends,
     digest,
     encode,
+    restore_checkpoint,
 )
 from openhands.sdk.observability.trajectory_writer import (
     CaptureWrite,
@@ -40,6 +47,7 @@ if TYPE_CHECKING:
 
 
 logger = get_logger(__name__)
+SHADOW_CHECKPOINT_STAGING_PREFIX = ".trajectory-checkpoint-"
 _MAX_STREAM_BYTES = 256 * 1024
 _WRITE_LOCK_POLL_SECONDS = 1.0
 _REQUEST_FIELDS = frozenset(
@@ -112,18 +120,26 @@ _EXTRA_BODY_FIELDS = {
     "thinking",
     "reasoning",
 }
+_EXTRA_BODY_TRANSPORT_FIELDS = {"metadata"}
 _INGRESS: ContextVar[str | None] = ContextVar("trajectory_ingress", default=None)
+_INGRESS_HOLD: ContextVar[str | None] = ContextVar(
+    "trajectory_ingress_held_event", default=None
+)
 _TOOL_ACTION: ContextVar[str | None] = ContextVar(
     "trajectory_tool_action", default=None
 )
 
 
 @contextmanager
-def use_ingress(reference: str | None) -> Iterator[None]:
+def use_ingress(
+    reference: str | None, *, hold_event_id: str | None = None
+) -> Iterator[None]:
     token = _INGRESS.set(reference)
+    held_token = _INGRESS_HOLD.set(hold_event_id)
     try:
         yield
     finally:
+        _INGRESS_HOLD.reset(held_token)
         _INGRESS.reset(token)
 
 
@@ -136,6 +152,26 @@ def bind_tool_action(action_id: str) -> Iterator[None]:
         _TOOL_ACTION.reset(token)
 
 
+def current_ingress_reference() -> str | None:
+    return _INGRESS.get()
+
+
+def ingress_event_held(event_id: str) -> bool:
+    return _INGRESS_HOLD.get() == event_id
+
+
+def shadow_spool_for(conversation_id: str) -> str | None:
+    root = os.environ.get("OPENHANDS_TRAJECTORY_SHADOW_SPOOL")
+    if not root:
+        return None
+    cohort = os.environ.get("OPENHANDS_TRAJECTORY_SHADOW_IDS")
+    return root if cohort and conversation_id in enrolled_ids(cohort) else None
+
+
+def shadow_checkpoint_path(persistence_dir: Path, conversation_id: str) -> Path:
+    return persistence_dir / f".trajectory-{conversation_id}.zip"
+
+
 @cache
 def _sdk_version() -> str | None:
     try:
@@ -144,12 +180,18 @@ def _sdk_version() -> str | None:
         return None
 
 
+class ShadowCheckpointError(RuntimeError):
+    pass
+
+
 class ShadowCapture:
     def __init__(
         self,
         journal: Journal | None,
         witness: Journal | None = None,
         origin: Origin = "unknown",
+        checkpoint_path: Path | None = None,
+        conversation_id: str | None = None,
         *,
         _sink: ShadowCapture | None = None,
     ) -> None:
@@ -157,19 +199,28 @@ class ShadowCapture:
         self.witness = witness
         self.origin: Origin = origin
         self.shadow_failed = journal is None
+        self._shadow_write_failed = False
+        self._checkpoint_path = checkpoint_path
+        self._checkpoint_manifest: bytes | None = None
+        self._checkpoint_witness = witness
+        self._witness_required = witness is not None
+        stream = journal if journal is not None else witness
+        self.conversation_id = stream.conversation_id if stream else conversation_id
+        self.capture_id = stream.instance_id if stream else uuid4().hex
+        self._write_lock = RLock()
+        self._ownership = ExitStack()
+        self._fenced = False
+        self._closed = False
+        self.writer_failed = False
+        self._incomplete = False
+        self._final_checkpointed = False
+        self.on_write: Callable[[], None] | None = None
         self.last_run: tuple[str, str] | None = None
         self._sink = _sink if _sink is not None else self
         self.child_scope_data: dict[str, str] = {}
-        self._closed = False
-        self._write_lock = Lock()
-        spool = journal or witness
-        self.conversation_id = spool.conversation_id if spool is not None else None
         if _sink is None:
             self._writer = TrajectoryWriter(
-                self._persist_writes,
-                lambda error_type: self._checkpoint_writer_failure(
-                    journal, witness, error_type
-                ),
+                self._persist_writes, self._checkpoint_writer_failure
             )
             self._append_witness(
                 "capture_contract", {"version": 2}, "capture_contract:v2"
@@ -178,33 +229,291 @@ class ShadowCapture:
     @property
     def enabled(self) -> bool:
         sink = self._sink
-        return not sink._closed and (not sink.shadow_failed or sink.witness is not None)
+        return not sink._fenced and (not sink.shadow_failed or sink.witness is not None)
+
+    @property
+    def fenced(self) -> bool:
+        return self._sink._fenced
+
+    @property
+    def checkpoint_available(self) -> bool:
+        return self.has_checkpoint_target and self._checkpoint_healthy
+
+    @property
+    def has_checkpoint_target(self) -> bool:
+        return (
+            self._checkpoint_path is not None
+            and not self._fenced
+            and self.journal is not None
+        )
+
+    @property
+    def _checkpoint_healthy(self) -> bool:
+        return (
+            self.journal is not None
+            and not self.shadow_failed
+            and (not self._witness_required or self.witness is not None)
+        )
 
     @classmethod
-    def from_environment(cls, conversation_id: str) -> ShadowCapture | None:
+    def from_environment(
+        cls,
+        conversation_id: str,
+        persistence_dir: str | None = None,
+        *,
+        resume: bool = False,
+    ) -> ShadowCapture | None:
         # TODO: Remove the pilot allowlist once permanent enrollment is in place.
         # https://github.com/OpenHands/software-agent-sdk/issues/7036
-        root = os.environ.get("OPENHANDS_TRAJECTORY_SHADOW_SPOOL")
-        if not root:
-            return None
-        cohort = os.environ.get("OPENHANDS_TRAJECTORY_SHADOW_IDS")
-        if not cohort or conversation_id not in enrolled_ids(cohort):
+        root = shadow_spool_for(conversation_id)
+        if root is None:
             return None
         origin = os.environ.get("OPENHANDS_TRAJECTORY_SHADOW_ORIGIN")
         witness_root = os.environ.get("OPENHANDS_TRAJECTORY_WITNESS_SPOOL")
-        witness = None
-        if witness_root:
-            if Path(witness_root).resolve() == Path(root).resolve():
-                logger.error("Trajectory witness and shadow require distinct spools")
-            else:
-                witness = _open_spool(witness_root, conversation_id, "witness")
-        return cls(
-            _open_spool(root, conversation_id, "shadow"),
-            witness,
+        witness_required = bool(witness_root)
+        if witness_root and Path(witness_root).resolve() == Path(root).resolve():
+            logger.error("Trajectory witness and shadow require distinct spools")
+            witness_root = None
+        checkpoint = (
+            shadow_checkpoint_path(Path(persistence_dir), conversation_id)
+            if persistence_dir
+            else None
+        )
+        capture = cls(
+            None,
+            None,
             origin
             if origin in ("interactive", "automation", "evaluation")
             else "unknown",
+            checkpoint,
+            conversation_id,
         )
+        capture._witness_required = witness_required
+        try:
+            with ExitStack() as ownership:
+                shadow, witness, manifest = _open_spools(
+                    root, witness_root, conversation_id, checkpoint, ownership, resume
+                )
+                capture._ownership = ownership.pop_all()
+        except Exception as exc:
+            logger.error(
+                "Could not open trajectory capture for %s (%s)",
+                conversation_id,
+                type(exc).__name__,
+            )
+            return capture
+        capture.journal = shadow
+        capture.witness = capture._checkpoint_witness = witness
+        capture._checkpoint_manifest = manifest
+        capture.capture_id = shadow.instance_id
+        capture.shadow_failed = False
+        capture._append_witness(
+            "capture_contract", {"version": 2}, "capture_contract:v2"
+        )
+        return capture
+
+    def checkpoint(
+        self,
+        write_guard: Callable[[], AbstractContextManager[None]] | None,
+        *,
+        fence: bool = False,
+        require_durable: bool = False,
+    ) -> None:
+        if self._sink is not self:
+            return
+        with self._lock_for_write() as acquired:
+            if fence and self._final_checkpointed:
+                return
+            try:
+                if not acquired:
+                    raise ShadowCheckpointError("Trajectory writer did not drain")
+                if self._closed or (self._fenced and not fence):
+                    raise ShadowCheckpointError("Trajectory capture is closed")
+                drained = self._fence() if fence else self.flush()
+                if not drained:
+                    raise ShadowCheckpointError("Trajectory writer did not drain")
+                path, journal = self._checkpoint_path, self.journal
+                if path is None or journal is None:
+                    if require_durable:
+                        raise ShadowCheckpointError(
+                            "Trajectory checkpoint is unavailable"
+                        )
+                    return
+                healthy = self._checkpoint_healthy
+                if require_durable and not healthy:
+                    raise ShadowCheckpointError(
+                        "Trajectory capture has a failed stream"
+                    )
+                if monotonic() >= self._writer.shutdown_deadline:
+                    raise ShadowCheckpointError("Trajectory shutdown budget expired")
+                final = fence and healthy and not self._incomplete
+                self._checkpoint(path, journal, write_guard, final=final)
+                self._final_checkpointed = fence
+            except Exception as exc:
+                logger.error(
+                    "Trajectory checkpoint failed for %s (%s)",
+                    self.conversation_id,
+                    type(exc).__name__,
+                )
+                if require_durable:
+                    if isinstance(exc, ShadowCheckpointError):
+                        raise
+                    raise ShadowCheckpointError(
+                        "Could not persist trajectory checkpoint"
+                    ) from exc
+
+    def mark_checkpoint_gap(self) -> None:
+        with self._lock_for_write() as acquired:
+            self._incomplete = True
+            journal = self.journal
+            if not acquired or journal is None or self._fenced:
+                return
+            self.flush()
+            if self.shadow_failed and not self._shadow_write_failed:
+                return
+            entry = JournalEntry.prepare(
+                "capture_gap",
+                {
+                    "gap_id": self.capture_id,
+                    "kind": "checkpoint",
+                    "error_type": "stream_unavailable",
+                },
+                record_id=f"checkpoint_gap:{self.capture_id}",
+            )
+            self.shadow_failed = self._shadow_write_failed = False
+            through = self._submit("capture_gap", CaptureWrite(entry, None))
+            if through is not None:
+                self.flush(through)
+
+    def mark_incomplete(self, error: BaseException) -> None:
+        sink = self._sink
+        with sink._lock_for_write() as acquired:
+            if not acquired:
+                return
+            sink._incomplete = True
+            self.append(
+                "capture_gap",
+                {
+                    "gap_id": uuid4().hex,
+                    "kind": "shutdown",
+                    "error_type": type(error).__name__,
+                },
+            )
+
+    def close(self) -> None:
+        if self._sink is not self:
+            self.flush()
+            return
+        self.begin_shutdown()
+        with self._lock_for_write() as acquired:
+            if self._closed:
+                return
+            try:
+                if acquired:
+                    self._fence()
+            finally:
+                self._closed = True
+                self._writer.after_stop(self._release_ownership)
+
+    def after_close(self, callback: Callable[[], None]) -> None:
+        self._writer.after_stop(lambda: self._release_ownership(callback))
+
+    def _release_ownership(
+        self, callback: Callable[[], None] | None = None, *, wait: bool = False
+    ) -> None:
+        if not self._write_lock.acquire(blocking=wait):
+            Thread(
+                target=self._release_ownership,
+                args=(callback,),
+                kwargs={"wait": True},
+                name="trajectory-cleanup",
+                daemon=True,
+            ).start()
+            return
+        try:
+            self._ownership.close()
+        finally:
+            self._write_lock.release()
+        if callback is not None:
+            callback()
+
+    def _fence(self) -> bool:
+        self._fenced = True
+        if not self._writer.close():
+            self._fail_writer()
+            return False
+        try:
+            if self.journal is not None:
+                self.journal.fence()
+        finally:
+            if self._checkpoint_witness is not None:
+                self._checkpoint_witness.fence()
+        return True
+
+    def _checkpoint(
+        self,
+        path: Path,
+        journal: Journal,
+        write_guard: Callable[[], AbstractContextManager[None]] | None,
+        *,
+        final: bool,
+    ) -> None:
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent, prefix=f"{path.name}.", suffix=".tmp", delete=False
+        ) as file:
+            temporary = Path(file.name)
+            try:
+                with (
+                    ZipFile(file, "w") as archive,
+                    tempfile.TemporaryDirectory(
+                        dir=journal.path.parent, prefix=SHADOW_CHECKPOINT_STAGING_PREFIX
+                    ) as spool,
+                ):
+                    manifest = {
+                        "capture_id": journal.instance_id,
+                        "checkpoint_id": uuid4().hex,
+                        "final": final,
+                    }
+                    for name, stream in (
+                        ("shadow", journal),
+                        ("witness", self._checkpoint_witness),
+                    ):
+                        if stream is not None:
+                            backup = Path(spool) / name
+                            manifest[name] = stream.backup(backup)
+                            archive.write(backup, name)
+                            backup.unlink()
+                    if self._checkpoint_witness is not None:
+                        manifest["witness_capture_id"] = (
+                            self._checkpoint_witness.instance_id
+                        )
+                    encoded_manifest = encode(manifest)
+                    archive.writestr("watermarks.json", encoded_manifest)
+                file.flush()
+                os.fsync(file.fileno())
+                file.close()
+                with write_guard() if write_guard else Journal.writer_lock(path):
+                    if (
+                        self.writer_failed
+                        or monotonic() >= self._writer.shutdown_deadline
+                    ):
+                        raise ShadowCheckpointError(
+                            "Trajectory shutdown budget expired"
+                        )
+                    if _read_manifest(path) != self._checkpoint_manifest:
+                        raise ShadowCheckpointError(
+                            "Trajectory checkpoint ownership changed"
+                        )
+                    os.replace(temporary, path)
+                    self._checkpoint_manifest = encoded_manifest
+                    if os.name == "posix":
+                        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+                        try:
+                            os.fsync(fd)
+                        finally:
+                            os.close(fd)
+            finally:
+                temporary.unlink(missing_ok=True)
 
     def witness_event(self, event: BaseModel) -> None:
         if self._sink.witness is None:
@@ -300,41 +609,41 @@ class ShadowCapture:
                 payloads=(body,),
             )
 
-    def admit(self) -> Run | None:
+    def admit(self, run_id: str | None = None) -> Run | None:
+        with self._lock_for_write() as acquired:
+            if not acquired or self._fenced or self._closed:
+                return None
+            return self._admit(run_id)
+
+    def _admit(self, run_id: str | None) -> Run | None:
+        witness = self.witness
         if self.conversation_id is None:
             return None
-        with self._lock_for_write() as acquired:
-            if not acquired or self._closed:
-                return None
-            run = Run(self, uuid4().hex)
-            through = None
-            if self.witness is not None:
-                through = self._submit(
-                    "admitted",
-                    CaptureWrite(
-                        None,
-                        JournalEntry.prepare(
-                            "admitted", {"origin": self.origin}, run_id=run.run_id
-                        ),
+        run = Run(self, run_id or uuid4().hex)
+        if witness is None:
+            return run
+        try:
+            through = self._writer.submit(
+                CaptureWrite(
+                    None,
+                    JournalEntry.prepare(
+                        "admitted", {"origin": self.origin}, run_id=run.run_id
                     ),
                 )
-        if through is not None:
+            )
             self.flush(through)
+        except Exception as exc:
+            self.witness = None
+            logger.error(
+                "Trajectory admission failed for %s (%s)",
+                witness.conversation_id,
+                type(exc).__name__,
+            )
         return run
 
     def begin_shutdown(self) -> None:
         if self._sink is self:
             self._writer.begin_shutdown()
-
-    def close(self) -> None:
-        if self._sink is not self:
-            self.flush()
-            return
-        self._writer.begin_shutdown()
-        with self._lock_for_write() as acquired:
-            self._closed = True
-        if acquired and not self._writer.close():
-            self._fail_writer()
 
     @contextmanager
     def _lock_for_write(self) -> Iterator[bool]:
@@ -355,19 +664,23 @@ class ShadowCapture:
             if acquired:
                 self._write_lock.release()
 
-    def flush(self, through: int | None = None) -> None:
+    def flush(self, through: int | None = None) -> bool:
         sink = self._sink
-        if not sink._writer.flush(through):
-            sink._fail_writer()
+        if sink._writer.flush(through):
+            return True
+        sink._fail_writer()
+        return False
 
     def _fail_writer(self) -> None:
+        self.writer_failed = True
+        self._incomplete = True
         self.shadow_failed = True
+        self._shadow_write_failed = False
         self.witness = None
 
-    def _checkpoint_writer_failure(
-        self, journal: Journal | None, witness: Journal | None, error_type: str
-    ) -> None:
+    def _checkpoint_writer_failure(self, error_type: str) -> None:
         self._fail_writer()
+        journal, witness = self.journal, self._checkpoint_witness
         data = {
             "gap_id": uuid4().hex,
             "kind": "checkpoint",
@@ -421,7 +734,7 @@ class ShadowCapture:
         run_id, scoped = self._scope()
         with sink._lock_for_write() as acquired:
             witness = sink.witness
-            if not acquired or witness is None or sink._closed:
+            if not acquired or witness is None or sink._fenced or sink._closed:
                 return
             try:
                 entry = JournalEntry.prepare(
@@ -433,6 +746,7 @@ class ShadowCapture:
             except Exception as exc:
                 sink.flush()
                 sink.witness = None
+                sink._incomplete = True
                 logger.error(
                     "Trajectory witness failed for %s at %s (%s)",
                     witness.conversation_id,
@@ -455,7 +769,7 @@ class ShadowCapture:
         sink = self._sink
         run_id, scoped = self._scope()
         with sink._lock_for_write() as acquired:
-            if not acquired or sink._closed:
+            if not acquired or sink._fenced or sink._closed:
                 return
             through = self._append(kind, data, record_id, payloads, run_id)
         if through is not None and (
@@ -491,6 +805,7 @@ class ShadowCapture:
             except Exception as exc:
                 sink.flush()
                 sink.witness = None
+                sink._incomplete = True
                 logger.error(
                     "Trajectory witness failed for %s at %s (%s)",
                     witness.conversation_id,
@@ -537,11 +852,14 @@ class ShadowCapture:
         journal = self.journal if not self.shadow_failed else None
         receipts = [item.witness for item in writes if item.witness is not None]
         records = [item.shadow for item in writes if item.shadow is not None]
+        wrote = False
         if witness is not None and receipts:
             try:
                 sessions.write(witness, receipts)
+                wrote = True
             except Exception as error:
                 self.witness = None
+                self._incomplete = True
                 records.append(
                     JournalEntry.prepare(
                         "capture_gap",
@@ -561,32 +879,108 @@ class ShadowCapture:
         if journal is not None and records:
             try:
                 sessions.write(journal, records)
+                wrote = True
             except Exception as error:
                 self.shadow_failed = True
+                self._shadow_write_failed = True
                 logger.error(
                     "Trajectory shadow write failed for %s (%s)",
                     self.conversation_id,
                     type(error).__name__,
                 )
+        if wrote and self.on_write is not None:
+            try:
+                self.on_write()
+            except Exception as error:
+                logger.error(
+                    "Trajectory write notification failed for %s (%s)",
+                    self.conversation_id,
+                    type(error).__name__,
+                )
 
 
-def _open_spool(root: str, conversation_id: str, name: str) -> Journal | None:
-    try:
-        return Journal(Path(root), conversation_id)
-    except Exception as exc:
-        logger.error(
-            "Could not open trajectory %s for %s (%s)",
-            name,
-            conversation_id,
-            type(exc).__name__,
+def _open_spools(
+    root: str,
+    witness_root: str | None,
+    conversation_id: str,
+    checkpoint: Path | None,
+    ownership: ExitStack,
+    resume: bool,
+) -> tuple[Journal, Journal | None, bytes | None]:
+    paths = {"shadow": Journal.spool_path(Path(root), conversation_id)}
+    if witness_root:
+        paths["witness"] = Journal.spool_path(Path(witness_root), conversation_id)
+    writers = {}
+    for name, path in paths.items():
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock = Journal.writer_lock(path)
+        ownership.enter_context(lock.acquire())
+        writers[name] = lock
+    manifest = None
+    if checkpoint is not None and checkpoint.exists():
+        manifest = _restore_spools(checkpoint, paths)
+        logger.info("Restored trajectory checkpoint for %s", conversation_id)
+    if resume and any(not path.is_file() for path in paths.values()):
+        raise ShadowCheckpointError("Trajectory spool is missing on resume")
+    streams = {
+        name: Journal(
+            path.parent, conversation_id, writer=writers[name], require_existing=resume
         )
+        for name, path in paths.items()
+    }
+    return streams["shadow"], streams.get("witness"), manifest
+
+
+def _read_manifest(checkpoint: Path) -> bytes | None:
+    try:
+        with ZipFile(checkpoint) as archive:
+            return archive.read("watermarks.json")
+    except FileNotFoundError:
         return None
+
+
+def _restore_spools(checkpoint: Path, paths: dict[str, Path]) -> bytes:
+    with ZipFile(checkpoint) as archive, ExitStack() as staging:
+        encoded_manifest = archive.read("watermarks.json")
+        manifest = json.loads(encoded_manifest)
+        capture_id = manifest["capture_id"]
+        if not isinstance(capture_id, str) or not capture_id:
+            raise ValueError("Invalid trajectory checkpoint identity")
+        replacements = {}
+        for name, path in paths.items():
+            if name == "witness" and name not in archive.namelist():
+                if name in manifest or path.exists():
+                    raise ValueError(
+                        "Trajectory checkpoint is missing the witness spool"
+                    )
+                continue
+            through = manifest[name]
+            if type(through) is not int or through < 0:
+                raise ValueError("Invalid trajectory checkpoint watermark")
+            identity = (
+                capture_id if name == "shadow" else manifest.get("witness_capture_id")
+            )
+            directory = staging.enter_context(
+                tempfile.TemporaryDirectory(
+                    dir=path.parent, prefix=SHADOW_CHECKPOINT_STAGING_PREFIX
+                )
+            )
+            backup = Path(directory) / path.name
+            with archive.open(name) as source, backup.open("wb") as target:
+                copyfileobj(source, target)
+            if checkpoint_extends(path, backup, identity, through):
+                replacements[path] = backup
+        for path, backup in replacements.items():
+            restore_checkpoint(path, backup)
+        return encoded_manifest
 
 
 @dataclass(frozen=True)
 class Run:
     capture: ShadowCapture
     run_id: str
+    on_start: Callable[[str | None], None] | None = None
+    on_input: Callable[[str], None] | None = None
 
 
 _ADMISSION: ContextVar[Run | None] = ContextVar("trajectory_admission", default=None)
@@ -602,6 +996,17 @@ def use_admission(ticket: Run | None) -> Iterator[None]:
 
 
 _RUN: ContextVar[Run | None] = ContextVar("trajectory_run", default=None)
+
+
+def run_input_observer() -> Callable[[str], None] | None:
+    run = _RUN.get()
+    return run.on_input if run is not None else None
+
+
+def observe_run_input(event_id: str | None) -> None:
+    observe = run_input_observer()
+    if observe is not None and event_id is not None:
+        observe(event_id)
 
 
 @dataclass
@@ -753,6 +1158,7 @@ def _suspend_capture() -> Iterator[None]:
         _RUN,
         _ADMISSION,
         _INGRESS,
+        _INGRESS_HOLD,
         _REQUEST,
         _ATTEMPT,
         _TOOL_EXECUTION,
@@ -869,22 +1275,35 @@ def capture_run(
         if capture is None:
             yield
             return
+        build = os.environ.get("OPENHANDS_BUILD_GIT_SHA", "")
+        assert run is not None
+        start_head = branch_head()
         capture.append(
             "run_start",
             {
-                "branch_head": branch_head(),
+                "branch_head": start_head,
                 "origin": capture.origin,
                 "sdk_version": _sdk_version(),
+                "sdk_build_git_sha": build
+                if re.fullmatch(r"[a-f0-9]{40}", build)
+                else None,
             },
+            record_id=f"run_start:{run.run_id}",
         )
 
         def finish(status: str) -> None:
             head = branch_head()
-            capture.append("run_end", {"status": status, "branch_head": head})
-            if run is not None and head is not None:
+            capture.append(
+                "run_end",
+                {"status": status, "branch_head": head},
+                record_id=f"run_end:{run.run_id}",
+            )
+            if head is not None:
                 capture.last_run = (run.run_id, head)
 
         try:
+            if run.on_start is not None:
+                run.on_start(start_head)
             yield
         except BaseException as error:
             status = (
@@ -1089,7 +1508,8 @@ def transport_request(
             k: v for k, v in extras.items() if k in _EXTRA_BODY_FIELDS
         }
         unsupported.update(
-            f"extra_body.{k}" for k in extras if k not in _EXTRA_BODY_FIELDS
+            f"extra_body.{k}"
+            for k in extras.keys() - _EXTRA_BODY_FIELDS - _EXTRA_BODY_TRANSPORT_FIELDS
         )
     elif extras is not None:
         unsupported.add("extra_body")

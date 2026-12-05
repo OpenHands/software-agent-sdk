@@ -165,7 +165,7 @@ async def test_parallel_delegation_retry_and_resume(tmp_path, monkeypatch, enrol
         control.close()
 
     spool = tmp_path / "shadow"
-    assert {path.name for path in spool.iterdir()} == {f"{enrollment}.sqlite3"}
+    assert {path.name for path in spool.glob("*.sqlite3")} == {f"{enrollment}.sqlite3"}
     records = _journal_records(spool, enrollment)
     operations = {
         row.data["operation_id"]: row.data

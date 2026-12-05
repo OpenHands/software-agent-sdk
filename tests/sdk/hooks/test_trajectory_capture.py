@@ -80,7 +80,9 @@ def test_agent_hook_captures_only_the_owned_child(tmp_path, monkeypatch, phase):
             hook_events.append(hook_event)
 
     assert len(child_inputs) == 2
-    assert {path.name for path in spool.iterdir()} == {f"{conversation_id}.sqlite3"}
+    assert {path.name for path in spool.glob("*.sqlite3")} == {
+        f"{conversation_id}.sqlite3"
+    }
     records = []
     payloads = {}
     with Journal(spool, str(conversation_id)).read() as (_, items):

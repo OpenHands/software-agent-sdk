@@ -324,6 +324,7 @@ class ConversationState(OpenHandsModel):
     _view_branch_leaf: EventID | None = PrivateAttr(default=None)
     _view_lock: threading.RLock = PrivateAttr(default_factory=threading.RLock)
     _cipher: Cipher | None = PrivateAttr(default=None)  # cipher for secret encryption
+    _restored: bool = PrivateAttr(default=False)
     _autosave_enabled: bool = PrivateAttr(
         default=False
     )  # to avoid recursion during init
@@ -692,6 +693,7 @@ class ConversationState(OpenHandsModel):
             # Use cipher context for decrypting secrets if provided
             context = cipher_context(cipher)
             state = cls.model_validate(json.loads(base_text), context=context)
+            state._restored = True
 
             # Restore the conversation with the same id
             if state.id != id:

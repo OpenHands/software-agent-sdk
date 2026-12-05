@@ -91,6 +91,7 @@ class TrajectoryWriter:
         self._condition = Condition()
         self._queue: deque[tuple[float, CaptureWrite]] = deque()
         self._thread: Thread | None = None
+        self._stop_callbacks: list[Callable[[], None]] = []
         self._submitted = 0
         self._finished = 0
         self._progress = 0
@@ -177,6 +178,17 @@ class TrajectoryWriter:
         finally:
             self._condition.release()
 
+    def after_stop(self, callback: Callable[[], None]) -> None:
+        if os.getpid() != self._pid:
+            return
+        with self._condition:
+            if not self._closed and self._failure is None:
+                raise RuntimeError("Trajectory writer is still open")
+            if self._thread is not None:
+                self._stop_callbacks.append(callback)
+                return
+        callback()
+
     def _wait_for(
         self, ready: Callable[[], bool], operation: str, max_wait: float
     ) -> None:
@@ -234,6 +246,7 @@ class TrajectoryWriter:
             self._start_worker()
 
     def _run(self) -> None:
+        callbacks: list[Callable[[], None]] = []
         try:
             while True:
                 with JournalSessions(self._mark_progress) as sessions:
@@ -247,24 +260,42 @@ class TrajectoryWriter:
                             self._progress += 1
                             self._condition.notify_all()
                 with self._condition:
-                    if self._failure is not None:
+                    failure = self._failure
+                    if failure is not None:
                         break
                     if not self._queue:
-                        self._thread = None
-                        self._condition.notify_all()
-                        return
+                        callbacks = self._stopped()
+                        break
                     self._progress += 1
                     self._condition.notify_all()
         except BaseException as error:
             with self._condition:
                 self._fail(type(error).__name__, f"failed ({type(error).__name__})")
-        try:
-            if self._checkpoint_failure is not None and self._failure is not None:
-                self._checkpoint_failure(self._failure)
-        finally:
+                failure = self._failure
+        if failure is not None:
+            try:
+                if self._checkpoint_failure is not None:
+                    self._checkpoint_failure(failure)
+            except BaseException as error:
+                logger.error(
+                    "Trajectory writer failure checkpoint failed (%s)",
+                    type(error).__name__,
+                )
             with self._condition:
-                self._thread = None
-                self._condition.notify_all()
+                callbacks = self._stopped()
+        for callback in callbacks:
+            try:
+                callback()
+            except Exception as error:
+                logger.error(
+                    "Trajectory writer cleanup failed (%s)", type(error).__name__
+                )
+
+    def _stopped(self) -> list[Callable[[], None]]:
+        self._thread = None
+        callbacks, self._stop_callbacks = self._stop_callbacks, []
+        self._condition.notify_all()
+        return callbacks
 
     def _next_batch(self) -> list[CaptureWrite] | None:
         with self._condition:

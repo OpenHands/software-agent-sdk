@@ -169,6 +169,28 @@ def test_release_keeps_new_owner_lease_intact_after_takeover(tmp_path: Path) -> 
     assert not (conversation_dir / LEASE_FILE_NAME).exists()
 
 
+def test_cleanup_release_preserves_same_instance_takeover(tmp_path: Path) -> None:
+    conversation_dir = tmp_path / "conversation"
+    lease = ConversationLease(
+        conversation_dir=conversation_dir, owner_instance_id="primary"
+    )
+    original = lease.claim()
+    expires_at = _read_lease_payload(conversation_dir)["expires_at"]
+    release = lease.hold_for_cleanup(original.generation)
+    assert release is not None
+    assert _read_lease_payload(conversation_dir)["expires_at"] == expires_at
+    with pytest.raises(ConversationLeaseHeldError):
+        lease.claim()
+
+    _expire_lease(conversation_dir)
+    reopened = lease.claim()
+    release()
+
+    assert reopened.takeover
+    with lease.guarded_write(reopened.generation):
+        assert _read_lease_payload(conversation_dir)["owner_instance_id"] == "primary"
+
+
 def test_claim_writes_owner_host_and_pid(tmp_path: Path) -> None:
     conversation_dir = tmp_path / "conversation"
     lease = ConversationLease(

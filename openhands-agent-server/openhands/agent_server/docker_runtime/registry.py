@@ -31,6 +31,10 @@ from openhands.agent_server.models import (
     ConversationRuntimeStatus,
 )
 from openhands.agent_server.persistence import ServerStores
+from openhands.agent_server.persistence.trajectory_ingress import (
+    DELIVERY_GRACE_SECONDS,
+    has_pending,
+)
 from openhands.agent_server.storage import Reclaimer
 from openhands.sdk.conversation.request import ConversationContainerOptions
 from openhands.sdk.logger import get_logger
@@ -442,6 +446,12 @@ class DockerConversationRegistry(ConversationRegistry):
         idle_before: float | None = None,
         container: ConversationContainer | None = None,
     ) -> bool:
+        if await asyncio.to_thread(
+            has_pending,
+            self.conversation_dir(conversation_id),
+            newer_than=time.time() - DELIVERY_GRACE_SECONDS,
+        ):
+            return False
         return await self._stop(
             conversation_id,
             if_idle_token=token,

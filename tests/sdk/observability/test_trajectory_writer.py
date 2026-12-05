@@ -152,12 +152,13 @@ def test_close_times_out_acquiring_capture_lock_and_records_gap(tmp_path, monkey
     monkeypatch.setattr(trajectory_writer, "_CLOSE_WAIT_SECONDS", 0.1)
     journal = Journal(tmp_path, "conversation")
     capture = ShadowCapture(journal)
+    closer = Thread(target=capture.close, daemon=True)
     with capture._write_lock:
-        start = monotonic()
         capture.begin_shutdown()
-        capture.close()
-        assert monotonic() - start < 0.5
-        assert not capture.enabled
+        closer.start()
+        closer.join(timeout=1)
+        assert not closer.is_alive()
+    assert not capture.enabled
     if (worker := capture._writer._thread) is not None:
         worker.join(timeout=2)
         assert not worker.is_alive()

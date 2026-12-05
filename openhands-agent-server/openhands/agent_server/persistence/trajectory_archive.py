@@ -59,6 +59,9 @@ class Seal(BaseModel):
     through: NonNegativeInt
     segments: list[Segment]
     runs: dict[str, str]
+    prefix_sha256: Hash | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 @dataclass(frozen=True)
@@ -78,11 +81,16 @@ class ArchiveGap(ValueError):
     pass
 
 
+class ObjectUnavailable(ArchiveGap):
+    pass
+
+
 def verified_bytes(store: ObjectStore, ref: ObjectRef) -> bytes:
     try:
         data = store.get(ref)
     except (OSError, ValueError) as exc:
-        raise ArchiveGap(
+        error = ObjectUnavailable if isinstance(exc, OSError) else ArchiveGap
+        raise error(
             f"Unavailable object {ref.key} generation {ref.generation}"
         ) from exc
     if len(data) != ref.size or digest(data) != ref.sha256:
@@ -1474,6 +1482,10 @@ class DirectoryStore:
     def __init__(self, root: Path) -> None:
         self.root = root
 
+    def child_prefixes(self) -> Iterator[str]:
+        if self.root.is_dir():
+            yield from (path.name for path in self.root.iterdir() if path.is_dir())
+
     def put(self, key: str, data: bytes) -> ObjectRef:
         _check_key(key)
         dest = self.root / key
@@ -1511,6 +1523,6 @@ class DirectoryStore:
             if current is not None and current.data == data:
                 return
             if current != previous:
-                raise ArchiveGap(f"Concurrent archive head update for {key}")
+                raise OSError("Trajectory head changed during publish")
             atomic_write_text(dest, data.decode())
             _sync_directory(dest.parent)

@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
+from time import time
 from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID, uuid4
 from weakref import WeakValueDictionary
@@ -33,6 +34,7 @@ from openhands.agent_server.exceptions import (
     CredentialBindingActivationRequired,
     InvalidParentConversation,
     ServiceInactive,
+    TrajectoryCaptureDisabled,
     UnavailableAgentTool,
 )
 from openhands.agent_server.experimental_features import (
@@ -60,6 +62,7 @@ from openhands.agent_server.models import (
     ConversationPage,
     ConversationSortOrder,
     LaunchedAgentProfile,
+    SendMessageRequest,
     StartChildConversationRequest,
     StartChildConversationResponse,
     StartConversationRequest,
@@ -71,6 +74,7 @@ from openhands.agent_server.persistence import (
     ServerStores,
     run_store,
 )
+from openhands.agent_server.persistence.trajectory_ingress import has_pending
 from openhands.agent_server.project_service import ProjectService
 from openhands.agent_server.project_wake import project_sender_line
 from openhands.agent_server.pub_sub import Subscriber
@@ -112,6 +116,7 @@ from openhands.sdk.credential import (
     CredentialBindingError,
     VersionedCredentialBinding,
 )
+from openhands.sdk.errors import Unavailable
 from openhands.sdk.event import MessageEvent
 from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.git.exceptions import GitCommandError, GitRepositoryError
@@ -122,6 +127,12 @@ from openhands.sdk.llm.call_context import LLMCallContext
 from openhands.sdk.llm.llm_profile_store import LLMProfileStore
 from openhands.sdk.mcp.utils import MCPToolProvider
 from openhands.sdk.observability import OPERATION_METADATA_KEY, observe
+from openhands.sdk.observability.trajectory_capture import (
+    current_ingress_reference,
+    shadow_checkpoint_path,
+    shadow_spool_for,
+)
+from openhands.sdk.observability.trajectory_journal import Journal
 from openhands.sdk.tool.client_tool import register_client_tools
 from openhands.sdk.tool.registry import get_tool_module_qualnames, is_tool_available
 from openhands.sdk.utils.cipher import Cipher
@@ -134,6 +145,7 @@ if TYPE_CHECKING:
 
 
 _AUTOMATION_TAG_KEYS = ("automationtrigger", "automationid", "automationrunid")
+_CATALOG_TRAJECTORY_RETRY_SECONDS = 30
 # Close codes for the sockets of a conversation the server tears down. A
 # sandbox pause closes none: a reconnect would load the conversation again
 # before the sandbox freezes.
@@ -592,6 +604,7 @@ class _ConversationRecord:
     # metadata-only updates (``meta.json``, e.g. auto-title) must also
     # invalidate it.
     stored_signature: int | None = None
+    trajectory_recovery_at: float | None = None
 
 
 @dataclass
@@ -643,6 +656,16 @@ class ConversationService:
     )
     _lease_renewal_task: asyncio.Task | None = field(default=None, init=False)
     _eviction_task: asyncio.Task | None = field(default=None, init=False)
+    _trajectory_recovery_task: asyncio.Task[None] | None = field(
+        default=None, init=False
+    )
+    _catalog_trajectory_ids: dict[UUID, float] | None = field(default=None, init=False)
+    _catalog_trajectory_wake: asyncio.Event = field(
+        default_factory=asyncio.Event, init=False
+    )
+    _catalog_trajectory_task: asyncio.Task[None] | None = field(
+        default=None, init=False
+    )
     # Set by get_instance(), once the projects store has its config: catch up
     # on coordinator updates a restart left undelivered.
     reconcile_projects_on_start: bool = False
@@ -1210,6 +1233,7 @@ class ConversationService:
         *,
         require_runtime_bindings: bool = True,
         agent: AgentBase | None = None,
+        raise_on_held: bool = False,
     ) -> EventService | None:
         event_services = self._event_services
         if event_services is None:
@@ -1238,6 +1262,8 @@ class ConversationService:
         try:
             return await self._start_event_service(record.stored, persisted_agent=agent)
         except ConversationLeaseHeldError as exc:
+            if raise_on_held:
+                raise
             logger.debug(
                 "Skipping active conversation %s owned by %s until %s",
                 conversation_id,
@@ -1264,7 +1290,13 @@ class ConversationService:
                 event_service.stored, state, self._children_of(conversation_id)
             )
         item = await self._catalog_item(conversation_id, record)
-        return item if isinstance(item, ConversationInfo) else None
+        if not isinstance(item, ConversationInfo):
+            return None
+        recovery_at = record.trajectory_recovery_at
+        now = asyncio.get_running_loop().time()
+        if recovery_at is not None and now >= recovery_at:
+            self._queue_trajectory_recovery(conversation_id, now)
+        return item
 
     async def _catalog_item(
         self,
@@ -1652,6 +1684,13 @@ class ConversationService:
         if self._event_services is None:
             raise ServiceInactive()
         conversation_id = request.conversation_id or uuid4()
+        if current_ingress_reference() is not None:
+            if request.conversation_id is None:
+                raise Unavailable("Conversation trajectory ingress is unavailable")
+            if shadow_spool_for(str(conversation_id)) is None:
+                raise TrajectoryCaptureDisabled()
+            if self._trajectory_webhook_configuration() is None:
+                raise Unavailable("Conversation trajectory ingress is unavailable")
         if self._has_conversation(conversation_id):
             async with self._conversation_lifecycle(conversation_id):
                 return await self._reuse_existing_conversation_locked(
@@ -1696,23 +1735,9 @@ class ConversationService:
                     f"to a different workspace"
                 )
 
-        initial_message = request.initial_message
-        first_message: Message | None = None
-        initial_sender: str | None = None
-        if initial_message is not None:
-            content = list(initial_message.content)
-            sender_id = initial_message.sender_conversation_id
-            if sender_id is not None:
-                sender_line = await sender_message_line(
-                    self, sender_id, conversation_id
-                )
-                sender_line = (
-                    await project_sender_line(self, sender_id, request.tags)
-                    or sender_line
-                )
-                content.insert(0, TextContent(text=sender_line))
-                initial_sender = conversation_sender(sender_id)
-            first_message = Message(role=initial_message.role, content=content)
+        first_message, initial_sender = await self._initial_message(
+            request.initial_message, conversation_id, request.tags
+        )
 
         runtime_profile = os.getenv("OH_RUNTIME_LAUNCHED_PROFILE")
         runtime_launched_profile = (
@@ -1808,6 +1833,10 @@ class ConversationService:
                 ),
             )
         )
+        if current_ingress_reference() is not None and isinstance(
+            launched.agent, ACPAgent
+        ):
+            raise Unavailable("Conversation trajectory ingress is unavailable")
         # Building the agent would raise KeyError on the first message, so
         # reject the create while the caller can still act on it.
         missing_tools = [
@@ -1903,6 +1932,66 @@ class ConversationService:
             max_budget_per_run=request.max_budget_per_run,
         )
 
+    async def _initial_message(
+        self,
+        initial_message: SendMessageRequest | None,
+        conversation_id: UUID,
+        tags: dict[str, str],
+    ) -> tuple[Message | None, str | None]:
+        if initial_message is None:
+            return None, None
+        sender_id = initial_message.sender_conversation_id
+        if sender_id is None:
+            return initial_message.create_message(), None
+        sender_line = await sender_message_line(self, sender_id, conversation_id)
+        sender_line = await project_sender_line(self, sender_id, tags) or sender_line
+        message = Message(
+            role=initial_message.role,
+            content=[TextContent(text=sender_line), *initial_message.content],
+        )
+        return message, conversation_sender(sender_id)
+
+    async def retry_initial_trajectory_input(
+        self, conversation_id: UUID, initial_message: SendMessageRequest
+    ) -> None:
+        record = self._conversation_records.get(conversation_id)
+        if (
+            record is None
+            or initial_message != record.stored.initial_message
+            or shadow_spool_for(str(conversation_id)) is None
+            or self._trajectory_webhook_configuration() is None
+        ):
+            return
+        event_service = await self.get_event_service(conversation_id)
+        if event_service is None:
+            raise Unavailable("Conversation trajectory ingress is unavailable")
+        if not event_service.trajectory_ingress_enabled:
+            return
+
+        def has_legacy_input() -> bool:
+            conversation = event_service.get_conversation()
+            with conversation.state:
+                events = conversation.state.events
+                return str(conversation_id) not in events and any(
+                    isinstance(event, MessageEvent) and event.source == "user"
+                    for event in events
+                )
+
+        if await event_service.run_state_op(has_legacy_input):
+            return
+        message, sender = await self._initial_message(
+            initial_message, conversation_id, record.stored.tags
+        )
+        assert message is not None
+        await event_service.send_message(
+            message,
+            True,
+            sender=sender,
+            keep_goal_loop=True,
+            request_id=conversation_id.hex,
+            ingress_channel="agent_server_api",
+        )
+
     async def _launch_prepared_conversation(
         self,
         stored: StoredConversation,
@@ -1951,10 +2040,27 @@ class ConversationService:
             )
         try:
             if initial_message is not None:
-                await event_service.send_message(
-                    initial_message, False, sender=initial_sender
-                )
-                await event_service.run(run_slot=run_slot)
+                if current_ingress_reference() is not None:
+                    await event_service.send_message(
+                        initial_message, True, sender=initial_sender, run_slot=run_slot
+                    )
+                elif (
+                    reuse_request is not None
+                    and event_service.trajectory_ingress_enabled
+                ):
+                    await event_service.send_message(
+                        initial_message,
+                        True,
+                        sender=initial_sender,
+                        run_slot=run_slot,
+                        request_id=stored.id.hex,
+                        ingress_channel="agent_server_api",
+                    )
+                else:
+                    await event_service.send_message(
+                        initial_message, False, sender=initial_sender
+                    )
+                    await event_service.run(run_slot=run_slot)
 
             state = await event_service.get_state()
             conversation_info = _compose_conversation_info(event_service.stored, state)
@@ -2506,6 +2612,8 @@ class ConversationService:
         self._title_executor = TitleExecutor()
         self._run_semaphore = asyncio.Semaphore(self.max_concurrent_runs)
         self._event_services = {}
+        self._catalog_trajectory_ids = {}
+        self._catalog_trajectory_wake = asyncio.Event()
         self._conversation_records, self._broken_metadata = await asyncio.to_thread(
             self._load_catalog_sync
         )
@@ -2547,8 +2655,103 @@ class ConversationService:
             )
         if self.reconcile_projects_on_start:
             self.projects.catch_up()
+        if self._trajectory_webhook_configuration() is not None:
+            saved_ids = await asyncio.to_thread(
+                self._saved_trajectory_ids, tuple(self._conversation_records)
+            )
+            if saved_ids:
+                self._trajectory_recovery_task = asyncio.create_task(
+                    self._recover_saved_trajectories(saved_ids)
+                )
 
         return self
+
+    def _saved_trajectory_ids(self, conversation_ids: tuple[UUID, ...]) -> list[UUID]:
+        saved = []
+        for conversation_id in conversation_ids:
+            canonical_id = str(conversation_id)
+            root = shadow_spool_for(canonical_id)
+            if root is None:
+                continue
+            directory = self.conversations_dir / conversation_id.hex
+            if (
+                shadow_checkpoint_path(directory, canonical_id).is_file()
+                or Journal.spool_path(Path(root), canonical_id).is_file()
+                or has_pending(directory)
+            ):
+                saved.append(conversation_id)
+        return saved
+
+    async def _recover_saved_trajectories(self, conversation_ids: list[UUID]) -> None:
+        await asyncio.gather(
+            *(
+                self._recover_saved_trajectory(identifier)
+                for identifier in conversation_ids
+            )
+        )
+
+    async def _recover_saved_trajectory(self, conversation_id: UUID) -> None:
+        while True:
+            try:
+                async with self._conversation_lifecycle(conversation_id):
+                    await self._get_or_load_event_service_locked(
+                        conversation_id, raise_on_held=True
+                    )
+                return
+            except ConversationLeaseHeldError as error:
+                await asyncio.sleep(max(0.01, error.expires_at - time()))
+            except Exception:
+                logger.exception(
+                    "Error recovering saved trajectory for %s", conversation_id
+                )
+                return
+
+    def _queue_trajectory_recovery(self, conversation_id: UUID, when: float) -> None:
+        pending = self._catalog_trajectory_ids
+        if pending is None:
+            return
+        scheduled = pending.get(conversation_id)
+        if scheduled is not None and scheduled <= when:
+            return
+        pending[conversation_id] = when
+        self._catalog_trajectory_wake.set()
+        if (
+            self._catalog_trajectory_task is None
+            or self._catalog_trajectory_task.done()
+        ):
+            self._catalog_trajectory_task = asyncio.create_task(
+                self._recover_catalog_trajectories()
+            )
+
+    async def _recover_catalog_trajectories(self) -> None:
+        pending = self._catalog_trajectory_ids
+        loop = asyncio.get_running_loop()
+        while pending:
+            conversation_id, when = min(pending.items(), key=lambda item: item[1])
+            delay = when - loop.time()
+            if delay > 0:
+                self._catalog_trajectory_wake.clear()
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(self._catalog_trajectory_wake.wait(), delay)
+                continue
+            try:
+                async with self._conversation_lifecycle(conversation_id):
+                    pending.pop(conversation_id, None)
+                    record = self._conversation_records.get(conversation_id)
+                    if record is not None and record.trajectory_recovery_at is not None:
+                        retry_at = loop.time() + _CATALOG_TRAJECTORY_RETRY_SECONDS
+                        record.trajectory_recovery_at = retry_at
+                        if (
+                            await self._get_or_load_event_service_locked(
+                                conversation_id
+                            )
+                            is None
+                        ):
+                            self._queue_trajectory_recovery(conversation_id, retry_at)
+            except Exception:
+                logger.exception(
+                    "Error resuming trajectory delivery for %s", conversation_id
+                )
 
     async def _renew_all_leases_loop(self) -> None:
         """Single background task that renews leases for all active conversations.
@@ -2596,17 +2799,14 @@ class ConversationService:
             event_services = self._event_services
             if event_services is None:
                 return
-            to_evict = [
-                conversation_id
-                for conversation_id, event_service in event_services.items()
-                if event_service.is_open()
-                and event_service.idle_seconds() >= ttl_seconds
-                and event_service.is_idle_evictable()
-            ]
-            for conversation_id in to_evict:
-                event_service = event_services.pop(conversation_id, None)
-                if event_service is None:
+            for conversation_id, event_service in list(event_services.items()):
+                if (
+                    not event_service.is_open()
+                    or event_service.idle_seconds() < ttl_seconds
+                    or not event_service.is_idle_evictable()
+                ):
                     continue
+                del event_services[conversation_id]
                 # Preserve runtime-only state so rehydration is faithful:
                 # sync the catalog to the current stored (switch_acp_model /
                 # secret updates replace it) and hand back credential bindings
@@ -2630,12 +2830,29 @@ class ConversationService:
                         conversation_id,
                         ttl_seconds,
                     )
+                if record is not None and event_service.trajectory_delivery_interrupted:
+                    now = asyncio.get_running_loop().time()
+                    record.trajectory_recovery_at = now
+                    self._queue_trajectory_recovery(
+                        conversation_id, now + _CATALOG_TRAJECTORY_RETRY_SECONDS
+                    )
                 if bindings:
                     pending = self._credential_bindings.setdefault(conversation_id, {})
                     for secret_name, binding in bindings.items():
                         pending.setdefault(secret_name, binding)
 
     async def __aexit__(self, exc_type, exc_value, traceback):
+        self._catalog_trajectory_ids = None
+        if self._catalog_trajectory_task is not None:
+            self._catalog_trajectory_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._catalog_trajectory_task
+            self._catalog_trajectory_task = None
+        if self._trajectory_recovery_task is not None:
+            self._trajectory_recovery_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._trajectory_recovery_task
+            self._trajectory_recovery_task = None
         await self.projects.close()
         if self._eviction_task is not None:
             self._eviction_task.cancel()
@@ -2744,6 +2961,18 @@ class ConversationService:
             reconcile_projects_on_start=True,
         )
 
+    def _trajectory_webhook_configuration(self) -> tuple[str, dict[str, str]] | None:
+        trajectory_url = os.environ.get("OPENHANDS_TRAJECTORY_CLOUD_URL", "").rstrip(
+            "/"
+        )
+        for spec in self.webhook_specs:
+            if trajectory_url and spec.base_url.rstrip("/") == trajectory_url:
+                headers = spec.headers.copy()
+                if self.session_api_key:
+                    headers["X-Session-API-Key"] = self.session_api_key
+                return trajectory_url, headers
+        return None
+
     async def _start_event_service(
         self,
         stored: StoredConversation,
@@ -2783,6 +3012,7 @@ class ConversationService:
             event_service._active_gateway_runs += 1
         event_service._run_executor = self._run_executor
         event_service._run_semaphore = self._run_semaphore
+        event_service.trajectory_webhook = self._trajectory_webhook_configuration()
 
         try:
             await event_service.start()
@@ -3215,9 +3445,8 @@ class WebhookSubscriber(Subscriber):
             headers["X-Session-API-Key"] = self.session_api_key
 
         # Construct events URL
-        events_url = (
-            f"{self.spec.base_url.rstrip('/')}/events/{self.conversation_id.hex}"
-        )
+        base_url = self.spec.base_url.rstrip("/")
+        events_url = f"{base_url}/events/{self.conversation_id.hex}"
 
         # Retry logic
         for attempt in range(self.spec.num_retries + 1):
@@ -3238,6 +3467,14 @@ class WebhookSubscriber(Subscriber):
                     return True
             except Exception as e:
                 logger.warning(f"Webhook post attempt {attempt + 1} failed: {e}")
+                if (
+                    self._closed
+                    and isinstance(e, httpx.HTTPStatusError)
+                    and e.response.status_code in (401, 403)
+                    and self.service.trajectory_ingress_enabled
+                    and (base_url, headers) == self.service.trajectory_webhook
+                ):
+                    break
                 if attempt < self.spec.num_retries:
                     await self._sleep(self.spec.retry_delay)
                 else:

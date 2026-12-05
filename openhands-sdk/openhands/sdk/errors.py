@@ -27,6 +27,7 @@ __all__ = [
     "NotFound",
     "NotSupported",
     "OperationFailed",
+    "PreconditionFailed",
     "RateLimited",
     "TooLarge",
     "Unauthenticated",
@@ -81,6 +82,10 @@ class Gone(DomainError):
 
 class Conflict(DomainError):
     """The request clashes with the current state (exists, running, in use)."""
+
+
+class PreconditionFailed(DomainError):
+    """Report an unmet precondition."""
 
 
 class Invalid(DomainError, ValueError):

@@ -649,6 +649,61 @@ def _assert_closed_by_server(websocket) -> int:
 
 
 @pytest.mark.parametrize("socket_kind", ["events", "session"])
+@pytest.mark.parametrize("message_options", ["default", "valid_id", "opaque_id"])
+def test_legacy_websocket_input_always_runs(
+    server_env, patched_llm, socket_kind, message_options
+):
+    with httpx.Client(base_url=server_env["host"]) as client:
+        response = client.post(
+            "/api/conversations",
+            json={
+                "agent": Agent(llm=LLM(model="gpt-4o-mini"), tools=[]).model_dump(
+                    mode="json"
+                ),
+                "workspace": {"working_dir": str(server_env["workspace_path"])},
+                "autotitle": False,
+            },
+        )
+        response.raise_for_status()
+        conversation_id = response.json()["id"]
+
+    message: dict[str, object] = {
+        "role": "user",
+        "content": [{"type": "text", "text": "Hello"}],
+    }
+    if message_options != "default":
+        message["run"] = False
+        message["request_id"] = (
+            str(uuid4()) if message_options == "valid_id" else "opaque-reference"
+        )
+
+    ws_host = server_env["host"].replace("http://", "ws://")
+    path = f"/sockets/{socket_kind}/{conversation_id}?input_receipts=true"
+    with connect(ws_host + path) as ws:
+        ws.send(json.dumps(message))
+        user_event_id = None
+        while True:
+            frame = json.loads(ws.recv(timeout=5))
+            assert frame.get("type") not in {
+                "input_receipts",
+                "input_accepted",
+                "error",
+            }
+            event = frame.get("event", frame)
+            assert event.get("kind") != "ServerErrorEvent"
+            if event.get("kind") != "MessageEvent":
+                continue
+            if event["source"] == "user":
+                user_event_id = event["id"]
+            elif event["source"] == "agent":
+                break
+
+    assert user_event_id is not None
+    assert user_event_id != message.get("request_id")
+    assert len(patched_llm) == 1
+
+
+@pytest.mark.parametrize("socket_kind", ["events", "session"])
 def test_delete_closes_open_conversation_sockets(server_env, socket_kind):
     """Deleting a conversation closes the sockets attached to it (#5635)."""
     ws_host = server_env["host"].replace("http://", "ws://")

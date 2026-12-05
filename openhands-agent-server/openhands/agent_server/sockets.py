@@ -17,7 +17,7 @@ import json
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import (
@@ -27,6 +27,7 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
+from pydantic import BaseModel
 from starlette.websockets import WebSocketState
 
 from openhands.agent_server.bash_service import BashEventService
@@ -38,6 +39,7 @@ from openhands.agent_server.dependencies import (
     get_server_bash_event_service,
 )
 from openhands.agent_server.event_router import normalize_datetime_to_server_timezone
+from openhands.agent_server.event_service import EventService
 from openhands.agent_server.exceptions import CredentialBindingActivationRequired
 from openhands.agent_server.models import (
     BashError,
@@ -47,6 +49,10 @@ from openhands.agent_server.models import (
     ServerErrorEvent,
 )
 from openhands.agent_server.pub_sub import MaxSubscribersError, Subscriber
+from openhands.agent_server.session_protocol import (
+    InputAcceptedFrame,
+    InputReceiptsFrame,
+)
 from openhands.sdk import Event, Message
 from openhands.sdk.event import StreamingDeltaEvent
 from openhands.sdk.event.conversation_state import (
@@ -59,6 +65,33 @@ from openhands.sdk.utils.paging import page_iterator
 conversation_sockets_router = APIRouter(prefix="/sockets", tags=["WebSockets"])
 bash_sockets_router = APIRouter(prefix="/sockets", tags=["WebSockets"])
 logger = logging.getLogger(__name__)
+
+
+class _SocketInput(BaseModel):
+    run: bool = True
+    request_id: UUID | None = None
+
+
+async def deliver_socket_input(
+    event_service: EventService, data: Any
+) -> InputAcceptedFrame | None:
+    message = Message.model_validate(data)
+    if (
+        not isinstance(event_service, EventService)
+        or event_service.trajectory_ingress_enabled is not True
+    ):
+        await event_service.send_message(message, True)
+        return None
+    options = _SocketInput.model_validate(data)
+    event_id = await event_service.send_message(
+        message,
+        options.run,
+        ingress_channel="websocket",
+        request_id=options.request_id.hex if options.request_id else None,
+    )
+    if options.request_id is not None and event_id is not None:
+        return InputAcceptedFrame(request_id=str(options.request_id), event_id=event_id)
+    return None
 
 
 def _resolve_websocket_session_api_key(
@@ -218,6 +251,7 @@ async def events_socket(
     ] = False,
     config: Config = Depends(get_config),
     conv_service: ConversationService = Depends(get_conversation_service),
+    input_receipts: Annotated[bool, Query()] = False,
 ):
     """WebSocket endpoint for conversation events.
 
@@ -237,6 +271,7 @@ async def events_socket(
         resend_all: DEPRECATED. Use resend_mode='all' instead. Kept for
             backward compatibility - if True and resend_mode is None, behaves
             as resend_mode='all'.
+        input_receipts: Request the trajectory input receipt capability frame.
     """
     if not await _accept_authenticated_websocket(websocket, session_api_key, config):
         return
@@ -254,6 +289,9 @@ async def events_socket(
         logger.warning(f"Converation not found: {conversation_id}")
         await websocket.close(code=4004, reason="Conversation not found")
         return
+
+    if input_receipts and event_service.trajectory_ingress_enabled:
+        await websocket.send_json(InputReceiptsFrame().model_dump(mode="json"))
 
     subscriber = _WebSocketSubscriber(
         websocket, buffering=resend_mode is not None or resend_all
@@ -318,8 +356,9 @@ async def events_socket(
                     )
                     continue
                 logger.info(f"Received message: {conversation_id}")
-                message = Message.model_validate(data)
-                await event_service.send_message(message, True)
+                accepted = await deliver_socket_input(event_service, data)
+                if accepted is not None:
+                    await websocket.send_json(accepted.model_dump(mode="json"))
             except WebSocketDisconnect:
                 logger.info("Event websocket disconnected")
                 return

@@ -4,7 +4,8 @@ Agent Server and local SDK conversations support opt-in shadow capture for the
 standard LiteLLM Chat Completions and Responses adapters. The journal records
 requests at the LiteLLM boundary, before LiteLLM's provider-specific
 transformation. It keeps ordered model inputs and tool definitions, including
-duplicate entries. Transport credentials and headers are excluded. Model and
+duplicate entries. Transport credentials, headers, and proxy tracing metadata
+are excluded. Model and
 tool content can contain private data. Keep the spool, witness, archive, and
 decoded journal private.
 
@@ -22,28 +23,165 @@ The capture writer reuses SQLite connections and commits journal and witness
 batches with `synchronous=FULL`. It groups up to 32 records per transaction and
 starts a partial batch after 50 ms. The queue applies backpressure at 128 records
 or 16 MiB and can accept one oversized record at a time. Admission, run
-boundaries, standalone operation boundaries, and tool results flush the pending
-prefix. Waits end after two seconds without progress. Queue capacity has a
-five-second ceiling, and ordinary flush allows up to 34 seconds with progress.
-Conversation teardown shares one ten-second deadline across trajectory waits,
-including run cancellation and the final close. This leaves 20 seconds of the
-default runtime grace period for other cleanup. SQLite lock contention gets up
+boundaries, standalone operation boundaries, tool results, checkpoints, and
+shutdown flush the pending prefix. Waits end after two seconds without write
+progress. Queue capacity has a five-second ceiling, and ordinary flush allows
+up to 34 seconds with progress. Conversation teardown shares one ten-second
+deadline across trajectory waits, including the early snapshot and final fence.
+An incomplete checkpoint keeps the previous ZIP. SQLite lock contention gets up
 to 1.5 seconds per busy wait. A SQLite write error disables its store and lets
-the other store continue. A writer timeout disables both stores and drops
-queued records. The writer attempts to record a capture gap after its in-flight
-batch finishes. Replay reads committed records. A hard process kill can lose
-pending records and the gap, leaving the last run or standalone operation
-unfinished.
+the other store continue. A writer timeout disables both stores and upload for
+the current writer and drops queued records. The sender preserves the preceding
+checkpoint and holds the spool locks while the in-flight batch finishes and the
+writer attempts to record a capture gap. It then releases the conversation
+lease if it still owns the generation. Upload and replay read committed
+records. A hard process kill can lose pending records and the gap, leaving the
+last run or standalone operation unfinished.
 
-Use local POSIX storage that survives sandbox loss. The platform owns the
-spool and its SQLite WAL files through teardown. Protect both volumes from
-tool processes. Keep each database and its WAL together and use a platform
-worker with access on the same host while capture is active. Drain it as part
-of teardown or recover it after hard termination. Cloud Storage FUSE and
-network filesystems lack the required SQLite WAL guarantees. A sandbox whose
-only disk is deleted at teardown needs a platform handoff before enrollment.
+Use local POSIX storage for the active SQLite databases. Protect the spools
+from tool processes and keep each database and its WAL together. Cloud Storage
+FUSE and network filesystems lack the required SQLite WAL guarantees. For
+local sealing, retain both spools across sandbox loss or hand them off before
+teardown.
 
-## Seal and compare
+## Cloud shadow upload
+
+Set `OPENHANDS_TRAJECTORY_CLOUD_URL` to the configured Cloud webhook base URL.
+Agent Server uses that webhook's session authentication. Cloud independently
+enables the conversation IDs with `OPENHANDS_TRAJECTORY_CLOUD_IDS`. The receiver
+uses Enterprise's configured GCS or S3-compatible event store. Set both spool
+paths to private POSIX directories on the sandbox's local disk, such as
+directories under `/tmp`. SQLite WAL needs a local filesystem.
+Enroll the conversation on both sides. A marked Cloud 404 settles receipts
+locally and stops Cloud uploads for that service lifetime. A marked Agent
+Server 412 identifies a forwarded request whose sandbox lacks enrollment.
+Both use `X-OpenHands-Trajectory-Error: capture-disabled`. An unmarked Cloud 404
+leaves delivery pending and retries after 15–30 seconds or the longer
+`Retry-After` delay.
+
+Agent Server wakes the publisher when a journal or witness write commits.
+An accepted message checkpoints the spools into the persistent conversation
+directory, including when execution is deferred. Shutdown checkpoints before
+waiting for subscribers, then fences capture writers and records the final
+journal and witness sequences in `watermarks.json` inside the checkpoint.
+Resume retains the checkpoint and restores its capture identity. Fusey
+runtimes must finish flushing the workspace before another pod mounts it.
+
+Cloud records authenticated launch and input receipts independently of the
+sandbox. A receipt can bind the journal's ingress reference to the original
+message role and content digest. An authenticated request identifies its
+channel, and authorship stays unknown when the entry point cannot establish it.
+Agent Server writes direct input receipts and run admissions to an outbox on
+the persistent conversation volume before acknowledging an input or starting a
+run. The outbox retains independent ingress digests, event IDs, dispatch
+dispositions, and Cloud delivery status separately from the journal databases
+and their checkpoint. Forwarded launches retain their Cloud-owned receipts.
+The SDK also checkpoints the captured input before acknowledging it. Enrolled
+ingress fails with an availability error when this local storage cannot persist
+the required evidence. A successful `run: true` submission acknowledges
+native dispatch. The run can still be active when the server responds. An
+interrupted submission can recover its dispatch acknowledgment from a
+completed receipt, an identified live attempt, or a retained run outcome
+bound to the saved message. A same-key retry can dispatch the saved input when
+durable evidence shows admission had yet to begin. An ambiguous run leaves the
+message accepted and returns HTTP 409 with `trajectory_run_unresolved`. Review
+the conversation before explicitly resuming it with `POST /run`. Agent Server
+records completion after the resumed run reaches a durable outcome for that
+exact input.
+
+If an open capture stream fails, the server records a
+durable capture gap before accepting more input or admitting runs. Native
+conversation writes and the admission outbox can still succeed, and the gap
+prevents an incomplete capture from receiving a final watermark.
+
+The receipt publisher replays pending operations in order without delaying
+input or execution. Temporary receiver failures, including authentication
+outages, leave the records pending. An unmarked 404 retries with jittered
+backoff even while the conversation is idle. The delay grows to 60–120
+seconds per stream, or longer if requested by `Retry-After`.
+An explicit `capture-disabled` 404 settles receipts locally.
+Conflicting receiver responses leave retained conflict records and require
+investigation before authorizing an archive. Retain the persistent
+conversation volume and its outbox across
+replacement. Use the outbox inventory when verifying whether every admission
+reached Cloud. Missing checkpoint, outbox, or independent Cloud evidence can
+leave a capture incomplete after storage loss.
+
+Pending delivery can protect an idle runtime or conversation from eviction for
+up to five minutes. Startup and live conversation access resume delivery from
+the retained spools, checkpoint and outbox. Idle eviction queues interrupted
+delivery for background recovery after 30 seconds. Fetching the catalog
+record can start that recovery earlier. Acknowledged run admissions and completed
+input receipts are consolidated in fixed-size packs. Keep the packs when
+moving a volume. Prior senders read the original request and acceptance from
+individual files to deduplicate a retry and reject a changed body. They also
+read the loose input-run disposition to prevent a completed input from running
+again. Compacting these files requires deploying compatible readers and retaining
+a compatible rollback image first. Keep those files along with conflicts,
+pending receipts and the latest loose sequence.
+For an enrolled sender volume, keep a rollback
+image that reads and enforces the local `gap` and `stop` phases. Sender commit
+`6bbbfae6db0a7bf35d5eb5558de44d13a4c93314` is a compatible rollback target and
+writes both phases itself. Earlier sender readers reject volumes containing
+these phases. Retain the local markers to preserve the delivery hold and the
+decision to stop dispatch. For native logs from unenrolled conversations, use
+the native-event reader described below.
+
+Agent Server rollback can read checkpoints containing `input_dispatch` journal
+and witness records. Keep the updated comparison and delivery tools for those
+archives. Earlier comparators report `unknown_record:input_dispatch` and
+withhold delivery authorization.
+
+Cloud verifies referenced payloads before advancing the archive head. Large
+records upload in bounded fragments. The receiver verifies fragment generations
+and the assembled record digest before committing the record. The S3 backend
+must enforce conditional object writes for both creation and head updates.
+Storage outages
+and Cloud backpressure return HTTP 503 with `Retry-After`. Agent Server retries
+temporary failures with jittered exponential backoff and continues draining
+after a run finishes while the conversation service is alive. Journal and
+witness uploads also retry authentication failures using the configured session
+key. A resumed sandbox uses its newly provisioned session key and starts upload
+from retained spools or a checkpoint, even when the conversation stays idle.
+A lost reply
+can be recovered by replaying the range. The receiver verifies overlapping
+bytes and appends the remaining records. A hard kill can still lose
+unacknowledged records after the last checkpoint. The archive retains its
+verified prefix. A restored spool behind the Cloud watermark requires recovery
+of the missing local prefix before uploads can continue under that capture ID.
+A fresh spool has a new capture ID and its own archive head.
+
+## Verify Cloud shadow data
+
+For a capture ID, use the stored `journal` and `witness` prefixes as the two
+stores. Their respective archive heads contain the seal references. Collect
+run IDs from the sibling `admissions` prefix into a JSON array.
+Cloud places these prefixes under
+`users/<owner>/trajectory-pilot/<conversation_hex>/<capture_hex>/` in its
+configured session bucket.
+Use the independent Cloud or runtime inventory as the denominator, including
+launches without a journal or admission receipt. Use accepted input digests
+from the adjacent conversation-level `ingress` prefix as `expected_inputs`
+in `admission.json`. Set `expected_through` from the fenced journal checkpoint
+and retain the full ingress phase inventory, including unresolved requests.
+A missing final watermark blocks delivery.
+
+```bash
+python -m openhands.agent_server.persistence.trajectory witness-archive \
+  "$WITNESS_STORE" witness-seal.json --admitted-runs admitted-run-ids.json \
+  --origin interactive --expected-inputs expected-inputs.json \
+  --provider-final-hop-requests final-hop-requests.json \
+  --expected-through "$FINAL_WATERMARK" > admission.json
+python -m openhands.agent_server.persistence.trajectory compare \
+  "$JOURNAL_STORE" journal-seal.json admission.json \
+  --ingress-receipts ingress-receipts.json --legacy verified-legacy.json > comparison.json
+```
+
+Compare each store with the independent evidence. Include a sandbox kill and
+replacement, a lost reply after GCS accepts the data, and a GCS write failure in
+the production canary.
+
+## Seal and compare a retained local spool
 
 Run the worker with platform credentials. Configure the bucket for private access,
 version retention, and an IAM identity that can create and read objects. The
@@ -101,10 +239,16 @@ For an independently routed capture, see the
 Use `read STORE seal.json` to read verified JSONL for the dataset exporter.
 The first line contains the seal and its reference. A consumer must require
 the full sequence through that watermark and a successful process exit. The
-trusted comparison report provides a `delivery_authorization` only after a
-positive eligibility decision. Its checksums bind the exact admission and
-ingress files and the canonical decoded preamble and records. Deliver only
-when the exporter verifies these bindings against the same inputs.
+trusted comparison report provides a `delivery_authorization` after a positive
+eligibility decision. Its checksums bind the exact admission and ingress files
+and the decoded preamble and records. Give dataset-utils those same files in a
+fresh archived output attempt.
+
+```bash
+python -m replay.journal_atif decoded.jsonl --comparison comparison.json \
+  --admission admission.json --ingress-receipts ingress-receipts.json --output "$OUTPUT"
+```
+
 After losing a pinned generation, recover from the retained spool
 or another copy with matching bytes. A replacement object generation gets
 a new seal reference. Seals also record a checksum of the uncompressed
@@ -209,7 +353,8 @@ only represented delivery with a bound final-hop recording. Upgrade exporters
 before using the new comparisons.
 
 When available, pass the trusted, independently observed final-hop recording
-with `--provider-final-hop-requests final-hop-requests.json` to `witness`.
+with `--provider-final-hop-requests final-hop-requests.json` to `witness` or
+`witness-archive`.
 Include every provider-facing dispatch in the observer's order, including
 retries, fallbacks and child and auxiliary calls. The witness CLI computes
 the request fingerprints from that file and binds the SHA-256 of its exact bytes.

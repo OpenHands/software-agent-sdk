@@ -26,6 +26,7 @@ from openhands.agent_server.persistence.trajectory_validation import (
     CandidateSource,
     compare_verified_archive,
     read_witness,
+    read_witness_records,
     select,
     verify_candidate,
 )
@@ -49,30 +50,36 @@ def main() -> None:
     witness = commands.add_parser("witness")
     witness.add_argument("spool", type=Path)
     witness.add_argument("conversation")
-    witness.add_argument(
-        "--origin",
-        choices=["interactive", "automation", "evaluation", "unknown"],
-        default="unknown",
-    )
-    witness.add_argument("--admitted-runs", type=Path)
-    witness.add_argument("--expected-inputs", type=Path)
-    provider = witness.add_mutually_exclusive_group()
-    provider.add_argument(
-        "--expected-provider-requests",
-        type=Path,
-        help="Gateway ingress inventory from provider-census (boundary unverified)",
-    )
-    provider.add_argument(
-        "--provider-census-recording",
-        type=Path,
-        help="Closed gateway recorder .jsonl (boundary unverified)",
-    )
-    provider.add_argument(
-        "--provider-final-hop-requests",
-        type=Path,
-        help="Independent request recording at the provider-facing boundary",
-    )
-    witness.add_argument("--expected-through", type=int)
+    archived_witness = commands.add_parser("witness-archive")
+    archived_witness.add_argument("store")
+    archived_witness.add_argument("seal", type=Path)
+    for command in (witness, archived_witness):
+        command.add_argument(
+            "--origin",
+            choices=["interactive", "automation", "evaluation", "unknown"],
+            default="unknown",
+        )
+        command.add_argument(
+            "--admitted-runs", type=Path, required=command is archived_witness
+        )
+        command.add_argument("--expected-inputs", type=Path)
+        provider = command.add_mutually_exclusive_group()
+        provider.add_argument(
+            "--expected-provider-requests",
+            type=Path,
+            help="Gateway ingress inventory from provider-census (boundary unverified)",
+        )
+        provider.add_argument(
+            "--provider-census-recording",
+            type=Path,
+            help="Closed gateway recorder .jsonl (boundary unverified)",
+        )
+        provider.add_argument(
+            "--provider-final-hop-requests",
+            type=Path,
+            help="Independent request recording at the provider-facing boundary",
+        )
+        command.add_argument("--expected-through", type=int)
     census = commands.add_parser(
         "provider-census", help="Export fingerprints from a closed external recorder"
     )
@@ -141,17 +148,28 @@ def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
         )
         return
 
-    if args.command == "witness":
-        if not (args.spool / f"{args.conversation}.sqlite3").is_file():
-            parser.error("Expected an existing witness spool")
+    if args.command in ("witness", "witness-archive"):
         admitted = (
             TypeAdapter(set[str]).validate_json(args.admitted_runs.read_bytes())
             if args.admitted_runs
             else None
         )
-        admission = read_witness(
-            Journal(args.spool, args.conversation), args.origin, admitted
-        )
+        if args.command == "witness":
+            if not (args.spool / f"{args.conversation}.sqlite3").is_file():
+                parser.error("Expected an existing witness spool")
+            admission = read_witness(
+                Journal(args.spool, args.conversation), args.origin, admitted
+            )
+        else:
+            store = _store(args.store)
+            ref = ObjectRef.model_validate_json(args.seal.read_bytes())
+            snapshot = read_seal(store, ref)
+            admission = read_witness_records(
+                snapshot.conversation_id,
+                (item.record for item in read_segments(store, snapshot)),
+                args.origin,
+                admitted,
+            )
         if args.expected_through is not None and args.expected_through < 0:
             parser.error("Expected a nonnegative watermark")
         inputs = (

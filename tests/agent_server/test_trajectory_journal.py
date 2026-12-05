@@ -1,5 +1,6 @@
 import asyncio
 import gzip
+import json
 import os
 import signal
 import sqlite3
@@ -10,13 +11,22 @@ from contextlib import closing
 from pathlib import Path
 from select import select as wait_for_readable
 from uuid import uuid4
+from zipfile import ZipFile
 
+import httpx
 import pytest
+from filelock import Timeout
 from litellm import ModelResponse
 from litellm.exceptions import RateLimitError
 from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices, Usage
 from pydantic import SecretStr
 
+from openhands.agent_server.conversation_lease import (
+    ConversationLease,
+    ConversationLeaseHeldError,
+)
+from openhands.agent_server.conversation_service import ConversationService
+from openhands.agent_server.persistence import trajectory_webhook
 from openhands.agent_server.persistence.trajectory_archive import (
     ArchiveGap,
     DirectoryStore,
@@ -39,6 +49,7 @@ from openhands.agent_server.persistence.trajectory_validation import (
 )
 from openhands.sdk import Agent, LocalConversation
 from openhands.sdk.agent.parallel_executor import ParallelToolExecutor
+from openhands.sdk.conversation.request import StartConversationRequest
 from openhands.sdk.conversation.resource_lock_manager import ResourceLockManager
 from openhands.sdk.event import (
     ActionEvent,
@@ -55,13 +66,20 @@ from openhands.sdk.llm import LLM, Message, MessageToolCall, TextContent
 from openhands.sdk.observability import trajectory_writer
 from openhands.sdk.observability.trajectory_capture import (
     ShadowCapture,
+    ShadowCheckpointError,
     capture_operation,
     capture_run,
     use_admission,
     use_ingress,
 )
-from openhands.sdk.observability.trajectory_journal import Journal, encode
+from openhands.sdk.observability.trajectory_journal import (
+    Journal,
+    JournalEntry,
+    boundary_evidence,
+    encode,
+)
 from openhands.sdk.tool.builtins.think import ThinkObservation, ThinkTool
+from openhands.sdk.workspace import LocalWorkspace
 
 
 def _records(journal: Journal, root: Path):
@@ -124,7 +142,7 @@ def test_conversation_shadow_preserves_legacy_and_model_input(
             assert conversation._trajectory is not None
             assert not conversation._trajectory.enabled
 
-    assert sorted(path.stem for path in root.iterdir()) == [str(ids[1])]
+    assert sorted(path.stem for path in root.glob("*.sqlite3")) == [str(ids[1])]
     records = _records(Journal(root, str(ids[1])), tmp_path / "archive")
     (request,) = (item for item in records if item.record.kind == "attempt_start")
     assert request.model_input()["messages"] == wire[-1]["messages"]
@@ -253,7 +271,407 @@ def test_chat_usage_does_not_promote_unsupported_adapter_values(
     assert usage["cost_usd"] is usage["cost_source"] is None
 
 
-def test_retry_preserves_attempts_and_repeated_input(tmp_path, monkeypatch):
+_CHECKPOINT_CONVERSATION_ID = "12345678-9abc-4def-8123-456789abcdef"
+_CHECKPOINT_FILE = f".trajectory-{_CHECKPOINT_CONVERSATION_ID}.zip"
+
+
+def _checkpoint_capture(root, persistent, monkeypatch):
+    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_IDS", _CHECKPOINT_CONVERSATION_ID)
+    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_SPOOL", str(root / "shadow"))
+    monkeypatch.setenv("OPENHANDS_TRAJECTORY_WITNESS_SPOOL", str(root / "witness"))
+    capture = ShadowCapture.from_environment(
+        _CHECKPOINT_CONVERSATION_ID, str(persistent)
+    )
+    assert capture is not None
+    return capture
+
+
+@pytest.mark.parametrize("detached", [False, True])
+def test_capture_replays_only_committed_immutable_records(
+    tmp_path, monkeypatch, detached
+):
+    journal = Journal(tmp_path / "shadow", "conversation")
+    witness = Journal(tmp_path / "witness", "conversation")
+    capture = ShadowCapture(journal, witness)
+    writing = threading.Event()
+    release = threading.Event()
+    original = journal._insert_batch
+
+    def pause_shadow(db, entries):
+        assert db.execute("PRAGMA synchronous").fetchone()[0] == 2
+        result = original(db, entries)
+        if any(entry.kind == "stream_fragment" for entry in entries):
+            writing.set()
+            assert release.wait(5)
+        return result
+
+    monkeypatch.setattr(journal, "_insert_batch", pause_shadow)
+    if detached:
+        scope = capture_operation("test", "detached stream", capture=capture)
+        start, end = "operation_start", "operation_end"
+    else:
+        scope = capture_run(capture, lambda: None, lambda: "finished")
+        start, end = "run_start", "run_end"
+    try:
+        with scope:
+            chunk = {"delta": ["first"]}
+            capture.append(
+                "stream_fragment", {"attempt_id": "id", "index": 0}, payloads=(chunk,)
+            )
+            chunk["delta"].append("mutated")
+            try:
+                assert writing.wait(5)
+                with journal.read() as (head, rows):
+                    assert head == 1
+                    assert [record.kind for record, _ in rows] == [start]
+                with witness.read() as (head, rows):
+                    assert head == 3
+                    assert list(rows)[-1][0].data["key"] == "stream_fragment:id:0"
+            finally:
+                release.set()
+        with journal.read() as (head, rows):
+            records = list(rows)
+            assert head == 3
+            assert [record.kind for record, _ in records] == [
+                start,
+                "stream_fragment",
+                end,
+            ]
+            assert list(records[1][1].values()) == [{"delta": ["first"]}]
+    finally:
+        capture.close()
+
+
+def test_writer_rejects_replaced_spool_with_connection_open(tmp_path):
+    journal = Journal(tmp_path / "spool", "conversation")
+    replacement = Journal(tmp_path / "replacement", "conversation")
+    replacement.append("replacement", {})
+    with journal.batch_writer() as write:
+        assert write([JournalEntry.prepare("original", {})]) == [1]
+        with pytest.raises(Timeout), Journal.writer_lock(journal.path):
+            pytest.fail("A replacement acquired the active writer's lock")
+        replacement.path.replace(journal.path)
+        with pytest.raises(ValueError, match="file was replaced"):
+            write([JournalEntry.prepare("unexpected", {})])
+        with pytest.raises(ValueError, match="file was replaced"), journal.read():
+            pytest.fail("A reader opened a replacement under the old identity")
+
+
+def test_checkpoint_flushes_queued_capture_records(tmp_path, monkeypatch):
+    directory = tmp_path / "persistence"
+    directory.mkdir()
+    capture = _checkpoint_capture(tmp_path / "capture", directory, monkeypatch)
+    try:
+        with capture_run(capture, lambda: None, lambda: "finished"):
+            capture.append("capture_gap", {"gap_id": "pending"})
+            capture.checkpoint(None, require_durable=True)
+            with ZipFile(directory / _CHECKPOINT_FILE) as archive:
+                manifest = json.loads(archive.read("watermarks.json"))
+            assert manifest["shadow"] == 2
+            assert manifest["witness"] == 3
+            assert not manifest["final"]
+    finally:
+        capture.close()
+
+
+def test_failed_batch_never_advances_checkpoint(tmp_path, monkeypatch):
+    directory = tmp_path / "persistence"
+    directory.mkdir()
+    capture = _checkpoint_capture(tmp_path / "capture", directory, monkeypatch)
+    journal, witness = capture.journal, capture.witness
+    assert journal is not None and witness is not None
+    insert = journal._insert_batch
+
+    def fail_before_commit(db, entries):
+        sequences = insert(db, entries)
+        if any(entry.kind == "stream_fragment" for entry in entries):
+            raise OSError("synthetic commit failure")
+        return sequences
+
+    monkeypatch.setattr(journal, "_insert_batch", fail_before_commit)
+    try:
+        with capture_run(capture, lambda: None, lambda: "finished"):
+            capture.append(
+                "stream_fragment", {"attempt_id": "id", "index": 0}, payloads=("token",)
+            )
+            with pytest.raises(ShadowCheckpointError, match="failed stream"):
+                capture.checkpoint(None, require_durable=True)
+            assert not (directory / _CHECKPOINT_FILE).exists()
+            with journal.read() as (head, rows):
+                assert head == 1
+                assert [record.kind for record, _ in rows] == ["run_start"]
+            with witness.read() as (head, _):
+                assert head == 3
+    finally:
+        capture.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked", ["batch", "checkpoint"])
+async def test_stalled_writer_defers_sender_lease_release(
+    tmp_path, monkeypatch, blocked
+):
+    conversation_id = uuid4()
+    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_IDS", str(conversation_id))
+    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_SPOOL", str(tmp_path / "shadow"))
+    monkeypatch.setenv("OPENHANDS_TRAJECTORY_WITNESS_SPOOL", str(tmp_path / "witness"))
+    service = ConversationService(conversations_dir=tmp_path / "conversations")
+    publish_started, publish_stopped = asyncio.Event(), asyncio.Event()
+
+    async def publish(*args):
+        publish_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            publish_stopped.set()
+
+    monkeypatch.setattr(trajectory_webhook, "publish", publish)
+    async with service:
+        await service.start_conversation(
+            StartConversationRequest(
+                conversation_id=conversation_id,
+                agent=Agent(llm=LLM(model="gpt-4o")),
+                workspace=LocalWorkspace(working_dir=str(tmp_path)),
+                autotitle=False,
+            )
+        )
+        owner = await service.get_event_service(conversation_id)
+        assert owner is not None
+        capture = owner.get_conversation()._trajectory
+        assert capture is not None
+        journal, witness = capture.journal, capture.witness
+        assert journal is not None and witness is not None
+        checkpoint = owner.conversation_dir / f".trajectory-{conversation_id}.zip"
+        await asyncio.to_thread(
+            capture.checkpoint, owner._write_guard, require_durable=True
+        )
+        baseline = checkpoint.read_bytes()
+        contender = ConversationLease(
+            conversation_dir=owner.conversation_dir,
+            owner_instance_id="replacement",
+        )
+        same_instance = ConversationLease(
+            conversation_dir=owner.conversation_dir,
+            owner_instance_id=owner.owner_instance_id,
+        )
+        with pytest.raises(ConversationLeaseHeldError):
+            await asyncio.to_thread(contender.claim)
+
+        writing, release = threading.Event(), threading.Event()
+        deadlines = []
+        save_checkpoint = capture.checkpoint
+
+        def checkpoint_with_deadline(*args, **kwargs):
+            if owner._closing:
+                deadlines.append(capture._writer.shutdown_deadline)
+            save_checkpoint(*args, **kwargs)
+
+        monkeypatch.setattr(trajectory_writer, "_CLOSE_WAIT_SECONDS", 0.15)
+        monkeypatch.setattr(capture, "checkpoint", checkpoint_with_deadline)
+        owner.trajectory_webhook = ("http://unused", {})
+        owner._start_trajectory_upload(capture)
+        await asyncio.wait_for(publish_started.wait(), 2)
+        if blocked == "batch":
+            insert = journal._insert_batch
+
+            def stall_before_commit(db, entries):
+                result = insert(db, entries)
+                writing.set()
+                assert release.wait(5)
+                return result
+
+            monkeypatch.setattr(journal, "_insert_batch", stall_before_commit)
+            write = asyncio.to_thread(capture.append, "fork", {"marker": "stalled"})
+        else:
+            backup = journal.backup
+
+            def stall_before_backup(destination):
+                writing.set()
+                assert release.wait(5)
+                return backup(destination)
+
+            monkeypatch.setattr(journal, "backup", stall_before_backup)
+            write = asyncio.to_thread(capture.checkpoint, owner._write_guard)
+        pending_write = asyncio.create_task(write)
+        closing = None
+        try:
+            assert await asyncio.to_thread(writing.wait, 2)
+            closing = asyncio.create_task(owner.close())
+            await asyncio.wait_for(asyncio.shield(closing), 2)
+            assert len(deadlines) == 2
+            assert deadlines[0] == deadlines[1] < float("inf")
+            assert publish_stopped.is_set()
+            assert checkpoint.read_bytes() == baseline
+            assert not capture.checkpoint_available
+            for candidate in (same_instance, contender):
+                with pytest.raises(ConversationLeaseHeldError):
+                    await asyncio.to_thread(candidate.claim)
+            for spool in (journal, witness):
+                with pytest.raises(Timeout), Journal.writer_lock(spool.path):
+                    pytest.fail("A replacement acquired an active spool")
+        finally:
+            release.set()
+            await pending_write
+            if closing is not None:
+                await closing
+
+        async with asyncio.timeout(2):
+            while True:
+                try:
+                    claim = await asyncio.to_thread(contender.claim)
+                    break
+                except ConversationLeaseHeldError:
+                    await asyncio.sleep(0.01)
+        try:
+            for spool in (journal, witness):
+                with Journal.writer_lock(spool.path):
+                    pass
+            assert checkpoint.read_bytes() == baseline
+            with journal.read() as (_, rows):
+                (gap,) = (record for record, _ in rows if record.kind == "capture_gap")
+            assert gap.data["kind"] == "checkpoint"
+            assert gap.data["error_type"] == "TimeoutError"
+            evidence = boundary_evidence(gap.kind, gap.run_id, gap.data, ())
+            assert evidence is not None
+            key, checksum = evidence
+            receipt = witness.get_record(key)
+            assert receipt is not None
+            assert receipt.data == {"key": key, "sha256": checksum}
+        finally:
+            await asyncio.to_thread(contender.release, claim.generation)
+
+
+def test_checkpoint_advances_stale_spools_and_fences_overlapping_writers(
+    tmp_path, monkeypatch
+):
+    persistent = tmp_path / "persistent"
+    persistent.mkdir()
+    active = _checkpoint_capture(tmp_path / "active", persistent, monkeypatch)
+    assert active.journal is not None
+    active.append("capture_gap", {"gap_id": "first"})
+    active.checkpoint(None, require_durable=True)
+    standby = _checkpoint_capture(tmp_path / "standby", persistent, monkeypatch)
+    standby.close()
+    active.append("capture_gap", {"gap_id": "second"})
+    active.checkpoint(None, fence=True, require_durable=True)
+
+    overlapping = _checkpoint_capture(tmp_path / "active", persistent, monkeypatch)
+    assert not overlapping.enabled
+    overlapping.append("capture_gap", {"gap_id": "overlap"})
+    competing_journal = Journal(
+        tmp_path / "active" / "shadow", _CHECKPOINT_CONVERSATION_ID
+    )
+    with pytest.raises(Timeout):
+        competing_journal.append("capture_gap", {"gap_id": "raw overlap"})
+    with pytest.raises(RuntimeError, match="fenced"):
+        active.journal.append("capture_gap", {"gap_id": "late"})
+
+    with ZipFile(persistent / _CHECKPOINT_FILE) as archive:
+        manifest = json.loads(archive.read("watermarks.json"))
+    assert manifest["final"]
+    assert (manifest["shadow"], manifest["witness"]) == (2, 3)
+    for location in ("standby", "fresh"):
+        replacement = _checkpoint_capture(tmp_path / location, persistent, monkeypatch)
+        assert replacement.capture_id == active.capture_id
+        assert replacement.journal is not None and replacement.witness is not None
+        with replacement.journal.read() as (head, rows):
+            assert head == 2
+            assert [record.data["gap_id"] for record, _ in rows] == ["first", "second"]
+        with replacement.witness.read() as (head, rows):
+            assert head == 3
+            assert [record.kind for record, _ in rows] == [
+                "capture_contract",
+                "receipt",
+                "receipt",
+            ]
+        replacement.close()
+
+    active.close()
+    with pytest.raises(RuntimeError, match="fenced"):
+        competing_journal.append("capture_gap", {"gap_id": "after close"})
+    resumed = _checkpoint_capture(tmp_path / "active", persistent, monkeypatch)
+    resumed.append("capture_gap", {"gap_id": "resumed"})
+    resumed.checkpoint(None, fence=True, require_durable=True)
+    resumed.close()
+    with ZipFile(persistent / _CHECKPOINT_FILE) as archive:
+        manifest = json.loads(archive.read("watermarks.json"))
+    assert manifest["capture_id"] == active.capture_id
+    assert (manifest["shadow"], manifest["witness"]) == (3, 4)
+
+
+@pytest.mark.parametrize("conflict", ["identity", "shadow", "witness", None])
+def test_checkpoint_rejects_spool_divergence_and_keeps_compatible_tail(
+    tmp_path, monkeypatch, conflict
+):
+    persistent = tmp_path / "persistent"
+    persistent.mkdir()
+    active = _checkpoint_capture(tmp_path / "active", persistent, monkeypatch)
+    active.append("capture_gap", {"gap_id": "first"})
+    active.checkpoint(None, require_durable=True)
+    other_persistent = tmp_path / "unused" if conflict == "identity" else persistent
+    standby = _checkpoint_capture(tmp_path / "standby", other_persistent, monkeypatch)
+    assert standby.journal is not None and standby.witness is not None
+    if conflict == "witness":
+        standby.witness.append("receipt", {"key": "different"})
+    else:
+        standby.append("capture_gap", {"gap_id": "local"})
+    standby.close()
+    if conflict in {"shadow", "witness"}:
+        active.append("capture_gap", {"gap_id": "remote"})
+    active.checkpoint(None, fence=True, require_durable=True)
+    active.close()
+
+    restored = _checkpoint_capture(tmp_path / "standby", persistent, monkeypatch)
+    if conflict is not None:
+        assert not restored.enabled
+        with pytest.raises(ShadowCheckpointError):
+            restored.checkpoint(None, require_durable=True)
+        with standby.journal.read() as (head, _):
+            assert head == (2 if conflict == "shadow" else 1)
+    else:
+        assert restored.journal is not None and restored.witness is not None
+        with restored.journal.read() as (head, _):
+            assert head == 2
+        with restored.witness.read() as (head, _):
+            assert head == 3
+    restored.close()
+
+
+def test_durable_checkpoint_propagates_backup_failure_and_refuses_stale_replacement(
+    tmp_path, monkeypatch
+):
+    persistent = tmp_path / "persistent"
+    persistent.mkdir()
+    active = _checkpoint_capture(tmp_path / "active", persistent, monkeypatch)
+    active.append("capture_gap", {"gap_id": "first"})
+
+    def fail_backup(self, path):
+        raise OSError("synthetic backup failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Journal, "backup", fail_backup)
+        with pytest.raises(ShadowCheckpointError) as error:
+            active.checkpoint(None, require_durable=True)
+        assert isinstance(error.value.__cause__, OSError)
+        active.checkpoint(None)
+    assert not (persistent / _CHECKPOINT_FILE).exists()
+
+    active.checkpoint(None, require_durable=True)
+    standby = _checkpoint_capture(tmp_path / "standby", persistent, monkeypatch)
+    active.append("capture_gap", {"gap_id": "second"})
+    active.checkpoint(None, fence=True, require_durable=True)
+    with pytest.raises(ShadowCheckpointError, match="ownership changed"):
+        standby.checkpoint(None, fence=True, require_durable=True)
+    with ZipFile(persistent / _CHECKPOINT_FILE) as archive:
+        manifest = json.loads(archive.read("watermarks.json"))
+    assert manifest["final"]
+    assert (manifest["shadow"], manifest["witness"]) == (2, 3)
+    standby.close()
+    active.close()
+
+
+@pytest.mark.parametrize("options", [{}, {"unexpected_provider_option": True}])
+def test_retry_preserves_attempts_and_repeated_input(tmp_path, monkeypatch, options):
     journal = Journal(tmp_path / "spool", "conversation")
     attempts = []
 
@@ -278,10 +696,20 @@ def test_retry_preserves_attempts_and_repeated_input(tmp_path, monkeypatch):
         )
 
     monkeypatch.setattr("openhands.sdk.llm.llm.litellm_completion", provider)
+    monkeypatch.setattr(
+        "openhands.sdk.llm.utils.model_info.httpx.get",
+        lambda *_args, **_kwargs: httpx.Response(200, json={"data": []}),
+    )
     question = Message(role="user", content=[TextContent(text="repeated")])
+    metadata = {"trace_user_id": "private-tracing-id", "tags": ["app:openhands"]}
     llm = LLM(
-        model="gpt-4o",
+        model="openhands/gpt-4o",
         api_key=SecretStr("private-key"),
+        litellm_extra_body={
+            "metadata": metadata,
+            "thinking": {"type": "enabled"},
+            **options,
+        },
         num_retries=2,
         retry_min_wait=0,
         retry_max_wait=0,
@@ -298,87 +726,28 @@ def test_retry_preserves_attempts_and_repeated_input(tmp_path, monkeypatch):
     assert first.record.data["request_id"] == second.record.data["request_id"]
     assert first.record.data["attempt_id"] != second.record.data["attempt_id"]
     assert second.model_input()["messages"] == attempts[1]["messages"]
-    assert len(second.model_input()["messages"]) == 2
+    assert len(second.model_input()["messages"]) == 3
+    assert second.model_input()["messages"][-2] == second.model_input()["messages"][-1]
     assert first.record.data["payload_refs"] == second.record.data["payload_refs"]
-    assert first.record.data["payload_refs"][1] == first.record.data["payload_refs"][2]
+    assert (
+        first.record.data["payload_refs"][-2] == first.record.data["payload_refs"][-1]
+    )
+    assert attempts[1]["extra_body"]["metadata"] == metadata
+    assert second.model_input()["extra_body"] == {"thinking": {"type": "enabled"}}
+    assert second.record.data["unsupported_options"] == [
+        f"extra_body.{key}" for key in options
+    ]
+    assert "private-tracing-id" not in str(records)
     assert "private-header" not in str(records)
     assert "private-key" not in str(records)
     report = coverage(iter(records))
     assert list(report.attempts.values()) == ["failed", "completed"]
     assert list(report.model_responses.values()) == ["available"]
-
-
-@pytest.mark.asyncio
-async def test_detached_async_capture_batches_without_waiting_for_sqlite(
-    tmp_path, monkeypatch
-):
-    journal = Journal(tmp_path / "shadow", "conversation")
-    witness = Journal(tmp_path / "witness", "conversation")
-    loop = asyncio.get_running_loop()
-    writing = asyncio.Event()
-    release = threading.Event()
-    arrived = asyncio.Event()
-    original = journal._insert_batch
-    batches = []
-
-    def pause_shadow(db, entries):
-        assert db.execute("PRAGMA synchronous").fetchone()[0] == 2
-        sequences = original(db, entries)
-        kinds = [entry.kind for entry in entries]
-        batches.append(kinds)
-        if "attempt_start" in kinds:
-            loop.call_soon_threadsafe(writing.set)
-            assert release.wait(5)
-        return sequences
-
-    async def stream():
-        await asyncio.wait_for(writing.wait(), 5)
-        for index in range(24):
-            yield ModelResponseStream(
-                id="stream",
-                choices=[StreamingChoices(delta=Delta(content=str(index)), index=0)],
-            )
-        with journal.read() as (head, rows):
-            assert head == 1
-            assert [record.kind for record, _ in rows] == ["operation_start"]
-        release.set()
-        arrived.set()
-        await asyncio.Future()
-
-    async def provider(**_kwargs):
-        return stream()
-
-    monkeypatch.setattr(journal, "_insert_batch", pause_shadow)
-    monkeypatch.setattr("openhands.sdk.llm.llm.litellm_acompletion", provider)
-    llm = LLM(model="gpt-4o", api_key=SecretStr("test"))
-    question = Message(role="user", content=[TextContent(text="stream")])
-    with (
-        closing(ShadowCapture(journal, witness)) as capture,
-        capture_operation("test", "Capture a detached stream", capture=capture) as op,
-    ):
-        assert op is not None
-        task = asyncio.create_task(
-            llm.acompletion([question], on_token=lambda _: None, stream=True)
-        )
-        try:
-            await asyncio.wait_for(arrived.wait(), 5)
-        finally:
-            release.set()
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-
-    records = _records(journal, tmp_path / "archive")
-    assert all(item.record.run_id is None for item in records)
-    assert records[-1].record.kind == "operation_end"
-    fragments = [item for item in records if item.record.kind == "stream_fragment"]
-    assert [item.record.data["index"] for item in fragments] == list(range(24))
-    assert max(batch.count("stream_fragment") for batch in batches) > 1
-    with witness.read() as (_, rows):
-        (attempt,) = [record for record, _ in rows if record.kind == "provider_attempt"]
-    assert {attempt.data["attempt_id"]} == {
-        item.record.data["attempt_id"] for item in fragments
-    }
+    assert report.observed_gaps == (
+        [f"unsupported_options:{item.record.data['attempt_id']}" for item in starts]
+        if options
+        else []
+    )
 
 
 @pytest.mark.asyncio

@@ -12,7 +12,7 @@ import contextlib
 import logging
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Annotated, Final
+from typing import Annotated, Any, Final
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, WebSocket, WebSocketDisconnect
@@ -30,6 +30,8 @@ from openhands.agent_server.session_protocol import (
     DeltaFrame,
     DurableFrame,
     ErrorFrame,
+    InputAcceptedFrame,
+    InputReceiptsFrame,
     ItemAbortedFrame,
     ItemStartedFrame,
     SessionFrameBase,
@@ -42,8 +44,9 @@ from openhands.agent_server.sockets import (
     _is_auth_control_message,
     _is_websocket_connected,
     _safe_close_websocket,
+    deliver_socket_input,
 )
-from openhands.sdk import Event, Message
+from openhands.sdk import Event
 from openhands.sdk.agent.stream_context import (
     StreamAborted,
     StreamDelta,
@@ -392,6 +395,7 @@ async def session_socket(
     ] = None,
     config: Config = Depends(get_config),
     conv_service: ConversationService = Depends(get_conversation_service),
+    input_receipts: Annotated[bool, Query()] = False,
 ):
     """Session socket: durable events in an envelope, on one ordered channel."""
     if not await _accept_authenticated_websocket(websocket, session_api_key, config):
@@ -474,6 +478,12 @@ async def session_socket(
 
         if not writer.send(SyncFrame(from_seq=after_seq, through_seq=through_seq)):
             return
+        if (
+            input_receipts
+            and event_service.trajectory_ingress_enabled
+            and not writer.send(InputReceiptsFrame())
+        ):
+            return
 
         replayed = False
         if after_seq is not None and through_seq is not None:
@@ -522,17 +532,17 @@ def _log_orphaned_send(send: asyncio.Future) -> None:
         )
 
 
-async def _deliver(event_service, message: Message) -> None:
+async def _deliver(event_service, data: Any) -> InputAcceptedFrame | None:
     """Save and run ``message``, even if this socket's reader is cancelled.
 
     The send waits for the conversation's state lock, which a running step
     holds; the reader may be cancelled meanwhile (the socket closed), but the
     person sent this message, so it is kept and saved when the lock frees.
     """
-    send = asyncio.ensure_future(event_service.send_message(message, True))
+    send = asyncio.ensure_future(deliver_socket_input(event_service, data))
     _pending_sends.add(send)
     send.add_done_callback(_log_orphaned_send)
-    await asyncio.shield(send)
+    return await asyncio.shield(send)
 
 
 async def _inbound_loop(
@@ -587,8 +597,9 @@ async def _inbound_loop(
                 continue
 
             try:
-                message = Message.model_validate(data)
-                await _deliver(event_service, message)
+                accepted = await _deliver(event_service, data)
+                if accepted is not None and not writer.send(accepted):
+                    return
             except WebSocketDisconnect:
                 return
             except Exception as e:

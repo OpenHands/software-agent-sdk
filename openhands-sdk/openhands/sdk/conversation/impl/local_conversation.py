@@ -63,6 +63,7 @@ from openhands.sdk.event.ask_user import (
     find_pending_ask_back,
 )
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
+from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.event.error_classification import AGENT_OUTCOME
 from openhands.sdk.event.message_edit import message_text
 from openhands.sdk.event.reaction import (
@@ -118,6 +119,7 @@ from openhands.sdk.observability.trajectory_capture import (
     ShadowCapture,
     capture_operation,
     capture_run,
+    observe_run_input,
 )
 from openhands.sdk.observability.utils import extract_action_name
 from openhands.sdk.plugin import (
@@ -411,6 +413,7 @@ class LocalConversation(BaseConversation):
         # Mark cleanup as initiated as early as possible to avoid races or partially
         # initialized instances during interpreter shutdown.
         self._cleanup_initiated = False
+        self._close_lock = threading.Lock()
         self._late_mcp_lock = threading.Lock()
         self._late_mcp_ready = []
         self._cleanup_complete = False
@@ -546,7 +549,9 @@ class LocalConversation(BaseConversation):
                 self._state.ambient_plugin_mcp_servers = []
         self.agent = agent
         self._trajectory = _delegated_trajectory or ShadowCapture.from_environment(
-            str(desired_id)
+            str(desired_id),
+            self._state.persistence_dir,
+            resume=self._state._restored,
         )
 
         # Default callback: persist every event to state
@@ -2539,7 +2544,13 @@ class LocalConversation(BaseConversation):
         return new_agent
 
     @observe(name="conversation.send_message")
-    def send_message(self, message: str | Message, sender: str | None = None) -> None:
+    def send_message(
+        self,
+        message: str | Message,
+        sender: str | None = None,
+        *,
+        message_event_id: str | None = None,
+    ) -> None:
         """Send a message to the agent.
 
         Args:
@@ -2564,14 +2575,7 @@ class LocalConversation(BaseConversation):
             "Only user messages are allowed to be sent to the agent."
         )
         with self._state:
-            if self._state.execution_status in (
-                ConversationExecutionStatus.FINISHED,
-                ConversationExecutionStatus.STUCK,
-            ):
-                self._state.transition(
-                    ConversationExecutionStatus.IDLE,
-                    "new user message after the run ended",
-                )  # new message resets terminal states
+            self._reset_status_for_user_message()
 
             activated_skill_names: list[str] = []
             extended_content: list[TextContent] = []
@@ -2596,6 +2600,7 @@ class LocalConversation(BaseConversation):
                     self._state.activated_knowledge_skills.extend(activated_skill_names)
 
             user_msg_event = MessageEvent(
+                id=message_event_id or str(uuid.uuid4()),
                 source="user",
                 llm_message=message,
                 activated_skills=activated_skill_names,
@@ -2603,6 +2608,36 @@ class LocalConversation(BaseConversation):
                 sender=sender,
             )
             self._on_event(user_msg_event)
+
+    def _reset_status_for_user_message(self) -> None:
+        if self._state.execution_status in (
+            ConversationExecutionStatus.FINISHED,
+            ConversationExecutionStatus.STUCK,
+        ):
+            self._state.transition(
+                ConversationExecutionStatus.IDLE, "new user message after the run ended"
+            )
+
+    def _restore_saved_user_message(self, message: MessageEvent) -> None:
+        state = self._state
+        leaf = state._resolve_active_leaf()
+        parent = None if message.parent_id == ROOT_PARENT_ID else message.parent_id
+        if (
+            state.last_user_message_id == message.id
+            or leaf not in (parent, message.id)
+            or any(
+                not isinstance(event, ConversationStateUpdateEvent)
+                for event in state.events[state.events.get_index(message.id) + 1 :]
+            )
+        ):
+            return
+        self._reset_status_for_user_message()
+        state.leaf_event_id = message.id
+        state.head_is_empty = False
+        state.last_user_message_id = message.id
+        state.activated_knowledge_skills = list(
+            dict.fromkeys(state.activated_knowledge_skills + message.activated_skills)
+        )
 
     def react(
         self,
@@ -3326,6 +3361,7 @@ class LocalConversation(BaseConversation):
                             ),
                         }
 
+                observe_run_input(acp_step_user_message_id)
                 await self.agent.astep(
                     self,
                     on_event=self._on_event_with_state_lock,
@@ -3735,14 +3771,23 @@ class LocalConversation(BaseConversation):
 
     def close(self) -> None:
         """Close the conversation and clean up all tool executors."""
-        if self._cleanup_complete:
-            return
-        self._begin_trajectory_shutdown()
-        try:
-            self._close()
-        finally:
-            if self._trajectory is not None:
-                self._trajectory.close()
+        with self._close_lock:
+            if self._cleanup_complete:
+                return
+            self._begin_trajectory_shutdown()
+            capture = self._trajectory
+            try:
+                self._close()
+            except BaseException as error:
+                if capture is not None:
+                    capture.mark_incomplete(error)
+                raise
+            finally:
+                if capture is not None:
+                    try:
+                        capture.checkpoint(self._state._write_guard, fence=True)
+                    finally:
+                        capture.close()
 
     def _close(self) -> None:
         first_attempt = not self._cleanup_initiated
