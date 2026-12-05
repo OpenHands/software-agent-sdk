@@ -1,4 +1,9 @@
+import os
+import signal
+import subprocess
+import sys
 import threading
+from textwrap import dedent
 
 import pytest
 from opentelemetry.sdk.trace import TracerProvider
@@ -6,6 +11,65 @@ from opentelemetry.trace import ProxyTracerProvider
 
 from openhands.agent_server.api import api_lifespan, create_app
 from openhands.agent_server.config import Config
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX signal delivery")
+def test_sigterm_bounds_writer_flush_while_main_thread_waits(tmp_path):
+    script = dedent("""
+        import os
+        import signal
+        import sys
+        from pathlib import Path
+        from threading import Event, Thread, Timer
+        from time import sleep
+
+        from uvicorn import Config
+
+        from openhands.agent_server.__main__ import LoggingServer
+        from openhands.sdk.conversation.fifo_lock import FIFOLock
+        from openhands.sdk.observability import trajectory_writer as writer
+        from openhands.sdk.observability.trajectory_journal import Journal, JournalEntry
+
+        writer._BATCH_RECORDS = 1
+        writer._CLOSE_WAIT_SECONDS = 0.3
+        journal = Journal(Path(sys.argv[1]), "conversation")
+
+        def write(sessions, writes):
+            sleep(0.08)
+            sessions.write(journal, [entry.shadow for entry in writes])
+
+        capture = writer.TrajectoryWriter(write)
+        for index in range(24):
+            capture.submit(writer.CaptureWrite(JournalEntry.prepare("event", {}), None))
+
+        state = FIFOLock()
+        locked = Event()
+        flushed = []
+
+        def flush():
+            with state:
+                locked.set()
+                flushed.append(capture.flush())
+
+        server = LoggingServer(Config("unused"))
+        with server.capture_signals():
+            Thread(target=flush, daemon=True).start()
+            assert locked.wait(2)
+            Timer(0.1, os.kill, args=(os.getpid(), signal.SIGTERM)).start()
+            with state:
+                assert flushed == [False], flushed
+            deadline = capture.shutdown_deadline
+            os.kill(os.getpid(), signal.SIGTERM)
+            assert capture.begin_shutdown() == deadline
+            assert server.should_exit and not server.force_exit
+        """)
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == -signal.SIGTERM, result.stderr
 
 
 @pytest.mark.parametrize("outcome", [True, False, RuntimeError("exporter unavailable")])

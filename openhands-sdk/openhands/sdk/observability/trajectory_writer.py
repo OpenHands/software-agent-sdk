@@ -24,7 +24,13 @@ _MAX_PENDING_BATCHES = 1 + (_PENDING_RECORDS + _BATCH_RECORDS - 1) // _BATCH_REC
 # Include an in-flight partial batch, two store writes and completion per batch,
 # and the teardown of the previous and final sessions.
 _MAX_WAIT_SECONDS = _STALL_SECONDS * (3 * _MAX_PENDING_BATCHES + 2)
+_SERVER_SHUTDOWN: dict[int, float] = {}
 logger = get_logger(__name__)
+
+
+def begin_server_shutdown() -> None:
+    # The signal handler can interrupt code that holds a writer lock.
+    _SERVER_SHUTDOWN.setdefault(os.getpid(), monotonic() + _CLOSE_WAIT_SECONDS)
 
 
 @dataclass(frozen=True)
@@ -79,21 +85,21 @@ class TrajectoryWriter:
 
     @property
     def shutdown_deadline(self) -> float:
-        return self._shutdown.get("deadline", inf)
+        return min(
+            self._shutdown.get("deadline", inf), _SERVER_SHUTDOWN.get(self._pid, inf)
+        )
 
     def begin_shutdown(self) -> float:
         if os.getpid() != self._pid:
             return monotonic()
         # Set the first deadline even if a waiter currently holds the condition.
-        deadline = self._shutdown.setdefault(
-            "deadline", monotonic() + _CLOSE_WAIT_SECONDS
-        )
+        self._shutdown.setdefault("deadline", monotonic() + _CLOSE_WAIT_SECONDS)
         if self._condition.acquire(blocking=False):
             try:
                 self._condition.notify_all()
             finally:
                 self._condition.release()
-        return deadline
+        return self.shutdown_deadline
 
     def submit(self, entry: CaptureWrite) -> int:
         if os.getpid() != self._pid:
@@ -180,7 +186,9 @@ class TrajectoryWriter:
                 return
 
     def _expire_shutdown(self) -> bool:
-        if self._shutdown and monotonic() >= self.shutdown_deadline:
+        if (
+            self._shutdown or _SERVER_SHUTDOWN
+        ) and monotonic() >= self.shutdown_deadline:
             self._fail("TimeoutError", "timed out draining before shutdown")
             return True
         return False
@@ -214,7 +222,7 @@ class TrajectoryWriter:
                     while (batch := self._next_batch()) is not None:
                         self._write(sessions, batch)
                         with self._condition:
-                            if self._failure is not None:
+                            if self._failure is not None or self._expire_shutdown():
                                 break
                             self._finished += len(batch)
                             self._pending_bytes -= sum(entry.size for entry in batch)

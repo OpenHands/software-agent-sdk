@@ -12,6 +12,7 @@ from uvicorn import Config
 
 from openhands.agent_server.logging_config import LOGGING_CONFIG
 from openhands.sdk.logger import DEBUG, get_logger
+from openhands.sdk.observability.trajectory_writer import begin_server_shutdown
 
 
 logger = get_logger(__name__)
@@ -204,6 +205,7 @@ class LoggingServer(uvicorn.Server):
 
     def handle_exit(self, sig: int, frame: FrameType | None) -> None:
         """Handle exit signals with logging before delegating to parent."""
+        begin_server_shutdown()
         sig_name = signal.Signals(sig).name
         logger.info(
             "Received signal %s (%d), shutting down...",
