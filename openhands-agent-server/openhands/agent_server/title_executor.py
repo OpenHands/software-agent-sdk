@@ -15,8 +15,6 @@ except ImportError:
 
 _TITLE_MAX_ATTEMPTS = 2
 _TITLE_RETRY_MAX_WAIT_SECONDS = 8
-_TITLE_MAX_WAITING = 4
-_TITLE_QUEUE_WAIT_SECONDS = 30
 _TITLE_RESULT_GRACE_SECONDS = 2.0
 
 
@@ -27,25 +25,13 @@ class TitleExecutor(ThreadPoolExecutor):
             max_workers = min(32, (process_cpu_count() or 1) + 4)
         super().__init__(max_workers, thread_name_prefix="conversation-title")
         self._slots = asyncio.BoundedSemaphore(max_workers)
-        self._max_waiting = min(max_workers, _TITLE_MAX_WAITING)
-        self._waiting = 0
 
     async def try_submit[R](
         self, call: Callable[[], R], *, allow_queue: bool = False
     ) -> Future[R] | None:
-        if self._slots.locked():
-            if not allow_queue or self._waiting == self._max_waiting:
-                return None
-            self._waiting += 1
-            try:
-                async with asyncio.timeout(_TITLE_QUEUE_WAIT_SECONDS):
-                    await self._slots.acquire()
-            except TimeoutError:
-                return None
-            finally:
-                self._waiting -= 1
-        else:
-            await self._slots.acquire()
+        if not allow_queue and self._slots.locked():
+            return None
+        await self._slots.acquire()
 
         loop = asyncio.get_running_loop()
         try:

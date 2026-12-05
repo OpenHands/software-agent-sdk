@@ -431,11 +431,20 @@ def test_pending_question_blocks_goal_resume_over_http(
         conversation.close()
 
 
-def test_recovery_provenance_served_over_http_and_websocket(server_env):
+@pytest.mark.parametrize("compatible", [False, True])
+def test_recovery_provenance_served_over_http_and_websocket(
+    server_env, monkeypatch, compatible
+):
+    conversation_id = uuid4()
+    monkeypatch.setenv(
+        "OPENHANDS_NATIVE_TOOL_OUTCOME_COMPATIBLE_IDS",
+        str(conversation_id if compatible else uuid4()),
+    )
     recovery = AgentErrorEvent(
         error="Interrupted execution",
         tool_name="terminal",
         tool_call_id="interrupted_call",
+        action_id=str(uuid4()),
         recovery_reason="server_restart",
         classification=ErrorClassification(kind=FailureKind.INTERNAL, retryable=False),
     )
@@ -451,8 +460,16 @@ def test_recovery_provenance_served_over_http_and_websocket(server_env):
         host=server_env["host"], working_dir=str(server_env["workspace_path"])
     )
     agent = Agent(llm=LLM(model="gpt-4o-mini", api_key=SecretStr("test")), tools=[])
-    conversation: RemoteConversation = Conversation(
-        agent=agent, workspace=workspace, callbacks=[on_event], visualizer=None
+    workspace.client.post(
+        "/api/conversations",
+        json={
+            "conversation_id": str(conversation_id),
+            "agent": agent.model_dump(mode="json", context={"expose_secrets": True}),
+            "workspace": {"working_dir": workspace.working_dir},
+        },
+    ).raise_for_status()
+    conversation = RemoteConversation.attach(
+        workspace, conversation_id, callbacks=[on_event], visualizer=None
     )
     try:
         event_service = server_env["conversation_service"]._event_services[
@@ -463,6 +480,7 @@ def test_recovery_provenance_served_over_http_and_websocket(server_env):
         websocket_event = received[0]
         assert isinstance(websocket_event, AgentErrorEvent)
         assert websocket_event.recovery_reason == "server_restart"
+        assert websocket_event.action_id == (recovery.action_id if compatible else None)
 
         event_path = f"/api/conversations/{conversation.id}/events"
         with httpx.Client(base_url=server_env["host"]) as client:
@@ -474,6 +492,8 @@ def test_recovery_provenance_served_over_http_and_websocket(server_env):
             search.raise_for_status()
 
         assert single.json()["recovery_reason"] == "server_restart"
+        assert ("action_id" in single.json()) is compatible
+        assert ("action_id" in search.json()["items"][0]) is compatible
         assert [Event.model_validate(item) for item in search.json()["items"]] == [
             websocket_event
         ]
@@ -1103,6 +1123,11 @@ def test_slow_and_queued_auto_titles_are_saved(tmp_path, monkeypatch):
                 return
             if slow:
                 assert release_slow_titles.wait(45)
+            title = (
+                "Duplicate title chosen"
+                if "Duplicate title" in payload
+                else "Generated title"
+            )
             body = json.dumps(
                 {
                     "id": "test-title",
@@ -1113,7 +1138,7 @@ def test_slow_and_queued_auto_titles_are_saved(tmp_path, monkeypatch):
                             "finish_reason": "stop",
                             "message": {
                                 "role": "assistant",
-                                "content": "Generated title",
+                                "content": title,
                             },
                         }
                     ],
@@ -1144,7 +1169,7 @@ def test_slow_and_queued_auto_titles_are_saved(tmp_path, monkeypatch):
                 httpx.Client(base_url=env["host"], timeout=10) as client,
             ):
 
-                def start_title(message):
+                def create_conversation():
                     conversation = client.post(
                         "/api/conversations",
                         json={
@@ -1154,7 +1179,9 @@ def test_slow_and_queued_auto_titles_are_saved(tmp_path, monkeypatch):
                             "workspace": {"working_dir": str(env["workspace_path"])},
                         },
                     ).raise_for_status()
-                    path = f"/api/conversations/{conversation.json()['id']}"
+                    return f"/api/conversations/{conversation.json()['id']}"
+
+                def send_title(path, message):
                     client.post(
                         f"{path}/events",
                         json={
@@ -1163,7 +1190,6 @@ def test_slow_and_queued_auto_titles_are_saved(tmp_path, monkeypatch):
                             "run": False,
                         },
                     ).raise_for_status()
-                    return path
 
                 def get_title(path):
                     return client.get(path).raise_for_status().json()["title"]
@@ -1174,31 +1200,38 @@ def test_slow_and_queued_auto_titles_are_saved(tmp_path, monkeypatch):
                         time.sleep(0.1)
                     assert title == "Generated title", path
 
-                def start_slow_titles(indices):
-                    paths = []
-                    for index in indices:
-                        paths.append(start_title(f"Slow title {index}"))
-                        assert calls.get(timeout=10)
-                    return paths
+                slow = [create_conversation() for _ in range(10)]
+                ninth = create_conversation()
+                queued = [create_conversation() for _ in range(15)]
 
-                slow = start_slow_titles(range(8))
+                def start_slow_titles(indices):
+                    for index in indices:
+                        send_title(slow[index], f"Slow title {index}")
+                        assert calls.get(timeout=10)
+
+                start_slow_titles(range(8))
                 release_after = time.monotonic() + 12.5
-                ninth = start_title("Retry title")
+                send_title(ninth, "Retry title")
                 check_title(ninth, time.monotonic() + 8)
                 assert calls.get(timeout=1) is False
                 assert calls.get(timeout=1) is False
 
-                slow.extend(start_slow_titles(range(8, 10)))
-                queued = start_title("Queued title")
+                start_slow_titles(range(8, 10))
+                for index, path in enumerate(queued):
+                    send_title(path, f"Queued title {index}")
+                send_title(queued[0], "Duplicate title")
+                assert all(get_title(path) is None for path in queued)
                 client.patch(slow[0], json={"title": "Manual title"}).raise_for_status()
 
                 time.sleep(max(0, release_after - time.monotonic()))
                 release_slow_titles.set()
                 deadline = time.monotonic() + 10
-                for path in [*slow[1:], queued]:
+                for path in [*slow[1:], *queued]:
                     check_title(path, deadline)
 
-                assert calls.get(timeout=1) is False
+                for _ in queued:
+                    assert calls.get(timeout=1) is False
+                assert calls.empty()
                 assert get_title(slow[0]) == "Manual title"
         finally:
             release_slow_titles.set()

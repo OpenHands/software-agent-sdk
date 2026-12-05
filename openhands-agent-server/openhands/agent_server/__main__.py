@@ -5,6 +5,9 @@ import importlib
 import os
 import signal
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
+from threading import current_thread, main_thread
 from types import FrameType
 
 import uvicorn
@@ -12,6 +15,10 @@ from uvicorn import Config
 
 from openhands.agent_server.logging_config import LOGGING_CONFIG
 from openhands.sdk.logger import DEBUG, get_logger
+from openhands.sdk.observability.trajectory_writer import (
+    begin_server_shutdown,
+    server_shutdown_scope,
+)
 
 
 logger = get_logger(__name__)
@@ -202,8 +209,19 @@ class LoggingServer(uvicorn.Server):
     server is shutting down.
     """
 
+    @contextmanager
+    def capture_signals(self) -> Iterator[None]:
+        scope = (
+            server_shutdown_scope()
+            if current_thread() is main_thread()
+            else nullcontext()
+        )
+        with scope, super().capture_signals():
+            yield
+
     def handle_exit(self, sig: int, frame: FrameType | None) -> None:
         """Handle exit signals with logging before delegating to parent."""
+        begin_server_shutdown()
         sig_name = signal.Signals(sig).name
         logger.info(
             "Received signal %s (%d), shutting down...",

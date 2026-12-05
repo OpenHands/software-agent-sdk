@@ -317,14 +317,27 @@ charge reported on that stream. Requalification withholds the cost total if an
 older failed attempt reports zero and lacks both a recorded response and stream
 provenance.
 
-The SDK records native tool-error ownership in `AgentErrorEvent.action_id` and
-marks synthetic interruption errors with `AgentErrorEvent.cancelled`. First
-release and deploy the [reader-only change](https://github.com/OpenHands/software-agent-sdk/pull/7296)
-to Agent Server and strict Python clients. It accepts both fields and continues
-to write the previous event shape. Retain its immutable image digest and
-verify that it can reopen an upgraded volume before deploying a writer.
-SDK 1.66.0 can treat a new error event as unreadable and execute the action
-again on resume. This rollout applies to unenrolled conversations too.
+The SDK uses `AgentErrorEvent.action_id` and `AgentErrorEvent.cancelled` when
+committing tool outcomes. Newly written native events and public event
+responses use the previous shape by default. For projected errors, the private
+journal retains both fields when available, and comparison holds delivery
+with `native_tool_outcome:LegacyEventFormat`. Legacy errors with a repeated
+provider call ID may still lack an unambiguous owner on cold resume.
+
+Release and deploy the [reader-only change](https://github.com/OpenHands/software-agent-sdk/pull/7296)
+to Agent Server and strict Python clients before enabling typed writes.
+Retain an immutable compatible rollback image and test it on a mixed volume.
+Then set `OPENHANDS_NATIVE_TOOL_OUTCOME_COMPATIBLE_IDS` to a comma-separated
+list of canonical conversation UUIDs for volumes restricted to compatible
+readers. LocalConversation reads the list at open. Capture enrollment alone
+leaves the previous format in use. Child and fork destinations use their
+own UUID. A fork to an unlisted UUID copies typed errors in the previous shape.
+
+An existing volume retains every field it already contains. Removing an ID
+from the list affects future writes when the conversation reopens. Keep
+compatible readers and rollback images for volumes previously written in the
+typed format. SDK 1.66.0 can treat such events as unreadable and execute the
+action again on resume.
 
 ## Compare the journal with separate observations
 

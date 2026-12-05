@@ -4012,7 +4012,7 @@ class TestAutoTitle:
                     release_title.set()
 
     @pytest.mark.asyncio
-    async def test_hung_titles_allow_fallbacks_and_idle_eviction(
+    async def test_hung_titles_allow_explicit_fallback_and_idle_eviction(
         self, tmp_path, monkeypatch
     ):
         monkeypatch.setattr(
@@ -4069,25 +4069,15 @@ class TestAutoTitle:
         async with ConversationService(
             conversations_dir=tmp_path / "conversations"
         ) as conversation_service:
-            with patch(self._GENERATE_TITLE_PATH, side_effect=title_provider):
+            with patch(
+                self._GENERATE_TITLE_PATH, side_effect=title_provider
+            ) as generate:
                 try:
                     hung = [await send(f"Hung title {i}") for i in range(worker_count)]
                     await asyncio.wait_for(saturated.wait(), timeout=3)
 
-                    automatic = [await send(f"Waiting title {i}") for i in range(5)]
-                    await self._drain_title_task(
-                        lambda: any(events.stored.title for events in automatic)
-                    )
-                    fallback = [
-                        (index, events.stored.title)
-                        for index, events in enumerate(automatic)
-                        if events.stored.title is not None
-                    ]
-                    assert len(fallback) == 1
-                    index, title = fallback[0]
-                    assert title == f"Waiting title {index}"
                     waiting = hung + [
-                        events for events in automatic if events.stored.title is None
+                        await send(f"Waiting title {i}") for i in range(5)
                     ]
 
                     explicit = await send("Explicit fallback", autotitle=False)
@@ -4112,6 +4102,7 @@ class TestAutoTitle:
                 healthy = await send("Healthy title")
                 await self._drain_title_task(lambda: healthy.stored.title is not None)
                 assert healthy.stored.title == "Generated: Healthy title"
+                assert generate.call_count == worker_count + 1
 
     @pytest.mark.asyncio
     async def test_autotitle_uses_fallback_when_a_worker_outlasts_result_deadline(

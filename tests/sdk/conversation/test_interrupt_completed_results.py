@@ -160,6 +160,9 @@ async def test_completed_results_survive_interrupt_and_resume(
 ):
     register_tool(ReceiptTool.name, ReceiptTool)
     conversation_id = uuid4()
+    monkeypatch.setenv(
+        "OPENHANDS_NATIVE_TOOL_OUTCOME_COMPATIBLE_IDS", str(conversation_id)
+    )
     capture_write_entered = threading.Event()
     release_capture = threading.Event()
     if not cooperative:
@@ -469,6 +472,10 @@ async def test_parallel_error_and_success_keep_their_native_actions(
     agent = Agent(
         llm=llm, tools=[Tool(name=ReceiptTool.name)], tool_concurrency_limit=2
     )
+    conversation_id = uuid4()
+    monkeypatch.setenv(
+        "OPENHANDS_NATIVE_TOOL_OUTCOME_COMPATIBLE_IDS", str(conversation_id)
+    )
 
     def open_conversation(conversation_id: UUID | None = None):
         return LocalConversation(
@@ -481,8 +488,7 @@ async def test_parallel_error_and_success_keep_their_native_actions(
             max_iteration_per_run=2,
         )
 
-    with closing(open_conversation()) as conversation:
-        conversation_id = conversation.state.id
+    with closing(open_conversation(conversation_id)) as conversation:
         conversation.send_message("Check both fixture outcomes.")
         await conversation.arun()
         assert sorted(calls) == ["wait", "write"]
@@ -520,3 +526,122 @@ async def test_parallel_error_and_success_keep_their_native_actions(
         assert result.observation.to_llm_content[0] == TextContent(
             text="fixture success"
         )
+
+
+@pytest.mark.parametrize(
+    ("capture", "compatible"),
+    [(False, False), (True, False), (True, True)],
+    ids=["ordinary", "shadow-only", "compatible"],
+)
+async def test_native_tool_outcome_projection_from_live_interrupt(
+    tmp_path, monkeypatch, capture, compatible
+):
+    register_tool(ReceiptTool.name, ReceiptTool)
+    conversation_id, fork_id = uuid4(), uuid4()
+    fields = {"action_id", "cancelled"}
+    monkeypatch.setenv(
+        "OPENHANDS_NATIVE_TOOL_OUTCOME_COMPATIBLE_IDS",
+        str(conversation_id if compatible else fork_id),
+    )
+    shadow = tmp_path / "shadow"
+    witness = tmp_path / "witness"
+    if capture:
+        monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_SPOOL", str(shadow))
+        monkeypatch.setenv("OPENHANDS_TRAJECTORY_WITNESS_SPOOL", str(witness))
+        monkeypatch.setenv(
+            "OPENHANDS_TRAJECTORY_SHADOW_IDS", f"{conversation_id},{fork_id}"
+        )
+
+    persistence = tmp_path / "state"
+
+    def saved_event(cid, event_id):
+        (path,) = (persistence / cid.hex / "events").glob(f"event-*-{event_id}.json")
+        return path.read_bytes()
+
+    callbacks = []
+
+    def on_event(event):
+        if isinstance(event, AgentErrorEvent):
+            callbacks.append(event.model_dump(mode="json", exclude_none=True))
+            assert callbacks[-1] == json.loads(saved_event(conversation_id, event.id))
+
+    llm = TestLLM.from_messages(
+        [
+            Message(
+                role="assistant",
+                content=[],
+                tool_calls=[
+                    MessageToolCall(
+                        id="wait",
+                        name=ReceiptTool.name,
+                        arguments=json.dumps({"operation": "wait", "path": "unused"}),
+                        origin="completion",
+                    )
+                ],
+            )
+        ]
+    )
+    with closing(
+        LocalConversation(
+            Agent(llm=llm, tools=[Tool(name=ReceiptTool.name)]),
+            workspace=tmp_path,
+            persistence_dir=persistence,
+            conversation_id=conversation_id,
+            callbacks=[on_event],
+            visualizer=None,
+            delete_on_close=False,
+        )
+    ) as conversation:
+        conversation.send_message("Wait for the result.")
+        executor = ReceiptTool.executors[str(conversation_id)]
+        task = asyncio.create_task(conversation.arun())
+        try:
+            assert await asyncio.to_thread(executor.wait_started.wait, 5)
+            conversation.interrupt()
+            await asyncio.wait_for(task, 5)
+        finally:
+            executor.release.set()
+        (error,) = [
+            event
+            for event in conversation.state.events
+            if isinstance(event, AgentErrorEvent)
+        ]
+        assert error.action_id is not None and error.cancelled
+        assert fields.intersection(callbacks[0]) == (fields if compatible else set())
+        original = saved_event(conversation_id, error.id)
+        with closing(conversation.fork(conversation_id=fork_id)) as fork:
+            persisted_fork = json.loads(saved_event(fork_id, error.id))
+            assert fields.isdisjoint(persisted_fork)
+            assert not fork.state.get_unmatched_actions(fork.state.active_branch())
+        assert saved_event(conversation_id, error.id) == original
+
+    if capture:
+        with Journal(shadow, str(conversation_id)).read() as (_, records):
+            rows = list(records)
+        (payload,) = [
+            payloads[record.data["payload_refs"][0]]
+            for record, payloads in rows
+            if record.kind == "event" and record.data["event_id"] == error.id
+        ]
+        assert payload["action_id"] == error.action_id and payload["cancelled"]
+        assert (
+            any(
+                record.kind == "capture_gap"
+                and record.data["error_type"] == "LegacyEventFormat"
+                for record, _ in rows
+            )
+            is not compatible
+        )
+
+    with closing(
+        LocalConversation(
+            agent=None,
+            workspace=tmp_path,
+            persistence_dir=persistence,
+            conversation_id=conversation_id,
+            visualizer=None,
+            delete_on_close=False,
+        )
+    ) as reopened:
+        assert not reopened.state.get_unmatched_actions(reopened.state.active_branch())
+        assert saved_event(conversation_id, error.id) == original
