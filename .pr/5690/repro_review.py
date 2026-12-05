@@ -1,4 +1,5 @@
-"""Probes for VascoSch92's Nov 23 review of #5690, at least one per comment.
+"""Probes for VascoSch92's Nov 23 review of #5690, at least one per comment,
+and for the two load-path findings in the Dec 2 review.
 
 Each probe drives public entry points (SDK functions, the agent-server app) and
 prints PASS when the finding is fixed and FAIL with what happened otherwise.
@@ -563,6 +564,83 @@ def probe_save_after_swap_followup() -> None:
     )
 
 
+# --------------------------------------------------------------------------
+# Dec 2, manager.py:401 -- a load during an update must not load a disabled
+# extension, and an unreadable metadata file must load nothing
+# --------------------------------------------------------------------------
+
+LOAD_DURING_UPDATE_SECONDS = 8.0
+
+
+def probe_load_during_update_keeps_disabled() -> None:
+    source, manager = new_manager()
+    manager.install(str(source))
+    manager.disable(NAME)
+    stop = threading.Event()
+    updates: list[int] = [0]
+    update_errors: list[str] = []
+
+    def update_back_to_back() -> None:
+        while not stop.is_set():
+            try:
+                manager.update(NAME)
+            except Exception as e:
+                update_errors.append(type(e).__name__)
+                return
+            updates[0] += 1
+
+    thread = threading.Thread(target=update_back_to_back, daemon=True)
+    thread.start()
+    loads = loaded_disabled = 0
+    deadline = time.monotonic() + LOAD_DURING_UPDATE_SECONDS
+    try:
+        while time.monotonic() < deadline:
+            loads += 1
+            if any(e.name == NAME for e in manager.load_installed()):
+                loaded_disabled += 1
+    finally:
+        stop.set()
+        thread.join(30)
+    info = manager.get(NAME)
+    still_disabled = info is not None and not info.enabled
+    report(
+        "manager.py:401 load during update (Dec 2)",
+        loaded_disabled == 0
+        and updates[0] > 0
+        and not update_errors
+        and still_disabled,
+        f"{loaded_disabled} of {loads} loads returned the disabled extension, "
+        f"{updates[0]} updates, update errors={update_errors}, "
+        f"still disabled={still_disabled}",
+    )
+
+
+def probe_unreadable_metadata_load() -> None:
+    finding = "manager.py:401 unreadable file on load (Dec 2)"
+    if os.name != "posix" or os.geteuid() == 0:
+        report(finding, None, "skipped (needs POSIX, non-root)")
+        return
+    source, manager = new_manager()
+    manager.install(str(source))
+    manager.disable(NAME)
+    metadata_path = InstallationMetadata.get_metadata_path(manager.installation_dir)
+    content = metadata_path.read_bytes()
+    error, names = None, []
+    metadata_path.chmod(0)
+    try:
+        names = sorted(e.name for e in manager.load_installed())
+    except Exception as e:
+        error = type(e).__name__
+    finally:
+        metadata_path.chmod(0o644)
+    unchanged = metadata_path.read_bytes() == content
+    report(
+        finding,
+        error is None and names == [] and unchanged,
+        f"raised={error}, loaded={names}, metadata unchanged={unchanged}",
+    )
+
+
 def main() -> None:
     probes: list[Callable[[], object]] = [
         probe_canvas_install_disabled_in_one_session,
@@ -576,6 +654,8 @@ def main() -> None:
         probe_uninstall_deletes_after_lock,
         probe_update_after_concurrent_uninstall,
         probe_save_after_swap_followup,
+        probe_load_during_update_keeps_disabled,
+        probe_unreadable_metadata_load,
     ]
     try:
         for probe in probes:
