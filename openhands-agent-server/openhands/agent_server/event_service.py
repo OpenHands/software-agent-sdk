@@ -333,6 +333,10 @@ def _latest_user_input(events: EventLog, head: str) -> str | None:
     )
 
 
+def _input_checksum(message: Message) -> str:
+    return digest(encode(message.model_dump(mode="json", include={"role", "content"})))
+
+
 class _SavedInputMoved(Exception):
     pass
 
@@ -1319,9 +1323,7 @@ class EventService:
             reference=reference,
             kind="input",
             channel=channel or "agent_server_api",
-            input_sha256=digest(
-                encode(message.model_dump(mode="json", include={"role", "content"}))
-            ),
+            input_sha256=_input_checksum(message),
             run_requested=run,
             forwarded=forwarded,
         )
@@ -1552,9 +1554,7 @@ class EventService:
                     with suppress(FileNotFoundError):
                         stored = self._input_run_path(event_id).read_text()
                         if stored.startswith("resume:"):
-                            raise Unavailable(
-                                "Trajectory input run disposition is unresolved"
-                            )
+                            raise self._unresolved_input_conflict()
                         if stored == "resolved":
                             return
                 phase = "seen" if seen else "attempt"
@@ -1620,20 +1620,29 @@ class EventService:
                     run_id,
                     phase == "resume",
                 ):
-                    if active is None or active.ended:
+                    if phase in {"attempt", "seen", "resume"} or (
+                        active is None or active.ended
+                    ):
                         raise self._unresolved_input_conflict()
                     raise Unavailable("Trajectory input run disposition is unresolved")
 
-            await self.run_state_op(
-                partial(
-                    outbox.record,
-                    capture.capture_id,
-                    receipt,
-                    "completed",
-                    event_id=event_id,
-                    local=local_only,
+            if disposition.startswith("resume:"):
+                completed = await self.run_state_op(
+                    outbox.complete_resumed_input, capture.capture_id, event_id
                 )
-            )
+                if not completed and not outbox.has_completed(receipt.reference):
+                    raise Unavailable("Trajectory input run disposition is unavailable")
+            else:
+                await self.run_state_op(
+                    partial(
+                        outbox.record,
+                        capture.capture_id,
+                        receipt,
+                        "completed",
+                        event_id=event_id,
+                        local=local_only,
+                    )
+                )
             self._input_dispatch_watch.discard(event_id)
             # Older senders require this marker on replay.
             try:
@@ -1648,22 +1657,53 @@ class EventService:
             ) from error
 
     def _native_input_at_start(
-        self, conversation: LocalConversation, head: str | None
+        self,
+        conversation: LocalConversation,
+        head: str | None,
+        explicit: bool = False,
     ) -> tuple[int, str | None]:
         with conversation._state as state:
             if head is None or head not in state.events:
                 return len(state.events) - 1, None
             index = state.events.get_index(head)
             if (
-                self._input_dispatch_watch
-                and state.execution_status != ConversationExecutionStatus.FINISHED
-            ):
+                explicit or self._input_dispatch_watch
+            ) and state.execution_status != ConversationExecutionStatus.FINISHED:
                 if head in self._input_dispatch_watch:
                     return index, head
                 latest = _latest_user_input(state.events, head)
-                if latest in self._input_dispatch_watch:
+                if explicit or latest in self._input_dispatch_watch:
                     return index, latest
             return index, None
+
+    @staticmethod
+    def _matches_requested_input(
+        conversation: LocalConversation,
+        capture: ShadowCapture,
+        event_id: str,
+        input_sha256: str,
+    ) -> bool:
+        journal = capture.journal
+        if journal is None:
+            return False
+        recorded = journal.get_record(f"event:{event_id}")
+        if (
+            recorded is None
+            or recorded.kind != "event"
+            or recorded.data.get("event_kind") != "MessageEvent"
+            or recorded.data.get("ingress_ref") != UUID(event_id).hex
+            or recorded.data.get("event_id") != event_id
+        ):
+            return False
+        with conversation._state as state:
+            if event_id not in state.events:
+                return False
+            saved = state.events[state.events.get_index(event_id)]
+            return (
+                isinstance(saved, MessageEvent)
+                and saved.source == "user"
+                and _input_checksum(saved.llm_message) == input_sha256
+            )
 
     def _record_resumed_input(
         self,
@@ -1671,7 +1711,17 @@ class EventService:
         capture: ShadowCapture,
         run_id: str,
         event_id: str,
-    ) -> None:
+    ) -> tuple[bool, str | None]:
+        outbox = self._trajectory_ingress
+        assert outbox is not None
+        request = outbox.resumable_input(capture.capture_id, event_id)
+        if request is None:
+            return False, None
+        accepted, input_sha256 = request
+        if not accepted and not self._matches_requested_input(
+            conversation, capture, event_id, input_sha256
+        ):
+            return False, None
         stored = "new"
         with suppress(FileNotFoundError):
             stored = self._input_run_path(event_id).read_text()
@@ -1682,6 +1732,7 @@ class EventService:
             )
         ):
             self._save_input_run(event_id, f"resume:{run_id}")
+        return True, None if accepted else input_sha256
 
     def _complete_resumed_input(
         self,
@@ -1689,6 +1740,7 @@ class EventService:
         capture: ShadowCapture,
         run_id: str,
         event_id: str,
+        input_sha256: str | None,
     ) -> bool:
         outbox = self._trajectory_ingress
         if (
@@ -1701,7 +1753,7 @@ class EventService:
             return False
         self._checkpoint_trajectory_input(capture)
         if not capture.checkpoint_available or not outbox.complete_resumed_input(
-            capture.capture_id, event_id
+            capture.capture_id, event_id, input_sha256
         ):
             return False
         try:
@@ -2737,6 +2789,7 @@ class EventService:
             )
             self._run_dispatch = dispatch
             resumed_input: str | None = None
+            resumed_input_sha256: str | None = None
             native_start_index: int | None = None
             native_start_input: str | None = None
 
@@ -2766,13 +2819,16 @@ class EventService:
                     persist_observed_input(dispatch.ticket.run_id, event_id)
 
             def start_dispatch(head: str | None) -> None:
-                nonlocal resumed_input, native_start_index, native_start_input
+                nonlocal resumed_input, resumed_input_sha256
+                nonlocal native_start_index, native_start_input
                 if recover_saved_input and head != input_id:
                     loop.call_soon_threadsafe(mark_dispatch, False)
                     raise _SavedInputMoved()
                 if isinstance(conversation, LocalConversation):
                     native_start_index, native_start_input = (
-                        self._native_input_at_start(conversation, head)
+                        self._native_input_at_start(
+                            conversation, head, direct_run is not None
+                        )
                     )
                 if (
                     direct_run is not None
@@ -2781,13 +2837,13 @@ class EventService:
                     and native_start_input is not None
                 ):
                     try:
-                        self._record_resumed_input(
+                        resumed, resumed_input_sha256 = self._record_resumed_input(
                             conversation,
                             capture,
                             direct_run.reference,
                             native_start_input,
                         )
-                        resumed_input = native_start_input
+                        resumed_input = native_start_input if resumed else None
                     except (
                         Unavailable,
                         OSError,
@@ -2796,7 +2852,7 @@ class EventService:
                         ConversationOwnershipLostError,
                     ):
                         logger.warning("Resumed trajectory input could not be recorded")
-                        native_start_input = None
+                    native_start_input = resumed_input
                 if head in self._input_dispatch_watch and head != native_start_input:
                     head = None
                 loop.call_soon_threadsafe(mark_dispatch, True, head)
@@ -2808,8 +2864,8 @@ class EventService:
                 def schedule_input_observation(event_id: str) -> None:
                     if (
                         event_id not in self._input_dispatch_watch
-                        or event_id in scheduled_observations
-                    ):
+                        and event_id != resumed_input
+                    ) or event_id in scheduled_observations:
                         return
                     if (
                         native_start_index is not None
@@ -2933,6 +2989,7 @@ class EventService:
                                 capture,
                                 direct_run.reference,
                                 resumed_input,
+                                resumed_input_sha256,
                             )
                             if completed:
                                 self._input_dispatch_watch.discard(resumed_input)
