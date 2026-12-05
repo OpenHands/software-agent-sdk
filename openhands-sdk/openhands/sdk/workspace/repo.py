@@ -497,8 +497,25 @@ def _checkout_sha(dest: Path, sha: str) -> bool:
     return True
 
 
+def _has_checkout(dest: Path) -> bool:
+    """Whether ``dest`` already holds a git checkout with a commit."""
+    if not (dest / ".git").exists():
+        return False
+    result = subprocess.run(
+        ["git", "-C", str(dest), "rev-parse", "--verify", "--quiet", "HEAD"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    return result.returncode == 0
+
+
 def _clone_single_repo(repo: RepoSource, dest: Path, token: str | None) -> bool:
-    """Clone a single repository. Returns True on success."""
+    """Clone a single repository. Returns True on success.
+
+    A destination that already holds a checkout counts as success and is left
+    untouched, so cloning into a workspace that is reused does not fail.
+    """
     git_config: dict[str, str] = {}
     try:
         provider = repo.get_provider()
@@ -532,6 +549,11 @@ def _clone_single_repo(repo: RepoSource, dest: Path, token: str | None) -> bool:
         return False
 
     if result.returncode != 0:
+        if _has_checkout(dest):
+            # A workspace reused across runs already holds the repository.
+            # Keep it as it is: its state is why the workspace is reused.
+            logger.info(f"[clone] Using existing checkout: {dest.name}/")
+            return True
         logger.warning(
             f"[clone] Failed: {redact_url_credentials_in_text(result.stderr)}"
         )
