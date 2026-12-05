@@ -56,6 +56,7 @@ class _Entry(BaseModel, frozen=True):
     receipt: _Receipt
     delivery: _Delivery
     reason: _DeliveryReason | None = None
+    acceptance_local: bool | None = None
 
     @property
     def packable(self) -> bool:
@@ -166,13 +167,22 @@ class IngressOutbox:
                 return False
             return bool(self._packed_paths or len(self._settled_paths) > _COMPACT_AFTER)
 
-    def _record(self, receipt: _Receipt, *, local: bool = False) -> bool:
+    def _record(
+        self,
+        receipt: _Receipt,
+        *,
+        local: bool = False,
+        acceptance_local: bool | None = None,
+    ) -> bool:
         with self._lock:
             if receipt.reference in self._conflicts:
                 raise Conflict("Trajectory ingress reference conflicts")
             existing = self._entries.get(receipt.key)
             if existing is not None:
-                if existing.receipt != receipt:
+                if existing.receipt != receipt or (
+                    acceptance_local is not None
+                    and existing.acceptance_local not in (None, acceptance_local)
+                ):
                     raise Conflict("Trajectory ingress reference conflicts")
                 return False
             self._sequence += 1
@@ -181,6 +191,8 @@ class IngressOutbox:
                 receipt=receipt,
                 delivery="local" if local else "pending",
             )
+            if acceptance_local is not None:
+                entry = entry.model_copy(update={"acceptance_local": acceptance_local})
             try:
                 self._store(entry)
             except OSError as error:
@@ -220,6 +232,9 @@ class IngressOutbox:
                 },
             ),
             local=local or (receipt.forwarded and phase != "accepted"),
+            acceptance_local=local
+            if receipt.forwarded and phase == "requested"
+            else None,
         )
 
     def admit(self, capture_id: str, run_id: str, origin: str) -> None:
@@ -318,9 +333,15 @@ class IngressOutbox:
             accepted = self._entries.get((reference, "accepted"))
             if accepted is None and input_sha256 is not None:
                 requested = self._entries.get((reference, "requested"))
+                local = requested.acceptance_local if requested is not None else None
                 if (
                     requested is not None
                     and requested.receipt.body.get("forwarded") is False
+                ):
+                    local = False
+                if (
+                    requested is not None
+                    and local is not None
                     and self.resumable_input(capture_id, event_id)
                     == (False, input_sha256)
                 ):
@@ -334,7 +355,8 @@ class IngressOutbox:
                                     "event_id": event_id,
                                 },
                             }
-                        )
+                        ),
+                        local=local,
                     )
                     accepted = self._entries[reference, "accepted"]
             if (

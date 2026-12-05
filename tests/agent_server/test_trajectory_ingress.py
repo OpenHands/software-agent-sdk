@@ -762,7 +762,7 @@ def test_retry_after_dispatch_before_completed(
         "head_changed_before_start",
         "run_first",
         "run_first_unaccepted",
-        "run_first_unaccepted_forwarded",
+        "run_first_unaccepted_legacy_forwarded",
         "run_first_unaccepted_newer_input",
         "retry_first_unaccepted",
     ],
@@ -815,6 +815,13 @@ def test_same_key_retries_saved_input_before_admission(pilot, monkeypatch, mode)
         assert set(receipts_on_disk(service, reference)) == {"requested"}
     if forwarded:
         service._input_run_path(str(reference)).unlink()
+        requested_path = (
+            service.conversation_dir
+            / f".trajectory-ingress-{reference.hex}-requested.json"
+        )
+        requested = json.loads(requested_path.read_text())
+        assert requested.pop("acceptance_local") is False
+        requested_path.write_text(json.dumps(requested))
     if mode == "legacy_pending":
         service._input_run_path(str(reference)).write_text("pending")
     service = client.portal.call(reload_events, client, service)
@@ -878,6 +885,104 @@ def test_same_key_retries_saved_input_before_admission(pilot, monkeypatch, mode)
             else ["requested", "accepted", "completed"]
         )
         assert sum(receiver.admissions.values()) == 1 + int(unaccepted)
+
+
+@pytest.mark.parametrize("launch", [False, True])
+def test_forwarded_run_restores_the_original_acceptance_destination(
+    pilot, monkeypatch, tmp_path, launch
+):
+    client, receiver, service = pilot
+    reference = uuid4()
+    conversation_id = reference if launch else service.stored.id
+    route = f"/api/conversations/{conversation_id}"
+    headers = {"X-OpenHands-Trajectory-Ingress": str(reference)}
+    original_record = trajectory_ingress.IngressOutbox.record
+
+    def lose_acceptance(outbox, capture_id, receipt, phase, **kwargs):
+        if receipt.reference == reference.hex and phase == "accepted":
+            raise Unavailable("simulated failure before acceptance")
+        return original_record(outbox, capture_id, receipt, phase, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(trajectory_ingress.IngressOutbox, "record", lose_acceptance)
+        if launch:
+            fault.setenv("OPENHANDS_TRAJECTORY_SHADOW_IDS", str(conversation_id))
+            response = client.post(
+                "/api/conversations",
+                headers=headers,
+                json={
+                    "conversation_id": str(conversation_id),
+                    "agent": Agent(llm=LLM(model="gpt-4o")).model_dump(mode="json"),
+                    "workspace": LocalWorkspace(working_dir=str(tmp_path)).model_dump(),
+                    "initial_message": user_message(reference, run=True),
+                    "autotitle": False,
+                },
+            )
+        else:
+            response = client.post(
+                f"{route}/events",
+                json=user_message(reference, run=True),
+                headers=headers,
+            )
+        assert response.status_code == 503
+
+    if launch:
+        monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_IDS", str(conversation_id))
+        conversations = server_context_of(client.app).conversation_service
+        assert conversations is not None
+        service = client.portal.call(conversations.get_event_service, conversation_id)
+        assert service is not None
+    requested = receipts_on_disk(service, reference)
+    assert set(requested) == {"requested"}
+    assert requested["requested"]["delivery"] == "local"
+    assert requested["requested"]["acceptance_local"] is launch
+    assert "acceptance_local" not in requested["requested"]["receipt"]["body"]
+    service = client.portal.call(reload_events, client, service)
+    assert client.post(f"{route}/run").status_code == 200
+    client.portal.call(service.wait_for_run_completion)
+    wait_for(lambda: sum(receiver.admissions.values()) == 1)
+
+    phases = ["requested", "accepted", "completed"]
+    if launch:
+        assert not receiver.receipts.get(reference.hex)
+    else:
+        wait_for(lambda: len(receiver.receipts.get(reference.hex, [])) == 2)
+        assert [
+            receipt["phase"] for receipt in receiver.receipts[reference.hex]
+        ] == phases[1:]
+        assert all(
+            "acceptance_local" not in receipt
+            for receipt in receiver.receipts[reference.hex]
+        )
+    saved = receipts_on_disk(service, reference)
+    assert [saved[phase]["sequence"] for phase in phases] == sorted(
+        entry["sequence"] for entry in saved.values()
+    )
+    for phase in phases[1:]:
+        assert saved[phase]["delivery"] in (
+            {"local"} if launch else {"pending", "sent"}
+        )
+        assert "acceptance_local" not in saved[phase]
+    state = client.portal.call(service.get_state)
+    assert sum(event.id == str(reference) for event in state.events) == 1
+
+
+def test_forwarded_request_cannot_change_acceptance_destination(pilot):
+    _, _, service = pilot
+    outbox = service._trajectory_ingress
+    capture = service.get_conversation()._trajectory
+    assert outbox is not None and capture is not None
+    receipt = trajectory_ingress.IngressReceipt(
+        reference=uuid4().hex,
+        kind="input",
+        channel="agent_server_api",
+        input_sha256="0" * 64,
+        run_requested=True,
+        forwarded=True,
+    )
+    assert outbox.record(capture.capture_id, receipt, "requested", local=True)
+    with pytest.raises(Conflict):
+        outbox.record(capture.capture_id, receipt, "requested")
 
 
 def test_explicit_run_does_not_bind_an_unrelated_input_with_the_same_id(
