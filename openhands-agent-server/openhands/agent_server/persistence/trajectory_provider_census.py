@@ -205,7 +205,9 @@ def read_final_hop_inventory(path: Path) -> ProviderRequestInventory:
 
 
 def read_gateway_inventory(path: Path) -> ProviderRequestInventory:
-    inventory = ProviderRequestInventory.model_validate_json(path.read_bytes())
+    inventory = ProviderRequestInventory.model_validate(
+        _load_provider_json(path.read_bytes())
+    )
     observation = inventory.observation
     if observation.boundary != "gateway_ingress":
         raise ValueError(
