@@ -7,6 +7,7 @@ declared parameter is present, and the only additions are the OpenHands
 reach the MCP server exactly as the LLM sent them.
 """
 
+import asyncio
 import itertools
 from typing import Any
 from unittest.mock import Mock
@@ -88,16 +89,17 @@ def schemas_with_arguments(
 _tool_ids = itertools.count()
 
 
-def _mcp_tool(input_schema: dict[str, Any]) -> MCPToolDefinition:
+def _mcp_tool(input_schema: dict[str, Any], client: MCPClient) -> MCPToolDefinition:
     mcp_tool = mcp.types.Tool(
-        name=f"tool_{next(_tool_ids)}", description="test", input_schema=input_schema
+        name=f"property_tool_{next(_tool_ids)}", input_schema=input_schema
     )
-    return MCPToolDefinition.create(mcp_tool, Mock(spec=MCPClient))[0]
+    return MCPToolDefinition.create(mcp_tool, client)[0]
 
 
 def _rendered_parameters(
-    tool: MCPToolDefinition, add_security_risk_prediction: bool
+    input_schema: dict[str, Any], add_security_risk_prediction: bool
 ) -> tuple[dict[str, Any], dict[str, Any]]:
+    tool = _mcp_tool(input_schema, Mock(spec=MCPClient))
     chat = tool.to_openai_tool(
         add_security_risk_prediction=add_security_risk_prediction
     )["function"].get("parameters")
@@ -126,9 +128,7 @@ def _parameter_paths(
 def test_chat_and_responses_expose_the_same_parameters(
     input_schema: dict[str, Any], add_security_risk_prediction: bool
 ):
-    chat, responses = _rendered_parameters(
-        _mcp_tool(input_schema), add_security_risk_prediction
-    )
+    chat, responses = _rendered_parameters(input_schema, add_security_risk_prediction)
 
     assert _parameter_paths(chat) == _parameter_paths(responses)
 
@@ -139,9 +139,7 @@ def test_rendered_parameters_are_the_declared_ones(
 ):
     declared = _parameter_paths(input_schema)
 
-    for rendered in _rendered_parameters(
-        _mcp_tool(input_schema), add_security_risk_prediction
-    ):
+    for rendered in _rendered_parameters(input_schema, add_security_risk_prediction):
         rendered_paths = _parameter_paths(rendered)
         assert declared <= rendered_paths
         assert rendered_paths - declared <= INJECTED_PATHS
@@ -153,7 +151,15 @@ def test_call_arguments_reach_the_server_unchanged(
 ):
     input_schema, arguments = schema_and_arguments
 
-    action = _mcp_tool(input_schema).action_from_arguments(dict(arguments))
+    client = Mock(spec=MCPClient)
+    client.is_connected.return_value = True
+    client.call_tool_mcp.return_value = mcp.types.CallToolResult(content=[])
+    client.call_async_from_sync.side_effect = lambda fn, *, timeout, **kw: asyncio.run(
+        fn(**kw)
+    )
+    tool = _mcp_tool(input_schema, client)
 
-    assert action.data == arguments
-    assert action.to_mcp_arguments() == arguments
+    observation = tool(tool.action_from_arguments(dict(arguments)))
+
+    assert not observation.is_error
+    client.call_tool_mcp.assert_awaited_once_with(name=tool.name, arguments=arguments)

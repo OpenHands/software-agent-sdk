@@ -26,9 +26,8 @@ from openhands.sdk.tool import ToolExecutor
 from openhands.sdk.workspace import LocalWorkspace
 
 
-# No deadline: xdist and --forked runs make per-example timing too noisy to
-# gate on. No example database, so runs leave nothing behind in the checkout;
-# print_blob lets a CI failure be replayed locally with @reproduce_failure.
+# Per-example timing is noisy under xdist and --forked. CI failures can be
+# replayed with @reproduce_failure without sharing an example database.
 settings.register_profile("openhands", deadline=None, database=None, print_blob=True)
 settings.load_profile("openhands")
 

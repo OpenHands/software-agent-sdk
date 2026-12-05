@@ -9,6 +9,7 @@ working text ("" for a side the file is missing from), each normalised the way
 ``str.splitlines`` splits it.
 """
 
+import os
 import subprocess
 import tempfile
 from pathlib import Path
@@ -70,7 +71,10 @@ def test_git_changes_and_diffs_match_working_tree_model(data: st.DataObject) -> 
         label="untracked",
     )
 
-    with tempfile.TemporaryDirectory() as workdir:
+    with tempfile.TemporaryDirectory() as workdir, pytest.MonkeyPatch.context() as mp:
+        mp.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+        mp.setenv("GIT_CONFIG_NOSYSTEM", "1")
+        mp.setenv("XDG_CONFIG_HOME", workdir)
         repo = Path(workdir)
         git(repo, "init", "-q")
         for name, text in committed.items():
@@ -105,9 +109,8 @@ def test_git_changes_and_diffs_match_working_tree_model(data: st.DataObject) -> 
         changes = get_git_changes(repo, ref="HEAD")
         assert sorted((str(c.path), c.status.value) for c in changes) == expected
 
-        with pytest.MonkeyPatch.context() as mp:
-            mp.chdir(repo)
-            for name in sorted(committed.keys() | working.keys()):
-                diff = get_git_diff(name, ref="HEAD")
-                assert diff.original == normalised(committed.get(name, "")), name
-                assert diff.modified == normalised(working.get(name, "")), name
+        mp.chdir(repo)
+        for name in sorted(committed.keys() | working.keys()):
+            diff = get_git_diff(name, ref="HEAD")
+            assert diff.original == normalised(committed.get(name, "")), name
+            assert diff.modified == normalised(working.get(name, "")), name

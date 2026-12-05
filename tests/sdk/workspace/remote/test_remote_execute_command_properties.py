@@ -17,8 +17,7 @@ from uuid import UUID
 import httpx
 from hypothesis import given, strategies as st
 
-from openhands.sdk.workspace.models import CommandResult
-from openhands.sdk.workspace.remote.remote_workspace_mixin import RemoteWorkspaceMixin
+from openhands.sdk.workspace import RemoteWorkspace
 
 
 OUTPUT_TEXT = st.text(max_size=3)
@@ -85,6 +84,7 @@ class FakeBashEventsServer:
 
     def _release_pending_chunks(self) -> None:
         self.polls += 1
+        assert self.polls <= MAX_REQUESTS, "command never completed"
         if self.polls > len(self.released_per_poll):
             due = len(self.pending)
         else:
@@ -93,7 +93,7 @@ class FakeBashEventsServer:
             self._store(event)
         del self.pending[:due]
 
-    def _search(self, params: dict[str, Any]) -> dict[str, Any]:
+    def _search(self, params: httpx.QueryParams) -> dict[str, Any]:
         self._release_pending_chunks()
         items = [
             e
@@ -123,30 +123,14 @@ class FakeBashEventsServer:
             "next_page_id": rest[0]["id"] if rest else None,
         }
 
-    def handle(self, request: dict[str, Any]) -> httpx.Response:
-        url: str = request["url"]
-        if url.endswith("/bash/start_bash_command"):
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/bash/start_bash_command":
             body: dict[str, Any] = {"id": self.command_id, "kind": "BashCommand"}
-        elif url.endswith("/bash/bash_events/search"):
-            body = self._search(request.get("params") or {})
+        elif request.url.path == "/api/bash/bash_events/search":
+            body = self._search(request.url.params)
         else:
-            raise AssertionError(f"unexpected request to {url}")
-        return httpx.Response(
-            200, json=body, request=httpx.Request(request["method"], url)
-        )
-
-
-def execute_against(server: FakeBashEventsServer) -> CommandResult:
-    workspace = RemoteWorkspaceMixin(host="http://agent-server", working_dir="/w")
-    generator = workspace._execute_command_generator("cmd", None, 30.0)
-    with patch("time.sleep"):
-        request = next(generator)
-        for _ in range(MAX_REQUESTS):
-            try:
-                request = generator.send(server.handle(request))
-            except StopIteration as stop:
-                return stop.value
-    raise AssertionError(f"no result after {MAX_REQUESTS} requests")
+            raise AssertionError(f"unexpected request to {request.url}")
+        return httpx.Response(200, json=body)
 
 
 @given(
@@ -163,7 +147,15 @@ def test_execute_command_returns_own_output_exactly_once(
 ) -> None:
     server = FakeBashEventsServer(earlier_outputs, chunks, exit_code, released_per_poll)
 
-    result = execute_against(server)
+    workspace = RemoteWorkspace(host="http://agent-server", working_dir="/w")
+    with (
+        httpx.Client(
+            base_url=workspace.host, transport=httpx.MockTransport(server.handle)
+        ) as client,
+        patch.object(httpx, "Client", return_value=client),
+        patch("time.sleep"),
+    ):
+        result = workspace.execute_command("cmd")
 
     assert result.stdout == "".join(stdout for stdout, _ in chunks)
     assert result.stderr == "".join(stderr for _, stderr in chunks)

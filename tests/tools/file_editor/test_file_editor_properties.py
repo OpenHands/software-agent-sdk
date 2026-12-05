@@ -10,6 +10,7 @@ the same numbers.
 
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 from hypothesis import settings, strategies as st
 from hypothesis.stateful import (
@@ -60,7 +61,8 @@ class FileEditorMatchesTextModel(RuleBasedStateMachine):
         super().__init__()
         self.workdir = tempfile.TemporaryDirectory()
         self.path = Path(self.workdir.name) / "file.txt"
-        self.editor = FileEditor(workspace_root=self.workdir.name)
+        with patch.object(tempfile, "tempdir", self.workdir.name):
+            self.editor = FileEditor(workspace_root=self.workdir.name)
         self.text = ""
         self.undo_stack: list[str] = []
 

@@ -113,6 +113,7 @@ def test_paged_search_returns_filtered_sorted_events(
                 page_id=page_id,
                 limit=limit,
             )
+            assert page_id is None or page.items
             assert len(page.items) <= limit
             assert page.next_page_id is None or len(page.items) == limit
             collected += [e.id for e in page.items]

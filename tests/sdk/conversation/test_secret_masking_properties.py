@@ -146,17 +146,27 @@ def test_masking_an_event_only_redacts_content(
 ) -> None:
     # The secret is a piece of some string in the event, so it collides with a
     # content or a structural value.
+    event = event.model_copy(
+        update={"id": str(data.draw(st.uuids())), "timestamp": "2025-01-02T03:04:05Z"}
+    )
     source = data.draw(
         st.sampled_from(_strings_in(event.model_dump(mode="json"))), label="source"
     )
     start = data.draw(st.integers(0, len(source) - 1), label="start")
     end = data.draw(st.integers(start + 1, min(start + 8, len(source))), label="end")
     registry = SecretRegistry()
-    registry.update_secrets({"SECRET": source[start:end]})
+    secret = source[start:end]
+    registry.update_secrets({"SECRET": secret})
 
     masked = registry.mask_secrets_in_model(event)
 
     assert masked.model_dump(include=STRUCTURAL_FIELDS) == event.model_dump(
         include=STRUCTURAL_FIELDS
     )
+    if isinstance(event, (MessageEvent, ObservationEvent)):
+        assert isinstance(masked, (MessageEvent, ObservationEvent))
+        (original_text,) = event.to_llm_message().content
+        (masked_text,) = masked.to_llm_message().content
+        assert isinstance(original_text, TextContent)
+        assert masked_text == TextContent(text=original_text.text.replace(secret, MASK))
     assert Event.model_validate_json(masked.model_dump_json()) == masked

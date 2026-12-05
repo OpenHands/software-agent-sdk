@@ -121,7 +121,10 @@ def test_hard_context_reset_keeps_the_system_prompt(
     with patch.object(LLM, "generate", return_value=SUMMARY_RESPONSE):
         reset = condenser.hard_context_reset(view)
 
-    if reset is not None:
-        assert reset.forgotten_event_ids
-        assert system_prompt.id not in reset.forgotten_event_ids
-        assert reset.summary_offset is None or reset.summary_offset > 0
+    if len(view) == 1:
+        assert reset is None
+        return
+
+    assert reset is not None
+    assert reset.forgotten_event_ids == {event.id for event in view.events[1:]}
+    assert reset.summary_offset == 1
