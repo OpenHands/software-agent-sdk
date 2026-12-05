@@ -272,7 +272,7 @@ async def batch_get_conversation_events_via_post(
     response_model=Success,
     responses=error_responses(
         {
-            Conflict: "Gateway run in progress; message not saved",
+            Conflict: "Gateway run in progress or trajectory input conflict",
             RateLimited: "Message saved but server run capacity is full",
         }
     ),
@@ -287,7 +287,10 @@ async def send_message(
 ) -> Success | JSONResponse:
     """Send a message to a conversation.
 
-    A 409 response means a gateway run is active and the message was not saved.
+    A gateway run in progress rejects the message with 409 before saving it.
+    For trajectory inputs, a 409 with ``trajectory_run_unresolved`` means the
+    message is saved but the previous run's outcome is unknown. Review the
+    conversation before resuming with POST /run.
     If starting the run returns 429, the message is already saved. Retry the
     conversation's /run endpoint instead of resending the message.
 
