@@ -46,6 +46,7 @@ from openhands.sdk.llm._response_stream import (
     async_response_events,
     completed_response as get_completed_response,
     response_events,
+    responses_stream_cost_header,
 )
 from openhands.sdk.llm._tokenizer import (
     ChatTemplateTokenizer,
@@ -1496,6 +1497,8 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         completed_response: ResponseCompletedEvent | None,
         collected_output_items: list[Any],
         session: LLMSession | None = None,
+        *,
+        stream: object = None,
     ) -> ResponsesAPIResponse:
         """Validate and patch the completed response from a Responses stream.
 
@@ -1522,6 +1525,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         session.telemetry.on_response(
             completed_resp,
             provider_info=self._provider_info,
+            wire_cost_header=responses_stream_cost_header(stream),
         )
         return completed_resp
 
@@ -2343,7 +2347,10 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
 
                 completed_response = get_completed_response(ret, completed_response)
                 return self._finalize_stream_response(
-                    completed_response, collected_output_items, session
+                    completed_response,
+                    collected_output_items,
+                    session,
+                    stream=ret,
                 )
 
             raise AssertionError(f"Expected ResponsesAPIResponse, got {type(ret)}")
@@ -2537,7 +2544,10 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
 
                 completed_response = get_completed_response(ret, completed_response)
                 return self._finalize_stream_response(
-                    completed_response, collected_output_items, session
+                    completed_response,
+                    collected_output_items,
+                    session,
+                    stream=ret,
                 )
 
             raise AssertionError(f"Expected ResponsesAPIResponse, got {type(ret)}")
