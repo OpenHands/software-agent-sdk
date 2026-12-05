@@ -807,6 +807,7 @@ def _worker_digest(event: dict[str, Any]) -> str:
 
 _MODEL_STATUSES = {"completed", "failed", "aborted"}
 _RUN_OUTCOMES = {status.value for status in ConversationExecutionStatus} | {"cancelled"}
+_INPUT_DISPATCH_OUTCOMES = {"finished", "stuck", "waiting_for_confirmation"}
 _OPERATION_KINDS = {
     "operation_start",
     "operation_end",
@@ -1217,6 +1218,78 @@ class _ChildCoverage:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class _InputEvent:
+    sequence: int
+    parent: str | None
+    latest_user: str | None
+    ingress: bool
+
+
+@dataclass
+class _InputDispatchCoverage:
+    report: Coverage
+    events: dict[str, _InputEvent] = field(default_factory=dict)
+    starts: dict[str, tuple[int, str | None]] = field(default_factory=dict)
+    pending: dict[str, set[str]] = field(default_factory=dict)
+
+    def event(self, record: Record, event: dict[str, Any]) -> None:
+        event_id = event["id"]
+        if event_id in self.events:
+            return
+        parent = event.get("parent_id")
+        previous = (
+            self.events.get(parent)
+            if isinstance(parent, str) and parent == record.data["parent_id"]
+            else None
+        )
+        user = event["kind"] == "MessageEvent" and event["source"] == "user"
+        latest = previous.latest_user if previous is not None else None
+        self.events[event_id] = _InputEvent(
+            sequence=record.sequence,
+            parent=parent if previous is not None else None,
+            latest_user=event_id if user else latest,
+            ingress=(
+                user
+                and bool(record.data.get("ingress_ref"))
+                and event["llm_message"]["role"] == "user"
+            ),
+        )
+
+    def start(self, run_id: str, sequence: int, head: Any) -> None:
+        event = self.events.get(head) if isinstance(head, str) else None
+        if head is not None and event is None:
+            return
+        self.starts[run_id] = (sequence, event.latest_user if event else None)
+        if isinstance(head, str) and event is not None and event.ingress:
+            self._dispatch(head, run_id)
+
+    def observe(self, run_id: str, event_id: str) -> None:
+        start = self.starts.get(run_id)
+        event = self.events.get(event_id)
+        if start is None or event is None or not event.ingress:
+            return
+        sequence, latest_user = start
+        if event.sequence > sequence or event_id == latest_user:
+            self.pending.setdefault(run_id, set()).add(event_id)
+
+    def end(self, run_id: str, head: Any, status: Any) -> None:
+        self.starts.pop(run_id, None)
+        pending = self.pending.pop(run_id, None)
+        if status not in _INPUT_DISPATCH_OUTCOMES:
+            return
+        while pending and isinstance(head, str) and (event := self.events.get(head)):
+            if head in pending:
+                self._dispatch(head, run_id)
+                pending.remove(head)
+            head = event.parent
+
+    def _dispatch(self, event_id: str, run_id: str) -> None:
+        runs = self.report.input_dispatches.setdefault(event_id, [])
+        if run_id not in runs:
+            runs.append(run_id)
+
+
 def coverage(
     records: Iterator[DecodedRecord],
     *,
@@ -1227,7 +1300,7 @@ def coverage(
     tools = _ToolCoverage(result)
     models = _ModelCoverage(result, provider_fingerprint_version)
     children = _ChildCoverage(result, tools, models)
-    root_inputs: set[str] = set()
+    inputs = _InputDispatchCoverage(result)
     for item in records:
         record, data = item.record, item.record.data
         result.through = record.sequence
@@ -1265,13 +1338,13 @@ def coverage(
                     result.observed_gaps.append(f"invalid_run_end:{record.run_id}")
                 if data.get("child_conversation_id"):
                     result.child_runs.add(record.run_id)
-                elif (
-                    record.kind == "run_start"
-                    and isinstance(branch_head := data.get("branch_head"), str)
-                    and branch_head in root_inputs
-                ):
-                    result.input_dispatches.setdefault(branch_head, []).append(
-                        record.run_id
+                elif record.kind == "run_start":
+                    inputs.start(
+                        record.run_id, record.sequence, data.get("branch_head")
+                    )
+                else:
+                    inputs.end(
+                        record.run_id, data.get("branch_head"), data.get("status")
                     )
                 result.runs[record.run_id] = data.get("status", "unfinished")
             case "input_dispatch":
@@ -1279,15 +1352,14 @@ def coverage(
                 if (
                     record.run_id is None
                     or data.get("child_conversation_id")
+                    or item.payloads
                     or result.events.get(event_id) != "MessageEvent"
                 ):
                     result.observed_gaps.append(
                         f"unbound_input_dispatch:{record.sequence}"
                     )
-                elif event_id in root_inputs:
-                    runs = result.input_dispatches.setdefault(event_id, [])
-                    if record.run_id not in runs:
-                        runs.append(record.run_id)
+                else:
+                    inputs.observe(record.run_id, event_id)
             case "attempt_start":
                 models.provider_start(item)
                 models.attempt_start(record)
@@ -1316,6 +1388,8 @@ def coverage(
                     result.missing_links.add(f"parent:{parent}")
                 result.events[event_id] = kind
                 child = data.get("child_conversation_id", "")
+                if not child:
+                    inputs.event(record, event)
                 result.native_events.setdefault(child, []).append(
                     (event_id, digest(encode(event)))
                 )
@@ -1343,8 +1417,6 @@ def coverage(
                     else:
                         result.inputs[ref] = checksum
                         result.input_events[ref] = event_id
-                        if not child:
-                            root_inputs.add(event_id)
                 action_id = data["action_id"]
                 if action_id is not None and action_id not in result.actions:
                     result.missing_links.add(f"action:{action_id}")

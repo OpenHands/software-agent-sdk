@@ -213,13 +213,16 @@ conversations, supply the full verified ingress inventory, including requested,
 dispatched, ambiguous, accepted, completed, and cancelled records. Run-requested
 input and launch receipts with accepted native messages require a completed
 dispatch disposition and a root run bound to the exact accepted event.
-An exact run-start branch head or a native input observation made during the
-run supplies that binding. An event appended during a run can survive in the
-archive without being selected, even when the completed receipt and provider
-census both match. Inputs explicitly submitted without a run need only their
-accepted event binding. The comparison authorizes the checked dispatch map
-through its digest. Older source comparisons require a fresh comparison with
-their original receipts and archive. For conversations with no Cloud inputs,
+An exact run-start branch head supplies that binding. An input dispatch marker
+must be in the run and point to either the latest user message on the starting
+branch or an input appended during the run. It qualifies when the run finishes,
+gets stuck, or waits for confirmation and its terminal branch contains the input.
+A historical input can
+appear in a later prompt's context and have a marker even when the run selected
+a different input. Keep an unproven completion on hold. Inputs explicitly
+submitted without a run need only their accepted event binding. The comparison
+authorizes the checked dispatch map through its digest. Recompare older source
+archives using their original receipts. For conversations with no Cloud inputs,
 use an empty expected-input map and omit the
 ingress file. Unresolved admissions and requests block eligibility.
 The SDK records provider options it cannot safely
