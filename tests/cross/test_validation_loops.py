@@ -243,7 +243,10 @@ def test_validation_details_round_trip_and_old_events_load(make_conversation):
         {"type": "literal_error", "loc": ["task_list", 0, "status"]}
     ]
     assert "sensitive argument" not in json.dumps(data["validation_errors"])
-    assert AgentErrorEvent.model_validate_json(error.model_dump_json()) == error
+    restored = AgentErrorEvent.model_validate_json(error.model_dump_json())
+    assert error.action_id is not None
+    assert restored.action_id is None
+    assert restored.model_dump(mode="json") == data
     data.pop("validation_errors")
     assert AgentErrorEvent.model_validate(data).validation_errors is None
 

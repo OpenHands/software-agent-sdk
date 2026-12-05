@@ -146,7 +146,9 @@ def test_agent_error_event_serialization() -> None:
         error="Something went wrong", tool_call_id="call_001", tool_name="test_tool"
     )
 
-    json_data = event.model_dump_json()
+    projected = event._with_legacy_tool_outcome_shape()
+    assert projected is event
+    json_data = projected.model_dump_json()
     deserialized = AgentErrorEvent.model_validate_json(json_data)
     assert deserialized == event
     assert "cancelled" not in event.model_dump()
