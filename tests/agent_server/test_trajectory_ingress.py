@@ -889,6 +889,70 @@ def test_explicit_run_reconciles_exact_crashed_input(pilot, monkeypatch, mode):
     assert len(calls) == sum(receiver.admissions.values()) == 2
 
 
+def test_same_key_waits_for_explicit_resume_outcome(pilot, monkeypatch):
+    client, receiver, service = pilot
+    reference = uuid4()
+    route = f"/api/conversations/{service.stored.id}"
+    message = user_message(reference, run=True)
+    headers = {"Idempotency-Key": str(reference)}
+    same_key_started = ThreadEvent()
+    release_same_key = ThreadEvent()
+    provider_started = ThreadEvent()
+    release_provider = ThreadEvent()
+    run = service._run
+
+    async def lose_dispatch(*args):
+        raise Unavailable("simulated failure before admission")
+
+    async def hold_same_key(*args, **kwargs):
+        if kwargs.get("recover_saved_input"):
+            same_key_started.set()
+            while not release_same_key.is_set():
+                await asyncio.sleep(0.01)
+        return await run(*args, **kwargs)
+
+    async def resolve_metadata(self):
+        return None
+
+    async def provider(self, messages, **kwargs):
+        provider_started.set()
+        while not release_provider.is_set():
+            await asyncio.sleep(0.01)
+        return _make_response()
+
+    with monkeypatch.context() as fault:
+        fault.setattr(service, "_dispatch_trajectory_input", lose_dispatch)
+        assert (
+            client.post(f"{route}/events", json=message, headers=headers).status_code
+            == 503
+        )
+    monkeypatch.setattr(service, "_run", hold_same_key)
+    monkeypatch.setattr(LocalConversation, "_arun", _REAL_ARUN)
+    monkeypatch.setattr(LLM, "aresolve_runtime_metadata", resolve_metadata)
+    monkeypatch.setattr(LLM, "agenerate", provider)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        retry = executor.submit(
+            client.post, f"{route}/events", json=message, headers=headers
+        )
+        try:
+            assert same_key_started.wait(5)
+            assert client.post(f"{route}/run").status_code == 200
+            assert provider_started.wait(5)
+            release_same_key.set()
+            assert retry.result(timeout=5).status_code == 503
+            assert "completed" not in receipts_on_disk(service, reference)
+        finally:
+            release_same_key.set()
+            release_provider.set()
+    client.portal.call(service.wait_for_run_completion)
+    wait_for(lambda: len(receiver.receipts.get(reference.hex, [])) == 3)
+    assert (
+        client.post(f"{route}/events", json=message, headers=headers).status_code == 200
+    )
+    assert sum(receiver.admissions.values()) == 1
+
+
 @pytest.mark.parametrize("marker", ["pending", "resolved"])
 def test_legacy_dispatch_without_completed_is_unresolved(pilot, monkeypatch, marker):
     client, receiver, service = pilot
@@ -1021,7 +1085,14 @@ def test_queued_input_waits_for_followup_dispatch(
 
 @pytest.mark.parametrize(
     "outcome",
-    ["interrupt", "next_step", "after_timeout", "restart_before_explicit_run"],
+    [
+        "interrupt",
+        "next_step",
+        "after_timeout",
+        "restart_before_explicit_run",
+        "restart_before_new_key",
+        "restart_with_legacy_context_marker",
+    ],
 )
 def test_followup_requires_its_own_native_dispatch(pilot, monkeypatch, outcome):
     client, receiver, service = pilot
@@ -1054,10 +1125,13 @@ def test_followup_requires_its_own_native_dispatch(pilot, monkeypatch, outcome):
     monkeypatch.setattr(LLM, "aresolve_runtime_metadata", resolve_metadata)
     monkeypatch.setattr(LLM, "agenerate", provider)
     monkeypatch.setattr(LocalConversation, "_arun", _REAL_ARUN)
+    restarted = outcome.startswith("restart_")
+    legacy_marker = outcome == "restart_with_legacy_context_marker"
+    newer_run = outcome == "restart_before_new_key" or legacy_marker
     monkeypatch.setattr(
         event_service_module,
         "QUEUED_INPUT_DISPATCH_TIMEOUT_SECONDS",
-        0.05 if outcome in {"after_timeout", "restart_before_explicit_run"} else 4,
+        0.05 if outcome == "after_timeout" or restarted else 4,
     )
 
     first, followup, queued = uuid4(), uuid4(), uuid4()
@@ -1101,23 +1175,37 @@ def test_followup_requires_its_own_native_dispatch(pilot, monkeypatch, outcome):
                 assert "completed" not in receipts_on_disk(service, followup)
                 assert journal.get_record(marker_key) is None
                 return
-            if outcome in {"after_timeout", "restart_before_explicit_run"}:
+            if outcome == "after_timeout" or restarted:
                 assert request.result(timeout=5).status_code == 503
-                if outcome == "restart_before_explicit_run":
+                if restarted:
                     service = client.portal.call(reload_events, client, service)
-                queued_message = user_message(queued, run=False)
-                queued_message["content"][0]["text"] = "run false input"
+                if legacy_marker:
+                    original_start = service._native_input_at_start
+
+                    def admit_history(*args):
+                        _, input_id = original_start(*args)
+                        return -1, input_id
+
+                    monkeypatch.setattr(
+                        service, "_native_input_at_start", admit_history
+                    )
+                queued_message = user_message(queued, run=newer_run)
+                queued_message["content"][0]["text"] = "newer input"
                 response = client.post(
                     f"{route}/events",
                     json=queued_message,
                     headers={"Idempotency-Key": str(queued)},
                 )
                 assert response.status_code == 200
-                assert calls == [["test input"]]
-                assert set(receipts_on_disk(service, queued)) == {
+                phases = {
                     "requested",
                     "accepted",
                 }
+                if newer_run:
+                    phases.add("completed")
+                else:
+                    assert calls == [["test input"]]
+                assert set(receipts_on_disk(service, queued)) == phases
             if outcome == "restart_before_explicit_run":
                 assert client.post(f"{route}/run").status_code == 200
             release_first.set()
@@ -1126,18 +1214,22 @@ def test_followup_requires_its_own_native_dispatch(pilot, monkeypatch, outcome):
                 assert request.result(timeout=5).status_code == 200
 
         client.portal.call(service.wait_for_run_completion)
-        if outcome == "restart_before_explicit_run":
+        if restarted:
             assert journal.get_record(marker_key) is None
             wait_for(lambda: len(receiver.admissions) == 2)
             (run_id,) = receiver.admissions.keys() - {run_id}
             marker_key = f"input_dispatch:{run_id}:{followup}"
-            assert journal.get_record(marker_key) is None
-            assert "followup input" in calls[1] and "run false input" in calls[1]
+            assert "followup input" in calls[1] and "newer input" in calls[1]
+            assert (journal.get_record(marker_key) is not None) is legacy_marker
+            if legacy_marker:
+                marker_path = service._input_run_path(str(followup))
+                wait_for(lambda: marker_path.read_text() == f"seen:{run_id}")
+                service = client.portal.call(reload_events, client, service)
             response = client.post(f"{route}/events", json=b_message, headers=b_headers)
             assert response.status_code == 409
             assert response.json()["trajectory_run_unresolved"] is True
             assert "completed" not in receipts_on_disk(service, followup)
-            assert "completed" not in receipts_on_disk(service, queued)
+            assert ("completed" in receipts_on_disk(service, queued)) is newer_run
             assert len(calls) == 2
             return
         marker = journal.get_record(marker_key)
@@ -1146,7 +1238,7 @@ def test_followup_requires_its_own_native_dispatch(pilot, monkeypatch, outcome):
         assert witness.get_record(marker_key) is not None
         assert "followup input" in calls[1]
         if outcome == "after_timeout":
-            assert "run false input" in calls[1]
+            assert "newer input" in calls[1]
             assert journal.get_record(f"input_dispatch:{run_id}:{queued}") is None
             wait_for(
                 lambda: (

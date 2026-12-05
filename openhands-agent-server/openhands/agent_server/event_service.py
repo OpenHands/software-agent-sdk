@@ -323,6 +323,17 @@ class _RunDispatch:
         self.changed.set()
 
 
+def _latest_user_input(events: EventLog, head: str) -> str | None:
+    return next(
+        (
+            event.id
+            for event in events.walk_back(head)
+            if isinstance(event, MessageEvent) and event.source == "user"
+        ),
+        None,
+    )
+
+
 class _SavedInputMoved(Exception):
     pass
 
@@ -1468,9 +1479,10 @@ class EventService:
         start = journal.get_record(f"run_start:{run_id}")
         if start is None:
             return False
-        if start.data.get("branch_head") != event_id or (
-            resumed and isinstance(conversation.agent, ACPAgent)
-        ):
+        start_head = start.data.get("branch_head")
+        acp = isinstance(conversation.agent, ACPAgent)
+        observed = None
+        if start_head != event_id or (resumed and acp):
             observed = journal.get_record(f"input_dispatch:{run_id}:{event_id}")
             if (
                 observed is None
@@ -1485,11 +1497,31 @@ class EventService:
             ConversationExecutionStatus.WAITING_FOR_CONFIRMATION,
         }:
             return False
+        if observed is not None and not (
+            start.sequence < observed.sequence < end.sequence
+        ):
+            return False
         head = end.data.get("branch_head")
         if not isinstance(head, str):
             return False
         with conversation._state as state:
-            return head in state.events and any(
+            if event_id not in state.events or head not in state.events:
+                return False
+            if not acp and start_head != event_id:
+                if isinstance(start_head, str) and start_head in state.events:
+                    if (
+                        state.events.get_index(event_id)
+                        <= state.events.get_index(start_head)
+                        and _latest_user_input(state.events, start_head) != event_id
+                    ):
+                        return False
+                elif start_head is None:
+                    saved = journal.get_record(f"event:{event_id}")
+                    if saved is None or saved.sequence <= start.sequence:
+                        return False
+                else:
+                    return False
+            return any(
                 event.id == event_id
                 for event in state.events.walk_back(head, until=event_id)
             )
@@ -1515,8 +1547,18 @@ class EventService:
         assert outbox is not None
 
         def admitted(run: Run, seen: bool) -> None:
-            phase = "seen" if seen else "attempt"
-            self._save_input_run(event_id, f"{phase}:{run.run_id}")
+            with self._input_run_write_lock:
+                if seen:
+                    with suppress(FileNotFoundError):
+                        stored = self._input_run_path(event_id).read_text()
+                        if stored.startswith("resume:"):
+                            raise Unavailable(
+                                "Trajectory input run disposition is unresolved"
+                            )
+                        if stored == "resolved":
+                            return
+                phase = "seen" if seen else "attempt"
+                self._save_input_run(event_id, f"{phase}:{run.run_id}")
 
         try:
             if disposition == "claimed":
@@ -1605,39 +1647,41 @@ class EventService:
                 "Trajectory input run disposition is unavailable"
             ) from error
 
+    def _native_input_at_start(
+        self, conversation: LocalConversation, head: str | None
+    ) -> tuple[int, str | None]:
+        with conversation._state as state:
+            if head is None or head not in state.events:
+                return len(state.events) - 1, None
+            index = state.events.get_index(head)
+            if (
+                self._input_dispatch_watch
+                and state.execution_status != ConversationExecutionStatus.FINISHED
+            ):
+                if head in self._input_dispatch_watch:
+                    return index, head
+                latest = _latest_user_input(state.events, head)
+                if latest in self._input_dispatch_watch:
+                    return index, latest
+            return index, None
+
     def _record_resumed_input(
         self,
         conversation: LocalConversation,
         capture: ShadowCapture,
         run_id: str,
-        head: str | None,
-    ) -> str | None:
-        if head is None or not self._input_dispatch_watch:
-            return None
-        with conversation._state as state:
-            if head not in state.events:
-                return None
-            saved = next(
-                (
-                    event
-                    for event in state.events.walk_back(head)
-                    if isinstance(event, MessageEvent) and event.source == "user"
-                ),
-                None,
-            )
-        if saved is None or saved.id not in self._input_dispatch_watch:
-            return None
+        event_id: str,
+    ) -> None:
         stored = "new"
         with suppress(FileNotFoundError):
-            stored = self._input_run_path(saved.id).read_text()
+            stored = self._input_run_path(event_id).read_text()
         phase, _, previous_run = stored.partition(":")
         if phase not in {"attempt", "seen", "resume"} or not (
             self._input_run_reached_outcome(
-                conversation, capture, saved.id, previous_run, phase == "resume"
+                conversation, capture, event_id, previous_run, phase == "resume"
             )
         ):
-            self._save_input_run(saved.id, f"resume:{run_id}")
-        return saved.id
+            self._save_input_run(event_id, f"resume:{run_id}")
 
     def _complete_resumed_input(
         self,
@@ -2683,7 +2727,8 @@ class EventService:
             )
             self._run_dispatch = dispatch
             resumed_input: str | None = None
-            direct_start_index: int | None = None
+            native_start_index: int | None = None
+            native_start_input: str | None = None
 
             def persist_observed_input(run_id: str, event_id: str) -> None:
                 loop.run_in_executor(
@@ -2711,42 +2756,39 @@ class EventService:
                     persist_observed_input(dispatch.ticket.run_id, event_id)
 
             def start_dispatch(head: str | None) -> None:
-                nonlocal resumed_input, direct_start_index
+                nonlocal resumed_input, native_start_index, native_start_input
                 if recover_saved_input and head != input_id:
                     loop.call_soon_threadsafe(mark_dispatch, False)
                     raise _SavedInputMoved()
+                if isinstance(conversation, LocalConversation):
+                    native_start_index, native_start_input = (
+                        self._native_input_at_start(conversation, head)
+                    )
                 if (
                     direct_run is not None
                     and capture is not None
                     and isinstance(conversation, LocalConversation)
+                    and native_start_input is not None
                 ):
-                    with conversation._state as state:
-                        direct_start_index = (
-                            state.events.get_index(head)
-                            if head is not None and head in state.events
-                            else len(state.events) - 1
+                    try:
+                        self._record_resumed_input(
+                            conversation,
+                            capture,
+                            direct_run.reference,
+                            native_start_input,
                         )
-                        can_resume = (
-                            state.execution_status
-                            != ConversationExecutionStatus.FINISHED
-                        )
-                    if can_resume:
-                        try:
-                            resumed_input = self._record_resumed_input(
-                                conversation, capture, direct_run.reference, head
-                            )
-                        except (
-                            Unavailable,
-                            OSError,
-                            ValueError,
-                            sqlite3.Error,
-                            ConversationOwnershipLostError,
-                        ):
-                            logger.warning(
-                                "Resumed trajectory input could not be recorded"
-                            )
-                    if resumed_input is None:
-                        head = None
+                        resumed_input = native_start_input
+                    except (
+                        Unavailable,
+                        OSError,
+                        ValueError,
+                        sqlite3.Error,
+                        ConversationOwnershipLostError,
+                    ):
+                        logger.warning("Resumed trajectory input could not be recorded")
+                        native_start_input = None
+                if head in self._input_dispatch_watch and head != native_start_input:
+                    head = None
                 loop.call_soon_threadsafe(mark_dispatch, True, head)
 
             ticket = admission
@@ -2760,14 +2802,14 @@ class EventService:
                     ):
                         return
                     if (
-                        direct_start_index is not None
-                        and event_id != resumed_input
+                        native_start_index is not None
+                        and event_id != native_start_input
                         and isinstance(conversation, LocalConversation)
                         and not isinstance(conversation.agent, ACPAgent)
                     ):
                         # The native model call observes older messages as context.
                         with conversation._state as state:
-                            if state.events.get_index(event_id) <= direct_start_index:
+                            if state.events.get_index(event_id) <= native_start_index:
                                 return
                     scheduled_observations.add(event_id)
                     admission.capture.append(
