@@ -102,6 +102,39 @@ def test_basic_command_execution(windows_session) -> None:
     assert "Hello from Windows terminal" in obs.text
 
 
+def test_non_ascii_text_in_a_command_reaches_powershell_unchanged(
+    windows_session,
+) -> None:
+    """Typed non-ASCII text must arrive as the same characters.
+
+    Windows PowerShell used to read stdin with the OEM code page (437 on en-US
+    Windows), so the UTF-8 bytes of ``é`` arrived as two box-drawing characters.
+    """
+    text = "café 中文"
+    code_points = " ".join(str(ord(char)) for char in text)
+
+    obs = windows_session.execute(
+        TerminalAction(command=f"[int[]][char[]]'{text}' -join ' '")
+    )
+
+    assert obs.exit_code == 0
+    assert code_points in obs.text
+
+
+def test_non_ascii_output_is_returned_unchanged(windows_session) -> None:
+    """Text PowerShell itself produces must come back as the same characters.
+
+    Windows PowerShell used to write stdout with the OEM code page, so ``é``
+    came back as U+FFFD and Chinese characters as ``?``.
+    """
+    obs = windows_session.execute(
+        TerminalAction(command="-join [char[]](99, 97, 102, 233, 32, 20013, 25991)")
+    )
+
+    assert obs.exit_code == 0
+    assert "café 中文" in obs.text
+
+
 @pytest.mark.parametrize(
     ("command", "expected"),
     [
