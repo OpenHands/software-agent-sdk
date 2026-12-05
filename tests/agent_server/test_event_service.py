@@ -42,6 +42,7 @@ from openhands.agent_server.models import (
     StoredConversation,
 )
 from openhands.agent_server.pub_sub import Subscriber
+from openhands.agent_server.title_executor import TitleExecutor
 from openhands.sdk import LLM, Agent, AgentBase, Conversation, Message
 from openhands.sdk.agent import ACPAgent
 from openhands.sdk.context import AgentContext
@@ -3384,6 +3385,42 @@ class _SyncOnlyAgent(AgentBase):
 
     def step(self, conversation, on_event, on_token=None):
         pass
+
+
+@pytest.mark.asyncio
+async def test_close_drains_running_title_without_saving(event_service):
+    conversation = MagicMock()
+    event_service._conversation = conversation
+    event_service.save_meta = AsyncMock()
+    loop = asyncio.get_running_loop()
+    title_started = asyncio.Event()
+    release_title = threading.Event()
+
+    def generate_title():
+        loop.call_soon_threadsafe(title_started.set)
+        assert release_title.wait(5)
+        return "Generated Title"
+
+    with TitleExecutor(max_workers=1) as executor:
+        event_service._title_executor = executor
+        event_service.schedule_auto_title(
+            lambda: event_service._run_title(generate_title, result_wait_seconds=5)
+        )
+        try:
+            await asyncio.wait_for(title_started.wait(), timeout=2)
+            close = asyncio.create_task(event_service.close())
+            try:
+                with pytest.raises(TimeoutError):
+                    await asyncio.wait_for(asyncio.shield(close), timeout=0.05)
+                conversation.close.assert_not_called()
+            finally:
+                release_title.set()
+                await close
+        finally:
+            release_title.set()
+
+    conversation.close.assert_called_once()
+    event_service.save_meta.assert_not_called()
 
 
 class TestEventServiceClose:

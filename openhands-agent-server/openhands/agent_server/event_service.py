@@ -3,8 +3,8 @@ import contextvars
 import threading
 import time
 import traceback
-from collections.abc import Callable, Iterator, Mapping
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Awaitable, Callable, Iterator, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -38,6 +38,11 @@ from openhands.agent_server.models import (
 )
 from openhands.agent_server.pub_sub import PubSub, Subscriber
 from openhands.agent_server.server_details_router import update_last_execution_time
+from openhands.agent_server.title_executor import (
+    TitleExecutor,
+    prepare_title_llm,
+)
+from openhands.agent_server.utils import utc_now
 from openhands.sdk import LLM, AgentBase, Event, Message, TextContent, get_logger
 from openhands.sdk.agent import ACPAgent
 from openhands.sdk.agent.acp_agent import ACTIVITY_SIGNAL_INTERVAL
@@ -76,6 +81,7 @@ from openhands.sdk.conversation.state import (
     ConversationExecutionStatus,
     ConversationState,
 )
+from openhands.sdk.conversation.title_utils import generate_conversation_title
 from openhands.sdk.conversation.types import (
     GOAL_LOOP_SENDER,
     ConversationCallbackType,
@@ -126,6 +132,7 @@ INITIAL_STATE_PUSH_TIMEOUT_SECONDS = 0.5
 # How long a conversation start waits for MCP servers; slower servers' tools
 # join the agent once they are ready.
 MCP_STARTUP_BUDGET_SECONDS = 1.0
+_TITLE_CLOSE_GRACE_SECONDS = 1.0
 
 
 logger = get_logger(__name__)
@@ -325,6 +332,11 @@ class EventService:
     _lease_task: asyncio.Task | None = field(default=None, init=False)
     _external_lease_renewal: bool = field(default=False, init=False)
     _run_executor: ThreadPoolExecutor | None = field(default=None, init=False)
+    _title_executor: TitleExecutor | None = field(default=None, init=False)
+    _auto_title_task: asyncio.Task[None] | None = field(default=None, init=False)
+    _title_jobs: dict[asyncio.Future[Any], Future[Any]] = field(
+        default_factory=dict, init=False
+    )
     # Runs calls that may block on this conversation's state lock, which a run
     # holds across whole tool steps. On the shared default executor those
     # waiters starve lock-free work server-wide (other conversations' event
@@ -2555,9 +2567,14 @@ class EventService:
         await self._pub_sub.close_connections(code, reason)
 
     async def close(self):
+        self._closing = True
+        if self._auto_title_task is not None:
+            self._auto_title_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._auto_title_task
+            self._auto_title_task = None
         if self.bash_event_service is not None:
             await self.bash_event_service.close()
-        self._closing = True
         self._explicit_interrupt_generation += 1
         self._rerun_requested = False
         self._acp_internal_rerun_requested = False
@@ -2611,6 +2628,7 @@ class EventService:
 
         await self._pub_sub.close()
         await self._stream_pub_sub.close()
+        await self._drain_title_jobs()
         if self._conversation:
             await self.run_state_op(self._conversation.close)
             self._conversation = None
@@ -2633,22 +2651,111 @@ class EventService:
         present, registering it if needed. Then delegates to LocalConversation in an
         executor to avoid blocking the event loop.
         """
-        if not self._conversation:
+        conversation = self._conversation
+        if conversation is None:
             raise ServiceInactive()
 
         resolved_llm = llm
         if llm is not None:
             usage_id = llm.usage_id
             try:
-                resolved_llm = self._conversation.llm_registry.get(usage_id)
+                resolved_llm = conversation.llm_registry.get(usage_id)
             except KeyError:
-                self._conversation.llm_registry.add(llm)
+                conversation.llm_registry.add(llm)
                 resolved_llm = llm
 
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            None, self._conversation.generate_title, resolved_llm, max_length
+        title_llm, result_wait_seconds = prepare_title_llm(
+            resolved_llm or conversation.agent.llm
         )
+        title = await self._run_title(
+            partial(conversation.generate_title, title_llm, max_length),
+            result_wait_seconds=result_wait_seconds,
+        )
+        if title is not None:
+            return title
+
+        def fallback() -> str:
+            with conversation._state:
+                return generate_conversation_title(
+                    conversation._state.active_branch(), max_length=max_length
+                )
+
+        return await self.run_state_op(fallback)
+
+    def schedule_auto_title(
+        self, generate: Callable[[], Awaitable[str | None]]
+    ) -> None:
+        if (
+            self._closing
+            or self.stored.title is not None
+            or self._auto_title_task is not None
+        ):
+            return
+
+        async def generate_and_save() -> None:
+            try:
+                title = await generate()
+                if title and not self._closing and self.stored.title is None:
+                    await self.save_meta(
+                        self.stored.model_copy(
+                            update={"title": title, "updated_at": utc_now()}
+                        )
+                    )
+            except Exception:
+                logger.warning(
+                    "Auto-title generation failed for conversation %s",
+                    self.stored.id,
+                    exc_info=True,
+                )
+            finally:
+                self._auto_title_task = None
+
+        self._auto_title_task = asyncio.create_task(generate_and_save())
+
+    async def _run_title[R](
+        self,
+        generate: Callable[[], R],
+        *,
+        result_wait_seconds: float,
+        allow_queue: bool = False,
+    ) -> R | None:
+        if self._closing:
+            raise ServiceInactive()
+        if self._title_executor is None:
+            return await asyncio.get_running_loop().run_in_executor(None, generate)
+
+        def run() -> R:
+            if self._closing:
+                raise ServiceInactive()
+            return generate()
+
+        worker = await self._title_executor.try_submit(run, allow_queue=allow_queue)
+        if worker is None:
+            return None
+        future = asyncio.wrap_future(worker)
+        self._title_jobs[future] = worker
+
+        def forget(result: asyncio.Future[R]) -> None:
+            self._title_jobs.pop(result, None)
+            if not result.cancelled():
+                result.exception()
+
+        future.add_done_callback(forget)
+        try:
+            done, _ = await asyncio.wait((future,), timeout=result_wait_seconds)
+            return future.result() if done else None
+        except asyncio.CancelledError:
+            worker.cancel()
+            raise
+
+    async def _drain_title_jobs(self) -> None:
+        running = [
+            future for future, worker in self._title_jobs.items() if not worker.cancel()
+        ]
+        if running:
+            _, pending = await asyncio.wait(running, timeout=_TITLE_CLOSE_GRACE_SECONDS)
+            for future in pending:
+                future.cancel()
 
     async def ask_agent(self, question: str) -> str:
         """Ask the agent a simple question without affecting conversation state.
@@ -2805,7 +2912,7 @@ class EventService:
         return bool(self._pub_sub.subscriber_ids() - self._internal_subscriber_ids)
 
     def is_idle_evictable(self) -> bool:
-        """Safe to evict only with no in-flight work and no external subscriber."""
+        """Check for active runs and external subscribers before idle eviction."""
         run_active = self._run_task is not None and not self._run_task.done()
         goal_active = (
             self._goal_loop_task is not None and not self._goal_loop_task.done()
