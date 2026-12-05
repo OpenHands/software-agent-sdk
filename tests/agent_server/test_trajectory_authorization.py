@@ -34,6 +34,7 @@ from openhands.agent_server.persistence.trajectory_validation import (
 )
 from openhands.sdk.event import AgentErrorEvent, Condensation, MessageEvent
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
+from openhands.sdk.event.types import SourceType
 from openhands.sdk.llm import LLM, Message, TextContent
 from openhands.sdk.observability.trajectory_capture import (
     ShadowCapture,
@@ -139,7 +140,7 @@ def test_provider_inventory_finds_a_call_missing_from_both_spools(enrolled_archi
 
 
 @pytest.mark.parametrize(
-    "dispatch", ["missing", "observed", "separate_run", "run_false"]
+    "dispatch", ["missing", "observed", "off_final_branch", "separate_run", "run_false"]
 )
 def test_completed_followup_requires_native_dispatch(tmp_path, dispatch):
     journal = Journal(tmp_path / "shadow", "conversation")
@@ -179,8 +180,10 @@ def test_completed_followup_requires_native_dispatch(tmp_path, dispatch):
     with use_admission(ticket), capture_run(capture, lambda: head, lambda: "finished"):
         accept("followup", dispatch != "run_false")
         head = "followup"
-        if dispatch == "observed":
+        if dispatch in {"observed", "off_final_branch"}:
             capture.append("input_dispatch", {"event_id": head})
+        if dispatch == "off_final_branch":
+            head = "first"
     admitted = {ticket.run_id}
     if dispatch == "separate_run":
         after = capture.admit()
@@ -210,23 +213,102 @@ def test_completed_followup_requires_native_dispatch(tmp_path, dispatch):
     )
     assert report["provider_requests_verified"] is True
     assert report["conflicting_input_events"] == []
-    expected_gap = (
-        ["unproven_ingress_dispatch:followup"] if dispatch == "missing" else []
-    )
+    unproven = dispatch in {"missing", "off_final_branch"}
+    expected_gap = ["unproven_ingress_dispatch:followup"] if unproven else []
     assert report["ingress_gaps"] == expected_gap
-    assert bool(report["delivery_authorization"]) is (dispatch != "missing")
+    assert bool(report["delivery_authorization"]) is (not unproven)
     candidate = verify_candidate(
         store,
         CandidateSource(source="shadow", store=str(store.root), archive=seal),
         "conversation",
         collect_provider_requests=True,
     )
-    disposition = "recoverable_prefix" if dispatch == "missing" else "verified"
+    disposition = "recoverable_prefix" if unproven else "verified"
     assert select(
         admission,
         [candidate],
         ingress_receipts=INGRESS_RECEIPTS.validate_json(receipt_bytes),
     ) == (candidate, disposition)
+
+
+@pytest.mark.parametrize("includes_newer_user", [False, True])
+def test_archived_marker_requires_newly_selected_input(tmp_path, includes_newer_user):
+    journal = Journal(tmp_path / "shadow", "conversation")
+    witness = Journal(tmp_path / "witness", "conversation")
+    capture = ShadowCapture(journal, witness, origin="interactive")
+    ticket = capture.admit()
+    assert ticket is not None
+    receipts = []
+    expected_inputs = {}
+    events: tuple[tuple[str, SourceType, str | None], ...] = (
+        ("pending", "user", None),
+        ("head", "user" if includes_newer_user else "environment", "pending"),
+    )
+    for event_id, source, parent in events:
+        message = Message(role="user", content=[TextContent(text=event_id)])
+        event = MessageEvent(
+            id=event_id, source=source, llm_message=message, parent_id=parent
+        )
+        with use_ingress(event_id):
+            capture.witness_event(event)
+            capture.append_event(event)
+        if source == "user":
+            checksum = digest(encode(message.model_dump(include={"role", "content"})))
+            expected_inputs[event_id] = checksum
+            receipts.extend(
+                {
+                    "conversation_id": "conversation",
+                    "ingress_ref": event_id,
+                    "event_id": event_id,
+                    "kind": "input",
+                    "input_sha256": checksum,
+                    "run_requested": True,
+                    "run_id": ticket.run_id,
+                    "phase": phase,
+                }
+                for phase in ("requested", "accepted", "completed")
+            )
+    with (
+        use_admission(ticket),
+        capture_run(capture, lambda: "head", lambda: "finished"),
+    ):
+        capture.append("input_dispatch", {"event_id": "pending"})
+    capture.close()
+    store = DirectoryStore(tmp_path / "archive")
+    ref = seal_journal(journal, store)
+    admission = read_witness(witness, "interactive", {ticket.run_id}).model_copy(
+        update={
+            "expected_inputs": expected_inputs,
+            "expected_through": read_seal(store, ref).through,
+        }
+    )
+    receipt_bytes = encode(receipts)
+    report = compare_verified_archive(
+        store,
+        ref,
+        admission.model_dump_json().encode(),
+        ingress_receipt_bytes=receipt_bytes,
+    )
+    expected_gaps = ["unproven_ingress_dispatch:pending"] if includes_newer_user else []
+    assert report["shadow_gaps"] == []
+    assert report["ingress_gaps"] == expected_gaps
+    assert (report["delivery_authorization"] is None) is includes_newer_user
+    assert report["ingress_input_dispatches"] == {
+        "head" if includes_newer_user else "pending": ticket.run_id
+    }
+    candidate = verify_candidate(
+        store,
+        CandidateSource(source="shadow", store=str(store.root), archive=ref),
+        "conversation",
+    )
+    assert select(
+        admission,
+        [candidate],
+        ingress_receipts=INGRESS_RECEIPTS.validate_json(receipt_bytes),
+    ) == (
+        candidate,
+        "recoverable_prefix" if includes_newer_user else "verified_with_limitations",
+    )
 
 
 def test_provider_inventory_preserves_retries_inputs_and_tools(tmp_path):
