@@ -17,9 +17,12 @@ State transition matrix tested:
 - FINISHED -> remain unchanged (run() exits immediately without new message)
 """
 
+import asyncio
 import threading
 from collections.abc import Sequence
 from typing import ClassVar
+
+import pytest
 
 from openhands.sdk.agent import Agent
 from openhands.sdk.conversation import Conversation
@@ -465,7 +468,8 @@ def test_send_message_resets_stuck_to_idle():
     assert conversation.state.execution_status == ConversationExecutionStatus.FINISHED
 
 
-def test_execution_status_error_on_max_iterations():
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_execution_status_error_on_max_iterations(asynchronous):
     """Test that status is set to ERROR with clear message when max iterations hit."""
 
     status_during_execution: list[ConversationExecutionStatus] = []
@@ -490,28 +494,23 @@ def test_execution_status_error_on_max_iterations():
         ],
     )
 
-    # Use TestLLM with enough responses to hit max iterations
-    # max_iteration_per_run=2 means we need at least 2 tool call responses
-    llm = TestLLM.from_messages(
-        [
-            tool_call_message,
-            tool_call_message,
-            tool_call_message,  # Extra in case needed
-        ]
-    )
+    llm = TestLLM.from_messages([tool_call_message] * 5)
     agent = Agent(llm=llm, tools=[Tool(name="test_tool")])
-    # Set max_iteration_per_run to 2 to quickly hit the limit
     conversation = Conversation(
         agent=agent,
-        max_iteration_per_run=2,
-        callbacks=[lambda e: events_received.append(e)],
+        max_iteration_per_run=5,
+        stuck_detection=False,
+        callbacks=[events_received.append],
     )
 
     # Send message and run
     conversation.send_message(
         Message(role="user", content=[TextContent(text="Execute command")])
     )
-    conversation.run()
+    if asynchronous:
+        asyncio.run(conversation.arun())
+    else:
+        conversation.run()
 
     # Status should be ERROR
     assert conversation.state.execution_status == ConversationExecutionStatus.ERROR
@@ -521,7 +520,19 @@ def test_execution_status_error_on_max_iterations():
     assert len(error_events) == 1
     assert error_events[0].code == "MaxIterationsReached"
     assert "maximum iterations limit" in error_events[0].detail
-    assert "(2)" in error_events[0].detail  # max_iteration_per_run value
+    assert "(5)" in error_events[0].detail
+    warnings = [
+        e
+        for e in events_received
+        if isinstance(e, MessageEvent)
+        and e.source == "environment"
+        and "remaining." in str(e.llm_message.content)
+    ]
+    assert len(warnings) == 1
+    assert "This run has 1 agent step remaining." in str(
+        warnings[0].llm_message.content
+    )
+    assert len(status_during_execution) == 5
 
 
 def test_execution_status_finished_on_final_iteration():
