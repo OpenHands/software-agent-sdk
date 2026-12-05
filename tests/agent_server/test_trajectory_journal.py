@@ -52,6 +52,7 @@ from openhands.sdk.event.tool_outcomes import (
     committed_tool_outcome,
 )
 from openhands.sdk.llm import LLM, Message, MessageToolCall, TextContent
+from openhands.sdk.observability import trajectory_writer
 from openhands.sdk.observability.trajectory_capture import (
     ShadowCapture,
     capture_operation,
@@ -863,6 +864,58 @@ def test_failed_witness_batch_records_gap_and_keeps_captured_payload(
     assert list(records[1][1].values()) == [{"delta": ["original"]}]
     assert records[2][0].data["kind"] == "witness"
     assert records[2][0].data["error_type"] == "OSError"
+
+
+def test_stalled_writer_checkpoints_committed_prefix(tmp_path, monkeypatch):
+    monkeypatch.setattr(trajectory_writer, "_STALL_SECONDS", 0.1)
+    journal = Journal(tmp_path / "shadow", "conversation")
+    witness = Journal(tmp_path / "witness", "conversation")
+    writing = threading.Event()
+    release = threading.Event()
+    insert = journal._insert_batch
+
+    def stall(db, entries):
+        sequences = insert(db, entries)
+        if entries[0].record_id == "in-flight":
+            writing.set()
+            assert release.wait(5)
+        return sequences
+
+    with closing(ShadowCapture(journal, witness, origin="evaluation")) as capture:
+        ticket = capture.admit()
+        assert ticket is not None
+        try:
+            with (
+                use_admission(ticket),
+                capture_run(capture, lambda: None, lambda: "finished"),
+            ):
+                monkeypatch.setattr(journal, "_insert_batch", stall)
+                capture.append("fork", {"marker": "in-flight"}, record_id="in-flight")
+                assert writing.wait(2)
+                capture.append("fork", {"marker": "queued"})
+                capture.flush()
+                assert not capture.enabled
+                with journal.read() as (head, _):
+                    assert head == 1
+        finally:
+            release.set()
+            if (writer := capture._writer._thread) is not None:
+                writer.join(timeout=2)
+                assert not writer.is_alive()
+
+    records = _records(journal, tmp_path / "archive")
+    assert [item.record.kind for item in records] == [
+        "run_start",
+        "fork",
+        "capture_gap",
+    ]
+    assert records[1].record.data == {"marker": "in-flight"}
+    checkpoint = records[2].record.data
+    admission = read_witness(witness, "evaluation", {ticket.run_id})
+    report = compare(admission, coverage(iter(records)), None)
+    assert f"capture_gap:{checkpoint['gap_id']}" in admission.evidence
+    assert "checkpoint:TimeoutError" in report["shadow_gaps"]
+    assert not report["shadow_eligible"]
 
 
 def test_seal_rejects_divergent_prefix_and_appends_only_tail(tmp_path):
