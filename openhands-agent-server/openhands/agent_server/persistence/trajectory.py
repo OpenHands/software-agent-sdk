@@ -67,7 +67,7 @@ def main() -> None:
         provider.add_argument(
             "--expected-provider-requests",
             type=Path,
-            help="Gateway ingress inventory for private comparison",
+            help="Gateway ingress inventory from provider-census (boundary unverified)",
         )
         provider.add_argument(
             "--provider-final-hop-requests",
@@ -120,6 +120,7 @@ def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
                 admission.conversation_id,
                 collect_provider_requests=admission.expected_provider_requests
                 is not None,
+                provider_fingerprint_version=admission.provider_fingerprint_version,
             )
             for source in sources
         ]

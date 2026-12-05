@@ -13,6 +13,7 @@ from filelock import FileLock
 from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, PositiveInt
 
 from openhands.agent_server.persistence.trajectory_provider_census import (
+    ProviderFingerprintVersion,
     provider_request_fingerprint,
 )
 from openhands.sdk.conversation.state import ConversationExecutionStatus
@@ -817,6 +818,7 @@ _OPERATION_KINDS = {
 @dataclass
 class _ModelCoverage:
     report: Coverage
+    provider_fingerprint_version: ProviderFingerprintVersion
     requests: dict[str, tuple[str | None, str | None]] = field(default_factory=dict)
     attempts: dict[str, tuple[str, str]] = field(default_factory=dict)
     last_attempt: dict[str, str] = field(default_factory=dict)
@@ -845,7 +847,9 @@ class _ModelCoverage:
         signature = provider_request_fingerprint(
             request,
             record.data["input_key"],
-            responses=record.data["adapter"] == "responses",
+            adapter=record.data["adapter"],
+            version=self.provider_fingerprint_version,
+            sdk_request=True,
         )
         interval = ProviderInterval(signature, record.sequence)
         intervals.append(interval)
@@ -1214,11 +1218,14 @@ class _ChildCoverage:
 
 
 def coverage(
-    records: Iterator[DecodedRecord], *, collect_provider_requests: bool = False
+    records: Iterator[DecodedRecord],
+    *,
+    collect_provider_requests: bool = False,
+    provider_fingerprint_version: ProviderFingerprintVersion = 1,
 ) -> Coverage:
     result = Coverage(provider_intervals=[] if collect_provider_requests else None)
     tools = _ToolCoverage(result)
-    models = _ModelCoverage(result)
+    models = _ModelCoverage(result, provider_fingerprint_version)
     children = _ChildCoverage(result, tools, models)
     root_inputs: set[str] = set()
     for item in records:

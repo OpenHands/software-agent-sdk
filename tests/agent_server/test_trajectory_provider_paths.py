@@ -378,27 +378,42 @@ async def test_enrolled_acp_turn_and_ask_expose_opaque_provider_gap(
 
 
 @pytest.mark.parametrize(
-    ("instructions", "wire_override"),
+    ("instructions", "wire_override", "wire_temperature", "matches"),
     [
-        ("Réponds brièvement.", None),
-        ("Réponds brièvement.", "Reply at length."),
-        ("Réponds brièvement.", ""),
-        ("", None),
+        ("Réponds brièvement.", None, 0, True),
+        ("Réponds brièvement.", "Reply at length.", 0, False),
+        ("Réponds brièvement.", "", 0, False),
+        ("", None, 0, True),
+        ("", None, 0.75, False),
+        ("", None, None, False),
     ],
 )
-def test_responses_provider_census_verifies_instructions(
-    tmp_path, monkeypatch, responses_provider, instructions, wire_override
+def test_responses_provider_census_verifies_instructions_and_temperature(
+    tmp_path,
+    monkeypatch,
+    responses_provider,
+    instructions,
+    wire_override,
+    wire_temperature,
+    matches,
 ):
     url, requests = responses_provider
     send = llm_module.litellm_responses
 
-    def override_instructions(**kwargs):
-        return send(**{**kwargs, "instructions": wire_override})
+    def override_options(**kwargs):
+        kwargs["temperature"] = wire_temperature
+        if wire_override is not None:
+            kwargs["instructions"] = wire_override
+        return send(**kwargs)
 
-    if wire_override is not None:
-        monkeypatch.setattr(llm_module, "litellm_responses", override_instructions)
+    monkeypatch.setattr(llm_module, "litellm_responses", override_options)
     llm = LLM(
-        model="openai/gpt-4o", base_url=url, api_key="local", num_retries=0, stream=True
+        model="openai/gpt-4o",
+        base_url=url,
+        api_key="local",
+        num_retries=0,
+        stream=True,
+        temperature=0.0,
     )
     journal = Journal(tmp_path / "spool", "conversation")
     witness = Journal(tmp_path / "witness", "conversation")
@@ -426,6 +441,7 @@ def test_responses_provider_census_verifies_instructions(
     assert observed_instructions == (
         wire_override if wire_override is not None else instructions or None
     )
+    assert wire_request.get("temperature") == wire_temperature
     store = DirectoryStore(tmp_path / "archive")
     ref = seal_journal(journal, store)
     seal = read_seal(store, ref)
@@ -434,6 +450,7 @@ def test_responses_provider_census_verifies_instructions(
     )
     archived_request = start.model_input()
     assert archived_request["instructions"] == (instructions or None)
+    assert archived_request["temperature"] == 0.0
     base = [
         wire_request["model"],
         "input",
@@ -458,44 +475,52 @@ def test_responses_provider_census_verifies_instructions(
     )
     observed = read_final_hop_inventory(recording)
 
-    def compare_fields(fields):
-        wire_bytes = json.dumps(
-            fields, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-        ).encode("utf-8")
-        manifest = admission.model_copy(
-            update={
-                "expected_through": seal.through,
-                "expected_provider_requests": [sha256(wire_bytes).hexdigest()],
-                "provider_request_observation": observed.observation,
-            }
-        )
-        return compare_verified_archive(store, ref, manifest.model_dump_json().encode())
+    def compare_fingerprints(fingerprints, observation):
+        manifest = {
+            **admission.model_dump(mode="json"),
+            "expected_through": seal.through,
+            "expected_provider_requests": fingerprints,
+            "provider_request_observation": observation,
+        }
+        return compare_verified_archive(store, ref, json.dumps(manifest).encode())
 
-    if instructions:
-        legacy = compare_fields(base)
-        assert legacy["shadow_eligible"] is False
-        assert legacy["shadow_gaps"] == ["provider_request_mismatch:1"]
-        assert legacy["delivery_authorization"] is None
-
-    fields = (
-        base
-        if observed_instructions is None
-        else [*base, {"instructions": observed_instructions}]
-    )
-    assert observed.fingerprints == [
-        sha256(
+    def fingerprint(fields):
+        return sha256(
             json.dumps(
                 fields, sort_keys=True, separators=(",", ":"), ensure_ascii=False
             ).encode()
         ).hexdigest()
-    ]
-    report = compare_fields(fields)
-    assert report["provider_requests_verified"] is (wire_override is None)
-    assert report["shadow_eligible"] is (wire_override is None)
+
+    historical = observed.observation.model_dump(exclude={"fingerprint_version"})
+
+    if instructions:
+        legacy = compare_fingerprints([fingerprint(base)], historical)
+        assert legacy["shadow_eligible"] is False
+        assert legacy["shadow_gaps"] == ["provider_request_mismatch:1"]
+        assert legacy["delivery_authorization"] is None
+
+    historical_fields = (
+        base
+        if observed_instructions is None
+        else [*base, {"instructions": observed_instructions}]
+    )
+    old_report = compare_fingerprints([fingerprint(historical_fields)], historical)
+    assert old_report["provider_request_observation"] == historical
+    assert old_report["provider_requests_verified"] is (wire_override is None)
+
+    assert observed.observation.fingerprint_version == 2
+    report = compare_fingerprints(
+        observed.fingerprints, observed.observation.model_dump()
+    )
+    assert report["provider_requests_verified"] is matches, (
+        wire_request,
+        archived_request,
+    )
+    assert report["shadow_eligible"] is matches
     assert report["shadow"]["responses_stream_tokens_unavailable"] == [
         start.record.data["attempt_id"]
     ]
-    if wire_override is None:
+    if matches:
         assert report["delivery_authorization"] is not None
     else:
         assert report["shadow_gaps"] == ["provider_request_mismatch:1"]

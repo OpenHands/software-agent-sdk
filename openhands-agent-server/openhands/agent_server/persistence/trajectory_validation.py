@@ -32,6 +32,7 @@ from openhands.agent_server.persistence.trajectory_archive import (
     verified_bytes,
 )
 from openhands.agent_server.persistence.trajectory_provider_census import (
+    ProviderFingerprintVersion,
     ProviderRequestObservation,
 )
 from openhands.sdk.observability.trajectory_journal import (
@@ -104,6 +105,11 @@ class Admission(BaseModel):
     provider_request_observation: ProviderRequestObservation | None = None
     witness: WitnessFacts | None = None
 
+    @property
+    def provider_fingerprint_version(self) -> ProviderFingerprintVersion:
+        observation = self.provider_request_observation
+        return observation.fingerprint_version if observation is not None else 1
+
 
 class IngressReceipt(BaseModel):
     model_config = ConfigDict(extra="allow", frozen=True)
@@ -142,15 +148,16 @@ INGRESS_RECEIPTS = TypeAdapter(list[IngressReceipt])
 class DeliveryAuthorization(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    schema_version: Literal[2, 3] = 2
+    schema_version: Literal[4, 5]
     conversation_id: str
     seal_ref: ObjectRef
     through: NonNegativeInt
     admission_sha256: Hash
     ingress_receipts_sha256: Hash
     decoded_sha256: Hash
-    provider_requests_verified: Literal[True]
-    provider_final_hop_source_sha256: Hash
+    provider_requests_verified: bool
+    provider_final_hop_source_sha256: Hash | None
+    delivery_limitations: list[Literal["provider_request_boundary_unverified"]]
     ingress_input_dispatches_sha256: Hash
 
 
@@ -335,6 +342,7 @@ def verify_candidate(
     conversation_id: str,
     *,
     collect_provider_requests: bool = False,
+    provider_fingerprint_version: ProviderFingerprintVersion = 1,
 ) -> Candidate:
     candidate = Candidate(
         conversation_id=conversation_id,
@@ -349,6 +357,7 @@ def verify_candidate(
             report = coverage(
                 read_segments(store, seal),
                 collect_provider_requests=collect_provider_requests,
+                provider_fingerprint_version=provider_fingerprint_version,
             )
             return candidate.model_copy(
                 update={
@@ -549,13 +558,25 @@ def _unwitnessed_runs(admission: Admission, run_ids: set[str]) -> list[str]:
     return sorted(run_ids - (starts & ends))
 
 
-def _provider_boundary_gap(admission: Admission) -> str | None:
+_PROVIDER_BOUNDARY_UNVERIFIED = "provider_request_boundary_unverified"
+
+
+def _provider_observation_gap(admission: Admission) -> str | None:
     observation = admission.provider_request_observation
-    if observation is None or observation.boundary != "provider_final_hop":
-        return "provider_request_boundary_unverified"
+    if observation is None:
+        if admission.expected_provider_requests is not None:
+            return "missing_provider_request_observation"
+        return None
     if _identity(observation.conversation_id) != _identity(admission.conversation_id):
         return "provider_request_observation_conversation_mismatch"
+    if admission.expected_provider_requests is None:
+        return "missing_provider_request_inventory"
     return None
+
+
+def _has_provider_final_hop(admission: Admission) -> bool:
+    observation = admission.provider_request_observation
+    return observation is not None and observation.boundary == "provider_final_hop"
 
 
 def _provider_census_gap(
@@ -625,16 +646,20 @@ def compare(
     unenumerated = sorted(scope.runs - scope.independent_runs)
     gaps = _partial_state(shadow) + shadow.proof_gaps
     expected_requests = admission.expected_provider_requests
-    provider_requests_verified = None
-    if expected_requests is None:
-        gaps.append("missing_provider_request_inventory")
-    else:
-        provider_gaps = (
-            _provider_boundary_gap(admission),
-            _provider_census_gap(expected_requests, shadow.provider_intervals),
-        )
-        provider_requests_verified = not any(provider_gaps)
-        gaps.extend(gap for gap in provider_gaps if gap is not None)
+    provider_gaps = (
+        _provider_observation_gap(admission),
+        _provider_census_gap(expected_requests, shadow.provider_intervals)
+        if expected_requests is not None
+        else None,
+    )
+    gaps.extend(gap for gap in provider_gaps if gap is not None)
+    has_final_hop = _has_provider_final_hop(admission)
+    provider_requests_verified = has_final_hop and not any(provider_gaps)
+    limitations = (
+        [_PROVIDER_BOUNDARY_UNVERIFIED]
+        if not has_final_hop and not any(provider_gaps)
+        else []
+    )
     if len(_identities(shadow.runs)) != len(shadow.runs):
         gaps.append("duplicate_run_identity")
     if admission.witness is None:
@@ -692,11 +717,12 @@ def compare(
         "origin": admission.origin,
         "externally_enumerated": admission.externally_enumerated,
         "provider_request_observation": (
-            admission.provider_request_observation.model_dump()
+            admission.provider_request_observation.model_dump(exclude_unset=True)
             if admission.provider_request_observation
             else None
         ),
         "provider_requests_verified": provider_requests_verified,
+        "delivery_limitations": limitations,
         "provider_request_fingerprint_base_fields": [
             "model",
             "input_key",
@@ -770,6 +796,7 @@ def compare_verified_archive(
     shadow = coverage(
         decoded_records(),
         collect_provider_requests=admission.expected_provider_requests is not None,
+        provider_fingerprint_version=admission.provider_fingerprint_version,
     )
     report = compare(admission, shadow, legacy, ingress_receipts=ingress)
     report["shadow_archive"] = {
@@ -780,20 +807,25 @@ def compare_verified_archive(
     observation = admission.provider_request_observation
     report["delivery_authorization"] = (
         DeliveryAuthorization(
-            schema_version=3 if shadow.has_committed_tool_outcomes else 2,
+            schema_version=5 if shadow.has_committed_tool_outcomes else 4,
             conversation_id=seal.conversation_id,
             seal_ref=seal_ref,
             through=seal.through,
             admission_sha256=digest(admission_bytes),
             ingress_receipts_sha256=digest(ingress_receipt_bytes),
             decoded_sha256=checksum.hexdigest(),
-            provider_requests_verified=True,
-            provider_final_hop_source_sha256=observation.source_sha256,
+            provider_requests_verified=report["provider_requests_verified"],
+            provider_final_hop_source_sha256=(
+                observation.source_sha256
+                if observation is not None and report["provider_requests_verified"]
+                else None
+            ),
+            delivery_limitations=report["delivery_limitations"],
             ingress_input_dispatches_sha256=digest(
                 encode(report["ingress_input_dispatches"])
             ),
         ).model_dump()
-        if report["shadow_eligible"] and observation is not None
+        if report["shadow_eligible"]
         else None
     )
     return report
@@ -873,19 +905,23 @@ def select(
                 and admission.externally_enumerated
                 and admission.external_run_ids is not None
                 and (not admission.expected_inputs or ingress_receipts is not None)
-                and admission.expected_provider_requests is not None
-                and _provider_boundary_gap(admission) is None
                 and admission.witness is not None
                 and item.facts == admission.witness
                 and not item.proof_gaps
                 and _verified_ingress_dispatches(scope, item.input_dispatches).keys()
                 == scope.requested_input_dispatches.keys()
             )
-            return item, "verified" if exact else "recoverable_prefix"
+            if not exact:
+                return item, "recoverable_prefix"
+            if _has_provider_final_hop(admission):
+                return item, "verified"
+            return item, "verified_with_limitations"
     return None, "conflicting_or_incomparable_evidence"
 
 
 def _covers_provider_census(candidate: Candidate, admission: Admission) -> bool:
+    if _provider_observation_gap(admission) is not None:
+        return False
     expected = admission.expected_provider_requests
     if expected is None:
         return True
