@@ -383,6 +383,14 @@ def _is_otel_backend_laminar():
 _ROOT_SPAN_ATTR: Final[str] = "_observability_root_span"
 
 
+@contextlib.contextmanager
+def _log_context_error(field: str) -> Iterator[None]:
+    try:
+        yield
+    except Exception:
+        logger.debug("Error applying observability root span %s", field, exc_info=True)
+
+
 class RootSpan:
     """A long-lived Laminar span owned by a single object (e.g. a Conversation).
 
@@ -435,7 +443,7 @@ class RootSpan:
         if session_id or user_id or metadata or tags:
             # These trace/span helpers require an active span; briefly enter
             # the span context to apply conversation-level observability data.
-            with contextlib.suppress(Exception):
+            try:
                 with Laminar.use_span(
                     self.span,
                     # Don't mark the span ERROR if a helper raises.
@@ -443,15 +451,23 @@ class RootSpan:
                     set_status_on_exception=False,
                 ):
                     if session_id:
-                        Laminar.set_trace_session_id(session_id)
+                        with _log_context_error("session_id"):
+                            Laminar.set_trace_session_id(session_id)
                     if user_id:
-                        Laminar.set_trace_user_id(user_id)
+                        with _log_context_error("user_id"):
+                            Laminar.set_trace_user_id(user_id)
                     if metadata:
-                        # dict is invariant: dict[str, TraceMetadataValue] is
-                        # not assignable to dict[str, Any] without a cast.
-                        Laminar.set_trace_metadata(cast(dict[str, Any], metadata))
+                        with _log_context_error("metadata"):
+                            # dict is invariant: dict[str, TraceMetadataValue] is
+                            # not assignable to dict[str, Any] without a cast.
+                            Laminar.set_trace_metadata(cast(dict[str, Any], metadata))
                     if tags:
-                        Laminar.set_span_tags(tags)
+                        with _log_context_error("tags"):
+                            Laminar.set_span_tags(tags)
+            except Exception:
+                logger.debug(
+                    "Error applying observability root span context", exc_info=True
+                )
         self._ended = False
 
     def end(self) -> None:
