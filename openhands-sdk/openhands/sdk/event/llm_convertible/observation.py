@@ -208,6 +208,10 @@ class AgentErrorEvent(ObservationBaseEvent):
     _legacy_tool_outcome_shape: bool = PrivateAttr(default=False)
 
     def _with_legacy_tool_outcome_shape(self) -> Self:
+        if self._legacy_tool_outcome_shape or not self.model_dump(
+            include={"action_id", "cancelled"}
+        ):
+            return self
         event = self.model_copy()
         event._legacy_tool_outcome_shape = True
         return event
