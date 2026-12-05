@@ -10,13 +10,18 @@ from litellm.types.utils import (
     ModelResponseStream,
     StreamingChoices,
 )
-from pydantic import BaseModel, Field, JsonValue
+from pydantic import BaseModel, Field
+
+
+type ReplayValue = (
+    str | int | float | bool | None | list[ReplayValue] | dict[str, ReplayValue]
+)
 
 
 class ChatReplay(BaseModel):
     # Fingerprint instead of a stored base URL (it can contain credentials).
     route: str
-    reasoning_details: list[dict[str, JsonValue]] = Field(
+    reasoning_details: list[dict[str, ReplayValue]] = Field(
         default_factory=list, repr=False
     )
 
