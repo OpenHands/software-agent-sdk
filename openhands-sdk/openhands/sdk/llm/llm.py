@@ -27,6 +27,7 @@ from typing import (
     get_args,
     get_origin,
 )
+from urllib.parse import urlsplit
 
 from pydantic import (
     BaseModel,
@@ -113,6 +114,7 @@ from litellm.types.llms.openai import (
     ResponsesAPIStreamEvents,
 )
 from litellm.types.utils import (
+    Choices,
     Delta,
     ModelResponse,
     ModelResponseStream,
@@ -123,8 +125,15 @@ from litellm.utils import (
     token_counter,
 )
 
-# OpenHands utilities
 from openhands.sdk.llm.call_context import resolve_llm_call_context
+
+# OpenHands utilities
+from openhands.sdk.llm.chat_replay import (
+    ChatReplay,
+    chat_route,
+    merge_reasoning_details,
+    read_details,
+)
 from openhands.sdk.llm.exceptions import (
     LLMContextWindowTooSmallError,
     LLMNoResponseError,
@@ -489,7 +498,8 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             "Explicit model capability overrides. Supported keys include "
             "supports_reasoning_effort, thinking_mode (adaptive, manual, none, "
             "or unknown), supports_sampling_params, supports_prompt_cache, "
-            "supports_stop_words, supports_responses_api, supports_vision, and "
+            "supports_stop_words, supports_responses_api, supports_vision, "
+            "send_reasoning_content (False also disables OpenRouter details), and "
             "supports_prompt_cache_retention. Overrides take precedence over "
             "LiteLLM metadata and SDK fallbacks."
         ),
@@ -1383,6 +1393,38 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 return
             yield item
 
+    def _chat_replay_base(self) -> str | None:
+        provider = self._provider_info
+        if provider is None or provider.api_base:
+            return provider.api_base if provider else self.base_url
+        if provider.name == "litellm_proxy":
+            return os.getenv("LITELLM_PROXY_API_BASE")
+        if provider.name == "openrouter":
+            return (
+                litellm.api_base
+                or os.getenv("OPENROUTER_API_BASE")
+                or "https://openrouter.ai/api/v1"
+            )
+        if provider.name == "openai":
+            return (
+                litellm.api_base
+                or os.getenv("OPENAI_BASE_URL")
+                or os.getenv("OPENAI_API_BASE")
+                or "https://api.openai.com/v1"
+            )
+        return self.base_url
+
+    def _chat_replay_route(self) -> str:
+        return chat_route(
+            self._infer_litellm_provider(), self.model, self._chat_replay_base()
+        )
+
+    def _is_openrouter_chat(self) -> bool:
+        return (
+            self._infer_litellm_provider() == "openrouter"
+            or urlsplit(self._chat_replay_base() or "").hostname == "openrouter.ai"
+        )
+
     def _build_completion_result(
         self, resp: ModelResponse, session: LLMSession | None = None
     ) -> LLMResponse:
@@ -1390,7 +1432,13 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         if session is None:
             session = self.session
         first_choice = resp["choices"][0]
-        message = Message.from_llm_chat_message(first_choice["message"])
+        raw_message = first_choice["message"]
+        message = Message.from_llm_chat_message(raw_message)
+        details = read_details(raw_message) if self._is_openrouter_chat() else None
+        if message.reasoning_content or message.thinking_blocks or details:
+            message.chat_replay = ChatReplay(
+                route=self._chat_replay_route(), reasoning_details=details or []
+            )
         return LLMResponse(
             message=message,
             metrics=session.metrics.get_snapshot(),
@@ -1884,6 +1932,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             or message.tool_calls
             or message.reasoning_content
             or message.thinking_blocks
+            or (self._is_openrouter_chat() and read_details(choice["message"]))
         ):
             raise LLMNoResponseError(
                 "Response choices[0] message has no content, tool calls, or "
@@ -2746,6 +2795,13 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         assert isinstance(response, ModelResponse), (
             f"Expected ModelResponse, got {type(response)}"
         )
+        details = merge_reasoning_details(chunks)
+        if details and response.choices:
+            first = response.choices[0]
+            if isinstance(first, Choices):
+                first.message = first.message.model_copy(
+                    update={"reasoning_details": details}
+                )
         # LiteLLM's builder drops extra fields from its streamed chunks.
         for chunk in reversed(chunks):
             end_turn = (chunk.model_extra or {}).get("end_turn")
@@ -3318,16 +3374,32 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             else model_features.force_string_serializer
         )
         send_reasoning_content = model_features.send_reasoning_content
-        return [
-            message.to_chat_dict(
+        route = self._chat_replay_route()
+        result = []
+        for message in messages:
+            replay = message.chat_replay
+            same_route = replay is None or replay.route == route
+            wire = message.to_chat_dict(
                 cache_enabled=cache_enabled,
                 vision_enabled=vision_enabled,
                 function_calling_enabled=function_calling_enabled,
                 force_string_serializer=force_string_serializer,
-                send_reasoning_content=send_reasoning_content,
+                send_reasoning_content=send_reasoning_content and same_route,
             )
-            for message in messages
-        ]
+            if not same_route:
+                wire.pop("thinking_blocks", None)
+            if (
+                message.role == "assistant"
+                and replay
+                and same_route
+                and replay.reasoning_details
+                and self._is_openrouter_chat()
+                and self.capability_overrides.get("send_reasoning_content") is not False
+            ):
+                wire.pop("reasoning_content", None)
+                wire["reasoning_details"] = replay.reasoning_details
+            result.append(wire)
+        return result
 
     def format_messages_for_llm(self, messages: list[Message]) -> list[dict]:
         """Formats Message objects for LLM consumption."""

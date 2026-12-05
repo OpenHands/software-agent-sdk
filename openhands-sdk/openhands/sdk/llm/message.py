@@ -16,6 +16,7 @@ from openhands.sdk.llm._message_normalization import (
     normalize_response_output,
     normalize_text_part,
 )
+from openhands.sdk.llm.chat_replay import ChatReplay
 from openhands.sdk.logger import get_logger
 from openhands.sdk.utils import DEFAULT_TEXT_CONTENT_LIMIT, maybe_truncate
 from openhands.sdk.utils.deprecation import handle_deprecated_model_fields
@@ -220,6 +221,7 @@ class ImageContent(BaseContent):
 
 
 class Message(BaseModel):
+    chat_replay: ChatReplay | None = Field(default=None, repr=False)
     # NOTE: this is not the same as EventSource
     # These are the roles in the LLM's APIs
     role: Literal["user", "system", "assistant", "tool"]

@@ -208,6 +208,7 @@ def _combine_action_events(events: list["ActionEvent"]) -> Message:
         content=events[0].thought,  # Shared thought content only in the first event
         tool_calls=[event.tool_call for event in events],
         reasoning_content=events[0].reasoning_content,  # Shared reasoning content
+        chat_replay=events[0].chat_replay,
         thinking_blocks=events[0].thinking_blocks,  # Shared thinking blocks
         # Shared responses reasoning item
         responses_reasoning_item=events[0].responses_reasoning_item,
