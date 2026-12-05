@@ -4,6 +4,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from typing import ClassVar, Self
+from uuid import uuid4
 
 import pytest
 from pydantic import ValidationError
@@ -67,9 +68,15 @@ class OutcomeTool(ToolDefinition[OutcomeAction, OutcomeObservation]):
     [(1, ("first", "second", "wait")), (3, ("wait", "first", "second"))],
     ids=["serial", "parallel"],
 )
+@pytest.mark.parametrize("emit_fields", [False, True])
 async def test_interrupt_keeps_policy_adjusted_results(
-    tmp_path, monkeypatch, workers, order
+    tmp_path, monkeypatch, workers, order, emit_fields
 ):
+    conversation_id = uuid4()
+    if emit_fields:
+        monkeypatch.setenv(
+            "OPENHANDS_NATIVE_TOOL_OUTCOME_COMPATIBLE_IDS", str(conversation_id)
+        )
     futures = []
 
     class ObservedPool(ThreadPoolExecutor):
@@ -112,8 +119,7 @@ async def test_interrupt_keeps_policy_adjusted_results(
             delete_on_close=False,
         )
 
-    with closing(open_conversation(llm)) as conversation:
-        conversation_id = conversation.state.id
+    with closing(open_conversation(llm, conversation_id)) as conversation:
         conversation.send_message("Run the tools.")
         executor = conversation.agent.tools_map[OutcomeTool.name].executor
         assert isinstance(executor, OutcomeExecutor)
@@ -139,11 +145,26 @@ async def test_interrupt_keeps_policy_adjusted_results(
             assert executor.interrupted.is_set()
             assert not futures[order.index("wait")].done()
             assert isinstance(list(conversation.state.events)[-1], InterruptEvent)
+            (cancelled,) = [
+                event
+                for event in conversation.state.events
+                if isinstance(event, AgentErrorEvent)
+            ]
+            assert cancelled.cancelled is True
+            assert ("cancelled" in cancelled.model_dump(mode="json")) is emit_fields
         finally:
             executor.release.set()
             await run
         await asyncio.wait_for(asyncio.wrap_future(futures[order.index("wait")]), 5)
 
+    event_dir = tmp_path / "state" / conversation_id.hex / "events"
+    (raw_error,) = [
+        raw
+        for path in event_dir.glob("event-*.json")
+        if (raw := json.loads(path.read_text()))["kind"] == "AgentErrorEvent"
+    ]
+    assert ("cancelled" in raw_error) is emit_fields
+    monkeypatch.delenv("OPENHANDS_NATIVE_TOOL_OUTCOME_COMPATIBLE_IDS", raising=False)
     resumed_llm = TestLLM.from_messages(
         [Message(role="assistant", content=[TextContent(text="Done.")])]
     )
@@ -160,7 +181,7 @@ async def test_interrupt_keeps_policy_adjusted_results(
         first, second, wait = (by_id[name] for name in ("first", "second", "wait"))
         assert isinstance(first, ObservationEvent) and not first.observation.is_error
         assert isinstance(second, ObservationEvent) and second.observation.is_error
-        assert isinstance(wait, AgentErrorEvent) and wait.cancelled is True
+        assert isinstance(wait, AgentErrorEvent) and wait.cancelled is emit_fields
         resumed.send_message("Continue after the interruption.")
         await resumed.arun()
         assert resumed.state.execution_status == ConversationExecutionStatus.FINISHED
