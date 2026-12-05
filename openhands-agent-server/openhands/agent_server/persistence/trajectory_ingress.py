@@ -283,17 +283,66 @@ class IngressOutbox:
                 and isinstance(event_id := entry.receipt.body.get("event_id"), str)
             }
 
-    def complete_resumed_input(self, capture_id: str, event_id: str) -> bool:
+    def resumable_input(
+        self, capture_id: str, event_id: str
+    ) -> tuple[bool, str] | None:
         reference = UUID(event_id).hex
         with self._lock:
             accepted = self._entries.get((reference, "accepted"))
+            entry = accepted or self._entries.get((reference, "requested"))
+            if (
+                entry is None
+                or reference in self._conflicts
+                or (reference, "completed") in self._entries
+                or entry.receipt.capture_id != capture_id
+                or entry.receipt.body.get("kind") != "input"
+                or entry.receipt.body.get("run_requested") is not True
+                or (
+                    accepted is not None
+                    and entry.receipt.body.get("event_id") != event_id
+                )
+            ):
+                return None
+            checksum = entry.receipt.body.get("input_sha256")
+            return (
+                (accepted is not None, checksum) if isinstance(checksum, str) else None
+            )
+
+    def complete_resumed_input(
+        self, capture_id: str, event_id: str, input_sha256: str | None = None
+    ) -> bool:
+        reference = UUID(event_id).hex
+        with self._lock:
+            if (reference, "completed") in self._entries:
+                return False
+            accepted = self._entries.get((reference, "accepted"))
+            if accepted is None and input_sha256 is not None:
+                requested = self._entries.get((reference, "requested"))
+                if (
+                    requested is not None
+                    and requested.receipt.body.get("forwarded") is False
+                    and self.resumable_input(capture_id, event_id)
+                    == (False, input_sha256)
+                ):
+                    self._record(
+                        requested.receipt.model_copy(
+                            update={
+                                "phase": "accepted",
+                                "body": {
+                                    **requested.receipt.body,
+                                    "phase": "accepted",
+                                    "event_id": event_id,
+                                },
+                            }
+                        )
+                    )
+                    accepted = self._entries[reference, "accepted"]
             if (
                 accepted is None
                 or accepted.receipt.capture_id != capture_id
                 or accepted.receipt.body.get("kind") != "input"
                 or accepted.receipt.body.get("run_requested") is not True
                 or accepted.receipt.body.get("event_id") != event_id
-                or (reference, "completed") in self._entries
             ):
                 return False
             return self._record(

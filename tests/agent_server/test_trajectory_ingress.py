@@ -754,26 +754,71 @@ def test_retry_after_dispatch_before_completed(
 
 
 @pytest.mark.parametrize(
-    "mode", ["ready", "legacy_pending", "newer_input", "head_changed_before_start"]
+    "mode",
+    [
+        "ready",
+        "legacy_pending",
+        "newer_input",
+        "head_changed_before_start",
+        "run_first",
+        "run_first_unaccepted",
+        "run_first_unaccepted_forwarded",
+        "run_first_unaccepted_newer_input",
+        "retry_first_unaccepted",
+    ],
 )
 def test_same_key_retries_saved_input_before_admission(pilot, monkeypatch, mode):
     client, receiver, service = pilot
     reference = uuid4()
     route = f"/api/conversations/{service.stored.id}/events"
+    run_route = f"/api/conversations/{service.stored.id}/run"
     message = user_message(reference, run=True)
-    headers = {"Idempotency-Key": str(reference)}
+    unaccepted = "unaccepted" in mode
+    forwarded = mode.endswith("forwarded")
+    newer_input = mode.endswith("newer_input")
+    headers = {
+        "X-OpenHands-Trajectory-Ingress" if forwarded else "Idempotency-Key": str(
+            reference
+        )
+    }
+    original_record = trajectory_ingress.IngressOutbox.record
+    if unaccepted:
+        prior = uuid4()
+        assert (
+            client.post(
+                route,
+                json=user_message(prior, run=True),
+                headers={"Idempotency-Key": str(prior)},
+            ).status_code
+            == 200
+        )
+        client.portal.call(service.wait_for_run_completion)
+        wait_for(lambda: sum(receiver.admissions.values()) == 1)
+        receiver.run_finished.clear()
 
     async def lose_dispatch(*args):
         raise Unavailable("simulated failure before admission")
 
+    def lose_acceptance(outbox, capture_id, receipt, phase, **kwargs):
+        if receipt.reference == reference.hex and phase == "accepted":
+            raise Unavailable("simulated failure before acceptance")
+        return original_record(outbox, capture_id, receipt, phase, **kwargs)
+
     with monkeypatch.context() as fault:
-        fault.setattr(service, "_dispatch_trajectory_input", lose_dispatch)
+        if unaccepted:
+            fault.setattr(trajectory_ingress.IngressOutbox, "record", lose_acceptance)
+        else:
+            fault.setattr(service, "_dispatch_trajectory_input", lose_dispatch)
         assert client.post(route, json=message, headers=headers).status_code == 503
     assert service._input_run_path(str(reference)).read_text() == "ready"
+    if unaccepted:
+        assert set(receipts_on_disk(service, reference)) == {"requested"}
+    if forwarded:
+        service._input_run_path(str(reference)).unlink()
     if mode == "legacy_pending":
         service._input_run_path(str(reference)).write_text("pending")
     service = client.portal.call(reload_events, client, service)
-    if mode == "newer_input":
+    if newer_input:
         other = uuid4()
         assert (
             client.post(
@@ -783,6 +828,14 @@ def test_same_key_retries_saved_input_before_admission(pilot, monkeypatch, mode)
             ).status_code
             == 200
         )
+    if mode.startswith("run_first"):
+        assert sum(receiver.admissions.values()) == int(unaccepted)
+        assert client.post(run_route).status_code == 200
+        client.portal.call(service.wait_for_run_completion)
+        if forwarded or newer_input:
+            assert set(receipts_on_disk(service, reference)) == {"requested"}
+        else:
+            wait_for(lambda: len(receiver.receipts.get(reference.hex, [])) == 3)
     if mode == "head_changed_before_start":
         conversation = service.get_conversation()
         capture = conversation._trajectory
@@ -794,7 +847,7 @@ def test_same_key_retries_saved_input_before_admission(pilot, monkeypatch, mode)
             return admit(run_id)
 
         monkeypatch.setattr(capture, "admit", append_before_start)
-    conflicts = mode in {"newer_input", "head_changed_before_start"}
+    conflicts = newer_input or mode == "head_changed_before_start"
     with ThreadPoolExecutor(max_workers=4) as executor:
         responses = [
             executor.submit(client.post, route, json=message, headers=headers)
@@ -806,14 +859,60 @@ def test_same_key_retries_saved_input_before_admission(pilot, monkeypatch, mode)
     state = client.portal.call(service.get_state)
     assert sum(event.id == str(reference) for event in state.events) == 1
     if conflicts:
-        assert not receiver.run_finished.is_set()
+        assert receiver.run_finished.is_set() is unaccepted
         if mode == "newer_input":
             assert not receiver.admissions
+        elif unaccepted:
+            assert sum(receiver.admissions.values()) == 2
         assert set(receipts_on_disk(service, reference)) == {"requested", "accepted"}
     else:
         assert receiver.run_finished.wait(5)
-        wait_for(lambda: len(receiver.receipts.get(reference.hex, [])) == 3)
-        assert sum(receiver.admissions.values()) == 1
+        wait_for(
+            lambda: (
+                len(receiver.receipts.get(reference.hex, [])) == (2 if forwarded else 3)
+            )
+        )
+        assert [receipt["phase"] for receipt in receiver.receipts[reference.hex]] == (
+            ["accepted", "completed"]
+            if forwarded
+            else ["requested", "accepted", "completed"]
+        )
+        assert sum(receiver.admissions.values()) == 1 + int(unaccepted)
+
+
+def test_explicit_run_does_not_bind_an_unrelated_input_with_the_same_id(
+    pilot, monkeypatch
+):
+    client, receiver, service = pilot
+    conversation = service.get_conversation()
+    reference = uuid4()
+    route = f"/api/conversations/{service.stored.id}"
+    message = user_message(reference, run=True)
+    headers = {"Idempotency-Key": str(reference)}
+    client.portal.call(
+        service.run_state_op,
+        partial(conversation.send_message, message_event_id=str(reference)),
+        Message.model_validate(message),
+    )
+
+    def lose_input(*args):
+        raise Unavailable("simulated failure before saving the input")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(service, "_save_trajectory_input", lose_input)
+        assert (
+            client.post(f"{route}/events", json=message, headers=headers).status_code
+            == 503
+        )
+    service = client.portal.call(reload_events, client, service)
+    assert client.post(f"{route}/run").status_code == 200
+    client.portal.call(service.wait_for_run_completion)
+    assert receiver.run_finished.is_set()
+    assert set(receipts_on_disk(service, reference)) == {"requested"}
+    response = client.post(f"{route}/events", json=message, headers=headers)
+    assert response.status_code == 409
+    assert response.json()["trajectory_run_unresolved"] is True
+    assert "completed" not in receipts_on_disk(service, reference)
 
 
 @pytest.mark.parametrize(
@@ -978,7 +1077,12 @@ def test_same_key_waits_for_explicit_resume_outcome(pilot, monkeypatch):
             assert client.post(f"{route}/run").status_code == 200
             assert provider_started.wait(5)
             release_same_key.set()
-            assert retry.result(timeout=5).status_code == 503
+            response = retry.result(timeout=5)
+            assert response.status_code == 409
+            assert response.json()["trajectory_run_unresolved"] is True
+            response = client.post(f"{route}/events", json=message, headers=headers)
+            assert response.status_code == 409
+            assert response.json()["trajectory_run_unresolved"] is True
             assert "completed" not in receipts_on_disk(service, reference)
         finally:
             release_same_key.set()
