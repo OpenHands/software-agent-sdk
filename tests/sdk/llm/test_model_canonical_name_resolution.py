@@ -30,7 +30,9 @@ def test_model_canonical_name_used_for_capabilities(monkeypatch):
             return {"supports_vision": True, "max_input_tokens": 128000}
         return None
 
-    def fake_get_features(model: str, model_info=None, overrides=None):
+    def fake_get_features(
+        model: str, model_info=None, overrides=None, *, allowed_openai_params=None
+    ):
         feature_calls.append(model)
         return DummyFeatures(model)
 
