@@ -1048,6 +1048,11 @@ def test_slow_and_queued_auto_titles_are_saved(tmp_path, monkeypatch):
                 return
             if slow:
                 assert release_slow_titles.wait(45)
+            title = (
+                "Duplicate title chosen"
+                if "Duplicate title" in payload
+                else "Generated title"
+            )
             body = json.dumps(
                 {
                     "id": "test-title",
@@ -1058,7 +1063,7 @@ def test_slow_and_queued_auto_titles_are_saved(tmp_path, monkeypatch):
                             "finish_reason": "stop",
                             "message": {
                                 "role": "assistant",
-                                "content": "Generated title",
+                                "content": title,
                             },
                         }
                     ],
@@ -1089,7 +1094,7 @@ def test_slow_and_queued_auto_titles_are_saved(tmp_path, monkeypatch):
                 httpx.Client(base_url=env["host"], timeout=10) as client,
             ):
 
-                def start_title(message):
+                def create_conversation():
                     conversation = client.post(
                         "/api/conversations",
                         json={
@@ -1099,7 +1104,9 @@ def test_slow_and_queued_auto_titles_are_saved(tmp_path, monkeypatch):
                             "workspace": {"working_dir": str(env["workspace_path"])},
                         },
                     ).raise_for_status()
-                    path = f"/api/conversations/{conversation.json()['id']}"
+                    return f"/api/conversations/{conversation.json()['id']}"
+
+                def send_title(path, message):
                     client.post(
                         f"{path}/events",
                         json={
@@ -1108,7 +1115,6 @@ def test_slow_and_queued_auto_titles_are_saved(tmp_path, monkeypatch):
                             "run": False,
                         },
                     ).raise_for_status()
-                    return path
 
                 def get_title(path):
                     return client.get(path).raise_for_status().json()["title"]
@@ -1119,31 +1125,38 @@ def test_slow_and_queued_auto_titles_are_saved(tmp_path, monkeypatch):
                         time.sleep(0.1)
                     assert title == "Generated title", path
 
-                def start_slow_titles(indices):
-                    paths = []
-                    for index in indices:
-                        paths.append(start_title(f"Slow title {index}"))
-                        assert calls.get(timeout=10)
-                    return paths
+                slow = [create_conversation() for _ in range(10)]
+                ninth = create_conversation()
+                queued = [create_conversation() for _ in range(15)]
 
-                slow = start_slow_titles(range(8))
+                def start_slow_titles(indices):
+                    for index in indices:
+                        send_title(slow[index], f"Slow title {index}")
+                        assert calls.get(timeout=10)
+
+                start_slow_titles(range(8))
                 release_after = time.monotonic() + 12.5
-                ninth = start_title("Retry title")
+                send_title(ninth, "Retry title")
                 check_title(ninth, time.monotonic() + 8)
                 assert calls.get(timeout=1) is False
                 assert calls.get(timeout=1) is False
 
-                slow.extend(start_slow_titles(range(8, 10)))
-                queued = start_title("Queued title")
+                start_slow_titles(range(8, 10))
+                for index, path in enumerate(queued):
+                    send_title(path, f"Queued title {index}")
+                send_title(queued[0], "Duplicate title")
+                assert all(get_title(path) is None for path in queued)
                 client.patch(slow[0], json={"title": "Manual title"}).raise_for_status()
 
                 time.sleep(max(0, release_after - time.monotonic()))
                 release_slow_titles.set()
                 deadline = time.monotonic() + 10
-                for path in [*slow[1:], queued]:
+                for path in [*slow[1:], *queued]:
                     check_title(path, deadline)
 
-                assert calls.get(timeout=1) is False
+                for _ in queued:
+                    assert calls.get(timeout=1) is False
+                assert calls.empty()
                 assert get_title(slow[0]) == "Manual title"
         finally:
             release_slow_titles.set()
