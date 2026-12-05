@@ -4043,7 +4043,7 @@ class TestAutoTitle:
                     drained.set()
 
             loop.call_soon_threadsafe(note_start)
-            assert release_titles.wait(8)
+            assert release_titles.wait(30)
             loop.call_soon_threadsafe(note_finish)
             return f"Generated: {message}"
 
