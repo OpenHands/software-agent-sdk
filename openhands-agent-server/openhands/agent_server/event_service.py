@@ -2594,6 +2594,8 @@ class EventService:
 
     async def close(self):
         self._closing = True
+        if isinstance(self._conversation, LocalConversation):
+            self._conversation._begin_trajectory_shutdown()
         if self.bash_event_service is not None:
             await self.bash_event_service.close()
         self._explicit_interrupt_generation += 1

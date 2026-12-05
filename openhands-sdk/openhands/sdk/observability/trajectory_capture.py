@@ -11,6 +11,7 @@ from functools import cache, wraps
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from threading import Lock
+from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
@@ -40,6 +41,7 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 _MAX_STREAM_BYTES = 256 * 1024
+_WRITE_LOCK_POLL_SECONDS = 1.0
 _REQUEST_FIELDS = frozenset(
     {
         "model",
@@ -285,10 +287,13 @@ class ShadowCapture:
             )
 
     def admit(self) -> Run | None:
-        with self._write_lock:
-            if self._closed or self.conversation_id is None:
+        if self.conversation_id is None:
+            return None
+        with self._lock_for_write() as acquired:
+            if not acquired or self._closed:
                 return None
             run = Run(self, uuid4().hex)
+            through = None
             if self.witness is not None:
                 through = self._submit(
                     "admitted",
@@ -299,18 +304,42 @@ class ShadowCapture:
                         ),
                     ),
                 )
-                if through is not None:
-                    self.flush(through)
-            return run
+        if through is not None:
+            self.flush(through)
+        return run
+
+    def begin_shutdown(self) -> None:
+        if self._sink is self:
+            self._writer.begin_shutdown()
 
     def close(self) -> None:
         if self._sink is not self:
             self.flush()
             return
-        with self._write_lock:
+        self._writer.begin_shutdown()
+        with self._lock_for_write() as acquired:
             self._closed = True
-        if not self._writer.close():
+        if acquired and not self._writer.close():
             self._fail_writer()
+
+    @contextmanager
+    def _lock_for_write(self) -> Iterator[bool]:
+        acquired = self._write_lock.acquire(blocking=False)
+        while not acquired:
+            remaining = self._writer.shutdown_deadline - monotonic()
+            if remaining <= 0:
+                break
+            acquired = self._write_lock.acquire(
+                timeout=min(_WRITE_LOCK_POLL_SECONDS, remaining)
+            )
+        if not acquired:
+            self._writer.close(incomplete=True)
+            self._fail_writer()
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                self._write_lock.release()
 
     def flush(self, through: int | None = None) -> None:
         sink = self._sink
@@ -376,9 +405,9 @@ class ShadowCapture:
     def _append_witness(self, kind: str, data: dict[str, Any], record_id: str) -> None:
         sink = self._sink
         run_id, scoped = self._scope()
-        with sink._write_lock:
+        with sink._lock_for_write() as acquired:
             witness = sink.witness
-            if witness is None or sink._closed:
+            if not acquired or witness is None or sink._closed:
                 return
             try:
                 entry = JournalEntry.prepare(
@@ -411,8 +440,8 @@ class ShadowCapture:
     ) -> None:
         sink = self._sink
         run_id, scoped = self._scope()
-        with sink._write_lock:
-            if sink._closed:
+        with sink._lock_for_write() as acquired:
+            if not acquired or sink._closed:
                 return
             through = self._append(kind, data, record_id, payloads, run_id)
         if through is not None and (

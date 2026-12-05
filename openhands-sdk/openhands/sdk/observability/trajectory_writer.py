@@ -3,6 +3,7 @@ from collections import deque
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
+from math import inf
 from threading import Condition, Thread
 from time import monotonic
 
@@ -18,6 +19,7 @@ _IDLE_SECONDS = 1.0
 _SQLITE_BUSY_SECONDS = 1.5
 _STALL_SECONDS = 2.0
 _CAPACITY_WAIT_SECONDS = 5.0
+_CLOSE_WAIT_SECONDS = 10.0
 _MAX_PENDING_BATCHES = 1 + (_PENDING_RECORDS + _BATCH_RECORDS - 1) // _BATCH_RECORDS
 # Include an in-flight partial batch, two store writes and completion per batch,
 # and the teardown of the previous and final sessions.
@@ -73,6 +75,25 @@ class TrajectoryWriter:
         self._flush_through = 0
         self._failure: str | None = None
         self._closed = False
+        self._shutdown: dict[str, float] = {}
+
+    @property
+    def shutdown_deadline(self) -> float:
+        return self._shutdown.get("deadline", inf)
+
+    def begin_shutdown(self) -> float:
+        if os.getpid() != self._pid:
+            return monotonic()
+        # Set the first deadline even if a waiter currently holds the condition.
+        deadline = self._shutdown.setdefault(
+            "deadline", monotonic() + _CLOSE_WAIT_SECONDS
+        )
+        if self._condition.acquire(blocking=False):
+            try:
+                self._condition.notify_all()
+            finally:
+                self._condition.release()
+        return deadline
 
     def submit(self, entry: CaptureWrite) -> int:
         if os.getpid() != self._pid:
@@ -89,10 +110,9 @@ class TrajectoryWriter:
                 )
             if self._failure is not None or self._closed:
                 raise RuntimeError("Trajectory writer is unavailable")
-            if self._thread is None:
-                thread = Thread(target=self._run, name="trajectory-writer", daemon=True)
-                thread.start()
-                self._thread = thread
+            if self._expire_shutdown():
+                raise RuntimeError("Trajectory writer is unavailable")
+            self._start_worker()
             self._queue.append((monotonic(), entry))
             self._submitted += 1
             self._pending_bytes += size
@@ -117,30 +137,59 @@ class TrajectoryWriter:
             )
             return self._failure is None
 
-    def close(self) -> bool:
+    def close(self, *, incomplete: bool = False) -> bool:
         if os.getpid() != self._pid:
             return False
-        with self._condition:
-            self._closed = True
+        deadline = self.begin_shutdown()
+        self._closed = True
+        if not self._condition.acquire(timeout=max(0.0, deadline - monotonic())):
+            return False
+        try:
+            if incomplete:
+                self._fail("TimeoutError", "timed out waiting for capture close")
             self._condition.notify_all()
-            self._wait_for(lambda: self._thread is None, "close", _MAX_WAIT_SECONDS)
+            self._wait_for(lambda: self._thread is None, "close", _CLOSE_WAIT_SECONDS)
             return self._failure is None
+        finally:
+            self._condition.release()
 
     def _wait_for(
         self, ready: Callable[[], bool], operation: str, max_wait: float
     ) -> None:
-        deadline = monotonic() + max_wait
+        now = monotonic()
+        deadline = now + max_wait
+        stall_deadline = now + _STALL_SECONDS
+        progress = self._progress
         while self._failure is None and not ready():
-            progress = self._progress
-            timeout = min(_STALL_SECONDS, deadline - monotonic())
+            now = monotonic()
+            if self._progress != progress:
+                progress = self._progress
+                stall_deadline = now + _STALL_SECONDS
+            shutdown = self.shutdown_deadline
+            timeout = min(stall_deadline, deadline, shutdown) - now
             if timeout <= 0 or not self._condition.wait_for(
                 lambda: (
-                    self._failure is not None or ready() or self._progress != progress
+                    self._failure is not None
+                    or ready()
+                    or self._progress != progress
+                    or self.shutdown_deadline != shutdown
                 ),
                 timeout=timeout,
             ):
                 self._fail("TimeoutError", f"timed out waiting for {operation}")
                 return
+
+    def _expire_shutdown(self) -> bool:
+        if self._shutdown and monotonic() >= self.shutdown_deadline:
+            self._fail("TimeoutError", "timed out draining before shutdown")
+            return True
+        return False
+
+    def _start_worker(self) -> None:
+        if self._thread is None:
+            thread = Thread(target=self._run, name="trajectory-writer", daemon=True)
+            thread.start()
+            self._thread = thread
 
     def _mark_progress(self) -> None:
         with self._condition:
@@ -155,6 +204,8 @@ class TrajectoryWriter:
         self._pending_bytes = 0
         self._condition.notify_all()
         logger.error("Trajectory writer %s", reason)
+        if self._checkpoint_failure is not None:
+            self._start_worker()
 
     def _run(self) -> None:
         try:
@@ -206,7 +257,7 @@ class TrajectoryWriter:
                 ),
                 timeout=max(0.0, self._queue[0][0] + _BATCH_SECONDS - monotonic()),
             )
-            if self._failure is not None:
+            if self._failure is not None or self._expire_shutdown():
                 return None
             return [
                 self._queue.popleft()[1]
