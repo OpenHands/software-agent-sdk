@@ -1,7 +1,7 @@
 import os
 from collections import deque
-from collections.abc import Callable, Sequence
-from contextlib import ExitStack
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from math import inf
 from threading import Condition, Thread
@@ -24,13 +24,29 @@ _MAX_PENDING_BATCHES = 1 + (_PENDING_RECORDS + _BATCH_RECORDS - 1) // _BATCH_REC
 # Include an in-flight partial batch, two store writes and completion per batch,
 # and the teardown of the previous and final sessions.
 _MAX_WAIT_SECONDS = _STALL_SECONDS * (3 * _MAX_PENDING_BATCHES + 2)
-_SERVER_SHUTDOWN: dict[int, float] = {}
+_SERVER_SHUTDOWNS: dict[int, dict[str, float]] = {}
 logger = get_logger(__name__)
+
+
+@contextmanager
+def server_shutdown_scope() -> Iterator[None]:
+    pid = os.getpid()
+    previous = _SERVER_SHUTDOWNS.get(pid)
+    _SERVER_SHUTDOWNS[pid] = {}
+    try:
+        yield
+    finally:
+        if previous is None:
+            del _SERVER_SHUTDOWNS[pid]
+        else:
+            _SERVER_SHUTDOWNS[pid] = previous
 
 
 def begin_server_shutdown() -> None:
     # The signal handler can interrupt code that holds a writer lock.
-    _SERVER_SHUTDOWN.setdefault(os.getpid(), monotonic() + _CLOSE_WAIT_SECONDS)
+    shutdown = _SERVER_SHUTDOWNS.get(os.getpid())
+    if shutdown is not None:
+        shutdown.setdefault("deadline", monotonic() + _CLOSE_WAIT_SECONDS)
 
 
 @dataclass(frozen=True)
@@ -71,6 +87,7 @@ class TrajectoryWriter:
         self._write = write
         self._checkpoint_failure = checkpoint_failure
         self._pid = os.getpid()
+        self._server_shutdown = _SERVER_SHUTDOWNS.get(self._pid, {})
         self._condition = Condition()
         self._queue: deque[tuple[float, CaptureWrite]] = deque()
         self._thread: Thread | None = None
@@ -86,7 +103,8 @@ class TrajectoryWriter:
     @property
     def shutdown_deadline(self) -> float:
         return min(
-            self._shutdown.get("deadline", inf), _SERVER_SHUTDOWN.get(self._pid, inf)
+            self._shutdown.get("deadline", inf),
+            self._server_shutdown.get("deadline", inf),
         )
 
     def begin_shutdown(self) -> float:
@@ -187,7 +205,7 @@ class TrajectoryWriter:
 
     def _expire_shutdown(self) -> bool:
         if (
-            self._shutdown or _SERVER_SHUTDOWN
+            self._shutdown or self._server_shutdown
         ) and monotonic() >= self.shutdown_deadline:
             self._fail("TimeoutError", "timed out draining before shutdown")
             return True

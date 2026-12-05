@@ -14,11 +14,13 @@ from openhands.agent_server.config import Config
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Requires POSIX signal delivery")
-def test_sigterm_bounds_writer_flush_while_main_thread_waits(tmp_path):
+@pytest.mark.parametrize("embedded", [False, True])
+def test_sigterm_bounds_writer_flush_while_main_thread_waits(tmp_path, embedded):
     script = dedent("""
         import os
         import signal
         import sys
+        from math import inf
         from pathlib import Path
         from threading import Event, Thread, Timer
         from time import sleep
@@ -38,10 +40,6 @@ def test_sigterm_bounds_writer_flush_while_main_thread_waits(tmp_path):
             sleep(0.08)
             sessions.write(journal, [entry.shadow for entry in writes])
 
-        capture = writer.TrajectoryWriter(write)
-        for index in range(24):
-            capture.submit(writer.CaptureWrite(JournalEntry.prepare("event", {}), None))
-
         state = FIFOLock()
         locked = Event()
         flushed = []
@@ -51,8 +49,20 @@ def test_sigterm_bounds_writer_flush_while_main_thread_waits(tmp_path):
                 locked.set()
                 flushed.append(capture.flush())
 
+        embedded = sys.argv[2] == "True"
+        signals = []
+        if embedded:
+            signal.signal(signal.SIGTERM, lambda sig, frame: signals.append(sig))
+            LoggingServer(Config("unused")).handle_exit(signal.SIGTERM, None)
+            assert writer.TrajectoryWriter(write).shutdown_deadline == inf
+
         server = LoggingServer(Config("unused"))
         with server.capture_signals():
+            capture = writer.TrajectoryWriter(write)
+            for _ in range(24):
+                capture.submit(
+                    writer.CaptureWrite(JournalEntry.prepare("event", {}), None)
+                )
             Thread(target=flush, daemon=True).start()
             assert locked.wait(2)
             Timer(0.1, os.kill, args=(os.getpid(), signal.SIGTERM)).start()
@@ -62,14 +72,21 @@ def test_sigterm_bounds_writer_flush_while_main_thread_waits(tmp_path):
             os.kill(os.getpid(), signal.SIGTERM)
             assert capture.begin_shutdown() == deadline
             assert server.should_exit and not server.force_exit
+            print("shutdown verified", flush=True)
+
+        assert signals == [signal.SIGTERM, signal.SIGTERM]
+        assert capture.shutdown_deadline == deadline
+        with LoggingServer(Config("unused")).capture_signals():
+            assert writer.TrajectoryWriter(write).shutdown_deadline == inf
         """)
     result = subprocess.run(
-        [sys.executable, "-c", script, str(tmp_path)],
+        [sys.executable, "-c", script, str(tmp_path), str(embedded)],
         capture_output=True,
         text=True,
         timeout=30,
     )
-    assert result.returncode == -signal.SIGTERM, result.stderr
+    assert result.returncode == (0 if embedded else -signal.SIGTERM), result.stderr
+    assert "shutdown verified" in result.stdout
 
 
 @pytest.mark.parametrize("outcome", [True, False, RuntimeError("exporter unavailable")])
