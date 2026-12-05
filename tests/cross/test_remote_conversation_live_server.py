@@ -1032,12 +1032,17 @@ def test_slow_auto_title_does_not_block_creation_or_websocket(tmp_path, monkeypa
 def test_slow_and_queued_auto_titles_are_saved(tmp_path, monkeypatch):
     calls = Queue()
     release_slow_titles = threading.Event()
+    retry_started = threading.Event()
 
     class TitleProvider(BaseHTTPRequestHandler):
         def do_POST(self):
             payload = self.rfile.read(int(self.headers["Content-Length"])).decode()
             slow = "Slow title" in payload
             calls.put(slow)
+            if "Retry title" in payload and not retry_started.is_set():
+                retry_started.set()
+                self.send_error(500)
+                return
             if slow:
                 release_slow_titles.wait(12.5)
             body = json.dumps(
@@ -1071,6 +1076,9 @@ def test_slow_and_queued_auto_titles_are_saved(tmp_path, monkeypatch):
                 model="gpt-4o-mini",
                 api_key=SecretStr("test"),
                 base_url=f"http://127.0.0.1:{provider.server_port}/v1",
+                num_retries=2,
+                retry_min_wait=0,
+                retry_max_wait=0,
             )
             agent = Agent(llm=llm, tools=[])
             with (
@@ -1099,22 +1107,35 @@ def test_slow_and_queued_auto_titles_are_saved(tmp_path, monkeypatch):
                     ).raise_for_status()
                     return path
 
-                slow = []
-                for index in range(4):
-                    slow.append(start_title(f"Slow title {index}"))
-                    assert calls.get(timeout=3)
-                queued = start_title("Queued title")
-                client.patch(slow[0], json={"title": "Manual title"}).raise_for_status()
-
                 def get_title(path):
                     return client.get(path).raise_for_status().json()["title"]
 
-                deadline = time.monotonic() + 18
-                for path in [*slow[1:], queued]:
+                def check_title(path, deadline):
                     while (title := get_title(path)) is None:
                         assert time.monotonic() < deadline, path
                         time.sleep(0.1)
                     assert title == "Generated title", path
+
+                def start_slow_titles(indices):
+                    paths = []
+                    for index in indices:
+                        paths.append(start_title(f"Slow title {index}"))
+                        assert calls.get(timeout=3)
+                    return paths
+
+                slow = start_slow_titles(range(4))
+                fifth = start_title("Retry title")
+                check_title(fifth, time.monotonic() + 3)
+                assert calls.get(timeout=1) is False
+                assert calls.get(timeout=1) is False
+
+                slow.extend(start_slow_titles(range(4, 8)))
+                queued = start_title("Queued title")
+                client.patch(slow[0], json={"title": "Manual title"}).raise_for_status()
+
+                deadline = time.monotonic() + 18
+                for path in [*slow[1:], queued]:
+                    check_title(path, deadline)
 
                 assert calls.get(timeout=1) is False
                 assert get_title(slow[0]) == "Manual title"

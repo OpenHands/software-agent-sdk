@@ -4022,6 +4022,7 @@ class TestAutoTitle:
         saturated = asyncio.Event()
         drained = asyncio.Event()
         release_titles = threading.Event()
+        worker_count = 8
         started = 0
         finished = 0
 
@@ -4032,13 +4033,13 @@ class TestAutoTitle:
             def note_start():
                 nonlocal started
                 started += 1
-                if started == 4:
+                if started == worker_count:
                     saturated.set()
 
             def note_finish():
                 nonlocal finished
                 finished += 1
-                if finished == 4:
+                if finished == worker_count:
                     drained.set()
 
             loop.call_soon_threadsafe(note_start)
@@ -4067,7 +4068,7 @@ class TestAutoTitle:
         ) as conversation_service:
             with patch(self._GENERATE_TITLE_PATH, side_effect=title_provider):
                 try:
-                    hung = [await send(f"Hung title {i}") for i in range(4)]
+                    hung = [await send(f"Hung title {i}") for i in range(worker_count)]
                     await asyncio.wait_for(saturated.wait(), timeout=3)
 
                     automatic = [await send(f"Waiting title {i}") for i in range(5)]
@@ -4094,7 +4095,7 @@ class TestAutoTitle:
                         timeout=2,
                     )
                     assert title == "Expli..."
-                    assert started == 4
+                    assert started == worker_count
 
                     await asyncio.wait_for(
                         conversation_service._evict_idle_conversations(0), timeout=3
@@ -4114,7 +4115,7 @@ class TestAutoTitle:
         self, monkeypatch
     ):
         monkeypatch.setattr(
-            "openhands.agent_server.event_service._TITLE_RESULT_WAIT_SECONDS", 0.05
+            "openhands.agent_server.event_service.TITLE_RESULT_WAIT_SECONDS", 0.05
         )
         service = self._make_service()
         release_title = threading.Event()
@@ -4137,16 +4138,21 @@ class TestAutoTitle:
                 release_title.set()
         service.save_meta.assert_awaited_once()
 
-    @pytest.mark.parametrize(("timeout", "title_timeout"), [(None, 30), (3, 3)])
+    @pytest.mark.parametrize(
+        ("timeout", "num_retries", "title_timeout", "attempts"),
+        [(None, 5, 60, 2), (3, 1, 3, 1), (3, 0, 3, 1)],
+    )
     async def test_autotitle_limits_provider_timeouts_and_retries(
-        self, timeout, title_timeout
+        self, timeout, num_retries, title_timeout, attempts
     ):
         service = self._make_service()
         llm = LLM(
             model="gpt-4o",
             api_key=SecretStr("test"),
             timeout=timeout,
-            num_retries=5,
+            num_retries=num_retries,
+            retry_min_wait=0,
+            retry_multiplier=0,
         )
         service._conversation.agent.llm = llm
         service._conversation.get_llm_call_context.return_value = LLMCallContext()
@@ -4160,12 +4166,13 @@ class TestAutoTitle:
             await AutoTitleSubscriber(service=service)(self._user_message_event())
             await self._drain_title_task(lambda: service.stored.title is not None)
 
-        call.assert_called_once()
-        assert call.call_args.kwargs["timeout"] == title_timeout
-        assert call.call_args.kwargs["api_key"] == "test"
+        assert call.call_count == attempts
+        for attempt in call.call_args_list:
+            assert attempt.kwargs["timeout"] == title_timeout
+            assert attempt.kwargs["api_key"] == "test"
         assert service.stored.title == "Fix the login bug"
         assert llm.timeout == timeout
-        assert llm.num_retries == 5
+        assert llm.num_retries == num_retries
 
     @pytest.mark.asyncio
     async def test_autotitle_passes_custom_prompt_to_title_generation(self):
