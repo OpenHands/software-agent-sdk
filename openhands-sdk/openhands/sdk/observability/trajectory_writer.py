@@ -17,7 +17,11 @@ _PENDING_RECORDS = 128
 _IDLE_SECONDS = 1.0
 _SQLITE_BUSY_SECONDS = 1.5
 _STALL_SECONDS = 2.0
-_MAX_WAIT_SECONDS = 5.0
+_CAPACITY_WAIT_SECONDS = 5.0
+_MAX_PENDING_BATCHES = 1 + (_PENDING_RECORDS + _BATCH_RECORDS - 1) // _BATCH_RECORDS
+# Include an in-flight partial batch, two store writes and completion per batch,
+# and the teardown of the previous and final sessions.
+_MAX_WAIT_SECONDS = _STALL_SECONDS * (3 * _MAX_PENDING_BATCHES + 2)
 logger = get_logger(__name__)
 
 
@@ -52,19 +56,22 @@ class JournalSessions(ExitStack):
 
 class TrajectoryWriter:
     def __init__(
-        self, write: Callable[[JournalSessions, list[CaptureWrite]], None]
+        self,
+        write: Callable[[JournalSessions, list[CaptureWrite]], None],
+        checkpoint_failure: Callable[[str], None] | None = None,
     ) -> None:
         self._write = write
+        self._checkpoint_failure = checkpoint_failure
         self._pid = os.getpid()
         self._condition = Condition()
         self._queue: deque[tuple[float, CaptureWrite]] = deque()
         self._thread: Thread | None = None
         self._submitted = 0
         self._finished = 0
-        self._journal_writes_finished = 0
+        self._progress = 0
         self._pending_bytes = 0
         self._flush_through = 0
-        self._failed = False
+        self._failure: str | None = None
         self._closed = False
 
     def submit(self, entry: CaptureWrite) -> int:
@@ -76,10 +83,11 @@ class TrajectoryWriter:
                 self._flush_through = self._submitted
                 self._condition.notify_all()
                 self._wait_for(
-                    lambda: self._failed or self._closed or not self._full(size),
+                    lambda: self._closed or not self._full(size),
                     "queue capacity",
+                    _CAPACITY_WAIT_SECONDS,
                 )
-            if self._failed or self._closed:
+            if self._failure is not None or self._closed:
                 raise RuntimeError("Trajectory writer is unavailable")
             if self._thread is None:
                 thread = Thread(target=self._run, name="trajectory-writer", daemon=True)
@@ -104,8 +112,10 @@ class TrajectoryWriter:
             through = self._submitted if through is None else through
             self._flush_through = max(self._flush_through, through)
             self._condition.notify_all()
-            self._wait_for(lambda: self._failed or self._finished >= through, "flush")
-            return not self._failed
+            self._wait_for(
+                lambda: self._finished >= through, "flush", _MAX_WAIT_SECONDS
+            )
+            return self._failure is None
 
     def close(self) -> bool:
         if os.getpid() != self._pid:
@@ -113,33 +123,34 @@ class TrajectoryWriter:
         with self._condition:
             self._closed = True
             self._condition.notify_all()
-            self._wait_for(lambda: self._failed or self._thread is None, "close")
-            return not self._failed
+            self._wait_for(lambda: self._thread is None, "close", _MAX_WAIT_SECONDS)
+            return self._failure is None
 
-    def _wait_for(self, ready: Callable[[], bool], operation: str) -> None:
-        deadline = monotonic() + _MAX_WAIT_SECONDS
-        while not ready():
-            finished = (self._finished, self._journal_writes_finished)
+    def _wait_for(
+        self, ready: Callable[[], bool], operation: str, max_wait: float
+    ) -> None:
+        deadline = monotonic() + max_wait
+        while self._failure is None and not ready():
+            progress = self._progress
             timeout = min(_STALL_SECONDS, deadline - monotonic())
             if timeout <= 0 or not self._condition.wait_for(
                 lambda: (
-                    ready()
-                    or (self._finished, self._journal_writes_finished) != finished
+                    self._failure is not None or ready() or self._progress != progress
                 ),
                 timeout=timeout,
             ):
-                self._fail(f"timed out waiting for {operation}")
+                self._fail("TimeoutError", f"timed out waiting for {operation}")
                 return
 
-    def _journal_write_finished(self) -> None:
+    def _mark_progress(self) -> None:
         with self._condition:
-            self._journal_writes_finished += 1
+            self._progress += 1
             self._condition.notify_all()
 
-    def _fail(self, reason: str) -> None:
-        if self._failed:
+    def _fail(self, error_type: str, reason: str) -> None:
+        if self._failure is not None:
             return
-        self._failed = True
+        self._failure = error_type
         self._queue.clear()
         self._pending_bytes = 0
         self._condition.notify_all()
@@ -148,43 +159,54 @@ class TrajectoryWriter:
     def _run(self) -> None:
         try:
             while True:
-                with JournalSessions(self._journal_write_finished) as sessions:
+                with JournalSessions(self._mark_progress) as sessions:
                     while (batch := self._next_batch()) is not None:
                         self._write(sessions, batch)
                         with self._condition:
-                            if self._failed:
+                            if self._failure is not None:
                                 break
                             self._finished += len(batch)
                             self._pending_bytes -= sum(entry.size for entry in batch)
+                            self._progress += 1
                             self._condition.notify_all()
                 with self._condition:
+                    if self._failure is not None:
+                        break
                     if not self._queue:
                         self._thread = None
                         self._condition.notify_all()
                         return
+                    self._progress += 1
+                    self._condition.notify_all()
         except BaseException as error:
             with self._condition:
+                self._fail(type(error).__name__, f"failed ({type(error).__name__})")
+        try:
+            if self._checkpoint_failure is not None and self._failure is not None:
+                self._checkpoint_failure(self._failure)
+        finally:
+            with self._condition:
                 self._thread = None
-                self._fail(f"failed ({type(error).__name__})")
+                self._condition.notify_all()
 
     def _next_batch(self) -> list[CaptureWrite] | None:
         with self._condition:
             self._condition.wait_for(
-                lambda: self._failed or self._closed or bool(self._queue),
+                lambda: self._failure is not None or self._closed or bool(self._queue),
                 timeout=_IDLE_SECONDS,
             )
             if not self._queue:
                 return None
             self._condition.wait_for(
                 lambda: (
-                    self._failed
+                    self._failure is not None
                     or self._closed
                     or self._finished < self._flush_through
                     or len(self._queue) >= _BATCH_RECORDS
                 ),
                 timeout=max(0.0, self._queue[0][0] + _BATCH_SECONDS - monotonic()),
             )
-            if self._failed:
+            if self._failure is not None:
                 return None
             return [
                 self._queue.popleft()[1]
