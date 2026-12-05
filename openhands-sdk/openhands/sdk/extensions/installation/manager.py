@@ -392,15 +392,36 @@ class InstallationManager[T: ExtensionProtocol]:
         that one broken installation does not hide the others. Strict callers
         receive metadata and load failures instead of a partial result.
 
+        A metadata file that cannot be read loads nothing: it may record
+        disabled extensions, which discovery would load as newly found ones.
+        A file that is read but cannot be parsed loads the directories found,
+        as the write session that rebuilds it would record them.
+
         Returns:
             List of loaded extension objects of type ``T``.
         """
         if not self.installation_dir.exists():
             return []
 
-        metadata = InstallationMetadata.load_from_dir(
-            self.installation_dir, strict=strict
-        )
+        try:
+            metadata = InstallationMetadata.load_from_dir(
+                self.installation_dir, strict=True
+            )
+        except FileNotFoundError:
+            metadata = InstallationMetadata()
+        except OSError as e:
+            if strict:
+                raise
+            logger.warning(
+                f"Could not read installation metadata in {self.installation_dir}"
+                f" ({e}); loading no installed extensions"
+            )
+            return []
+        except Exception as e:
+            if strict:
+                raise
+            logger.warning(f"Failed to load installed extension metadata: {e}")
+            metadata = InstallationMetadata()
         installed = metadata.validate_tracked(
             self.installation_dir, prune_missing=False
         )

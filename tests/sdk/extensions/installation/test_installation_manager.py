@@ -616,6 +616,35 @@ def test_strict_load_installed_raises_on_corrupt_metadata_without_writing(
     assert metadata_path.read_text() == "{invalid json"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+@pytest.mark.skipif(
+    getattr(os, "geteuid", lambda: -1)() == 0,
+    reason="root bypasses file permissions",
+)
+def test_load_installed_with_unreadable_metadata_loads_nothing(
+    manager: InstallationManager[MockExtension],
+    mock_extension_dir: Path,
+    installation_dir: Path,
+):
+    """Metadata that can't be read says nothing about which extensions are
+    disabled, so loading every directory as a newly found one would enable
+    them all."""
+    manager.install(str(mock_extension_dir))
+    manager.disable("mock-extension")
+    metadata_path = InstallationMetadata.get_metadata_path(installation_dir)
+    content = metadata_path.read_bytes()
+    metadata_path.chmod(0)
+    try:
+        extensions = manager.load_installed()
+        with pytest.raises(PermissionError):
+            manager.load_installed(strict=True)
+    finally:
+        metadata_path.chmod(0o644)
+
+    assert extensions == []
+    assert metadata_path.read_bytes() == content
+
+
 def test_strict_list_installed_raises_on_corrupt_metadata_without_moving_it(
     manager: InstallationManager[MockExtension],
     mock_extension_dir: Path,

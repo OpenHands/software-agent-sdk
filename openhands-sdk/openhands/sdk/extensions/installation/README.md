@@ -102,7 +102,9 @@ progress. A directory copied in by hand is loaded right away, but it is recorded
 in the metadata file only on the next `list_installed()`. One rule differs: a
 tracked extension whose directory is missing is skipped, not pruned. Without the
 lock, a load can run between an update's two renames, and a pruned entry would
-come back as a newly found (enabled) extension.
+come back as a newly found (enabled) extension. A metadata file it cannot read
+loads no extensions; a file it can read but not parse loads the directories it
+finds, as the rebuild would record them.
 
 ## Extension naming
 
