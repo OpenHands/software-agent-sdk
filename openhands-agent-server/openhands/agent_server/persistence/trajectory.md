@@ -80,9 +80,12 @@ the required evidence. A successful `run: true` submission acknowledges
 native dispatch. The run can still be active when the server responds. An
 interrupted submission can recover its dispatch acknowledgment from a
 completed receipt, an identified live attempt, or a retained run outcome
-bound to the saved message. When the evidence is incomplete, the message
-remains accepted and the retry returns an availability error. It takes
-independent evidence to resolve the attempt.
+bound to the saved message. A same-key retry can dispatch the saved input when
+durable evidence shows admission had yet to begin. An ambiguous run leaves the
+message accepted and returns HTTP 409 with `trajectory_run_unresolved`. Review
+the conversation before explicitly resuming it with `POST /run`. Agent Server
+records completion after the resumed run reaches a durable outcome for that
+exact input.
 
 If an open capture stream fails, the server records a
 durable capture gap before accepting more input or admitting runs. Native
