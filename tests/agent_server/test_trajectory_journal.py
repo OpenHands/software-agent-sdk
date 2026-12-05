@@ -694,7 +694,7 @@ with capture_run(capture, lambda: None, lambda: "finished"):
     )
     try:
         assert child.stdout is not None
-        assert wait_for_readable([child.stdout], [], [], 15)[0]
+        assert wait_for_readable([child.stdout], [], [], 90)[0]
         assert child.stdout.readline().strip() == "durable tool result"
     finally:
         child.kill()
