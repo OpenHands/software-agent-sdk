@@ -1,6 +1,15 @@
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    SerializationInfo,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
 from rich.text import Text
 
 from openhands.sdk.event.base import N_CHAR_PREVIEW, LLMConvertibleEvent
@@ -165,6 +174,12 @@ class AgentErrorEvent(ObservationBaseEvent):
         default=None,
         description="Validation locations and codes for detecting repeated failures.",
     )
+    cancelled: bool = Field(
+        default=False,
+        strict=True,
+        exclude_if=lambda value: not value,
+        description="Whether the SDK synthesized this result for a tool interruption.",
+    )
 
     @model_validator(mode="after")
     def classify(self) -> "AgentErrorEvent":
@@ -183,6 +198,31 @@ class AgentErrorEvent(ObservationBaseEvent):
                 ErrorClassification(kind=FailureKind.UNKNOWN, retryable=False),
             )
         return self
+
+    _legacy_tool_outcome_shape: bool = PrivateAttr(default=False)
+
+    def _with_legacy_tool_outcome_shape(self) -> Self:
+        if self._legacy_tool_outcome_shape or not self.model_dump(
+            include={"action_id", "cancelled"}
+        ):
+            return self
+        event = self.model_copy()
+        event._legacy_tool_outcome_shape = True
+        return event
+
+    @model_serializer(mode="wrap")
+    def _serialize_by_kind(
+        self, handler: SerializerFunctionWrapHandler, info: SerializationInfo
+    ):
+        payload = super()._serialize_by_kind(handler, info)
+        include_outcome = (
+            isinstance(info.context, dict)
+            and info.context.get("include_native_tool_outcome_fields") is True
+        )
+        if self._legacy_tool_outcome_shape and not include_outcome:
+            payload.pop("action_id", None)
+            payload.pop("cancelled", None)
+        return payload
 
     @property
     def visualize(self) -> Text:
