@@ -1168,12 +1168,21 @@ def test_followup_requires_its_own_native_dispatch(pilot, monkeypatch, outcome):
             wait_for(lambda: len(receiver.admissions) == 2)
             (run_id,) = receiver.admissions.keys() - {run_id}
             marker_key = f"input_dispatch:{run_id}:{followup}"
+            assert journal.get_record(marker_key) is None
+            assert "followup input" in calls[1] and "run false input" in calls[1]
+            response = client.post(f"{route}/events", json=b_message, headers=b_headers)
+            assert response.status_code == 409
+            assert response.json()["trajectory_run_unresolved"] is True
+            assert "completed" not in receipts_on_disk(service, followup)
+            assert "completed" not in receipts_on_disk(service, queued)
+            assert len(calls) == 2
+            return
         marker = journal.get_record(marker_key)
         assert marker is not None
         assert marker.run_id == run_id and marker.data == {"event_id": str(followup)}
         assert witness.get_record(marker_key) is not None
         assert "followup input" in calls[1]
-        if outcome in {"after_timeout", "restart_before_explicit_run"}:
+        if outcome == "after_timeout":
             assert "run false input" in calls[1]
             assert journal.get_record(f"input_dispatch:{run_id}:{queued}") is None
             wait_for(
@@ -1189,9 +1198,7 @@ def test_followup_requires_its_own_native_dispatch(pilot, monkeypatch, outcome):
             assert response.status_code == 200
         wait_for(lambda: len(receiver.receipts.get(followup.hex, [])) == 3)
         assert len(calls) == 2
-        assert sum(receiver.admissions.values()) == (
-            2 if outcome == "restart_before_explicit_run" else 1
-        )
+        assert sum(receiver.admissions.values()) == 1
     finally:
         release_first.set()
 

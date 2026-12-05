@@ -1460,6 +1460,7 @@ class EventService:
         capture: ShadowCapture,
         event_id: str,
         run_id: str,
+        resumed: bool = False,
     ) -> bool:
         journal = capture.journal
         if journal is None:
@@ -1467,7 +1468,9 @@ class EventService:
         start = journal.get_record(f"run_start:{run_id}")
         if start is None:
             return False
-        if start.data.get("branch_head") != event_id:
+        if start.data.get("branch_head") != event_id or (
+            resumed and isinstance(conversation.agent, ACPAgent)
+        ):
             observed = journal.get_record(f"input_dispatch:{run_id}:{event_id}")
             if (
                 observed is None
@@ -1573,6 +1576,7 @@ class EventService:
                     capture,
                     event_id,
                     run_id,
+                    phase == "resume",
                 ):
                     if active is None or active.ended:
                         raise self._unresolved_input_conflict()
@@ -1629,7 +1633,7 @@ class EventService:
         phase, _, previous_run = stored.partition(":")
         if phase not in {"attempt", "seen", "resume"} or not (
             self._input_run_reached_outcome(
-                conversation, capture, saved.id, previous_run
+                conversation, capture, saved.id, previous_run, phase == "resume"
             )
         ):
             self._save_input_run(saved.id, f"resume:{run_id}")
@@ -1647,7 +1651,7 @@ class EventService:
             outbox is None
             or not capture.checkpoint_available
             or not self._input_run_reached_outcome(
-                conversation, capture, event_id, run_id
+                conversation, capture, event_id, run_id, resumed=True
             )
         ):
             return False
@@ -2689,6 +2693,7 @@ class EventService:
             )
             self._run_dispatch = dispatch
             resumed_input: str | None = None
+            direct_start_index: int | None = None
 
             def persist_observed_input(run_id: str, event_id: str) -> None:
                 loop.run_in_executor(
@@ -2716,7 +2721,7 @@ class EventService:
                     persist_observed_input(dispatch.ticket.run_id, event_id)
 
             def start_dispatch(head: str | None) -> None:
-                nonlocal resumed_input
+                nonlocal resumed_input, direct_start_index
                 if recover_saved_input and head != input_id:
                     loop.call_soon_threadsafe(mark_dispatch, False)
                     raise _SavedInputMoved()
@@ -2724,20 +2729,34 @@ class EventService:
                     direct_run is not None
                     and capture is not None
                     and isinstance(conversation, LocalConversation)
-                    and status != ConversationExecutionStatus.FINISHED
                 ):
-                    try:
-                        resumed_input = self._record_resumed_input(
-                            conversation, capture, direct_run.reference, head
+                    with conversation._state as state:
+                        direct_start_index = (
+                            state.events.get_index(head)
+                            if head is not None and head in state.events
+                            else len(state.events) - 1
                         )
-                    except (
-                        Unavailable,
-                        OSError,
-                        ValueError,
-                        sqlite3.Error,
-                        ConversationOwnershipLostError,
-                    ):
-                        logger.warning("Resumed trajectory input could not be recorded")
+                        can_resume = (
+                            state.execution_status
+                            != ConversationExecutionStatus.FINISHED
+                        )
+                    if can_resume:
+                        try:
+                            resumed_input = self._record_resumed_input(
+                                conversation, capture, direct_run.reference, head
+                            )
+                        except (
+                            Unavailable,
+                            OSError,
+                            ValueError,
+                            sqlite3.Error,
+                            ConversationOwnershipLostError,
+                        ):
+                            logger.warning(
+                                "Resumed trajectory input could not be recorded"
+                            )
+                    if resumed_input is None:
+                        head = None
                 loop.call_soon_threadsafe(mark_dispatch, True, head)
 
             ticket = admission
@@ -2746,16 +2765,27 @@ class EventService:
 
                 def schedule_input_observation(event_id: str) -> None:
                     if (
-                        event_id in self._input_dispatch_watch
-                        and event_id not in scheduled_observations
+                        event_id not in self._input_dispatch_watch
+                        or event_id in scheduled_observations
                     ):
-                        scheduled_observations.add(event_id)
-                        admission.capture.append(
-                            "input_dispatch",
-                            {"event_id": event_id},
-                            record_id=f"input_dispatch:{admission.run_id}:{event_id}",
-                        )
-                        loop.call_soon_threadsafe(observe_input, event_id)
+                        return
+                    if (
+                        direct_start_index is not None
+                        and event_id != resumed_input
+                        and isinstance(conversation, LocalConversation)
+                        and not isinstance(conversation.agent, ACPAgent)
+                    ):
+                        # The native model call observes older messages as context.
+                        with conversation._state as state:
+                            if state.events.get_index(event_id) <= direct_start_index:
+                                return
+                    scheduled_observations.add(event_id)
+                    admission.capture.append(
+                        "input_dispatch",
+                        {"event_id": event_id},
+                        record_id=f"input_dispatch:{admission.run_id}:{event_id}",
+                    )
+                    loop.call_soon_threadsafe(observe_input, event_id)
 
                 ticket = replace(
                     admission,
