@@ -39,7 +39,7 @@ from openhands.agent_server.models import (
 from openhands.agent_server.pub_sub import PubSub, Subscriber
 from openhands.agent_server.server_details_router import update_last_execution_time
 from openhands.agent_server.title_executor import (
-    TITLE_PROVIDER_TIMEOUT_SECONDS,
+    TITLE_RESULT_WAIT_SECONDS,
     TitleExecutor,
     bound_title_llm,
 )
@@ -134,7 +134,6 @@ INITIAL_STATE_PUSH_TIMEOUT_SECONDS = 0.5
 # join the agent once they are ready.
 MCP_STARTUP_BUDGET_SECONDS = 1.0
 _TITLE_CLOSE_GRACE_SECONDS = 1.0
-_TITLE_RESULT_WAIT_SECONDS = TITLE_PROVIDER_TIMEOUT_SECONDS + 2.0
 
 
 logger = get_logger(__name__)
@@ -2737,7 +2736,7 @@ class EventService:
 
         future.add_done_callback(forget)
         try:
-            done, _ = await asyncio.wait((future,), timeout=_TITLE_RESULT_WAIT_SECONDS)
+            done, _ = await asyncio.wait((future,), timeout=TITLE_RESULT_WAIT_SECONDS)
             return future.result() if done else None
         except asyncio.CancelledError:
             worker.cancel()
