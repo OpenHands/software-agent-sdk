@@ -849,6 +849,8 @@ def try_cached_clone_or_update(
     git_helper: GitHelper | None = None,
     lock_timeout: float = DEFAULT_LOCK_TIMEOUT,
     strict: bool = False,
+    *,
+    raise_on_failure: bool = False,
 ) -> Path | None:
     """Clone or update a git repository in a cache directory.
 
@@ -883,10 +885,11 @@ def try_cached_clone_or_update(
             None instead of using a cached ref. A full object ID that is already
             resolved needs no refresh. A confirmed missing requested ref always
             fails. Best-effort reset and default-branch recovery stay lenient.
+        raise_on_failure: Propagate errors so callers can inspect the cause.
 
     Returns:
         Path to the local repository if successful, None on failure.
-        Returns None (not raises) on git errors to allow graceful degradation.
+        Failures propagate when raise_on_failure is set.
     """
     git = git_helper if git_helper is not None else GitHelper()
 
@@ -908,14 +911,20 @@ def try_cached_clone_or_update(
                 strict=strict,
             )
     except Timeout:
+        if raise_on_failure:
+            raise
         logger.warning(
             f"Timed out waiting for lock on {repo_path} after {lock_timeout}s"
         )
         return None
     except GitCommandError as e:
+        if raise_on_failure:
+            raise
         logger.warning(f"Git operation failed: {e}")
         return None
     except Exception as e:
+        if raise_on_failure:
+            raise
         logger.warning(f"Error managing repository: {str(e)}")
         return None
 
