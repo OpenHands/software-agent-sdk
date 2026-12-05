@@ -47,8 +47,9 @@ Integral numbers use the same representation in `temperature`, `top_p`,
 `extra_body` options into the request, matching how the OpenAI client serializes
 them. The final-hop recording uses the actual serialized request body. The
 fingerprint excludes headers, query parameters, options outside this list,
-`stream` and `stream_options`. The journal tracks response delivery separately,
-including when an adapter buffers an SDK request for streaming.
+`stream` and `stream_options`. LiteLLM can request a buffered Responses result
+from the provider and deliver it to the SDK as a stream. The journal tracks
+response delivery separately.
 
 Existing version 1 inventories retain their narrower checks. When the original
 final-hop file is available, pass it to `witness` again to run the version 2
@@ -91,13 +92,15 @@ recording publishes `<conversation-uuid>.jsonl`. A crash, incomplete recording,
 or zero observed requests leaves only the `.open` file and prevents reuse of
 that reservation. Use independent evidence for a genuine zero-request census.
 
-```bash
-python -m openhands.agent_server.persistence.trajectory provider-census \
-  "$CENSUS_DIR/$CONVERSATION.jsonl" > gateway-inventory.json
-```
+Pass the closed file to `witness --provider-census-recording` to check the
+checkpoint and hash the exact file bytes. You can also export the recorder's
+original file with `provider-census` and pass that JSON inventory to
+`witness --expected-provider-requests`. This path reconstructs the original
+recorder format from the fingerprints and checks that it matches the inventory's
+source digest. Use the closed file directly if its bytes use a different JSONL
+formatting. Both paths label the observation `gateway_ingress` and rely on
+operator custody of the evidence.
 
-Pass `gateway-inventory.json` to `witness --expected-provider-requests`.
-The inventory labels its boundary `gateway_ingress`.
 The LiteLLM wrapper observes incoming bodies before gateway processing.
 The forwarding Uvicorn test covers that boundary. Hosted LiteLLM and
 customer-key final hops still need separately verified observation.
