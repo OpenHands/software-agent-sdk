@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 from pydantic import ValidationError
@@ -145,14 +146,44 @@ def test_agent_error_event_serialization() -> None:
         error="Something went wrong", tool_call_id="call_001", tool_name="test_tool"
     )
 
-    json_data = event.model_dump_json()
+    projected = event._with_legacy_tool_outcome_shape()
+    assert projected is event
+    json_data = projected.model_dump_json()
     deserialized = AgentErrorEvent.model_validate_json(json_data)
     assert deserialized == event
+    assert "cancelled" not in event.model_dump()
+    with pytest.raises(ValidationError, match="valid boolean"):
+        AgentErrorEvent.model_validate({**event.model_dump(), "cancelled": 1})
+
+
+def test_agent_error_cancellation_survives_reload_without_changing_llm_text(
+    tmp_path: Path,
+) -> None:
+    event = AgentErrorEvent(
+        error="Tool call cancelled by interrupt.",
+        tool_call_id="call_001",
+        tool_name="test_tool",
+        action_id="native_action",
+    )
+    cancelled = event.model_copy(update={"id": str(uuid4()), "cancelled": True})
+    store = LocalFileStore(str(tmp_path))
+    log = EventLog(store)
+    log.append(event)
+    log.append(cancelled)
+
+    ordinary, interrupted = EventLog(store)
+    assert isinstance(ordinary, AgentErrorEvent)
+    assert isinstance(interrupted, AgentErrorEvent)
+    assert not ordinary.cancelled
+    assert interrupted.cancelled
+    assert interrupted.model_dump()["cancelled"] is True
+    assert ordinary.to_llm_message() == interrupted.to_llm_message()
 
 
 @pytest.mark.parametrize("recovery_reason", [None, "server_restart"])
+@pytest.mark.parametrize("action_id", [None, "native_action"])
 def test_agent_error_provenance_survives_event_log_round_trip(
-    tmp_path: Path, recovery_reason: str | None
+    tmp_path: Path, recovery_reason: str | None, action_id: str | None
 ) -> None:
     payload = {
         "kind": "AgentErrorEvent",
@@ -164,9 +195,13 @@ def test_agent_error_provenance_survives_event_log_round_trip(
     }
     if recovery_reason is not None:
         payload["recovery_reason"] = recovery_reason
+    if action_id is not None:
+        payload["action_id"] = action_id
     event = Event.model_validate_json(json.dumps(payload))
     assert isinstance(event, AgentErrorEvent)
     assert event.recovery_reason == recovery_reason
+    assert event.action_id == action_id
+    assert ("action_id" in event.model_dump()) == (action_id is not None)
 
     store = LocalFileStore(str(tmp_path))
     log = EventLog(store)
@@ -177,6 +212,7 @@ def test_agent_error_provenance_survives_event_log_round_trip(
     assert isinstance(restored, AgentErrorEvent)
     assert restored == event
     assert restored.recovery_reason == recovery_reason
+    assert restored.action_id == action_id
     assert restored.classification is not None
     assert restored.classification.kind == FailureKind.INTERNAL
     assert restored.classification.retryable is False

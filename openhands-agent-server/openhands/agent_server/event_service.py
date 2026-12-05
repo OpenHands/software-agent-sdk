@@ -4,7 +4,7 @@ import threading
 import time
 import traceback
 from collections.abc import Callable, Iterator, Mapping
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -38,6 +38,10 @@ from openhands.agent_server.models import (
 )
 from openhands.agent_server.pub_sub import PubSub, Subscriber
 from openhands.agent_server.server_details_router import update_last_execution_time
+from openhands.agent_server.title_executor import (
+    TitleExecutor,
+    prepare_title_llm,
+)
 from openhands.sdk import LLM, AgentBase, Event, Message, TextContent, get_logger
 from openhands.sdk.agent import ACPAgent
 from openhands.sdk.agent.acp_agent import ACTIVITY_SIGNAL_INTERVAL
@@ -76,6 +80,7 @@ from openhands.sdk.conversation.state import (
     ConversationExecutionStatus,
     ConversationState,
 )
+from openhands.sdk.conversation.title_utils import generate_conversation_title
 from openhands.sdk.conversation.types import (
     GOAL_LOOP_SENDER,
     ConversationCallbackType,
@@ -87,10 +92,12 @@ from openhands.sdk.credential import (
     VersionedCredentialBinding,
 )
 from openhands.sdk.event import (
+    ActionEvent,
     AgentErrorEvent,
-    ObservationBaseEvent,
+    ObservationEvent,
     ReactionEvent,
     StreamingDeltaEvent,
+    UserRejectObservation,
 )
 from openhands.sdk.event.ask_user import (
     AskUserAnswerEvent,
@@ -110,6 +117,7 @@ from openhands.sdk.io import LocalFileStore
 from openhands.sdk.llm.streaming import LLMStreamChunk
 from openhands.sdk.mcp.config import MCPServer
 from openhands.sdk.mcp.utils import MCPToolProvider
+from openhands.sdk.observability.trajectory_capture import use_admission
 from openhands.sdk.security.analyzer import SecurityAnalyzerBase
 from openhands.sdk.security.confirmation_policy import ConfirmationPolicyBase
 from openhands.sdk.utils.async_utils import AsyncCallbackWrapper
@@ -129,6 +137,7 @@ MCP_STARTUP_BUDGET_SECONDS = 1.0
 
 
 logger = get_logger(__name__)
+_TITLE_CLOSE_GRACE_SECONDS = 1.0
 
 _T = TypeVar("_T")
 _GIT_INIT_LOCK = threading.Lock()
@@ -330,6 +339,9 @@ class EventService:
     # waiters starve lock-free work server-wide (other conversations' event
     # reads); here they only queue behind their own conversation.
     _state_executor: ThreadPoolExecutor | None = field(default=None, init=False)
+    _title_jobs: dict[asyncio.Future[Any], Future[Any]] = field(
+        default_factory=dict, init=False
+    )
     _run_semaphore: asyncio.Semaphore | None = field(default=None, init=False)
     # Permit for this conversation's current admission session. Held for the
     # whole chain of runs (initial run, any re-arm for stranded input, ACP
@@ -1578,53 +1590,7 @@ class EventService:
         # the pod during long conn.prompt() calls.
         self._setup_acp_activity_heartbeat(self._conversation.agent)
 
-        # Any conversation loaded from disk with RUNNING status is stale. Active
-        # split-brain resumes are prevented earlier by the lease claim itself, so if
-        # we made it this far there is no live owner and the interrupted tool call
-        # should be surfaced back to the agent.
-        state = self._conversation.state
-        if state.execution_status == ConversationExecutionStatus.RUNNING:
-            state.transition(
-                ConversationExecutionStatus.ERROR, "stale running status on load"
-            )
-            # Crash recovery scans the full log, not the active branch: the
-            # process may have died between writing an event file and persisting
-            # the advanced HEAD, so the leaf can lag the on-disk events. (Remote
-            # branching is unsupported — #3749 — so there are no abandoned
-            # branches to exclude here anyway.)
-            unmatched_actions = ConversationState.get_unmatched_actions(state.events)
-            if unmatched_actions:
-                first_action = unmatched_actions[0]
-                # Skip if any observation-like event already exists for this
-                # tool_call_id, to avoid duplicate observations when an
-                # observation matches by tool_call_id but not action_id.
-                already_observed = any(
-                    isinstance(e, ObservationBaseEvent)
-                    and e.tool_call_id == first_action.tool_call_id
-                    for e in state.events
-                )
-                if not already_observed:
-                    # The persisted HEAD can lag this action when the process
-                    # dies after writing the event file but before autosaving
-                    # leaf_event_id. Parent the recovery result to the action
-                    # explicitly; otherwise normal tree stamping attaches it to
-                    # the stale HEAD, making the action and result siblings and
-                    # leaving an orphan tool result on the active branch.
-                    error_event = AgentErrorEvent(
-                        parent_id=first_action.id,
-                        tool_name=first_action.tool_name,
-                        tool_call_id=first_action.tool_call_id,
-                        error=(
-                            "A restart occurred while this tool was in progress. "
-                            "This may indicate a fatal memory error or system crash. "
-                            "The tool execution was interrupted and did not complete."
-                        ),
-                        classification=ErrorClassification(
-                            kind=FailureKind.INTERNAL, retryable=False
-                        ),
-                        recovery_reason="server_restart",
-                    )
-                    self._conversation._on_event(error_event)
+        await self.run_state_op(self._recover_stale_running_status)
 
         # Likewise, no goal loop survives a reload: a last goal status that is
         # still active was left by a shutdown or crash mid-loop (close() skips
@@ -1634,6 +1600,67 @@ class EventService:
 
         # Publish initial state update
         await self._publish_state_update()
+
+    def _recover_stale_running_status(self) -> None:
+        conversation = self.get_conversation()
+        state = conversation.state
+        with state:
+            if state.execution_status != ConversationExecutionStatus.RUNNING:
+                return
+
+            # HEAD may lag the latest action or sibling result after a crash.
+            parent_id = next(
+                (
+                    event.id
+                    for event in reversed(state.events)
+                    if not isinstance(
+                        event, (ConversationStateUpdateEvent, ConversationErrorEvent)
+                    )
+                ),
+                None,
+            )
+            branch = state.events.path_to_root(parent_id) if parent_id else []
+            actions = [event for event in branch if isinstance(event, ActionEvent)]
+            if actions:
+                batch_id = actions[-1].llm_response_id
+                action_ids = {action.id for action in actions}
+                # Replayed observations can reference a replaced action ID.
+                dangling_calls = {
+                    (event.tool_call_id, event.tool_name)
+                    for event in branch
+                    if isinstance(event, (ObservationEvent, UserRejectObservation))
+                    and event.action_id not in action_ids
+                }
+                interrupted = [
+                    action
+                    for action in ConversationState.get_unmatched_actions(branch)
+                    if action.llm_response_id == batch_id
+                    and (action.tool_call_id, action.tool_name) not in dangling_calls
+                ]
+                for action in interrupted:
+                    error_event = AgentErrorEvent(
+                        parent_id=parent_id,
+                        action_id=action.id,
+                        tool_name=action.tool_name,
+                        tool_call_id=action.tool_call_id,
+                        error=(
+                            "A restart occurred before the tool result was recorded. "
+                            "This may indicate a fatal memory error or system crash."
+                        ),
+                        classification=ErrorClassification(
+                            kind=FailureKind.INTERNAL, retryable=False
+                        ),
+                        recovery_reason="server_restart",
+                    )
+                    conversation._on_event(error_event)
+                    parent_id = error_event.id
+                if interrupted:
+                    # Each repaired pair must enter the view together.
+                    state.rebuild_view()
+
+            state.transition(
+                ConversationExecutionStatus.ERROR, "stale running status on load"
+            )
 
     def _pin_run_session(self) -> None:
         """Keep the session permit alive across a run-free continuation.
@@ -1788,6 +1815,15 @@ class EventService:
                 self._maybe_end_run_session()
 
             run_generation = self._explicit_interrupt_generation
+            admission = (
+                conversation._admit_trajectory_run()
+                if isinstance(conversation, LocalConversation)
+                else None
+            )
+
+            def run_sync() -> None:
+                with use_admission(admission):
+                    conversation.run()
 
             async def _run_and_publish():
                 nonlocal worker, heartbeat_stop
@@ -1828,7 +1864,8 @@ class EventService:
                     )
                     if has_native_arun:
                         try:
-                            await conversation.arun()
+                            with use_admission(admission):
+                                await conversation.arun()
                         finally:
                             # CAVEAT: on interrupt(), the CancelledError that
                             # stops arun() stops the heartbeat here too, but
@@ -1840,9 +1877,7 @@ class EventService:
                             # dispatched tool call has already finished.
                             heartbeat_stop.set()
                     else:
-                        worker = loop.run_in_executor(
-                            self._run_executor, conversation.run
-                        )
+                        worker = loop.run_in_executor(self._run_executor, run_sync)
                         worker.add_done_callback(settle)
                         # Tied to the worker future itself (not the shielded
                         # await below) so a cancellation of this coroutine
@@ -2081,7 +2116,10 @@ class EventService:
             # call) with the lock released -- both on this worker thread.
             with conversation._state:
                 events = list(conversation._state.events)
-            return controller.on_run_finished(events)
+                head = conversation._state.leaf_event_id
+            return controller.on_run_finished(
+                events, trajectory=conversation._trajectory, event_id=head
+            )
 
         def _user(text: str) -> Message:
             return Message(role="user", content=[TextContent(text=text)])
@@ -2555,9 +2593,11 @@ class EventService:
         await self._pub_sub.close_connections(code, reason)
 
     async def close(self):
+        self._closing = True
+        if isinstance(self._conversation, LocalConversation):
+            self._conversation._begin_trajectory_shutdown()
         if self.bash_event_service is not None:
             await self.bash_event_service.close()
-        self._closing = True
         self._explicit_interrupt_generation += 1
         self._rerun_requested = False
         self._acp_internal_rerun_requested = False
@@ -2611,6 +2651,7 @@ class EventService:
 
         await self._pub_sub.close()
         await self._stream_pub_sub.close()
+        await self._drain_title_jobs()
         if self._conversation:
             await self.run_state_op(self._conversation.close)
             self._conversation = None
@@ -2625,7 +2666,11 @@ class EventService:
         self._lease = None
 
     async def generate_title(
-        self, llm: "LLM | None" = None, max_length: int = 50
+        self,
+        llm: "LLM | None" = None,
+        max_length: int = 50,
+        *,
+        executor: TitleExecutor | None = None,
     ) -> str:
         """Generate a title for the conversation.
 
@@ -2633,22 +2678,98 @@ class EventService:
         present, registering it if needed. Then delegates to LocalConversation in an
         executor to avoid blocking the event loop.
         """
-        if not self._conversation:
+        conversation = self._conversation
+        if conversation is None:
             raise ServiceInactive()
 
         resolved_llm = llm
         if llm is not None:
             usage_id = llm.usage_id
             try:
-                resolved_llm = self._conversation.llm_registry.get(usage_id)
+                resolved_llm = conversation.llm_registry.get(usage_id)
             except KeyError:
-                self._conversation.llm_registry.add(llm)
+                conversation.llm_registry.add(llm)
                 resolved_llm = llm
 
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            None, self._conversation.generate_title, resolved_llm, max_length
+        title_llm, result_wait_seconds = prepare_title_llm(
+            resolved_llm or conversation.agent.llm
         )
+        title = await self._run_title(
+            executor,
+            partial(conversation.generate_title, title_llm, max_length),
+            result_wait_seconds=result_wait_seconds,
+        )
+        if title is not None:
+            return title
+
+        def fallback() -> str:
+            with conversation._state:
+                return generate_conversation_title(
+                    conversation._state.active_branch(), max_length=max_length
+                )
+
+        return await self.run_state_op(fallback)
+
+    async def _run_title[R](
+        self,
+        executor: TitleExecutor | None,
+        generate: Callable[[], R],
+        *,
+        result_wait_seconds: float,
+        allow_queue: bool = False,
+    ) -> R | None:
+        if self._closing:
+            raise ServiceInactive()
+        if executor is None:
+            return await asyncio.get_running_loop().run_in_executor(None, generate)
+
+        def run() -> R:
+            if self._closing:
+                raise ServiceInactive()
+            return generate()
+
+        worker = await executor.try_submit(run, allow_queue=allow_queue)
+        if worker is None:
+            return None
+
+        future = asyncio.wrap_future(worker)
+        self._title_jobs[future] = worker
+
+        def forget(result: asyncio.Future[R]) -> None:
+            self._title_jobs.pop(result, None)
+            if not result.cancelled():
+                result.exception()
+
+        future.add_done_callback(forget)
+        try:
+            done, _ = await asyncio.wait((future,), timeout=result_wait_seconds)
+            return future.result() if done else None
+        except asyncio.CancelledError:
+            worker.cancel()
+            raise
+
+    async def _drain_title_jobs(self) -> None:
+        running = [
+            future for future, worker in self._title_jobs.items() if not worker.cancel()
+        ]
+        if running:
+            _, pending = await asyncio.wait(running, timeout=_TITLE_CLOSE_GRACE_SECONDS)
+            for future in pending:
+                future.cancel()
+            if (
+                pending
+                and self._conversation is not None
+                and (capture := self._conversation._trajectory) is not None
+            ):
+                await asyncio.to_thread(
+                    capture.append,
+                    "capture_gap",
+                    {
+                        "gap_id": uuid4().hex,
+                        "kind": "title_generation",
+                        "error_type": "TimeoutError",
+                    },
+                )
 
     async def ask_agent(self, question: str) -> str:
         """Ask the agent a simple question without affecting conversation state.
@@ -2805,7 +2926,7 @@ class EventService:
         return bool(self._pub_sub.subscriber_ids() - self._internal_subscriber_ids)
 
     def is_idle_evictable(self) -> bool:
-        """Safe to evict only with no in-flight work and no external subscriber."""
+        """Check for active runs and external subscribers before idle eviction."""
         run_active = self._run_task is not None and not self._run_task.done()
         goal_active = (
             self._goal_loop_task is not None and not self._goal_loop_task.done()

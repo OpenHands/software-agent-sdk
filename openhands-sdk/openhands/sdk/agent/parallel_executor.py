@@ -22,7 +22,9 @@ import asyncio
 import contextvars
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 from openhands.sdk.conversation.cancellation import CancellationToken
 from openhands.sdk.conversation.resource_lock_manager import ResourceLockManager
@@ -31,9 +33,14 @@ from openhands.sdk.event.error_classification import (
     ErrorClassification,
     FailureKind,
 )
-from openhands.sdk.event.llm_convertible import AgentErrorEvent
+from openhands.sdk.event.llm_convertible import AgentErrorEvent, ObservationEvent
+from openhands.sdk.event.tool_outcomes import tool_outcome_status
 from openhands.sdk.logger import get_logger
 from openhands.sdk.observability.laminar import record_tool_result
+from openhands.sdk.observability.trajectory_capture import (
+    active_capture,
+    bind_tool_execution,
+)
 from openhands.sdk.observability.utils import extract_action_name
 
 
@@ -46,6 +53,15 @@ logger = get_logger(__name__)
 
 #: Unexpected internal failure - should surface as a diagnostic, not an outcome.
 _INTERNAL = ErrorClassification(kind=FailureKind.INTERNAL, retryable=False)
+_TOOL_CANCELLED = "Tool call cancelled by interrupt."
+
+
+class _ToolBatchCancelled(asyncio.CancelledError):
+    """Cancellation carrying only results completed before batch teardown."""
+
+    def __init__(self, results_by_id: dict[str, list[Event]]) -> None:
+        super().__init__()
+        self.results_by_id = results_by_id
 
 
 class ParallelToolExecutor:
@@ -71,6 +87,8 @@ class ParallelToolExecutor:
         tools: dict[str, ToolDefinition] | None = None,
         cancel_token: CancellationToken | None = None,
         span_owner: object | None = None,
+        *,
+        on_execution: Callable[[str, str], None] | None = None,
     ) -> list[list[Event]]:
         """Execute a batch of action events concurrently.
 
@@ -103,6 +121,7 @@ class ParallelToolExecutor:
                     _resolve(action),
                     cancel_token,
                     span_owner,
+                    on_execution=on_execution,
                 )
                 for action in action_events
             ]
@@ -119,6 +138,7 @@ class ParallelToolExecutor:
                     _resolve(action),
                     cancel_token,
                     span_owner,
+                    on_execution=on_execution,
                 )
                 for action in action_events
             ]
@@ -132,6 +152,8 @@ class ParallelToolExecutor:
         tools: dict[str, ToolDefinition] | None = None,
         cancel_token: CancellationToken | None = None,
         span_owner: object | None = None,
+        *,
+        on_execution: Callable[[str, str], None] | None = None,
     ) -> list[list[Event]]:
         """Async variant of :meth:`execute_batch`.
 
@@ -155,51 +177,60 @@ class ParallelToolExecutor:
         if not action_events:
             return []
 
-        def _resolve(ae: ActionEvent) -> ToolDefinition | None:
-            return tools.get(ae.tool_name) if tools else None
+        submitted: set[str] = set()
+        completed: dict[str, list[Event]] = {}
+        completed_lock = Lock()
+        accepting_results = True
 
-        if len(action_events) == 1 or self._max_workers == 1:
-            # Not the shared default executor: arun() holds the conversation
-            # state lock across this await, and callers waiting on that lock
-            # (state snapshots, send_message) park default-executor threads.
-            # Once they fill it, the tool never starts and the lock is never
-            # released. Shut down without waiting so an interrupt that cancels
-            # this await does not block the event loop on the tool thread.
-            pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="aexecute_seq")
-            try:
-                return [
-                    await self._arun_safe(
-                        action,
-                        tool_runner,
-                        _resolve(action),
-                        cancel_token,
-                        pool,
-                        span_owner,
-                    )
-                    for action in action_events
-                ]
-            finally:
-                pool.shutdown(wait=False)
+        def record_result(action: ActionEvent, events: list[Event]) -> bool:
+            with completed_lock:
+                if accepting_results:
+                    completed[action.id] = events
+                return accepting_results
 
-        with ThreadPoolExecutor(
-            max_workers=self._max_workers,
-            thread_name_prefix="aexecute_batch",
-        ) as pool:
-            return list(
-                await asyncio.gather(
-                    *[
-                        self._arun_safe(
-                            action,
-                            tool_runner,
-                            _resolve(action),
-                            cancel_token,
-                            pool,
-                            span_owner,
-                        )
-                        for action in action_events
-                    ]
-                )
+        serial = len(action_events) == 1 or self._max_workers == 1
+        pool = ThreadPoolExecutor(
+            max_workers=1 if serial else self._max_workers,
+            thread_name_prefix="aexecute_seq" if serial else "aexecute_batch",
+        )
+
+        async def run_action(action: ActionEvent) -> list[Event]:
+            submitted.add(action.id)
+            return await self._arun_safe(
+                action,
+                tool_runner,
+                tools.get(action.tool_name) if tools else None,
+                cancel_token,
+                pool,
+                span_owner,
+                on_result=record_result,
+                on_execution=on_execution,
             )
+
+        try:
+            if serial:
+                return [await run_action(action) for action in action_events]
+            return list(await asyncio.gather(*(run_action(a) for a in action_events)))
+        except asyncio.CancelledError as exc:
+            with completed_lock:
+                accepting_results = False
+            if (capture := active_capture()) is not None:
+                pending = [
+                    action.id for action in action_events if action.id not in completed
+                ]
+                capture.append(
+                    "tool_batch_interrupted",
+                    {
+                        "interrupt_id": uuid4().hex,
+                        "pending_action_ids": pending,
+                        "uncertain_action_ids": [
+                            aid for aid in pending if aid in submitted
+                        ],
+                    },
+                )
+            raise _ToolBatchCancelled(completed) from exc
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
     async def _arun_safe(
         self,
@@ -209,6 +240,9 @@ class ParallelToolExecutor:
         cancel_token: CancellationToken | None = None,
         executor: ThreadPoolExecutor | None = None,
         span_owner: object | None = None,
+        *,
+        on_result: Callable[[ActionEvent, list[Event]], bool] | None = None,
+        on_execution: Callable[[str, str], None] | None = None,
     ) -> list[Event]:
         """Run :meth:`_run_safe` in a thread via ``run_in_executor``.
 
@@ -234,17 +268,19 @@ class ParallelToolExecutor:
         # run_in_executor copies no contextvars, unlike asyncio.to_thread.
         ctx = contextvars.copy_context()
 
-        def run_in_caller_context() -> list[Event]:
-            return ctx.run(
+        fut = loop.run_in_executor(
+            executor,
+            lambda: ctx.run(
                 self._run_safe,
                 action,
                 tool_runner,
                 tool,
                 cancel_token,
                 span_owner,
-            )
-
-        fut = loop.run_in_executor(executor, run_in_caller_context)
+                on_result=on_result,
+                on_execution=on_execution,
+            ),
+        )
         try:
             return await fut
         except asyncio.CancelledError:
@@ -268,7 +304,9 @@ class ParallelToolExecutor:
     ) -> list[Event]:
         """Return a synthetic error for a tool call skipped due to cancellation."""
         error = AgentErrorEvent(
-            error="Tool call cancelled by interrupt.",
+            error=_TOOL_CANCELLED,
+            action_id=action.id,
+            cancelled=True,
             tool_name=action.tool_name,
             tool_call_id=action.tool_call_id,
             classification=AGENT_OUTCOME,
@@ -289,6 +327,9 @@ class ParallelToolExecutor:
         tool: ToolDefinition | None = None,
         cancel_token: CancellationToken | None = None,
         span_owner: object | None = None,
+        *,
+        on_result: Callable[[ActionEvent, list[Event]], bool] | None = None,
+        on_execution: Callable[[str, str], None] | None = None,
     ) -> list[Event]:
         """Run tool_runner with resource locking.
 
@@ -302,13 +343,45 @@ class ParallelToolExecutor:
         - ``declared=True``, empty keys → no locking.
         - ``declared=True``, keys present → lock those resources.
         """
-        if cancel_token is not None and cancel_token.is_cancelled:
-            logger.info(
-                "Skipping tool '%s' -- cancelled before execution",
-                action.tool_name,
-            )
-            return self._cancelled_error(action, span_owner)
+        capture = active_capture()
+        execution_id: str | None = None
+        cancelled = cancel_token is not None and cancel_token.is_cancelled
+        if cancelled:
+            results = self._cancelled_error(action, span_owner)
+        else:
+            execute = tool_runner
+            if capture is not None:
 
+                def execute_with_start(action: ActionEvent) -> list[Event]:
+                    nonlocal execution_id
+                    execution_id = uuid4().hex
+                    capture.append(
+                        "tool_start",
+                        {"action_id": action.id, "execution_id": execution_id},
+                    )
+                    if on_execution is not None:
+                        on_execution(action.id, execution_id)
+                    with bind_tool_execution(action.action, action.id, execution_id):
+                        return tool_runner(action)
+
+                execute = execute_with_start
+            results = self._run_locked(action, execute, tool)
+        late = on_result is not None and not on_result(action, results)
+        if capture is not None and not (late and cancelled):
+            for result in results:
+                if isinstance(result, (AgentErrorEvent, ObservationEvent)):
+                    status = tool_outcome_status(result)
+                    capture.append_tool_result(
+                        action.id, status, result, execution_id=execution_id, late=late
+                    )
+        return results
+
+    def _run_locked(
+        self,
+        action: ActionEvent,
+        tool_runner: Callable[[ActionEvent], list[Event]],
+        tool: ToolDefinition | None,
+    ) -> list[Event]:
         try:
             if tool is None:
                 return tool_runner(action)
@@ -325,6 +398,7 @@ class ParallelToolExecutor:
             return [
                 AgentErrorEvent(
                     error=f"Error executing tool '{action.tool_name}': {e}",
+                    action_id=action.id,
                     tool_name=action.tool_name,
                     tool_call_id=action.tool_call_id,
                     classification=AGENT_OUTCOME,
@@ -338,6 +412,7 @@ class ParallelToolExecutor:
             return [
                 AgentErrorEvent(
                     error=f"Error executing tool '{action.tool_name}': {e}",
+                    action_id=action.id,
                     tool_name=action.tool_name,
                     tool_call_id=action.tool_call_id,
                     classification=_INTERNAL,

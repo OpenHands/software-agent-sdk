@@ -77,6 +77,11 @@ class TaskObservation(Observation):
     """Observation from a task execution."""
 
     task_id: UnmaskedID = Field(description="The unique identifier of the task.")
+    child_conversation_id: UnmaskedID | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="The child conversation identifier for an enrolled task.",
+    )
     subagent: str = Field(description="The subagent of the task.")
     status: str = Field(description="The status of the task.")
 

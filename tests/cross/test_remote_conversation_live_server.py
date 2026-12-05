@@ -16,8 +16,11 @@ import time
 import zipfile
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from queue import Queue
 from typing import cast
 from uuid import UUID, uuid4
 
@@ -29,6 +32,7 @@ from litellm.types.utils import Choices, Message as LiteLLMMessage, ModelRespons
 from openai import InternalServerError, OpenAI
 from openai.types.responses import ResponseInputItemParam
 from pydantic import SecretStr
+from uvicorn import Server
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 from websockets.sync.client import connect
 
@@ -427,11 +431,20 @@ def test_pending_question_blocks_goal_resume_over_http(
         conversation.close()
 
 
-def test_recovery_provenance_served_over_http_and_websocket(server_env):
+@pytest.mark.parametrize("compatible", [False, True])
+def test_recovery_provenance_served_over_http_and_websocket(
+    server_env, monkeypatch, compatible
+):
+    conversation_id = uuid4()
+    monkeypatch.setenv(
+        "OPENHANDS_NATIVE_TOOL_OUTCOME_COMPATIBLE_IDS",
+        str(conversation_id if compatible else uuid4()),
+    )
     recovery = AgentErrorEvent(
         error="Interrupted execution",
         tool_name="terminal",
         tool_call_id="interrupted_call",
+        action_id=str(uuid4()),
         recovery_reason="server_restart",
         classification=ErrorClassification(kind=FailureKind.INTERNAL, retryable=False),
     )
@@ -447,8 +460,16 @@ def test_recovery_provenance_served_over_http_and_websocket(server_env):
         host=server_env["host"], working_dir=str(server_env["workspace_path"])
     )
     agent = Agent(llm=LLM(model="gpt-4o-mini", api_key=SecretStr("test")), tools=[])
-    conversation: RemoteConversation = Conversation(
-        agent=agent, workspace=workspace, callbacks=[on_event], visualizer=None
+    workspace.client.post(
+        "/api/conversations",
+        json={
+            "conversation_id": str(conversation_id),
+            "agent": agent.model_dump(mode="json", context={"expose_secrets": True}),
+            "workspace": {"working_dir": workspace.working_dir},
+        },
+    ).raise_for_status()
+    conversation = RemoteConversation.attach(
+        workspace, conversation_id, callbacks=[on_event], visualizer=None
     )
     try:
         event_service = server_env["conversation_service"]._event_services[
@@ -459,6 +480,7 @@ def test_recovery_provenance_served_over_http_and_websocket(server_env):
         websocket_event = received[0]
         assert isinstance(websocket_event, AgentErrorEvent)
         assert websocket_event.recovery_reason == "server_restart"
+        assert websocket_event.action_id == (recovery.action_id if compatible else None)
 
         event_path = f"/api/conversations/{conversation.id}/events"
         with httpx.Client(base_url=server_env["host"]) as client:
@@ -470,6 +492,8 @@ def test_recovery_provenance_served_over_http_and_websocket(server_env):
             search.raise_for_status()
 
         assert single.json()["recovery_reason"] == "server_restart"
+        assert ("action_id" in single.json()) is compatible
+        assert ("action_id" in search.json()["items"][0]) is compatible
         assert [Event.model_validate(item) for item in search.json()["items"]] == [
             websocket_event
         ]
@@ -951,6 +975,213 @@ def test_preloaded_custom_tool_resolves_in_live_server(
         tool_registry._USABILITY_REG.update(usability_snapshot)
         tool_registry._TOOL_CLASSES.clear()
         tool_registry._TOOL_CLASSES.update(tool_class_snapshot)
+
+
+def test_slow_auto_title_does_not_block_creation_or_websocket(tmp_path, monkeypatch):
+    title_started = threading.Event()
+    release_title = threading.Event()
+    run_completed = threading.Event()
+    serve = Server.serve
+
+    async def serve_with_one_default_worker(server, sockets=None):
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(1))
+        await serve(server, sockets)
+
+    def completion(model: str, content: str) -> ModelResponse:
+        return ModelResponse(
+            id="test-response",
+            model=model,
+            choices=[
+                Choices(
+                    index=0,
+                    finish_reason="stop",
+                    message=LiteLLMMessage(role="assistant", content=content),
+                )
+            ],
+        )
+
+    def complete_title(**kwargs):
+        title_started.set()
+        assert release_title.wait(10)
+        return completion(kwargs["model"], "Generated title")
+
+    async def complete_run(**kwargs):
+        run_completed.set()
+        return completion(kwargs["model"], "Agent response")
+
+    monkeypatch.setattr(Server, "serve", serve_with_one_default_worker)
+    monkeypatch.setattr("openhands.sdk.llm.llm.litellm_completion", complete_title)
+    monkeypatch.setattr("openhands.sdk.llm.llm.litellm_acompletion", complete_run)
+    agent = Agent(llm=LLM(model="gpt-4o-mini", api_key=SecretStr("test")), tools=[])
+    with (
+        live_server_env(tmp_path, monkeypatch) as env,
+        httpx.Client(base_url=env["host"], timeout=3) as client,
+    ):
+        request = {
+            "agent": agent.model_dump(mode="json", context={"expose_secrets": True}),
+            "workspace": {"working_dir": str(env["workspace_path"])},
+        }
+        first = client.post("/api/conversations", json=request)
+        assert first.status_code == 201, first.text
+        message = {"role": "user", "content": [{"type": "text", "text": "Title me"}]}
+        try:
+            response = client.post(
+                f"/api/conversations/{first.json()['id']}/events",
+                json={**message, "run": False},
+            )
+            response.raise_for_status()
+            assert title_started.wait(3)
+
+            second = client.post("/api/conversations", json=request)
+            assert second.status_code == 201, second.text
+            second_id = second.json()["id"]
+            ws_host = env["host"].replace("http://", "ws://")
+            with connect(f"{ws_host}/sockets/events/{second_id}") as socket:
+                event = json.loads(socket.recv(timeout=3))
+                assert event["kind"] == "ConversationStateUpdateEvent"
+                client.post(
+                    f"/api/conversations/{second_id}/events",
+                    json={**message, "run": False},
+                ).raise_for_status()
+                client.post(f"/api/conversations/{second_id}/run").raise_for_status()
+                assert run_completed.wait(3)
+        finally:
+            release_title.set()
+
+
+def test_slow_and_queued_auto_titles_are_saved(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "openhands.agent_server.title_executor.process_cpu_count", lambda: 6
+    )
+    calls = Queue()
+    release_slow_titles = threading.Event()
+    retry_started = threading.Event()
+
+    class TitleProvider(BaseHTTPRequestHandler):
+        def do_POST(self):
+            payload = self.rfile.read(int(self.headers["Content-Length"])).decode()
+            slow = "Slow title" in payload
+            calls.put(slow)
+            if "Retry title" in payload and not retry_started.is_set():
+                retry_started.set()
+                self.send_error(500)
+                return
+            if slow:
+                assert release_slow_titles.wait(45)
+            title = (
+                "Duplicate title chosen"
+                if "Duplicate title" in payload
+                else "Generated title"
+            )
+            body = json.dumps(
+                {
+                    "id": "test-title",
+                    "model": "gpt-4o-mini",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": title,
+                            },
+                        }
+                    ],
+                }
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            with suppress(BrokenPipeError, ConnectionResetError):
+                self.wfile.write(body)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), TitleProvider) as provider:
+        thread = threading.Thread(target=provider.serve_forever)
+        thread.start()
+        try:
+            llm = LLM(
+                model="gpt-4o-mini",
+                api_key=SecretStr("test"),
+                base_url=f"http://127.0.0.1:{provider.server_port}/v1",
+                num_retries=2,
+                retry_min_wait=0,
+                retry_max_wait=0,
+            )
+            agent = Agent(llm=llm, tools=[])
+            with (
+                live_server_env(tmp_path, monkeypatch) as env,
+                httpx.Client(base_url=env["host"], timeout=10) as client,
+            ):
+
+                def create_conversation():
+                    conversation = client.post(
+                        "/api/conversations",
+                        json={
+                            "agent": agent.model_dump(
+                                mode="json", context={"expose_secrets": True}
+                            ),
+                            "workspace": {"working_dir": str(env["workspace_path"])},
+                        },
+                    ).raise_for_status()
+                    return f"/api/conversations/{conversation.json()['id']}"
+
+                def send_title(path, message):
+                    client.post(
+                        f"{path}/events",
+                        json={
+                            "role": "user",
+                            "content": [{"type": "text", "text": message}],
+                            "run": False,
+                        },
+                    ).raise_for_status()
+
+                def get_title(path):
+                    return client.get(path).raise_for_status().json()["title"]
+
+                def check_title(path, deadline):
+                    while (title := get_title(path)) is None:
+                        assert time.monotonic() < deadline, path
+                        time.sleep(0.1)
+                    assert title == "Generated title", path
+
+                slow = [create_conversation() for _ in range(10)]
+                ninth = create_conversation()
+                queued = [create_conversation() for _ in range(15)]
+
+                def start_slow_titles(indices):
+                    for index in indices:
+                        send_title(slow[index], f"Slow title {index}")
+                        assert calls.get(timeout=10)
+
+                start_slow_titles(range(8))
+                release_after = time.monotonic() + 12.5
+                send_title(ninth, "Retry title")
+                check_title(ninth, time.monotonic() + 8)
+                assert calls.get(timeout=1) is False
+                assert calls.get(timeout=1) is False
+
+                start_slow_titles(range(8, 10))
+                for index, path in enumerate(queued):
+                    send_title(path, f"Queued title {index}")
+                send_title(queued[0], "Duplicate title")
+                assert all(get_title(path) is None for path in queued)
+                client.patch(slow[0], json={"title": "Manual title"}).raise_for_status()
+
+                time.sleep(max(0, release_after - time.monotonic()))
+                release_slow_titles.set()
+                deadline = time.monotonic() + 10
+                for path in [*slow[1:], *queued]:
+                    check_title(path, deadline)
+
+                for _ in queued:
+                    assert calls.get(timeout=1) is False
+                assert calls.empty()
+                assert get_title(slow[0]) == "Manual title"
+        finally:
+            release_slow_titles.set()
+            provider.shutdown()
+            thread.join()
 
 
 def test_websocket_attach_wait_does_not_block_ready_endpoint(server_env):

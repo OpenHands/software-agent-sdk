@@ -1,10 +1,4 @@
-"""Tests for ObservationUniquenessProperty.
-
-This property guarantees at most one observation-like event per
-tool_call_id, which protects ToolCallMatchingProperty's strict pairing
-assumption from crash-recovery scenarios where an AgentErrorEvent and a
-late ObservationEvent share the same tool_call_id.
-"""
+"""Test observation uniqueness during view rebuilds."""
 
 from unittest.mock import create_autospec
 
@@ -18,6 +12,7 @@ from openhands.sdk.event.llm_convertible import (
     AgentErrorEvent,
     ObservationEvent,
 )
+from tests.sdk.context.view.conftest import create_action_event
 
 
 def test_enforce_drops_late_observation_after_agent_error() -> None:
@@ -28,9 +23,7 @@ def test_enforce_drops_late_observation_after_agent_error() -> None:
     """
     property = ObservationUniquenessProperty()
 
-    action = create_autospec(ActionEvent, instance=True)
-    action.tool_call_id = "call_1"
-    action.id = "action_1"
+    action = create_action_event("response_1", "call_1", "terminal")
 
     agent_error = AgentErrorEvent(
         error="A restart occurred while this tool was in progress.",
@@ -39,6 +32,7 @@ def test_enforce_drops_late_observation_after_agent_error() -> None:
     )
 
     late_observation = create_autospec(ObservationEvent, instance=True)
+    late_observation.action_id = action.id
     late_observation.tool_call_id = "call_1"
     late_observation.id = "obs_late"
 
@@ -55,6 +49,7 @@ def test_enforce_no_duplicates_returns_empty() -> None:
     action.id = "action_1"
 
     observation = create_autospec(ObservationEvent, instance=True)
+    observation.action_id = action.id
     observation.tool_call_id = "call_1"
     observation.id = "obs_1"
 
@@ -70,6 +65,7 @@ def test_manipulation_indices_returns_complete_for_well_formed_view() -> None:
     action.id = "action_1"
 
     observation = create_autospec(ObservationEvent, instance=True)
+    observation.action_id = action.id
     observation.tool_call_id = "call_1"
     observation.id = "obs_1"
 
@@ -81,10 +77,12 @@ def test_manipulation_indices_warns_but_does_not_crash_on_duplicates(caplog) -> 
     property = ObservationUniquenessProperty()
 
     observation_a = create_autospec(ObservationEvent, instance=True)
+    observation_a.action_id = "action_1"
     observation_a.tool_call_id = "call_1"
     observation_a.id = "obs_a"
 
     observation_b = create_autospec(ObservationEvent, instance=True)
+    observation_b.action_id = "action_1"
     observation_b.tool_call_id = "call_1"
     observation_b.id = "obs_b"
 

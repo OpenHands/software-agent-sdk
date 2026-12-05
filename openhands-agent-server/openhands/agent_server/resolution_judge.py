@@ -18,6 +18,7 @@ from openhands.sdk.conversation.resolution import (
     resolution_judge,
 )
 from openhands.sdk.llm import LLM
+from openhands.sdk.observability.trajectory_capture import ShadowCapture
 
 
 ConversationContext = Callable[[], Awaitable[tuple[str | None, list[str]]]]
@@ -29,6 +30,8 @@ def make_resolution_judge(
     agent_llm: Callable[[], LLM | None],
     stores: Callable[[], ServerStores | None],
     context: ConversationContext | None = None,
+    *,
+    trajectory: Callable[[], ShadowCapture | None] | None = None,
 ) -> ResolutionJudge:
     """A judge for one conversation; ``agent_llm`` returns its live LLM (the
     profile's default when there is none yet), ``stores`` the server's
@@ -49,6 +52,9 @@ def make_resolution_judge(
         if context is not None:
             task, earlier = await context()
             state = state.model_copy(update={"task": task, "earlier": earlier})
+        if trajectory is not None:
+            model._trajectory = trajectory()
+            model._reply_event_id = state._reply_event_id
         return await judge_resolution(model, state)
 
     return judge

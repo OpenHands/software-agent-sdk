@@ -9,6 +9,7 @@ from pydantic import Field
 from openhands.sdk.critic.base import CriticBase, CriticResult
 from openhands.sdk.critic.impl.api.client import CriticClient
 from openhands.sdk.critic.impl.api.taxonomy import categorize_features
+from openhands.sdk.observability.trajectory_capture import capture_operation
 
 
 if TYPE_CHECKING:
@@ -102,7 +103,12 @@ class APIBasedCritic(CriticBase, CriticClient):
 
         # Convert ToolDefinition objects to ChatCompletionToolParam format
         tools_for_api = [tool.to_openai_tool() for tool in tools]
-        response = self.classify_trace(formatted_messages, tools_for_api)
+        with capture_operation(
+            "critic",
+            "Assess task success from the conversation",
+            event_id=events[-1].id,
+        ):
+            response = self.classify_trace(formatted_messages, tools_for_api)
         prob_map = self.extract_prob_map(response)
 
         explanation = []

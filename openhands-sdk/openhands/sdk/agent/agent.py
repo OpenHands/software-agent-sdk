@@ -13,7 +13,10 @@ import openhands.sdk.security.analyzer as analyzer
 import openhands.sdk.security.risk as risk
 from openhands.sdk.agent.base import AgentBase
 from openhands.sdk.agent.critic_mixin import CriticMixin
-from openhands.sdk.agent.parallel_executor import ParallelToolExecutor
+from openhands.sdk.agent.parallel_executor import (
+    ParallelToolExecutor,
+    _ToolBatchCancelled,
+)
 from openhands.sdk.agent.response_dispatch import (
     LLMResponseType,
     ResponseDispatchMixin,
@@ -54,6 +57,7 @@ from openhands.sdk.event.condenser import (
 from openhands.sdk.event.error_classification import AGENT_OUTCOME
 from openhands.sdk.event.llm_convertible.observation import ToolValidationError
 from openhands.sdk.event.security import SecurityAnalysisEvent
+from openhands.sdk.event.tool_outcomes import bind_tool_result_execution
 from openhands.sdk.event.types import ROOT_PARENT_ID, EventID
 from openhands.sdk.llm import (
     LLM,
@@ -92,6 +96,9 @@ if TYPE_CHECKING:
     from openhands.sdk.llm.llm import LLMCallContext
     from openhands.sdk.tool import ToolDefinition
 from openhands.sdk.mcp.tool import MCPToolDefinition
+from openhands.sdk.observability.trajectory_capture import (
+    active_capture,
+)
 from openhands.sdk.tool.builtins import (
     FinishAction,
     FinishTool,
@@ -102,6 +109,24 @@ from openhands.sdk.tool.builtins.vision_inspect import VISION_INSPECT_TOOL_NAME
 
 logger = get_logger(__name__)
 maybe_init_laminar()
+
+
+def _link_model_events(
+    on_event: ConversationCallbackType, response: LLMResponse
+) -> ConversationCallbackType:
+    capture = active_capture()
+    attempt_id = response._trajectory_attempt_id
+    if capture is None or attempt_id is None:
+        return on_event
+
+    def emit(event: Event) -> None:
+        if isinstance(event, (ActionEvent, MessageEvent)):
+            capture.append(
+                "model_event", {"event_id": event.id, "attempt_id": attempt_id}
+            )
+        on_event(event)
+
+    return emit
 
 
 def _tool_has_summary_param(tool: ToolDefinition) -> bool:
@@ -263,6 +288,7 @@ class _ActionBatch:
     ends_turn: bool = False
     blocked_reasons: dict[str, str] = field(default_factory=dict)
     results_by_id: dict[str, list[Event]] = field(default_factory=dict)
+    execution_ids: dict[str, str] = field(default_factory=dict)
 
     @staticmethod
     def _truncate_at_finish(
@@ -391,12 +417,14 @@ class _ActionBatch:
             else:
                 executable.append(ae)
 
+        execution_ids: dict[str, str] = {}
         executed_results = executor.execute_batch(
             executable,
             tool_runner,
             tools,
             cancel_token,
             span_owner=span_owner,
+            on_execution=execution_ids.__setitem__,
         )
         results_by_id = dict(zip([ae.id for ae in executable], executed_results))
         cls._one_edit_per_message(executable, results_by_id, tools)
@@ -407,6 +435,7 @@ class _ActionBatch:
             ends_turn=cls._ends_turn(executable, results_by_id, tools),
             blocked_reasons=blocked_reasons,
             results_by_id=results_by_id,
+            execution_ids=execution_ids,
         )
 
     @classmethod
@@ -419,6 +448,8 @@ class _ActionBatch:
         tools: dict[str, ToolDefinition] | None = None,
         cancel_token: CancellationToken | None = None,
         span_owner: object | None = None,
+        *,
+        on_cancel: Callable[[_ActionBatch], None] | None = None,
     ) -> _ActionBatch:
         """Async variant of :meth:`prepare`.
 
@@ -437,13 +468,30 @@ class _ActionBatch:
             else:
                 executable.append(ae)
 
-        executed_results = await executor.aexecute_batch(
-            executable,
-            tool_runner,
-            tools,
-            cancel_token,
-            span_owner=span_owner,
-        )
+        execution_ids: dict[str, str] = {}
+        try:
+            executed_results = await executor.aexecute_batch(
+                executable,
+                tool_runner,
+                tools,
+                cancel_token,
+                span_owner=span_owner,
+                on_execution=execution_ids.__setitem__,
+            )
+        except _ToolBatchCancelled as exc:
+            if on_cancel is not None:
+                cls._one_edit_per_message(executable, exc.results_by_id, tools)
+                on_cancel(
+                    cls(
+                        action_events=action_events,
+                        has_finish=has_finish,
+                        ends_turn=cls._ends_turn(executable, exc.results_by_id, tools),
+                        blocked_reasons=blocked_reasons,
+                        results_by_id=exc.results_by_id,
+                        execution_ids=execution_ids,
+                    )
+                )
+            raise
         results_by_id = dict(zip([ae.id for ae in executable], executed_results))
         cls._one_edit_per_message(executable, results_by_id, tools)
 
@@ -453,6 +501,7 @@ class _ActionBatch:
             ends_turn=cls._ends_turn(executable, results_by_id, tools),
             blocked_reasons=blocked_reasons,
             results_by_id=results_by_id,
+            execution_ids=execution_ids,
         )
 
     def emit(
@@ -481,8 +530,13 @@ class _ActionBatch:
                 )
                 on_event(rejection)
             else:
-                for event in self.results_by_id[ae.id]:
-                    on_event(event)
+                execution_id = self.execution_ids.get(ae.id)
+                for event in self.results_by_id.get(ae.id, []):
+                    if execution_id is not None:
+                        with bind_tool_result_execution(event.id, execution_id):
+                            on_event(event)
+                    else:
+                        on_event(event)
 
     def finalize(
         self,
@@ -832,6 +886,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             tools=self.tools_map,
             cancel_token=conversation.cancel_token,
             span_owner=conversation,
+            on_cancel=lambda partial: partial.emit(conversation, on_event),
         )
         batch.emit(conversation, on_event)
         batch.finalize(
@@ -1034,6 +1089,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
 
         # LLMResponse already contains the converted message and metrics snapshot
         message: Message = llm_response.message
+        on_event = _link_model_events(on_event, llm_response)
         response_type = classify_response(message)
 
         match response_type:
@@ -1257,6 +1313,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             raise e
 
         message: Message = llm_response.message
+        on_event = _link_model_events(on_event, llm_response)
         response_type = classify_response(message)
         if response_type is not LLMResponseType.TOOL_CALLS:
             # Resolve outside the event loop and state lock. A lookup may call
@@ -1511,6 +1568,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             stream.commit()
         error_event = AgentErrorEvent(
             error=error,
+            action_id=tc_event.id,
             tool_name=tool_name,
             tool_call_id=tool_call.id,
             classification=AGENT_OUTCOME,
@@ -1523,6 +1581,8 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             tool_input=tool_call,
             tool_output=error_event.to_llm_message(),
         )
+        if (capture := active_capture()) is not None:
+            capture.append_tool_result(tc_event.id, "error", error_event)
         on_event(error_event)
 
     def _get_action_event(
@@ -1744,6 +1804,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             logger.warning(err)
             error_event = AgentErrorEvent(
                 error=err,
+                action_id=action_event.id,
                 tool_name=tool.name,
                 tool_call_id=action_event.tool_call.id,
                 classification=AGENT_OUTCOME,

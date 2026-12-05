@@ -8,6 +8,7 @@ import uuid
 from collections.abc import Collection, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from datetime import datetime
+from os import getenv
 from pathlib import Path, PurePath
 from typing import Any, Final, TypeGuard, cast
 
@@ -69,6 +70,7 @@ from openhands.sdk.event.reaction import (
     find_reaction_target,
     reaction_target_text,
 )
+from openhands.sdk.event.tool_outcomes import committed_tool_outcome
 from openhands.sdk.hooks import (
     HookConfig,
     HookEventProcessor,
@@ -110,6 +112,12 @@ from openhands.sdk.observability.laminar import (
     OPERATION_METADATA_KEY,
     observe,
     record_tool_result,
+)
+from openhands.sdk.observability.trajectory_capture import (
+    Run,
+    ShadowCapture,
+    capture_operation,
+    capture_run,
 )
 from openhands.sdk.observability.utils import extract_action_name
 from openhands.sdk.plugin import (
@@ -323,6 +331,7 @@ class LocalConversation(BaseConversation):
         mcp_startup_budget: float | None = None,
         _parent_llm_call_context: LLMCallContext | None = None,
         _mcp_config_from_parent: bool = False,
+        _delegated_trajectory: ShadowCapture | None = None,
         **_: object,
     ):
         """Initialize the conversation.
@@ -425,6 +434,12 @@ class LocalConversation(BaseConversation):
 
         # Create-or-resume: factory inspects BASE_STATE to decide
         desired_id = conversation_id or uuid.uuid4()
+        self._emit_native_tool_outcome_fields = str(desired_id) in {
+            entry.strip()
+            for entry in getenv(
+                "OPENHANDS_NATIVE_TOOL_OUTCOME_COMPATIBLE_IDS", ""
+            ).split(",")
+        }
         # The registry owns this conversation's LLM sessions (usage metrics and
         # telemetry per usage_id); the call context carries them to every LLM
         # call. Agent LLMs are registered later, in _ensure_agent_ready().
@@ -530,6 +545,9 @@ class LocalConversation(BaseConversation):
                 self._state.ambient_plugin_skills = []
                 self._state.ambient_plugin_mcp_servers = []
         self.agent = agent
+        self._trajectory = _delegated_trajectory or ShadowCapture.from_environment(
+            str(desired_id)
+        )
 
         # Default callback: persist every event to state
         def _default_callback(e):
@@ -538,7 +556,15 @@ class LocalConversation(BaseConversation):
             # regions), so updating state here is thread-safe.
             # Single chokepoint: stamps parent_id (catching any event a hook
             # swapped in downstream of _tree_stamping) and advances HEAD.
-            self._state.append_event(e)
+            if self._trajectory is not None:
+                stamped = self._state._stamp_parent_id(e)
+                self._trajectory.witness_event(stamped)
+                self._state.append_event(stamped)
+                self._trajectory.append_event(
+                    stamped, tool_outcome=committed_tool_outcome(stamped)
+                )
+            else:
+                self._state.append_event(e)
 
         def _track_last_user_message(e):
             # Track user MessageEvent IDs here so hook callbacks (which may
@@ -693,6 +719,14 @@ class LocalConversation(BaseConversation):
         )
         self.delete_on_close = delete_on_close
 
+    def _project_native_tool_outcome(self, event: Event) -> Event:
+        if (
+            isinstance(event, AgentErrorEvent)
+            and not self._emit_native_tool_outcome_fields
+        ):
+            return event._with_legacy_tool_outcome_shape()
+        return event
+
     def _tree_stamping(
         self, inner: ConversationCallbackType
     ) -> ConversationCallbackType:
@@ -704,7 +738,9 @@ class LocalConversation(BaseConversation):
         """
 
         def wrapped(event: Event) -> None:
-            inner(self._state._stamp_parent_id(event))
+            inner(
+                self._state._stamp_parent_id(self._project_native_tool_outcome(event))
+            )
 
         return cast(ConversationCallbackType, wrapped)
 
@@ -1103,6 +1139,15 @@ class LocalConversation(BaseConversation):
                 cipher=self._cipher,
             )
 
+            if fork_conv._trajectory is not None:
+                fork_conv._trajectory.append(
+                    "fork",
+                    {
+                        "parent_conversation_id": str(self._state.id),
+                        "from_event_id": from_event_id,
+                    },
+                )
+
             # Branch slice copies path_to_root(event) (root-first, re-rootable);
             # a full fork copies the whole log and inherits the source's HEAD.
             if from_event_id is not None:
@@ -1115,9 +1160,16 @@ class LocalConversation(BaseConversation):
                 fork_leaf = self._state.leaf_event_id
 
             for event in source_events:
-                fork_conv._state.events.append(
+                copied = fork_conv._project_native_tool_outcome(
                     _copy_event_for_fork(event, self._state.events)
                 )
+                if fork_conv._trajectory is not None:
+                    fork_conv._trajectory.witness_event(copied)
+                fork_conv._state.events.append(copied)
+                if fork_conv._trajectory is not None:
+                    fork_conv._trajectory.append_event(
+                        copied, tool_outcome=committed_tool_outcome(copied, copied=True)
+                    )
             fork_conv._state.leaf_event_id = fork_leaf
             # A full fork inherits the source's empty-HEAD state; a branch slice
             # roots HEAD at a real event (from_event_id), so it is never empty.
@@ -1611,6 +1663,7 @@ class LocalConversation(BaseConversation):
                 persistence_dir=hook_persistence_dir,
                 visualizer=self._visualizer,
                 conversation_stats=self._state.stats,
+                trajectory=self._trajectory,
             )
             self._on_event = self._tree_stamping(self._rules_injecting(raw_on_event))
             self._hook_processor.set_conversation_state(self._state)
@@ -1705,6 +1758,7 @@ class LocalConversation(BaseConversation):
             persistence_dir=hook_persistence_dir,
             visualizer=self._visualizer,
             conversation_stats=self._state.stats,
+            trajectory=self._trajectory,
         )
         self._on_event = self._tree_stamping(self._rules_injecting(raw_on_event))
         self._hook_processor.set_conversation_state(self._state)
@@ -2715,8 +2769,24 @@ class LocalConversation(BaseConversation):
             ConversationRunError: If an error is raised during the run, such
                 as an LLM error.
         """
-        with llm_call_context_scope(self._llm_call_context):
+        with (
+            llm_call_context_scope(self._llm_call_context),
+            capture_run(
+                self._trajectory, self._trajectory_head, self._trajectory_status
+            ),
+        ):
             self._run()
+
+    def _admit_trajectory_run(self) -> Run | None:
+        return self._trajectory.admit() if self._trajectory is not None else None
+
+    def _trajectory_head(self) -> str | None:
+        with self._state:
+            return self._state.leaf_event_id
+
+    def _trajectory_status(self) -> str:
+        with self._state:
+            return self._state.execution_status.value
 
     def _run(self) -> None:
         """Implement :meth:`run` inside the active LLM context scope."""
@@ -2920,7 +2990,12 @@ class LocalConversation(BaseConversation):
         observation is patched with a synthetic ``AgentErrorEvent`` so
         the LLM conversation history stays consistent.
         """
-        with llm_call_context_scope(self._llm_call_context):
+        with (
+            llm_call_context_scope(self._llm_call_context),
+            capture_run(
+                self._trajectory, self._trajectory_head, self._trajectory_status
+            ),
+        ):
             await self._arun()
 
     async def _arun(self) -> None:
@@ -3549,17 +3624,20 @@ class LocalConversation(BaseConversation):
                 ae.id,
                 ae.tool_name,
             )
-            self._on_event(
-                AgentErrorEvent(
-                    error=(
-                        "Tool call interrupted before completion. "
-                        "The conversation was paused."
-                    ),
-                    tool_name=ae.tool_name,
-                    tool_call_id=ae.tool_call_id,
-                    classification=AGENT_OUTCOME,
-                )
+            error = AgentErrorEvent(
+                error=(
+                    "Tool call interrupted before completion. "
+                    "The conversation was paused."
+                ),
+                action_id=ae.id,
+                cancelled=True,
+                tool_name=ae.tool_name,
+                tool_call_id=ae.tool_call_id,
+                classification=AGENT_OUTCOME,
             )
+            if self._trajectory is not None:
+                self._trajectory.append_tool_result(ae.id, "cancelled", error)
+            self._on_event(error)
 
     def pause(self) -> None:
         """Pause agent execution.
@@ -3651,10 +3729,22 @@ class LocalConversation(BaseConversation):
         with self._state:
             self._state.security_analyzer = analyzer
 
+    def _begin_trajectory_shutdown(self) -> None:
+        if self._trajectory is not None:
+            self._trajectory.begin_shutdown()
+
     def close(self) -> None:
         """Close the conversation and clean up all tool executors."""
         if self._cleanup_complete:
             return
+        self._begin_trajectory_shutdown()
+        try:
+            self._close()
+        finally:
+            if self._trajectory is not None:
+                self._trajectory.close()
+
+    def _close(self) -> None:
         first_attempt = not self._cleanup_initiated
         if first_attempt:
             with self._late_mcp_lock:
@@ -3729,7 +3819,16 @@ class LocalConversation(BaseConversation):
         self._ensure_agent_ready()
 
         # Try agent-specific override first (e.g. ACPAgent uses fork_session)
-        agent_response = self.agent.ask_agent(question)
+        if isinstance(self.agent, ACPAgent):
+            with capture_operation(
+                "ask_agent",
+                "Answer a follow-up question using the conversation history",
+                capture=self._trajectory,
+                expected_provider=False,
+            ):
+                agent_response = self.agent.ask_agent(question)
+        else:
+            agent_response = self.agent.ask_agent(question)
         if agent_response is not None:
             return agent_response
 
@@ -3769,13 +3868,18 @@ class LocalConversation(BaseConversation):
             self.llm_registry.add(question_llm)
 
         # Tool schemas are part of the cached prefix even for a text-only question.
-        response = question_llm.generate(
-            messages=messages,
-            tools=list(self.agent.tools_map.values()),
-            add_security_risk_prediction=True,
-            store=False,
-            call_context=self._llm_call_context,
-        )
+        with capture_operation(
+            "ask_agent",
+            "Answer a follow-up question using the conversation history",
+            capture=self._trajectory,
+        ):
+            response = question_llm.generate(
+                messages=messages,
+                tools=list(self.agent.tools_map.values()),
+                add_security_risk_prediction=True,
+                store=False,
+                call_context=self._llm_call_context,
+            )
         # The call recorded its usage inside ``state.stats``; nothing else
         # changes here that would save it.
         self._state.save_soon()
@@ -3820,6 +3924,7 @@ class LocalConversation(BaseConversation):
             llm=effective_llm,
             max_length=max_length,
             call_context=self._llm_call_context,
+            trajectory=self._trajectory,
         )
 
     def condense(self) -> None:
@@ -3867,7 +3972,8 @@ class LocalConversation(BaseConversation):
         # Call the condenser directly: an agent step would first run any actions
         # still awaiting confirmation.
         with self._state:
-            self._on_event(CondensationRequest())
+            request = CondensationRequest()
+            self._on_event(request)
             view = self._state.view
             # Only condense history before the actions awaiting confirmation, cut at
             # a safe boundary, so their eventual results still follow their calls.
@@ -3888,9 +3994,20 @@ class LocalConversation(BaseConversation):
             # Match Agent._step: resolve the routed context window before the
             # condenser picks a token target.
             self.agent.llm.resolve_runtime_metadata()
-            condensation = self.agent.condenser.condense(view, agent_llm=self.agent.llm)
-            if isinstance(condensation, Condensation):
-                self._on_event(condensation)
+            with capture_operation(
+                "manual_condensation",
+                "Condense the conversation history at the user's request",
+                capture=self._trajectory,
+                event_id=request.id,
+                expected_provider=False,
+            ) as operation:
+                condensation = self.agent.condenser.condense(
+                    view, agent_llm=self.agent.llm
+                )
+                if isinstance(condensation, Condensation):
+                    self._on_event(condensation)
+                    if operation is not None:
+                        operation.result_event_id = condensation.id
 
         logger.info("Condensation request processed")
 
@@ -3974,7 +4091,14 @@ class LocalConversation(BaseConversation):
             # Execute the tool with the original action
             try:
                 logger.info(f"Rerunning action {action_count}: {tool_name}")
-                observation = tool(event.action, self)
+                with capture_operation(
+                    "rerun_tool_action",
+                    "Replay a tool action from the conversation history",
+                    capture=self._trajectory,
+                    action_id=event.id,
+                    expected_provider=False,
+                ):
+                    observation = tool(event.action, self)
 
                 # Log the action and observation incrementally
                 if rerun_log is not None:
@@ -4042,7 +4166,13 @@ class LocalConversation(BaseConversation):
         # Execute the tool
         if not tool.executor:
             raise NotImplementedError(f"Tool '{tool_name}' has no executor")
-        return tool(action, self)
+        with capture_operation(
+            "direct_tool_execution",
+            f"Execute the {tool_name} tool on request",
+            capture=self._trajectory,
+            expected_provider=False,
+        ):
+            return tool(action, self)
 
     def __del__(self) -> None:
         """Ensure cleanup happens when conversation is destroyed."""

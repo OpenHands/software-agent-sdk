@@ -9,6 +9,10 @@ from openhands.sdk.event.base import Event
 from openhands.sdk.llm import LLM, Message, TextContent
 from openhands.sdk.llm.call_context import LLMCallContext
 from openhands.sdk.logger import get_logger
+from openhands.sdk.observability.trajectory_capture import (
+    OperationOwner,
+    capture_operation,
+)
 
 
 logger = get_logger(__name__)
@@ -40,10 +44,15 @@ def extract_first_user_message(events: Sequence[Event]) -> str | None:
     Returns:
         The first user message text, or None if no user message is found.
     """
+    entry = _first_user_message(events)
+    return entry[1] if entry is not None else None
+
+
+def _first_user_message(events: Sequence[Event]) -> tuple[str, str] | None:
     for event in events:
         if isinstance(event, MessageEvent) and event.source == "user":
             if text := extract_message_text(event):
-                return text
+                return event.id, text
 
     return None
 
@@ -71,6 +80,8 @@ def generate_title_with_llm(
     call_context: LLMCallContext | None = None,
     on_error: Callable[[Exception], None] | None = None,
     prompt: str | None = None,
+    trajectory: OperationOwner = "active",
+    event_id: str | None = None,
 ) -> str | None:
     """Generate a conversation title using LLM.
 
@@ -130,11 +141,17 @@ def generate_title_with_llm(
             ),
         ]
 
-        response = llm.generate(
-            messages,
-            store=False,
-            call_context=call_context,
-        )
+        with capture_operation(
+            "title_generation",
+            "Generate a conversation title from a user's message",
+            capture=trajectory,
+            event_id=event_id,
+        ):
+            response = llm.generate(
+                messages,
+                store=False,
+                call_context=call_context,
+            )
 
         # Extract the title from the response
         if response.message.content and isinstance(
@@ -196,6 +213,8 @@ def generate_title_from_message(
     call_context: LLMCallContext | None = None,
     on_error: Callable[[Exception], None] | None = None,
     prompt: str | None = None,
+    trajectory: OperationOwner = "active",
+    event_id: str | None = None,
 ) -> str:
     """Generate a title from an already-extracted user message."""
     # Skip the ACP sentinel LLM — it has no credentials and cannot be
@@ -211,6 +230,8 @@ def generate_title_from_message(
             call_context=call_context,
             on_error=on_error,
             prompt=prompt,
+            trajectory=trajectory,
+            event_id=event_id,
         )
         if llm_title:
             return llm_title
@@ -225,6 +246,7 @@ def generate_conversation_title(
     *,
     call_context: LLMCallContext | None = None,
     on_error: Callable[[Exception], None] | None = None,
+    trajectory: OperationOwner = "active",
 ) -> str:
     """Generate a title for a conversation based on the first user message.
 
@@ -244,16 +266,17 @@ def generate_conversation_title(
     Raises:
         ValueError: If no user messages are found in the conversation events.
     """
-    # Find the first user message in the events
-    first_user_message = extract_first_user_message(events)
-
-    if not first_user_message:
+    first = _first_user_message(events)
+    if first is None:
         raise ValueError("No user messages found in conversation events")
+    event_id, message = first
 
     return generate_title_from_message(
-        first_user_message,
+        message,
         llm,
         max_length,
         call_context=call_context,
         on_error=on_error,
+        trajectory=trajectory,
+        event_id=event_id,
     )

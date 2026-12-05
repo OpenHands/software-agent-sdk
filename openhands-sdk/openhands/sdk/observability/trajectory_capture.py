@@ -1,0 +1,1308 @@
+from __future__ import annotations
+
+import asyncio
+import math
+import os
+from collections.abc import Awaitable, Callable, Coroutine, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from functools import cache, wraps
+from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
+from threading import Lock
+from time import monotonic
+from typing import TYPE_CHECKING, Any, Literal
+from uuid import uuid4
+
+from litellm.llms.base_llm.base_utils import type_to_response_format_param
+from pydantic import BaseModel
+
+from openhands.sdk.logger import get_logger
+from openhands.sdk.observability.trajectory_enrollment import enrolled_ids
+from openhands.sdk.observability.trajectory_journal import (
+    Journal,
+    JournalEntry,
+    Origin,
+    boundary_evidence,
+    digest,
+    encode,
+)
+from openhands.sdk.observability.trajectory_writer import (
+    CaptureWrite,
+    JournalSessions,
+    TrajectoryWriter,
+)
+
+
+if TYPE_CHECKING:
+    from openhands.sdk.event.tool_outcomes import CommittedToolOutcome
+
+
+logger = get_logger(__name__)
+_MAX_STREAM_BYTES = 256 * 1024
+_WRITE_LOCK_POLL_SECONDS = 1.0
+_REQUEST_FIELDS = frozenset(
+    {
+        "model",
+        "instructions",
+        "tools",
+        "tool_choice",
+        "max_tokens",
+        "max_completion_tokens",
+        "max_output_tokens",
+        "temperature",
+        "top_p",
+        "stream",
+        "stream_options",
+        "parallel_tool_calls",
+        "reasoning",
+        "reasoning_effort",
+        "response_format",
+        "include",
+        "store",
+        "truncation",
+        "previous_response_id",
+        "text",
+        "stop",
+        "seed",
+        "thinking",
+        "top_k",
+        "frequency_penalty",
+        "presence_penalty",
+        "n",
+        "logprobs",
+        "top_logprobs",
+        "prompt_cache_retention",
+        "prompt_cache_key",
+        "allowed_openai_params",
+        "safety_settings",
+        "modalities",
+        "audio",
+        "service_tier",
+    }
+)
+_TRANSPORT_FIELDS = {
+    "messages",
+    "input",
+    "api_key",
+    "api_base",
+    "api_version",
+    "base_url",
+    "extra_headers",
+    "headers",
+    "timeout",
+    "drop_params",
+    "max_retries",
+    "aws_access_key_id",
+    "aws_secret_access_key",
+    "aws_session_token",
+    "aws_region_name",
+    "custom_llm_provider",
+    "client",
+    "logger_fn",
+    "metadata",
+    "vertex_credentials",
+    "vertex_project",
+    "vertex_location",
+}
+_EXTRA_BODY_FIELDS = {
+    "return_token_ids",
+    "chat_template_kwargs",
+    "thinking",
+    "reasoning",
+}
+_INGRESS: ContextVar[str | None] = ContextVar("trajectory_ingress", default=None)
+_TOOL_ACTION: ContextVar[str | None] = ContextVar(
+    "trajectory_tool_action", default=None
+)
+
+
+@contextmanager
+def use_ingress(reference: str | None) -> Iterator[None]:
+    token = _INGRESS.set(reference)
+    try:
+        yield
+    finally:
+        _INGRESS.reset(token)
+
+
+@contextmanager
+def bind_tool_action(action_id: str) -> Iterator[None]:
+    token = _TOOL_ACTION.set(action_id)
+    try:
+        yield
+    finally:
+        _TOOL_ACTION.reset(token)
+
+
+@cache
+def _sdk_version() -> str | None:
+    try:
+        return version("openhands-sdk")
+    except PackageNotFoundError:
+        return None
+
+
+class ShadowCapture:
+    def __init__(
+        self,
+        journal: Journal | None,
+        witness: Journal | None = None,
+        origin: Origin = "unknown",
+        *,
+        _sink: ShadowCapture | None = None,
+    ) -> None:
+        self.journal = journal
+        self.witness = witness
+        self.origin: Origin = origin
+        self.shadow_failed = journal is None
+        self.last_run: tuple[str, str] | None = None
+        self._sink = _sink if _sink is not None else self
+        self.child_scope_data: dict[str, str] = {}
+        self._closed = False
+        self._write_lock = Lock()
+        spool = journal or witness
+        self.conversation_id = spool.conversation_id if spool is not None else None
+        if _sink is None:
+            self._writer = TrajectoryWriter(
+                self._persist_writes,
+                lambda error_type: self._checkpoint_writer_failure(
+                    journal, witness, error_type
+                ),
+            )
+            self._append_witness(
+                "capture_contract", {"version": 2}, "capture_contract:v2"
+            )
+
+    @property
+    def enabled(self) -> bool:
+        sink = self._sink
+        return not sink._closed and (not sink.shadow_failed or sink.witness is not None)
+
+    @classmethod
+    def from_environment(cls, conversation_id: str) -> ShadowCapture | None:
+        # TODO: Remove the pilot allowlist once permanent enrollment is in place.
+        # https://github.com/OpenHands/software-agent-sdk/issues/7036
+        root = os.environ.get("OPENHANDS_TRAJECTORY_SHADOW_SPOOL")
+        if not root:
+            return None
+        cohort = os.environ.get("OPENHANDS_TRAJECTORY_SHADOW_IDS")
+        if not cohort or conversation_id not in enrolled_ids(cohort):
+            return None
+        origin = os.environ.get("OPENHANDS_TRAJECTORY_SHADOW_ORIGIN")
+        witness_root = os.environ.get("OPENHANDS_TRAJECTORY_WITNESS_SPOOL")
+        witness = None
+        if witness_root:
+            if Path(witness_root).resolve() == Path(root).resolve():
+                logger.error("Trajectory witness and shadow require distinct spools")
+            else:
+                witness = _open_spool(witness_root, conversation_id, "witness")
+        return cls(
+            _open_spool(root, conversation_id, "shadow"),
+            witness,
+            origin
+            if origin in ("interactive", "automation", "evaluation")
+            else "unknown",
+        )
+
+    def witness_event(self, event: BaseModel) -> None:
+        if self._sink.witness is None:
+            return
+        with self._guard("native_event"):
+            body = event.model_dump(mode="json")
+            event_id = body["id"]
+            self._append_witness(
+                "native_event",
+                {"event_id": event_id, "sha256": digest(encode(body))},
+                f"native_event:{event_id}",
+            )
+
+    def append_event(
+        self, event: BaseModel, *, tool_outcome: CommittedToolOutcome | None = None
+    ) -> None:
+        if not self.enabled:
+            return
+        with self._guard("event"):
+            body = event.model_dump(mode="json")
+            event_id, kind = body["id"], body["kind"]
+            if kind == "AgentErrorEvent":
+                typed_body = event.model_dump(
+                    mode="json", context={"include_native_tool_outcome_fields": True}
+                )
+                if typed_body != body:
+                    self.append(
+                        "capture_gap",
+                        {
+                            "gap_id": event_id,
+                            "kind": "native_tool_outcome",
+                            "error_type": "LegacyEventFormat",
+                        },
+                    )
+                    body = typed_body
+            data = {
+                "event_id": event_id,
+                "event_kind": kind,
+                "parent_id": body.get("parent_id"),
+                "event_time": body["timestamp"],
+                "action_id": body.get("action_id")
+                if tool_outcome is not None or kind == "AgentErrorEvent"
+                else None,
+            }
+            if tool_outcome is not None:
+                data["tool_outcome"] = tool_outcome
+            if kind == "MessageEvent" and body["source"] != "agent":
+                role = body["llm_message"]["role"]
+                data["input_role"] = role
+                data["input_author"] = (
+                    "system" if body["source"] == "environment" else "unknown"
+                )
+                if body["source"] == "user" and (reference := _INGRESS.get()):
+                    data["ingress_ref"] = reference
+            self.append(
+                "event",
+                data,
+                record_id=f"event:{event_id}",
+                payloads=(body,),
+            )
+
+    def for_child(self, conversation_id: str, operation_id: str) -> ShadowCapture:
+        child = ShadowCapture(None, origin=self.origin, _sink=self._sink)
+        child.child_scope_data = {
+            "child_conversation_id": conversation_id,
+            "child_operation_id": operation_id,
+        }
+        return child
+
+    def append_tool_result(
+        self,
+        action_id: str,
+        status: str,
+        result: BaseModel,
+        *,
+        execution_id: str | None = None,
+        late: bool = False,
+    ) -> None:
+        if not self.enabled:
+            return
+        kind = "tool_late_result" if late else "tool_result"
+        with self._guard(kind):
+            body = result.model_dump(mode="json")
+            self.append(
+                kind,
+                {
+                    "action_id": action_id,
+                    "status": status,
+                    "event_id": body["id"],
+                    "execution_id": execution_id,
+                },
+                record_id=f"{kind}:{body['id']}",
+                payloads=(body,),
+            )
+
+    def admit(self) -> Run | None:
+        if self.conversation_id is None:
+            return None
+        with self._lock_for_write() as acquired:
+            if not acquired or self._closed:
+                return None
+            run = Run(self, uuid4().hex)
+            through = None
+            if self.witness is not None:
+                through = self._submit(
+                    "admitted",
+                    CaptureWrite(
+                        None,
+                        JournalEntry.prepare(
+                            "admitted", {"origin": self.origin}, run_id=run.run_id
+                        ),
+                    ),
+                )
+        if through is not None:
+            self.flush(through)
+        return run
+
+    def begin_shutdown(self) -> None:
+        if self._sink is self:
+            self._writer.begin_shutdown()
+
+    def close(self) -> None:
+        if self._sink is not self:
+            self.flush()
+            return
+        self._writer.begin_shutdown()
+        with self._lock_for_write() as acquired:
+            self._closed = True
+        if acquired and not self._writer.close():
+            self._fail_writer()
+
+    @contextmanager
+    def _lock_for_write(self) -> Iterator[bool]:
+        acquired = self._write_lock.acquire(blocking=False)
+        while not acquired:
+            remaining = self._writer.shutdown_deadline - monotonic()
+            if remaining <= 0:
+                break
+            acquired = self._write_lock.acquire(
+                timeout=min(_WRITE_LOCK_POLL_SECONDS, remaining)
+            )
+        if not acquired:
+            self._writer.close(incomplete=True)
+            self._fail_writer()
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                self._write_lock.release()
+
+    def flush(self, through: int | None = None) -> None:
+        sink = self._sink
+        if not sink._writer.flush(through):
+            sink._fail_writer()
+
+    def _fail_writer(self) -> None:
+        self.shadow_failed = True
+        self.witness = None
+
+    def _checkpoint_writer_failure(
+        self, journal: Journal | None, witness: Journal | None, error_type: str
+    ) -> None:
+        self._fail_writer()
+        data = {
+            "gap_id": uuid4().hex,
+            "kind": "checkpoint",
+            "error_type": error_type,
+        }
+        evidence = boundary_evidence("capture_gap", None, data, ())
+        if witness is not None and evidence is not None:
+            key, checksum = evidence
+            try:
+                witness.append(
+                    "receipt", {"key": key, "sha256": checksum}, record_id=key
+                )
+            except Exception as error:
+                logger.error(
+                    "Trajectory witness checkpoint failed for %s (%s)",
+                    self.conversation_id,
+                    type(error).__name__,
+                )
+        if journal is not None:
+            try:
+                journal.append("capture_gap", data)
+            except Exception as error:
+                logger.error(
+                    "Trajectory shadow checkpoint failed for %s (%s)",
+                    self.conversation_id,
+                    type(error).__name__,
+                )
+
+    @contextmanager
+    def _guard(self, kind: str) -> Iterator[None]:
+        try:
+            yield
+        except Exception as exc:
+            logger.error(
+                "Could not encode trajectory %s (%s)", kind, type(exc).__name__
+            )
+            self.append(
+                "capture_gap",
+                {"gap_id": uuid4().hex, "kind": kind, "error_type": type(exc).__name__},
+            )
+
+    def _scope(self) -> tuple[str | None, bool]:
+        run = _RUN.get()
+        if run is not None and run.capture is self:
+            return run.run_id, True
+        operation = _OPERATION.get()
+        return None, operation is not None and operation.capture is self
+
+    def _append_witness(self, kind: str, data: dict[str, Any], record_id: str) -> None:
+        sink = self._sink
+        run_id, scoped = self._scope()
+        with sink._lock_for_write() as acquired:
+            witness = sink.witness
+            if not acquired or witness is None or sink._closed:
+                return
+            try:
+                entry = JournalEntry.prepare(
+                    kind,
+                    {**data, **self.child_scope_data},
+                    run_id=run_id,
+                    record_id=record_id,
+                )
+            except Exception as exc:
+                sink.flush()
+                sink.witness = None
+                logger.error(
+                    "Trajectory witness failed for %s at %s (%s)",
+                    witness.conversation_id,
+                    kind,
+                    type(exc).__name__,
+                )
+                return
+            through = sink._submit(kind, CaptureWrite(None, entry))
+        if through is not None and (not scoped or kind == "capture_contract"):
+            sink.flush(through)
+
+    def append(
+        self,
+        kind: str,
+        data: dict[str, Any],
+        *,
+        record_id: str | None = None,
+        payloads: tuple[Any, ...] = (),
+    ) -> None:
+        sink = self._sink
+        run_id, scoped = self._scope()
+        with sink._lock_for_write() as acquired:
+            if not acquired or sink._closed:
+                return
+            through = self._append(kind, data, record_id, payloads, run_id)
+        if through is not None and (
+            not scoped
+            or kind in ("run_start", "run_end", "tool_result", "tool_late_result")
+        ):
+            sink.flush(through)
+
+    def _append(
+        self,
+        kind: str,
+        data: dict[str, Any],
+        record_id: str | None,
+        payloads: tuple[Any, ...],
+        run_id: str | None,
+    ) -> int | None:
+        if self.child_scope_data:
+            data = {**data, **self.child_scope_data}
+        sink = self._sink
+        receipt = None
+        witness = sink.witness
+        if witness is not None:
+            try:
+                evidence = boundary_evidence(kind, run_id, data, payloads)
+                if evidence is not None:
+                    key, checksum = evidence
+                    receipt = JournalEntry.prepare(
+                        "receipt",
+                        {"key": key, "sha256": checksum, **self.child_scope_data},
+                        run_id=run_id,
+                        record_id=key,
+                    )
+            except Exception as exc:
+                sink.flush()
+                sink.witness = None
+                logger.error(
+                    "Trajectory witness failed for %s at %s (%s)",
+                    witness.conversation_id,
+                    kind,
+                    type(exc).__name__,
+                )
+        journal = sink.journal
+        shadow = None
+        if journal is not None and not sink.shadow_failed:
+            try:
+                shadow = JournalEntry.prepare(
+                    kind, data, run_id=run_id, record_id=record_id, payloads=payloads
+                )
+            except Exception as exc:
+                sink.flush()
+                sink.shadow_failed = True
+                logger.error(
+                    "Trajectory shadow failed for %s at %s (%s)",
+                    journal.conversation_id,
+                    kind,
+                    type(exc).__name__,
+                )
+        if shadow is None and receipt is None:
+            return None
+        return sink._submit(kind, CaptureWrite(shadow, receipt))
+
+    def _submit(self, kind: str, entry: CaptureWrite) -> int | None:
+        try:
+            return self._writer.submit(entry)
+        except Exception as error:
+            self._fail_writer()
+            logger.error(
+                "Could not queue trajectory %s for %s (%s)",
+                kind,
+                self.conversation_id,
+                type(error).__name__,
+            )
+            return None
+
+    def _persist_writes(
+        self, sessions: JournalSessions, writes: list[CaptureWrite]
+    ) -> None:
+        witness = self.witness
+        journal = self.journal if not self.shadow_failed else None
+        receipts = [item.witness for item in writes if item.witness is not None]
+        records = [item.shadow for item in writes if item.shadow is not None]
+        if witness is not None and receipts:
+            try:
+                sessions.write(witness, receipts)
+            except Exception as error:
+                self.witness = None
+                records.append(
+                    JournalEntry.prepare(
+                        "capture_gap",
+                        {
+                            "gap_id": uuid4().hex,
+                            "kind": "witness",
+                            "error_type": type(error).__name__,
+                        },
+                        run_id=receipts[0].run_id,
+                    )
+                )
+                logger.error(
+                    "Trajectory witness write failed for %s (%s)",
+                    self.conversation_id,
+                    type(error).__name__,
+                )
+        if journal is not None and records:
+            try:
+                sessions.write(journal, records)
+            except Exception as error:
+                self.shadow_failed = True
+                logger.error(
+                    "Trajectory shadow write failed for %s (%s)",
+                    self.conversation_id,
+                    type(error).__name__,
+                )
+
+
+def _open_spool(root: str, conversation_id: str, name: str) -> Journal | None:
+    try:
+        return Journal(Path(root), conversation_id)
+    except Exception as exc:
+        logger.error(
+            "Could not open trajectory %s for %s (%s)",
+            name,
+            conversation_id,
+            type(exc).__name__,
+        )
+        return None
+
+
+@dataclass(frozen=True)
+class Run:
+    capture: ShadowCapture
+    run_id: str
+
+
+_ADMISSION: ContextVar[Run | None] = ContextVar("trajectory_admission", default=None)
+
+
+@contextmanager
+def use_admission(ticket: Run | None) -> Iterator[None]:
+    token = _ADMISSION.set(ticket)
+    try:
+        yield
+    finally:
+        _ADMISSION.reset(token)
+
+
+_RUN: ContextVar[Run | None] = ContextVar("trajectory_run", default=None)
+
+
+@dataclass
+class Operation:
+    capture: ShadowCapture
+    id: str
+    kind: str
+    purpose: str
+    action_id: str | None
+    result_event_id: str | None = None
+
+
+_OPERATION: ContextVar[Operation | None] = ContextVar(
+    "trajectory_operation", default=None
+)
+
+
+@dataclass(frozen=True)
+class ToolExecution:
+    run: Run | None
+    action: object
+    action_id: str
+    execution_id: str
+
+
+_TOOL_EXECUTION: ContextVar[ToolExecution | None] = ContextVar(
+    "trajectory_tool_execution", default=None
+)
+
+
+@contextmanager
+def bind_tool_execution(
+    action: object, action_id: str, execution_id: str
+) -> Iterator[None]:
+    token = _TOOL_EXECUTION.set(
+        ToolExecution(_RUN.get(), action, action_id, execution_id)
+    )
+    try:
+        with bind_tool_action(action_id):
+            yield
+    finally:
+        _TOOL_EXECUTION.reset(token)
+
+
+def active_capture() -> ShadowCapture | None:
+    operation = _OPERATION.get()
+    if operation is not None:
+        return operation.capture if operation.capture.enabled else None
+    run = _RUN.get()
+    return run.capture if run is not None and run.capture.enabled else None
+
+
+def record_capture_gap(
+    kind: str, error_type: str, *, operation_id: str | None = None
+) -> None:
+    capture = active_capture()
+    if capture is not None:
+        capture.append(
+            "capture_gap",
+            {
+                "gap_id": uuid4().hex,
+                "kind": kind,
+                "error_type": error_type,
+                **({"operation_id": operation_id} if operation_id is not None else {}),
+            },
+        )
+
+
+type OperationOwner = ShadowCapture | Literal["active"] | None
+
+
+@contextmanager
+def capture_operation(
+    operation: str,
+    purpose: str,
+    *,
+    capture: OperationOwner = "active",
+    expected_provider: bool = True,
+    event_id: str | None = None,
+    action_id: str | None = None,
+    parent_run_id: str | None = None,
+) -> Iterator[Operation | None]:
+    if isinstance(capture, str):
+        capture = active_capture()
+        if capture is None:
+            yield None
+            return
+    if capture is None or not capture.enabled:
+        with _suspend_capture():
+            yield None
+        return
+    parent = _OPERATION.get()
+    run = _RUN.get()
+    if parent is not None and parent.capture is not capture:
+        parent = None
+    if run is not None and run.capture is capture:
+        action_id = action_id or _TOOL_ACTION.get()
+    elif capture.last_run is not None and event_id == capture.last_run[1]:
+        parent_run_id = parent_run_id or capture.last_run[0]
+    if parent is not None:
+        action_id = action_id or parent.action_id
+    standalone = parent is None and (run is None or run.capture is not capture)
+    current = Operation(capture, uuid4().hex, operation, purpose, action_id)
+    operation_token = _OPERATION.set(current)
+    request_token = _REQUEST.set(None)
+    attempt_token = _ATTEMPT.set(None)
+    capture.append(
+        "operation_start",
+        {
+            "operation_id": current.id,
+            "operation": operation,
+            "purpose": purpose,
+            "expected_provider": expected_provider,
+            "parent_operation_id": parent.id if parent is not None else None,
+            "parent_run_id": parent_run_id,
+            "event_id": event_id,
+            "action_id": action_id,
+        },
+        record_id=f"operation_start:{current.id}",
+    )
+    if standalone:
+        capture.flush()
+    status = "completed"
+    try:
+        yield current
+    except BaseException as error:
+        status = "aborted" if isinstance(error, asyncio.CancelledError) else "failed"
+        raise
+    finally:
+        capture.append(
+            "operation_end",
+            {
+                "operation_id": current.id,
+                "status": status,
+                "result_event_id": current.result_event_id,
+            },
+            record_id=f"operation_end:{current.id}",
+        )
+        if standalone:
+            capture.flush()
+        _ATTEMPT.reset(attempt_token)
+        _REQUEST.reset(request_token)
+        _OPERATION.reset(operation_token)
+
+
+@contextmanager
+def _suspend_capture() -> Iterator[None]:
+    variables: list[ContextVar[Any]] = [
+        _RUN,
+        _ADMISSION,
+        _INGRESS,
+        _REQUEST,
+        _ATTEMPT,
+        _TOOL_EXECUTION,
+        _TOOL_ACTION,
+        _OPERATION,
+    ]
+    tokens = [variable.set(None) for variable in variables]
+    try:
+        yield
+    finally:
+        for token in reversed(tokens):
+            token.var.reset(token)
+
+
+@contextmanager
+def capture_child(
+    parent: ShadowCapture | None,
+    action: object | None,
+    task_id: str,
+    conversation_id: str,
+    *,
+    capture_history: bool,
+) -> Iterator[ShadowCapture | None]:
+    child = None
+    execution = _TOOL_EXECUTION.get()
+    run = _RUN.get()
+    if (
+        parent is not None
+        and parent.enabled
+        and run is not None
+        and run.capture is parent
+        and action is not None
+        and execution is not None
+        and execution.run is run
+        and execution.action is action
+    ):
+        operation_id = uuid4().hex
+        parent.append(
+            "child_operation",
+            {
+                "operation_id": operation_id,
+                "action_id": execution.action_id,
+                "execution_id": execution.execution_id,
+                "task_id": task_id,
+                "child_id": conversation_id,
+            },
+        )
+        child = parent.for_child(conversation_id, operation_id)
+        if not capture_history:
+            child.append(
+                "capture_gap",
+                {
+                    "gap_id": uuid4().hex,
+                    "kind": "child_operation",
+                    "error_type": "uncaptured_child_history",
+                },
+            )
+    with _child_capture_scope(child):
+        yield child if capture_history else None
+
+
+@contextmanager
+def capture_operation_child(
+    operation: Operation | None, conversation_id: str
+) -> Iterator[ShadowCapture | None]:
+    child = None
+    if operation is not None:
+        parent = operation.capture
+        parent.append(
+            "child_operation",
+            {"operation_id": operation.id, "child_id": conversation_id},
+        )
+        child = parent.for_child(conversation_id, operation.id)
+    with _child_capture_scope(child):
+        yield child
+
+
+@contextmanager
+def _child_capture_scope(child: ShadowCapture | None) -> Iterator[None]:
+    with _suspend_capture():
+        status = "completed"
+        try:
+            yield
+        except BaseException as error:
+            status = (
+                "cancelled" if isinstance(error, asyncio.CancelledError) else "error"
+            )
+            raise
+        finally:
+            if child is not None:
+                child.append("child_operation_end", {"status": status})
+
+
+@contextmanager
+def capture_run(
+    capture: ShadowCapture | None,
+    branch_head: Callable[[], str | None],
+    outcome: Callable[[], str],
+) -> Iterator[None]:
+    run = None
+    if capture is not None:
+        admitted = _ADMISSION.get()
+        run = (
+            admitted
+            if admitted is not None and admitted.capture is capture
+            else Run(capture, uuid4().hex)
+        )
+    run_token = _RUN.set(run)
+    operation_token = _OPERATION.set(None)
+    action_token = _TOOL_ACTION.set(None)
+    request_token = _REQUEST.set(None)
+    attempt_token = _ATTEMPT.set(None)
+    try:
+        if capture is None:
+            yield
+            return
+        capture.append(
+            "run_start",
+            {
+                "branch_head": branch_head(),
+                "origin": capture.origin,
+                "sdk_version": _sdk_version(),
+            },
+        )
+
+        def finish(status: str) -> None:
+            head = branch_head()
+            capture.append("run_end", {"status": status, "branch_head": head})
+            if run is not None and head is not None:
+                capture.last_run = (run.run_id, head)
+
+        try:
+            yield
+        except BaseException as error:
+            status = (
+                "cancelled" if isinstance(error, asyncio.CancelledError) else "error"
+            )
+            finish(status)
+            raise
+        else:
+            finish(outcome())
+    finally:
+        _ATTEMPT.reset(attempt_token)
+        _REQUEST.reset(request_token)
+        _TOOL_ACTION.reset(action_token)
+        _OPERATION.reset(operation_token)
+        _RUN.reset(run_token)
+
+
+@dataclass
+class Request:
+    capture: ShadowCapture
+    id: str
+    operation: Operation | None = None
+    attempts: int = 0
+    selected_attempt: str | None = None
+
+    @property
+    def operation_id(self) -> str | None:
+        return self.operation.id if self.operation is not None else None
+
+
+@dataclass(frozen=True)
+class UsageObservation:
+    response_id: str | None
+    tokens: dict[str, int]
+    cost: float | None
+
+
+@dataclass
+class Attempt:
+    request: Request
+    id: str
+    number: int
+    usage_scope: str | None = None
+    requested_model: str | None = None
+    transport_model: str | None = None
+    openai_adapter: bool = False
+    streaming: bool = False
+    usage_observation: UsageObservation | None = None
+    header_cost_observed: bool = False
+    header_cost: float | None = None
+    usage_recorded: bool = False
+    received: bool = False
+    stream_index: int = 0
+    stream_bytes: int = 0
+    stream_truncated: bool = False
+    closed: bool = False
+    lock: Lock = field(default_factory=Lock)
+
+
+_REQUEST: ContextVar[Request | None] = ContextVar("trajectory_request", default=None)
+_ATTEMPT: ContextVar[Attempt | None] = ContextVar("trajectory_attempt", default=None)
+
+
+def active_usage_attempt() -> Attempt | None:
+    attempt = _ATTEMPT.get()
+    if (
+        attempt is not None
+        and attempt.usage_scope is not None
+        and active_capture() is attempt.request.capture
+    ):
+        return attempt
+    return None
+
+
+@contextmanager
+def _request_scope() -> Iterator[None]:
+    capture = active_capture()
+    existing = _REQUEST.get()
+    if capture is None or (existing is not None and existing.capture is capture):
+        yield
+        return
+    request = Request(capture, uuid4().hex, _OPERATION.get())
+    token = _REQUEST.set(request)
+    status = "completed"
+    try:
+        yield
+    except BaseException as error:
+        status = "aborted" if isinstance(error, asyncio.CancelledError) else "failed"
+        raise
+    finally:
+        if request.attempts:
+            capture.append(
+                "request_end",
+                {
+                    "request_id": request.id,
+                    "status": status,
+                    "selected_attempt": request.selected_attempt
+                    if status == "completed"
+                    else None,
+                    **(
+                        {"operation_id": request.operation_id}
+                        if request.operation_id
+                        else {}
+                    ),
+                },
+            )
+        _REQUEST.reset(token)
+
+
+def record_request[**P, T](fn: Callable[P, T]) -> Callable[P, T]:
+    @wraps(fn)
+    def wrapped(*args: P.args, **kwargs: P.kwargs) -> T:
+        with _request_scope():
+            return fn(*args, **kwargs)
+
+    return wrapped
+
+
+def record_async_request[**P, T](
+    fn: Callable[P, Coroutine[Any, Any, T]],
+) -> Callable[P, Coroutine[Any, Any, T]]:
+    @wraps(fn)
+    async def wrapped(*args: P.args, **kwargs: P.kwargs) -> T:
+        with _request_scope():
+            return await fn(*args, **kwargs)
+
+    return wrapped
+
+
+@contextmanager
+def capture_attempt() -> Iterator[None]:
+    request = _REQUEST.get()
+    if request is None or active_capture() is not request.capture:
+        yield
+        return
+    attempt = Attempt(request, uuid4().hex, request.attempts + 1)
+    token = _ATTEMPT.set(attempt)
+    status = "completed"
+    error_type = None
+    try:
+        yield
+    except BaseException as error:
+        status = "aborted" if isinstance(error, asyncio.CancelledError) else "failed"
+        error_type = type(error).__name__
+        raise
+    finally:
+        with attempt.lock:
+            attempt.closed = True
+            if attempt.usage_scope is not None:
+                if status == "completed":
+                    request.selected_attempt = attempt.id
+                elif (
+                    status == "failed"
+                    and attempt.streaming
+                    and not attempt.usage_recorded
+                    and attempt.header_cost is not None
+                ):
+                    record_usage(
+                        served_model=None,
+                        tokens=None,
+                        cost=attempt.header_cost,
+                        cost_source="provider_header",
+                        cost_origin="stream_response",
+                    )
+                request.capture.append(
+                    "attempt_end",
+                    {
+                        "attempt_id": attempt.id,
+                        "status": status,
+                        "error_type": error_type,
+                        "response_received": attempt.received,
+                        "stream_truncated": attempt.stream_truncated,
+                    },
+                )
+        _ATTEMPT.reset(token)
+
+
+def transport_request(
+    adapter: str,
+    kwargs: dict[str, Any],
+    *,
+    usage_scope: str,
+    requested_model: str,
+) -> None:
+    attempt = _ATTEMPT.get()
+    if attempt is None or active_capture() is not attempt.request.capture:
+        return
+    input_key = "messages" if adapter == "chat" else "input"
+    inputs = kwargs[input_key]
+    request = {key: value for key, value in kwargs.items() if key in _REQUEST_FIELDS}
+    extras = kwargs.get("extra_body")
+    unsupported = set(kwargs) - _REQUEST_FIELDS - _TRANSPORT_FIELDS - {"extra_body"}
+    response_format = request.get("response_format")
+    if isinstance(response_format, type) and issubclass(response_format, BaseModel):
+        try:
+            request["response_format"] = type_to_response_format_param(response_format)
+        except Exception:
+            request.pop("response_format")
+            unsupported.add("response_format")
+    if isinstance(extras, dict):
+        request["extra_body"] = {
+            k: v for k, v in extras.items() if k in _EXTRA_BODY_FIELDS
+        }
+        unsupported.update(
+            f"extra_body.{k}" for k in extras if k not in _EXTRA_BODY_FIELDS
+        )
+    elif extras is not None:
+        unsupported.add("extra_body")
+    tools = request.pop("tools", None)
+    attempt.usage_scope = usage_scope
+    attempt.requested_model = requested_model
+    model = request.get("model")
+    attempt.transport_model = model if isinstance(model, str) else None
+    attempt.openai_adapter = kwargs.get(
+        "custom_llm_provider"
+    ) == "openai" and not kwargs.get("use_chat_completions_api")
+    attempt.streaming = kwargs.get("stream") is True
+    attempt.request.attempts += 1
+    operation = attempt.request.operation
+    payloads = (tools, *(inputs if isinstance(inputs, list) else []))
+    if adapter == "critic":
+        payloads = (inputs,)
+    attempt.request.capture.append(
+        "attempt_start",
+        {
+            "adapter": adapter,
+            "request_id": attempt.request.id,
+            "attempt_id": attempt.id,
+            "attempt": attempt.number,
+            "input_key": input_key,
+            "input_count": len(inputs) if isinstance(inputs, list) else None,
+            "input_value": None
+            if isinstance(inputs, list) or adapter == "critic"
+            else inputs,
+            "parameters": request,
+            "unsupported_options": sorted(unsupported),
+            "operation": operation.kind if operation else "agent_turn",
+            "purpose": operation.purpose
+            if operation
+            else "Generate the agent's next response or actions",
+            **({"operation_id": operation.id} if operation else {}),
+        },
+        payloads=payloads,
+    )
+
+
+def witness_transport_attempt() -> None:
+    attempt = _ATTEMPT.get()
+    if attempt is None or active_capture() is not attempt.request.capture:
+        return
+    attempt.request.capture._append_witness(
+        "provider_attempt",
+        {"request_id": attempt.request.id, "attempt_id": attempt.id},
+        f"provider_attempt:{attempt.id}",
+    )
+
+
+def transport_delivery(
+    delivery_mode: Literal["streaming", "non_streaming"],
+    *,
+    boundary: Literal["litellm_return", "http_response"],
+    wire_mode: Literal["streaming", "non_streaming", "unknown"],
+    http_status: int | None = None,
+) -> None:
+    attempt = active_usage_attempt()
+    if attempt is not None:
+        attempt.request.capture.append(
+            "attempt_transport",
+            {
+                "attempt_id": attempt.id,
+                "delivery_mode": delivery_mode,
+                "boundary": boundary,
+                "wire_mode": wire_mode,
+                **({"http_status": http_status} if http_status is not None else {}),
+            },
+        )
+
+
+def _readable_reasoning(value: Any) -> bool:
+    if isinstance(value, dict):
+        if any(
+            isinstance(value.get(key), str) and bool(value[key])
+            for key in ("reasoning_content", "thinking", "reasoning")
+        ):
+            return True
+        if value.get("type") == "reasoning":
+            return any(
+                isinstance(item, dict) and bool(item.get("text"))
+                for item in value.get("summary") or []
+            )
+        return any(
+            _readable_reasoning(value.get(key))
+            for key in ("choices", "message", "thinking_blocks", "output", "content")
+        )
+    return isinstance(value, list) and any(map(_readable_reasoning, value))
+
+
+def _finite_usage(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {key: _finite_usage(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_finite_usage(item) for item in value]
+    return None if isinstance(value, float) and not math.isfinite(value) else value
+
+
+def _response_snapshot(response: BaseModel | dict[str, Any]) -> dict[str, Any]:
+    body = (
+        response.model_dump(mode="json")
+        if isinstance(response, BaseModel)
+        else response
+    )
+    if (usage := body.get("usage")) is not None:
+        body = {**body, "usage": _finite_usage(usage)}
+    if (
+        isinstance(nested := body.get("response"), dict)
+        and (usage := nested.get("usage")) is not None
+    ):
+        body = {**body, "response": {**nested, "usage": _finite_usage(usage)}}
+    return body
+
+
+def transport_response(response: BaseModel | dict[str, Any]) -> None:
+    attempt = _ATTEMPT.get()
+    if attempt is not None and attempt.usage_scope is not None:
+        with attempt.request.capture._guard("attempt_response"):
+            body = _response_snapshot(response)
+            attempt.received = True
+            attempt.request.capture.append(
+                "attempt_response",
+                {
+                    "attempt_id": attempt.id,
+                    "readable_reasoning": "available"
+                    if _readable_reasoning(body)
+                    else "unavailable",
+                },
+                payloads=(body,),
+            )
+
+
+def record_usage(
+    *,
+    served_model: str | None,
+    tokens: dict[str, int] | None,
+    cost: float | None,
+    cost_source: str | None,
+    cost_origin: Literal["stream_response"] | None = None,
+) -> None:
+    attempt = active_usage_attempt()
+    if attempt is None:
+        return
+    attempt.usage_recorded = True
+    scope = attempt.usage_scope
+    attempt.request.capture.append(
+        "attempt_usage",
+        {
+            "attempt_id": attempt.id,
+            "evidence_version": 1,
+            "scope": scope,
+            "requested_model": attempt.requested_model,
+            "transport_model": attempt.transport_model,
+            "served_model": served_model,
+            "tokens": tokens,
+            "cost_usd": cost,
+            "cost_source": cost_source,
+            **({"cost_origin": cost_origin} if cost_origin is not None else {}),
+            "priced_model": attempt.requested_model
+            if cost_source == "configured_token_rates"
+            else None,
+        },
+        record_id=f"attempt_usage:{attempt.id}:{scope}",
+    )
+
+
+def transport_fragment(fragment: object) -> None:
+    attempt = _ATTEMPT.get()
+    if attempt is None or attempt.usage_scope is None:
+        return
+    with attempt.lock:
+        if attempt.closed or attempt.stream_truncated:
+            return
+        with attempt.request.capture._guard("stream_fragment"):
+            if isinstance(fragment, BaseModel):
+                body = _response_snapshot(fragment)
+                attempt.stream_bytes += len(encode(body))
+                if attempt.stream_bytes <= _MAX_STREAM_BYTES:
+                    attempt.request.capture.append(
+                        "stream_fragment",
+                        {"attempt_id": attempt.id, "index": attempt.stream_index},
+                        payloads=(body,),
+                    )
+                    attempt.stream_index += 1
+                    return
+            attempt.stream_truncated = True
+            attempt.request.capture.append("stream_limit", {"attempt_id": attempt.id})
+
+
+def record_attempt[**P, T](fn: Callable[P, T]) -> Callable[P, T]:
+    @wraps(fn)
+    def wrapped(*args: P.args, **kwargs: P.kwargs) -> T:
+        with capture_attempt():
+            return fn(*args, **kwargs)
+
+    return wrapped
+
+
+def record_async_attempt[**P, T](
+    fn: Callable[P, Awaitable[T]],
+) -> Callable[P, Coroutine[Any, Any, T]]:
+    @wraps(fn)
+    async def wrapped(*args: P.args, **kwargs: P.kwargs) -> T:
+        with capture_attempt():
+            return await fn(*args, **kwargs)
+
+    return wrapped
+
+
+def selected_attempt_id() -> str | None:
+    request = _REQUEST.get()
+    if request is not None and request.capture is active_capture():
+        return request.selected_attempt
+    return None

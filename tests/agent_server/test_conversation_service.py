@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
 import pytest
+from litellm.exceptions import APIConnectionError
 from litellm.types.utils import ChatCompletionMessageToolCall, Function
 from pydantic import SecretStr
 
@@ -39,6 +40,7 @@ from openhands.agent_server.models import (
     StoredConversation,
     UpdateConversationRequest,
 )
+from openhands.agent_server.title_executor import TitleExecutor
 from openhands.agent_server.utils import safe_rmtree as _safe_rmtree
 from openhands.sdk import LLM, Agent, AgentBase, Message, Tool
 from openhands.sdk.agent.acp_agent import ACPAgent
@@ -56,6 +58,7 @@ from openhands.sdk.event.llm_convertible import MessageEvent
 from openhands.sdk.git.exceptions import GitCommandError
 from openhands.sdk.git.utils import run_git_command
 from openhands.sdk.llm import MessageToolCall, TextContent
+from openhands.sdk.llm.call_context import LLMCallContext
 from openhands.sdk.llm.llm_profile_store import LLMProfileStore
 from openhands.sdk.mcp.config import dump_mcp_config
 from openhands.sdk.secret import SecretSource, StaticSecret
@@ -3827,6 +3830,9 @@ class TestAutoTitle:
         )
         service = AsyncMock(spec=EventService)
         service.stored = stored
+        service._closing = False
+        service._title_jobs = {}
+        service._run_title.side_effect = partial(EventService._run_title, service)
         _adopt_saved_meta(service)
 
         mock_conversation = MagicMock()
@@ -3871,6 +3877,300 @@ class TestAutoTitle:
 
         assert service.stored.title == "✨ Generated Title"
         service.save_meta.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_autotitle_claims_first_message_before_loading_profile(self):
+        service = self._make_service()
+        subscriber = AutoTitleSubscriber(service=service)
+        profile_started = asyncio.Event()
+        release_profile = asyncio.Event()
+
+        async def load_profile(_load):
+            profile_started.set()
+            await release_profile.wait()
+
+        with (
+            patch(
+                "openhands.agent_server.conversation_service.run_store",
+                side_effect=load_profile,
+            ) as load,
+            patch(self._GENERATE_TITLE_PATH, return_value="First Title") as generate,
+        ):
+            first = asyncio.create_task(subscriber(self._user_message_event("First")))
+            try:
+                await asyncio.wait_for(profile_started.wait(), timeout=2)
+                await asyncio.wait_for(
+                    subscriber(self._user_message_event("Second")), timeout=2
+                )
+            finally:
+                release_profile.set()
+                await first
+                await self._drain_title_task(lambda: service.stored.title is not None)
+            load.assert_awaited_once()
+            generate.assert_called_once()
+            assert generate.call_args.args[0] == "First"
+
+    @pytest.mark.asyncio
+    async def test_close_drains_running_autotitle_without_saving(self):
+        service = self._make_service()
+        loop = asyncio.get_running_loop()
+        title_started = asyncio.Event()
+        release_title = threading.Event()
+
+        def generate_title(*_args, **_kwargs):
+            loop.call_soon_threadsafe(title_started.set)
+            if not release_title.wait(5):
+                raise TimeoutError("Test did not release title generation")
+            return "Generated Title"
+
+        with (
+            TitleExecutor(max_workers=1) as executor,
+            patch(self._GENERATE_TITLE_PATH, side_effect=generate_title),
+        ):
+            subscriber = AutoTitleSubscriber(service=service, executor=executor)
+            await subscriber(self._user_message_event())
+            await asyncio.wait_for(title_started.wait(), timeout=2)
+            await subscriber.close()
+            close = asyncio.create_task(EventService._drain_title_jobs(service))
+            try:
+                await asyncio.sleep(0)
+                assert not close.done()
+            finally:
+                release_title.set()
+                await close
+        service.save_meta.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_close_cancels_title_worker_entering_at_cutoff(self):
+        service = self._make_service()
+        loop = asyncio.get_running_loop()
+        entering = asyncio.Event()
+        release_entry = threading.Event()
+        provider_called = threading.Event()
+
+        class PausedExecutor(TitleExecutor):
+            def submit(self, fn, /, *args, **kwargs):
+                def enter():
+                    loop.call_soon_threadsafe(entering.set)
+                    assert release_entry.wait(5)
+                    return fn(*args, **kwargs)
+
+                return super().submit(enter)
+
+        with PausedExecutor(max_workers=1) as executor:
+            task = asyncio.create_task(
+                service._run_title(executor, provider_called.set, result_wait_seconds=5)
+            )
+            try:
+                await asyncio.wait_for(entering.wait(), timeout=2)
+                service._closing = True
+                close = asyncio.create_task(EventService._drain_title_jobs(service))
+                await asyncio.sleep(0)
+                release_entry.set()
+                await close
+            finally:
+                release_entry.set()
+                with pytest.raises(ServiceInactive):
+                    await task
+        assert not provider_called.is_set()
+
+    @pytest.mark.asyncio
+    async def test_autotitle_does_not_block_another_conversation_create(self, tmp_path):
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        title_started = asyncio.Event()
+        release_title = threading.Event()
+
+        def generate_title(*_args, **_kwargs):
+            loop.call_soon_threadsafe(title_started.set)
+            if not release_title.wait(5):
+                raise TimeoutError("Test did not release title generation")
+            return "Generated Title"
+
+        request = StartConversationRequest(
+            agent=Agent(llm=LLM(model="gpt-4o")),
+            workspace=LocalWorkspace(working_dir=tmp_path / "workspace"),
+        )
+        async with ConversationService(
+            conversations_dir=tmp_path / "conversations"
+        ) as service:
+            with patch(self._GENERATE_TITLE_PATH, side_effect=generate_title):
+                first, _ = await service.start_conversation(request)
+                events = await service.get_event_service(first.id)
+                assert events is not None
+                await events.send_message(
+                    Message(role="user", content=[TextContent(text="Start title")]),
+                    run=False,
+                )
+                try:
+                    await asyncio.wait_for(title_started.wait(), timeout=2)
+                    second, _ = await asyncio.wait_for(
+                        service.start_conversation(request), timeout=2
+                    )
+                    assert first.id != second.id
+                finally:
+                    release_title.set()
+
+    @pytest.mark.asyncio
+    async def test_hung_titles_allow_explicit_fallback_and_idle_eviction(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(
+            "openhands.agent_server.title_executor.process_cpu_count", lambda: 4
+        )
+        monkeypatch.setattr(
+            "openhands.agent_server.event_service._TITLE_CLOSE_GRACE_SECONDS", 0.01
+        )
+        loop = asyncio.get_running_loop()
+        saturated = asyncio.Event()
+        drained = asyncio.Event()
+        release_titles = threading.Event()
+        worker_count = 8
+        started = 0
+        finished = 0
+
+        def title_provider(message, *_args, **_kwargs):
+            if not message.startswith("Hung title"):
+                return f"Generated: {message}"
+
+            def note_start():
+                nonlocal started
+                started += 1
+                if started == worker_count:
+                    saturated.set()
+
+            def note_finish():
+                nonlocal finished
+                finished += 1
+                if finished == worker_count:
+                    drained.set()
+
+            loop.call_soon_threadsafe(note_start)
+            assert release_titles.wait(30)
+            loop.call_soon_threadsafe(note_finish)
+            return f"Generated: {message}"
+
+        request = StartConversationRequest(
+            agent=_sample_agent(),
+            workspace=LocalWorkspace(working_dir=tmp_path / "workspace"),
+        )
+
+        async def send(text, *, autotitle=True):
+            info, _ = await conversation_service.start_conversation(
+                request.model_copy(update={"autotitle": autotitle})
+            )
+            events = await conversation_service.get_event_service(info.id)
+            assert events is not None
+            await events.send_message(
+                Message(role="user", content=[TextContent(text=text)]), run=False
+            )
+            return events
+
+        async with ConversationService(
+            conversations_dir=tmp_path / "conversations"
+        ) as conversation_service:
+            with patch(
+                self._GENERATE_TITLE_PATH, side_effect=title_provider
+            ) as generate:
+                try:
+                    hung = [await send(f"Hung title {i}") for i in range(worker_count)]
+                    await asyncio.wait_for(saturated.wait(), timeout=3)
+
+                    waiting = hung + [
+                        await send(f"Waiting title {i}") for i in range(5)
+                    ]
+
+                    explicit = await send("Explicit fallback", autotitle=False)
+                    title = await asyncio.wait_for(
+                        conversation_service.generate_conversation_title(
+                            explicit.stored.id, max_length=8
+                        ),
+                        timeout=2,
+                    )
+                    assert title == "Expli..."
+                    assert started == worker_count
+
+                    await asyncio.wait_for(
+                        conversation_service._evict_idle_conversations(0), timeout=3
+                    )
+                    assert all(not events.is_open() for events in waiting)
+                    assert all(events.stored.title is None for events in waiting)
+                finally:
+                    release_titles.set()
+
+                await asyncio.wait_for(drained.wait(), timeout=3)
+                healthy = await send("Healthy title")
+                await self._drain_title_task(lambda: healthy.stored.title is not None)
+                assert healthy.stored.title == "Generated: Healthy title"
+                assert generate.call_count == worker_count + 1
+
+    @pytest.mark.asyncio
+    async def test_autotitle_uses_fallback_when_a_worker_outlasts_result_deadline(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(
+            "openhands.agent_server.conversation_service.prepare_title_llm",
+            lambda llm: (llm, 0.05),
+        )
+        service = self._make_service()
+        release_title = threading.Event()
+
+        def generate_title(*_args, **_kwargs):
+            assert release_title.wait(5)
+            return "Late title"
+
+        with (
+            TitleExecutor(max_workers=1) as executor,
+            patch(self._GENERATE_TITLE_PATH, side_effect=generate_title) as generate,
+        ):
+            subscriber = AutoTitleSubscriber(service=service, executor=executor)
+            try:
+                await subscriber(self._user_message_event())
+                await self._drain_title_task(lambda: service.stored.title is not None)
+                assert service.stored.title == "Fix the login bug"
+                generate.assert_called_once()
+            finally:
+                release_title.set()
+        service.save_meta.assert_awaited_once()
+
+    @pytest.mark.parametrize(
+        ("timeout", "num_retries", "title_timeout", "attempts"),
+        [(None, 5, 300, 2), (180, 2, 180, 2), (3, 1, 3, 1), (3, 0, 3, 1)],
+    )
+    async def test_autotitle_limits_provider_timeouts_and_retries(
+        self, timeout, num_retries, title_timeout, attempts
+    ):
+        service = self._make_service()
+        llm = LLM(
+            model="gpt-4o",
+            api_key=SecretStr("test"),
+            timeout=timeout,
+            num_retries=num_retries,
+            retry_min_wait=0,
+            retry_multiplier=0,
+        )
+        service._conversation.agent.llm = llm
+        service._conversation.get_llm_call_context.return_value = LLMCallContext()
+        error = APIConnectionError(
+            message="down", llm_provider="openai", model=llm.model
+        )
+
+        with patch(
+            "openhands.sdk.llm.llm.litellm_completion", side_effect=error
+        ) as call:
+            await AutoTitleSubscriber(service=service)(self._user_message_event())
+            await self._drain_title_task(lambda: service.stored.title is not None)
+
+        assert call.call_count == attempts
+        assert service._run_title.call_args.kwargs["result_wait_seconds"] == (
+            title_timeout * attempts + 8 * (attempts - 1) + 2
+        )
+        for attempt in call.call_args_list:
+            assert attempt.kwargs["timeout"] == title_timeout
+            assert attempt.kwargs["api_key"] == "test"
+        assert service.stored.title == "Fix the login bug"
+        assert llm.timeout == timeout
+        assert llm.num_retries == num_retries
 
     @pytest.mark.asyncio
     async def test_autotitle_passes_custom_prompt_to_title_generation(self):
@@ -4019,7 +4319,7 @@ class TestAutoTitle:
             )
             # Profile-loaded LLM wins over agent.llm
             assert mock_generate_title.called
-            assert mock_generate_title.call_args.args[1] is mock_llm
+            assert mock_generate_title.call_args.args[1].usage_id == mock_llm.usage_id
 
         assert service.stored.title == "✨ Profile LLM Title"
         service.save_meta.assert_called_once()
@@ -4050,7 +4350,7 @@ class TestAutoTitle:
 
             # Failed profile load → falls back to agent.llm
             assert mock_generate_title.called
-            assert mock_generate_title.call_args.args[1] is agent_llm
+            assert mock_generate_title.call_args.args[1].usage_id == agent_llm.usage_id
 
         assert service.stored.title == "✨ Agent LLM Title"
         service.save_meta.assert_called_once()
@@ -4070,7 +4370,7 @@ class TestAutoTitle:
 
             # No profile → agent.llm is used (backwards compatible)
             assert mock_generate_title.called
-            assert mock_generate_title.call_args.args[1] is agent_llm
+            assert mock_generate_title.call_args.args[1].usage_id == agent_llm.usage_id
 
         assert service.stored.title == "✨ Agent LLM Title"
         service.save_meta.assert_called_once()
@@ -4098,7 +4398,7 @@ class TestAutoTitle:
             await self._drain_title_task(lambda: service.stored.title is not None)
 
             assert mock_generate_title.called
-            assert mock_generate_title.call_args.args[1] is agent_llm
+            assert mock_generate_title.call_args.args[1].usage_id == agent_llm.usage_id
 
         assert service.stored.title == "✨ Agent LLM Title"
         service.save_meta.assert_called_once()
@@ -4149,7 +4449,7 @@ class TestAutoTitle:
             await subscriber(self._user_message_event())
             await self._drain_title_task(lambda: service.stored.title is not None)
 
-        assert mock_llm_title.call_args.args[1] is profile_llm
+        assert mock_llm_title.call_args.args[1].usage_id == profile_llm.usage_id
         assert service.stored.title == "Profile Title"
 
     @pytest.mark.asyncio
