@@ -113,6 +113,7 @@ def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
                 admission.conversation_id,
                 collect_provider_requests=admission.expected_provider_requests
                 is not None,
+                provider_fingerprint_version=admission.provider_fingerprint_version,
             )
             for source in sources
         ]

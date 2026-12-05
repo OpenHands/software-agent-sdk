@@ -200,8 +200,12 @@ Each lowercase SHA-256 fingerprint covers the UTF-8 JSON array
 and unescaped Unicode. Use `messages` for Chat Completions, `input` for Responses
 or the critic, and JSON null for absent tools. For Responses with a non-null
 top-level `instructions` field, append `{"instructions": value}` as the fifth
-item, including when the value is an empty string. Refresh any older four-field
-inventory entries for those requests from the independent recordings.
+item, including when the value is an empty string. New recordings use fingerprint
+version 2 and append the adapter and supported request options to that array.
+Historical inventories with no version field use version 1 and compare under
+their original field coverage. Use the retained recordings to recompute them
+with the current fingerprint. See the [provider observation setup](trajectory_provider_census.md)
+for the exact projection.
 
 The final-hop observer and enrollment must cover every route used during the
 conversation. Provider options and transformations outside the fingerprint

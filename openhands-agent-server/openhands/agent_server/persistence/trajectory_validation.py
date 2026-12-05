@@ -32,6 +32,7 @@ from openhands.agent_server.persistence.trajectory_archive import (
     verified_bytes,
 )
 from openhands.agent_server.persistence.trajectory_provider_census import (
+    ProviderFingerprintVersion,
     ProviderRequestObservation,
 )
 from openhands.sdk.observability.trajectory_journal import (
@@ -103,6 +104,11 @@ class Admission(BaseModel):
     expected_provider_requests: list[Hash] | None = None
     provider_request_observation: ProviderRequestObservation | None = None
     witness: WitnessFacts | None = None
+
+    @property
+    def provider_fingerprint_version(self) -> ProviderFingerprintVersion:
+        observation = self.provider_request_observation
+        return observation.fingerprint_version if observation is not None else 1
 
 
 class IngressReceipt(BaseModel):
@@ -336,6 +342,7 @@ def verify_candidate(
     conversation_id: str,
     *,
     collect_provider_requests: bool = False,
+    provider_fingerprint_version: ProviderFingerprintVersion = 1,
 ) -> Candidate:
     candidate = Candidate(
         conversation_id=conversation_id,
@@ -350,6 +357,7 @@ def verify_candidate(
             report = coverage(
                 read_segments(store, seal),
                 collect_provider_requests=collect_provider_requests,
+                provider_fingerprint_version=provider_fingerprint_version,
             )
             return candidate.model_copy(
                 update={
@@ -709,7 +717,7 @@ def compare(
         "origin": admission.origin,
         "externally_enumerated": admission.externally_enumerated,
         "provider_request_observation": (
-            admission.provider_request_observation.model_dump()
+            admission.provider_request_observation.model_dump(exclude_unset=True)
             if admission.provider_request_observation
             else None
         ),
@@ -788,6 +796,7 @@ def compare_verified_archive(
     shadow = coverage(
         decoded_records(),
         collect_provider_requests=admission.expected_provider_requests is not None,
+        provider_fingerprint_version=admission.provider_fingerprint_version,
     )
     report = compare(admission, shadow, legacy, ingress_receipts=ingress)
     report["shadow_archive"] = {

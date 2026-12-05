@@ -19,6 +19,8 @@ from openhands.agent_server.persistence import trajectory_provider_census
 from openhands.agent_server.persistence.trajectory import main
 from openhands.agent_server.persistence.trajectory_provider_census import (
     ProviderCensusRecorder,
+    provider_request_fingerprint,
+    read_final_hop_inventory,
     read_provider_census,
 )
 
@@ -50,7 +52,10 @@ def test_recorder_outputs_only_scoped_fingerprints_and_preserves_wire(
     async def upstream_health():
         raise AssertionError("Health must not run a provider check")
 
-    chat = b' {"model":"chat","messages":[{"role":"user","content":"private prompt"}]} '
+    chat = (
+        b' {"model":"chat","temperature":1.0,"messages":'
+        b'[{"role":"user","content":"private prompt"}]} '
+    )
     responses = {
         "model": "responses",
         "input": "private input",
@@ -83,13 +88,20 @@ def test_recorder_outputs_only_scoped_fingerprints_and_preserves_wire(
     )
     assert b"private" not in closed.read_bytes()
     assert stat.S_IMODE(closed.stat().st_mode) == 0o600
-    expected_chat = _fingerprint("chat", "messages", json.loads(chat)["messages"], None)
+    expected_chat = _fingerprint(
+        "chat",
+        "messages",
+        json.loads(chat)["messages"],
+        None,
+        {"adapter": "chat", "options": {"temperature": 1}},
+    )
     monkeypatch.setattr(sys, "argv", ["trajectory", "provider-census", str(closed)])
     main()
     inventory = json.loads(capsys.readouterr().out)
     assert inventory["observation"] == {
         "boundary": "gateway_ingress",
         "conversation_id": str(conversation_id),
+        "fingerprint_version": 2,
         "source_sha256": hashlib.sha256(closed.read_bytes()).hexdigest(),
     }
     assert inventory["fingerprints"] == [
@@ -100,14 +112,103 @@ def test_recorder_outputs_only_scoped_fingerprints_and_preserves_wire(
             responses["input"],
             responses["tools"],
             {"instructions": responses["instructions"]},
+            {"adapter": "responses", "options": {}},
         ),
-        _fingerprint("critic", "input", critic["input"], None),
+        _fingerprint(
+            "critic",
+            "input",
+            critic["input"],
+            None,
+            {"adapter": "critic", "options": {}},
+        ),
         expected_chat,
     ]
     with closed.open("ab") as stream:
         stream.write(b"\n")
     with pytest.raises(ValueError, match="Invalid provider census checkpoint"):
         read_provider_census(closed)
+
+
+def test_read_historical_gateway_census(tmp_path):
+    path = tmp_path / f"{uuid4()}.jsonl"
+    fingerprint = _fingerprint("model", "input", "request", None)
+    path.write_text(
+        "\n".join(
+            json.dumps(row)
+            for row in (
+                {"provider_census": 1},
+                {"sequence": 1, "sha256": fingerprint},
+                {
+                    "closed_through": 1,
+                    "sha256": hashlib.sha256(fingerprint.encode()).hexdigest(),
+                },
+            )
+        )
+        + "\n"
+    )
+    inventory = read_provider_census(path)
+    assert inventory.observation.fingerprint_version == 1
+    assert inventory.fingerprints == [fingerprint]
+
+
+@pytest.mark.parametrize(
+    ("body", "error"),
+    [
+        ('{"model":"m","input":"test","temperature":0,"temperature":1}', "Duplicate"),
+        ('{"model":"m","input":"test","untracked":NaN}', "Invalid number"),
+        ('{"model":"","input":"test"}', "name a model"),
+    ],
+)
+def test_final_hop_reader_rejects_ambiguous_request_json(tmp_path, body, error):
+    path = tmp_path / "requests.json"
+    path.write_text(
+        '{"conversation_id":"test","requests":[{"path":"/v1/responses","body":'
+        + body
+        + "}]}"
+    )
+    with pytest.raises(ValueError, match=error):
+        read_final_hop_inventory(path)
+
+
+def test_fingerprint_preserves_wire_options_and_adapter(tmp_path):
+    base = {"input": "test", "model": "model"}
+    reasoning = {"effort": "low"}
+    sdk = {
+        **base,
+        "temperature": 1.0,
+        "reasoning": {"effort": "high"},
+        "extra_body": {"reasoning": reasoning},
+        "stream": True,
+        "tool_choice": None,
+    }
+    expected = provider_request_fingerprint(
+        sdk, "input", adapter="responses", version=2, sdk_request=True
+    )
+    wire = {**base, "reasoning": reasoning, "temperature": 1, "stream": False}
+    path = tmp_path / "requests.json"
+    path.write_text(
+        json.dumps(
+            {
+                "conversation_id": "test",
+                "requests": [
+                    {"path": "/v1/responses", "body": wire},
+                    {"path": "/classify", "body": wire},
+                    {
+                        "path": "/responses",
+                        "body": {**base, "extra_body": {"reasoning": reasoning}},
+                    },
+                    {"path": "/responses", "body": {**wire, "tool_choice": "none"}},
+                ],
+            }
+        )
+    )
+    fingerprints = read_final_hop_inventory(path).fingerprints
+    assert [fingerprint == expected for fingerprint in fingerprints] == [
+        True,
+        False,
+        False,
+        False,
+    ]
 
 
 def test_recorder_sequences_concurrent_complete_request_bodies(tmp_path):
@@ -153,8 +254,12 @@ def test_recorder_sequences_concurrent_complete_request_bodies(tmp_path):
         client.portal.call(send_concurrently)
 
     assert read_provider_census(tmp_path / f"{conversation_id}.jsonl").fingerprints == [
-        _fingerprint("model", "input", "second", None),
-        _fingerprint("model", "input", "first", None),
+        _fingerprint(
+            "model", "input", "second", None, {"adapter": "responses", "options": {}}
+        ),
+        _fingerprint(
+            "model", "input", "first", None, {"adapter": "responses", "options": {}}
+        ),
     ]
 
 

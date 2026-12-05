@@ -7,19 +7,60 @@ from threading import Lock
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, PositiveInt
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt, field_validator
 from starlette.requests import Request
 from starlette.responses import Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 
-_FORMAT = {"provider_census": 1}
-_CHAT = {"/chat/completions", "/v1/chat/completions"}
-_RESPONSES = {"/responses", "/v1/responses"}
-_CRITIC = {"/classify", "/v1/classify"}
+ProviderFingerprintVersion = Literal[1, 2]
+_CURRENT_FINGERPRINT: ProviderFingerprintVersion = 2
+_FORMATS: dict[bytes, ProviderFingerprintVersion] = {
+    b'{"provider_census": 1}': 1,
+    b'{"provider_census": 2}': 2,
+}
+_ADAPTERS = {
+    "/chat/completions": "chat",
+    "/v1/chat/completions": "chat",
+    "/responses": "responses",
+    "/v1/responses": "responses",
+    "/classify": "critic",
+    "/v1/classify": "critic",
+}
 _DISCOVERY = {"/models", "/v1/models", "/model/info", "/v1/model/info"}
 _HEALTH = {"/health", "/ready", "/health/liveliness", "/health/readiness"}
 _Hash = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+_DECIMAL_OPTIONS = {"temperature", "top_p", "frequency_penalty", "presence_penalty"}
+_REQUEST_OPTIONS = _DECIMAL_OPTIONS | {
+    "audio",
+    "chat_template_kwargs",
+    "include",
+    "logprobs",
+    "max_completion_tokens",
+    "max_output_tokens",
+    "max_tokens",
+    "modalities",
+    "n",
+    "parallel_tool_calls",
+    "previous_response_id",
+    "prompt_cache_key",
+    "prompt_cache_retention",
+    "reasoning",
+    "reasoning_effort",
+    "response_format",
+    "return_token_ids",
+    "safety_settings",
+    "seed",
+    "service_tier",
+    "stop",
+    "store",
+    "text",
+    "thinking",
+    "tool_choice",
+    "top_k",
+    "top_logprobs",
+    "truncation",
+}
 
 
 class _Receipt(BaseModel):
@@ -42,6 +83,14 @@ class ProviderRequestObservation(BaseModel):
     conversation_id: str = Field(min_length=1)
     boundary: Literal["gateway_ingress", "provider_final_hop"]
     source_sha256: _Hash
+    fingerprint_version: ProviderFingerprintVersion = 1
+
+    @field_validator("fingerprint_version", mode="before")
+    @classmethod
+    def _integer_version(cls, value: Any) -> Any:
+        if type(value) is not int:
+            raise ValueError("Provider fingerprint version must be an integer")
+        return value
 
 
 class ProviderRequestInventory(BaseModel):
@@ -66,11 +115,32 @@ class _FinalHopRecording(BaseModel):
 
 
 def provider_request_fingerprint(
-    request: dict[str, Any], input_key: str, *, responses: bool = False
+    request: dict[str, Any],
+    input_key: str,
+    *,
+    adapter: str,
+    version: ProviderFingerprintVersion,
+    sdk_request: bool = False,
 ) -> str:
     fields = [request.get("model"), input_key, request[input_key], request.get("tools")]
-    if responses and (instructions := request.get("instructions")) is not None:
+    if (
+        adapter == "responses"
+        and (instructions := request.get("instructions")) is not None
+    ):
         fields.append({"instructions": instructions})
+    if version == 2:
+        if sdk_request and isinstance(extra := request.get("extra_body"), dict):
+            request = request | extra
+        options = {
+            key: value
+            for key, value in request.items()
+            if key in _REQUEST_OPTIONS and value is not None
+        }
+        for key in _DECIMAL_OPTIONS & options.keys():
+            value = options[key]
+            if type(value) is float and value.is_integer():
+                options[key] = int(value)
+        fields.append({"adapter": adapter, "options": options})
     normalized = json.dumps(
         fields,
         ensure_ascii=False,
@@ -86,14 +156,15 @@ def read_provider_census(path: Path) -> ProviderRequestInventory:
         raise ValueError("Expected a published provider census .jsonl file")
     with path.open("rb") as source:
         header = source.readline()
-        if header.strip() != json.dumps(_FORMAT).encode():
+        version = _FORMATS.get(header.strip())
+        if version is None:
             raise ValueError("Invalid provider census format")
         fingerprints = []
         checksum = hashlib.sha256()
         source_digest = hashlib.sha256(header)
         for line in source:
             source_digest.update(line)
-            row = json.loads(line)
+            row = _load_provider_json(line)
             if isinstance(row, dict) and "closed_through" in row:
                 checkpoint = _Checkpoint.model_validate(row)
                 if (
@@ -107,6 +178,7 @@ def read_provider_census(path: Path) -> ProviderRequestInventory:
                         conversation_id=str(UUID(path.stem)),
                         boundary="gateway_ingress",
                         source_sha256=source_digest.hexdigest(),
+                        fingerprint_version=version,
                     ),
                     fingerprints=fingerprints,
                 )
@@ -120,12 +192,13 @@ def read_provider_census(path: Path) -> ProviderRequestInventory:
 
 def read_final_hop_inventory(path: Path) -> ProviderRequestInventory:
     source = path.read_bytes()
-    recording = _FinalHopRecording.model_validate_json(source)
+    recording = _FinalHopRecording.model_validate(_load_provider_json(source))
     return ProviderRequestInventory(
         observation=ProviderRequestObservation(
             conversation_id=recording.conversation_id,
             boundary="provider_final_hop",
             source_sha256=hashlib.sha256(source).hexdigest(),
+            fingerprint_version=_CURRENT_FINGERPRINT,
         ),
         fingerprints=[_fingerprint(row.path, row.body) for row in recording.requests],
     )
@@ -142,7 +215,9 @@ class _ReceiptWriter:
         self._closed = False
         fd = os.open(self._path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "wb") as stream:
-            stream.write(json.dumps(_FORMAT).encode() + b"\n")
+            stream.write(
+                json.dumps({"provider_census": _CURRENT_FINGERPRINT}).encode() + b"\n"
+            )
             stream.flush()
             os.fsync(stream.fileno())
         directory = os.open(path.parent, os.O_RDONLY)
@@ -228,7 +303,7 @@ class ProviderCensusRecorder:
         if method in ("GET", "HEAD") and path in _DISCOVERY:
             await self._app(forwarded, receive, send)
             return
-        if method != "POST" or path not in _CHAT | _RESPONSES | _CRITIC:
+        if method != "POST" or path not in _ADAPTERS:
             self._complete = False
             await Response(status_code=400)(scope, receive, send)
             return
@@ -263,7 +338,7 @@ class ProviderCensusRecorder:
         await self._app(forwarded, replay, send)
 
     def _record(self, path: str, body: bytes) -> None:
-        self._writer.append(_fingerprint(path, json.loads(body)))
+        self._writer.append(_fingerprint(path, _load_provider_json(body)))
 
     async def _lifespan(self, scope: Scope, receive: Receive, send: Send) -> None:
         async def lifecycle_send(message: Message) -> None:
@@ -280,15 +355,37 @@ class ProviderCensusRecorder:
         await self._app(scope, receive, lifecycle_send)
 
 
+def _load_provider_json(body: bytes) -> Any:
+    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("Duplicate field in provider recording")
+        return result
+
+    def invalid_constant(_: str) -> Any:
+        raise ValueError("Invalid number in provider recording")
+
+    return json.loads(
+        body, object_pairs_hook=unique_object, parse_constant=invalid_constant
+    )
+
+
 def _fingerprint(path: str, request: Any) -> str:
-    if path not in _CHAT | _RESPONSES | _CRITIC:
+    adapter = _ADAPTERS.get(path)
+    if adapter is None:
         raise ValueError("Unsupported provider request path")
-    if not isinstance(request, dict) or not isinstance(request.get("model"), str):
+    if (
+        not isinstance(request, dict)
+        or not isinstance(request.get("model"), str)
+        or not request["model"]
+    ):
         raise ValueError("Provider request must name a model")
-    key = "messages" if path in _CHAT else "input"
+    key = "messages" if adapter == "chat" else "input"
     if key not in request:
         raise ValueError("Provider request is missing its input")
-    return provider_request_fingerprint(request, key, responses=path in _RESPONSES)
+    return provider_request_fingerprint(
+        request, key, adapter=adapter, version=_CURRENT_FINGERPRINT
+    )
 
 
 def litellm_recorder() -> ASGIApp:

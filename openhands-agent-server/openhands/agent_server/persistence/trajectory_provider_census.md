@@ -22,10 +22,37 @@ The protected source is a JSON object with `conversation_id` and ordered
 trusted recording, run `witness --provider-final-hop-requests final-hop-requests.json`
 along with the normal admission inputs. Keep the final-hop file private and
 retain it with the original capture. The CLI hashes the file bytes and projects
-the observed model, input, tools and Responses instructions. The comparison
-checks those fields, count and order against the journal. Route coverage,
-capture custody and fields outside the fingerprint depend on the trusted
-observer and rollout configuration. The hash identifies retained bytes.
+the observed model, input, tools, Responses instructions, adapter and
+supported options. The comparison checks those fields, count and order against
+the journal. The hash identifies retained bytes. Route coverage and recording
+custody depend on the trusted observer and rollout configuration.
+
+## Fingerprint scope
+
+Version 2 extends the historical fingerprint array `[model, input_key, input, tools]`
+and its optional `{"instructions": value}` Responses entry. It appends
+`{"adapter": "chat" | "responses" | "critic", "options": {...}}`.
+The options include these top-level fields when present and non-null:
+
+- `temperature`, `top_p`, `top_k`, `frequency_penalty`, `presence_penalty`,
+  `seed`, `stop`, `n`, `logprobs`, `top_logprobs`
+- `max_tokens`, `max_completion_tokens`, `max_output_tokens`, `tool_choice`,
+  `parallel_tool_calls`, `reasoning`, `reasoning_effort`, `thinking`
+- `response_format`, `text`, `include`, `truncation`, `previous_response_id`,
+  `audio`, `modalities`, `chat_template_kwargs`, `safety_settings`, `return_token_ids`
+- `prompt_cache_key`, `prompt_cache_retention`, `service_tier`, `store`
+
+Integral numbers use the same representation in `temperature`, `top_p`,
+`frequency_penalty` and `presence_penalty`. The SDK projection flattens recorded
+`extra_body` options into the request, matching how the OpenAI client serializes
+them. The final-hop recording uses the actual serialized request body. The
+fingerprint excludes headers, query parameters, options outside this list,
+`stream` and `stream_options`. The journal tracks response delivery separately,
+including when an adapter buffers an SDK request for streaming.
+
+Existing version 1 inventories retain their narrower checks. When the original
+final-hop file is available, pass it to `witness` again to run the version 2
+comparison. Earlier gateway files retain only the original fingerprints.
 
 ## Record gateway ingress
 
@@ -51,9 +78,8 @@ uvicorn --factory trajectory_provider_census:litellm_recorder \
 
 Set the application's OpenAI-compatible provider base URL to
 `https://<gateway>/_trajectory/<conversation-uuid>/v1`. The wrapper forwards
-Chat Completions, Responses and classification requests. It fingerprints the
-requested model, input, tools and Responses instructions in the order that
-complete request bodies reach the recorder. Known health probes are answered
+Chat Completions, Responses and classification requests. It fingerprints them
+in the order that complete request bodies reach the recorder. Known health probes are answered
 locally and model discovery is allowed under the configured prefix.
 An unprefixed provider request, another conversation's path, a WebSocket or an
 unsupported scoped request makes the recording incomplete. The recorder writes
