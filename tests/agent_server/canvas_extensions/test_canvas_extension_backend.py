@@ -10,23 +10,27 @@ import tarfile
 import threading
 import time
 import urllib.request
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
+from filelock import FileLock
 from httpx import ASGITransport, AsyncClient
 
 from openhands.agent_server.api import add_domain_error_handler
 from openhands.agent_server.canvas_extensions.backend import (
     BackendSecretGrantRequest,
+    BackendStatus,
     CanvasExtensionBackendManager,
     _Runtime,
 )
 from openhands.agent_server.canvas_extensions.bridge import AppBackendSessionStore
 from openhands.agent_server.canvas_extensions.installed import (
     disable_canvas_extension,
+    get_installed_canvas_extension,
     install_canvas_extension,
     uninstall_canvas_extension,
 )
@@ -34,8 +38,13 @@ from openhands.agent_server.canvas_extensions.manifest import (
     MANIFEST_FILENAME,
     CanvasExtensionBackend,
 )
-from openhands.agent_server.canvas_extensions_router import canvas_extensions_router
+from openhands.agent_server.canvas_extensions_router import (
+    UpdateCanvasExtensionStateRequest,
+    canvas_extensions_router,
+    set_canvas_extension_enabled_endpoint,
+)
 from openhands.agent_server.persistence.store import FileSecretsStore
+from openhands.sdk.extensions.installation import metadata as metadata_module
 
 from .conftest import write_extension
 
@@ -1207,6 +1216,177 @@ async def test_enable_orchestrates_backend_and_retains_revision_consent(
             await client.patch(base, json={"enabled": True, "revision": revision})
         ).status_code == 409
         assert not (await client.get(base)).json()["enabled"]
+    await app.state.app_backend_session_store.shutdown()
+
+
+_EXTENSION = "my-extension"
+_EXTENSION_PATH = f"/api/canvas-extensions/installed/{_EXTENSION}"
+
+
+def _backend_app(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, secret_refs: list[str]
+) -> tuple[Path, CanvasExtensionBackendManager, FastAPI]:
+    """An installed backend extension served by the Canvas router."""
+    installed = tmp_path / "installed"
+    monkeypatch.setattr(
+        "openhands.agent_server.canvas_extensions.installed.get_installed_canvas_extensions_dir",
+        lambda: installed,
+    )
+    source = _write_backend_extension(tmp_path / "source" / _EXTENSION)
+    path = source / MANIFEST_FILENAME
+    manifest = json.loads(path.read_text())
+    manifest["backend"]["secret_refs"] = secret_refs
+    path.write_text(json.dumps(manifest))
+    install_canvas_extension(str(source), installed_dir=installed)
+    store = FileSecretsStore(tmp_path / "secrets")
+    for ref in secret_refs:
+        store.set_secret(ref, "harmless-test-value")
+    manager = CanvasExtensionBackendManager(
+        installed, tmp_path / "state", secrets_store=lambda: store
+    )
+    app = FastAPI()
+    add_domain_error_handler(app)
+    app.state.canvas_extension_backend_manager = manager
+    app.state.app_backend_session_store = AppBackendSessionStore()
+    app.include_router(canvas_extensions_router, prefix="/api")
+    return installed, manager, app
+
+
+@contextmanager
+def _metadata_lock_held(installed: Path, monkeypatch: pytest.MonkeyPatch):
+    """Another holder keeps the installation metadata lock, so a write times
+    out after 0.2 s, as when another extension operation is in progress."""
+    monkeypatch.setattr(metadata_module, "_LOCK_TIMEOUT_SECONDS", 0.2)
+    with FileLock(installed / ".metadata.lock", thread_local=False):
+        yield
+
+
+def _enabled(installed: Path) -> bool:
+    info = get_installed_canvas_extension(_EXTENSION, installed_dir=installed)
+    assert info is not None
+    return info.enabled
+
+
+@pytest.mark.asyncio
+async def test_revoke_stops_the_backend_when_disabling_times_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Revoking consent ends the backend and its secret grant even when the
+    extension's metadata can't be written: disabling is the step that can
+    time out, so it runs last."""
+    installed, manager, app = _backend_app(tmp_path, monkeypatch, ["DEMO_API_KEY"])
+    sessions: AppBackendSessionStore = app.state.app_backend_session_store
+    revision = manager.revision(_EXTENSION)
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        enabled = await client.patch(
+            _EXTENSION_PATH,
+            json={
+                "enabled": True,
+                "revision": revision,
+                "secret_refs": ["DEMO_API_KEY"],
+            },
+        )
+        assert enabled.status_code == 200, enabled.text
+        endpoint = manager.ready_endpoint(_EXTENSION)
+        assert endpoint is not None
+        token, _ = await sessions.create(_EXTENSION, endpoint)
+
+        with _metadata_lock_held(installed, monkeypatch):
+            revoked = await client.delete(_EXTENSION_PATH + "/backend/secret-grant")
+
+    assert revoked.status_code == 503, revoked.text
+    status = await manager.status(_EXTENSION)
+    assert status.state == "stopped"
+    assert status.secret_grant_revision is None
+    assert manager.ready_endpoint(_EXTENSION) is None
+    assert await sessions.authorize(token, _EXTENSION, endpoint) is None
+    await sessions.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_enable_stops_the_started_backend_when_recording_it_times_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """The backend starts before the extension is recorded enabled; when that
+    write times out, the backend must not keep running for a disabled app."""
+    installed, manager, app = _backend_app(tmp_path, monkeypatch, [])
+    revision = manager.revision(_EXTENSION)
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        with _metadata_lock_held(installed, monkeypatch):
+            response = await client.patch(
+                _EXTENSION_PATH, json={"enabled": True, "revision": revision}
+            )
+
+    assert response.status_code == 503, response.text
+    assert (await manager.status(_EXTENSION)).state == "stopped"
+    assert manager.ready_endpoint(_EXTENSION) is None
+    assert _enabled(installed) is False
+    await app.state.app_backend_session_store.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_rejected_enable_of_an_enabled_extension_disables_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """An enable that fails after the backend was handled must not leave the
+    extension recorded enabled without a running backend."""
+    installed, manager, app = _backend_app(tmp_path, monkeypatch, [])
+    revision = manager.revision(_EXTENSION)
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        enabled = await client.patch(
+            _EXTENSION_PATH, json={"enabled": True, "revision": revision}
+        )
+        assert enabled.status_code == 200, enabled.text
+        assert _enabled(installed) is True
+
+        rejected = await client.patch(
+            _EXTENSION_PATH, json={"enabled": True, "revision": "sha256:stale"}
+        )
+
+    assert rejected.status_code == 409, rejected.text
+    assert (await manager.status(_EXTENSION)).state == "stopped"
+    assert _enabled(installed) is False
+    await app.state.app_backend_session_store.shutdown()
+
+
+class _Aborted(BaseException):
+    """An abort that is not an ``Exception``, like a cancellation."""
+
+
+@pytest.mark.asyncio
+async def test_aborted_enable_disables_and_stops_the_extension(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    installed, manager, app = _backend_app(tmp_path, monkeypatch, [])
+    revision = manager.revision(_EXTENSION)
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        enabled = await client.patch(
+            _EXTENSION_PATH, json={"enabled": True, "revision": revision}
+        )
+        assert enabled.status_code == 200, enabled.text
+
+    async def aborting_start(name: str, revision: str) -> BackendStatus:
+        raise _Aborted
+
+    monkeypatch.setattr(manager, "start", aborting_start)
+    # Called directly: the ASGI transport would wrap a BaseException.
+    with pytest.raises(_Aborted):
+        await set_canvas_extension_enabled_endpoint(
+            _EXTENSION,
+            UpdateCanvasExtensionStateRequest(enabled=True, revision=revision),
+            Request({"type": "http", "app": app}),
+        )
+
+    assert (await manager.status(_EXTENSION)).state == "stopped"
+    assert _enabled(installed) is False
     await app.state.app_backend_session_store.shutdown()
 
 
