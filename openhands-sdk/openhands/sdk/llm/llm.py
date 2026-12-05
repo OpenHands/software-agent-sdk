@@ -500,9 +500,9 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
     allowed_openai_params: list[str] | None = Field(
         default=None,
         description=(
-            "OpenAI request parameters accepted by the direct provider endpoint. "
-            "The SDK uses recognized names such as 'reasoning_effort' to resolve "
-            "model capabilities."
+            "OpenAI request parameters accepted by a direct Chat Completions "
+            "endpoint. Recognized names such as 'reasoning_effort' enable the "
+            "corresponding Chat Completions capabilities."
         ),
         json_schema_extra=field_meta(),
     )
@@ -2893,9 +2893,9 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         """Return canonical name for capability lookups (e.g., vision support)."""
         return self.model_canonical_name or self.model
 
-    def _model_features(self) -> ModelFeatures:
-        """Resolve capabilities consistently for every request path."""
-        allowed_params = self.allowed_openai_params
+    def _model_features(self, *, for_chat: bool = False) -> ModelFeatures:
+        """Resolve capabilities, including direct declarations for Chat options."""
+        allowed_params = self.allowed_openai_params if for_chat else None
         if allowed_params and is_litellm_proxy_model(
             self._litellm_call_kwargs()["model"]
         ):

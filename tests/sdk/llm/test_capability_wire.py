@@ -148,6 +148,8 @@ async def test_image_reaches_http_boundary(endpoint, use_async, role, model):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("api_mode", ["chat", "responses"])
+@pytest.mark.parametrize("drop_params", [False, True])
 @pytest.mark.parametrize(
     ("config", "expected_effort"),
     [
@@ -164,15 +166,17 @@ async def test_image_reaches_http_boundary(endpoint, use_async, role, model):
     ids=["default", "declared", "explicitly-disabled"],
 )
 async def test_direct_reasoning_effort_declaration(
-    endpoint, use_async, config, expected_effort
+    endpoint, use_async, api_mode, drop_params, config, expected_effort
 ):
     base, requests = endpoint
     llm = LLM(
         model="custom_openai/acme-reasoner",
         base_url=base,
         api_key="local-test",
+        api_mode=api_mode,
         reasoning_effort="medium",
-        drop_params=False,
+        enable_encrypted_reasoning=False,
+        drop_params=drop_params,
         num_retries=0,
         **config,
     )
@@ -181,15 +185,15 @@ async def test_direct_reasoning_effort_declaration(
         Message(role="user", content=[TextContent(text="Say OK.")]),
     ]
     if use_async:
-        await llm.acompletion(inputs)
+        await llm.agenerate(inputs)
     else:
-        llm.completion(inputs)
+        llm.generate(inputs)
 
     assert len(requests) == 1
-    if expected_effort is None:
-        assert "reasoning_effort" not in requests[0]
-    else:
+    if api_mode == "chat" and expected_effort is not None:
         assert requests[0]["reasoning_effort"] == expected_effort
+    else:
+        assert "reasoning_effort" not in requests[0]
     assert "allowed_openai_params" not in requests[0]
 
 
