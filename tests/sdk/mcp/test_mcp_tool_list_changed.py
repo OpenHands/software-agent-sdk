@@ -21,8 +21,10 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from pathlib import Path
 from typing import cast
+from uuid import uuid4
 
 import mcp.types as mcp_types
 import pytest
@@ -33,6 +35,7 @@ from pydantic import SecretStr, ValidationError
 from openhands.sdk.agent import Agent
 from openhands.sdk.agent.base import AgentBase
 from openhands.sdk.conversation.impl.local_conversation import LocalConversation
+from openhands.sdk.conversation.state import ConversationState
 from openhands.sdk.llm import LLM, TextContent
 from openhands.sdk.mcp import MCPClient, create_mcp_tools
 from openhands.sdk.mcp.config import coerce_mcp_config
@@ -41,6 +44,8 @@ from openhands.sdk.mcp.utils import (
     _refresh_tools,
     _ToolListChangedHandler,
 )
+from openhands.sdk.tool.builtins import FinishTool
+from openhands.sdk.workspace import LocalWorkspace
 
 
 def _native_config(raw: dict) -> dict:
@@ -668,6 +673,49 @@ def test_on_mcp_tools_reconciled_filters_before_conflict_check():
     )
 
     assert set(agent.tools_map) == {"blocked", "allowed"}
+
+
+@pytest.mark.parametrize(
+    ("filter_tools_regex", "outcome", "expected_names"),
+    [
+        pytest.param(
+            r"^(?!finish$).*", nullcontext(), {"finish", "lookup"}, id="filtered"
+        ),
+        pytest.param(
+            None,
+            pytest.raises(ValueError, match=r"conflict.*\['finish'\]"),
+            {"finish"},
+            id="unfiltered",
+        ),
+    ],
+)
+def test_on_mcp_tools_changed_filters_before_conflict_check(
+    tmp_path, filter_tools_regex, outcome, expected_names
+):
+    agent = Agent(
+        llm=LLM(model="gpt-4o-mini", api_key=SecretStr("k")),
+        tools=[],
+        filter_tools_regex=filter_tools_regex,
+    )
+    state = ConversationState.create(
+        id=uuid4(), agent=agent, workspace=LocalWorkspace(working_dir=str(tmp_path))
+    )
+    agent._initialize(state)
+    finish = agent.tools_map["finish"]
+    client = _FakeClient([])
+    tools = [
+        MCPToolDefinition.create(
+            mcp_tool=_make_mcp_tool(name), mcp_client=cast(MCPClient, client)
+        )[0]
+        for name in ("finish", "lookup")
+    ]
+
+    with outcome:
+        agent._on_mcp_tools_changed(tools)
+
+    assert set(agent.tools_map) == expected_names
+    assert isinstance(finish, FinishTool)
+    assert agent.tools_map["finish"] is finish
 
 
 def test_on_mcp_tools_reconciled_serializes_client_updates():
