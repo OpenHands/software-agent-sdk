@@ -196,10 +196,15 @@ def test_cancellation_depends_on_event_field():
     legacy = error.model_dump(mode="json")
     assert "cancelled" not in legacy
     assert AgentErrorEvent.model_validate(legacy).cancelled is False
+    assert error._with_legacy_tool_outcome_shape() is error
     uncancelled = AgentErrorEvent.model_validate({**legacy, "cancelled": False})
     assert uncancelled.model_dump(mode="json") == legacy
+    assert uncancelled._with_legacy_tool_outcome_shape() is uncancelled
     cancelled = AgentErrorEvent.model_validate({**legacy, "cancelled": True})
     assert cancelled.model_dump(mode="json")["cancelled"] is True
     assert cancelled.to_llm_message() == error.to_llm_message()
+    projected = cancelled._with_legacy_tool_outcome_shape()
+    assert projected.cancelled is True
+    assert projected.model_dump(mode="json") == legacy
     with pytest.raises(ValidationError, match="valid boolean"):
         AgentErrorEvent.model_validate({**legacy, "cancelled": 1})
