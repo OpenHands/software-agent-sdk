@@ -104,6 +104,7 @@ class MCPToolExecutor(ToolExecutor):
     client: MCPClient
     timeout: float
     server_tool_name: str
+    annotations: ToolAnnotations | None
 
     def __init__(
         self,
@@ -111,6 +112,7 @@ class MCPToolExecutor(ToolExecutor):
         client: MCPClient,
         timeout: float = MCP_TOOL_TIMEOUT_SECONDS,
         server_tool_name: str | None = None,
+        annotations: ToolAnnotations | None = None,
     ):
         self.tool_name = tool_name
         self.client = client
@@ -118,6 +120,7 @@ class MCPToolExecutor(ToolExecutor):
         # The name the server knows the tool by, when the agent sees it under
         # a server prefix.
         self.server_tool_name = server_tool_name or tool_name
+        self.annotations = annotations
 
     @observe(name="MCPToolExecutor.call_tool", span_type="TOOL")
     async def call_tool(self, action: MCPToolAction) -> MCPToolObservation:
@@ -208,11 +211,25 @@ class MCPToolExecutor(ToolExecutor):
             # Mask secrets in observation output
             return self._mask_observation(observation, conversation)
         except TimeoutError:
+            safe_to_retry = self.annotations is not None and (
+                self.annotations.readOnlyHint is True
+                or self.annotations.idempotentHint is True
+            )
             error_msg = (
                 f"MCP tool '{self.tool_name}' timed out after {self.timeout} seconds. "
-                "The tool server may be unresponsive or the operation is taking "
-                "too long. Consider retrying or using an alternative approach."
             )
+            if safe_to_retry:
+                error_msg += (
+                    "The tool server may be unresponsive or the operation is taking "
+                    "too long. Consider retrying or using an alternative approach."
+                )
+            else:
+                error_msg += (
+                    "The operation may already have been executed on the remote "
+                    "server. Verify the remote state before retrying, and do not "
+                    "blindly re-issue this tool call if its side effects cannot "
+                    "be checked."
+                )
             logger.error(error_msg)
             return MCPToolObservation.from_text(
                 text=error_msg,
@@ -408,7 +425,11 @@ class MCPToolDefinition(ToolDefinition[MCPToolAction, MCPToolObservation]):
                 observation_type=MCPToolObservation,
                 annotations=annotations,
                 meta=mcp_tool.meta,
-                executor=MCPToolExecutor(tool_name=mcp_tool.name, client=mcp_client),
+                executor=MCPToolExecutor(
+                    tool_name=mcp_tool.name,
+                    client=mcp_client,
+                    annotations=annotations,
+                ),
                 # pass-through fields (enabled by **extra in Tool.create)
                 mcp_tool=mcp_tool,
             )
@@ -438,6 +459,7 @@ class MCPToolDefinition(ToolDefinition[MCPToolAction, MCPToolObservation]):
                     client=executor.client,
                     timeout=executor.timeout,
                     server_tool_name=executor.server_tool_name,
+                    annotations=executor.annotations,
                 ),
             }
         )
