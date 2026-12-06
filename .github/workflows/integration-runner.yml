@@ -6,8 +6,7 @@ run-name: >-
 on:
     # Plain pull_request: GitHub blocks pull_request_target in public
     # repositories by default since 2026-12-02. A labeled PR from a branch of
-    # this repository (release PRs included) gets the repository's secrets here;
-    # fork PRs get none, so every labeled job below runs only for same-repo PRs.
+    # this repository (release PRs included) gets the repository's secrets here.
     # Fork PRs move to an automation (enyst/automations#17).
     pull_request:
         types:
