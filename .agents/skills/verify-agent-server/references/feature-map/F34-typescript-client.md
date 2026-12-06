@@ -406,14 +406,13 @@ Preconditions:
   the five bytes on disk are exactly the ones sent and `FileClient` reads them
   back unchanged; both upload responses report the byte count added by
   #5856, and the server's own download serves the `FileClient` upload.
-- **Binary download through RemoteWorkspace (`F34.workspace-binary-download`), known bug.**
-  `RemoteWorkspace.fileDownload` lets the transport parse the
-  `application/octet-stream` body as text, so `downloadAsBlob` and
-  `fileDownload` return UTF-8-decoded bytes (`clients/typescript/src/workspace/remote-workspace.ts:183`,
-  no `responseType`); `FileClient.downloadFile` asks for an `arrayBuffer`
-  and is right. The bullet writes its own five bytes, and the program first
-  reads them back exactly through `FileClient` (positive control), then
-  records what `downloadAsBlob` and `fileDownload` returned.
+- **Binary download through RemoteWorkspace (`F34.workspace-binary-download`).**
+  `RemoteWorkspace.fileDownload` asks the transport for a `Blob`, so
+  `downloadAsBlob` and `fileDownload` return the raw
+  `application/octet-stream` bytes, as `FileClient.downloadFile` does with its
+  `arrayBuffer`. The bullet writes its own five bytes (not valid UTF-8), and
+  the program first reads them back exactly through `FileClient` (positive
+  control), then records what `downloadAsBlob` and `fileDownload` returned.
   ```sh
   printf '\377\000\200\376A' > "$F34/files/qa-f34-bin.dat"
   test "$(od -An -tx1 "$F34/files/qa-f34-bin.dat" | tr -d ' \n')" = ff0080fe41
@@ -430,11 +429,10 @@ Preconditions:
   JS
   control-agent-server exec --timeout 60 --expect-output QA_F34_BINARY_READ --save F34.workspace-binary-download/program -- node "$F34/binary.mjs"
   cat "$F34/binary.json"
-  control-agent-server assert --json "$F34/binary.json" --check blob eq '[255, 0, 128, 254, 65]' --check file_size eq 5  # bug: value.file_size eq 11 && value.blob eq '[239, 191, 189, 0, 239, 191, 189, 239, 191, 189, 65]'
+  control-agent-server assert --json "$F34/binary.json" --check blob eq '[255, 0, 128, 254, 65]' --check file_size eq 5
   ```
-  Expected: the same five bytes and `file_size` 5. Today the blob holds 11
-  bytes (`[239,191,189,0,239,191,189,239,191,189,65]`: each invalid byte
-  became U+FFFD) and `file_size` is 11, while the file on disk has 5.
+  Expected: the same five bytes and `file_size` 5, the size on disk; no
+  invalid byte is replaced by U+FFFD.
 - **Conversation-scoped workspace (`F34.workspace-scoped`).** A workspace
   bound to `SCID`, the conversation from `Preconditions:` that never runs.
   ```sh
@@ -1622,11 +1620,13 @@ Preconditions:
   jq -e '.paths["/api/conversations"].post and .paths["/api/bash/execute_bash_command"].post' "$A/openapi.json" > /dev/null
   for f in package.json src .prettierrc; do ln -sfn "$PWD/clients/typescript/$f" "$A/$f"; done
   rm -f "$A/endpoint-audit.config.json"
-  jq '.allowClientOnly |= map(select(.endpoints | index("GET /alive")))' clients/typescript/endpoint-audit.config.json > "$A/endpoint-audit.config.json"
+  jq '.allowClientOnly |= map(select((.endpoints | index("GET /alive")) or (.endpoints | index("GET /api/projects"))))' \
+    clients/typescript/endpoint-audit.config.json > "$A/endpoint-audit.config.json"
   control-agent-server exec --cwd "$A" --env AGENT_SERVER_OPENAPI_PATH="$A/openapi.json" --timeout 120 \
     --expect-output 'endpoint audit passed' --save F34.endpoint-audit/audit -- node "$PWD/clients/typescript/scripts/endpoint-audit.mjs"
   jq -e '.clientOnly == [] and .client > 100' "$A/.audit/endpoint-audit.json"
-  jq -e '[.allowedClientOnly[].endpoint] == ["GET /", "GET /alive", "GET /health", "GET /ready", "GET /server_info"]' "$A/.audit/endpoint-audit.json"
+  jq -e '[.allowedClientOnly[].endpoint | select(test(" /api/projects($|/)") | not)] == ["GET /", "GET /alive", "GET /health", "GET /ready", "GET /server_info"]' "$A/.audit/endpoint-audit.json"
+  jq -e '.allowedClientOnly | map(.endpoint) | index("GET /api/projects") != null and index("POST /api/projects") != null' "$A/.audit/endpoint-audit.json"
   jq -r '.serverOnly[]' "$A/.audit/endpoint-audit.json" > "$A/server-only.txt"
   if grep -E '^(GET|POST) /api/(init|file/archive|git/commits|conversations/\{\}/(events|load_plugin))' "$A/server-only.txt"; then false; fi
   jq -e '[.explicitlyCoveredServerOperations[].endpoint] | index("GET /api/conversations/{}/events") != null' "$A/.audit/endpoint-audit.json"
@@ -1639,11 +1639,14 @@ Preconditions:
   `.github/scripts/export_agent_server_openapi.py` writes the same public
   contract CI uses for unreleased versions. The audit runs with a copy of
   `endpoint-audit.config.json` whose `allowClientOnly` keeps only the five
-  operational routes the public contract omits (F01 proves them), so its
-  client-ahead exceptions (meta-profiles, profile validation) are checked
-  too; the report-only gate never fails on client-only calls, which is why
-  the recipe asserts `clientOnly == []` on the JSON itself. It reports no
-  client-only call (every handwritten call exists on this checkout);
+  operational routes the public contract omits (F01 proves them) and the
+  `ProjectsClient` routes, which the server leaves out of its OpenAPI
+  document on purpose (`include_in_schema=False` while Projects is
+  experimental; F36 drives them), so its other client-ahead exceptions
+  (meta-profiles, profile validation) are checked too; the report-only
+  gate never fails on client-only calls, which is why the recipe asserts
+  `clientOnly == []` on the JSON itself. It reports no client-only call
+  (every handwritten call exists on this checkout);
   `server-only.txt` lists the operations without a literal client
   call (42 on this checkout: the conversation-scoped bash, file, git and VS
   Code aliases the client reaches by rewriting paths at runtime, the canvas
@@ -1749,9 +1752,9 @@ Preconditions:
 - `executeCommand` returns the server's joined output: output beyond 1 MiB
   is stored as several chunks server-side (`bash.searchEvents` lists them),
   and `execute_bash_command` concatenates them (`F13.execute-large-output`).
-- `RemoteWorkspace.fileDownload`, `downloadAsBlob` and `downloadAsText`
-  decode the body as text (`F34.workspace-binary-download`); use
-  `FileClient.downloadFile` for bytes.
+- `RemoteWorkspace.fileDownload` returns `content` as a `Blob` of the raw
+  bytes (`F34.workspace-binary-download`); `downloadAsText` decodes it as
+  UTF-8.
 - `GitChange['status']` (main entry, also exported as `GitChangeStatus`) is
   the server's `UPDATED|ADDED|DELETED|MOVED`, not lowercase words
   (`F34.workspace-git-types`).

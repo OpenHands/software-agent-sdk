@@ -278,9 +278,17 @@ describe('Agent Server generated contract aliases', () => {
     // the pinned contract from unreleased source or relax checks for other keys.
     assertType<Equal<keyof AgentProfileSummary, keyof GeneratedAgentProfileSummary>>(true);
     assertType<
-      Equal<keyof OpenHandsAgentProfile, keyof GeneratedOpenHandsAgentProfile | 'sandbox'>
+      Equal<
+        keyof OpenHandsAgentProfile,
+        keyof GeneratedOpenHandsAgentProfile | 'sandbox' | 'sandbox_grouping_strategy'
+      >
     >(true);
-    assertType<Equal<keyof ACPAgentProfile, keyof GeneratedACPAgentProfile | 'sandbox'>>(true);
+    assertType<
+      Equal<
+        keyof ACPAgentProfile,
+        keyof GeneratedACPAgentProfile | 'sandbox' | 'sandbox_grouping_strategy'
+      >
+    >(true);
     assertType<Equal<keyof AgentProfileDiagnostics, keyof GeneratedAgentProfileDiagnostics>>(true);
   });
 
@@ -290,6 +298,17 @@ describe('Agent Server generated contract aliases', () => {
     assertType<Equal<Pick<OpenHandsAgentProfile, 'sandbox'>, ExpectedSandbox>>(true);
     assertType<Equal<Pick<ACPAgentProfile, 'sandbox'>, ExpectedSandbox>>(true);
     assertType<Equal<Pick<AgentProfileSaveInput, 'sandbox'>, ExpectedSandbox>>(true);
+  });
+
+  it('keeps the sandbox grouping strategy typed, optional and nullable on profiles and save inputs', () => {
+    type ExpectedStrategy = { sandbox_grouping_strategy?: string | null };
+    assertType<Equal<Pick<OpenHandsAgentProfile, 'sandbox_grouping_strategy'>, ExpectedStrategy>>(
+      true
+    );
+    assertType<Equal<Pick<ACPAgentProfile, 'sandbox_grouping_strategy'>, ExpectedStrategy>>(true);
+    assertType<Equal<Pick<AgentProfileSaveInput, 'sandbox_grouping_strategy'>, ExpectedStrategy>>(
+      true
+    );
   });
 
   it('preserves optional nullable ACP effort in profiles and save inputs', () => {

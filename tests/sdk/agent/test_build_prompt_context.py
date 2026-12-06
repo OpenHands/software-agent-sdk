@@ -70,7 +70,7 @@ def test_saved_browser_prompt_flag_loads_but_no_longer_controls_templates(
 
 
 def test_model_family_from_spec() -> None:
-    agent = Agent(llm=_make_llm(model="claude-sonnet-4-5"), tools=[])
+    agent = Agent(llm=_make_llm(model="claude-sonnet-5-5"), tools=[])
     assert agent._build_prompt_context().model_family == "anthropic_claude"
 
 
@@ -125,7 +125,7 @@ def test_no_agent_context_yields_empty_dynamic_fields() -> None:
 def test_explicit_model_family_kwarg_wins_over_spec() -> None:
     """A caller-supplied model_family is not overwritten by the auto-detected one."""
     agent = Agent(
-        llm=_make_llm(model="claude-sonnet-4-5"),
+        llm=_make_llm(model="claude-sonnet-5-5"),
         tools=[],
         system_prompt_kwargs={"model_family": "custom"},
     )

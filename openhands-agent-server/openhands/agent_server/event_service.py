@@ -3,14 +3,14 @@ import contextvars
 import threading
 import time
 import traceback
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import partial
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 from uuid import UUID, uuid4
 
 from pydantic import ValidationError
@@ -92,7 +92,11 @@ from openhands.sdk.event import (
     ReactionEvent,
     StreamingDeltaEvent,
 )
-from openhands.sdk.event.ask_user import AskUserAnswerEvent, find_pending_ask_back
+from openhands.sdk.event.ask_user import (
+    AskUserAnswerEvent,
+    PendingAsk,
+    find_pending_ask_back,
+)
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.event.conversation_state import (
     FULL_STATE_KEY,
@@ -125,6 +129,8 @@ MCP_STARTUP_BUDGET_SECONDS = 1.0
 
 
 logger = get_logger(__name__)
+
+_T = TypeVar("_T")
 _GIT_INIT_LOCK = threading.Lock()
 
 
@@ -222,6 +228,20 @@ class RunSlot:
 
     def __exit__(self, *_exc) -> None:
         self.release()
+
+
+async def _pulse_execution_activity(stop: asyncio.Event) -> None:
+    """Refresh the runtime idle timer every ``ACTIVITY_SIGNAL_INTERVAL`` while a
+    run is in flight, same throttle as the ACP/stream activity signals below.
+
+    Caller must set ``stop`` once the real work is done, not merely once an
+    ``await`` on it returns (a shielded thread-pool worker can outlive that).
+    """
+    while not stop.is_set():
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=ACTIVITY_SIGNAL_INTERVAL)
+        except TimeoutError:
+            update_last_execution_time()
 
 
 def _log_emit_failure(event_kind: str, future: "asyncio.Future[None]") -> None:
@@ -329,6 +349,9 @@ class EventService:
     _last_active_monotonic: float = field(default_factory=time.monotonic, init=False)
     # Monotonic clock of the last throttled streaming heartbeat.
     _last_stream_activity_signal: float = field(default=float("-inf"), init=False)
+    # Keeps the in-flight run's idle-timer heartbeat task (_pulse_execution_
+    # activity) referenced so asyncio cannot garbage-collect it mid-run.
+    _run_heartbeat_task: asyncio.Task | None = field(default=None, init=False)
     # Subscribers attached at startup; later ones (e.g. websockets) are external.
     _internal_subscriber_ids: set[UUID] = field(default_factory=set, init=False)
 
@@ -738,6 +761,32 @@ class EventService:
 
         return EventPage(items=items, next_page_id=next_page_id)
 
+    def _scan_sync(
+        self, take: Callable[[Iterator[Event]], _T], newest_first: bool
+    ) -> _T:
+        events = self._events_for_read()
+        total = len(events)
+        indices = range(total - 1, -1, -1) if newest_first else range(total)
+        return take(
+            event
+            for i in indices
+            if (event := self._get_searchable_event(events, i)) is not None
+        )
+
+    async def scan_events(
+        self,
+        take: Callable[[Iterator[Event]], _T],
+        *,
+        newest_first: bool = True,
+    ) -> _T:
+        """``take`` applied to the event log, read lazily in log order.
+
+        Unlike :meth:`search_events`, whose page keeps reading until it has
+        ``limit + 1`` matches, the read ends when ``take`` stops iterating, so
+        a caller that wants the latest match reads only back to it.
+        """
+        return await asyncio.to_thread(self._scan_sync, take, newest_first)
+
     async def search_events(
         self,
         page_id: str | None = None,
@@ -950,17 +999,21 @@ class EventService:
         *,
         run_slot: RunSlot | None = None,
         sender: str | None = None,
+        keep_goal_loop: bool = False,
     ):
         """Append a message and, with ``run``, start a run to handle it.
 
         ``sender`` is recorded on the saved event; see
         :data:`openhands.sdk.conversation.types.CONVERSATION_SENDER_PREFIX`.
+
+        ``keep_goal_loop`` leaves an active ``/goal`` loop running, for
+        messages the server delivers rather than the user writes.
         """
         if not self._conversation:
             raise ServiceInactive()
         # A normal user message supersedes any active /goal loop in this
         # conversation. The goal loop's own messages pass _from_goal_loop=True.
-        if not _from_goal_loop:
+        if not (_from_goal_loop or keep_goal_loop):
             await self.stop_goal_loop()
         explicit_interrupt_generation = self._explicit_interrupt_generation
         if _from_goal_loop and sender is None:
@@ -1037,6 +1090,23 @@ class EventService:
                         self._rerun_requested = True
                 except ValueError:
                     pass
+
+    async def run_saved_message_when_free(self) -> None:
+        """Run for a message already saved, waiting for a free run slot.
+
+        For server deliveries that :meth:`send_message` saved but could not run
+        because every slot was taken (``ConversationRunLimitExceeded``): the
+        sender was told nothing and nobody would retry, so this waits for
+        capacity instead. A run that started meanwhile takes the message or is
+        re-armed for it.
+        """
+        if not self._conversation:
+            raise ServiceInactive()
+        with await RunSlot.acquire(self._run_semaphore, wait=True) as run_slot:
+            try:
+                await self.run(run_slot=run_slot)
+            except ConversationAlreadyRunning:
+                self._rerun_requested = True
 
     def _mark_running_acp_prompt_superseded_sync(self) -> tuple[bool, bool]:
         """Mark the currently running ACP prompt superseded if needed.
@@ -1703,6 +1773,7 @@ class EventService:
             slot = owner.share()
 
             worker: asyncio.Future | None = None
+            heartbeat_stop: asyncio.Event | None = None
 
             def settle(done: asyncio.Future | None = None) -> None:
                 # Cancellation of the asyncio waiter does not stop a sync thread.
@@ -1719,7 +1790,7 @@ class EventService:
             run_generation = self._explicit_interrupt_generation
 
             async def _run_and_publish():
-                nonlocal worker
+                nonlocal worker, heartbeat_stop
                 try:
                     # Prefer the native async path when available so the event
                     # loop is free during LLM I/O.  Fall back to thread-pool
@@ -1745,13 +1816,42 @@ class EventService:
                     )
                     if self._explicit_interrupt_generation != run_generation:
                         return
+
+                    # A Task/Delegate dispatch blocks on a child conversation
+                    # without emitting a durable event or touching this
+                    # process's HTTP endpoints, so idle_time would otherwise
+                    # climb for the whole wait (#5384). Pulse it instead for
+                    # the life of the run.
+                    heartbeat_stop = asyncio.Event()
+                    self._run_heartbeat_task = asyncio.create_task(
+                        _pulse_execution_activity(heartbeat_stop)
+                    )
                     if has_native_arun:
-                        await conversation.arun()
+                        try:
+                            await conversation.arun()
+                        finally:
+                            # CAVEAT: on interrupt(), the CancelledError that
+                            # stops arun() stops the heartbeat here too, but
+                            # Task/Delegate have no real interrupt() (default
+                            # is a no-op), so their dispatch thread can keep
+                            # running after this. Fixing that needs a real
+                            # Task/Delegate interrupt() -- out of scope here.
+                            # On normal completion this is exact: every
+                            # dispatched tool call has already finished.
+                            heartbeat_stop.set()
                     else:
                         worker = loop.run_in_executor(
                             self._run_executor, conversation.run
                         )
                         worker.add_done_callback(settle)
+                        # Tied to the worker future itself (not the shielded
+                        # await below) so a cancellation of this coroutine
+                        # can't stop the heartbeat while the worker is still
+                        # running, mirroring settle() above. Bound to a local
+                        # so the closure can't observe heartbeat_stop being
+                        # reset to None elsewhere.
+                        stop = heartbeat_stop
+                        worker.add_done_callback(lambda _f: stop.set())
                         await asyncio.shield(worker)
                 except Exception as exc:
                     # Log the traceback as plain text, not via exc_info: the
@@ -1776,6 +1876,12 @@ class EventService:
                         await self.run_state_op(self._publish_error_event_sync, exc)
                     await self.run_state_op(self._mark_error_status_sync)
                 finally:
+                    # Backstop for exit paths that skip both branches above
+                    # (e.g. an exception before dispatch). Only force it when
+                    # no thread-pool worker is still actually running -- the
+                    # branches' own stop-setting already covers the rest.
+                    if heartbeat_stop is not None and (worker is None or worker.done()):
+                        heartbeat_stop.set()
                     settle()
                     # Wait for all pending events to be published via
                     # AsyncCallbackWrapper before publishing the final state update.
@@ -1969,7 +2075,6 @@ class EventService:
         conversation = self._conversation
         if conversation is None:
             return
-        loop = asyncio.get_running_loop()
 
         def _snapshot_and_judge() -> GoalStep:
             # Snapshot events under the conversation lock, then judge (an LLM
@@ -2006,7 +2111,7 @@ class EventService:
                 with conversation._state:
                     conversation._on_event(event)
 
-            await loop.run_in_executor(None, _persist)
+            await self.run_state_op(_persist)
 
         try:
             await _emit_status(active=True, status="running")
@@ -2038,7 +2143,7 @@ class EventService:
                     # that breaks the agent out of any genuine loop). Only
                     # PAUSED/ERROR (real stop signals) terminate the goal.
                     logger.info("Goal loop continuing past stuck run")
-                step = await loop.run_in_executor(None, _snapshot_and_judge)
+                step = await self.run_state_op(_snapshot_and_judge)
                 if isinstance(step, GoalAsked):
                     # The agent asked the user (ask_user). A followup would
                     # land over the question, so stop here, resumable; the
@@ -2230,8 +2335,15 @@ class EventService:
         ask_id: str,
         option_index: int | None = None,
         text: str | None = None,
+        *,
+        sender: str | None = None,
     ) -> AskUserAnswerEvent:
         """Record the user's answer to a pending ``ask_user`` question and run.
+
+        ``sender`` is recorded on the message that carries the answer: a
+        project's coordinator, when the user answered there, on its card
+        (see :func:`~openhands.agent_server.project_wake.pass_on_answer`).
+        The answer is the user's either way.
 
         Raises:
             ValueError: The question is not pending, or the answer is invalid.
@@ -2241,8 +2353,33 @@ class EventService:
         answer, message = await self.run_state_op(
             self._conversation.answer_ask, ask_id, option_index, text
         )
-        await self.send_message(message, run=True)
+        await self.send_message(
+            message,
+            run=True,
+            sender=sender,
+            keep_goal_loop=sender is not None,
+        )
         return answer
+
+    def pending_ask(self, before: str | None = None) -> PendingAsk | None:
+        """The agent's unanswered ``ask_user`` question, from the event log.
+
+        With ``before``, the question that was pending just before that event
+        (the user's message or answer that closed it). Reads the log back
+        from the end only as far as the question or the user's latest message,
+        without the state lock, as :meth:`_get_agent_final_response_sync` does.
+        """
+        if not self._conversation:
+            raise ServiceInactive()
+        state = self._conversation._state
+        if before is None:
+            return find_pending_ask_back(state.walk_back())
+        walk = state.walk_back(until=before)
+        if not any(event.id == before for event in walk):
+            return None  # not on the active branch
+        events = state.events.walk_back(before)
+        next(events)  # ``before`` itself
+        return find_pending_ask_back(events)
 
     async def reject_pending_actions(self, reason: str):
         """Reject all pending actions and publish updated state."""
@@ -2320,17 +2457,31 @@ class EventService:
         """Update secrets in the conversation."""
         if not self._conversation:
             raise ServiceInactive()
-        profile = self.stored.launched_agent_profile
-        if profile is not None:
-            secrets = {
-                name: value
-                for name, value in secrets.items()
-                if profile.allows_secret(name)
-            }
         if CODEX_AUTH_SECRET_NAME in self.credential_bindings:
             secrets = dict(secrets)
             secrets.pop(CODEX_AUTH_SECRET_NAME, None)
+
+        stored = self.stored
+        profile = stored.launched_agent_profile
+        if profile is not None and profile.secret_refs is not None and secrets:
+            next_secret_refs = list(profile.secret_refs)
+            known_secret_refs = set(next_secret_refs)
+            for name in secrets:
+                if name not in known_secret_refs:
+                    next_secret_refs.append(name)
+                    known_secret_refs.add(name)
+            if next_secret_refs != profile.secret_refs:
+                stored = stored.model_copy(
+                    update={
+                        "launched_agent_profile": profile.model_copy(
+                            update={"secret_refs": next_secret_refs}
+                        )
+                    }
+                )
+
         await self.run_state_op(self._conversation.update_secrets, secrets)
+        if stored is not self.stored:
+            await self.save_meta(stored)
 
     async def set_confirmation_policy(self, policy: ConfirmationPolicyBase):
         """Set the confirmation policy for the conversation."""
@@ -2638,6 +2789,13 @@ class EventService:
         """Seconds since the last recorded activity."""
         return time.monotonic() - self._last_active_monotonic
 
+    async def subscribe_internal(self, subscriber: Subscriber[Event]) -> UUID:
+        """:meth:`subscribe_to_events` for the server's own subscriber, which
+        does not keep the conversation from idle eviction."""
+        subscriber_id = await self.subscribe_to_events(subscriber)
+        self._internal_subscriber_ids.add(subscriber_id)
+        return subscriber_id
+
     def mark_subscription_baseline(self) -> None:
         """Snapshot the current (internal) subscribers; later ones are external."""
         self._internal_subscriber_ids = self._pub_sub.subscriber_ids()
@@ -2647,7 +2805,10 @@ class EventService:
         return bool(self._pub_sub.subscriber_ids() - self._internal_subscriber_ids)
 
     def is_idle_evictable(self) -> bool:
-        """Safe to evict only with no in-flight work and no external subscriber."""
+        """Safe to evict only with no in-flight work and no external subscriber.
+
+        In-flight work includes running conversation-scoped bash commands.
+        """
         run_active = self._run_task is not None and not self._run_task.done()
         goal_active = (
             self._goal_loop_task is not None and not self._goal_loop_task.done()
@@ -2659,6 +2820,12 @@ class EventService:
             or self._rerun_requested
             or self._acp_internal_rerun_requested
             or self.has_external_subscribers()
+            # Eviction closes the scoped bash service, which kills running
+            # commands before their final output is written.
+            or (
+                self.bash_event_service is not None
+                and self.bash_event_service.has_running_commands()
+            )
         ):
             return False
         return True

@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from datetime import datetime
 from typing import Annotated, Any, TypedDict
+from uuid import uuid4
 
 from pydantic import (
     BaseModel,
@@ -23,6 +25,7 @@ from pydantic import (
     model_validator,
 )
 
+from openhands.sdk.marketplace import MarketplaceRegistration
 from openhands.sdk.settings import (
     AgentSettingsConfig,
     ConversationSettings,
@@ -32,6 +35,7 @@ from openhands.sdk.settings import (
     validate_agent_settings,
 )
 from openhands.sdk.utils.cipher import Cipher
+from openhands.sdk.utils.datetime import OpenHandsUUID, utc_now
 from openhands.sdk.utils.pydantic_secrets import SecretField, cipher_context
 
 
@@ -148,6 +152,27 @@ def _deep_merge(
 PERSISTED_SETTINGS_SCHEMA_VERSION = 7
 
 
+class MarketplaceSourceSettings(MarketplaceRegistration):
+    """A marketplace the user added, as stored in their settings.
+
+    ``trusted`` gates entries that run code (plugins, Apps, stdio MCP servers,
+    automation templates): they can be browsed from an untrusted source but
+    not installed through the marketplace or loaded at conversation start.
+    ``token_secret`` names the secret holding an access token for a private
+    repository; the token value itself is never stored here. ``auto_load``
+    applies at conversation start only to a trusted source without a token.
+    """
+
+    trusted: bool = Field(
+        default=False,
+        description="Whether entries that run code may be installed or loaded",
+    )
+    token_secret: str | None = Field(
+        default=None,
+        description="Name of the secret holding the repository access token",
+    )
+
+
 class PersistedSettings(BaseModel):
     """Persisted settings for agent server.
 
@@ -213,6 +238,14 @@ class PersistedSettings(BaseModel):
             "Opaque dict the agent-server persists on behalf of the frontend. "
             "Updated through misc_settings_diff (deep-merged); contents are "
             "never read or validated by the agent-server."
+        ),
+    )
+    marketplaces: list[MarketplaceSourceSettings] = Field(
+        default_factory=list,
+        description=(
+            "Marketplaces the user added, on top of the instance defaults. "
+            "Changed through /api/marketplaces; additive with a default, so "
+            "older settings files load with an empty list."
         ),
     )
 
@@ -421,6 +454,8 @@ class PersistedSettings(BaseModel):
         ``experimental_features`` was added within v7 without a bump: it is
         additive and defaults to empty. An older server ignores it and drops
         it on its next save, so after a downgrade every feature is off again.
+        ``marketplaces`` was added the same way: an older server drops the
+        user's added marketplaces on its next save.
         """
         if not isinstance(data, dict):
             return cls.model_validate(data, context=context)
@@ -662,6 +697,59 @@ class PersistedWorkspaces(BaseModel):
             )
         payload["schema_version"] = WORKSPACES_SCHEMA_VERSION
         return cls.model_validate(payload)
+
+
+# ── Projects ─────────────────────────────────────────────────────────────
+
+PROJECTS_SCHEMA_VERSION = 1
+
+
+class ProjectItem(BaseModel):
+    """A project: a named group of conversations led by a coordinator.
+
+    Membership is not stored here. A conversation belongs to a project when
+    its ``project`` tag holds the project's id. The coordinator's workers
+    get that tag when the coordinator starts them.
+    """
+
+    id: OpenHandsUUID = Field(default_factory=uuid4)
+    name: str = Field(..., min_length=1, max_length=256)
+    description: str = Field(default="", max_length=4096)
+    coordinator_conversation_id: OpenHandsUUID | None = Field(
+        default=None,
+        description=(
+            "The conversation the user mainly talks to about this project. "
+            "It is also a member of the project."
+        ),
+    )
+    worker_agent_profile_id: OpenHandsUUID | None = Field(
+        default=None,
+        description=(
+            "Agent profile for the conversations project members start. "
+            "Unset, they start from the user's active agent profile."
+        ),
+    )
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+
+class PersistedProjects(BaseModel):
+    schema_version: int = Field(default=PROJECTS_SCHEMA_VERSION)
+    projects: list[ProjectItem] = Field(default_factory=list)
+
+    @classmethod
+    def from_persisted(cls, data: Any) -> PersistedProjects:
+        if not isinstance(data, dict):
+            return cls.model_validate(data)
+        version = data.get("schema_version", PROJECTS_SCHEMA_VERSION)
+        if not isinstance(version, int):
+            raise ValueError("PersistedProjects schema_version must be an integer")
+        if version > PROJECTS_SCHEMA_VERSION:
+            raise ValueError(
+                f"PersistedProjects schema_version {version} is newer than "
+                f"supported {PROJECTS_SCHEMA_VERSION}"
+            )
+        return cls.model_validate({**data, "schema_version": PROJECTS_SCHEMA_VERSION})
 
 
 # ── Helper Functions ─────────────────────────────────────────────────────
