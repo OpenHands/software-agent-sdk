@@ -4,6 +4,7 @@ import socket
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from functools import partial
@@ -412,8 +413,16 @@ def _adopt_saved_meta(mock_service: AsyncMock) -> None:
     """Make a mocked ``EventService.save_meta(stored)`` adopt ``stored`` the way
     the real one does once the write succeeds."""
 
-    async def _save_meta(stored: StoredConversation | None = None) -> None:
-        if stored is not None:
+    async def _save_meta(
+        stored: (
+            StoredConversation
+            | Callable[[StoredConversation], StoredConversation]
+            | None
+        ) = None,
+    ) -> None:
+        if callable(stored):
+            mock_service.stored = stored(mock_service.stored)
+        elif stored is not None:
             mock_service.stored = stored
 
     mock_service.save_meta.side_effect = _save_meta

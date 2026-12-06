@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Callable
 from typing import Any
 
 
@@ -82,9 +83,17 @@ def _probe_auto_title_spans() -> dict[str, Any]:
     service.stored = stored
     service._conversation = conversation
 
-    async def save_meta(new_stored: StoredConversation | None = None) -> None:
+    async def save_meta(
+        new_stored: (
+            StoredConversation
+            | Callable[[StoredConversation], StoredConversation]
+            | None
+        ) = None,
+    ) -> None:
         # Like EventService.save_meta: adopt the metadata once it is written.
-        if new_stored is not None:
+        if callable(new_stored):
+            service.stored = new_stored(service.stored)
+        elif new_stored is not None:
             service.stored = new_stored
 
     service.save_meta.side_effect = save_meta
