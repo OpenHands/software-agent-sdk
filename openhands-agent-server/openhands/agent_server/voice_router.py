@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 from uuid import UUID
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
+from fastapi import APIRouter, Depends, Path, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from openhands.agent_server.codex_voice import (
@@ -21,6 +21,7 @@ from openhands.agent_server.codex_voice import (
 )
 from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.dependencies import get_conversation_service
+from openhands.agent_server.errors import error_responses
 from openhands.agent_server.event_service import ConversationRunLimitExceeded
 from openhands.agent_server.models import ConversationInfo, Success
 from openhands.agent_server.server_context import server_context_of
@@ -28,6 +29,7 @@ from openhands.sdk.conversation.state import (
     ConversationExecutionStatus,
     ConversationState,
 )
+from openhands.sdk.errors import Conflict, NotFound, RateLimited, UpstreamFailed
 from openhands.sdk.event import ActionEvent, CondensationSummaryEvent, MessageEvent
 from openhands.sdk.llm import Message, TextContent
 from openhands.sdk.tool.builtins.finish import FinishAction
@@ -116,13 +118,13 @@ async def _insider(
 ) -> ConversationInfo:
     info = await service.get_conversation(conversation_id)
     if info is None:
-        raise HTTPException(404, "Conversation not found")
+        raise NotFound("Conversation not found")
     if (
         info.tags.get("smolpaws") != "insider"
         or info.tags.get("insiderrole") not in (None, "controller")
         or info.parent_conversation_id is not None
     ):
-        raise HTTPException(409, "Voice requires an Insider Cat controller")
+        raise Conflict("Voice requires an Insider Cat controller")
     return info
 
 
@@ -161,7 +163,7 @@ async def voice_availability(
     info = await _insider(conversation_id, service)
     event_service = await service.get_event_service(conversation_id)
     if event_service is None:
-        raise HTTPException(404, "Conversation not found")
+        raise NotFound("Conversation not found")
     try:
         execution_status = await event_service.wait_for_run_completion(timeout=0)
         run_active = False
@@ -191,10 +193,12 @@ async def voice_availability(
 
 @voice_router.post(
     "/messages",
-    responses={
-        409: {"description": "Not idle (running or needs approval); not saved"},
-        429: {"description": "Server run capacity is full; not saved"},
-    },
+    responses=error_responses(
+        {
+            Conflict: "Not idle (running or needs approval); not saved",
+            RateLimited: "Server run capacity is full; not saved",
+        }
+    ),
 )
 async def send_voice_message(
     conversation_id: UUID,
@@ -214,16 +218,16 @@ async def send_voice_message(
     await _insider(conversation_id, service)
     event_service = await service.get_event_service(conversation_id)
     if event_service is None:
-        raise HTTPException(404, "Conversation not found")
+        raise NotFound("Conversation not found")
     message = Message(role="user", content=[TextContent(text=body.text)])
     try:
         await event_service.send_message_if_idle(message)
     except ValueError as exc:
         if str(exc) == "inactive_service":
-            raise HTTPException(404, "Conversation not found") from exc
-        raise HTTPException(409, str(exc)) from exc
+            raise NotFound("Conversation not found") from exc
+        raise Conflict(str(exc)) from exc
     except ConversationRunLimitExceeded as exc:
-        raise HTTPException(429, "Server run capacity is full; not saved") from exc
+        raise RateLimited("Server run capacity is full; not saved") from exc
     return Success()
 
 
@@ -238,7 +242,7 @@ async def create_realtime_call(
     info = await _insider(conversation_id, service)
     event_service = await service.get_event_service(conversation_id)
     if event_service is None:
-        raise HTTPException(404, "Conversation not found")
+        raise NotFound("Conversation not found")
     state = await event_service.get_state()
     context = await event_service.run_state_op(_saved_context, state)
     if server_context_of(request.app).config.voice_provider == "codex":
@@ -250,7 +254,7 @@ async def create_realtime_call(
                 context,
             )
         except (RelayError, OSError, TimeoutError) as exc:
-            raise HTTPException(502, "Codex could not start the voice call") from exc
+            raise UpstreamFailed("Codex could not start the voice call") from exc
         response.headers["Cache-Control"] = "no-store"
         return RealtimeAnswer(
             sdp=sdp,
@@ -261,7 +265,7 @@ async def create_realtime_call(
         )
     key = await asyncio.to_thread(_openai_key, request)
     if not key:
-        raise HTTPException(409, "Set the server's OPENAI_API_KEY to connect voice")
+        raise Conflict("Set the server's OPENAI_API_KEY to connect voice")
     session = {
         "type": "realtime",
         "model": VOICE_MODEL,
@@ -320,9 +324,9 @@ async def create_realtime_call(
                 },
             )
     except httpx.RequestError as exc:
-        raise HTTPException(502, "OpenAI voice connection failed") from exc
+        raise UpstreamFailed("OpenAI voice connection failed") from exc
     if upstream.is_error or not upstream.text.startswith("v=0"):
-        raise HTTPException(502, "OpenAI could not start the voice call")
+        raise UpstreamFailed("OpenAI could not start the voice call")
     location = urlparse(upstream.headers.get("location", "")).path
     call_id = location.removeprefix("/v1/realtime/calls/")
     if not re.fullmatch(_CALL_ID_PATTERN, call_id) or location == call_id:
@@ -343,7 +347,7 @@ async def realtime_call_status(
 ) -> CodexVoiceStatus:
     relay = _codex(request).get(conversation_id, call_id)
     if relay is None:
-        raise HTTPException(404, "Voice call not found for this conversation")
+        raise NotFound("Voice call not found for this conversation")
     relay.last_poll = time.monotonic()
     response.headers["Cache-Control"] = "no-store"
     return relay.status.model_copy(deep=True)
@@ -363,12 +367,10 @@ async def end_realtime_call(
         return Success()
     calls = cast(dict[str, UUID], request.app.state.voice_calls)
     if calls.get(call_id) != conversation_id:
-        raise HTTPException(404, "Voice call not found for this conversation")
+        raise NotFound("Voice call not found for this conversation")
     key = await asyncio.to_thread(_openai_key, request)
     if not key:
-        raise HTTPException(
-            409, "Set the server's OPENAI_API_KEY to end this voice call"
-        )
+        raise Conflict("Set the server's OPENAI_API_KEY to end this voice call")
     try:
         async with httpx.AsyncClient(timeout=15) as client:
             upstream = await client.post(
@@ -376,8 +378,8 @@ async def end_realtime_call(
                 headers={"Authorization": f"Bearer {key}"},
             )
     except httpx.RequestError as exc:
-        raise HTTPException(502, "OpenAI voice disconnect failed") from exc
+        raise UpstreamFailed("OpenAI voice disconnect failed") from exc
     if not upstream.is_success and upstream.status_code not in (404, 410):
-        raise HTTPException(502, "OpenAI could not end the voice call")
+        raise UpstreamFailed("OpenAI could not end the voice call")
     calls.pop(call_id, None)
     return Success()
