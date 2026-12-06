@@ -77,8 +77,8 @@ class ReadFileExecutor(ToolExecutor[ReadFileAction, ReadFileObservation]):
 
             total_lines = len(lines)
 
-            # Apply offset and limit
-            if offset >= total_lines:
+            # Apply offset and limit (offset 0 on an empty file returns empty content)
+            if offset >= total_lines and not (total_lines == 0 and offset == 0):
                 return ReadFileObservation.from_text(
                     text=(
                         f"Error: Offset {offset} is beyond file length "
