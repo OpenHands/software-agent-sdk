@@ -25,13 +25,14 @@ from openhands.agent_server.experimental_features import (
     ASK_USER,
     feature_enabled_now,
 )
-from openhands.agent_server.launch import LaunchFailure
+from openhands.agent_server.launch import LaunchFailure, inheritable_state_config
 from openhands.agent_server.models import (
     ConversationInfo,
     StartChildConversationRequest,
     StartChildConversationResponse,
     StartConversationRequest,
     StoredConversation,
+    StoredConversationConfig,
     UpdateConversationRequest,
 )
 from openhands.agent_server.persistence import PersistedSettings, ServerStores
@@ -62,7 +63,6 @@ from openhands.agent_server.resolution_judge import make_resolution_judge
 from openhands.sdk import LLM, TextContent
 from openhands.sdk.agent.base import PROJECT_COORDINATOR_PROMPT, PROJECT_WORKER_PROMPT
 from openhands.sdk.conversation.message_request import SendMessageRequest
-from openhands.sdk.conversation.request import ConversationConfig
 from openhands.sdk.conversation.types import (
     BOARD_TAG_KEYS,
     PROJECT_TAG_KEY,
@@ -751,10 +751,17 @@ class ProjectService:
             coordinator.tags[PROJECT_TAG_KEY],
             (coordinator.title, coordinator_id),
         )
+        policy, analyzer, secrets = inheritable_state_config(
+            await coordinator_service.get_state()
+        )
         config = {
-            name: getattr(coordinator, name) for name in ConversationConfig.model_fields
+            name: getattr(coordinator, name)
+            for name in StoredConversationConfig.model_fields
         }
         config.update(
+            confirmation_policy=policy,
+            security_analyzer=analyzer,
+            secrets=secrets,
             conversation_id=worker_id,
             parent_conversation_id=coordinator_id,
             worktree=request.isolation == "worktree",

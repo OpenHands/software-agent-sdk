@@ -29,6 +29,7 @@ from openhands.sdk.agent import ACPAgent
 from openhands.sdk.agent.base import AgentBase
 from openhands.sdk.context.agent_context import AgentContext
 from openhands.sdk.conversation.request import StartConversationRequest
+from openhands.sdk.conversation.state import ConversationState
 from openhands.sdk.errors import (
     Busy,
     DomainError,
@@ -52,6 +53,8 @@ from openhands.sdk.llm.meta_profile_store import (
 from openhands.sdk.marketplace import MarketplaceRegistration
 from openhands.sdk.profiles.resolver import ProfileNotFound
 from openhands.sdk.secret import SecretSource
+from openhands.sdk.security.analyzer import SecurityAnalyzerBase
+from openhands.sdk.security.confirmation_policy import ConfirmationPolicyBase
 from openhands.sdk.settings.model import (
     ACPAgentSettings,
     validate_agent_settings,
@@ -62,12 +65,38 @@ from openhands.sdk.utils.pydantic_secrets import (
     SecretContext,
     cipher_context,
     client_context,
+    copy_keeping_secrets,
 )
 
 
 _SECRETS_ADAPTER: TypeAdapter[dict[str, SecretSource]] = TypeAdapter(
     dict[str, SecretSource]
 )
+
+
+def inheritable_state_config(
+    state: ConversationState,
+) -> tuple[
+    ConfirmationPolicyBase, SecurityAnalyzerBase | None, dict[str, SecretSource]
+]:
+    """Copy the base_state.json-owned config a child conversation inherits.
+
+    Reads without the state lock: a parent starts a child from inside its own
+    step, which holds that lock until the start returns, so waiting for it
+    here would never end. Each of the three is replaced on change, never
+    mutated in place, so a plain read sees a whole value.
+
+    The child gets its own analyzer and secret sources, with their
+    credentials, for the child's cipher to encrypt again.
+    """
+    analyzer = state.security_analyzer
+    if analyzer is not None:
+        analyzer = copy_keeping_secrets(analyzer)
+    secrets = {
+        name: copy_keeping_secrets(source)
+        for name, source in dict(state.secret_registry.secret_sources).items()
+    }
+    return state.confirmation_policy, analyzer, secrets
 
 
 def server_launch_stores(
@@ -191,6 +220,25 @@ def request_secrets(
             request.secrets, mode="json", context=client_context("plaintext")
         ),
         context=context,
+    )
+
+
+def request_security_analyzer(
+    request: StartConversationRequest, cipher: Cipher | None
+) -> SecurityAnalyzerBase | None:
+    """A copy of the request's security analyzer for one conversation, its
+    nested credentials decrypted when the client encrypted them (e.g. a
+    guardrail LLM ``api_key``).
+
+    Always a copy: an analyzer can keep per-conversation history, and one
+    request object can start more than one conversation.
+    """
+    analyzer = request.security_analyzer
+    if analyzer is None:
+        return None
+    return type(analyzer).model_validate(
+        analyzer.model_dump(context=client_context("plaintext")),
+        context=_decryption_context(request, cipher),
     )
 
 
