@@ -136,6 +136,7 @@ from openhands.sdk.utils.cipher import Cipher
 from openhands.sdk.utils.pydantic_secrets import (
     cipher_context,
     client_context,
+    copy_keeping_secrets,
 )
 from openhands.sdk.workspace import LocalWorkspace
 
@@ -2335,12 +2336,19 @@ class ConversationService:
             fork_agent = cast(AgentBase, fork_conv.agent)
             fork_workspace = fork_conv.workspace
             # Without a cipher the fork's base_state.json has no secret values,
-            # so the ones it holds in memory go to its EventService directly.
-            fork_secrets = (
-                dict(fork_conv.state.secret_registry.secret_sources)
-                if self._cipher_for(fork_conv_id) is None
-                else None
-            )
+            # so the ones it holds in memory go to its EventService directly:
+            # its secrets, and its security analyzer when that holds a key.
+            fork_secrets = None
+            fork_analyzer = None
+            if self._cipher_for(fork_conv_id) is None:
+                fork_secrets = dict(fork_conv.state.secret_registry.secret_sources)
+                analyzer = fork_conv.state.security_analyzer
+                if analyzer is not None and analyzer.model_dump(
+                    mode="json"
+                ) != analyzer.model_dump(
+                    mode="json", context=client_context("plaintext")
+                ):
+                    fork_analyzer = copy_keeping_secrets(analyzer)
             fork_conv.delete_on_close = False
             fork_conv.close()
 
@@ -2380,6 +2388,10 @@ class ConversationService:
             except Exception:
                 safe_rmtree(fork_dir)
                 raise
+            if fork_analyzer is not None:
+                # The analyzer the fork resumed from disk came back without
+                # its key.
+                await fork_event_service.set_security_analyzer(fork_analyzer)
 
         state = await fork_event_service.get_state()
         return _compose_conversation_info(

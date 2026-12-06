@@ -33,6 +33,9 @@ from openhands.sdk.security.confirmation_policy import (
     NeverConfirm,
 )
 from openhands.sdk.security.llm_analyzer import LLMSecurityAnalyzer
+from openhands.sdk.security.toolshield_llm_analyzer import (
+    ToolShieldLLMSecurityAnalyzer,
+)
 from openhands.sdk.utils.cipher import Cipher
 from openhands.sdk.workspace import LocalWorkspace
 
@@ -164,6 +167,42 @@ async def test_fork_keeps_secret_values_on_a_server_without_a_cipher(tmp_path):
         secrets = (await fork_service.get_state()).secret_registry.secret_sources
         assert secrets["START_TOKEN"].get_value() == "start-value"
         assert secrets["ADDED_TOKEN"].get_value() == "added-value"
+
+
+@pytest.mark.asyncio
+async def test_fork_keeps_the_analyzers_key_on_a_server_without_a_cipher(tmp_path):
+    """The key inside a security analyzer is a secret as well: without a cipher
+    it is not in the fork's base_state.json, so the server hands it over too."""
+    workspace_dir = tmp_path / "workspace"
+    workspace_dir.mkdir()
+    request = _request(workspace_dir).model_copy(
+        update={
+            "security_analyzer": ToolShieldLLMSecurityAnalyzer(
+                llm=LLM(
+                    model="openai/guard",
+                    api_key=SecretStr("guard-key"),
+                    usage_id="guard",
+                )
+            )
+        }
+    )
+
+    async with ConversationService(
+        conversations_dir=tmp_path / "conversations"
+    ) as service:
+        info, _ = await service.start_conversation(request)
+        source_service = await service.get_event_service(info.id)
+        assert source_service is not None
+
+        fork_info = await service.fork_conversation(info.id)
+        assert fork_info is not None
+        fork_service = await service.get_event_service(fork_info.id)
+        assert fork_service is not None
+        analyzer = (await fork_service.get_state()).security_analyzer
+        assert isinstance(analyzer, ToolShieldLLMSecurityAnalyzer)
+        assert isinstance(analyzer.llm.api_key, SecretStr)
+        assert analyzer.llm.api_key.get_secret_value() == "guard-key"
+        assert analyzer is not (await source_service.get_state()).security_analyzer
 
 
 @pytest.mark.asyncio
