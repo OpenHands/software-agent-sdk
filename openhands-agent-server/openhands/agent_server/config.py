@@ -254,6 +254,14 @@ class Config(BaseModel):
             "old key is removed from the list. "
         ),
     )
+    auth_disabled: bool = Field(
+        default=False,
+        description=(
+            "Explicit opt-out that lets the server start on a non-loopback "
+            "address with no credential configured. Without it, such a "
+            "server refuses to start. Set with OH_AUTH_DISABLED=true."
+        ),
+    )
     allow_cors_origins: list[str] = Field(
         default_factory=list,
         description=(

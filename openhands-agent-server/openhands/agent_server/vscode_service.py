@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 from urllib.parse import quote, urlencode
 
+from openhands.agent_server.auth import primary_session_api_key
 from openhands.agent_server.config import Config
 from openhands.sdk.logger import get_logger
 from openhands.sdk.utils import sanitized_env
@@ -307,11 +308,8 @@ def create_vscode_service(config: Config) -> VSCodeService | None:
     if not config.enable_vscode:
         logger.info("VSCode is disabled in configuration")
         return None
-    connection_token = None
-    if config.session_api_keys:
-        connection_token = config.session_api_keys[0]
     return VSCodeService(
         port=config.vscode_port,
-        connection_token=connection_token,
+        connection_token=primary_session_api_key(config),
         server_base_path=config.vscode_base_path,
     )

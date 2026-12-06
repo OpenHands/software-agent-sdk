@@ -31,6 +31,7 @@ from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from starlette.requests import HTTPConnection
 
+from openhands.agent_server.auth import primary_session_api_key
 from openhands.agent_server.bash_service import BashEventService
 from openhands.agent_server.config import (
     V1_SESSION_API_KEY_ENV,
@@ -367,10 +368,9 @@ class InitService:
             # token, so switch it to the key delivered here. Last, because a
             # restarted editor cannot be put back if a later step failed.
             vscode_service = dormant.vscode_service
-            if vscode_service is not None and new_config.session_api_keys:
-                await vscode_service.set_connection_token(
-                    new_config.session_api_keys[0]
-                )
+            new_connection_token = primary_session_api_key(new_config)
+            if vscode_service is not None and new_connection_token:
+                await vscode_service.set_connection_token(new_connection_token)
 
             context = replace(
                 dormant,

@@ -9,6 +9,7 @@ from fastapi.responses import StreamingResponse
 from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import TypeAdapter, ValidationError
 
+from openhands.agent_server.auth import authenticate
 from openhands.agent_server.config import Config
 from openhands.agent_server.conversation_registry import ConversationRegistry
 from openhands.agent_server.conversation_service import ConversationService
@@ -67,14 +68,9 @@ def check_openai_api_key(
     Reads the config at request time so that keys delivered via
     ``POST /api/init`` take effect immediately.
     """
-    if not config.session_api_keys:
-        return
     bearer_token = authorization.credentials if authorization else None
-    if session_api_key in config.session_api_keys:
-        return
-    if bearer_token in config.session_api_keys:
-        return
-    raise Unauthenticated()
+    if authenticate(config, session_api_key, bearer_token) is None:
+        raise Unauthenticated()
 
 
 def _get_docker_registry(

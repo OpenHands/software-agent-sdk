@@ -18,6 +18,7 @@ from fastapi.security import APIKeyCookie, APIKeyHeader
 from pydantic import TypeAdapter, ValidationError
 from starlette.requests import HTTPConnection
 
+from openhands.agent_server.auth import authenticate
 from openhands.agent_server.bash_service import BashEventService
 from openhands.agent_server.config import Config
 from openhands.agent_server.conversation_registry import ConversationRegistry
@@ -133,7 +134,7 @@ def check_session_api_key(
     session_api_key: Annotated[str | None, Depends(_SESSION_API_KEY_HEADER)],
 ) -> None:
     """Reject the request if the supplied key is not in the current session keys."""
-    if config.session_api_keys and session_api_key not in config.session_api_keys:
+    if authenticate(config, session_api_key) is None:
         raise Unauthenticated()
 
 
@@ -152,12 +153,8 @@ def check_workspace_session(
     frontend embeds workspace artifacts. The cookie is deliberately scoped
     to this router only; no other endpoint honors it.
     """
-    if not config.session_api_keys:
-        return
-    for candidate in (header_key, cookie_key):
-        if candidate and candidate in config.session_api_keys:
-            return
-    raise Unauthenticated()
+    if authenticate(config, header_key, cookie_key) is None:
+        raise Unauthenticated()
 
 
 def get_conversation_service(
