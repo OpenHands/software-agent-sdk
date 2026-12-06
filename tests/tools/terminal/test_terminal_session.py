@@ -1252,37 +1252,33 @@ def test_long_output_from_nested_directories(terminal_type):
 
 
 @parametrize_terminal_types
-def test_command_backslash(terminal_type):
-    """Test command with backslash escaping."""
-    with tempfile.TemporaryDirectory() as temp_dir:
-        session = create_terminal_session(
-            work_dir=temp_dir, terminal_type=terminal_type
-        )
+@pytest.mark.parametrize("terminator", [r"\;", '";"'], ids=["escaped", "quoted"])
+def test_command_backslash(tmp_path, terminal_type, terminator):
+    (tmp_path / "a.txt").touch()
+    session = create_terminal_session(
+        work_dir=str(tmp_path), terminal_type=terminal_type
+    )
+    try:
         session.initialize()
-        try:
-            # Create a file with the content "implemented_function"
-            cmd = (
-                "mkdir -p /tmp/test_dir && "
-                'echo "implemented_function" > /tmp/test_dir/file_1.txt'
-            )
-            obs = _run_bash_action(session, cmd)
-            assert obs.metadata.exit_code == 0
+        command = f"find . -name '*.txt' -exec echo found {{}} {terminator}"
+        obs = _run_bash_action(session, command)
+        assert obs.metadata.exit_code == 0
+        assert obs.text.strip() == "found ./a.txt"
+    finally:
+        session.close()
 
-            # Different escaping for different terminal types
-            if terminal_type == "subprocess":
-                semicolon = '";"'  # No escaping needed for subprocess
-            else:
-                semicolon = "\\;"  # Escape for tmux
 
-            cmd = (
-                "find /tmp/test_dir -type f -exec grep"
-                + f' -l "implemented_function" {{}} {semicolon}'
-            )
-            obs = _run_bash_action(session, cmd)
-            assert obs.metadata.exit_code == 0
-            assert "/tmp/test_dir/file_1.txt" in obs.text
-        finally:
-            session.close()
+def test_subprocess_command_with_escaped_semicolon(tmp_path):
+    session = create_terminal_session(
+        work_dir=str(tmp_path), terminal_type="subprocess"
+    )
+    try:
+        session.initialize()
+        obs = _run_bash_action(session, r"echo a\;b")
+        assert obs.metadata.exit_code == 0
+        assert obs.text.strip() == "a;b"
+    finally:
+        session.close()
 
 
 @parametrize_terminal_types
