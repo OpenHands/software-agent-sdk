@@ -415,6 +415,7 @@ async def test_project_worker_inherits_what_its_coordinator_has_now(
     worker_dir = conversations_dir / worker.conversation_id.hex
     base_state = json.loads((worker_dir / "base_state.json").read_text())
     assert base_state["confirmation_policy"]["kind"] == "AlwaysConfirm"
+    assert base_state["security_analyzer"]["kind"] == "LLMSecurityAnalyzer"
     assert set(base_state["secret_registry"]["secret_sources"]) == {"ALLOWED"}
     meta = json.loads((worker_dir / "meta.json").read_text())
     assert not {
