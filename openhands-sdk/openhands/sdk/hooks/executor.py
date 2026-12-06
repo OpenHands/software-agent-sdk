@@ -607,10 +607,9 @@ class HookExecutor:
                             hook_result.reason = (
                                 None if raw_reason is None else str(raw_reason)
                             )
-                        if "additionalContext" in output_data:
-                            hook_result.additional_context = str(
-                                output_data["additionalContext"]
-                            )
+                        raw_context = output_data.get("additionalContext")
+                        if raw_context is not None:
+                            hook_result.additional_context = str(raw_context)
                         if "continue" in output_data:
                             if not output_data["continue"]:
                                 hook_result.blocked = True
