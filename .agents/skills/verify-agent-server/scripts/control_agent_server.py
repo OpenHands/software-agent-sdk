@@ -899,6 +899,16 @@ def cmd_restart(args: argparse.Namespace) -> dict[str, Any]:
         usage_error("--keep-previous-secret-key needs an earlier --rotate-secret-key")
     # Per restart: a later restart without the flag drops the previous key.
     run.data["keep_previous_secret_key"] = bool(args.keep_previous_secret_key)
+    if args.checkout:
+        # Upgrade or downgrade: another version of the server on the same state.
+        checkout = Path(args.checkout).resolve()
+        if not (checkout / "openhands-agent-server").is_dir():
+            usage_error(f"{checkout} is not an agent-sdk checkout")
+        run.data["checkout"] = str(checkout)
+        run.data["checkout_sha"] = git("rev-parse", "HEAD", cwd=checkout)
+        run.data["checkout_ref"] = git(
+            "rev-parse", "--abbrev-ref", "HEAD", cwd=checkout
+        )
     if args.reset_config:
         run.data["config_overrides"] = {}
         run.data["extra_env"] = {}
@@ -1374,6 +1384,7 @@ def cmd_api(args: argparse.Namespace) -> dict[str, Any]:
                     "content-length",
                     "cache-control",
                     "etag",
+                    "x-content-type-options",
                     "access-control-allow-origin",
                     "access-control-allow-credentials",
                     "access-control-expose-headers",
@@ -1917,8 +1928,36 @@ PRESETS: dict[str, dict[str, Any]] = {
                 "activate": False,
             },
         ],
+        # With $LLM_BASE_URL and $LLM_API_KEY set, the preset goes through
+        # that LiteLLM proxy instead, with the flash model it serves.
+        "proxy": {
+            "env": "LLM_API_KEY",
+            "base_url_env": "LLM_BASE_URL",
+            "profiles": [
+                {
+                    "name": "deepseek-flash",
+                    "model": "litellm_proxy/deepseek-v4.1-flash",
+                    "activate": True,
+                },
+            ],
+        },
     }
 }
+
+
+def preset_route(preset: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
+    """The proxy variant when its base URL and key are set and no key was
+    named on the command line; otherwise the provider's own."""
+    proxy = preset.get("proxy")
+    if (
+        proxy
+        and not args.api_key_env
+        and not args.api_key_file
+        and os.environ.get(proxy["base_url_env"])
+        and os.environ.get(proxy["env"])
+    ):
+        return {**proxy, "base_url": os.environ[proxy["base_url_env"]]}
+    return {**preset, "base_url": None}
 
 
 def read_api_key(args: argparse.Namespace, default_env: str) -> str:
@@ -1989,21 +2028,33 @@ def cmd_llm_preset(args: argparse.Namespace) -> dict[str, Any]:
     preset = PRESETS.get(args.preset)
     if not preset:
         usage_error(f"Unknown preset {args.preset!r}; known: {', '.join(PRESETS)}")
-    key = read_api_key(args, str(preset["env"]))
+    route = preset_route(preset, args)
+    key = read_api_key(args, str(route["env"]))
     rows = [
         save_llm_profile(
             run,
             p["name"],
             p["model"],
             key,
-            None,
+            route["base_url"],
             p["activate"],
             not args.no_validate and p["activate"],
         )
-        for p in preset["profiles"]
+        for p in route["profiles"]
     ]
     ok = all("error" not in r and r.get("activated", 200) < 400 for r in rows)
-    return {"ok": ok, "profiles": rows}
+    result = {
+        "ok": ok,
+        "via": "proxy" if route["base_url"] else "provider",
+        "profiles": rows,
+    }
+    if args.print_model:
+        if not ok:
+            emit(result)
+            raise SystemExit(1)
+        print(next(p["model"] for p in route["profiles"] if p["activate"]))
+        raise SystemExit(0)
+    return result
 
 
 def cmd_llm_set(args: argparse.Namespace) -> dict[str, Any]:
@@ -2035,7 +2086,16 @@ def cmd_llm_show(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def conversation_status(run: Run, conversation_id: str) -> str:
+    if not conversation_id.strip():
+        raise CliError(
+            "conversation id is empty",
+            hint="the variable holding it is set by a step that failed or did not run",
+        )
     info = api_json(run, "GET", f"/api/conversations/{conversation_id}")
+    if not isinstance(info, dict):
+        raise CliError(
+            f"GET /api/conversations/{conversation_id} did not return a conversation"
+        )
     return str(info.get("execution_status", "unknown")).lower()
 
 
@@ -2672,17 +2732,21 @@ def stub_completion(step: dict[str, Any], model: str) -> dict[str, Any]:
     usage = step.get("usage") or [10, 5]
     message: dict[str, Any] = {"role": "assistant", "content": step.get("reply")}
     finish = "stop"
-    if "tool" in step:
-        message["content"] = step.get("reply")
+    calls = [step] if "tool" in step else step.get("tools") or []
+    if calls:
+        # One response may carry several tool calls (a parallel batch); their
+        # ids share a prefix and end in the call's index, in order.
+        prefix = f"call_qa_{secrets.token_hex(4)}"
         message["tool_calls"] = [
             {
-                "id": f"call_qa_{secrets.token_hex(4)}",
+                "id": prefix if len(calls) == 1 else f"{prefix}_{i}",
                 "type": "function",
                 "function": {
-                    "name": step["tool"],
-                    "arguments": json.dumps(step.get("args", {})),
+                    "name": call["tool"],
+                    "arguments": json.dumps(call.get("args", {})),
                 },
             }
+            for i, call in enumerate(calls)
         ]
         finish = "tool_calls"
     return {
@@ -2726,6 +2790,10 @@ def stub_stream(completion: dict[str, Any]) -> bytes:
     return body.encode()
 
 
+# Credentials a client sends to the stub stay out of its request log.
+STUB_UNLOGGED_HEADERS = {"authorization", "api-key", "x-api-key"}
+
+
 def serve_llm_stub(port: int, script: Path, out: Path) -> None:
     """Hidden helper process: an OpenAI-compatible provider that replays a script."""
     calls = {"n": 0}
@@ -2761,6 +2829,11 @@ def serve_llm_stub(port: int, script: Path, out: Path) -> None:
                             "call": index,
                             "step": step,
                             "body": request,
+                            "headers": {
+                                name.lower(): value
+                                for name, value in self.headers.items()
+                                if name.lower() not in STUB_UNLOGGED_HEADERS
+                            },
                         }
                     )
                     + "\n"
@@ -2809,6 +2882,27 @@ def parse_stub_step(text: str) -> dict[str, Any]:
     if kind == "tool":
         name, _, args = rest.partition(":")
         return {"tool": name, "args": json.loads(args) if args else {}}
+    if kind == "tools":
+        try:
+            calls = json.loads(rest) if rest else None
+        except ValueError:
+            calls = None
+        if (
+            not isinstance(calls, list)
+            or not calls
+            or not all(
+                isinstance(c, dict) and isinstance(c.get("tool"), str) for c in calls
+            )
+        ):
+            usage_error(
+                f"Bad stub step {text!r}: tools: takes a JSON list of"
+                ' {"tool": NAME, "args": {...}} objects',
+                example='--step \'tools:[{"tool":"terminal","args":{"command":"true"}},'
+                '{"tool":"terminal","args":{"command":"sleep 300"}}]\'',
+            )
+        return {
+            "tools": [{"tool": c["tool"], "args": c.get("args", {})} for c in calls]
+        }
     if kind == "status":
         code, _, body = rest.partition(":")
         step = {"status": int(code)}
@@ -2819,7 +2913,7 @@ def parse_stub_step(text: str) -> dict[str, Any]:
         return {"hang": float(rest)}
     usage_error(
         f"Unknown stub step {text!r}",
-        example='--step reply:hello --step \'tool:finish:{"message":"done"}\' --step status:500 --step hang:60',
+        example='--step reply:hello --step \'tool:finish:{"message":"done"}\' --step \'tools:[{"tool":"terminal","args":{"command":"ls"}},{"tool":"terminal","args":{"command":"pwd"}}]\' --step status:500 --step hang:60',
     )
 
 
@@ -3678,7 +3772,7 @@ def route_templates(checkout: Path | None = None) -> list[dict[str, Any]]:
         "from fastapi.routing import APIRoute, APIWebSocketRoute\n"
         "from starlette.routing import Route\n"
         "from openhands.agent_server.api import create_app\n"
-        "from openhands.agent_server.config import get_default_config\n"
+        "from openhands.agent_server.config import load_config\n"
         "def table(app):\n"
         "    out = []\n"
         "    for r in app.routes:\n"
@@ -3698,7 +3792,7 @@ def route_templates(checkout: Path | None = None) -> list[dict[str, Any]]:
         "    return out\n"
         "out = table(create_app())\n"
         "seen = {(r['method'], r['path']) for r in out}\n"
-        "docker = get_default_config().model_copy(update={'conversation_runtime': 'docker'})\n"
+        "docker = load_config().model_copy(update={'conversation_runtime': 'docker'})\n"
         "for r in table(create_app(docker)):\n"
         "    if (r['method'], r['path']) not in seen:\n"
         "        out.append({**r, 'config': 'conversation_runtime=docker'})\n"
@@ -4605,9 +4699,14 @@ def machine_capabilities() -> dict[str, dict[str, Any]]:
         or shutil.which("google-chrome")
         or next((str(p) for p in browsers.glob("chromium*")), None)
     )
-    vscode = shutil.which("openvscode-server") or next(
-        (str(p) for p in Path("/openhands").glob(".openvscode-server*")), None
+    # The server starts $CODE_SERVER_ROOT/bin/code-server (vscode_service.py),
+    # with /openhands/.code-server as the image's default root.
+    code_server = (
+        Path(os.environ.get("CODE_SERVER_ROOT", "/openhands/.code-server"))
+        / "bin"
+        / "code-server"
     )
+    vscode = str(code_server) if code_server.is_file() else None
     docker = Path("/var/run/docker.sock").exists() or bool(
         os.environ.get("DOCKER_HOST")
     )
@@ -4625,7 +4724,10 @@ def machine_capabilities() -> dict[str, dict[str, Any]]:
         "uvx": (bool(shutil.which("uvx")), shutil.which("uvx")),
         "docker": (docker, "docker daemon socket" if docker else "no docker daemon"),
         "chromium": (chromium is not None, chromium),
-        "vscode": (vscode is not None, vscode or "no openvscode-server binary"),
+        "vscode": (
+            vscode is not None,
+            vscode or f"no code-server at {code_server}",
+        ),
         "network": network_reachable("https://github.com"),
     }
     return {
@@ -5507,6 +5609,11 @@ secret key all private to the run. Without --new, an already-live run
         action="store_true",
         help="SIGKILL instead of a graceful stop (crash recovery)",
     )
+    p.add_argument(
+        "--checkout",
+        help="restart on another agent-sdk checkout (an upgrade or downgrade "
+        "over the same settings and conversations)",
+    )
     p.add_argument("--env", action="append", metavar="K=V")
     p.add_argument("--config-json")
     p.add_argument("--timeout", type=float, default=180)
@@ -5828,7 +5935,8 @@ under <run>/evidence/FEATURE/NAME.json.""",
         description="LLM profiles: preset | set | show",
         formatter_class=Formatter,
         epilog=f"""Examples:
-  {CLI} llm preset deepseek                 # deepseek-flash (active) + deepseek-pro from $DEEPSEEK_API_KEY
+  {CLI} llm preset deepseek                 # deepseek-flash (active) + deepseek-pro from $DEEPSEEK_API_KEY;
+                                            # with $LLM_BASE_URL and $LLM_API_KEY: deepseek-flash through that proxy
   {CLI} llm set --profile alt --model deepseek/deepseek-v4-pro --api-key-env DEEPSEEK_API_KEY --no-activate
   {CLI} llm show""",
     )
@@ -5838,7 +5946,11 @@ under <run>/evidence/FEATURE/NAME.json.""",
         "preset",
         help="save a known set of profiles",
         formatter_class=Formatter,
-        epilog=f"Examples:\n  {CLI} llm preset deepseek\n  {CLI} llm preset deepseek --api-key-file ~/.deepseek",
+        epilog=(
+            f"Examples:\n  {CLI} llm preset deepseek\n"
+            f"  {CLI} llm preset deepseek --api-key-file ~/.deepseek\n"
+            f"  MODEL=$({CLI} llm preset deepseek --print-model)"
+        ),
     )
     add_run_flag(lp)
     lp.set_defaults(func=cmd_llm_preset)
@@ -5847,6 +5959,11 @@ under <run>/evidence/FEATURE/NAME.json.""",
     lp.add_argument("--api-key-file")
     lp.add_argument(
         "--no-validate", action="store_true", help="skip the one-call validation"
+    )
+    lp.add_argument(
+        "--print-model",
+        action="store_true",
+        help="print only the active profile's model (it differs through the proxy)",
     )
     ls = llm_sub.add_parser(
         "set",
@@ -6034,14 +6151,18 @@ Without --body-json agent fields, the agent comes from GET /api/settings
   {CLI} fixture http-sink --name creds --body '{{"token": "qa"}}' --status 200
   {CLI} fixture llm-stub --name qa-stub --step 'tool:finish:{{"message":"done"}}'
   {CLI} fixture llm-stub --name qa-stub --step status:500      # rewrites the script of a running stub
+  {CLI} fixture llm-stub --name qa-batch --step 'tools:[{{"tool":"terminal","args":{{"command":"true"}}}},{{"tool":"terminal","args":{{"command":"sleep 300"}}}}]'   # two parallel calls in one response
   {CLI} fixture llm-stub --name qa-quota --step 'status:429:{{"error":{{"message":"Quota exceeded","type":"insufficient_quota","code":"insufficient_quota"}}}}'
   {CLI} fixture list
 
 llm-stub is an OpenAI-compatible provider on 127.0.0.1 that answers each
-chat completion with the next scripted step (the last step repeats). Use it
+chat completion with the next scripted step (the last step repeats); a
+`tools:` step answers with several tool calls in one response (a parallel
+batch, ids `call_qa_<hex>_<index>`). Use it
 only for provider behavior a real model cannot produce on demand (errors,
 hangs, an exact tool call); happy paths use a real model. Its requests are
-readable with `sink read --name <stub>`.""",
+readable with `sink read --name <stub>`; each record holds the request's
+path, body and headers (`Authorization` and API-key headers left out).""",
         cmd_fixture,
     )
     p.add_argument(
@@ -6061,7 +6182,7 @@ readable with `sink read --name <stub>`.""",
         "--step",
         action="append",
         metavar="STEP",
-        help="llm-stub script step: reply:TEXT[@usage=P,C] | tool:NAME:JSON | status:CODE[:JSON] | hang:SECONDS",
+        help="llm-stub script step: reply:TEXT[@usage=P,C] | tool:NAME:JSON | tools:JSON_LIST (parallel calls) | status:CODE[:JSON] | hang:SECONDS",
     )
 
     hp = commands.add_parser(
