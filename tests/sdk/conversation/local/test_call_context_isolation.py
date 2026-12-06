@@ -239,14 +239,21 @@ def test_run_scopes_unthreaded_llm_calls_on_shared_agent(monkeypatch):
     assert seen_session_ids == [str(conv1.id), str(conv2.id)]
 
 
-def test_shared_agent_context_reaches_live_llm_transport():
+@pytest.mark.parametrize("fork_source", [False, True])
+def test_shared_agent_context_reaches_live_llm_transport(fork_source, monkeypatch):
     seen_session_ids: list[str | None] = []
+    seen_cache_keys: list[str | None] = []
+    seen_root_ids: list[str | None] = []
+    seen_tickets: list[str | None] = []
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             content_length = int(self.headers.get("Content-Length", "0"))
-            self.rfile.read(content_length)
+            request = json.loads(self.rfile.read(content_length))
             seen_session_ids.append(self.headers.get("x-litellm-session-id"))
+            seen_cache_keys.append(request.get("prompt_cache_key"))
+            seen_root_ids.append(self.headers.get("x-openhands-root-session-id"))
+            seen_tickets.append(self.headers.get("x-openhands-tag-ticket"))
             payload = json.dumps(
                 {
                     "id": "chatcmpl-context-test",
@@ -296,16 +303,27 @@ def test_shared_agent_context_reaches_live_llm_transport():
     server_thread.start()
     conversations = []
     try:
+        base_url = f"http://127.0.0.1:{server.server_port}/v1"
+        monkeypatch.setenv(
+            "OH_LLM_GATEWAY_ATTRIBUTION", json.dumps({base_url: ["ticket"]})
+        )
         llm = LLM(
             model="openai/gpt-4o-mini",
             api_key=SecretStr("test-key"),
-            base_url=f"http://127.0.0.1:{server.server_port}/v1",
+            base_url=base_url,
             usage_id="live-context-test",
             stream=False,
         )
         agent = _agent(llm)
-        first = Conversation(agent=agent, visualizer=None)
-        second = Conversation(agent=agent, visualizer=None)
+        first = Conversation(agent=agent, visualizer=None, tags={"ticket": "PARENT"})
+        second = (
+            first.fork(
+                prompt_cache_key=first.get_llm_call_context().prompt_cache_key,
+                tags={"ticket": "CHILD"},
+            )
+            if fork_source
+            else Conversation(agent=agent, visualizer=None, tags={"ticket": "CHILD"})
+        )
         conversations.extend([first, second])
         first.send_message("first")
         second.send_message("second")
@@ -316,6 +334,13 @@ def test_shared_agent_context_reaches_live_llm_transport():
         second.run()
 
         assert seen_session_ids == [None, str(first.id), str(second.id)]
+        assert seen_root_ids == [None, str(first.id), str(second.id)]
+        assert seen_tickets == [None, "PARENT", "CHILD"]
+        assert seen_cache_keys == [
+            None,
+            str(first.id),
+            str(first.id) if fork_source else str(second.id),
+        ]
         assert first.state.execution_status == ConversationExecutionStatus.FINISHED
         assert second.state.execution_status == ConversationExecutionStatus.FINISHED
     finally:
