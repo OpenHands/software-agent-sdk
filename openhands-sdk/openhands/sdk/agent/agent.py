@@ -4,7 +4,7 @@ import asyncio
 import json
 import re
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from pydantic import Field, PrivateAttr, ValidationError, model_validator
@@ -455,6 +455,21 @@ class _ActionBatch:
             results_by_id=results_by_id,
         )
 
+    def with_masked_errors(self, state: ConversationState) -> _ActionBatch:
+        mask = state.secret_registry.mask_secrets_in_output
+        return replace(
+            self,
+            results_by_id={
+                action_id: [
+                    event.model_copy(update={"error": mask(event.error)})
+                    if isinstance(event, AgentErrorEvent)
+                    else event
+                    for event in events
+                ]
+                for action_id, events in self.results_by_id.items()
+            },
+        )
+
     def emit(
         self,
         conversation: LocalConversation,
@@ -791,6 +806,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             cancel_token=conversation.cancel_token,
             span_owner=conversation,
         )
+        batch = batch.with_masked_errors(state)
         batch.emit(conversation, on_event)
         batch.finalize(
             on_event=on_event,
@@ -833,6 +849,15 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             cancel_token=conversation.cancel_token,
             span_owner=conversation,
         )
+        # Mask tool error text outside the event loop and the state lock, until
+        # the registry is stable.
+        while True:
+            sources = dict(state.secret_registry.secret_sources)
+            async with conversation._released_state_lock_during_io():
+                masked_batch = await asyncio.to_thread(batch.with_masked_errors, state)
+            if sources == state.secret_registry.secret_sources:
+                break
+        batch = masked_batch
         batch.emit(conversation, on_event)
         batch.finalize(
             on_event=on_event,
