@@ -40,6 +40,7 @@ Routes: `GET /api/agent-profiles`, `GET /api/agent-profiles/{name}`,
 - `F21.not-found`: GET, rename and stored materialize of an unknown name are 404 `Agent profile '<name>' not found`, activate of an unknown id or of a name is 404, and DELETE of an unknown name is 200.
 - `F21.activate`: `POST /api/agent-profiles/{profile_id}/activate` sets only `active_agent_profile_id` (`agent_settings_applied` false): the list and settings show the id and `agent_settings` is unchanged.
 - `F21.activate-corrupt-settings`: with an unparsable `settings.json`, activate answers 500 `Failed to activate agent profile` (where LLM and meta-profile activation answer 409) and leaves the file as it was; the same activation works again once the file is restored.
+- `F21.corrupt-settings-fail-closed`: with an unparsable `settings.json`, the list and a stored materialize answer 409 `Settings file is corrupted or encrypted with a different key` instead of building from defaults, and DELETE of a stored profile is 409 with the profile file still there; GET by name (which reads only the profile file) stays 200, and DELETE works again once the file is restored.
 - `F21.rename`: rename moves the profile to the new name with the same `id` and `revision`, keeps the active pointer, frees the old name (404), answers 200 "unchanged" for the same name and 409 when the target exists.
 - `F21.delete`: DELETE removes the profile file; deleting another profile leaves the pointer alone, deleting the active one selects the existing default, or reseeds it when absent.
 - `F21.delete-active-acp-reset`: deleting the active profile while `agent_settings` are ACP resets them to OpenHands defaults, keeps the server's `mcp_config`, and selects the default profile.
@@ -60,6 +61,8 @@ Routes: `GET /api/agent-profiles`, `GET /api/agent-profiles/{name}`,
 - `F21.dangling-llm-report`: how materialize reports a dangling LLM reference must match what the server's seed code documents: the documented `dangling_llm_profile_ref` field (the one the launch's 422 carries) is in the materialize body, or the documentation stops promising it.
 - `F21.ts-payload-types`: the TypeScript client's exported `AgentProfileSummary`, `AgentProfileDiagnostics`, `OpenHandsAgentProfile` and `ACPAgentProfile` types accept the payloads the server sends, as its generated contract does: every field the server sends is declared and every required field is sent.
 - `F21.json-suffix-identity`: saving a name that ends in `.json` twice must keep one `id` and bump `revision`, like any other name, and deleting it while active must move the pointer off it (to `default`) (or the name must be refused with 422 and nothing stored).
+- `F21.sandbox-metadata`: both profile kinds take an optional `sandbox: {"spec_id": "..."}` (a sandbox spec the provisioning host offers): it is stored and served back by GET, absent means `null`, an empty or missing `spec_id`, an extra key or a non-object is 422 and saves nothing; it never enters the resolved launch (materialize gives the same `resolved_settings` as the same profile without it), and a conversation still starts from such a profile on a server that does not provision sandboxes.
+- `F21.sandbox-grouping-strategy`: both profile kinds take an optional `sandbox_grouping_strategy` string beside `sandbox` (the host's own value, at least one character): it is stored, served back by GET and replaced by an overwrite (the REST route and the TypeScript `AgentProfilesClient` alike), absent means `null`, an empty string or a non-string is 422 and saves nothing; it never enters the resolved launch (materialize gives the same `resolved_settings` as the same profile without it), and a conversation started from such a profile starts with the same agent settings and never mentions it.
 
 ## How to get to it (agent POV)
 
@@ -74,7 +77,12 @@ Routes: `GET /api/agent-profiles`, `GET /api/agent-profiles/{name}`,
   `POST /api/agent-profiles/{name}/rename` (`{"new_name": ...}`),
   `POST /api/agent-profiles/{profile_id}/activate` (the uuid, not the name),
   `POST /api/agent-profiles/{name}/materialize` (no body or `{}` for the
-  stored profile, `{"profile": {...}}` for a draft). Every recipe below
+  stored profile, `{"profile": {...}}` for a draft). A profile body may
+  carry `sandbox: {"spec_id": ...}` (`ProfileSandboxSettings`, the
+  same name in the TypeScript client) and `sandbox_grouping_strategy`
+  (a host-defined string, `null` by default; declared on the client's
+  `OpenHandsAgentProfile`, `ACPAgentProfile` and `AgentProfileSaveInput`).
+  Every recipe below
   drives these routes directly.
 - REST (other families, used here as second views or setup):
   `GET /api/settings` and `PATCH /api/settings` (`active_agent_profile_id`,
@@ -127,14 +135,15 @@ Preconditions:
   ACP reset bullet leaves the MCP server `qa-f21-mcp` for the materialize
   bullets; the draft bullet deletes it. The two seed bullets each launch
   and stop a server of their own.
-- `F21.activate-corrupt-settings` overwrites the run's `settings.json` and
-  puts the original back (also on failure). `F21.acp-skill-sourcing`
+- `F21.activate-corrupt-settings` and `F21.corrupt-settings-fail-closed`
+  overwrite the run's `settings.json` and put the original back (also on
+  failure). `F21.acp-skill-sourcing`
   restarts the run twice (with `OH_ACP_SKILL_SOURCING=openhands_managed`,
   then with `--reset-config`). `F21.store-busy`, `F21.launch-store-busy`
   and `F21.busy-blocks-server` hold the store lock for about 30 seconds
-  each. The three known-bug bullets come last, then
-  `F21.json-suffix-identity`, which activates its own profile and ends by
-  deleting it, so the run is left with `default` active.
+  each. `F21.busy-blocks-server`, `F21.dangling-llm-report` and
+  `F21.ts-payload-types` come last, then `F21.json-suffix-identity`,
+  which activates its own profile and ends by deleting it, so the run is left with `default` active.
 
 ```sh
 control-agent-server llm preset deepseek
@@ -238,7 +247,7 @@ printf -- '---\nname: qa-f21-skill\ndescription: QA F21 user skill\n---\nQA_F21_
     --check name eq qa-f21-coder --check message eq "Agent profile 'qa-f21-coder' saved" --save F21.save-create/save
   CODER=$(control-agent-server api GET /api/agent-profiles/qa-f21-coder --expect 200 \
     --check name eq qa-f21-coder --check profile.name eq qa-f21-coder --check profile.id ne 11111111-1111-4111-8111-111111111111 \
-    --check profile.revision eq 0 --check profile.schema_version eq 3 --check profile.agent_kind eq openhands \
+    --check profile.revision eq 0 --check profile.schema_version eq 4 --check profile.agent_kind eq openhands \
     --check profile.llm_profile_ref eq deepseek-pro --check profile.tools len-eq 0 --check profile.mcp_server_refs len-eq 0 \
     --check profile.system_message_suffix eq 'QA F21 suffix' --check profile.agent eq CodeActAgent \
     --save F21.save-create/get --field profile.id)
@@ -396,6 +405,39 @@ printf -- '---\nname: qa-f21-skill\ndescription: QA F21 user skill\n---\nQA_F21_
   and the file still holds the corrupt text: the server refused to replace
   it with defaults. With the original file back, activation is 200 again
   and the settings, key included, are intact.
+- **Reads and delete over a corrupt settings file (`F21.corrupt-settings-fail-closed`).**
+  The same unparsable `settings.json` as the activation bullet, with a
+  throwaway profile to try to delete; the original file comes back on exit.
+
+  Requires: `F21.save-create`
+  ```sh
+  SETTINGS="$AGENT_SERVER_VERIFY_RUN/home/.openhands/settings.json"
+  KEEP="$AGENT_SERVER_VERIFY_RUN/private/qa-f21-settings-reads.json"
+  cp "$SETTINGS" "$KEEP"
+  trap 'cp "$KEEP" "$SETTINGS" && rm -f "$KEEP"; control-agent-server api DELETE /api/agent-profiles/qa-f21-doomed --expect 200,409 >/dev/null || true' EXIT
+  control-agent-server api POST /api/agent-profiles/qa-f21-doomed --json '{"llm_profile_ref": "deepseek-flash"}' --expect 201
+  control-agent-server api GET /api/agent-profiles --expect 200 --quiet
+  printf '{not json' > "$SETTINGS"
+  control-agent-server api GET /api/agent-profiles --expect 409 \
+    --check detail eq 'Settings file is corrupted or encrypted with a different key' --save F21.corrupt-settings-fail-closed/list
+  control-agent-server api POST /api/agent-profiles/qa-f21-coder/materialize --json '{}' --expect 409 \
+    --check detail eq 'Settings file is corrupted or encrypted with a different key' --save F21.corrupt-settings-fail-closed/materialize
+  control-agent-server api GET /api/agent-profiles/qa-f21-coder --expect 200 --check profile.id eq "$CODER"
+  control-agent-server api DELETE /api/agent-profiles/qa-f21-doomed --expect 409 \
+    --check detail eq 'Settings file is corrupted or encrypted with a different key' --save F21.corrupt-settings-fail-closed/delete
+  control-agent-server state ls 'home/.openhands/agent-profiles/qa-f21-doomed.json' --expect-count 1
+  test "$(cat "$SETTINGS")" = '{not json'
+  cp "$KEEP" "$SETTINGS"
+  control-agent-server api GET /api/agent-profiles --expect 200 --field profiles | jq -e 'map(.name) | index("qa-f21-doomed") != null'
+  control-agent-server api DELETE /api/agent-profiles/qa-f21-doomed --expect 200
+  control-agent-server state ls 'home/.openhands/agent-profiles/qa-f21-doomed.json' --expect-count 0
+  ```
+  Over the corrupt file the list and the stored materialize are 409 rather
+  than answers built from default settings; reading one profile by name
+  does not touch the settings and stays 200. DELETE reads the settings
+  before removing anything, so it is 409 and `qa-f21-doomed.json` is still
+  on disk. The corrupt text is left as written; with the original file
+  back the list shows the profile and DELETE removes it.
 - **Rename (`F21.rename`).** Rename the active profile, then the edge cases.
 
   Requires: `F21.save-create`, `F21.acp-kind`
@@ -700,6 +742,149 @@ printf -- '---\nname: qa-f21-skill\ndescription: QA F21 user skill\n---\nQA_F21_
   the text), and the stored profile is unchanged. An unknown key and a
   32769-character value (the limit is 32768) are 422, and the conversation
   count does not move.
+- **Sandbox metadata (`F21.sandbox-metadata`).** Self-contained: an LLM
+  profile of its own (no key, never called), an OpenHands and an ACP
+  profile with a sandbox spec, a twin without one, the refused shapes, two
+  previews and a conversation start; everything it creates is deleted at
+  the end.
+  ```sh
+  SBX_SPEC=registry.example/agent-server:qa-f21
+  control-agent-server llm set --profile qa-f21-sbx-llm --model openai/qa-f21-sbx --base-url http://127.0.0.1:9/v1 \
+    --no-api-key --no-validate --no-activate --num-retries 0
+  control-agent-server api POST /api/agent-profiles/qa-f21-sbx --expect 201 \
+    --json "{\"llm_profile_ref\": \"qa-f21-sbx-llm\", \"tools\": [], \"sandbox\": {\"spec_id\": \"$SBX_SPEC\"}}"
+  SBX=$(control-agent-server api GET /api/agent-profiles/qa-f21-sbx --check profile.sandbox.spec_id eq "$SBX_SPEC" \
+    --save F21.sandbox-metadata/get --field profile.id)
+  control-agent-server state cat home/.openhands/agent-profiles/qa-f21-sbx.json --check sandbox.spec_id eq "$SBX_SPEC"
+  control-agent-server api POST /api/agent-profiles/qa-f21-sbx-acp --expect 201 \
+    --json "{\"agent_kind\": \"acp\", \"acp_server\": \"codex\", \"sandbox\": {\"spec_id\": \"$SBX_SPEC\"}}"
+  control-agent-server api GET /api/agent-profiles/qa-f21-sbx-acp --check profile.agent_kind eq acp \
+    --check profile.sandbox.spec_id eq "$SBX_SPEC" --save F21.sandbox-metadata/acp
+  control-agent-server api POST /api/agent-profiles/qa-f21-nosbx --expect 201 --json '{"llm_profile_ref": "qa-f21-sbx-llm", "tools": []}'
+  control-agent-server api GET /api/agent-profiles/qa-f21-nosbx --check profile.sandbox eq null
+  control-agent-server api POST /api/agent-profiles/qa-f21-sbx-bad --json '{"llm_profile_ref": "qa-f21-sbx-llm", "sandbox": {"spec_id": ""}}' \
+    --expect 422 --check detail.0.type eq string_too_short --check detail.0.loc contains spec_id --save F21.sandbox-metadata/empty-spec
+  control-agent-server api POST /api/agent-profiles/qa-f21-sbx-bad --json '{"llm_profile_ref": "qa-f21-sbx-llm", "sandbox": {}}' \
+    --expect 422 --check detail.0.type eq missing --check detail.0.loc contains spec_id
+  control-agent-server api POST /api/agent-profiles/qa-f21-sbx-bad --json '{"llm_profile_ref": "qa-f21-sbx-llm", "sandbox": {"spec_id": "img", "size": "large"}}' \
+    --expect 422 --check detail.0.type eq extra_forbidden --check detail.0.loc contains size
+  control-agent-server api POST /api/agent-profiles/qa-f21-sbx-bad --json '{"llm_profile_ref": "qa-f21-sbx-llm", "sandbox": "img"}' \
+    --expect 422 --check detail.0.type eq model_type --check detail.0.loc contains sandbox
+  control-agent-server api GET /api/agent-profiles/qa-f21-sbx-bad --expect 404
+  control-agent-server state ls 'home/.openhands/agent-profiles/qa-f21-sbx-bad*' --expect-count 0
+  SBX_DIR="$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f21-sbx"
+  mkdir -p "$SBX_DIR"
+  control-agent-server api POST /api/agent-profiles/qa-f21-sbx/materialize --expect 200 --quiet --check valid eq true \
+    --check resolved_settings.llm.model eq openai/qa-f21-sbx --raw-out "$SBX_DIR/with.json" --save F21.sandbox-metadata/materialize
+  control-agent-server api POST /api/agent-profiles/qa-f21-nosbx/materialize --expect 200 --quiet --check valid eq true \
+    --raw-out "$SBX_DIR/without.json"
+  jq -e -s --arg spec "$SBX_SPEC" '[.[] | .resolved_settings | del(.agent_context.current_datetime)] | (.[0] == .[1]) and ((.[0] | tostring | contains($spec)) | not)' \
+    "$SBX_DIR/with.json" "$SBX_DIR/without.json"
+  SBX_CONV=$(control-agent-server api POST /api/conversations \
+    --json "{\"workspace\": {\"working_dir\": \"$SBX_DIR\"}, \"agent_profile_id\": \"$SBX\", \"autotitle\": false}" \
+    --expect 201 --check launched_agent_profile.agent_profile_id eq "$SBX" --check agent.llm.model eq openai/qa-f21-sbx \
+    --check execution_status eq idle --save F21.sandbox-metadata/conversation --field id)
+  control-agent-server api DELETE "/api/conversations/$SBX_CONV" --expect 200
+  control-agent-server api DELETE /api/agent-profiles/qa-f21-sbx --expect 200
+  control-agent-server api DELETE /api/agent-profiles/qa-f21-sbx-acp --expect 200
+  control-agent-server api DELETE /api/agent-profiles/qa-f21-nosbx --expect 200
+  control-agent-server api DELETE /api/profiles/qa-f21-sbx-llm --expect 200
+  ```
+  GET and the stored file carry the spec id on both kinds and `null` on
+  the twin; the four bad shapes are 422 at `sandbox` or `spec_id` and leave
+  no file. The two previews are valid and their `resolved_settings` are
+  identical (the preview's clock aside) and never mention the spec; the
+  conversation starts `idle` from the profile on this local server, which
+  provisions no sandbox.
+- **Sandbox grouping strategy (`F21.sandbox-grouping-strategy`).**
+  Self-contained like the sandbox bullet: an LLM profile of its own (no
+  key, never called), an OpenHands and an ACP profile with a strategy, a
+  twin without one, the refused values, an overwrite, the same field
+  through the TypeScript client, two previews and two conversation starts;
+  everything it creates is deleted at the end.
+  ```sh
+  control-agent-server llm set --profile qa-f21-grp-llm --model openai/qa-f21-grp --base-url http://127.0.0.1:9/v1 \
+    --no-api-key --no-validate --no-activate --num-retries 0
+  control-agent-server api POST /api/agent-profiles/qa-f21-grp --expect 201 \
+    --json '{"llm_profile_ref": "qa-f21-grp-llm", "tools": [], "mcp_server_refs": [], "sandbox_grouping_strategy": "qa-f21-group-by-repo"}'
+  GRP=$(control-agent-server api GET /api/agent-profiles/qa-f21-grp --check profile.sandbox_grouping_strategy eq qa-f21-group-by-repo \
+    --check profile.sandbox eq null --check profile.revision eq 0 --save F21.sandbox-grouping-strategy/get --field profile.id)
+  control-agent-server state cat home/.openhands/agent-profiles/qa-f21-grp.json --check sandbox_grouping_strategy eq qa-f21-group-by-repo
+  control-agent-server api POST /api/agent-profiles/qa-f21-grp-acp --expect 201 \
+    --json '{"agent_kind": "acp", "acp_server": "codex", "sandbox_grouping_strategy": "qa-f21-group-by-repo", "sandbox": {"spec_id": "qa-f21-img"}}'
+  control-agent-server api GET /api/agent-profiles/qa-f21-grp-acp --check profile.agent_kind eq acp \
+    --check profile.sandbox_grouping_strategy eq qa-f21-group-by-repo --check profile.sandbox.spec_id eq qa-f21-img \
+    --save F21.sandbox-grouping-strategy/acp
+  control-agent-server api POST /api/agent-profiles/qa-f21-nogrp --expect 201 --json '{"llm_profile_ref": "qa-f21-grp-llm", "tools": [], "mcp_server_refs": []}'
+  control-agent-server api GET /api/agent-profiles/qa-f21-nogrp --check profile.sandbox_grouping_strategy eq null \
+    --save F21.sandbox-grouping-strategy/default-null
+  control-agent-server api POST /api/agent-profiles/qa-f21-grp-bad --json '{"llm_profile_ref": "qa-f21-grp-llm", "sandbox_grouping_strategy": ""}' \
+    --expect 422 --check detail.0.type eq string_too_short --check detail.0.loc contains sandbox_grouping_strategy \
+    --save F21.sandbox-grouping-strategy/empty
+  control-agent-server api POST /api/agent-profiles/qa-f21-grp-bad --json '{"agent_kind": "acp", "acp_server": "codex", "sandbox_grouping_strategy": ""}' \
+    --expect 422 --check detail.0.type eq string_too_short --check detail.0.loc contains sandbox_grouping_strategy
+  control-agent-server api POST /api/agent-profiles/qa-f21-grp-bad --json '{"llm_profile_ref": "qa-f21-grp-llm", "sandbox_grouping_strategy": 7}' \
+    --expect 422 --check detail.0.type eq string_type --check detail.0.loc contains sandbox_grouping_strategy
+  control-agent-server api GET /api/agent-profiles/qa-f21-grp-bad --expect 404
+  control-agent-server state ls 'home/.openhands/agent-profiles/qa-f21-grp-bad*' --expect-count 0
+  GRP_DIR="$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f21-grp"
+  mkdir -p "$GRP_DIR"
+  cat > "$GRP_DIR/ts_strategy.mjs" <<'JS'
+  import assert from 'node:assert/strict';
+  import { resolve } from 'node:path';
+  import { pathToFileURL } from 'node:url';
+
+  const { AgentProfilesClient } = await import(pathToFileURL(resolve('clients/typescript/dist/clients.js')).href);
+  const client = new AgentProfilesClient({ host: process.env.AGENT_SERVER_URL, apiKey: process.env.SESSION_API_KEY });
+  const body = { agent_kind: 'openhands', llm_profile_ref: 'qa-f21-grp-llm', tools: [], mcp_server_refs: [],
+    sandbox_grouping_strategy: 'qa-f21-group-by-user' };
+  await client.saveAgentProfile('qa-f21-grp', body);
+  const saved = (await client.getAgentProfile('qa-f21-grp')).profile;
+  assert.equal(saved.sandbox_grouping_strategy, 'qa-f21-group-by-user');
+  assert.equal(saved.revision, 1);
+  await assert.rejects(client.saveAgentProfile('qa-f21-grp-bad', { ...body, sandbox_grouping_strategy: '' }),
+    (err) => err.name === 'HttpError' && err.status === 422);
+  client.close();
+  console.log('QA_F21_GRP_TS_OK');
+  JS
+  test -f clients/typescript/dist/clients.js || (cd clients/typescript && npm ci && npm run build)
+  control-agent-server exec --timeout 120 --expect-output QA_F21_GRP_TS_OK --save F21.sandbox-grouping-strategy/ts-client \
+    -- node "$GRP_DIR/ts_strategy.mjs"
+  control-agent-server api GET /api/agent-profiles/qa-f21-grp --check profile.id eq "$GRP" --check profile.revision eq 1 \
+    --check profile.sandbox_grouping_strategy eq qa-f21-group-by-user --save F21.sandbox-grouping-strategy/overwritten
+  control-agent-server api GET /api/agent-profiles/qa-f21-grp-bad --expect 404
+  NOGRP=$(control-agent-server api GET /api/agent-profiles/qa-f21-nogrp --field profile.id)
+  control-agent-server api POST /api/agent-profiles/qa-f21-grp/materialize --expect 200 --quiet --check valid eq true \
+    --check resolved_settings.llm.model eq openai/qa-f21-grp --raw-out "$GRP_DIR/with.json" --save F21.sandbox-grouping-strategy/materialize
+  control-agent-server api POST /api/agent-profiles/qa-f21-nogrp/materialize --expect 200 --quiet --check valid eq true \
+    --raw-out "$GRP_DIR/without.json"
+  jq -e -s '[.[] | .resolved_settings | del(.agent_context.current_datetime)] | (.[0] == .[1]) and ((.[0] | tostring | contains("qa-f21-group")) | not)' \
+    "$GRP_DIR/with.json" "$GRP_DIR/without.json"
+  GRP_CONV=$(control-agent-server api POST /api/conversations \
+    --json "{\"workspace\": {\"working_dir\": \"$GRP_DIR\"}, \"agent_profile_id\": \"$GRP\", \"autotitle\": false}" \
+    --expect 201 --check launched_agent_profile.agent_profile_id eq "$GRP" --check agent.llm.model eq openai/qa-f21-grp \
+    --check execution_status eq idle --raw-out "$GRP_DIR/conv-with.json" --save F21.sandbox-grouping-strategy/conversation --field id)
+  NOGRP_CONV=$(control-agent-server api POST /api/conversations \
+    --json "{\"workspace\": {\"working_dir\": \"$GRP_DIR\"}, \"agent_profile_id\": \"$NOGRP\", \"autotitle\": false}" \
+    --expect 201 --raw-out "$GRP_DIR/conv-without.json" --field id)
+  jq -e -s '[.[] | .agent | del(.agent_context.current_datetime)] | (.[0] == .[1]) and ((.[0] | tostring | contains("qa-f21-group")) | not)' \
+    "$GRP_DIR/conv-with.json" "$GRP_DIR/conv-without.json"
+  test "$(grep -c qa-f21-group "$GRP_DIR/conv-with.json")" = 0
+  control-agent-server api DELETE "/api/conversations/$GRP_CONV" --expect 200
+  control-agent-server api DELETE "/api/conversations/$NOGRP_CONV" --expect 200
+  control-agent-server api DELETE /api/agent-profiles/qa-f21-grp --expect 200
+  control-agent-server api DELETE /api/agent-profiles/qa-f21-grp-acp --expect 200
+  control-agent-server api DELETE /api/agent-profiles/qa-f21-nogrp --expect 200
+  control-agent-server api DELETE /api/profiles/qa-f21-grp-llm --expect 200
+  ```
+  GET and the stored file carry the strategy on both kinds (beside
+  `sandbox` on the ACP one) and `null` on the twin; an empty string on
+  either kind and a number are 422 at `sandbox_grouping_strategy` and leave
+  no file. The TypeScript client's save replaces it (revision 1, same id)
+  and its empty value rejects with a 422 `HttpError`. The two previews and
+  the two started conversations' agents are identical apart from the clock
+  and never mention the strategy: it is host metadata that the server
+  stores and serves but does not act on.
 - **TypeScript client (`F21.ts-client`).** Every `AgentProfilesClient`
   method from the built client (built here when missing), plus the same
   client reached through `AgentServerClient.agentProfiles`.
@@ -872,30 +1057,31 @@ printf -- '---\nname: qa-f21-skill\ndescription: QA F21 user skill\n---\nQA_F21_
   ```
   The create waits out the 30-second lock timeout and answers 503
   (`exception` `503: Agent profile store is busy`, the retryable launch-store
-  failure) and no conversation is created. Unlike the profile routes
+  failure) and no conversation is created. Like the profile routes
   (`F21.busy-blocks-server`), the launch resolves the profile in a worker
   thread, so `/alive` answers within two seconds while the create waits
   (the bare `sleep 5` only lets the create reach the server).
-- **Lock wait stalls the server (`F21.busy-blocks-server`), known bug.**
-  The handlers are `async` but take the store's file lock synchronously, so
-  the event loop waits with them.
+- **Lock wait does not stall the server (`F21.busy-blocks-server`).**
+  The handlers are plain `def` (and `materialize` loads the profile with
+  `asyncio.to_thread`), so the store's synchronous file-lock wait runs in a
+  worker thread, never on the event loop.
   ```sh
   control-agent-server api GET /alive --auth none --expect 200 --expect-max-ms 2000
+  control-agent-server api GET /api/agent-profiles --expect 200 --quiet > /dev/null  # creates the store dir under --only
   LOCK="$AGENT_SERVER_VERIFY_RUN/home/.openhands/agent-profiles/.agent-profiles.lock"
   exec 9>>"$LOCK"
   flock -w 5 9
   (exec 9>&- >/dev/null 2>&1; control-agent-server api GET /api/agent-profiles/qa-f21-coder --timeout 90 --quiet) &
   sleep 5
-  control-agent-server api GET /alive --auth none --expect 200 --timeout 60 --expect-max-ms 2000 --save F21.busy-blocks-server/alive  # bug: status eq 200 && elapsed_ms gt 2000
+  control-agent-server api GET /alive --auth none --expect 200 --timeout 60 --expect-max-ms 2000 --save F21.busy-blocks-server/alive
   flock -u 9
   wait
   ```
-  Correct behavior: `/alive` answers within two seconds while the profile
-  request waits for the lock (the bare `sleep 5` only lets that request
-  reach the server). Today `/alive`, like every other route and socket,
-  hangs until the 30-second lock wait ends, so orchestrator probes fail
-  while any other process holds the lock. The background request does not
-  inherit the lock, so the server recovers as soon as the shell exits.
+  `/alive` answers within two seconds while the profile request waits for
+  the lock (the bare `sleep 5` only lets that request reach the server), so
+  orchestrator probes keep passing while another process holds the lock.
+  The background request does not inherit the lock, so it finishes as soon
+  as the shell lets go.
 - **How a dangling LLM reference is reported (`F21.dangling-llm-report`).**
   The server's seed code (`_seed_default_llm_profile` in the checkout that
   serves the run) documents how materialize reports a seeded `default`
@@ -926,7 +1112,7 @@ printf -- '---\nname: qa-f21-skill\ndescription: QA F21 user skill\n---\nQA_F21_
   (`valid` false, `llm_profile_resolved` false, an `errors` entry) and does
   not name `dangling_llm_profile_ref`, which only the launch's 422 carries
   (#5871).
-- **TypeScript payload types (`F21.ts-payload-types`), known bug.** The
+- **TypeScript payload types (`F21.ts-payload-types`).** The
   client's hand-written types in `clients/typescript/src/models/agent-profile.ts`
   against what the server sends: a list summary, an OpenHands and an ACP
   profile read back with GET, and a materialize report. Each payload's keys
@@ -949,11 +1135,14 @@ printf -- '---\nname: qa-f21-skill\ndescription: QA F21 user skill\n---\nQA_F21_
   SUMMARY=$(jq -c '.profiles[0] | with_entries(.value = true)' "$D/list.json")
   OPENHANDS=$(jq -c '.profile | with_entries(.value = true)' "$D/openhands.json")
   ACPKEYS=$(jq -c '.profile | with_entries(.value = true)' "$D/acp.json")
+  test "$(jq -c '[.profile | has("sandbox"), has("sandbox_grouping_strategy")]' "$D/openhands.json" "$D/acp.json" | paste -sd,)" = '[true,true],[true,true]'
+  CONTRACT_OPENHANDS=$(jq -c '.profile | del(.sandbox, .sandbox_grouping_strategy) | with_entries(.value = true)' "$D/openhands.json")
+  CONTRACT_ACP=$(jq -c '.profile | del(.sandbox, .sandbox_grouping_strategy) | with_entries(.value = true)' "$D/acp.json")
   DIAG=$(jq -c 'with_entries(.value = true)' "$D/diagnostics.json")
   DIST="$PWD/clients/typescript/dist"
   printf '%s\n' "import type { AgentProfileInfo, OpenHandsAgentProfile, AcpAgentProfile, AgentProfileDiagnostics } from '$DIST/generated/agent-server-schema.js';" \
     "import type { Shape } from './shape.js';" "export const summary: Shape<AgentProfileInfo> = $SUMMARY;" \
-    "export const openhands: Shape<OpenHandsAgentProfile> = $OPENHANDS;" "export const acp: Shape<AcpAgentProfile> = $ACPKEYS;" \
+    "export const openhands: Shape<OpenHandsAgentProfile> = $CONTRACT_OPENHANDS;" "export const acp: Shape<AcpAgentProfile> = $CONTRACT_ACP;" \
     "export const diagnostics: Shape<AgentProfileDiagnostics> = $DIAG;" > "$D/contract.ts"
   printf '%s\n' "import type { AgentProfileSummary, OpenHandsAgentProfile, ACPAgentProfile, AgentProfileDiagnostics } from '$DIST/index.js';" \
     "import type { Shape } from './shape.js';" "export const summary: Shape<AgentProfileSummary> = $SUMMARY;" \
@@ -961,7 +1150,7 @@ printf -- '---\nname: qa-f21-skill\ndescription: QA F21 user skill\n---\nQA_F21_
     "export const diagnostics: Shape<AgentProfileDiagnostics> = $DIAG;" > "$D/exported.ts"
   TSC="clients/typescript/node_modules/.bin/tsc --noEmit --strict --skipLibCheck --target es2020 --module esnext --moduleResolution bundler"
   $TSC "$D/contract.ts"
-  $TSC "$D/exported.ts" | control-agent-server assert --check . not-contains 'error TS'  # bug: value contains TS2353 && value contains public_skills && value contains 'Shape<OpenHandsAgentProfile>' && value contains 'Shape<AgentProfileDiagnostics>'
+  $TSC "$D/exported.ts" | control-agent-server assert --check . not-contains 'error TS'
   ```
   Expected: both files type-check, so a TypeScript consumer (Agent
   Canvas's profile editor) can read every field the server sends under its
@@ -971,13 +1160,19 @@ printf -- '---\nname: qa-f21-skill\ndescription: QA F21 user skill\n---\nQA_F21_
   `disabled_skills`, `meta_profile_ref` and
   `enable_classify_and_switch_llm_tool` (and no `skills`, which a save
   refuses with 422 `extra_forbidden`), and `ACPAgentProfile` declares
-  `acp_startup_timeout`. The client's unit test
+  `acp_startup_timeout`. Both profile kinds also carry `sandbox` and
+  `sandbox_grouping_strategy` (`null` when unset, `F21.sandbox-metadata`,
+  `F21.sandbox-grouping-strategy`), which the exported types declare;
+  the generated contract is built from the published server schema and may
+  not list them yet, so `contract.ts` checks every other key. The client's unit test
   `agent-server-contract-types.test.ts` pins the same key sets against the
-  generated contract. A later `public_skills` field is now present in live
-  OpenHands profiles and materialize reports and in the generated contract,
-  but absent from both exported types. The generated positive control still
-  passes; the exported types fail with TS2353 naming `public_skills`
-  ([OpenHands/software-agent-sdk#6183](https://github.com/OpenHands/software-agent-sdk/issues/6183)).
+  generated contract. `public_skills` is declared on `OpenHandsAgentProfile` and `ACPAgentProfile`,
+  and `acp_effort` (which the server's ACP profile carries) on both the
+  generated `AcpAgentProfile` and the exported `ACPAgentProfile`. The
+  generated contract is regenerated only from the pinned release image, so
+  a field the server adds after the last release fails `contract.ts` with
+  `TS2353 ... does not exist` until the next release regenerates it; the
+  client's key-parity test requires the exported type to change with it.
 - **`.json` names keep their identity (`F21.json-suffix-identity`).**
   The store strips a trailing `.json` from the file name and from the
   profile's `name`, so `x.json` and `x` are one profile.
@@ -1028,10 +1223,9 @@ printf -- '---\nname: qa-f21-skill\ndescription: QA F21 user skill\n---\nQA_F21_
 - A create keeps a client-supplied `revision` (a body with `"revision": 7`
   starts at 7); only overwrites ignore it. The recipes leave it out of
   creates.
-- `PATCH /api/settings` that switches `agent_kind` rebuilds
-  `agent_settings` from a fresh base and drops `mcp_config` (F18), so the
-  ACP bullet adds `qa-f21-mcp` after the switch; deleting the active
-  profile, in contrast, keeps it.
+- `PATCH /api/settings` that switches `agent_kind` and deleting the active
+  profile both rebuild `agent_settings` from a fresh base that keeps the
+  server-wide settings (F18).
 - Materialize discovers user and public skills; the public catalog may be
   cloned from GitHub into `OH_PERSISTENCE_DIR/cache/skills` on first use
   (tolerated when offline). The recipes assert only on the run's own
@@ -1046,10 +1240,10 @@ printf -- '---\nname: qa-f21-skill\ndescription: QA F21 user skill\n---\nQA_F21_
 - A profile file that is valid JSON but not a valid profile is listed
   (summaries read raw JSON) yet is 400 on GET. Through other families'
   routes the same profile is a deliberate 500 `Could not load agent
-  profile` on `POST /api/conversations`, and an unhandled 500 on
-  `GET /api/settings/secrets?agent_profile_id=` (F18), which also answers
-  500 instead of 503 while the store is busy: it loads the profile outside
-  the store error mapping.
+  profile` on `POST /api/conversations`, and the same 400 `Failed to load
+  profile` on `GET /api/settings/secrets?agent_profile_id=`, which also
+  answers 503 `Profile store is busy` while the store is busy
+  (`F18.secret-scope-profile-errors`).
 - 5xx responses (the busy 503) carry `detail: "Internal Server Error"` and
   the real message in `exception`; 4xx carry `detail` directly.
 - A launched run uses `acp_skill_sourcing` `native` unless told otherwise,
@@ -1057,10 +1251,9 @@ printf -- '---\nname: qa-f21-skill\ndescription: QA F21 user skill\n---\nQA_F21_
   launch on a local run carries no OpenHands skills where the same profile
   in the image carries the whole catalog. `restart --env` overrides stay
   until `restart --reset-config`.
-- The profile routes wait for the store lock on the event loop (the
-  `F21.busy-blocks-server` bug), but `POST /api/conversations` resolves the
-  profile in a worker thread: a held lock stalls the whole server only when
-  a profile route is waiting.
+- The profile routes and `POST /api/conversations` wait for the store lock
+  in a worker thread: a held lock delays only the requests that need the
+  store, never `/alive` (`F21.busy-blocks-server`).
 - `agent_launch_additions` act once, at start: they are not a stored
   conversation field and the profile is not modified, so only the agent
   state (`base_state.json`, the `SystemPromptEvent`) shows the appended

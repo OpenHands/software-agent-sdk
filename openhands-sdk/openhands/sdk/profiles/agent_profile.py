@@ -83,6 +83,27 @@ def build_profile_verification(
     )
 
 
+class ProfileSandboxSettings(BaseModel):
+    """Sandbox launch metadata for a profile, read by the host that provisions
+    sandboxes.
+
+    Kept apart from the agent configuration: :func:`~openhands.sdk.launch.resolve`
+    never copies it into ``AgentSettings``, and an agent server that does not
+    create sandboxes ignores it.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    spec_id: str = Field(
+        min_length=1,
+        description=(
+            "Id of a sandbox spec (for example an agent-server image) the host "
+            "advertises. Applies only when a new sandbox is created; the host "
+            "decides how a spec it no longer offers is handled."
+        ),
+    )
+
+
 class AgentProfileInfo(BaseModel):
     """Summary projection of a stored profile (no secret instantiation)."""
 
@@ -160,6 +181,39 @@ class AgentProfileBase(BaseModel):
             "null = all; [] = none; a non-null list = filter to the named keys. "
             "Strict: nothing is added back. An ACP profile must list its own "
             "provider credential to receive it."
+        ),
+    )
+    # Built-in integrations (GitHub, GitLab, Bitbucket, Slack, Jira Data
+    # Center, Azure DevOps, ...) are connected per user; a profile narrows
+    # which of them a conversation may use. Same tri-state as ``secret_refs``:
+    # an allow-list over whatever the launch supplies, so an unmatched name
+    # is a harmless no-op and nothing is added back.
+    integration_refs: list[str] | None = Field(
+        default=None,
+        description=(
+            "Which of the user's connected built-in integrations to expose to "
+            "this agent. null = all; [] = none; a non-null list = filter to the "
+            "named integrations."
+        ),
+    )
+    sandbox: ProfileSandboxSettings | None = Field(
+        default=None,
+        description=(
+            "Sandbox to start new conversations with. null = the host's own "
+            "default selection."
+        ),
+    )
+    # Host-defined and never resolved into ``AgentSettings``, like ``sandbox``.
+    # It sits beside ``sandbox`` rather than inside it: the strategy decides
+    # whether a new sandbox is started at all, so a profile can set it without
+    # naming a spec.
+    sandbox_grouping_strategy: str | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "How the host places a new conversation among the user's running "
+            "sandboxes: in a new sandbox or in an existing one. The values are "
+            "the host's own. null = the host's default strategy."
         ),
     )
 
@@ -315,7 +369,7 @@ class ACPAgentProfile(AgentProfileBase):
     # No skill-selection field: ACP agents own their tooling and prompt
     # construction. Project skills never reach one (the CLI reads the repo
     # itself, #4019); whether any managed skill does is a deployment choice the
-    # caller expresses through ``resolve_agent_profile``'s ``available_skills``.
+    # caller expresses through ``openhands.sdk.launch.resolve``'s skill catalog.
     acp_server: ACPServerKind = Field(
         default="claude-code",
         description=(
@@ -328,6 +382,13 @@ class ACPAgentProfile(AgentProfileBase):
         description=(
             "Model identifier for the ACP server (e.g. 'claude-opus-4-8'). "
             "Leave blank to let the server pick its default."
+        ),
+    )
+    acp_effort: str | None = Field(
+        default=None,
+        description=(
+            "Reasoning effort for the ACP server (e.g. 'high'). Leave blank to "
+            "let the server pick its default."
         ),
     )
     acp_session_mode: str | None = Field(
@@ -388,6 +449,13 @@ class LaunchedAgentProfile(BaseModel):
             "null preserves unrestricted behavior for older conversations."
         ),
     )
+    integration_refs: list[str] | None = Field(
+        default=None,
+        description=(
+            "Built-in integration allow-list captured at launch. "
+            "null preserves unrestricted behavior for older conversations."
+        ),
+    )
     llm_profile_ref: str | None = Field(
         default=None,
         description=(
@@ -398,6 +466,9 @@ class LaunchedAgentProfile(BaseModel):
 
     def allows_secret(self, name: str) -> bool:
         return self.secret_refs is None or name in self.secret_refs
+
+    def allows_integration(self, name: str) -> bool:
+        return self.integration_refs is None or name in self.integration_refs
 
 
 def _agent_profile_discriminator(value: Any) -> str:
