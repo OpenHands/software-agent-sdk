@@ -21,6 +21,31 @@ from openhands.sdk.subagent.schema import AgentDefinition
 from openhands.tools.task import TaskToolSet
 
 
+def _anthropic_message(
+    model: str, call: int, child: str | None, delegate: bool
+) -> dict[str, object]:
+    content: list[dict[str, object]] = [{"type": "text", "text": "Done."}]
+    if delegate:
+        content = [
+            {
+                "type": "tool_use",
+                "id": f"toolu_{model}",
+                "name": "task",
+                "input": {"prompt": "Run the fixture.", "subagent_type": child},
+            }
+        ]
+    return {
+        "id": f"msg_fixture_{model}_{call}",
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": content,
+        "stop_reason": "tool_use" if delegate else "end_turn",
+        "stop_sequence": None,
+        "usage": {"input_tokens": 1, "output_tokens": 1},
+    }
+
+
 @pytest.fixture
 def gateway():
     requests = []
@@ -34,9 +59,13 @@ def gateway():
             requests.append((self.path, model, headers))
             calls[model] += 1
             child = {"atlas": "birch", "birch": "cedar"}.get(model)
+            delegate = child is not None and calls[model] == 1
+            if self.path.endswith("/v1/messages"):
+                self._reply(_anthropic_message(model, calls[model], child, delegate))
+                return
             message: dict[str, object] = {"role": "assistant", "content": "Done."}
             finish_reason = "stop"
-            if child and calls[model] == 1:
+            if delegate:
                 message["content"] = None
                 message["tool_calls"] = [
                     {
@@ -65,6 +94,9 @@ def gateway():
                     "total_tokens": 2,
                 },
             }
+            self._reply(response)
+
+        def _reply(self, response: dict[str, object]) -> None:
             payload = json.dumps(response).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -229,3 +261,83 @@ def test_gateway_attribution_reserved_profile_headers(
     assert headers.get("x-openhands-tag-private") == (
         None if enabled else "manual-only"
     )
+
+
+def test_native_anthropic_messages_gateway_headers(
+    gateway, tmp_path, monkeypatch, clean_agent_registry
+):
+    base, requests = gateway
+    listed = f"{base}/anthropic"
+    unlisted = f"{base}/unlisted"
+    selected_tags = {"ticket": "DEMO-42", "team": "apps"}
+    monkeypatch.setenv(
+        "OH_LLM_GATEWAY_ATTRIBUTION", json.dumps({listed: [*selected_tags]})
+    )
+    store = LLMProfileStore(tmp_path / "profiles")
+    for model, endpoint in (("atlas", listed), ("birch", listed), ("cedar", unlisted)):
+        store.save(
+            model,
+            LLM(
+                model=f"anthropic/{model}",
+                base_url=endpoint,
+                api_key=f"fixture-{model}",
+                extra_headers={"X-Fixture-Profile": model},
+                stream=False,
+                native_tool_calling=True,
+            ),
+            include_secrets=True,
+        )
+    for model in ("birch", "cedar"):
+        definition = AgentDefinition(
+            name=model,
+            model=model,
+            tools=[TaskToolSet.name] if model == "birch" else [],
+            profile_store_dir=str(tmp_path / "profiles"),
+        )
+        register_agent(
+            name=model,
+            factory_func=agent_definition_to_factory(definition),
+            description=definition,
+        )
+
+    with closing(
+        LocalConversation(
+            agent=Agent(llm=store.load("atlas"), tools=[Tool(name=TaskToolSet.name)]),
+            workspace=tmp_path,
+            visualizer=None,
+            max_iteration_per_run=8,
+            tags={**selected_tags, "private": "excluded"},
+        )
+    ) as conversation:
+        conversation.send_message("Start the nested fixture.")
+        conversation.run()
+        assert (
+            conversation.state.execution_status == ConversationExecutionStatus.FINISHED
+        )
+        root_id = str(conversation.state.id)
+
+    assert [(path, model) for path, model, _ in requests] == [
+        ("/anthropic/v1/messages", "atlas"),
+        ("/anthropic/v1/messages", "birch"),
+        ("/unlisted/v1/messages", "cedar"),
+        ("/anthropic/v1/messages", "birch"),
+        ("/anthropic/v1/messages", "atlas"),
+    ]
+    listed_attribution = {
+        "x-openhands-root-session-id": root_id,
+        **{f"x-openhands-tag-{key}": value for key, value in selected_tags.items()},
+    }
+    sessions = {}
+    for _, model, headers in requests:
+        assert headers["x-api-key"] == f"fixture-{model}"
+        assert headers["x-fixture-profile"] == model
+        sessions.setdefault(model, headers["x-litellm-session-id"])
+        assert headers["x-litellm-session-id"] == sessions[model]
+        attribution = {
+            name: value
+            for name, value in headers.items()
+            if name.startswith(("x-openhands-root-session-id", "x-openhands-tag-"))
+        }
+        assert attribution == ({} if model == "cedar" else listed_attribution)
+    assert sessions["atlas"] == root_id
+    assert len(set(sessions.values())) == 3

@@ -207,7 +207,7 @@ def _gateway_attribution_headers(
         not context.root_session_id
         or not _TAG_VALUE.fullmatch(context.root_session_id)
         or provider is None
-        or provider.name not in {"openai", "openai_like", "litellm_proxy"}
+        or provider.name not in {"anthropic", "openai", "openai_like", "litellm_proxy"}
         or not provider.api_base
         or options.keys()
         & {
