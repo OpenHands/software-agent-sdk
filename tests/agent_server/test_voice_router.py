@@ -19,7 +19,7 @@ from openhands.agent_server.event_service import (
     EventService,
 )
 from openhands.agent_server.models import ConversationInfo, StoredConversation
-from openhands.agent_server.persistence import get_secrets_store
+from openhands.agent_server.server_context import server_context_of
 from openhands.sdk import LLM, Agent, Conversation, Message, TextContent
 from openhands.sdk.conversation.impl.local_conversation import LocalConversation
 from openhands.sdk.conversation.state import (
@@ -56,6 +56,7 @@ def voice_client(tmp_path, monkeypatch):
     service.get_conversation.return_value = info
     events = AsyncMock(spec=EventService)
     events.get_state.return_value = state
+    events.run_state_op.side_effect = asyncio.to_thread
     events.wait_for_run_completion.return_value = state.execution_status
     service.get_event_service.return_value = events
     app.dependency_overrides[get_conversation_service] = lambda: service
@@ -270,7 +271,9 @@ def test_voice_resumes_legacy_insider_but_rejects_workers(voice_client):
 def test_voice_restores_condensed_context_and_scopes_hangup(voice_client, upstream):
     client, state, _, config = voice_client
     requests, responses = upstream
-    get_secrets_store(config).set_secret("OPENAI_API_KEY", "fixture-openai-key")
+    server_context_of(client.app).stores.secrets.set_secret(
+        "OPENAI_API_KEY", "fixture-openai-key"
+    )
     forgotten = MessageEvent(
         source="user",
         llm_message=Message(

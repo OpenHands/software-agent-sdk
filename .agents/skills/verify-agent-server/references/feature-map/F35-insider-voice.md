@@ -51,7 +51,10 @@ Routes: `GET /api/conversations/{conversation_id}/voice`,
 - Configuration: `voice_provider` / `OH_VOICE_PROVIDER` selects `openai`
   (default) or `codex`; `codex_voice_home` / `OH_CODEX_VOICE_HOME` selects a
   dedicated home. OpenAI uses `OPENAI_API_KEY` from server environment or the
-  secret store. LLM-profile subscription login (F24) does not by itself sign
+  secret store. Provider and saved-key lookups use the current server context,
+  including after deferred initialization. Saved conversation snapshots and
+  message admission use that conversation's state executor.
+  LLM-profile subscription login (F24) does not by itself sign
   in the separate Codex Voice home or fund an OpenAI API call.
 - Controller eligibility is `tags.smolpaws == "insider"`, no parent, and
   `tags.insiderrole` absent or `controller`. Creating the controller with the

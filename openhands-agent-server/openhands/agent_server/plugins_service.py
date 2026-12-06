@@ -23,6 +23,7 @@ from pydantic import BaseModel, ValidationError
 
 from openhands.sdk.logger import get_logger
 from openhands.sdk.marketplace import Marketplace
+from openhands.sdk.marketplace.catalog import is_plugin_source
 from openhands.sdk.plugin import (
     CheckedPlugin,
     InstalledPluginInfo,
@@ -41,6 +42,7 @@ from openhands.sdk.skills.skill import (
     DEFAULT_MARKETPLACE_PATH,
     PUBLIC_SKILLS_REF,
     PUBLIC_SKILLS_REPO,
+    public_catalog_enabled,
 )
 from openhands.sdk.skills.utils import (
     get_skills_cache_dir,
@@ -222,16 +224,6 @@ def service_load_plugin_contents(
 # Plugins-only marketplace catalog
 # ---------------------------------------------------------------------------
 
-# The OpenHands extensions marketplace lists both skills and true plugins under
-# its ``plugins`` array, distinguished only by the entry's source path: true
-# plugins live under ``./plugins/`` while skills live under ``./skills/``. We
-# filter on the raw source for this reason (NOT plugin.json presence, which
-# skills carry too).
-_PLUGINS_SOURCE_PREFIX = "./plugins/"
-# Equivalent prefix when an entry uses a structured source object (github/url)
-# carrying an explicit subpath.
-_PLUGINS_SUBPATH_PREFIX = "plugins/"
-
 
 class MarketplacePluginInfo(BaseModel):
     """A true plugin in the marketplace catalog, with attach coordinates."""
@@ -270,6 +262,12 @@ _plugin_catalog_cache: tuple[float, list[MarketplacePluginInfo]] | None = None
 _PLUGIN_CATALOG_TTL_SECONDS = 300  # 5 minutes
 
 
+def invalidate_plugin_catalog_cache() -> None:
+    """Drop the cached plugin catalog so the next read fetches it again."""
+    global _plugin_catalog_cache
+    _plugin_catalog_cache = None
+
+
 def service_get_plugins_marketplace_catalog(
     marketplace_path: str = DEFAULT_MARKETPLACE_PATH,
     installed_dir: Path | None = None,
@@ -294,6 +292,9 @@ def service_get_plugins_marketplace_catalog(
     """
     global _plugin_catalog_cache
 
+    if not public_catalog_enabled():
+        return []
+
     now = monotonic()
     if (
         _plugin_catalog_cache is not None
@@ -315,21 +316,6 @@ def service_get_plugins_marketplace_catalog(
         entry.model_copy(update={"installed": entry.name in installed_names})
         for entry in entries
     ]
-
-
-def _is_true_plugin(raw_source: object) -> bool:
-    """Whether a marketplace entry's *raw* source points at a true plugin.
-
-    Must run on the raw source BEFORE ``resolve_plugin_source`` rewrites a
-    relative path into an absolute one (which drops the ``./plugins/`` prefix).
-    String sources are true plugins when under ``./plugins/``; structured
-    source objects when their subpath is under ``plugins/``. Skills (``./skills/``)
-    are excluded.
-    """
-    if isinstance(raw_source, str):
-        return raw_source.startswith(_PLUGINS_SOURCE_PREFIX)
-    subpath = getattr(raw_source, "path", None) or ""
-    return subpath.startswith(_PLUGINS_SUBPATH_PREFIX)
 
 
 def _fetch_plugin_catalog_entries(
@@ -381,7 +367,9 @@ def _fetch_plugin_catalog_entries(
 
     entries: list[MarketplacePluginInfo] = []
     for plugin in marketplace.plugins:
-        if not _is_true_plugin(plugin.source):
+        # The OpenHands extensions marketplace lists skills (./skills/) and true
+        # plugins (./plugins/) in one ``plugins`` array; keep the plugins only.
+        if not is_plugin_source(plugin.source):
             continue
         # Resolve to attachable coordinates. For a local ./plugins/<name> entry
         # this yields an absolute path with ref/repo_path None; structured

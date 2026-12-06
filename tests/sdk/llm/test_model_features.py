@@ -15,12 +15,8 @@ from dataclasses import asdict
 
 import pytest
 from litellm import get_supported_openai_params
-from litellm.utils import supports_vision
 
 from openhands.sdk.llm.utils.model_features import (
-    REASONING_EFFORT_MODEL_OVERRIDES,
-    VISION_MODEL_OVERRIDES,
-    _normalized_supported_openai_params,
     get_features,
     model_matches,
 )
@@ -141,6 +137,9 @@ def test_openrouter_reasoning_effort_follows_supported_params(model):
         ("anthropic/claude-sonnet-4-5", True),
         ("anthropic/claude-sonnet-4-6", True),
         ("anthropic/claude-haiku-4-5", True),
+        # Claude Sonnet 5.5 uses adaptive thinking, not manual extended thinking.
+        ("claude-sonnet-5-5", False),
+        ("anthropic/claude-sonnet-5-5", False),
         # Models that don't support extended thinking
         ("claude-3-7-sonnet", False),
         ("claude-sonnet-4", False),
@@ -195,6 +194,11 @@ def test_extended_thinking_support(model, expected_extended_thinking):
         ("claude-sonnet-5", True),
         ("anthropic/claude-sonnet-5", True),
         ("litellm_proxy/anthropic/claude-sonnet-5", True),
+        # Claude Sonnet 5.5 supports prompt caching across raw, direct-provider,
+        # and proxy-prefixed forms.
+        ("claude-sonnet-5-5", True),
+        ("anthropic/claude-sonnet-5-5", True),
+        ("litellm_proxy/anthropic/claude-sonnet-5-5", True),
         # User-facing model names (no provider prefix)
         ("anthropic.claude-3-5-sonnet-20241022", True),
         ("anthropic.claude-3-haiku-20240307", True),
@@ -339,6 +343,23 @@ def test_metadata_drives_adaptive_thinking_and_sampling():
     assert features.supports_prompt_cache is True
 
 
+def test_claude_sonnet_5_5_uses_adaptive_thinking():
+    """Claude Sonnet 5.5 runs adaptive thinking by default and must not be
+    forced onto the manual extended-thinking path used by Sonnet 4.5/4.6."""
+    for model in (
+        "claude-sonnet-5-5",
+        "anthropic/claude-sonnet-5-5",
+        "claude-sonnet-5-5-20250929",
+        "vertex_ai/claude-sonnet-5-5",
+        "bedrock/anthropic.claude-sonnet-5-5",
+    ):
+        features = get_features(model)
+        assert features.thinking_mode == "adaptive", model
+        assert features.supports_extended_thinking is False, model
+        assert features.supports_prompt_cache is True, model
+        assert features.sources["thinking_mode"] == "sdk", model
+
+
 def test_gemini_metadata_does_not_enable_explicit_prompt_cache():
     features = get_features(
         "litellm_proxy/gemini-3.1-pro-preview",
@@ -458,21 +479,6 @@ def test_litellm_vision_support_is_exposed_as_model_feature(model: str):
     assert get_features(model).supports_vision is True
 
 
-def test_reasoning_effort_overrides_are_not_redundant():
-    for pattern, litellm_model in REASONING_EFFORT_MODEL_OVERRIDES.items():
-        params = _normalized_supported_openai_params(litellm_model)
-        assert "reasoning_effort" not in params, (
-            f"Remove {pattern!r}: LiteLLM now supports {litellm_model!r}"
-        )
-
-
-def test_vision_overrides_are_not_redundant():
-    for pattern, litellm_model in VISION_MODEL_OVERRIDES.items():
-        assert not supports_vision(litellm_model), (
-            f"Remove {pattern!r}: LiteLLM now supports {litellm_model!r}"
-        )
-
-
 def test_model_matches_with_provider_pattern():
     """model_matches uses substring on raw model name incl. provider prefixes."""
     assert model_matches("openai/gpt-4", ["openai/"])
@@ -521,6 +527,8 @@ def test_supports_stop_words_false_models(model):
         ("gpt-6-sol", True),
         ("gpt-6-luna", True),
         ("gpt-6-astra", True),
+        ("gpt-6.2-sol", True),
+        ("gpt-6.2-astra", True),
         ("openai/gpt-6-sol", True),
         ("litellm_proxy/gpt-6-luna", True),
         ("codex-mini-latest", True),
@@ -707,7 +715,9 @@ def test_advertised_request_param_enables_only_its_capability(param, capability)
         )
     )
 
-    assert {k for k in without if without[k] != advertised[k]} == {capability}
+    # ``sources`` records the provenance change alongside the capability.
+    changed = {k for k in without if without[k] != advertised[k]} - {"sources"}
+    assert changed == {capability}
     assert advertised[capability] is True
 
 
@@ -749,12 +759,14 @@ def test_advertised_param_precedence():
         ).supports_reasoning_effort
         is False
     )
+    # Generic ``supports_reasoning`` alone does not authorize the exact
+    # ``reasoning_effort`` request param in this PR's consolidated resolver.
     assert (
         get_features(
             _UNKNOWN_PROXY_ALIAS,
             model_info={"allowed_openai_params": [], "supports_reasoning": True},
         ).supports_reasoning_effort
-        is True
+        is False
     )
 
 
@@ -832,3 +844,182 @@ def test_send_reasoning_content_support(model, expected_send_reasoning):
     """Test that models like kimi-k2-thinking require send_reasoning_content."""
     features = get_features(model)
     assert features.send_reasoning_content is expected_send_reasoning
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "deepseek-v4.1-flash",
+        "deepseek/deepseek-v4.1-flash",
+        "openai/deepseek-v4.1-flash",
+        "openhands/deepseek-v4.1-flash",
+        "litellm_proxy/deepseek/deepseek-v4.1-flash",
+        "openrouter/deepseek/deepseek-v4.1-flash",
+    ],
+)
+def test_owned_vision_capability_survives_stale_registry(model):
+    features = get_features(
+        model,
+        model_info={"_capability_source": "litellm", "supports_vision": False},
+    )
+    assert features.supports_vision
+    assert features.sources["supports_vision"] == "sdk"
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "deepseek-v4-1-flash",
+        "deepseek-v4-1-flash-1017",
+        "deepseek-v4-1-flash-1017-uncensored",
+        "deepseek-v4-1-flash-uncensored",
+        "openai/deepseek-v4-1-flash",
+        "openai/deepseek-v4-1-flash-1017",
+        "openai/deepseek-v4-1-flash-1017-uncensored",
+        "litellm_proxy/deepseek-v4-1-flash-1017",
+    ],
+)
+def test_hyphenated_deepseek_v4_1_flash_ids_are_vision_capable(model):
+    features = get_features(model)
+    assert features.supports_vision
+    assert features.sources["supports_vision"] == "sdk"
+    assert features.send_reasoning_content
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "e2ee-deepseek-v4-1-flash-1017",
+        "openai/e2ee-deepseek-v4-1-flash-1017-uncensored",
+    ],
+)
+def test_e2ee_deepseek_v4_1_flash_variants_stay_text_only(model):
+    assert not get_features(model).supports_vision
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_endpoint_and_caller_vision_decisions_are_authoritative(value):
+    model = "openhands/deepseek-v4.1-flash"
+    metadata = {"_capability_source": "proxy", "supports_vision": value}
+    endpoint = get_features(model, model_info=metadata)
+    assert endpoint.supports_vision is value
+    assert endpoint.sources["supports_vision"] == "endpoint"
+    caller = get_features(
+        model, model_info=metadata, overrides={"supports_vision": not value}
+    )
+    assert caller.supports_vision is not value
+    assert caller.sources["supports_vision"] == "caller"
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["my-deepseek-v4.1-flash-deployment", "custom/deepseek-v4.1-flash"],
+)
+def test_unrecognized_deployment_names_do_not_acquire_owned_capabilities(model):
+    features = get_features(
+        model, model_info={"_capability_source": "litellm", "supports_vision": False}
+    )
+    assert not features.supports_vision
+    assert features.sources["supports_vision"] == "litellm"
+
+
+def test_reasoning_is_not_the_reasoning_effort_parameter():
+    features = get_features(
+        "minimax/MiniMax-M3", model_info={"supports_reasoning": True}
+    )
+    assert not features.supports_reasoning_effort
+
+
+@pytest.mark.parametrize("field", ["supported_openai_params", "allowed_openai_params"])
+def test_proxy_exact_parameter_declaration(field):
+    features = get_features(
+        "litellm_proxy/custom-deployment", model_info={field: ["reasoning_effort"]}
+    )
+    assert features.supports_reasoning_effort
+    assert not features.supports_vision
+    assert not features.supports_prompt_cache_key
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_exact_parameter_override_wins_over_advertised_allowance(value):
+    features = get_features(
+        "litellm_proxy/acme-alias",
+        model_info={
+            "supports_reasoning_effort": value,
+            "allowed_openai_params": ["reasoning_effort"],
+        },
+    )
+    assert features.supports_reasoning_effort is value
+
+
+def test_nullable_exact_parameter_metadata_is_not_a_denial():
+    features = get_features(
+        "litellm_proxy/acme-alias",
+        model_info={
+            "supports_reasoning_effort": None,
+            "allowed_openai_params": ["reasoning_effort"],
+        },
+    )
+    assert features.supports_reasoning_effort
+    assert features.sources["supports_reasoning_effort"] == "endpoint"
+
+
+def test_stale_registry_cannot_disable_owned_manual_thinking():
+    features = get_features(
+        "anthropic/claude-sonnet-4-5",
+        model_info={"_capability_source": "litellm", "supports_reasoning": False},
+    )
+    assert features.thinking_mode == "manual"
+    assert features.sources["thinking_mode"] == "sdk"
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        # Provider-prefixed routes must keep the family capabilities:
+        # vertex_ai/azure_ai are not OpenAI-compatible family prefixes, and
+        # Bedrock sub-routes sit between `bedrock/` and the vendor id.
+        "vertex_ai/claude-sonnet-4-5",
+        "vertex_ai/claude-haiku-4-5",
+        "vertex_ai/claude-sonnet-4-6",
+        "azure_ai/claude-sonnet-4-5",
+        "bedrock/converse/anthropic.claude-sonnet-4-5-20250929-v1:0",
+        "bedrock/invoke/anthropic.claude-sonnet-4-5-20250929-v1:0",
+        "bedrock/anthropic.claude-sonnet-4-5-20250929-v1:0",
+    ],
+)
+def test_provider_prefixed_claude_keeps_manual_thinking(model):
+    features = get_features(model)
+    assert features.thinking_mode == "manual"
+    assert features.supports_extended_thinking
+    assert features.supports_prompt_cache
+
+
+@pytest.mark.parametrize(
+    "model,capability,expected",
+    [
+        ("groq/openai/gpt-oss-120b", "send_reasoning_content", True),
+        ("openrouter/openai/gpt-oss-120b", "send_reasoning_content", True),
+        ("digitalocean/glm-5.3", "force_string_serializer", True),
+        ("digitalocean/glm-5.2", "force_string_serializer", True),
+        ("z-ai/glm-5.3", "force_string_serializer", True),
+        ("digitalocean/kimi-k3", "send_reasoning_content", True),
+        ("digitalocean/kimi-k3", "supports_reasoning_effort", True),
+        ("openrouter/deepseek/deepseek-v4-pro", "send_reasoning_content", True),
+        ("openrouter/deepseek/deepseek-v4-flash", "send_reasoning_content", True),
+        ("bedrock/moonshotai.kimi-k2.6", "send_reasoning_content", True),
+        ("digitalocean/openai-gpt-5.6-sol", "supports_responses_api", True),
+        ("digitalocean/openai-gpt-5.6-terra", "supports_prompt_cache_retention", True),
+        ("digitalocean/openai-gpt-5.6-luna", "supports_responses_api", True),
+        ("digitalocean/anthropic-claude-opus-5", "supports_prompt_cache", True),
+        ("digitalocean/anthropic-claude-opus-5.5", "supports_prompt_cache", True),
+        ("digitalocean/anthropic-claude-sonnet-5.5", "supports_prompt_cache", True),
+        ("nvidia/deepseek-r1-0528", "supports_stop_words", False),
+        ("together_ai/deepseek-r1-0528", "supports_stop_words", False),
+        ("sagemaker/anthropic.claude-sonnet-4-5", "thinking_mode", "manual"),
+        ("watsonx/anthropic.claude-sonnet-4-5", "supports_extended_thinking", True),
+        ("watsonx/anthropic.claude-sonnet-4-5", "supports_prompt_cache", True),
+    ],
+)
+def test_family_capabilities_survive_provider_routes(model, capability, expected):
+    assert getattr(get_features(model), capability) == expected

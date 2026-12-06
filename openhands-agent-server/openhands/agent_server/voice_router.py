@@ -13,7 +13,6 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
-from openhands.agent_server._secrets_exposure import get_config
 from openhands.agent_server.codex_voice import (
     CODEX_VOICE_MODEL,
     CodexVoiceManager,
@@ -24,7 +23,7 @@ from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.dependencies import get_conversation_service
 from openhands.agent_server.event_service import ConversationRunLimitExceeded
 from openhands.agent_server.models import ConversationInfo, Success
-from openhands.agent_server.persistence import get_secrets_store
+from openhands.agent_server.server_context import server_context_of
 from openhands.sdk.conversation.state import (
     ConversationExecutionStatus,
     ConversationState,
@@ -108,7 +107,7 @@ def _codex(request: Request) -> CodexVoiceManager:
 def _openai_key(request: Request) -> str | None:
     key = os.environ.get("OPENAI_API_KEY", "").strip()
     if not key:
-        key = get_secrets_store(get_config(request)).get_secret("OPENAI_API_KEY")
+        key = server_context_of(request.app).stores.secrets.get_secret("OPENAI_API_KEY")
     return key.strip() if key and key.strip() else None
 
 
@@ -170,7 +169,7 @@ async def voice_availability(
         execution_status = info.execution_status
         run_active = True
     response.headers["Cache-Control"] = "no-store"
-    if get_config(request).voice_provider == "codex":
+    if server_context_of(request.app).config.voice_provider == "codex":
         reason = await _codex(request).availability(conversation_id, event_service)
         return VoiceAvailability(
             available=reason is None,
@@ -241,8 +240,8 @@ async def create_realtime_call(
     if event_service is None:
         raise HTTPException(404, "Conversation not found")
     state = await event_service.get_state()
-    context = await asyncio.to_thread(_saved_context, state)
-    if get_config(request).voice_provider == "codex":
+    context = await event_service.run_state_op(_saved_context, state)
+    if server_context_of(request.app).config.voice_provider == "codex":
         try:
             call_id, sdp = await _codex(request).start(
                 conversation_id,

@@ -108,6 +108,7 @@ def relay_events(tmp_path):
     )
     events = AsyncMock(spec=EventService)
     events.get_state.return_value = state
+    events.run_state_op.side_effect = asyncio.to_thread
     events.wait_for_run_completion.return_value = ConversationExecutionStatus.FINISHED
 
     async def send(message):

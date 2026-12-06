@@ -21,7 +21,7 @@ GPT_PROFILE = "example-gpt55"
 CLAUDE_PROFILE = "example-claude"
 DEFAULT_BASE_URL = "https://llm-proxy.app.all-hands.dev"
 GPT_MODEL = "openai/gpt-5.5"
-CLAUDE_MODEL = "openai/prod/claude-sonnet-4-5-20250929"
+CLAUDE_MODEL = "openai/prod/claude-sonnet-5-5"
 
 api_key = os.getenv("LLM_API_KEY")
 assert api_key is not None, "LLM_API_KEY environment variable is not set."

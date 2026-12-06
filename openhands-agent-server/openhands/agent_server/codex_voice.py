@@ -282,7 +282,7 @@ class CodexRelay:
                 ],
                 "transport": {"type": "webrtc", "sdp": sdp},
             },
-            timeout=40,
+            request_timeout=40,
         )
         answer = await asyncio.wait_for(asyncio.shield(self.sdp), 40)
         if not answer.startswith("v=") or self.closed:
@@ -294,7 +294,7 @@ class CodexRelay:
         self,
         method: str,
         params: dict[str, Any],
-        timeout: float = 15,
+        request_timeout: float = 15,
         *,
         speech_generation: int | None = None,
     ) -> dict[str, Any]:
@@ -313,7 +313,7 @@ class CodexRelay:
             )
             if not written:
                 return {}
-            return await asyncio.wait_for(future, timeout)
+            return await asyncio.wait_for(future, request_timeout)
         finally:
             self.pending.pop(request_id, None)
 
@@ -586,7 +586,7 @@ class CodexRelay:
             with state:
                 return {event.id for event in state.events}
 
-        before = await asyncio.to_thread(snapshot)
+        before = await self.events.run_state_op(snapshot)
         if self.closed or self.closing or self.status.status in ("closed", "error"):
             return "Voice call ended. Your request was not sent.", "request_not_sent"
         message = Message(role="user", content=[TextContent(text=request)])
@@ -633,7 +633,7 @@ class CodexRelay:
                     return submitted[0].id
                 return None
 
-        submitted_id = await asyncio.to_thread(submitted_message_id)
+        submitted_id = await self.events.run_state_op(submitted_message_id)
         try:
             status = await self.events.wait_for_run_completion(timeout=300)
         except TimeoutError:
@@ -677,7 +677,7 @@ class CodexRelay:
                         )
             return None
 
-        result = await asyncio.to_thread(answer)
+        result = await self.events.run_state_op(answer)
         if result == "":
             return "", None
         return (
@@ -716,7 +716,9 @@ class CodexRelay:
         if self.thread_id and self.process and self.process.returncode is None:
             with suppress(RelayError, OSError, TimeoutError):
                 await self.rpc(
-                    "thread/realtime/stop", {"threadId": self.thread_id}, timeout=3
+                    "thread/realtime/stop",
+                    {"threadId": self.thread_id},
+                    request_timeout=3,
                 )
         self.closed = True
         if self.status.status != "error":
