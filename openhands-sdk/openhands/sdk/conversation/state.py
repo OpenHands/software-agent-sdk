@@ -24,6 +24,7 @@ from openhands.sdk.conversation.types import (
 from openhands.sdk.event import (
     ActionEvent,
     AgentErrorEvent,
+    Condensation,
     MessageEvent,
     ObservationEvent,
     UserRejectObservation,
@@ -187,24 +188,23 @@ class ConversationState(OpenHandsModel):
 
     activated_knowledge_skills: list[str] = Field(
         default_factory=list,
-        description="List of activated knowledge skills name",
+        description="Names of knowledge skills whose activations remain in the view.",
     )
 
     activated_path_rules: list[str] = Field(
         default_factory=list,
         description=(
-            "Names of path-scoped rules already injected on file-touch. "
-            "Mirrors activated_knowledge_skills to dedup rule injection "
-            "once per conversation."
+            "Names of path-scoped rules whose injections remain in the view. "
+            "Forgotten rules can activate on a subsequent file touch."
         ),
     )
 
     invoked_skills: list[str] = Field(
         default_factory=list,
         description=(
-            "Names of progressive-disclosure skills explicitly invoked via the "
-            "`invoke_skill` tool. Parallel to `activated_knowledge_skills`, "
-            "which tracks trigger-based activations."
+            "Names of successfully invoked skills retained in the view. "
+            "Direct tool calls record an invocation immediately; view rebuilds "
+            "reconcile it with the recorded observations."
         ),
     )
 
@@ -504,16 +504,21 @@ class ConversationState(OpenHandsModel):
             self.leaf_event_id = event.id
             if self.head_is_empty:  # HEAD now points at a real event again
                 self.head_is_empty = False
+            # Keep activation snapshots current before the next trigger or
+            # state serialization. View replay remains incremental on append.
+            _ = self.view
         return seq
 
     @property
     def view(self) -> View:
-        """Lazily-maintained ``View`` of the active branch (``path_to_root(leaf)``).
+        """Cached ``View`` of the active branch (``path_to_root(leaf)``).
 
         Abandoned branches (from navigation/forking) are excluded. A linear
         append replays only the new tail — O(k), preserving the incremental
         optimization (#3053); a branch switch rebuilds once, O(n).
         ``enforce_properties`` runs only on rebuild (``rebuild_view()``).
+        ``append_event`` advances this cache and its activation snapshots before
+        a subsequent trigger can read them.
 
         The returned view is read-only and is invalidated by ``rebuild_view()``;
         re-read ``state.view`` after any rebuild.
@@ -538,6 +543,10 @@ class ConversationState(OpenHandsModel):
                     for evt in reversed(tail):
                         self._view.append_event(evt)
                     self._view_branch_leaf = leaf
+                    if any(isinstance(evt, Condensation) for evt in tail):
+                        self._sync_skill_state(self._view.events, reset=True)
+                    else:
+                        self._sync_skill_state(reversed(tail))
                     return self._view
             except Exception:
                 logger.warning(
@@ -551,7 +560,67 @@ class ConversationState(OpenHandsModel):
             # from the failure above → full rebuild from the active branch.
             self._view = View.from_events(self._events.path_to_root(leaf))
             self._view_branch_leaf = leaf
+            self._sync_skill_state(self._view.events, reset=True)
             return self._view
+
+    def _sync_skill_state(
+        self, events: Iterator[Event] | Sequence[Event], *, reset: bool = False
+    ) -> None:
+        """Project activation metadata without re-rendering skills or rules.
+
+        Ordinary appends extend the snapshots. Condensation and branch rebuilds
+        replace them from the surviving view. Old observations without rule
+        metadata do not suppress a later trigger.
+        """
+        from openhands.sdk.tool.builtins.invoke_skill import InvokeSkillObservation
+
+        view = self._view
+        leaf = self._view_branch_leaf
+        knowledge = [] if reset else list(self.activated_knowledge_skills)
+        paths = [] if reset else list(self.activated_path_rules)
+        previous_invoked = list(self.invoked_skills)
+        invoked = [] if reset else self.invoked_skills
+        for event in events:
+            if isinstance(event, MessageEvent):
+                knowledge.extend(
+                    name for name in event.activated_skills if name not in knowledge
+                )
+            elif isinstance(event, ObservationEvent):
+                paths.extend(
+                    name for name in event.activated_path_rules if name not in paths
+                )
+                observation = event.observation
+                if (
+                    isinstance(observation, InvokeSkillObservation)
+                    and not observation.is_error
+                    and observation.skill_name not in invoked
+                ):
+                    invoked.append(observation.skill_name)
+
+        def resync_after_callback() -> bool:
+            # A state subscriber can navigate or append an event synchronously.
+            # Its newer view must win over this projection's earlier snapshot.
+            if self._view is view and self._view_branch_leaf == leaf:
+                return False
+            self._sync_skill_state(self._view.events, reset=True)
+            return True
+
+        if reset and self.invoked_skills != invoked:
+            self.invoked_skills = invoked
+        if resync_after_callback():
+            return
+        if self.activated_knowledge_skills != knowledge:
+            self.activated_knowledge_skills = knowledge
+        if resync_after_callback():
+            return
+        if self.activated_path_rules != paths:
+            self.activated_path_rules = paths
+        if resync_after_callback():
+            return
+        if not reset and self.invoked_skills != previous_invoked:
+            # Ordinary appends preserve immediate invocations made by workers
+            # or subscribers; only a view reset removes absent observations.
+            self.save_soon()
 
     def enforced_view_snapshot(self) -> View:
         """Return an isolated view with incomplete tool-call batches removed."""
@@ -572,6 +641,7 @@ class ConversationState(OpenHandsModel):
             branch = self._events.path_to_root(leaf)
             self._view = View.from_events(branch)
             self._view_branch_leaf = leaf
+            self._sync_skill_state(self._view.events, reset=True)
 
     @property
     def env_observation_persistence_dir(self) -> str | None:

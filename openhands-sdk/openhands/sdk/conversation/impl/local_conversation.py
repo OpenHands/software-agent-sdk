@@ -713,7 +713,7 @@ class LocalConversation(BaseConversation):
     ) -> ConversationCallbackType:
         """Wrap a callback so path rules are injected on file-touch, mirroring
         the skill injection in :meth:`send_message`. Runs under the state lock
-        (see the run loop), so mutating the dedup set is safe."""
+        (see the run loop); activation metadata is committed with the event."""
 
         def wrapped(event: Event) -> None:
             inner(self._maybe_inject_path_rules(event))
@@ -724,7 +724,7 @@ class LocalConversation(BaseConversation):
         """Return ``event`` with matching path-rule content, or unchanged.
 
         Only ``ObservationEvent``s carrying a file path are considered. Matching
-        rules already injected in this conversation are skipped via
+        rules whose injections remain in the view are skipped via
         ``state.activated_path_rules``.
         """
         if not isinstance(event, ObservationEvent):
@@ -744,9 +744,14 @@ class LocalConversation(BaseConversation):
             return event
 
         content, activated_rule_names = result
-        self._state.activated_path_rules.extend(activated_rule_names)
         return event.model_copy(
-            update={"extended_content": list(event.extended_content) + [content]}
+            update={
+                "extended_content": list(event.extended_content) + [content],
+                "activated_path_rules": [
+                    *event.activated_path_rules,
+                    *activated_rule_names,
+                ],
+            }
         )
 
     def _touched_rule_path(self, event: ObservationEvent) -> str | None:
@@ -1138,16 +1143,8 @@ class LocalConversation(BaseConversation):
             # (same posture as cold load).
             fork_conv._state.rebuild_view()
 
-            # Copy runtime state that accumulated during the source
-            # conversation. activated_knowledge_skills is list[str] – strings
-            # are immutable so a shallow list copy is sufficient.
+            # Activation snapshots were reconstructed from the copied view.
             # agent_state can hold arbitrary mutable values, so deep-copy it.
-            fork_conv._state.activated_knowledge_skills = list(
-                self._state.activated_knowledge_skills
-            )
-            fork_conv._state.activated_path_rules = list(
-                self._state.activated_path_rules
-            )
             fork_conv._state.agent_state = copy.deepcopy(self._state.agent_state)
             # Conversation secrets (``secrets=`` / update_secrets) live in the
             # registry, not the agent. Assigning the field (rather than
@@ -2529,9 +2526,6 @@ class LocalConversation(BaseConversation):
                     # We skip skills that were already activated
                     skip_skill_names=self._state.activated_knowledge_skills,
                 )
-                # TODO(calvin): we need to update
-                # self._state.activated_knowledge_skills
-                # so condenser can work
                 if ctx:
                     content, activated_skill_names = ctx
                     logger.debug(
@@ -2539,7 +2533,6 @@ class LocalConversation(BaseConversation):
                         f"activated skills: {activated_skill_names}"
                     )
                     extended_content.append(content)
-                    self._state.activated_knowledge_skills.extend(activated_skill_names)
 
             user_msg_event = MessageEvent(
                 source="user",

@@ -43,6 +43,10 @@ class ObservationEvent(ObservationBaseEvent):
             "by the touched file), appended after the tool result in to_llm_message."
         ),
     )
+    activated_path_rules: list[str] = Field(
+        default_factory=list,
+        description="Path rules whose content is included in this observation.",
+    )
 
     @property
     def visualize(self) -> Text:
