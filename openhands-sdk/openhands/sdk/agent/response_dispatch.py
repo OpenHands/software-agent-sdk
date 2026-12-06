@@ -268,7 +268,7 @@ class ResponseDispatchMixin:
         *,
         mask_secrets: bool = True,
     ) -> None:
-        """Handle LLM response with text content — finishes conversation."""
+        """Emit text and finish unless the provider explicitly continues the turn."""
         self._emit_message_event(
             message,
             llm_response,
@@ -278,6 +278,8 @@ class ResponseDispatchMixin:
             mask_secrets=mask_secrets,
         )
         self._maybe_emit_vllm_tokens(llm_response, on_event)
+        if llm_response.continues_turn:
+            return
         logger.debug("LLM produced a message response - awaits user input")
         state.transition(
             ConversationExecutionStatus.FINISHED, "agent replied with a message"
@@ -360,17 +362,19 @@ class ResponseDispatchMixin:
         ``responses_reasoning_item`` is left alone: it is a signed provider
         payload, and rewriting it invalidates the signature replayed on the
         next request. ``thinking_blocks`` are masked because they are persisted
-        and rendered; the signature is nulled so the provider does not reject
-        a mismatched replay.
+        and rendered. A block whose text masking changed loses its signature,
+        so the provider does not reject a mismatched replay; an unchanged block
+        keeps it and is replayed as the provider signed it.
         """
         mask = conversation.state.secret_registry.mask_secrets_in_output
         reasoning = message.reasoning_content
-        masked_thinking_blocks = [
-            tb.model_copy(update={"thinking": mask(tb.thinking), "signature": None})
-            if isinstance(tb, ThinkingBlock)
-            else tb
-            for tb in message.thinking_blocks
-        ]
+        masked_thinking_blocks: list[ThinkingBlock | RedactedThinkingBlock] = []
+        for tb in message.thinking_blocks:
+            if isinstance(tb, ThinkingBlock):
+                masked = mask(tb.thinking)
+                if masked != tb.thinking:
+                    tb = tb.model_copy(update={"thinking": masked, "signature": None})
+            masked_thinking_blocks.append(tb)
         return message.model_copy(
             update={
                 "content": [

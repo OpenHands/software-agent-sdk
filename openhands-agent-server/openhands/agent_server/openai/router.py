@@ -128,6 +128,7 @@ async def get_openai_models(
     "/v1/chat/completions",
     response_model=OpenAIChatCompletionResponse,
     response_model_exclude_none=True,
+    responses={409: {"description": "settings.json exists but cannot be read"}},
 )
 async def create_chat_completion(
     body: OpenAIChatCompletionRequest,
@@ -188,6 +189,7 @@ async def create_chat_completion(
     "/v1/responses",
     response_model=OpenAIResponse,
     response_model_exclude_none=True,
+    responses={409: {"description": "settings.json exists but cannot be read"}},
 )
 async def create_response(
     body: OpenAIResponseRequest,

@@ -57,7 +57,7 @@ from openhands.agent_server.dependencies import (
     check_session_api_key,
     check_workspace_session,
 )
-from openhands.agent_server.errors import status_for
+from openhands.agent_server.errors import GatewayTimeout, status_for
 from openhands.agent_server.experimental_features_router import (
     experimental_features_router,
 )
@@ -71,16 +71,22 @@ from openhands.agent_server.init_router import (
 )
 from openhands.agent_server.llm_router import llm_router
 from openhands.agent_server.local_secret_resolver import local_secret_resolution
-from openhands.agent_server.mcp_router import mcp_router
+from openhands.agent_server.marketplaces_router import marketplaces_router
+from openhands.agent_server.mcp_router import mcp_oauth_redirect_router, mcp_router
 from openhands.agent_server.meta_profiles_router import meta_profiles_router
 from openhands.agent_server.middleware import CORSDispatcher
 from openhands.agent_server.openai.router import (
     check_openai_api_key,
     openai_router,
 )
-from openhands.agent_server.persistence import reencrypt_stale_stores
+from openhands.agent_server.persistence import (
+    SettingsFileUnreadableError,
+    reencrypt_stale_stores,
+    run_store,
+)
 from openhands.agent_server.plugins_router import plugins_router
 from openhands.agent_server.profiles_router import profiles_router
+from openhands.agent_server.projects_router import projects_router
 from openhands.agent_server.provider_connections_router import (
     provider_connections_router,
 )
@@ -419,7 +425,7 @@ async def api_lifespan(api: FastAPI) -> AsyncIterator[None]:
 
         # Non-deferred (legacy) path: build and enter the conversation
         # service as part of the lifespan, exactly as before.
-        await asyncio.to_thread(reencrypt_stale_stores, context.stores)
+        await run_store(reencrypt_stale_stores, context.stores)
         #
         # A key that came from the config file is visible only in ``config``;
         # in-process callers of this server read it from the environment.
@@ -639,6 +645,9 @@ def _add_api_routes(app: FastAPI) -> None:
     init_api_router = APIRouter(prefix="/api")
     init_api_router.include_router(init_router)
     app.include_router(init_api_router)
+    app.include_router(
+        mcp_oauth_redirect_router, dependencies=[Depends(require_initialized)]
+    )
 
     # Header-only auth: applied to every /api/* route EXCEPT the workspace
     # static-file routes (handled separately below). Cookies are NOT honored
@@ -668,6 +677,7 @@ def _add_api_routes(app: FastAPI) -> None:
     api_router.include_router(skills_router)
     api_router.include_router(sub_agents_router)
     api_router.include_router(plugins_router)
+    api_router.include_router(marketplaces_router)
     api_router.include_router(canvas_extensions_router)
     api_router.include_router(hooks_router)
     api_router.include_router(llm_router)
@@ -677,6 +687,7 @@ def _add_api_routes(app: FastAPI) -> None:
     api_router.include_router(experimental_features_router)
     api_router.include_router(settings_router)
     api_router.include_router(workspaces_router)
+    api_router.include_router(projects_router)
     api_router.include_router(profiles_router)
     api_router.include_router(agent_profiles_router)
     api_router.include_router(meta_profiles_router)
@@ -778,11 +789,16 @@ def _sanitize_validation_errors(errors: Sequence[Any]) -> list[dict]:
 
 async def _domain_error_handler(request: Request, exc: DomainError) -> JSONResponse:
     """Map a domain error to its status from ``ERROR_STATUS``, the only map."""
-    headers = {"Retry-After": exc.retry_after} if exc.retry_after else None
+    headers = {"Retry-After": exc.retry_after} if exc.retry_after else {}
+    if isinstance(exc, GatewayTimeout):
+        headers["x-should-retry"] = "true" if exc.retry_safe else "false"
+        if exc.conversation_id is not None:
+            headers["X-OpenHands-ServerConversation-ID"] = str(exc.conversation_id)
     return _error_response(
         request,
         HTTPException(status_for(exc), exc.detail, headers),
         exc.extra,
+        show_detail=isinstance(exc, GatewayTimeout),
     )
 
 
@@ -798,6 +814,21 @@ def add_domain_error_handler(app: FastAPI) -> None:
 def _add_exception_handlers(api: FastAPI) -> None:
     """Add exception handlers to the FastAPI application."""
     add_domain_error_handler(api)
+
+    @api.exception_handler(SettingsFileUnreadableError)
+    async def _settings_unreadable_handler(
+        _request: Request, _exc: SettingsFileUnreadableError
+    ) -> JSONResponse:
+        # ``settings.json`` exists but cannot be parsed, validated, or
+        # decrypted. Serving defaults here would drop the operator's
+        # confirmation policy, so the reads that build conversations report
+        # the same integrity error the profile-activation routes already use.
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": "Settings file is corrupted or encrypted with a different key"
+            },
+        )
 
     @api.exception_handler(RequestValidationError)
     async def _validation_exception_handler(
@@ -896,9 +927,13 @@ def _add_exception_handlers(api: FastAPI) -> None:
 
 
 def _error_response(
-    request: Request, exc: HTTPException, extra: Mapping[str, object]
+    request: Request,
+    exc: HTTPException,
+    extra: Mapping[str, object],
+    *,
+    show_detail: bool = False,
 ) -> JSONResponse:
-    """Render an error with logging; 5xx details are not shown to clients."""
+    """Log an error and hide 5xx details unless the caller marks them safe."""
     # Log 4xx errors at info level (expected client errors like auth failures)
     if 400 <= exc.status_code < 500:
         logger.info(
@@ -925,6 +960,12 @@ def _error_response(
             exc.detail,
             exc_info=(type(exc), exc, exc.__traceback__) if DEBUG else None,
         )
+        if show_detail:
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"detail": exc.detail},
+                headers=exc.headers,
+            )
         content = {
             "detail": "Internal Server Error",
             "exception": str(exc),
