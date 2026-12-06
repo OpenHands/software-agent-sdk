@@ -12,6 +12,7 @@ from litellm.exceptions import (
     ContentPolicyViolationError,
     ContextWindowExceededError,
     InternalServerError,
+    MidStreamFallbackError,
     OpenAIError,
     PermissionDeniedError,
 )
@@ -214,6 +215,12 @@ def is_content_policy_violation(exception: Exception) -> bool:
         return False
     s = str(exception).lower()
     return any(p in s for p in CONTENT_POLICY_PATTERNS)
+
+
+def is_mid_stream_content_policy_violation(exception: BaseException) -> bool:
+    return isinstance(exception, MidStreamFallbackError) and isinstance(
+        exception.original_exception, ContentPolicyViolationError
+    )
 
 
 def is_transient_http_error(exception: BaseException) -> bool:
