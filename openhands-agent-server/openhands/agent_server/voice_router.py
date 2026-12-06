@@ -19,12 +19,17 @@ from openhands.agent_server.codex_voice import (
     CodexVoiceStatus,
     RelayError,
 )
+from openhands.agent_server.config import Config
 from openhands.agent_server.conversation_service import ConversationService
-from openhands.agent_server.dependencies import get_conversation_service
+from openhands.agent_server.dependencies import (
+    get_config,
+    get_conversation_service,
+    get_secrets_store,
+)
 from openhands.agent_server.errors import error_responses
 from openhands.agent_server.event_service import ConversationRunLimitExceeded
 from openhands.agent_server.models import ConversationInfo, Success
-from openhands.agent_server.server_context import server_context_of
+from openhands.agent_server.persistence import FileSecretsStore
 from openhands.sdk.conversation.state import (
     ConversationExecutionStatus,
     ConversationState,
@@ -106,10 +111,10 @@ def _codex(request: Request) -> CodexVoiceManager:
     return cast(CodexVoiceManager, request.app.state.codex_voice)
 
 
-def _openai_key(request: Request) -> str | None:
+def _openai_key(secrets_store: FileSecretsStore) -> str | None:
     key = os.environ.get("OPENAI_API_KEY", "").strip()
     if not key:
-        key = server_context_of(request.app).stores.secrets.get_secret("OPENAI_API_KEY")
+        key = secrets_store.get_secret("OPENAI_API_KEY")
     return key.strip() if key and key.strip() else None
 
 
@@ -159,6 +164,8 @@ async def voice_availability(
     request: Request,
     response: Response,
     service: ConversationService = Depends(get_conversation_service),
+    config: Config = Depends(get_config),
+    secrets_store: FileSecretsStore = Depends(get_secrets_store),
 ) -> VoiceAvailability:
     info = await _insider(conversation_id, service)
     event_service = await service.get_event_service(conversation_id)
@@ -171,7 +178,7 @@ async def voice_availability(
         execution_status = info.execution_status
         run_active = True
     response.headers["Cache-Control"] = "no-store"
-    if server_context_of(request.app).config.voice_provider == "codex":
+    if config.voice_provider == "codex":
         reason = await _codex(request).availability(conversation_id, event_service)
         return VoiceAvailability(
             available=reason is None,
@@ -182,7 +189,7 @@ async def voice_availability(
             model=CODEX_VOICE_MODEL,
             reason=reason,
         )
-    key = await asyncio.to_thread(_openai_key, request)
+    key = await asyncio.to_thread(_openai_key, secrets_store)
     return VoiceAvailability(
         available=key is not None,
         run_active=run_active,
@@ -238,6 +245,8 @@ async def create_realtime_call(
     request: Request,
     response: Response,
     service: ConversationService = Depends(get_conversation_service),
+    config: Config = Depends(get_config),
+    secrets_store: FileSecretsStore = Depends(get_secrets_store),
 ) -> RealtimeAnswer:
     info = await _insider(conversation_id, service)
     event_service = await service.get_event_service(conversation_id)
@@ -245,7 +254,7 @@ async def create_realtime_call(
         raise NotFound("Conversation not found")
     state = await event_service.get_state()
     context = await event_service.run_state_op(_saved_context, state)
-    if server_context_of(request.app).config.voice_provider == "codex":
+    if config.voice_provider == "codex":
         try:
             call_id, sdp = await _codex(request).start(
                 conversation_id,
@@ -263,7 +272,7 @@ async def create_realtime_call(
             delegation="server",
             model=CODEX_VOICE_MODEL,
         )
-    key = await asyncio.to_thread(_openai_key, request)
+    key = await asyncio.to_thread(_openai_key, secrets_store)
     if not key:
         raise Conflict("Set the server's OPENAI_API_KEY to connect voice")
     session = {
@@ -358,6 +367,7 @@ async def end_realtime_call(
     conversation_id: UUID,
     call_id: Annotated[str, Path(pattern=f"^{_CALL_ID_PATTERN}$")],
     request: Request,
+    secrets_store: FileSecretsStore = Depends(get_secrets_store),
 ) -> Success:
     manager = _codex(request)
     relay = manager.get(conversation_id, call_id)
@@ -368,7 +378,7 @@ async def end_realtime_call(
     calls = cast(dict[str, UUID], request.app.state.voice_calls)
     if calls.get(call_id) != conversation_id:
         raise NotFound("Voice call not found for this conversation")
-    key = await asyncio.to_thread(_openai_key, request)
+    key = await asyncio.to_thread(_openai_key, secrets_store)
     if not key:
         raise Conflict("Set the server's OPENAI_API_KEY to end this voice call")
     try:

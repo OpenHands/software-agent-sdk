@@ -1,5 +1,6 @@
 import asyncio
 import json
+from dataclasses import replace
 from email import policy
 from email.parser import BytesParser
 from unittest.mock import AsyncMock
@@ -19,7 +20,10 @@ from openhands.agent_server.event_service import (
     EventService,
 )
 from openhands.agent_server.models import ConversationInfo, StoredConversation
-from openhands.agent_server.server_context import server_context_of
+from openhands.agent_server.server_context import (
+    install_server_context,
+    server_context_of,
+)
 from openhands.sdk import LLM, Agent, Conversation, Message, TextContent
 from openhands.sdk.conversation.impl.local_conversation import LocalConversation
 from openhands.sdk.conversation.state import (
@@ -185,6 +189,41 @@ def test_voice_missing_key_does_not_start_provider_call(voice_client, upstream):
     assert response.headers["cache-control"] == "no-store"
     assert client.post(f"{path}/realtime", json={"sdp": "v=0"}).status_code == 409
     assert requests == []
+
+
+def test_voice_uses_one_context_during_reinitialization(
+    voice_client, tmp_path, monkeypatch
+):
+    client, state, service, _ = voice_client
+    before = server_context_of(client.app)
+    before.stores.secrets.set_secret("OPENAI_API_KEY", "fixture-openai-key")
+    after = replace(
+        before,
+        config=before.config.model_copy(update={"voice_provider": "codex"}),
+        stores=replace(before.stores, profile_dir=tmp_path / "reconfigured"),
+    )
+    codex_availability = AsyncMock(return_value=None)
+    monkeypatch.setattr(
+        client.app.state.codex_voice, "availability", codex_availability
+    )
+
+    async def swap_context(conversation_id):
+        install_server_context(client.app, after)
+        return service.get_event_service.return_value
+
+    service.get_event_service.side_effect = swap_context
+    path = f"/api/conversations/{state.id}/voice"
+    current = client.get(path)
+    assert current.status_code == 200
+    assert current.json()["provider"] == "openai"
+    assert current.json()["available"] is True
+    codex_availability.assert_not_awaited()
+
+    following = client.get(path)
+    assert following.status_code == 200
+    assert following.json()["provider"] == "codex"
+    assert following.json()["available"] is True
+    codex_availability.assert_awaited_once()
 
 
 @pytest.mark.parametrize("settled_status", ["finished", "waiting_for_confirmation"])
