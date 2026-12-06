@@ -37,7 +37,7 @@ KEPT_TAGS = {
 
 def _agent(**kwargs: Any) -> Agent:
     return Agent(
-        llm=LLM(model="claude-sonnet-4-5", api_key="k", usage_id="agent"),
+        llm=LLM(model="claude-sonnet-5-5", api_key="k", usage_id="agent"),
         agent_context=AgentContext(
             load_memory=True, system_message_suffix="Cite file paths."
         ),

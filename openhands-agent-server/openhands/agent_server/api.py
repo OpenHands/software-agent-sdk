@@ -71,6 +71,7 @@ from openhands.agent_server.init_router import (
 )
 from openhands.agent_server.llm_router import llm_router
 from openhands.agent_server.local_secret_resolver import local_secret_resolution
+from openhands.agent_server.marketplaces_router import marketplaces_router
 from openhands.agent_server.mcp_router import mcp_oauth_redirect_router, mcp_router
 from openhands.agent_server.meta_profiles_router import meta_profiles_router
 from openhands.agent_server.middleware import CORSDispatcher
@@ -78,7 +79,11 @@ from openhands.agent_server.openai.router import (
     check_openai_api_key,
     openai_router,
 )
-from openhands.agent_server.persistence import reencrypt_stale_stores, run_store
+from openhands.agent_server.persistence import (
+    SettingsFileUnreadableError,
+    reencrypt_stale_stores,
+    run_store,
+)
 from openhands.agent_server.plugins_router import plugins_router
 from openhands.agent_server.profiles_router import profiles_router
 from openhands.agent_server.projects_router import projects_router
@@ -672,6 +677,7 @@ def _add_api_routes(app: FastAPI) -> None:
     api_router.include_router(skills_router)
     api_router.include_router(sub_agents_router)
     api_router.include_router(plugins_router)
+    api_router.include_router(marketplaces_router)
     api_router.include_router(canvas_extensions_router)
     api_router.include_router(hooks_router)
     api_router.include_router(llm_router)
@@ -808,6 +814,21 @@ def add_domain_error_handler(app: FastAPI) -> None:
 def _add_exception_handlers(api: FastAPI) -> None:
     """Add exception handlers to the FastAPI application."""
     add_domain_error_handler(api)
+
+    @api.exception_handler(SettingsFileUnreadableError)
+    async def _settings_unreadable_handler(
+        _request: Request, _exc: SettingsFileUnreadableError
+    ) -> JSONResponse:
+        # ``settings.json`` exists but cannot be parsed, validated, or
+        # decrypted. Serving defaults here would drop the operator's
+        # confirmation policy, so the reads that build conversations report
+        # the same integrity error the profile-activation routes already use.
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": "Settings file is corrupted or encrypted with a different key"
+            },
+        )
 
     @api.exception_handler(RequestValidationError)
     async def _validation_exception_handler(
