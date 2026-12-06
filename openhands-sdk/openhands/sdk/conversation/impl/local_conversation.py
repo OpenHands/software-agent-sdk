@@ -1589,10 +1589,9 @@ class LocalConversation(BaseConversation):
                 else:
                     final_hook_config = plugin_hooks
 
-        # Set up hook processor with the combined config
+        # Record the hooks that actually run; None clears a stale resumed config.
+        self._state.hook_config = final_hook_config
         if final_hook_config is not None:
-            # Store final hook_config in state for observability
-            self._state.hook_config = final_hook_config
             hook_persistence_dir = (
                 str(Path(self._state.persistence_dir).parent)
                 if self._state.persistence_dir is not None
