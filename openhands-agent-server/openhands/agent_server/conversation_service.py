@@ -648,6 +648,7 @@ class ConversationService:
     reconcile_projects_on_start: bool = False
     projects: ProjectService = field(init=False)
     _run_executor: ThreadPoolExecutor | None = field(default=None, init=False)
+    _auto_title_executor: ThreadPoolExecutor | None = field(default=None, init=False)
     _run_semaphore: asyncio.Semaphore | None = field(default=None, init=False)
     _credential_bindings: dict[UUID, dict[str, VersionedCredentialBinding]] = field(
         default_factory=dict, init=False
@@ -2502,6 +2503,10 @@ class ConversationService:
             max_workers=self.max_concurrent_runs,
             thread_name_prefix="conversation-run",
         )
+        self._auto_title_executor = ThreadPoolExecutor(
+            max_workers=4,
+            thread_name_prefix="autotitle",
+        )
         self._run_semaphore = asyncio.Semaphore(self.max_concurrent_runs)
         self._event_services = {}
         self._conversation_records, self._broken_metadata = await asyncio.to_thread(
@@ -2698,6 +2703,9 @@ class ConversationService:
         if self._run_executor is not None:
             self._run_executor.shutdown(wait=False)
             self._run_executor = None
+        if self._auto_title_executor is not None:
+            self._auto_title_executor.shutdown(wait=False, cancel_futures=True)
+            self._auto_title_executor = None
         if failures:
             assert self._event_services is not None
             for event_service in self._event_services.values():
@@ -2797,6 +2805,7 @@ class ConversationService:
                         llm_profile_store=(
                             self.stores.llm_profiles if self.stores else None
                         ),
+                        executor=self._auto_title_executor,
                     )
                 )
             await self._maybe_subscribe_telemetry(
@@ -2989,12 +2998,22 @@ def _generate_title_traced(
     )
 
 
+_AUTO_TITLE_EXECUTOR = ThreadPoolExecutor(
+    max_workers=4,
+    thread_name_prefix="autotitle",
+)
+
+
 @dataclass
 class AutoTitleSubscriber(Subscriber):
     service: EventService
     # Where ``title_llm_profile`` is looked up; ``None`` leaves titling to the
     # agent's own LLM.
     llm_profile_store: LLMProfileStore | None = None
+    # Dedicated executor so slow or retrying title LLM calls cannot starve
+    # asyncio's default ThreadPoolExecutor (used by POST /api/conversations
+    # and other request handlers).
+    executor: ThreadPoolExecutor | None = None
 
     async def __call__(self, event: Event) -> None:
         # Only act on incoming user messages
@@ -3028,7 +3047,7 @@ class AutoTitleSubscriber(Subscriber):
             try:
                 loop = asyncio.get_running_loop()
                 title = await loop.run_in_executor(
-                    None,
+                    self.executor or _AUTO_TITLE_EXECUTOR,
                     _generate_title_traced,
                     conversation,
                     message_text,

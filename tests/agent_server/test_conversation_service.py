@@ -4153,6 +4153,44 @@ class TestAutoTitle:
         assert service.stored.title == "Profile Title"
 
     @pytest.mark.asyncio
+    async def test_autotitle_uses_dedicated_executor_not_default_pool(self):
+        """Blocked auto-title LLM calls must not starve asyncio's default pool."""
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        started = threading.Event()
+        release = threading.Event()
+        worker_threads: list[str] = []
+
+        def slow_title(*_args, **_kwargs) -> str:
+            worker_threads.append(threading.current_thread().name)
+            started.set()
+            release.wait(timeout=5.0)
+            return "Slow Title"
+
+        service = self._make_service()
+        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="autotitle")
+        try:
+            with patch(self._TITLE_WITH_LLM_PATH, side_effect=slow_title):
+                subscriber = AutoTitleSubscriber(service=service, executor=executor)
+                await subscriber(self._user_message_event())
+                assert await asyncio.to_thread(started.wait, 2.0)
+
+                # Default pool remains responsive while auto-title is blocked.
+                result = await asyncio.wait_for(
+                    asyncio.to_thread(lambda: "default-pool-ok"), timeout=1.0
+                )
+                assert result == "default-pool-ok"
+                assert worker_threads and worker_threads[0].startswith("autotitle")
+
+                release.set()
+                await self._drain_title_task(lambda: service.stored.title is not None)
+                assert service.stored.title == "Slow Title"
+        finally:
+            release.set()
+            executor.shutdown(wait=True)
+
+    @pytest.mark.asyncio
     async def test_autotitle_integration_routes_through_profile_store(
         self, tmp_path, monkeypatch, request
     ):
