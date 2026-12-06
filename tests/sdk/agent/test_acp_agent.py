@@ -8898,7 +8898,10 @@ class TestMcpConfigToAcpServers:
         assert [(e.name, e.value) for e in srv.env] == [("API_KEY", "x")]
 
     def test_http_gated_on_capability(self):
-        from acp.schema import HttpMcpServer
+        import json
+        import sys
+
+        from acp.schema import HttpMcpServer, McpServerStdio
 
         cfg = {
             "mcpServers": {
@@ -8908,14 +8911,26 @@ class TestMcpConfigToAcpServers:
                 }
             }
         }
-        # Dropped when the server doesn't advertise http.
-        assert (
-            _mcp_config_to_acp_servers(
-                self._config(cfg), self._caps(http=False, sse=False)
-            )
-            == []
+        # Bridged via stdio proxy when the server doesn't advertise http.
+        bridged = _mcp_config_to_acp_servers(
+            self._config(cfg), self._caps(http=False, sse=False)
         )
-        # Forwarded when advertised.
+        assert len(bridged) == 1
+        srv = bridged[0]
+        assert isinstance(srv, McpServerStdio)
+        assert srv.name == "remote"
+        assert srv.command == sys.executable
+        assert srv.args == ["-m", "openhands.sdk.mcp.stdio_proxy"]
+        env_map = {e.name: e.value for e in srv.env}
+        assert env_map["OH_MCP_PROXY_URL"] == "https://h/mcp"
+        assert env_map["OH_MCP_PROXY_TRANSPORT"] == "http"
+        assert json.loads(env_map["OH_MCP_PROXY_HEADERS_JSON"]) == {
+            "Authorization": "Bearer y"
+        }
+        # Secrets must never appear in CLI args.
+        assert all("Bearer y" not in arg for arg in srv.args)
+
+        # Forwarded directly when advertised.
         out = _mcp_config_to_acp_servers(
             self._config(cfg), self._caps(http=True, sse=False)
         )
@@ -9079,15 +9094,19 @@ class TestMcpConfigToAcpServers:
         ]
 
     def test_sse_gated_on_capability(self):
-        from acp.schema import SseMcpServer
+        from acp.schema import McpServerStdio, SseMcpServer
 
         cfg = {"mcpServers": {"s": {"url": "https://s/sse", "transport": "sse"}}}
-        assert (
-            _mcp_config_to_acp_servers(
-                self._config(cfg), self._caps(http=True, sse=False)
-            )
-            == []
+        bridged = _mcp_config_to_acp_servers(
+            self._config(cfg), self._caps(http=True, sse=False)
         )
+        assert len(bridged) == 1
+        assert isinstance(bridged[0], McpServerStdio)
+        assert bridged[0].name == "s"
+        env_map = {e.name: e.value for e in bridged[0].env}
+        assert env_map["OH_MCP_PROXY_URL"] == "https://s/sse"
+        assert env_map["OH_MCP_PROXY_TRANSPORT"] == "sse"
+
         out = _mcp_config_to_acp_servers(
             self._config(cfg), self._caps(http=True, sse=True)
         )
@@ -9128,7 +9147,7 @@ class TestMcpConfigToAcpServers:
         assert _mcp_config_to_acp_servers({}, caps) == []
         assert _mcp_config_to_acp_servers(self._config({"mcpServers": {}}), caps) == []
 
-    def test_none_capabilities_drops_remote_keeps_stdio(self):
+    def test_none_capabilities_bridges_remote_and_keeps_stdio(self):
         from acp.schema import McpServerStdio
 
         cfg = {
@@ -9138,7 +9157,11 @@ class TestMcpConfigToAcpServers:
             }
         }
         out = _mcp_config_to_acp_servers(self._config(cfg), None)
-        assert [type(s).__name__ for s in out] == [McpServerStdio.__name__]
+        assert [type(s).__name__ for s in out] == [
+            McpServerStdio.__name__,
+            McpServerStdio.__name__,
+        ]
+        assert [s.name for s in out] == ["fetch", "remote"]
 
 
 class TestACPMcpForwarding:

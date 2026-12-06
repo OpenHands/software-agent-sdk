@@ -230,6 +230,15 @@ def _setup_crash_diagnostics() -> None:
 
 
 def main() -> None:
+    # Fast-path for frozen PyInstaller binaries spawning the built-in MCP
+    # stdio proxy subprocess (before crash diagnostics or uvicorn setup, since
+    # stdio MCP owns stdout).
+    if "--mcp-stdio-proxy" in sys.argv[1:]:
+        from openhands.sdk.mcp.stdio_proxy import run_stdio_proxy_from_env
+
+        run_stdio_proxy_from_env()
+        return
+
     # Set up crash diagnostics early, before any other initialization
     _setup_crash_diagnostics()
 
