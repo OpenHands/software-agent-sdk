@@ -2912,7 +2912,7 @@ class EventService:
         return bool(self._pub_sub.subscriber_ids() - self._internal_subscriber_ids)
 
     def is_idle_evictable(self) -> bool:
-        """Check for active runs and external subscribers before idle eviction."""
+        """Safe to evict only with no in-flight work and no external subscriber."""
         run_active = self._run_task is not None and not self._run_task.done()
         goal_active = (
             self._goal_loop_task is not None and not self._goal_loop_task.done()
