@@ -143,7 +143,7 @@ jobs:
                   AGENT_WORKSPACE_DIR: ${{ env.AGENT_WORKSPACE_DIR }}
                   LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
                   LLM_MODEL: ${{ github.event.inputs.llm_model || secrets.LLM_MODEL || 'anthropic/claude-sonnet-5-5' }}
-                  LLM_BASE_URL: ${{ secrets.LLM_BASE_URL }}
+                  LLM_BASE_URL: https://llm-proxy.app.all-hands.dev
                   TEST_TIMEOUT: 180000
               run: npm run test:integration:deterministic
 
@@ -154,7 +154,7 @@ jobs:
                   AGENT_WORKSPACE_DIR: ${{ env.AGENT_WORKSPACE_DIR }}
                   LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
                   LLM_MODEL: ${{ github.event.inputs.llm_model || secrets.LLM_MODEL || 'anthropic/claude-sonnet-5-5' }}
-                  LLM_BASE_URL: ${{ secrets.LLM_BASE_URL }}
+                  LLM_BASE_URL: https://llm-proxy.app.all-hands.dev
                   TEST_TIMEOUT: 180000
               run: |
                   if [ -z "$LLM_API_KEY" ]; then
