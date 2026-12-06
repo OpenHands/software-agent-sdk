@@ -40,6 +40,7 @@ Routes: `POST /api/conversations/{conversation_id}/ask_agent`,
 - `F10.condense-no-condenser`: an agent without a request-handling condenser (condenser disabled, or `no_op`) gets an error naming the cause, and no `CondensationRequest` or other event is recorded.
 - `F10.condense-status`: that refusal is a client error (4xx), not a 500.
 - `F10.condense-llm-failure`: when the condenser's model is unreachable, condense answers 500 with an `error_id`, leaves the `CondensationRequest` pending and records no `Condensation`.
+- `F10.condense-pending-action`: on a conversation waiting for confirmation (`AlwaysConfirm`, one terminal action pending), condense never runs the pending action: the command has not run, no observation is recorded, the status stays `waiting_for_confirmation`, and condense either records a `Condensation` or is refused (409); accepting the action afterwards runs it exactly once.
 - `F10.condense-errors`: an unknown id is 404 `Conversation not found`, a malformed id 422, a missing key 401 (and records nothing).
 - `F10.ask-agent`: `POST /ask_agent` answers a question about the conversation with DeepSeek (200 `{"response": ...}`), records no message or action and pushes none on the socket, and leaves the status unchanged; the only event it adds is one `stats` `ConversationStateUpdateEvent` that reports the call's usage under `ask-agent-llm`, in the event log and on the socket.
 - `F10.ask-agent-errors`: a missing `question` is 422, a missing key 401, and an unreachable model 500 with an `error_id`.
@@ -435,6 +436,37 @@ SIDE_AGENT="{\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key
   `CondensationRequest` stays in the log unhandled, so the next agent step
   will try to condense first; no `Condensation` exists and the status is
   still `idle`.
+- **Condense while an action awaits confirmation (`F10.condense-pending-action`).**
+  A conversation of its own under `AlwaysConfirm`, with the default
+  summarizing condenser, on an `llm-stub` whose first answer is one terminal
+  command and whose later answers are plain text (a summary, then a reply).
+
+  Needs: `tmux`
+  ```sh
+  PW="$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f10-pending"; mkdir -p "$PW"
+  PSTUB=$(control-agent-server fixture llm-stub --name qa-f10-pending --step 'tool:terminal:{"command":"echo ran >> qa-f10-unapproved.txt"}' --step 'reply:QA_F10_PENDING_TEXT' --print-path)
+  PLLM="{\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key\", \"base_url\": \"$PSTUB/v1\", \"num_retries\": 0}"
+  P=$(control-agent-server api POST /api/conversations --json "{\"workspace\": {\"working_dir\": \"$PW\"}, \"agent_settings\": {\"agent_kind\": \"openhands\", \"llm\": $PLLM, \"tools\": [{\"name\": \"terminal\"}]}, \"confirmation_policy\": {\"kind\": \"AlwaysConfirm\"}, \"autotitle\": false}" --expect 201 --field id)
+  control-agent-server conversation send "$P" --text 'Run the command.' --wait --until waiting_for_confirmation --timeout 120
+  control-agent-server api GET "/api/conversations/$P" --quiet --check execution_status eq waiting_for_confirmation --check agent.condenser.kind eq LLMSummarizingCondenser
+  test ! -e "$PW/qa-f10-unapproved.txt"
+  PCODE=$(control-agent-server api POST "/api/conversations/$P/condense" --expect 200,409 --timeout 120 --save F10.condense-pending-action/condense | jq -r .status)
+  control-agent-server api GET "/api/conversations/$P/events/count" --query kind=openhands.sdk.event.llm_convertible.observation.ObservationEvent --check . eq 0 --save F10.condense-pending-action/observations
+  test ! -e "$PW/qa-f10-unapproved.txt"
+  control-agent-server api GET "/api/conversations/$P" --quiet --check execution_status eq waiting_for_confirmation
+  NCOND=$(control-agent-server api GET "/api/conversations/$P/events/count" --query kind=$COND --field .)
+  test "$PCODE" = 409 || test "$NCOND" -ge 1
+  control-agent-server api POST "/api/conversations/$P/events/respond_to_confirmation" --json '{"accept": true}' --expect 200
+  control-agent-server conversation wait "$P" --until finished --timeout 120
+  test "$(cat "$PW/qa-f10-unapproved.txt")" = ran
+  ```
+  Condense leaves the pending command alone (no file, no observation, still
+  `waiting_for_confirmation`) and accepting afterwards runs the command once.
+  With the default summarizing condenser it answers 200 `{"success": true}`
+  and records a `Condensation`: `LocalConversation._condense()` calls the
+  condenser directly on the history before the first pending action, never
+  an agent step, so nothing is confirmed implicitly. The SDK twin is
+  `S06.condense-pending-action`.
 - **Unknown, malformed and unauthenticated (`F10.condense-errors`).**
   ```sh
   control-agent-server api POST "/api/conversations/$NOPE/condense" --expect 404 --check detail eq 'Conversation not found' --save F10.condense-errors/unknown
@@ -556,7 +588,7 @@ SIDE_AGENT="{\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key
   A second `Condensation` is recorded and ask_agent still names the codename
   from the reloaded history (the condenser keeps the first two events, the
   system prompt and the user's message); `A` stays `finished`.
-- **Ask usage on GET and after a restart (`F10.ask-agent-usage-saved`), known bug #6844.**
+- **Ask usage on GET and after a restart (`F10.ask-agent-usage-saved`).**
   A conversation of its own on an `llm-stub` with fixed usage numbers: the
   run's reply reports 11 prompt and 7 completion tokens, the ask's reply 5
   and 3. The bullet restarts the run, so it comes last.
@@ -575,7 +607,7 @@ SIDE_AGENT="{\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key
   control-agent-server api GET "/api/conversations/$U" --max-chars 300 \
     --check stats.usage_to_metrics.default.accumulated_token_usage.completion_tokens eq 7 \
     --check stats.usage_to_metrics.ask-agent-llm.accumulated_token_usage.completion_tokens eq 3 \
-    --save F10.ask-agent-usage-saved/get  # bug: status eq 200 && checks.0.ok eq true && checks.1.actual eq null
+    --save F10.ask-agent-usage-saved/get
   control-agent-server restart
   control-agent-server api GET "/api/conversations/$U" --max-chars 300 \
     --check stats.usage_to_metrics.default.accumulated_token_usage.completion_tokens eq 7 \
@@ -584,12 +616,9 @@ SIDE_AGENT="{\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key
   ```
   The run's usage is on GET (7 completion tokens under `default`), the ask
   answers, and the `stats` event the ask recorded reports 5 and 3 tokens
-  under `ask-agent-llm`. Expected: GET shows the same `ask-agent-llm` entry
-  right away and after a restart
-  ([#6844](https://github.com/OpenHands/software-agent-sdk/issues/6844), fix in [#6845](https://github.com/OpenHands/software-agent-sdk/pull/6845)).
-  Today GET still lists only `default`: the ask updates the live stats
-  without saving the conversation's state, GET reads the saved state, and a
-  restart right after the ask loses the entry.
+  under `ask-agent-llm`. GET shows the same `ask-agent-llm` entry right
+  away, next to `default`, and still after a restart: the ask saves its
+  usage with the conversation's state.
 
 ## Gotchas
 
@@ -629,11 +658,9 @@ SIDE_AGENT="{\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key
   Each call records and pushes one `stats` `ConversationStateUpdateEvent`
   whose `usage_to_metrics` includes an `ask-agent-llm` entry
   (`F10.ask-agent` checks the total count), so a client that counts events
-  around an ask sees one more. GET's `stats` does not show the
-  `ask-agent-llm` entry until the conversation's state is next saved (a
-  message, a run), and a restart before that loses it
-  (`F10.ask-agent-usage-saved`,
-  [#6844](https://github.com/OpenHands/software-agent-sdk/issues/6844)). It passes the agent's tools to
+  around an ask sees one more. The same entry is saved with the
+  conversation's state, so GET and a restarted server show it
+  (`F10.ask-agent-usage-saved`). It passes the agent's tools to
   the model and returns the first text block, so on a conversation with no
   messages yet DeepSeek's answer came back as an empty `response` (200).
 - `fork` and `navigate` return `ConversationInfo` with

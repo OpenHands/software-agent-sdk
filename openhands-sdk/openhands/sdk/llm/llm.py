@@ -18,6 +18,7 @@ from collections.abc import (
 from contextvars import ContextVar
 from typing import (
     TYPE_CHECKING,
+    Annotated,
     Any,
     ClassVar,
     Literal,
@@ -35,8 +36,6 @@ from pydantic import (
     SecretStr,
     TypeAdapter,
     computed_field,
-    field_serializer,
-    field_validator,
     model_validator,
 )
 from pydantic.json_schema import SkipJsonSchema
@@ -69,7 +68,7 @@ from openhands.sdk.llm.utils.runtime_metadata import (
 )
 from openhands.sdk.settings.metadata import SettingProminence, field_meta
 from openhands.sdk.utils.deprecation import warn_deprecated
-from openhands.sdk.utils.pydantic_secrets import serialize_secret, validate_secret
+from openhands.sdk.utils.pydantic_secrets import SecretField
 
 
 if TYPE_CHECKING:  # type hints only, avoid runtime import cycle
@@ -222,9 +221,8 @@ JOINT_BUDGET_MIN_OUTPUT_TOKENS: Final[int] = 1024
 # registry) for the same underlying API.
 _JOINT_BUDGET_PROVIDER_PREFIXES: Final[tuple[str, ...]] = ("bedrock",)
 
-# Secret-bearing fields on LLM. Kept as a single source of truth so callers that
-# need to walk secrets (e.g. cipher-aware decryption on the save path) stay in
-# sync with the serializer below.
+# The ``SecretField`` fields of LLM, for callers that walk secrets (e.g.
+# cipher-aware decryption on the save path).
 LLM_SECRET_FIELDS: Final[tuple[str, ...]] = (
     "api_key",
     "aws_access_key_id",
@@ -295,7 +293,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         description="Model name.",
         json_schema_extra=field_meta(SettingProminence.CRITICAL),
     )
-    api_key: str | SecretStr | None = Field(
+    api_key: Annotated[str | SecretStr | None, SecretField()] = Field(
         default=None,
         description="API key.",
         json_schema_extra=field_meta(
@@ -341,15 +339,15 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         json_schema_extra=field_meta(),
     )
 
-    aws_access_key_id: str | SecretStr | None = Field(
+    aws_access_key_id: Annotated[str | SecretStr | None, SecretField()] = Field(
         default=None,
         json_schema_extra=field_meta(),
     )
-    aws_secret_access_key: str | SecretStr | None = Field(
+    aws_secret_access_key: Annotated[str | SecretStr | None, SecretField()] = Field(
         default=None,
         json_schema_extra=field_meta(),
     )
-    aws_session_token: str | SecretStr | None = Field(
+    aws_session_token: Annotated[str | SecretStr | None, SecretField()] = Field(
         default=None,
         json_schema_extra=field_meta(),
     )
@@ -758,13 +756,6 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             _serialized_is_subscription.set(bool(data.get("is_subscription")))
         return data
 
-    @field_validator(
-        "api_key", "aws_access_key_id", "aws_secret_access_key", "aws_session_token"
-    )
-    @classmethod
-    def _validate_secrets(cls, v: str | SecretStr | None, info) -> SecretStr | None:
-        return validate_secret(v, info)
-
     @model_validator(mode="before")
     @classmethod
     def _coerce_inputs(cls, data):
@@ -1015,13 +1006,6 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         # which would create noisy duplicate error logs.
         # The completion()/responses() exception handlers call Telemetry.on_error
         # after retries are exhausted (final failure), which is what we want to log.
-
-    # =========================================================================
-    # Serializers
-    # =========================================================================
-    @field_serializer(*LLM_SECRET_FIELDS, when_used="always")
-    def _serialize_secrets(self, v: SecretStr | None, info):
-        return serialize_secret(v, info)
 
     # =========================================================================
     # Public API
@@ -1364,7 +1348,9 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         return decorate
 
     async def _anext_with_idle_timeout(
-        self, iterator: AsyncIterator[_T], timeout: float
+        self,
+        iterator: AsyncIterator[_T],
+        timeout: float,  # noqa: ASYNC109 - this function is the cancel scope
     ) -> _T:
         """Await one chunk, converting only this idle timer's own expiry.
 
@@ -1656,7 +1642,11 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         has_tools_flag = bool(cc_tools) and use_native_fc
         # Behavior-preserving: delegate to select_chat_options
         call_kwargs = select_chat_options(
-            self, kwargs, has_tools=has_tools_flag, call_context=call_context
+            self,
+            kwargs,
+            has_tools=has_tools_flag,
+            call_context=call_context,
+            gateway_provider=None if self.is_subscription else self._provider_info,
         )
 
         # 3a) joint input/output budget clamp (e.g. Bedrock-Anthropic)
@@ -1801,7 +1791,12 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
 
         # Normalize/override Responses kwargs consistently
         call_kwargs = select_responses_options(
-            self, kwargs, include=include, store=store, call_context=call_context
+            self,
+            kwargs,
+            include=include,
+            store=store,
+            call_context=call_context,
+            gateway_provider=None if self.is_subscription else self._provider_info,
         )
 
         # Request context for telemetry (always include context_window for metrics)
@@ -2743,6 +2738,21 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             **kwargs,
         }
 
+    @staticmethod
+    def _combine_chat_stream(
+        chunks: list[ModelResponseStream], messages: list[dict[str, Any]]
+    ) -> ModelResponse:
+        response = litellm.stream_chunk_builder(chunks, messages=messages)
+        assert isinstance(response, ModelResponse), (
+            f"Expected ModelResponse, got {type(response)}"
+        )
+        # LiteLLM's builder drops extra fields from its streamed chunks.
+        for chunk in reversed(chunks):
+            end_turn = (chunk.model_extra or {}).get("end_turn")
+            if isinstance(end_turn, bool):
+                return response.model_copy(update={"end_turn": end_turn})
+        return response
+
     def _transport_call(
         self,
         *,
@@ -2771,7 +2781,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 for chunk in stream:
                     on_token(chunk)
                     chunks.append(chunk)
-                ret = litellm.stream_chunk_builder(chunks, messages=messages)
+                ret = self._combine_chat_stream(chunks, messages)
 
             assert isinstance(ret, ModelResponse), (
                 f"Expected ModelResponse, got {type(ret)}"
@@ -2824,7 +2834,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                         for chunk in synced_chunks:
                             await _invoke_token_callback(on_token, chunk)
                             chunks.append(chunk)
-                    ret = litellm.stream_chunk_builder(chunks, messages=messages)
+                    ret = self._combine_chat_stream(chunks, messages)
 
                 assert isinstance(ret, ModelResponse), (
                     f"Expected ModelResponse, got {type(ret)}"
@@ -3546,7 +3556,9 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         return template_messages
 
     @classmethod
-    def from_persisted(cls, data: Any, *, context: dict[str, Any] | None = None) -> LLM:
+    def from_persisted(
+        cls, data: Any, *, context: Mapping[str, Any] | None = None
+    ) -> LLM:
         """Load a persisted LLM profile payload, applying schema migrations."""
         if not isinstance(data, dict):
             return cls.model_validate(data, context=context)
@@ -3573,7 +3585,9 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             return create_subscription_llm_from_config(llm)
         return llm
 
-    def to_persisted(self, *, context: dict[str, Any] | None = None) -> dict[str, Any]:
+    def to_persisted(
+        self, *, context: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
         """Serialize this LLM for profile persistence."""
         data = self.model_dump(mode="json", exclude_none=True, context=context)
         if data.get("auth_type") == "subscription":
@@ -3588,13 +3602,13 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
     # =========================================================================
     @classmethod
     def load_from_json(
-        cls, json_path: str, *, context: dict[str, Any] | None = None
+        cls, json_path: str, *, context: Mapping[str, Any] | None = None
     ) -> LLM:
         """Load an LLM instance from a JSON file.
 
         Args:
             json_path: Path to the JSON file containing LLM configuration.
-            context: Optional validation context (e.g., ``{"cipher": cipher}``
+            context: Optional validation context (e.g., ``cipher_context(cipher)``
                 for decrypting secrets stored at rest).
 
         Returns:
