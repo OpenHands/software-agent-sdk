@@ -83,7 +83,7 @@ async def test_astep_releases_state_lock_during_llm_call():
     convo._step_holds_state_lock = True
     with convo._state:
         assert convo._state._lock.locked()
-        await agent.astep(convo, on_event=[].append)
+        await convo.agent.astep(convo, on_event=[].append)
         # The context manager restored the lock (same thread) and the flag.
         assert convo._state._lock.owned()
         assert convo._step_holds_state_lock is True
@@ -109,7 +109,7 @@ async def test_direct_astep_without_lock_is_unaffected():
     convo.send_message("hello")
 
     # No `with convo._state:` here — the lock is not held on entry.
-    await agent.astep(convo, on_event=[].append)
+    await convo.agent.astep(convo, on_event=[].append)
 
     assert llm._probe["locked_during_call"] is False
     assert llm._probe["worker_acquired_during_call"] is True
@@ -151,7 +151,7 @@ async def test_pause_during_llm_call_is_persisted_at_once(tmp_path):
     convo._step_holds_state_lock = True
     with convo._state:
         convo._state.execution_status = ConversationExecutionStatus.RUNNING
-        await agent.astep(convo, on_event=[].append)
+        await convo.agent.astep(convo, on_event=[].append)
         # Back under the lock, the step's deferred-save depth is restored.
         assert convo._state._save_depth == 1
 
@@ -198,6 +198,6 @@ async def test_secret_posted_during_llm_call_is_persisted_at_once(tmp_path):
     # put it in the file.
     convo._step_holds_state_lock = True
     with convo._state:
-        await agent.astep(convo, on_event=[].append)
+        await convo.agent.astep(convo, on_event=[].append)
 
     assert llm._probe["saved_names"] == ["POSTED_MID_STEP"]
