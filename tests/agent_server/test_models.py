@@ -138,7 +138,7 @@ def test_stored_conversation_has_no_field_for_what_the_conversation_state_owns()
 
 
 def test_conversation_config_keeps_the_fields_released_servers_read():
-    """Agent-servers up to 1.62.0 build their record on ``ConversationConfig``
-    and read these fields from it, and they do not pin the SDK version they run
-    on."""
+    """Every agent-server released before this change (1.66.0 and earlier)
+    builds its record on ``ConversationConfig`` and reads these fields from it,
+    and none of them pins the SDK version it runs on."""
     assert _START_ONLY_FIELDS <= set(ConversationConfig.model_fields)
