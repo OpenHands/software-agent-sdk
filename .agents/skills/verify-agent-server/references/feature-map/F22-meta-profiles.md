@@ -45,6 +45,7 @@ Routes: `GET /api/meta-profiles`, `GET /api/meta-profiles/{name}`,
 - `F22.activate-acp`: on ACP agent settings, where no routing tool can be attached, activation answers 200 `applied: false` with `Meta-profile '<name>' not activated: ...`, and `active_meta_profile` stays `null` in the list and in settings (as LLM-profile activation reports `llm_applied: false`).
 - `F22.corrupt-files`: a meta-profile file that is not valid JSON or not an object is left out of the list and answers 400 `Failed to load meta-profile ...` on `GET` and `activate`; saving over it repairs it.
 - `F22.corrupt-settings`: with an unreadable `settings.json`, activation is refused with 409 (as LLM-profile activation does) and the file is left untouched.
+- `F22.corrupt-settings-reads`: with an unreadable `settings.json`, the list answers 409 `Settings file is corrupted or encrypted with a different key` and DELETE of a stored meta-profile is 409 with its file still there; `GET` by name (which reads only the meta-profile file) stays 200, and the delete works once the file is restored.
 - `F22.store-busy`: while another process holds the meta-profile store's lock, a save and a delete each wait out the 30-second lock timeout and answer 503 `Meta-profile store is busy. Please retry.` without changing anything; once the lock is free the same save is 201.
 - `F22.store-busy-responsive`: while a meta-profile save waits for the store lock, the server keeps answering other requests (`GET /alive` within 3 seconds).
 - `F22.limit`: with 50 meta-profiles stored, creating another is 409 `Meta-profile limit reached (50)` while overwriting an existing one still answers 201.
@@ -109,7 +110,7 @@ Preconditions:
   lock for about 66 seconds and `F22.store-busy-responsive` for about 40;
   `F22.persistence-dir` launches and stops a second server.
 - The bullets that change shared state (`F22.empty-router`,
-  `F22.activate-acp`, `F22.corrupt-settings`) undo it in an `EXIT` trap, so
+  `F22.activate-acp`, `F22.corrupt-settings`, `F22.corrupt-settings-reads`) undo it in an `EXIT` trap, so
   the bullets after them find the same state whether their assertion held or
   not.
 
@@ -527,6 +528,34 @@ Preconditions:
   does for the same file (the control above), without naming the settings
   path. The file is left as written in both cases and is put back
   afterwards.
+- **List and delete over unreadable settings (`F22.corrupt-settings-reads`).**
+  The same truncated `settings.json`, with a throwaway meta-profile to try
+  to delete. An `EXIT` trap puts the file back and removes the throwaway.
+  ```sh
+  S="$AGENT_SERVER_VERIFY_RUN/home/.openhands/settings.json"
+  cp -p "$S" "$S.qa-f22-reads-bak"
+  restore_reads() { if test -e "$S.qa-f22-reads-bak"; then mv "$S.qa-f22-reads-bak" "$S"; fi; control-agent-server api DELETE /api/meta-profiles/qa-f22-doomed --expect 200,409 >/dev/null || true; }
+  trap restore_reads EXIT
+  control-agent-server api POST /api/meta-profiles/qa-f22-doomed --json '{"classifier_model": "deepseek-flash", "classes": [{"description": "qa doomed", "model": "deepseek-pro"}]}' --expect 201
+  printf '{"agent_settings": ' > "$S"
+  control-agent-server api GET /api/meta-profiles --expect 409 \
+    --check detail eq 'Settings file is corrupted or encrypted with a different key' --save F22.corrupt-settings-reads/list
+  control-agent-server api GET /api/meta-profiles/qa-f22-doomed --expect 200 --check name eq qa-f22-doomed
+  control-agent-server api DELETE /api/meta-profiles/qa-f22-doomed --expect 409 \
+    --check detail eq 'Settings file is corrupted or encrypted with a different key' --save F22.corrupt-settings-reads/delete
+  control-agent-server state ls 'home/.openhands/meta-profiles/qa-f22-doomed.json' --expect-count 1
+  test "$(cat "$S")" = '{"agent_settings": '
+  mv "$S.qa-f22-reads-bak" "$S"
+  control-agent-server api GET /api/meta-profiles --expect 200 --check meta_profiles contains '"name": "qa-f22-doomed"'
+  control-agent-server api DELETE /api/meta-profiles/qa-f22-doomed --expect 200
+  control-agent-server state ls 'home/.openhands/meta-profiles/qa-f22-doomed.json' --expect-count 0
+  ```
+  Over the unreadable file the list is 409 (it would otherwise report an
+  `active_meta_profile` taken from default settings), `GET` by name is
+  still 200, and DELETE refuses before removing anything, so the file is
+  still on disk and the settings text is left as written. With the
+  original back the list shows `qa-f22-doomed` again and the delete goes
+  through.
 - **Store busy (`F22.store-busy`).** Another process (here `flock`, standing
   in for a second server or an SDK `MetaProfileStore` on the same
   persistence directory) holds the store's lock for 66 seconds while a save
