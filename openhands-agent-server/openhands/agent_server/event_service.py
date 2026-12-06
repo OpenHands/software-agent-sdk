@@ -317,6 +317,7 @@ class EventService:
     _explicit_interrupt_generation: int = field(default=0, init=False)
     _closing: bool = field(default=False, init=False)
     _run_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
+    _secret_update_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
     _gateway_run_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
     _active_gateway_runs: int = field(default=0, init=False)
     _callback_wrapper: AsyncCallbackWrapper | None = field(default=None, init=False)
@@ -2457,31 +2458,32 @@ class EventService:
         """Update secrets in the conversation."""
         if not self._conversation:
             raise ServiceInactive()
-        if CODEX_AUTH_SECRET_NAME in self.credential_bindings:
-            secrets = dict(secrets)
-            secrets.pop(CODEX_AUTH_SECRET_NAME, None)
+        async with self._secret_update_lock:
+            if CODEX_AUTH_SECRET_NAME in self.credential_bindings:
+                secrets = dict(secrets)
+                secrets.pop(CODEX_AUTH_SECRET_NAME, None)
 
-        stored = self.stored
-        profile = stored.launched_agent_profile
-        if profile is not None and profile.secret_refs is not None and secrets:
-            next_secret_refs = list(profile.secret_refs)
-            known_secret_refs = set(next_secret_refs)
-            for name in secrets:
-                if name not in known_secret_refs:
-                    next_secret_refs.append(name)
-                    known_secret_refs.add(name)
-            if next_secret_refs != profile.secret_refs:
-                stored = stored.model_copy(
-                    update={
-                        "launched_agent_profile": profile.model_copy(
-                            update={"secret_refs": next_secret_refs}
-                        )
-                    }
-                )
+            stored = self.stored
+            profile = stored.launched_agent_profile
+            if profile is not None and profile.secret_refs is not None and secrets:
+                next_secret_refs = list(profile.secret_refs)
+                known_secret_refs = set(next_secret_refs)
+                for name in secrets:
+                    if name not in known_secret_refs:
+                        next_secret_refs.append(name)
+                        known_secret_refs.add(name)
+                if next_secret_refs != profile.secret_refs:
+                    stored = stored.model_copy(
+                        update={
+                            "launched_agent_profile": profile.model_copy(
+                                update={"secret_refs": next_secret_refs}
+                            )
+                        }
+                    )
 
-        await self.run_state_op(self._conversation.update_secrets, secrets)
-        if stored is not self.stored:
-            await self.save_meta(stored)
+            await self.run_state_op(self._conversation.update_secrets, secrets)
+            if stored is not self.stored:
+                await self.save_meta(stored)
 
     async def set_confirmation_policy(self, policy: ConfirmationPolicyBase):
         """Set the confirmation policy for the conversation."""
