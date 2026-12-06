@@ -45,7 +45,8 @@ MESSAGE_TEXT_MAX = 2000
 _MORE_HISTORY = (
     "This leaves out earlier messages, tool calls and the rest of long texts. "
     "If you need more, look the conversation up by its id, {hex_id}, on this "
-    "server, for example with the OpenHands SDK skill"
+    "server, for example with the OpenHands SDK skill, or with the OpenHands "
+    "API if you are running in a cloud sandbox"
 )
 """Where a read stops, and how an agent that needs more finds the rest."""
 
