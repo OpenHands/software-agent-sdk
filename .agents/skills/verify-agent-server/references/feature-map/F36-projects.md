@@ -98,7 +98,7 @@ workers on `POST .../children` (F04), and the server-owned tags on a start
 - `F36.mention`: tools and headers name conversations as mentions, `[Title](conversation:<id hex>)`: `list_workers` lists each conversation that way, and a coordinator asked which conversation handles a task answers with that mention.
 - `F36.restore`: after a server restart a coordinator and a worker keep their prompt, `<PROJECT>` block and project tools, and use a project tool on their next turn; restore is main's, from the agent saved with the conversation.
 - `F36.tool-message-refuses-confirmation`: `message_worker` refuses a conversation waiting for confirmation with an error observation; the conversation stays waiting and gets no new message.
-- `F36.worker-inherits-state`: a worker starts with the confirmation policy, security analyzer and secrets its coordinator has when it starts the worker, set at runtime or at creation, with the secrets narrowed to the worker profile's `secret_refs`: under the inherited `AlwaysConfirm` its first action waits for approval, and its command gets the allowed secret's value and not the other one.
+- `F36.worker-inherits-state`: a worker starts with the confirmation policy, security analyzer and secrets its coordinator has when it starts the worker (runtime changes included), with the secrets narrowed to the worker profile's `secret_refs`: under the inherited `AlwaysConfirm` its first action waits for approval, and its command gets the allowed secret's value and not the other one.
 
 ## How to get to it (agent POV)
 
@@ -900,8 +900,8 @@ Preconditions:
   is turned off. Its child starts as any child does, copying its parent's
   tags (`project` included), and sends the coordinator no update; it joins the board when Projects is on again.
 - **A worker starts with what its coordinator has now (`F36.worker-inherits-state`).**
-  A project of its own, on a scripted `llm-stub` model, so no real model is
-  called. Its worker profile allows one secret. The coordinator's
+  A project of its own, whose coordinator and worker run on a scripted
+  `llm-stub` model. Its worker profile allows one secret. The coordinator's
   confirmation policy, security analyzer and secrets are set after it was
   created, then it starts a worker.
 
@@ -942,17 +942,24 @@ Preconditions:
   control-agent-server api POST "/api/conversations/$IM/events/respond_to_confirmation" --json '{"accept": true}' --expect 200
   control-agent-server conversation wait "$IM" --until finished --timeout 120
   test "$(cat "$IDIR/qa-f36-allowed.txt")" = qa-f36-allowed-value
+  test -e "$IDIR/qa-f36-other.txt"
   test ! -s "$IDIR/qa-f36-other.txt"
   control-agent-server state cat base_state.json --conversation "$IM" --max-chars 200 --check confirmation_policy.kind eq AlwaysConfirm \
-    --check security_analyzer.kind eq PatternSecurityAnalyzer --check secret_registry.secret_sources.QA_F36_OTHER missing
+    --check security_analyzer.kind eq PatternSecurityAnalyzer --check secret_registry.secret_sources.QA_F36_ALLOWED.value matches '^gAAAAA' \
+    --check secret_registry.secret_sources.QA_F36_OTHER missing --not-contains qa-f36-allowed-value
   ```
   The worker has `AlwaysConfirm`, `PatternSecurityAnalyzer` and the one
   secret its profile allows, none of which its coordinator was created with.
   Its first command waits for approval and has not run; once accepted it
   writes `qa-f36-allowed-value` and an empty `qa-f36-other.txt`. The worker's
-  own `base_state.json` holds the same. A server that built the worker from
-  the coordinator's creation-time copy instead would start it with
-  `NeverConfirm`, no analyzer and no secret.
+  own `base_state.json` holds the same, the secret encrypted. A server that
+  built the worker from the coordinator's creation-time copy instead would
+  start it with `NeverConfirm`, no analyzer and no secret. The recipe's own
+  assertions need no real model. When the worker's turn ends, the server
+  still judges it on the saved `resolution_judge` profile: in a family run
+  that is one request to the real model, and in a run of this bullet alone a
+  copy of the stub, which cannot judge and leaves a traceback in the server
+  log.
 - **Corrupted file (`F36.corrupted-file`).** Run last: it replaces the file.
   ```sh
   printf '{not json' > "$PJ_FILE"

@@ -59,7 +59,7 @@ Routes: `POST /api/conversations/{conversation_id}/events/respond_to_confirmatio
 - `F08.fork-after-restart`: a fork made after a server restart has the source's current confirmation policy, security analyzer and secrets (runtime changes included) in its own `base_state.json`, and its commands get the current secret value.
 - `F08.child-inherits-current`: a child started with `POST .../children` has the parent's current confirmation policy, security analyzer and secrets (runtime changes included), its commands get the current secret value, and its `meta.json` has none of them.
 - `F08.reload-after-pause`: a policy and an analyzer set at runtime are still in force after `POST /api/conversations/prepare-for-sandbox-pause` unloads the conversation and the next request loads it again.
-- `F08.upgrade-from-release`: conversations the latest released server created and never ran keep their start-time secret, policy and analyzer after the same state is restarted on this checkout.
+- `F08.upgrade-from-release`: conversations created and never run by the last release that kept start-time secrets in `meta.json` keep their start-time secret, policy and analyzer after the same state is restarted on this checkout.
 
 ## How to get to it (agent POV)
 
@@ -1046,8 +1046,10 @@ KID=$(control-agent-server api POST /api/conversations \
   ```
   The reloaded conversation still has `AlwaysConfirm` and
   `PatternSecurityAnalyzer`.
-- **Upgrade from the latest release (`F08.upgrade-from-release`).** A second
-  run starts on the newest release tag. `$UC` is created there with a
+- **Upgrade from an older release (`F08.upgrade-from-release`).** A second
+  run starts on the newest release tag that still keeps start-time secrets
+  in `meta.json` (its `models.py` has no `StoredConversationConfig`); until a
+  release contains this layout, that is the latest release. `$UC` is created there with a
   start-time secret and nothing else, `$UA` with `AlwaysConfirm` and
   `PatternSecurityAnalyzer`; neither is touched again before the same state
   is restarted on this checkout.
@@ -1055,7 +1057,13 @@ KID=$(control-agent-server api POST /api/conversations \
   Needs: `network`
   ```sh
   HERE="${AGENT_SERVER_VERIFY_CHECKOUT:-$PWD}"
-  TAG=$(git -C "$HERE" describe --tags --abbrev=0 --match 'v*')
+  TAG=
+  for t in $(git -C "$HERE" tag --list 'v*' --sort=-v:refname --merged HEAD); do
+    if git -C "$HERE" grep -q StoredConversationConfig "$t" -- openhands-agent-server/openhands/agent_server/models.py; then continue; fi
+    TAG=$t
+    break
+  done
+  test -n "$TAG"
   REL="$W/release-$TAG"
   git -C "$HERE" worktree add --detach "$REL" "$TAG" >/dev/null 2>&1
   UP=$(control-agent-server launch --new --name f08-upgrade --checkout "$REL" --timeout 900 --print-run)
@@ -1070,7 +1078,7 @@ KID=$(control-agent-server api POST /api/conversations \
     --expect 201 --field id)
   control-agent-server state cat meta.json --run "$UP" --conversation "$UC" --max-chars 200 --check secrets.QA_F08_UP.kind eq StaticSecret
   control-agent-server state cat base_state.json --run "$UP" --conversation "$UC" --max-chars 200 \
-    --check secret_registry.secret_sources.QA_F08_UP missing
+    --check secret_registry.secret_sources exists --check secret_registry.secret_sources.QA_F08_UP missing
   control-agent-server restart --run "$UP" --checkout "$HERE"
   control-agent-server conversation send "$UC" --run "$UP" --text 'Run the command.' --wait --until finished --timeout 120
   test "$(cat "$W/upgrade/qa-f08-up.txt")" = qa-f08-up-value
