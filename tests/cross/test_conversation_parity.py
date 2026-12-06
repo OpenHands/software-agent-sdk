@@ -27,6 +27,8 @@ from pydantic import SecretStr
 
 from openhands.sdk import LLM, Agent, Conversation, Message, TextContent
 from openhands.sdk.conversation.base import BaseConversation
+from openhands.sdk.conversation.impl.remote_conversation import RemoteState
+from openhands.sdk.conversation.state import ConversationState
 from openhands.sdk.event import (
     ActionEvent,
     AgentErrorEvent,
@@ -43,7 +45,7 @@ from openhands.sdk.llm.exceptions import (
     LLMContextWindowExceedError,
 )
 from openhands.sdk.llm.llm_response import LLMResponse
-from openhands.sdk.security.confirmation_policy import AlwaysConfirm
+from openhands.sdk.security.confirmation_policy import AlwaysConfirm, ExplicitConfirm
 from openhands.sdk.security.llm_analyzer import LLMSecurityAnalyzer
 from openhands.sdk.tool import (
     Action,
@@ -230,6 +232,28 @@ def _confirm_then_reject(conversation: BaseConversation) -> dict[str, Any]:
     return {"confirmation_active": active, "status_while_waiting": waiting}
 
 
+def _explicit_confirm_then_reject(conversation: BaseConversation) -> dict[str, Any]:
+    conversation.set_confirmation_policy(ExplicitConfirm())
+    conversation.send_message("Plan, then answer.")
+    conversation.run()
+    waiting = conversation.state.execution_status.value
+    state = conversation.state
+    assert isinstance(state, ConversationState | RemoteState)
+    request = state.current_confirmation
+    assert request is not None and request.pending
+    record = conversation.decide_confirmation(
+        request.request_id, approve=False, reason="Not now"
+    )
+    retry = conversation.decide_confirmation(request.request_id, approve=False)
+    return {
+        "status_while_waiting": waiting,
+        "decision": record.decision,
+        "tool_call_ids": record.tool_call_ids,
+        "decides_the_request": record.request_id == request.request_id,
+        "retry_returns_the_record": retry == record,
+    }
+
+
 def _ask_and_title(conversation: BaseConversation) -> dict[str, Any]:
     conversation.send_message("Answer.")
     conversation.run()
@@ -402,6 +426,11 @@ SCENARIOS: dict[str, Scenario] = {
                 "reject_pending_actions",
             }
         ),
+    ),
+    "explicit_confirm_then_reject": Scenario(
+        drive=_explicit_confirm_then_reject,
+        script=[_echo_call("call_1")],
+        covers=frozenset({"decide_confirmation"}),
     ),
     "ask_agent_and_generate_title": Scenario(
         drive=_ask_and_title,

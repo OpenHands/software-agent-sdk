@@ -12,13 +12,20 @@ from uuid import UUID
 from fastapi import (
     APIRouter,
     Depends,
+    Header,
     Query,
 )
 from starlette.responses import JSONResponse
 
+from openhands.agent_server.config import Config
+from openhands.agent_server.confirmation_attestation import (
+    CONFIRMATION_ATTESTATION_HEADER,
+    verify_confirmation_attestation,
+)
 from openhands.agent_server.conversation_registry import ConversationRegistry
 from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.dependencies import (
+    get_config,
     get_conversation_registry,
     get_conversation_service,
     get_event_service,
@@ -34,6 +41,7 @@ from openhands.agent_server.experimental_features import (
 from openhands.agent_server.message_sender import SenderError, sender_message_line
 from openhands.agent_server.models import (
     AskUserAnswerRequest,
+    ConfirmationResponse,
     ConfirmationResponseRequest,
     EventSortOrder,
     ReactionRequest,
@@ -53,6 +61,7 @@ from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.conversation.types import conversation_sender
 from openhands.sdk.errors import (
     Conflict,
+    Forbidden,
     Invalid,
     NotFound,
     RateLimited,
@@ -439,6 +448,8 @@ async def _run_gateway_message(
     responses=error_responses(
         {
             NotFound: "Item not found",
+            Conflict: "Stale, conflicting or missing explicit confirmation decision",
+            Forbidden: "Missing or invalid confirmation attestation",
             RateLimited: "Server conversation run capacity is full",
         }
     ),
@@ -446,10 +457,42 @@ async def _run_gateway_message(
 async def respond_to_confirmation(
     request: ConfirmationResponseRequest,
     event_service: EventService = Depends(get_event_service),
-) -> Success:
-    """Accept or reject a pending action in confirmation mode."""
-    await event_service.respond_to_confirmation(request)
-    return Success()
+    config: Config = Depends(get_config),
+    attestation: Annotated[
+        str | None, Header(alias=CONFIRMATION_ATTESTATION_HEADER)
+    ] = None,
+) -> ConfirmationResponse:
+    """Accept or reject a pending action in confirmation mode.
+
+    With the ExplicitConfirm policy, ``request_id`` must name the pending
+    confirmation request; the committed record is returned, and repeating the
+    same decision returns the same record.
+
+    A ``client_decision_id`` is accepted only with an
+    ``X-Confirmation-Attestation`` signed for exactly this decision; the
+    session API key alone never sets it. With ``managed_confirmation`` every
+    decision with a ``request_id`` needs that attestation, and it must bind
+    the request's ``actions_digest`` (``actions_sha256``).
+    """
+    actions_digest = None
+    if (
+        request.client_decision_id is not None
+        or attestation is not None
+        or (config.managed_confirmation and request.request_id is not None)
+    ):
+        actions_digest = verify_confirmation_attestation(
+            attestation,
+            config.confirmation_attestation_jwks,
+            conversation_id=event_service.stored.id,
+            request_id=request.request_id,
+            accept=request.accept,
+            client_decision_id=request.client_decision_id,
+            require_actions_digest=config.managed_confirmation,
+        )
+    record = await event_service.respond_to_confirmation(
+        request, actions_digest=actions_digest
+    )
+    return ConfirmationResponse(record=record)
 
 
 reaction_router = APIRouter(

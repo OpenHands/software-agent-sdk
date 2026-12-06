@@ -10,16 +10,26 @@ from openhands.sdk import LLM, Agent
 from openhands.sdk.conversation.impl.local_conversation import LocalConversation
 from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.hooks.config import HookConfig, HookDefinition, HookMatcher
+from openhands.sdk.security.confirmation_policy import AlwaysConfirm, ExplicitConfirm
+from openhands.sdk.security.llm_analyzer import LLMSecurityAnalyzer
 from openhands.sdk.subagent.registry import (
     _reset_registry_for_tests,
     register_agent,
 )
 from openhands.sdk.subagent.schema import AgentDefinition
+from openhands.sdk.testing import TestLLM
 from openhands.tools.preset import register_builtins_agents
 from openhands.tools.task.manager import (
+    EXPLICIT_CONFIRMATION_UNAVAILABLE,
     Task,
     TaskManager,
     TaskStatus,
+)
+from tests.sdk.conversation.explicit_confirmation_fixture import (
+    MARKER_ENV,
+    make_agent,
+    text,
+    tool_calls,
 )
 
 
@@ -1169,3 +1179,114 @@ class TestRunErrorSurfacing:
             cast(LocalConversation, conv), ConversationExecutionStatus.STUCK
         )
         assert "stuck" in detail.lower()
+
+
+@pytest.fixture
+def gated_child(tmp_path, monkeypatch):
+    """A registered sub-agent whose first reply is one marker tool call.
+
+    ``LocalConversation.run`` is capped so a confirmation busy loop fails the
+    test instead of hanging it.
+    """
+    _reset_registry_for_tests()
+    marker = tmp_path / "marker"
+    monkeypatch.setenv(MARKER_ENV, str(marker))
+    child_agent = make_agent(tool_calls("a"), text())
+    register_agent(
+        name="gated",
+        factory_func=lambda _llm: child_agent,
+        description="Calls the marker tool once.",
+    )
+    real_run = LocalConversation.run
+    runs: list[int] = []
+
+    def capped_run(self, *args, **kwargs):
+        runs.append(1)
+        assert len(runs) <= 3, "sub-agent confirmation loop does not terminate"
+        return real_run(self, *args, **kwargs)
+
+    monkeypatch.setattr(LocalConversation, "run", capped_run)
+    yield marker, child_agent.llm
+    _reset_registry_for_tests()
+
+
+def test_default_child_of_explicit_parent_fails_closed(tmp_path, gated_child):
+    marker, child_llm = gated_child
+    manager, parent = _manager_with_parent(tmp_path)
+    parent.set_confirmation_policy(ExplicitConfirm())
+
+    task = manager.start_task(prompt="mark a", subagent_type="gated")
+
+    assert task.status == TaskStatus.ERROR
+    assert task.error == EXPLICIT_CONFIRMATION_UNAVAILABLE
+    assert not marker.exists()
+    # One model call proposed the batch; the reply after it was never asked for.
+    assert cast(TestLLM, child_llm).remaining_responses == 1
+
+
+@pytest.mark.parametrize("approve", [True, False])
+def test_default_child_of_legacy_parent_keeps_legacy_confirmation(
+    tmp_path, gated_child, approve
+):
+    marker, _ = gated_child
+    manager, parent = _manager_with_parent(tmp_path)
+    parent.set_confirmation_policy(AlwaysConfirm())
+    manager._confirmation_handler = lambda _task_id, _pending: approve
+
+    task = manager.start_task(prompt="mark a", subagent_type="gated")
+
+    assert task.status == TaskStatus.COMPLETED
+    assert marker.exists() is approve
+
+
+@pytest.mark.parametrize("permission_mode", [None, "never_confirm"])
+def test_child_of_explicit_parent_runs_under_its_policy_and_analyzer(
+    tmp_path, gated_child, monkeypatch, permission_mode
+):
+    """The parent's analyzer and ExplicitConfirm reach the sub-agent before it
+    runs, and a definition's permission_mode cannot replace them."""
+    marker, _ = gated_child
+    register_agent(
+        name="gated_definition",
+        factory_func=lambda _llm: make_agent(tool_calls("a"), text()),
+        description=AgentDefinition(
+            name="gated_definition",
+            description="Calls the marker tool once.",
+            permission_mode=permission_mode,
+        ),
+    )
+    parent = LocalConversation(
+        agent=Agent(llm=_make_llm(), tools=[]),
+        workspace=str(tmp_path),
+        visualizer=None,
+        delete_on_close=False,
+        managed_confirmation=True,
+    )
+    analyzer = LLMSecurityAnalyzer()
+    parent.set_security_analyzer(analyzer)
+    parent.set_confirmation_policy(ExplicitConfirm())
+    manager = TaskManager()
+    manager._ensure_parent(parent)
+    seen: list[tuple] = []
+    real_run = LocalConversation.run
+
+    def recording_run(self, *args, **kwargs):
+        if self is not parent:
+            state = self.state
+            seen.append(
+                (
+                    state.confirmation_policy,
+                    state.security_analyzer,
+                    self.managed_confirmation,
+                )
+            )
+        return real_run(self, *args, **kwargs)
+
+    monkeypatch.setattr(LocalConversation, "run", recording_run)
+
+    task = manager.start_task(prompt="mark a", subagent_type="gated_definition")
+
+    assert seen[0] == (ExplicitConfirm(), analyzer, True)
+    assert task.status == TaskStatus.ERROR
+    assert task.error == EXPLICIT_CONFIRMATION_UNAVAILABLE
+    assert not marker.exists()

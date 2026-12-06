@@ -20,7 +20,9 @@ from openhands.sdk.event import (
     ActionEvent,
     AgentErrorEvent,
     CondensationRequest,
+    ConfirmationDecisionEvent,
     ConversationStateUpdateEvent,
+    LLMConvertibleEvent,
     MessageEvent,
     ObservationEvent,
     PauseEvent,
@@ -524,6 +526,40 @@ def test_visualizer_user_reject_observation_panel():
     assert "User Rejected Action" in output
     # ensure the reason is part of the rendered text
     assert "User rejected the proposed action." in output
+
+
+def test_visualizer_confirmation_decision_panel(caplog):
+    """The explicit-confirmation audit event renders without the unknown warning."""
+    from rich.console import Console
+
+    visualizer = DefaultConversationVisualizer()
+    event = ConfirmationDecisionEvent(
+        source="user",
+        request_id="req_1",
+        decision_id="dec_1",
+        decision="approved",
+        action_ids=["action_1", "action_2"],
+        tool_call_ids=["call_1", "call_2"],
+        decided_at="2026-12-03T10:00:00+00:00",
+    )
+
+    with caplog.at_level("WARNING"):
+        block = visualizer._create_event_block(event)
+    assert block is not None
+    assert "not registered" not in caplog.text
+
+    console = Console(width=200)
+    with console.capture() as capture:
+        console.print(block)
+    output = capture.get()
+
+    assert "Confirmation Decision" in output
+    assert (
+        "approved request=req_1 actions=2 decided_at=2026-12-03T10:00:00+00:00"
+        in output
+    )
+    # An audit record only: it is never sent to the LLM.
+    assert not isinstance(event, LLMConvertibleEvent)
 
 
 def test_visualizer_condensation_request_panel():

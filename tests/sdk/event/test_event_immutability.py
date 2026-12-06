@@ -4,6 +4,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, Self
 
 import pytest
+from pydantic import ValidationError
 
 from openhands.sdk.event import (
     ActionEvent,
@@ -248,6 +249,22 @@ def test_user_reject_observation_rejection_source():
         rejection_source="hook",
     )
     assert hook_event.rejection_source == "hook"
+
+
+def test_user_reject_observation_keeps_released_rejection_source_contract():
+    """Released clients only accept 'user' and 'hook'; explicit-confirmation
+    supersession is reported by ConfirmationDecisionEvent instead."""
+    schema = UserRejectObservation.model_json_schema()
+    assert schema["properties"]["rejection_source"]["enum"] == ["user", "hook"]
+    with pytest.raises(ValidationError):
+        UserRejectObservation.model_validate(
+            {
+                "action_id": "test_action_id",
+                "tool_name": "test_tool",
+                "tool_call_id": "test_call_id",
+                "rejection_source": "superseded",
+            }
+        )
 
 
 def test_agent_error_event_is_frozen():

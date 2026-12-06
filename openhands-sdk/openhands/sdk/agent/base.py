@@ -9,7 +9,7 @@ from collections import Counter
 from collections.abc import Generator, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from pydantic import (
     BaseModel,
@@ -117,6 +117,12 @@ class AgentBase(DiscriminatedUnionMixin, ABC):
         frozen=True,
         arbitrary_types_allowed=True,
     )
+
+    # Whether every tool call this agent runs goes through
+    # ``LocalConversation.begin_tool_dispatch``, so ``ExplicitConfirm`` can
+    # gate it. Only read from the agent's own class, never inherited: a
+    # subclass must set it again after checking its own tool execution.
+    supports_explicit_confirmation: ClassVar[bool] = False
 
     llm: SerializeAsAny[LLM] = Field(
         ...,

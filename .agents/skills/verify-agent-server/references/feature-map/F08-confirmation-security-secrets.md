@@ -32,6 +32,7 @@ Routes: `POST /api/conversations/{conversation_id}/events/respond_to_confirmatio
 - `F08.confirm-errors`: a missing or non-boolean `accept` and a malformed id are 422; an unknown conversation is 404; no key is 401.
 - `F08.confirm-capacity`: with the server's run capacity full, accept is 429 and leaves the action pending and unrun; reject still works; accept on a running conversation is a 200 no-op.
 - `F08.confirm-real`: DeepSeek flash under `AlwaysConfirm` stops before its terminal command and finishes the task once its actions are accepted.
+- `F08.explicit-confirm`: under `{"kind": "ExplicitConfirm", "policy": {...}}` a paused batch gets a fresh `confirmation_records[-1].request_id`; `run` leaves it waiting, while `accept` without `request_id` and a policy or analyzer change are refused (409); none of them runs it; `{"accept": ..., "request_id": ...}` commits one decision (returned as `record`), repeating it returns the same record, the opposite decision or an unknown id is 409, and an approval runs exactly that batch once.
 - `F08.analyzer-set-clear`: `POST .../security_analyzer` sets `PatternSecurityAnalyzer` or `LLMSecurityAnalyzer` and clears it with `null`; GET, `base_state.json` and the socket reflect each change.
 - `F08.analyzer-errors`: a missing `security_analyzer` field and an unknown kind are 422; an unknown conversation is 404; no key is 401; the stored analyzer is unchanged.
 - `F08.confirm-risky`: under `ConfirmRisky` with `PatternSecurityAnalyzer`, a low-risk command runs unasked and `rm -rf` waits for confirmation; once the analyzer is cleared, an unrated command waits too.
@@ -353,6 +354,40 @@ KID=$(control-agent-server api POST /api/conversations \
   tolerates a model that adds a check command (each is accepted) and a
   status read that is still `waiting_for_confirmation` right after an accept
   (a repeated accept is a no-op).
+- **Explicit decisions (`F08.explicit-confirm`).** A conversation started
+  under `ExplicitConfirm` wrapping `AlwaysConfirm` parks one terminal batch;
+  only a decision naming its `request_id` settles it.
+  ```sh
+  mkdir -p "$W/explicit"
+  EXPLICIT_AGENT=$(stub_agent qa-f08-explicit --step 'tool:terminal:{"command":"echo qa-explicit >> qa-f08-explicit.txt"}' --step "$FINISH")
+  EX=$(control-agent-server api POST /api/conversations \
+    --json "{\"workspace\": {\"working_dir\": \"$W/explicit\"}, \"agent\": $EXPLICIT_AGENT, \"autotitle\": false, \"confirmation_policy\": {\"kind\": \"ExplicitConfirm\", \"policy\": {\"kind\": \"AlwaysConfirm\"}}, \"initial_message\": $MSG}" \
+    --expect 201 --field id)
+  control-agent-server conversation wait "$EX" --until waiting_for_confirmation --timeout 120
+  REQ=$(control-agent-server api GET "/api/conversations/$EX" --field confirmation_records.-1.request_id)
+  control-agent-server api GET "/api/conversations/$EX" --check confirmation_records.-1.decision eq null --save F08.explicit-confirm/waiting
+  control-agent-server api POST "/api/conversations/$EX/run" --expect 200
+  control-agent-server conversation wait "$EX" --until waiting_for_confirmation --timeout 60
+  control-agent-server api POST "/api/conversations/$EX/events/respond_to_confirmation" --json '{"accept": true}' --expect 409
+  control-agent-server api POST "/api/conversations/$EX/confirmation_policy" --json '{"policy": {"kind": "NeverConfirm"}}' --expect 409
+  control-agent-server api POST "/api/conversations/$EX/security_analyzer" --json '{"security_analyzer": {"kind": "PatternSecurityAnalyzer"}}' --expect 409
+  control-agent-server api GET "/api/conversations/$EX" --check execution_status eq waiting_for_confirmation \
+    --check confirmation_policy.kind eq ExplicitConfirm --check security_analyzer eq null
+  test ! -e "$W/explicit/qa-f08-explicit.txt"
+  DID=$(control-agent-server api POST "/api/conversations/$EX/events/respond_to_confirmation" \
+    --json "{\"accept\": true, \"request_id\": \"$REQ\"}" --expect 200 --field record.decision_id)
+  control-agent-server api POST "/api/conversations/$EX/events/respond_to_confirmation" --json "{\"accept\": true, \"request_id\": \"$REQ\"}" \
+    --expect 200 --check record.decision_id eq "$DID" --check record.decision eq approved --save F08.explicit-confirm/repeat
+  control-agent-server api POST "/api/conversations/$EX/events/respond_to_confirmation" --json "{\"accept\": false, \"request_id\": \"$REQ\"}" --expect 409
+  control-agent-server api POST "/api/conversations/$EX/events/respond_to_confirmation" --json "{\"accept\": true, \"request_id\": \"$NOPE\"}" --expect 409
+  control-agent-server conversation wait "$EX" --until finished --timeout 120
+  test "$(wc -l < "$W/explicit/qa-f08-explicit.txt")" -eq 1
+  ```
+  The batch waits with a fresh undecided request; `run`, a legacy accept, a
+  policy change and an analyzer change leave it waiting and unrun (the last
+  three are 409). The `request_id` approval returns a record, repeating it
+  returns the same `decision_id`, the opposite decision and an unknown id
+  are 409, and the command ran exactly once before the run finished.
 - **Set and clear the analyzer (`F08.analyzer-set-clear`).** On the idle
   conversation from the first bullet.
   ```sh

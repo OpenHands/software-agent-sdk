@@ -45,6 +45,7 @@ def _conversation_tag_attributes(
 
 if TYPE_CHECKING:
     from openhands.sdk.agent.base import AgentBase
+    from openhands.sdk.conversation.confirmation import ConfirmationRecord
     from openhands.sdk.conversation.secret_registry import SecretRegistry
     from openhands.sdk.conversation.state import ConversationExecutionStatus
     from openhands.sdk.hooks import HookConfig
@@ -316,6 +317,14 @@ class BaseConversation(ABC):
     def reject_pending_actions(
         self, reason: str = "User rejected the action"
     ) -> None: ...
+
+    def decide_confirmation(
+        self, request_id: str, approve: bool, reason: str | None = None
+    ) -> "ConfirmationRecord":
+        """Approve or reject a pending ``ExplicitConfirm`` request by its id."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support explicit confirmation"
+        )
 
     @abstractmethod
     def pause(self) -> None: ...

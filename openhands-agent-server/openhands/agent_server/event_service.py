@@ -47,6 +47,10 @@ from openhands.sdk.agent.acp_file_credentials import (
 )
 from openhands.sdk.agent.stream_context import StreamProgress
 from openhands.sdk.conversation.base import BaseConversation
+from openhands.sdk.conversation.confirmation import (
+    ConfirmationConflict,
+    ConfirmationRecord,
+)
 from openhands.sdk.conversation.event_store import (
     UNREADABLE_EVENT_FILE_CODE,
     EventLog,
@@ -68,6 +72,7 @@ from openhands.sdk.conversation.impl.local_conversation import (
     ACP_INFLIGHT_PROMPT_USER_MESSAGE_ID,
     ACP_SUPERSEDE_INFLIGHT_PROMPT,
     LocalConversation,
+    require_explicit_confirmation_support,
 )
 from openhands.sdk.conversation.persistence_const import BASE_STATE, EVENTS_DIR
 from openhands.sdk.conversation.response_utils import get_agent_final_response
@@ -86,6 +91,7 @@ from openhands.sdk.credential import (
     HttpVersionedCredentialBinding,
     VersionedCredentialBinding,
 )
+from openhands.sdk.errors import Invalid
 from openhands.sdk.event import (
     AgentErrorEvent,
     ObservationBaseEvent,
@@ -111,7 +117,11 @@ from openhands.sdk.llm.streaming import LLMStreamChunk
 from openhands.sdk.mcp.config import MCPServer
 from openhands.sdk.mcp.utils import MCPToolProvider
 from openhands.sdk.security.analyzer import SecurityAnalyzerBase
-from openhands.sdk.security.confirmation_policy import ConfirmationPolicyBase
+from openhands.sdk.security.confirmation_policy import (
+    AlwaysConfirm,
+    ConfirmationPolicyBase,
+    ExplicitConfirm,
+)
 from openhands.sdk.utils.async_utils import AsyncCallbackWrapper
 from openhands.sdk.utils.cipher import Cipher
 from openhands.sdk.utils.files import atomic_write_text
@@ -132,6 +142,22 @@ logger = get_logger(__name__)
 
 _T = TypeVar("_T")
 _GIT_INIT_LOCK = threading.Lock()
+_MANAGED_NEEDS_EXPLICIT = (
+    "This server manages confirmation: conversations must use ExplicitConfirm "
+    "wrapping AlwaysConfirm, with no security analyzer"
+)
+
+
+def _is_managed_confirmation(
+    policy: ConfirmationPolicyBase, analyzer: SecurityAnalyzerBase | None
+) -> bool:
+    """Whether every tool call waits for a decision: the exact built-in types,
+    so no subclass, wrapped policy or analyzer can let a batch through."""
+    return (
+        type(policy) is ExplicitConfirm
+        and type(policy.policy) is AlwaysConfirm
+        and analyzer is None
+    )
 
 
 def _without_skill_bodies(
@@ -293,6 +319,7 @@ class EventService:
     bash_event_service: BashEventService | None = field(default=None, init=False)
     owner_instance_id: str = field(default_factory=lambda: uuid4().hex)
     lease_ttl_seconds: float = DEFAULT_LEASE_TTL_SECONDS
+    managed_confirmation: bool = False
     _conversation: LocalConversation | None = field(default=None, init=False)
     _persisted_events: EventLog | None = field(default=None, init=False)
     _pub_sub: PubSub[Event] = field(
@@ -311,6 +338,10 @@ class EventService:
     # send_message(run=True). Explicit user pause/interrupt clears it so user
     # stop intent wins over an earlier automatic restart request.
     _acp_internal_rerun_requested: bool = field(default=False, init=False)
+    # An ExplicitConfirm approval whose run was refused because a run was
+    # still wrapping up, as (request id, the stop generation it was made
+    # under); _run_and_publish starts its run unless a stop came since.
+    _parked_approval: tuple[str, int] | None = field(default=None, init=False)
     # Incremented for explicit user pause/interrupt requests. Internal ACP
     # supersede restarts compare this generation after their interrupt drains
     # so a later Stop/Pause cannot be overwritten by an automatic restart.
@@ -1383,7 +1414,109 @@ class EventService:
                 "Failed to initialize git repository at %s: %s", working_dir, e
             )
 
+    @staticmethod
+    def _report_undispatched_approval(
+        conversation: LocalConversation, approval: ConfirmationRecord
+    ) -> None:
+        """Report a restart that came before an approved batch started.
+
+        Nothing answers the waiting calls, so the approval stays valid: the
+        next run dispatches the batch once, and only while the record is
+        still bound to exactly those calls on the active branch.
+        """
+        conversation._on_event(
+            ConversationErrorEvent(
+                source="environment",
+                code="ToolDispatchNotStarted",
+                detail=(
+                    "The agent server restarted after confirmation request "
+                    f"{approval.request_id} was approved and before any of its "
+                    f"{len(approval.action_ids)} tool call(s) started. No tool "
+                    "started. The approval is kept; the next run dispatches "
+                    "exactly that batch."
+                ),
+                classification=ErrorClassification(
+                    kind=FailureKind.INTERNAL, retryable=True
+                ),
+            )
+        )
+
+    @staticmethod
+    def _report_reissued_request(conversation: LocalConversation) -> None:
+        """Report a managed restart that left calls waiting on a new request."""
+        request = conversation.state.current_confirmation
+        if request is None or not request.pending:
+            return
+        conversation._on_event(
+            ConversationErrorEvent(
+                source="environment",
+                code="ToolDispatchNotStarted",
+                detail=(
+                    "The agent server restarted before any of "
+                    f"{len(request.action_ids)} waiting tool call(s) started. "
+                    "No tool started. Approvals do not carry across a restart "
+                    f"under managed confirmation: request {request.request_id} "
+                    "asks again."
+                ),
+                classification=ErrorClassification(
+                    kind=FailureKind.INTERNAL, retryable=True
+                ),
+            )
+        )
+
+    @staticmethod
+    def _report_interrupted_tool_call(conversation: LocalConversation) -> None:
+        """Answer the first tool call a restart left without a result."""
+        state = conversation.state
+        # Crash recovery scans the full log, not the active branch: the
+        # process may have died between writing an event file and persisting
+        # the advanced HEAD, so the leaf can lag the on-disk events. (Remote
+        # branching is unsupported — #3749 — so there are no abandoned
+        # branches to exclude here anyway.)
+        unmatched_actions = ConversationState.get_unmatched_actions(state.events)
+        if unmatched_actions:
+            first_action = unmatched_actions[0]
+            # Skip if any observation-like event already exists for this
+            # tool_call_id, to avoid duplicate observations when an
+            # observation matches by tool_call_id but not action_id.
+            already_observed = any(
+                isinstance(e, ObservationBaseEvent)
+                and e.tool_call_id == first_action.tool_call_id
+                for e in state.events
+            )
+            if not already_observed:
+                # The persisted HEAD can lag this action when the process
+                # dies after writing the event file but before autosaving
+                # leaf_event_id. Parent the recovery result to the action
+                # explicitly; otherwise normal tree stamping attaches it to
+                # the stale HEAD, making the action and result siblings and
+                # leaving an orphan tool result on the active branch.
+                error_event = AgentErrorEvent(
+                    parent_id=first_action.id,
+                    tool_name=first_action.tool_name,
+                    tool_call_id=first_action.tool_call_id,
+                    error=(
+                        "A restart occurred while this tool was in progress. "
+                        "This may indicate a fatal memory error or system crash. "
+                        "The tool execution was interrupted and did not complete."
+                    ),
+                    classification=ErrorClassification(
+                        kind=FailureKind.INTERNAL, retryable=False
+                    ),
+                    recovery_reason="server_restart",
+                )
+                conversation._on_event(error_event)
+
     async def start(self):
+        # Refuse an ExplicitConfirm launch the agent cannot honor before
+        # anything is written, so no partial conversation is left behind.
+        if self.agent is not None:
+            if self.managed_confirmation and not _is_managed_confirmation(
+                self.stored.confirmation_policy, self.stored.security_analyzer
+            ):
+                raise Invalid(_MANAGED_NEEDS_EXPLICIT)
+            if isinstance(self.stored.confirmation_policy, ExplicitConfirm):
+                require_explicit_confirmation_support(self.agent)
         # Store the main event loop for cross-thread communication
         self._main_loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
         # Created here, not lazily: _emit_event_from_thread submits to it from
@@ -1530,10 +1663,23 @@ class EventService:
             observability_parent_span_context=self.stored.observability_parent_span_context,
             mcp_tool_provider=self.mcp_tool_provider,
             mcp_startup_budget=MCP_STARTUP_BUDGET_SECONDS,
+            managed_confirmation=self.managed_confirmation,
         )
 
-        conversation.set_confirmation_policy(self.stored.confirmation_policy)
-        conversation.set_security_analyzer(self.stored.security_analyzer)
+        # A persisted ExplicitConfirm conversation keeps its own policy and
+        # analyzer; meta.json can be older than base_state.json. The analyzer
+        # goes first: ExplicitConfirm fixes it once set.
+        if not conversation.state.explicit_confirmation:
+            conversation.set_security_analyzer(self.stored.security_analyzer)
+            conversation.set_confirmation_policy(self.stored.confirmation_policy)
+        # The deployment, not persisted state, decides whether confirmation
+        # is managed: a stored policy cannot opt a conversation out of it.
+        if self.managed_confirmation and not _is_managed_confirmation(
+            conversation.state.confirmation_policy,
+            conversation.state.security_analyzer,
+        ):
+            conversation.close()
+            raise Invalid(_MANAGED_NEEDS_EXPLICIT)
         # On resume the agent was unknown at construction time (loaded from
         # base_state.json), so decide token streaming now and disable it when the
         # resolved agent can't emit token callbacks.
@@ -1587,44 +1733,15 @@ class EventService:
             state.transition(
                 ConversationExecutionStatus.ERROR, "stale running status on load"
             )
-            # Crash recovery scans the full log, not the active branch: the
-            # process may have died between writing an event file and persisting
-            # the advanced HEAD, so the leaf can lag the on-disk events. (Remote
-            # branching is unsupported — #3749 — so there are no abandoned
-            # branches to exclude here anyway.)
-            unmatched_actions = ConversationState.get_unmatched_actions(state.events)
-            if unmatched_actions:
-                first_action = unmatched_actions[0]
-                # Skip if any observation-like event already exists for this
-                # tool_call_id, to avoid duplicate observations when an
-                # observation matches by tool_call_id but not action_id.
-                already_observed = any(
-                    isinstance(e, ObservationBaseEvent)
-                    and e.tool_call_id == first_action.tool_call_id
-                    for e in state.events
-                )
-                if not already_observed:
-                    # The persisted HEAD can lag this action when the process
-                    # dies after writing the event file but before autosaving
-                    # leaf_event_id. Parent the recovery result to the action
-                    # explicitly; otherwise normal tree stamping attaches it to
-                    # the stale HEAD, making the action and result siblings and
-                    # leaving an orphan tool result on the active branch.
-                    error_event = AgentErrorEvent(
-                        parent_id=first_action.id,
-                        tool_name=first_action.tool_name,
-                        tool_call_id=first_action.tool_call_id,
-                        error=(
-                            "A restart occurred while this tool was in progress. "
-                            "This may indicate a fatal memory error or system crash. "
-                            "The tool execution was interrupted and did not complete."
-                        ),
-                        classification=ErrorClassification(
-                            kind=FailureKind.INTERNAL, retryable=False
-                        ),
-                        recovery_reason="server_restart",
-                    )
-                    self._conversation._on_event(error_event)
+            approval = self._conversation._undispatched_approval()
+            if approval is not None:
+                self._report_undispatched_approval(self._conversation, approval)
+            elif self.managed_confirmation:
+                # Started batches are already settled as outcome unknown; a
+                # call still waiting never started and has a new request.
+                self._report_reissued_request(self._conversation)
+            else:
+                self._report_interrupted_tool_call(self._conversation)
 
         # Likewise, no goal loop survives a reload: a last goal status that is
         # still active was left by a shutdown or crash mid-loop (close() skips
@@ -1676,7 +1793,11 @@ class EventService:
             # A re-arm for input parked while this run was wrapping up must
             # keep the permit: the caller was already told its message was
             # accepted, so a refusal here would strand it.
-            if self._rerun_requested or self._acp_internal_rerun_requested:
+            if (
+                self._rerun_requested
+                or self._acp_internal_rerun_requested
+                or self._parked_approval is not None
+            ):
                 return
         self._run_session_slot = None
         owner.release()
@@ -1687,8 +1808,16 @@ class EventService:
         *,
         run_slot: RunSlot | None = None,
         wait_for_capacity: bool = False,
+        approved_request_id: str | None = None,
+        approval_generation: int | None = None,
     ):
         """Run the conversation asynchronously in the background.
+
+        With ``approved_request_id`` (an ``ExplicitConfirm`` approval), the run
+        does any work only while that approval still authorizes the waiting
+        calls when it takes its first step. With ``approval_generation`` (the
+        stop generation the approval arrived under), it starts nothing once an
+        explicit pause, interrupt or close has come since.
 
         This method starts the conversation run in a background task and returns
         immediately.  When possible, the conversation is driven via its native
@@ -1705,10 +1834,19 @@ class EventService:
         """
         if not self._conversation or self._closing:
             raise ServiceInactive()
-        request_generation = self._explicit_interrupt_generation
+        request_generation = (
+            self._explicit_interrupt_generation
+            if approval_generation is None
+            else approval_generation
+        )
 
         # Use lock to make check-and-set atomic, preventing race conditions
         async with self._run_lock:
+            if (
+                approval_generation is not None
+                and self._explicit_interrupt_generation != approval_generation
+            ):
+                return
             # A stale internal ACP rerun is dropped before any refusal: an
             # explicit stop that landed while we waited on _run_lock must win,
             # and a refusal would make the caller re-arm the rerun.
@@ -1828,7 +1966,10 @@ class EventService:
                     )
                     if has_native_arun:
                         try:
-                            await conversation.arun()
+                            if approved_request_id is None:
+                                await conversation.arun()
+                            else:
+                                await conversation._arun_approved(approved_request_id)
                         finally:
                             # CAVEAT: on interrupt(), the CancelledError that
                             # stops arun() stops the heartbeat here too, but
@@ -1841,7 +1982,12 @@ class EventService:
                             heartbeat_stop.set()
                     else:
                         worker = loop.run_in_executor(
-                            self._run_executor, conversation.run
+                            self._run_executor,
+                            conversation.run
+                            if approved_request_id is None
+                            else partial(
+                                conversation._run_approved, approved_request_id
+                            ),
                         )
                         worker.add_done_callback(settle)
                         # Tied to the worker future itself (not the shielded
@@ -1914,8 +2060,25 @@ class EventService:
                     rerun_requested = self._rerun_requested
                     acp_internal_rerun_requested = self._acp_internal_rerun_requested
                     rerun_generation = self._explicit_interrupt_generation
+                    parked_approval = self._parked_approval
                     self._rerun_requested = False
                     self._acp_internal_rerun_requested = False
+                    self._parked_approval = None
+                    # An approval accepted (200) while this run wound down was
+                    # refused a run of its own; start it now, still only while
+                    # it authorizes exactly the waiting calls and no stop came
+                    # since it arrived (run() re-checks after each await).
+                    if parked_approval is not None:
+                        request_id, generation = parked_approval
+                        if (
+                            generation == self._explicit_interrupt_generation
+                            and await self.run_state_op(
+                                conversation._approval_dispatchable, request_id
+                            )
+                        ):
+                            await self._run_approved_or_park(
+                                request_id, generation, wait_for_capacity=True
+                            )
                     if rerun_requested:
                         status = await self._get_execution_status()
                         rerun_generation_still_valid = (
@@ -2301,15 +2464,82 @@ class EventService:
             self._goal_loop_outcome = None
             await self._schedule_goal_loop(controller, resume=True)
 
-    async def respond_to_confirmation(self, request: ConfirmationResponseRequest):
-        if request.accept:
-            try:
-                await self.run()
-            except ConversationAlreadyRunning:
-                # A no-op success.
-                logger.debug("Confirmation accepted but conversation already running")
-        else:
-            await self.reject_pending_actions(request.reason)
+    async def respond_to_confirmation(
+        self,
+        request: ConfirmationResponseRequest,
+        actions_digest: str | None = None,
+    ) -> ConfirmationRecord | None:
+        """Decide pending actions; with ``request_id``, an explicit decision.
+
+        An explicit approval schedules a run bound to that request, and only
+        while it still authorizes exactly the waiting calls: a retry after a
+        refused run (429) advances the batch, while a retry of an approval
+        that was already dispatched or retired only returns the record.
+
+        Raises:
+            ConfirmationConflict: The conversation uses ``ExplicitConfirm`` and
+                the request has no ``request_id``, or the decision is stale or
+                conflicts with the committed one.
+        """
+        conversation = self._conversation
+        if conversation is None:
+            raise ServiceInactive()
+        generation = self._explicit_interrupt_generation
+        if request.request_id is None:
+            if conversation.state.explicit_confirmation:
+                raise ConfirmationConflict(
+                    "decision_required",
+                    "This conversation requires request_id to decide confirmations",
+                )
+            if request.accept:
+                await self._run_unless_running()
+            else:
+                await self.reject_pending_actions(request.reason)
+            return None
+        record = await self.run_state_op(
+            partial(
+                conversation.decide_confirmation,
+                client_decision_id=request.client_decision_id,
+                **({"actions_digest": actions_digest} if actions_digest else {}),
+            ),
+            request.request_id,
+            request.accept,
+            request.reason,
+        )
+        if request.accept and await self.run_state_op(
+            conversation._approval_dispatchable, record.request_id
+        ):
+            await self._run_approved_or_park(record.request_id, generation)
+        return record
+
+    async def _run_unless_running(self) -> None:
+        try:
+            await self.run()
+        except ConversationAlreadyRunning:
+            # A no-op success.
+            logger.debug("Confirmation accepted but conversation already running")
+
+    async def _run_approved_or_park(
+        self, request_id: str, generation: int, *, wait_for_capacity: bool = False
+    ) -> None:
+        """Run for approval ``request_id``, or after the run in progress.
+
+        ``generation`` is the stop generation the approval arrived under; a
+        pause, interrupt or close since then wins, and the approval only stays
+        on record. A run that is wrapping up refuses a new one; the approval
+        is parked with its generation and that run starts it as it ends. A run
+        already taking steps dispatches the approved batch itself, and the
+        parked approval is then no longer dispatchable, so it starts nothing.
+        """
+        try:
+            await self.run(
+                approved_request_id=request_id,
+                approval_generation=generation,
+                wait_for_capacity=wait_for_capacity,
+            )
+        except ConversationAlreadyRunning:
+            if generation == self._explicit_interrupt_generation:
+                self._parked_approval = (request_id, generation)
 
     async def react(
         self,
@@ -2392,6 +2622,7 @@ class EventService:
             self._explicit_interrupt_generation += 1
             self._rerun_requested = False
             self._acp_internal_rerun_requested = False
+            self._parked_approval = None
             await self.run_state_op(self._conversation.pause)
             # Publish state update after pause to ensure stats are updated
             await self._publish_state_update()
@@ -2408,6 +2639,7 @@ class EventService:
                 self._explicit_interrupt_generation += 1
                 self._rerun_requested = False
                 self._acp_internal_rerun_requested = False
+                self._parked_approval = None
             self._conversation.interrupt()
             # Wait for the run task to finish so we can publish the final
             # state update (PAUSED + InterruptEvent) cleanly. The shield keeps
@@ -2483,10 +2715,26 @@ class EventService:
         if stored is not self.stored:
             await self.save_meta(stored)
 
+    def current_confirmation_settings(self) -> dict[str, object]:
+        """The conversation's confirmation policy and analyzer as they are now.
+
+        Read from the live state, which supported updates change and a reload
+        restores; ``stored`` (meta.json) can be older.
+        """
+        state = self.get_conversation().state
+        return {
+            "confirmation_policy": state.confirmation_policy,
+            "security_analyzer": state.security_analyzer,
+        }
+
     async def set_confirmation_policy(self, policy: ConfirmationPolicyBase):
         """Set the confirmation policy for the conversation."""
         if not self._conversation:
             raise ServiceInactive()
+        if self.managed_confirmation and not _is_managed_confirmation(
+            policy, self._conversation.state.security_analyzer
+        ):
+            raise Invalid(_MANAGED_NEEDS_EXPLICIT)
         await self.run_state_op(self._conversation.set_confirmation_policy, policy)
 
     async def set_max_budget_per_run(self, max_budget_per_run: float | None) -> None:
@@ -2509,6 +2757,8 @@ class EventService:
         """Set the security analyzer for the conversation."""
         if not self._conversation:
             raise ServiceInactive()
+        if self.managed_confirmation and security_analyzer is not None:
+            raise Invalid(_MANAGED_NEEDS_EXPLICIT)
         await self.run_state_op(
             self._conversation.set_security_analyzer, security_analyzer
         )
@@ -2561,6 +2811,7 @@ class EventService:
         self._explicit_interrupt_generation += 1
         self._rerun_requested = False
         self._acp_internal_rerun_requested = False
+        self._parked_approval = None
         # Drop any pin held by a supersede window that is being torn down, then
         # return this conversation's session permit; close() cancels the runs
         # that would otherwise have done so, and a leaked permit would shrink
@@ -2816,6 +3067,7 @@ class EventService:
             or goal_active
             or self._rerun_requested
             or self._acp_internal_rerun_requested
+            or self._parked_approval is not None
             or self.has_external_subscribers()
         ):
             return False

@@ -168,8 +168,15 @@ def build_server_info(
     app_backend_ingress_url: str | None = None,
     conversation_runtime_selectable: bool = False,
     browser_available: bool | None = None,
+    confirmation_attestation: bool = False,
+    managed_confirmation: bool = False,
 ) -> ServerInfo:
-    """Build the server info; ``browser_available`` None probes this process."""
+    """Build the server info; ``browser_available`` None probes this process.
+
+    ``confirmation_attestation``: attestation keys are configured, so a
+    decision can carry a ``client_decision_id``. ``managed_confirmation``:
+    every explicit decision must be attested.
+    """
     now = time.time()
     info = ServerInfo(
         uptime=int(now - _start_time),
@@ -185,6 +192,10 @@ def build_server_info(
     info.capabilities.append("canvas_app_backend_enable_lifecycle_v1")
     if app_backend_ingress_url:
         info.capabilities.append("canvas_app_backend_bridge_v1")
+    if confirmation_attestation:
+        info.capabilities.append("confirmation_client_decision_id_v1")
+        if managed_confirmation:
+            info.capabilities.append("confirmation_managed_mode_v1")
     return info
 
 
@@ -198,4 +209,6 @@ async def get_server_info(
         app_backend_ingress_url=config.app_backend_public_url,
         conversation_runtime_selectable=config.conversation_runtime_selectable,
         browser_available=configured_browser_available(config),
+        confirmation_attestation=config.confirmation_attestation_jwks is not None,
+        managed_confirmation=config.managed_confirmation,
     )

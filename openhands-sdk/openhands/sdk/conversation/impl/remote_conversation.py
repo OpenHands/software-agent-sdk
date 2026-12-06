@@ -24,6 +24,7 @@ from openhands.sdk.utils.pydantic_secrets import client_context
 if TYPE_CHECKING:
     from openhands.sdk.conversation.request import StartConversationRequest
     from openhands.sdk.tool.schema import Action, Observation
+from openhands.sdk.conversation.confirmation import ConfirmationRecord
 from openhands.sdk.conversation.conversation_stats import ConversationStats
 from openhands.sdk.conversation.events_list_base import EventsListBase
 from openhands.sdk.conversation.exceptions import (
@@ -689,6 +690,20 @@ class RemoteState(ConversationStateProtocol):
             return SecurityAnalyzerBase.model_validate(analyzer_data)
 
         return None
+
+    @property
+    def confirmation_records(self) -> list[ConfirmationRecord]:
+        """Recent explicit-confirmation records; the last one is current."""
+        info = self._get_conversation_info()
+        return [
+            ConfirmationRecord.model_validate(record)
+            for record in info.get("confirmation_records", [])
+        ]
+
+    @property
+    def current_confirmation(self) -> ConfirmationRecord | None:
+        records = self.confirmation_records
+        return records[-1] if records else None
 
     @property
     def activated_knowledge_skills(self) -> list[str]:
@@ -1727,6 +1742,25 @@ class RemoteConversation(BaseConversation):
             (f"{CONVERSATIONS_PATH}/{self._id}/events/respond_to_confirmation"),
             json={"accept": False, "reason": reason},
         )
+
+    def decide_confirmation(
+        self, request_id: str, approve: bool, reason: str | None = None
+    ) -> ConfirmationRecord:
+        """Approve or reject a pending ``ExplicitConfirm`` request by its id.
+
+        An approval also starts a run on the server. Raises
+        ``httpx.HTTPStatusError`` (409) for a stale or conflicting decision.
+        """
+        payload: dict[str, object] = {"accept": approve, "request_id": request_id}
+        if reason is not None:
+            payload["reason"] = reason
+        resp = _send_request(
+            self._client,
+            "POST",
+            f"{CONVERSATIONS_PATH}/{self._id}/events/respond_to_confirmation",
+            json=payload,
+        )
+        return ConfirmationRecord.model_validate(resp.json()["record"])
 
     def pause(self) -> None:
         _send_request(
