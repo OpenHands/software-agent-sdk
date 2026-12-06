@@ -59,7 +59,7 @@ from openhands.agent_server.project_wake import (
     relay_user_message,
 )
 from openhands.agent_server.resolution_judge import make_resolution_judge
-from openhands.sdk import LLM, TextContent
+from openhands.sdk import LLM, Message, TextContent
 from openhands.sdk.agent.base import PROJECT_COORDINATOR_PROMPT, PROJECT_WORKER_PROMPT
 from openhands.sdk.conversation.message_request import SendMessageRequest
 from openhands.sdk.conversation.request import ConversationConfig
@@ -69,6 +69,7 @@ from openhands.sdk.conversation.types import (
     PULL_REQUESTS_TAG_KEY,
     RESOLVE_NOTE_TAG_KEY,
     RESOLVED_TAG_KEY,
+    SYSTEM_SENDER,
 )
 from openhands.sdk.errors import Conflict, Unprocessable
 from openhands.sdk.event.ask_user import ASK_USER_TOOL_NAME
@@ -558,6 +559,7 @@ class ProjectService:
         agent_profile_id: UUID | None = None,
         title: str | None = None,
         options: Mapping[str, Any] | None = None,
+        first_note: str | None = None,
     ) -> ConversationInfo:
         """Start the coordinator conversation of a new project.
 
@@ -566,8 +568,9 @@ class ProjectService:
         the coordinator's prompt, project context and project tools added by
         the server, and joins the project through its ``project`` tag.
         ``options`` are more ``StartConversationRequest`` fields from the
-        client (its own tags, launch additions, policies, and the user's first
-        message, which it runs on at once; without one it waits for the user).
+        client (its own tags, launch additions, policies). With ``first_note``,
+        a message the server writes for the user (:data:`SYSTEM_SENDER`), it
+        runs on that note at once; without one it waits for the user.
 
         Raises ValueError when there is no profile to run or it cannot start.
         """
@@ -626,7 +629,16 @@ class ProjectService:
             raise ValueError(
                 f"Cannot start the coordinator from agent profile {profile_id}: {exc}"
             ) from exc
-        return await self._titled(info, title)
+        info = await self._titled(info, title)
+        if first_note is not None:
+            coordinator = await self.conversations.get_event_service(info.id)
+            assert coordinator is not None  # started just now
+            await coordinator.send_message(
+                Message(role="user", content=[TextContent(text=first_note)]),
+                True,
+                sender=SYSTEM_SENDER,
+            )
+        return info
 
     async def _titled(
         self, info: ConversationInfo, title: str | None

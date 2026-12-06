@@ -46,6 +46,7 @@ from openhands.sdk.conversation.state import (
     ConversationExecutionStatus,
     ConversationState,
 )
+from openhands.sdk.conversation.types import SYSTEM_SENDER
 from openhands.sdk.errors import Conflict
 from openhands.sdk.event import MessageEvent
 from openhands.sdk.git.exceptions import GitCommandError
@@ -964,7 +965,7 @@ async def test_a_new_projects_coordinator_runs_a_profile_with_coordinator_tools(
 
 
 @pytest.mark.asyncio
-async def test_a_new_coordinator_runs_on_the_users_first_message(
+async def test_a_new_coordinator_runs_on_the_servers_first_note(
     tmp_path, workspace_dir, monkeypatch
 ):
     from openhands.agent_server import conversation_service as module
@@ -975,9 +976,6 @@ async def test_a_new_coordinator_runs_on_the_users_first_message(
         lambda request, stores, cipher: Agent(
             llm=LLM(model="gpt-4o", usage_id="cat-profile"), tools=[]
         ),
-    )
-    first = SendMessageRequest(
-        content=[TextContent(text="Turn [Old](conversation:" + "a" * 32 + ") in")]
     )
     services: dict[UUID, Any] = {}
     with patch(
@@ -993,14 +991,16 @@ async def test_a_new_coordinator_runs_on_the_users_first_message(
                 uuid4().hex,
                 str(workspace_dir),
                 agent_profile_id=uuid4(),
-                options={"initial_message": first},
+                first_note="[System: the user started this project from ...]",
             )
 
     event_service = services[info.id]
     ((message, run), kwargs) = event_service.send_message.await_args
-    assert message.content == first.content
-    assert run is False and kwargs == {"sender": None}
-    event_service.run.assert_awaited_once()
+    assert message.role == "user"
+    assert message.content == [
+        TextContent(text="[System: the user started this project from ...]")
+    ]
+    assert run is True and kwargs == {"sender": SYSTEM_SENDER}
 
 
 @pytest.mark.asyncio

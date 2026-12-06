@@ -50,7 +50,7 @@ from openhands.agent_server.dependencies import (
     get_stores,
 )
 from openhands.agent_server.experimental_features import feature_enabled_now
-from openhands.agent_server.models import SendMessageRequest, StoredConversation
+from openhands.agent_server.models import StoredConversation
 from openhands.agent_server.persistence import (
     FileProjectsStore,
     FileSettingsStore,
@@ -79,6 +79,7 @@ from openhands.agent_server.project_memory import (
     valid_memory_name,
 )
 from openhands.agent_server.project_profiles import runs_in_a_project
+from openhands.agent_server.project_prompts import source_conversation_note
 from openhands.agent_server.project_turns import TurnOutcome
 from openhands.agent_server.server_details_router import update_last_execution_time
 from openhands.agent_server.utils import utc_now
@@ -212,13 +213,14 @@ class NewProjectCoordinator(BaseModel):
         gt=0,
         description="As in a conversation start request. Unset, the default.",
     )
-    initial_message: SendMessageRequest | None = Field(
+    source_conversation_id: UUID | None = Field(
         default=None,
         description=(
-            "As in a conversation start request: the user's first message, "
-            "which the coordinator runs on at once, such as one that mentions "
-            "a conversation the user turns into this project. Unset, the "
-            "coordinator waits for the user."
+            "A conversation outside any project that the user starts this "
+            "project from. The coordinator then runs at once on a note from "
+            "the server (sender `system`) that names it. The conversation "
+            "itself stays where it is. Unset, the coordinator waits for the "
+            "user."
         ),
     )
 
@@ -242,7 +244,6 @@ class NewProjectCoordinator(BaseModel):
             "confirmation_policy",
             "security_analyzer",
             "max_iterations",
-            "initial_message",
         ):
             value = getattr(self, name)
             if value is not None:
@@ -537,6 +538,11 @@ async def create_project(
         and payload.coordinator.agent_profile_id is not None
     ):
         await _require_agent_profile(stores, payload.coordinator.agent_profile_id)
+    source_note = None
+    if payload.coordinator is not None and payload.coordinator.source_conversation_id:
+        source_note = await _source_conversation_note(
+            service, payload.coordinator.source_conversation_id
+        )
     store = _store(stores)
     project = ProjectItem(
         id=uuid4(),
@@ -554,9 +560,22 @@ async def create_project(
     )
     if payload.coordinator is not None:
         project = await _start_new_coordinator(
-            service, store, project, payload.coordinator
+            service, store, project, payload.coordinator, source_note
         )
     return project
+
+
+async def _source_conversation_note(
+    service: ConversationService, conversation_id: UUID
+) -> str:
+    """The coordinator's first message for a project the user starts from
+    ``conversation_id``, which must exist and not be in a project."""
+    info = await service.get_conversation(conversation_id)
+    if info is None:
+        raise NotFound(f"Conversation {conversation_id} not found")
+    if await service.projects.member_of(info.tags) is not None:
+        raise Unprocessable(f"Conversation {conversation_id} is already in a project")
+    return source_conversation_note(info.title, info.id)
 
 
 async def _start_new_coordinator(
@@ -564,6 +583,7 @@ async def _start_new_coordinator(
     store: FileProjectsStore,
     project: ProjectItem,
     new: NewProjectCoordinator,
+    first_note: str | None = None,
 ) -> ProjectItem:
     """Start the coordinator after the record exists; drop the record if it fails."""
     try:
@@ -573,6 +593,7 @@ async def _start_new_coordinator(
             agent_profile_id=new.agent_profile_id,
             title=new.title,
             options=new.start_options(),
+            first_note=first_note,
         )
     except ValueError as exc:
         await _update(store, lambda current: _without(current, project.id))
