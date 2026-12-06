@@ -20,6 +20,7 @@ import pytest
 from pydantic import SecretStr
 
 import openhands.tools.project  # noqa: F401
+from openhands.agent_server.config import Config
 from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.event_service import EventService
 from openhands.agent_server.persistence import (
@@ -336,20 +337,18 @@ async def test_child_inherits_what_its_parent_has_now(tmp_path):
 async def test_project_worker_inherits_what_its_coordinator_has_now(
     tmp_path, monkeypatch
 ):
-    """A project worker started on a real service gets the coordinator's
+    """A project worker started on a real service gets its coordinator's
     current policy, analyzer and secrets, the secrets narrowed to its agent
     profile's secret_refs, in its own base_state.json and not in its meta.json.
     The start does not wait for the coordinator's state lock, which the step
-    that starts the worker holds."""
+    that starts a worker holds."""
     conversations_dir = tmp_path / "conversations"
     workspace_dir = tmp_path / "workspace"
     workspace_dir.mkdir()
-    persistence_dir = tmp_path / ".openhands"
-    monkeypatch.setenv("OH_PERSISTENCE_DIR", str(persistence_dir))
+    monkeypatch.setenv("OH_PERSISTENCE_DIR", str(tmp_path / ".openhands"))
     monkeypatch.setenv(PUBLIC_SKILLS_ENABLED_ENV, "false")
-    cipher = Cipher("restore-mutations-key")
-    stores = ServerStores(
-        cipher=cipher, profile_dir=persistence_dir, workspace_dir=persistence_dir
+    stores = ServerStores.from_config(
+        Config(secret_key=SecretStr("restore-mutations-key"))
     )
     stores.settings.save(PersistedSettings(experimental_features={"projects": True}))
     stores.llm_profiles.save("default", LLM(model="gpt-4o", usage_id="test-llm"))
@@ -368,20 +367,13 @@ async def test_project_worker_inherits_what_its_coordinator_has_now(
         conversations_dir=conversations_dir,
         conversation_worktree_root=tmp_path / "worktrees",
         stores=stores,
-        cipher=cipher,
+        cipher=stores.cipher,
     ) as service:
         coordinator = await service.projects.start_coordinator(
             project.id.hex, str(workspace_dir), agent_profile_id=coordinator_profile.id
         )
-        stores.projects.save(
-            PersistedProjects(
-                projects=[
-                    project.model_copy(
-                        update={"coordinator_conversation_id": coordinator.id}
-                    )
-                ]
-            )
-        )
+        project.coordinator_conversation_id = coordinator.id
+        stores.projects.save(PersistedProjects(projects=[project]))
         coordinator_service = await service.get_event_service(coordinator.id)
         assert coordinator_service is not None
         coordinator_state = await coordinator_service.get_state()
