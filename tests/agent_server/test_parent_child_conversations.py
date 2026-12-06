@@ -964,6 +964,46 @@ async def test_a_new_projects_coordinator_runs_a_profile_with_coordinator_tools(
 
 
 @pytest.mark.asyncio
+async def test_a_new_coordinator_runs_on_the_users_first_message(
+    tmp_path, workspace_dir, monkeypatch
+):
+    from openhands.agent_server import conversation_service as module
+
+    monkeypatch.setattr(
+        module,
+        "launch_source",
+        lambda request, stores, cipher: Agent(
+            llm=LLM(model="gpt-4o", usage_id="cat-profile"), tools=[]
+        ),
+    )
+    first = SendMessageRequest(
+        content=[TextContent(text="Turn [Old](conversation:" + "a" * 32 + ") in")]
+    )
+    services: dict[UUID, Any] = {}
+    with patch(
+        "openhands.agent_server.conversation_service.EventService",
+        side_effect=_event_service_factory(services),
+    ):
+        async with ConversationService(
+            conversations_dir=tmp_path / "conversations",
+            conversation_worktree_root=tmp_path / "worktrees",
+            stores=ServerStores.from_config(Config()),
+        ) as service:
+            info = await service.projects.start_coordinator(
+                uuid4().hex,
+                str(workspace_dir),
+                agent_profile_id=uuid4(),
+                options={"initial_message": first},
+            )
+
+    event_service = services[info.id]
+    ((message, run), kwargs) = event_service.send_message.await_args
+    assert message.content == first.content
+    assert run is False and kwargs == {"sender": None}
+    event_service.run.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("ask_user", [True, False])
 async def test_a_new_coordinator_can_pass_on_its_members_questions(
     tmp_path, workspace_dir, monkeypatch, ask_user

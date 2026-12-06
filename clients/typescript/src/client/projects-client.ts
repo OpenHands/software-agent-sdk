@@ -92,6 +92,8 @@ export interface NewProjectCoordinator {
   confirmation_policy?: StartConversationRequest['confirmation_policy'];
   security_analyzer?: StartConversationRequest['security_analyzer'];
   max_iterations?: number;
+  /** The user's first message; the coordinator runs on it at once. Unset, it waits for the user. */
+  initial_message?: StartConversationRequest['initial_message'];
 }
 
 export interface CreateProjectRequest {

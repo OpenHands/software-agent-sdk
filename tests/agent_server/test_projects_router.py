@@ -1355,6 +1355,9 @@ async def test_creating_a_project_can_start_its_coordinator(
                 "working_dir": str(workspace),
                 "title": "Cat",
                 "max_iterations": 42,
+                "initial_message": {
+                    "content": [{"type": "text", "text": "Read the old one"}]
+                },
             },
         },
     )
@@ -1365,11 +1368,11 @@ async def test_creating_a_project_can_start_its_coordinator(
     ((project_hex, working_dir, kwargs),) = started
     assert project_hex == project["id"]
     assert working_dir == str(workspace)
-    assert kwargs == {
-        "agent_profile_id": None,
-        "title": "Cat",
-        "options": {"tags": {}, "max_iterations": 42},
-    }
+    options = kwargs.pop("options")
+    assert kwargs == {"agent_profile_id": None, "title": "Cat"}
+    first = options.pop("initial_message")
+    assert options == {"tags": {}, "max_iterations": 42}
+    assert first.content[0].text == "Read the old one"
     listed = (await client.get(f"/api/projects/{project['id']}")).json()
     assert (
         listed["coordinator_conversation_id"] == project["coordinator_conversation_id"]

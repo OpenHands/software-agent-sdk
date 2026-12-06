@@ -187,6 +187,10 @@ def test_read_gives_messages_and_finish_oldest_first():
     assert result.text.startswith(
         f"Latest 4 messages of [Fix Safari export](conversation:{cid.hex}) (idle)"
     )
+    assert (
+        f"look the conversation up by its id, {cid.hex}, on this server"
+        in (result.text.split("\n\n", 1)[0])
+    )
     body = result.text.split("\n\n", 1)[1].split("\n\n")
     assert body == [
         "[the user] The export button does nothing on Safari.",

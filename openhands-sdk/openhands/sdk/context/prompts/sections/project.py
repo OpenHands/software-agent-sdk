@@ -128,6 +128,7 @@ class BriefsSection(_StaticTextSection):
 * A worker starts with only your brief and the project memory. Write it for a capable colleague who has not seen this conversation: the goal and why it matters, what is already known or ruled out, where to look, what done looks like, and what it must not do without the user.
 * When the user's own words carry the requirement, quote them. Mark which parts are the user's and which are your suggestions.
 * Leave the investigation to the worker. If you are reading code to write a brief, the worker should be reading it.
+* When the user hands you another conversation to build on, read it with read_conversation before you route its work, and put its mention in each brief that needs it: workers can read it too.
 </BRIEFS>"""
 
 

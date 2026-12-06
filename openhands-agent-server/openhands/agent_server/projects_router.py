@@ -50,7 +50,7 @@ from openhands.agent_server.dependencies import (
     get_stores,
 )
 from openhands.agent_server.experimental_features import feature_enabled_now
-from openhands.agent_server.models import StoredConversation
+from openhands.agent_server.models import SendMessageRequest, StoredConversation
 from openhands.agent_server.persistence import (
     FileProjectsStore,
     FileSettingsStore,
@@ -212,6 +212,15 @@ class NewProjectCoordinator(BaseModel):
         gt=0,
         description="As in a conversation start request. Unset, the default.",
     )
+    initial_message: SendMessageRequest | None = Field(
+        default=None,
+        description=(
+            "As in a conversation start request: the user's first message, "
+            "which the coordinator runs on at once, such as one that mentions "
+            "a conversation the user turns into this project. Unset, the "
+            "coordinator waits for the user."
+        ),
+    )
 
     @field_validator("conversation_runtime")
     @classmethod
@@ -233,6 +242,7 @@ class NewProjectCoordinator(BaseModel):
             "confirmation_policy",
             "security_analyzer",
             "max_iterations",
+            "initial_message",
         ):
             value = getattr(self, name)
             if value is not None:
@@ -246,8 +256,8 @@ class CreateProjectRequest(BaseModel):
     coordinator: NewProjectCoordinator | None = Field(
         default=None,
         description=(
-            "Start a new, idle coordinator conversation with the project, with "
-            "the coordinator's prompt and project tools."
+            "Start a new coordinator conversation with the project, with the "
+            "coordinator's prompt and project tools."
         ),
     )
     worker_agent_profile_id: UUID | None = Field(
