@@ -72,6 +72,18 @@ Preconditions:
   control-sdk exec --expect-exit 1 -- test -e notes/todo.txt
   control-sdk exec --expect-exit 1 -- test -e ../outside.txt
   ```
+- **apply_patch deletes a symlink, not its target (`S14.apply-patch`).** The workspace holds `QA_AGENTS.md` and a relative link `QA_CLAUDE.md -> QA_AGENTS.md` (as repositories link `CLAUDE.md` to `AGENTS.md`); a scripted agent sends `*** Delete File: QA_CLAUDE.md`.
+  ```sh
+  export SDK_VERIFY_RUN=$(control-sdk new --field run)
+  control-sdk exec -- sh -c 'printf "project rules\n" > QA_AGENTS.md && ln -s QA_AGENTS.md QA_CLAUDE.md'
+  CID=$(control-sdk conversation new --tools apply_patch --script-json '[{"tool": "apply_patch", "args": {"patch": "*** Begin Patch\n*** Delete File: QA_CLAUDE.md\n*** End Patch"}}, {"finish": "deleted"}]' --field id)
+  control-sdk conversation send "$CID" --text "Delete QA_CLAUDE.md" --run --check execution_status eq finished
+  control-sdk conversation events "$CID" --kind ObservationEvent --check count eq 2 \
+    --check events.0.tool eq apply_patch --check events.0.text eq "Done!" --check events.0.is_error eq false
+  control-sdk exec --expect-output "project rules" -- cat QA_AGENTS.md
+  control-sdk exec --expect-exit 1 -- test -L QA_CLAUDE.md
+  ```
+  Expected: like `rm` or `git rm`, the delete removes the link and leaves `QA_AGENTS.md` with its content. Known failure (reproduced 2026-12-06, [#7312](https://github.com/OpenHands/software-agent-sdk/issues/7312)): the tool answers `Done!` but `QA_AGENTS.md` is gone (`cat` fails: No such file or directory) and `QA_CLAUDE.md` is left as a dangling link: `ApplyPatchExecutor.remove_file` unlinks `_resolve_path(path)`, which follows the link to its target. Fix proposed in [#7314](https://github.com/OpenHands/software-agent-sdk/pull/7314).
 - **The terminal on the subprocess backend (`S14.terminal-exec`, `S14.terminal-backend-select`, `S14.terminal-interactive`, `S14.terminal-timeout`, `S14.terminal-reset`, `S14.terminal-env`, `S14.terminal-output-truncation`, `S14.terminal-metadata`, `S14.terminal-input-encoding`, `S14.terminal-secret-masking`, `S14.terminal-cleanup`).** A program configures `Tool(name="terminal", params={"terminal_type": "subprocess", "shell_path": ..., "no_change_timeout_seconds": 3, "env": {...}})`, registers a conversation secret, and a scripted agent runs 27 terminal calls: `cd` and `export` that persist, a failing command, two commands at once, a 400-line heredoc, a background HTTP server, a prompt answered with `is_input`, an idle command continued with `""` and stopped with `C-c`, a hard `timeout`, a timeout above the `OH_RUNTIME_IDLE_TIMEOUT_SECONDS` cap, 40,000 characters of output, a DSR query, a fake PS1 marker, a list literal, a secret, a reset, and three calls in one response; then it closes the conversation.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)
