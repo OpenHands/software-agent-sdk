@@ -13,6 +13,7 @@ from openhands.sdk.launch.errors import (
     UnresolvedProfileReferences,
 )
 from openhands.sdk.llm.meta_profile_store import MetaProfile
+from openhands.sdk.marketplace import MarketplaceRegistration
 from openhands.sdk.mcp.config import MCPServer
 from openhands.sdk.profiles.agent_profile import (
     ACPAgentProfile,
@@ -64,6 +65,9 @@ class LaunchStores:
     meta_profiles: MetaProfileLoader | None = None
     llm_profile_names: Callable[[], Sequence[str]] | None = None
     cipher: Cipher | None = None
+    # Marketplaces an OpenHands profile launch loads auto_load plugins and
+    # skills from at conversation start; ACP launches ignore them.
+    registered_marketplaces: Sequence[MarketplaceRegistration] = ()
 
 
 @dataclass(frozen=True)
@@ -171,6 +175,7 @@ def _resolve_openhands(
             meta_profile=meta_profile,
             meta_profile_llms=meta_llms,
             critic_api_key=stores.critic_api_key,
+            registered_marketplaces=stores.registered_marketplaces,
         )
     except ValueError as exc:
         raise AgentLaunchError(str(exc)) from exc
