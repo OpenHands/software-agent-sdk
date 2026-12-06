@@ -19,10 +19,12 @@ export { InitClient } from './client/init-client';
 export { LLMMetadataClient } from './client/llm-client';
 export { MCPClient } from './client/mcp-client';
 export { ProfilesClient } from './client/profiles-client';
+export { PROJECT_ATTENTION_ORDER, ProjectsClient, projectIdKey } from './client/projects-client';
 export { MetaProfilesClient } from './client/meta-profiles-client';
 export { SettingsClient } from './client/settings-client';
 export { SkillsClient } from './client/skills-client';
 export { SubAgentsClient } from './client/sub-agents-client';
+export { MarketplacesClient } from './client/marketplaces-client';
 export { PluginsClient } from './client/plugins-client';
 export { ToolClient } from './client/tool-client';
 export { VSCodeClient } from './client/vscode-client';
@@ -82,6 +84,27 @@ export type {
 } from './client/agent-profiles-client';
 export type { MetaProfilesClientOptions } from './client/meta-profiles-client';
 export type {
+  CreateProjectRequest,
+  NewProjectCoordinator,
+  Project,
+  ProjectArtifact,
+  ProjectArtifactsResponse,
+  ProjectAttention,
+  ProjectConversation,
+  ProjectConversationsResponse,
+  ProjectDeleteResponse,
+  ProjectMemoryFile,
+  ProjectMemoryFileContent,
+  ProjectMemoryResponse,
+  ProjectPullRequest,
+  ProjectsClientOptions,
+  ProjectsListResponse,
+  ProjectTranscriptMessage,
+  ProjectTranscriptResponse,
+  SaveConversationArtifactRequest,
+  UpdateProjectRequest,
+} from './client/projects-client';
+export type {
   ExperimentalFeature,
   SettingsClientOptions,
   ExposeSecretsMode,
@@ -93,6 +116,7 @@ export type {
 } from './client/settings-client';
 export type { SkillsClientOptions } from './client/skills-client';
 export type { SubAgentsClientOptions } from './client/sub-agents-client';
+export type { MarketplacesClientOptions } from './client/marketplaces-client';
 export type { PluginsClientOptions } from './client/plugins-client';
 export type { ToolClientOptions } from './client/tool-client';
 export type { VSCodeClientOptions, GetVSCodeUrlOptions } from './client/vscode-client';

@@ -1642,7 +1642,11 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         has_tools_flag = bool(cc_tools) and use_native_fc
         # Behavior-preserving: delegate to select_chat_options
         call_kwargs = select_chat_options(
-            self, kwargs, has_tools=has_tools_flag, call_context=call_context
+            self,
+            kwargs,
+            has_tools=has_tools_flag,
+            call_context=call_context,
+            gateway_provider=None if self.is_subscription else self._provider_info,
         )
 
         # 3a) joint input/output budget clamp (e.g. Bedrock-Anthropic)
@@ -1787,7 +1791,12 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
 
         # Normalize/override Responses kwargs consistently
         call_kwargs = select_responses_options(
-            self, kwargs, include=include, store=store, call_context=call_context
+            self,
+            kwargs,
+            include=include,
+            store=store,
+            call_context=call_context,
+            gateway_provider=None if self.is_subscription else self._provider_info,
         )
 
         # Request context for telemetry (always include context_window for metrics)
@@ -2729,6 +2738,21 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             **kwargs,
         }
 
+    @staticmethod
+    def _combine_chat_stream(
+        chunks: list[ModelResponseStream], messages: list[dict[str, Any]]
+    ) -> ModelResponse:
+        response = litellm.stream_chunk_builder(chunks, messages=messages)
+        assert isinstance(response, ModelResponse), (
+            f"Expected ModelResponse, got {type(response)}"
+        )
+        # LiteLLM's builder drops extra fields from its streamed chunks.
+        for chunk in reversed(chunks):
+            end_turn = (chunk.model_extra or {}).get("end_turn")
+            if isinstance(end_turn, bool):
+                return response.model_copy(update={"end_turn": end_turn})
+        return response
+
     def _transport_call(
         self,
         *,
@@ -2757,7 +2781,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 for chunk in stream:
                     on_token(chunk)
                     chunks.append(chunk)
-                ret = litellm.stream_chunk_builder(chunks, messages=messages)
+                ret = self._combine_chat_stream(chunks, messages)
 
             assert isinstance(ret, ModelResponse), (
                 f"Expected ModelResponse, got {type(ret)}"
@@ -2810,7 +2834,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                         for chunk in synced_chunks:
                             await _invoke_token_callback(on_token, chunk)
                             chunks.append(chunk)
-                    ret = litellm.stream_chunk_builder(chunks, messages=messages)
+                    ret = self._combine_chat_stream(chunks, messages)
 
                 assert isinstance(ret, ModelResponse), (
                     f"Expected ModelResponse, got {type(ret)}"
