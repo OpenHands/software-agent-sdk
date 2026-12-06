@@ -19,6 +19,7 @@ from uuid import uuid4
 import pytest
 from pydantic import SecretStr
 
+# Registers the project tools, which a worker's agent is built with.
 import openhands.tools.project  # noqa: F401
 from openhands.agent_server.config import Config
 from openhands.agent_server.conversation_service import ConversationService
@@ -385,18 +386,13 @@ async def test_project_worker_inherits_what_its_coordinator_has_now(
         await coordinator_service.update_secrets(
             {"ALLOWED": "allowed-value", "OTHER": "other-value"}
         )
+        request = StartChildConversationRequest(task="Reply with ok.", title="Worker")
         loop = asyncio.get_running_loop()
 
         def start_worker_inside_a_step():
             with coordinator_state:
                 return asyncio.run_coroutine_threadsafe(
-                    service.start_child_conversation(
-                        coordinator.id,
-                        StartChildConversationRequest(
-                            task="Reply with ok.", title="Worker"
-                        ),
-                    ),
-                    loop,
+                    service.start_child_conversation(coordinator.id, request), loop
                 ).result(timeout=30)
 
         with patch.object(EventService, "run", new=AsyncMock()):
