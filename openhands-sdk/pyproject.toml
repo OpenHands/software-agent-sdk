@@ -14,7 +14,7 @@ dependencies = [
     # shim in openhands-tools browser_use/logging_fix.py (#5152)
     "fastmcp>=4.2.0,<5",
     "filelock>=4.3.1",
-    "httpx[socks]>=0.28.1",
+    "httpx[socks]>=0.29.0",
     "jsonschema>=4.26.0",
     "joserfc>=1.8.0",
     "litellm>=1.108.3,<1.109",  # 1.108.3 allows filelock 4.x (CVE-2026-112940); 1.106+ needs mcp>=2 (#6088); 1.109 changes zero-usage cost accounting (#7014)
