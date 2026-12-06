@@ -1068,6 +1068,9 @@ KID=$(control-agent-server api POST /api/conversations \
   UA=$(control-agent-server api POST /api/conversations --run "$UP" \
     --json "{\"workspace\": {\"working_dir\": \"$W/knobs\"}, \"agent\": $OFFLINE_AGENT, \"autotitle\": false, \"confirmation_policy\": {\"kind\": \"AlwaysConfirm\"}, \"security_analyzer\": {\"kind\": \"PatternSecurityAnalyzer\"}}" \
     --expect 201 --field id)
+  control-agent-server state cat meta.json --run "$UP" --conversation "$UC" --max-chars 200 --check secrets.QA_F08_UP.kind eq StaticSecret
+  control-agent-server state cat base_state.json --run "$UP" --conversation "$UC" --max-chars 200 \
+    --check secret_registry.secret_sources.QA_F08_UP missing
   control-agent-server restart --run "$UP" --checkout "$HERE"
   control-agent-server conversation send "$UC" --run "$UP" --text 'Run the command.' --wait --until finished --timeout 120
   test "$(cat "$W/upgrade/qa-f08-up.txt")" = qa-f08-up-value
@@ -1082,8 +1085,10 @@ KID=$(control-agent-server api POST /api/conversations \
   loaded by its queued message, still has `AlwaysConfirm` and
   `PatternSecurityAnalyzer`. A release that kept start-time secrets in
   `meta.json` wrote `$UC`'s nowhere else (nothing saved the state after the
-  create), so this checkout takes it over on the first load; `meta.json` has
-  no `secrets` key afterwards. The first launch of a release worktree builds
+  create), and the recipe checks that on the release's own files before the
+  restart: the secret is in `meta.json` and not in `base_state.json`. This
+  checkout takes it over on the first load; `meta.json` has no `secrets` key
+  afterwards. The first launch of a release worktree builds
   its environment with `uv`, which needs the package index and can take
   minutes; the trap stops the second server and removes the worktree.
 
