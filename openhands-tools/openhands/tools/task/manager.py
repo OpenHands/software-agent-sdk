@@ -10,6 +10,8 @@ a temporary directory, ensuring the state can be restored
 if the task is resumed for further work later.
 """
 
+import asyncio
+import json
 import shutil
 import tempfile
 import threading
@@ -22,6 +24,7 @@ from typing import TYPE_CHECKING, Final
 from pydantic import BaseModel, ConfigDict, Field
 
 from openhands.sdk import Agent
+from openhands.sdk.agent.base import AgentBase
 from openhands.sdk.conversation.impl.local_conversation import LocalConversation
 from openhands.sdk.conversation.response_utils import get_agent_final_response
 from openhands.sdk.conversation.state import (
@@ -40,6 +43,7 @@ from openhands.sdk.subagent.scope import (
     inherit_mcp_config,
     scope_delegation_tools,
 )
+from openhands.sdk.utils.pydantic_secrets import client_context
 
 
 if TYPE_CHECKING:
@@ -51,6 +55,15 @@ ConfirmationHandler = Callable[[str, list["ActionEvent"]], bool]
 logger = get_logger(__name__)
 
 _SUBAGENTS_DIR: Final[str] = "subagents"
+_FORK_DEPTH: Final[str] = "task_fork_depth"
+
+
+class TaskForkConfig(BaseModel):
+    prompt_cache_key: str
+    max_iteration_per_run: int
+    max_budget_per_run: float | None = None
+    tool_schema: str
+    agent: AgentBase | None = Field(default=None, exclude=True, repr=False)
 
 
 class TaskStatus(StrEnum):
@@ -78,6 +91,7 @@ class Task(BaseModel):
     )
     result: str | None = Field(default=None, description="Result of the task.")
     error: str | None = Field(default=None, description="Error if task failed.")
+    fork_config: TaskForkConfig | None = None
     conversation: LocalConversation | None = Field(
         default=None,
         exclude=True,
@@ -163,6 +177,8 @@ class TaskManager:
 
     def _evict_task(self, task: Task) -> None:
         if task.conversation:
+            if task.fork_config is not None:
+                task.fork_config.agent = task.conversation.agent
             task.conversation.pause()
             task.conversation.close()
         with self._tasks_lock:
@@ -175,6 +191,7 @@ class TaskManager:
         resume: str | None = None,
         description: str | None = None,
         conversation: LocalConversation | None = None,
+        fork: bool = False,
     ) -> Task:
         """Start a blocking sub-agent task.
 
@@ -191,11 +208,19 @@ class TaskManager:
         if conversation:
             self._ensure_parent(conversation)
 
+        self._assert_can_delegate()
+        if fork and resume:
+            raise ValueError(
+                "fork selects a new task; it cannot be combined with resume."
+            )
+
         if resume:
             task = self._resume_task(
                 resume=resume,
                 subagent_type=subagent_type,
             )
+        elif fork:
+            task = self._create_fork_task(subagent_type, description)
         else:
             task = self._create_task(
                 subagent_type=subagent_type,
@@ -209,12 +234,19 @@ class TaskManager:
 
     def _resume_task(self, resume: str, subagent_type: str) -> Task:
         """Resume a sub-agent task."""
+        self._assert_can_delegate()
         with self._tasks_lock:
             if resume not in self._tasks:
                 raise ValueError(
                     f"Task '{resume}' not found. "
                     f"Available tasks: {', '.join(sorted(self._tasks))}"
                 )
+
+            saved_task = self._tasks[resume]
+            if saved_task.fork_config is not None:
+                if subagent_type not in ("general-purpose", "default"):
+                    raise ValueError("Resuming a forked task keeps its original agent.")
+                return self._resume_fork_task(saved_task)
 
             factory = get_agent_factory(subagent_type)
             worker_agent = self._get_sub_agent_from_factory(factory)
@@ -253,6 +285,149 @@ class TaskManager:
 
             return self._tasks[resume]
 
+    def _resume_fork_task(self, saved: Task) -> Task:
+        config = saved.fork_config
+        assert config is not None
+        parent = self.parent_conversation
+        agent = (
+            type(config.agent).model_validate(
+                config.agent.model_dump(context=client_context("plaintext"))
+            )
+            if config.agent is not None
+            else None
+        )
+        with detached_delegate_context() as link:
+            conversation = LocalConversation(
+                agent=agent,
+                workspace=parent.workspace,
+                persistence_dir=self._persistence_dir,
+                conversation_id=saved.conversation_id,
+                max_iteration_per_run=config.max_iteration_per_run,
+                max_budget_per_run=config.max_budget_per_run,
+                prompt_cache_key=config.prompt_cache_key,
+                _parent_llm_call_context=parent.get_llm_call_context(),
+                mcp_tool_provider=parent._mcp_tool_provider,
+                _mcp_config_from_parent=True,
+                _inherit_runtime=True,
+                cipher=parent._cipher,
+                profile_store_dir=parent._profile_store.base_dir,
+                visualizer=self._sub_visualizer(None, saved.id),
+                observability_metadata=self._delegate_observability_metadata(
+                    saved.id, "general-purpose", link
+                ),
+                observability_tags=["delegate"],
+            )
+        task = saved.model_copy(
+            update={"conversation": conversation, "status": TaskStatus.RUNNING}
+        )
+        self._tasks[task.id] = task
+        return task
+
+    def _assert_can_delegate(self) -> None:
+        if self.parent_conversation.state.agent_state.get(_FORK_DEPTH, 0) >= 1:
+            raise ValueError(
+                "Forked tasks cannot start or resume nested sub-agent tasks."
+            )
+
+    @staticmethod
+    def _tool_schema(conversation: LocalConversation) -> str:
+        return json.dumps(
+            [
+                tool.to_openai_tool(add_security_risk_prediction=True)
+                for tool in conversation.agent.tools_map.values()
+            ],
+            ensure_ascii=False,
+        )
+
+    def _create_fork_task(
+        self,
+        subagent_type: str,
+        description: str | None,
+        tool_call_id: str | None = None,
+    ) -> Task:
+        parent = self.parent_conversation
+        self._assert_can_delegate()
+        if subagent_type not in ("general-purpose", "default"):
+            raise ValueError(
+                "fork=True uses the parent agent, not a specialized subagent_type."
+            )
+        if not isinstance(parent.agent, Agent):
+            raise ValueError("fork=True requires an OpenHands Agent; use a fresh task.")
+        if parent.state.locked() and not parent.state.owned():
+            raise ValueError(
+                "Fork tasks must be prepared before threaded tool execution."
+            )
+
+        with parent.state:
+            branch = parent.state.active_branch()
+            pending = ConversationState.get_unmatched_actions(branch)
+            while pending:
+                cut = next(
+                    i for i, event in enumerate(branch) if event.id == pending[0].id
+                )
+                branch = branch[:cut]
+                pending = ConversationState.get_unmatched_actions(branch)
+            if not branch:
+                raise ValueError(
+                    "Cannot fork a task without a closed conversation prefix."
+                )
+            key = parent.get_llm_call_context().prompt_cache_key
+            assert key is not None
+            config = TaskForkConfig(
+                prompt_cache_key=key,
+                max_iteration_per_run=parent.max_iteration_per_run,
+                max_budget_per_run=parent.max_budget_per_run,
+                tool_schema=self._tool_schema(parent),
+            )
+            with self._tasks_lock:
+                task_id, conversation_id = self._generate_ids()
+                with detached_delegate_context() as link:
+                    if tool_call_id is not None:
+                        link = {**link, "tool_call_id": tool_call_id}
+                    try:
+                        conversation = parent.fork(
+                            conversation_id=conversation_id,
+                            from_event_id=branch[-1].id,
+                            prompt_cache_key=key,
+                            persistence_dir=self._persistence_dir,
+                            visualizer=self._sub_visualizer(description, task_id),
+                            observability_metadata=self._delegate_observability_metadata(
+                                task_id, "general-purpose", link
+                            ),
+                            observability_tags=["delegate"],
+                            _inherit_runtime=True,
+                        )
+                    except BaseException:
+                        assert self._persistence_dir is not None
+                        shutil.rmtree(
+                            self._persistence_dir / conversation_id.hex,
+                            ignore_errors=True,
+                        )
+                        raise
+                with conversation.state:
+                    conversation.state.agent_state = {
+                        **conversation.state.agent_state,
+                        _FORK_DEPTH: 1,
+                    }
+                task = Task(
+                    id=task_id,
+                    conversation_id=conversation_id,
+                    conversation=conversation,
+                    status=TaskStatus.RUNNING,
+                    fork_config=config,
+                )
+                config.agent = conversation.agent
+                self._tasks[task_id] = task
+                return task
+
+    def _sub_visualizer(self, description: str | None, task_id: str):
+        visualizer = self.parent_conversation._visualizer
+        return (
+            visualizer.create_sub_visualizer(description or task_id)
+            if visualizer
+            else None
+        )
+
     def _create_task(
         self,
         subagent_type: str,
@@ -264,6 +439,7 @@ class TaskManager:
         1. ``factory.definition.max_iteration_per_run`` (from the agent definition)
         2. The parent conversation's ``max_iteration_per_run``
         """
+        self._assert_can_delegate()
         factory = get_agent_factory(subagent_type)
         worker_agent = self._get_sub_agent_from_factory(factory)
 
@@ -409,30 +585,50 @@ class TaskManager:
         )
         return sub_agent
 
-    def _run_task(self, task: Task, prompt: str) -> Task:
+    def _run_task(
+        self,
+        task: Task,
+        prompt: str,
+        run_conversation: Callable[[Task, str], None] | None = None,
+    ) -> Task:
         """Run a task synchronously."""
         if task.conversation is None:
             raise RuntimeError(f"Task '{task.id}' has no conversation to run.")
-        # Get parent name for sender info
-        parent_name = None
         parent = self.parent_conversation
-        if hasattr(parent, "_visualizer") and parent._visualizer is not None:
-            parent_name = getattr(parent._visualizer, "_name", None)
 
         try:
-            task.conversation.send_message(prompt, sender=parent_name)
-            self._run_until_finished(task.id, task.conversation)
+            start = len(task.conversation.state.events)
+            if run_conversation is not None:
+                run_conversation(task, prompt)
+            else:
+                self._send_task_prompt(task.conversation, prompt)
+                if task.fork_config is not None:
+                    self._check_fork_schema(task)
+                    asyncio.run(self._arun_until_finished(task.id, task.conversation))
+                else:
+                    self._run_until_finished(task.id, task.conversation)
             status = task.conversation.state.execution_status
             if status == ConversationExecutionStatus.FINISHED:
-                result = get_agent_final_response(task.conversation.state.events)
+                events = task.conversation.state.events
+                result = get_agent_final_response(
+                    events[start:] if task.fork_config is not None else events
+                )
                 task.set_result(result)
                 logger.info(f"Task '{task.id}' completed.")
             else:
                 # Any non-FINISHED terminal status (run-limit, stuck, paused, ...)
                 # is surfaced as an error, not an empty "completed"; the detail
                 # keeps partial output so the parent can use/retry it.
-                task.set_error(self._run_stop_detail(task.conversation, status))
+                task.set_error(
+                    self._run_stop_detail(
+                        task.conversation,
+                        status,
+                        start if task.fork_config is not None else 0,
+                    )
+                )
                 logger.warning(f"Task '{task.id}' stopped: status '{status.value}'.")
+        except asyncio.CancelledError:
+            task.set_error("Fork task was cancelled.")
         except Exception as e:
             task.set_error(str(e))
             logger.warning(f"Task {task.id} failed with error: {e}")
@@ -442,16 +638,52 @@ class TaskManager:
 
         return task
 
+    def _send_task_prompt(self, conversation: LocalConversation, prompt: str) -> None:
+        visualizer = self.parent_conversation._visualizer
+        sender = getattr(visualizer, "_name", None) if visualizer is not None else None
+        conversation.send_message(prompt, sender=sender)
+
+    def _check_fork_schema(self, task: Task) -> None:
+        assert task.conversation is not None and task.fork_config is not None
+        if self._tool_schema(task.conversation) != task.fork_config.tool_schema:
+            raise ValueError(
+                "Fork would change the parent's tool schema; use a fresh task."
+            )
+
+    async def _arun_until_finished(
+        self, task_id: str, conversation: LocalConversation
+    ) -> None:
+        await conversation.arun()
+        while (
+            conversation.state.execution_status
+            == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+        ):
+            pending = ConversationState.get_unmatched_actions(
+                conversation.state.active_branch()
+            )
+            if not pending:
+                break
+            if self._confirmation_handler is None:
+                raise ValueError(
+                    "Fork task requires confirmation but no handler is configured."
+                )
+            if self._confirmation_handler(task_id, pending):
+                await conversation.arun()
+            else:
+                conversation.reject_pending_actions("User rejected the actions")
+                await conversation.arun()
+
     @staticmethod
     def _run_stop_detail(
         conversation: LocalConversation,
         status: ConversationExecutionStatus,
+        start: int = 0,
     ) -> str:
         """Why a sub-agent stopped without finishing (run-limit, stuck, paused, ...),
         plus any partial output so the parent isn't left with nothing to use."""
         errors = [
             e
-            for e in conversation.state.events
+            for e in conversation.state.events[start:]
             if isinstance(e, ConversationErrorEvent)
         ]
         reason = (
@@ -459,7 +691,7 @@ class TaskManager:
             if errors
             else f"Sub-agent stopped without finishing (status: {status.value})."
         )
-        partial = get_agent_final_response(conversation.state.events)
+        partial = get_agent_final_response(conversation.state.events[start:])
         return f"{reason}\nPartial result:\n{partial}" if partial else reason
 
     def _run_until_finished(

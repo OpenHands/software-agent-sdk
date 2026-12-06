@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Opt-in forked tasks</title>
+<style>
+body { max-width: 900px; margin: 40px auto; padding: 0 24px; font: 16px/1.55 system-ui, sans-serif; color: #202630; }
+h1, h2 { line-height: 1.2; }
+code, pre { font-family: ui-monospace, monospace; }
+pre { background: #f1f4f8; padding: 16px; overflow: auto; }
+table { border-collapse: collapse; width: 100%; }
+th, td { text-align: left; border-bottom: 1px solid #ccd3df; padding: 10px; }
+svg { width: 100%; height: auto; }
+</style>
+<h1>Opt-in forked tasks</h1>
+<p>A short follow-up task can reuse facts already in the parent's conversation.
+This feature adds <code>task(prompt, fork=True)</code> alongside the existing
+fresh task path. It depends on the explicit local cache-key API in
+<a href="https://github.com/OpenHands/software-agent-sdk/pull/7199">#7199</a>.</p>
+
+<h2>Public contract</h2>
+<table>
+<tr><th>Call</th><th>Behavior</th></tr>
+<tr><td><code>fork=False</code> (default)</td><td>Existing fresh conversation and registered subagent preset.</td></tr>
+<tr><td><code>fork=True</code></td><td>Copy the parent agent and longest completed history prefix; explicitly reuse its effective cache key.</td></tr>
+<tr><td><code>resume=task_id</code></td><td>Retain that task's original fresh or forked mode; omit <code>fork</code>.</td></tr>
+<tr><td>Fork + specialized type or resume</td><td>Return an error before launching a child.</td></tr>
+</table>
+<p>Fork accepts <code>general-purpose</code> and its legacy <code>default</code>
+alias. It uses the parent agent rather than instantiating that preset. Fresh
+tasks remain suitable for unrelated, long-running, or restricted-tool work.</p>
+
+<h2>Prepare before tool dispatch</h2>
+<svg viewBox="0 0 840 130" role="img" aria-label="Parent state thread prepares a closed prefix before tool workers run independent children">
+<defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8" fill="#446182"/></marker></defs>
+<g fill="#edf3fb" stroke="#446182"><rect x="5" y="30" width="240" height="70" rx="8"/><rect x="295" y="30" width="240" height="70" rx="8"/><rect x="585" y="30" width="250" height="70" rx="8"/></g>
+<g fill="#202630" text-anchor="middle" font-size="16"><text x="125" y="58">Parent owns state</text><text x="125" y="82">filter blocked actions</text><text x="415" y="58">Prepare fork contexts</text><text x="415" y="82">copy completed prefix</text><text x="710" y="58">Dispatch tool workers</text><text x="710" y="82">run independent children</text></g>
+<g stroke="#446182" marker-end="url(#arrow)"><path d="M245 65 H290"/><path d="M535 65 H580"/></g>
+</svg>
+<p>The parent holds its state lock while dispatching tools. A worker that calls
+<code>parent.fork()</code> would wait for that lock while the parent waits for
+the worker. A default no-op <code>ToolDefinition.prepare()</code> context lets
+TaskTool construct the child on the state-owning thread first. The existing
+parallel executor still dispatches and locks the prepared tools.</p>
+<p>Preparation contexts own resources until execution or cancellation. A
+prepared fork uses its own asynchronous run so cancellation can stop the actual
+child request, including when resuming an existing fork. Unstarted children
+are closed; completed or failed children follow the existing task eviction
+and metrics path.</p>
+
+<h2>Completed history prefix</h2>
+<pre>Persisted branch: S, U, Awrite, Atask, Owrite
+First cut:        S, U, Awrite       (Awrite is now unmatched)
+Final cut:        S, U              (all executable actions are paired)</pre>
+<p>Start from the active branch. Cut before its first unmatched executable
+action, then repeat until the remaining prefix has no unmatched action.
+This handles partial observation batches without replaying parent or sibling
+side effects. A first-turn delegation retains the system and user prefix.
+An empty prefix returns an error.</p>
+
+<h2>Runtime and permission inheritance</h2>
+<p>The child owns a serialized copy of the parent agent, preserving system
+prompt and tools. It uses resolved MCP configuration and the shared provider,
+copies confirmation policy, security analyzer, hooks, and runtime state, and
+keeps the parent's iteration and budget caps. It skips plugin rediscovery.
+A tool-schema change is rejected before the child's LLM request.</p>
+<p>Delegation tools remain in the schema. A child depth marker is checked at
+TaskManager's creation and resume entry points, including workflow delegation,
+to prevent nested tasks. Confirmation-required child actions return an error
+if there is no configured handler. The existing fresh-task behavior is retained.</p>
+<p>Fork resume uses the original runtime agent and cache key, with the parent's
+cipher and the existing persistence path. The runtime agent is excluded from
+Task serialization; this adds no plaintext credential store and no new
+cross-process task index.</p>
+
+<h2>Cache and workspace limits</h2>
+<p>The inherited history shares a live workspace, not a filesystem snapshot.
+Complete a sibling write in an earlier batch when a child depends on its result.
+The cache key chooses a shard only for providers that support it. Anthropic
+continues content-based caching; OpenRouter keeps the child's own session
+routing. Condensation can rewrite a subsequent prefix. No provider cache-hit
+rate or hosted-model speedup is claimed by this PR.</p>
+
+<h2>Validation</h2>
+<p>Native tests use a deterministic local HTTP backend with real SDK requests,
+tool execution, persistence, hooks, and an MCP subprocess. They cover serial
+and parallel <code>run()</code> and <code>arun()</code>, partial batches,
+first-turn delegation, concurrent forks, resume, schema mismatch, nested
+delegation, confirmation, cancellation, and result isolation.</p>
+<pre>uv run --frozen pytest tests/tools/task/test_task_fork.py -q --timeout=30</pre>
+<p>Broader checks cover existing agent, tool, local conversation, task, workflow,
+hook, and subagent suites. On macOS the registry file runs in a separate process
+because the same combined baseline order aborts in Objective-C after threaded
+work. Two environment-dependent cases also run separately: user-agent loading
+without the persistence override, and subprocess cleanup with read-only process
+inspection permitted.</p>
+</html>

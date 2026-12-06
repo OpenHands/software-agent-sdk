@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 from collections.abc import Callable
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -246,6 +247,9 @@ _ONE_EDIT_PER_MESSAGE = (
     "your next response, quoting it as it reads now:\n"
 )
 
+type _ToolRunner = Callable[[ActionEvent], list[Event]]
+type _PrepareToolRunner = Callable[[ActionEvent], AbstractContextManager[_ToolRunner]]
+
 
 @dataclass(frozen=True, slots=True)
 class _ActionBatch:
@@ -378,6 +382,7 @@ class _ActionBatch:
         tools: dict[str, ToolDefinition] | None = None,
         cancel_token: CancellationToken | None = None,
         span_owner: object | None = None,
+        prepare_tool_runner: _PrepareToolRunner | None = None,
     ) -> _ActionBatch:
         """Truncate, partition blocked actions, execute the rest, return the batch."""
         action_events, has_finish = cls._truncate_at_finish(action_events)
@@ -391,13 +396,17 @@ class _ActionBatch:
             else:
                 executable.append(ae)
 
-        executed_results = executor.execute_batch(
-            executable,
-            tool_runner,
-            tools,
-            cancel_token,
-            span_owner=span_owner,
-        )
+        with ExitStack() as prepared:
+            runners = cls._prepare_runners(
+                executable, tool_runner, prepare_tool_runner, prepared, cancel_token
+            )
+            executed_results = executor.execute_batch(
+                executable,
+                lambda ae: runners[ae.id](ae),
+                tools,
+                cancel_token,
+                span_owner=span_owner,
+            )
         results_by_id = dict(zip([ae.id for ae in executable], executed_results))
         cls._one_edit_per_message(executable, results_by_id, tools)
 
@@ -419,6 +428,7 @@ class _ActionBatch:
         tools: dict[str, ToolDefinition] | None = None,
         cancel_token: CancellationToken | None = None,
         span_owner: object | None = None,
+        prepare_tool_runner: _PrepareToolRunner | None = None,
     ) -> _ActionBatch:
         """Async variant of :meth:`prepare`.
 
@@ -437,13 +447,17 @@ class _ActionBatch:
             else:
                 executable.append(ae)
 
-        executed_results = await executor.aexecute_batch(
-            executable,
-            tool_runner,
-            tools,
-            cancel_token,
-            span_owner=span_owner,
-        )
+        with ExitStack() as prepared:
+            runners = cls._prepare_runners(
+                executable, tool_runner, prepare_tool_runner, prepared, cancel_token
+            )
+            executed_results = await executor.aexecute_batch(
+                executable,
+                lambda ae: runners[ae.id](ae),
+                tools,
+                cancel_token,
+                span_owner=span_owner,
+            )
         results_by_id = dict(zip([ae.id for ae in executable], executed_results))
         cls._one_edit_per_message(executable, results_by_id, tools)
 
@@ -454,6 +468,21 @@ class _ActionBatch:
             blocked_reasons=blocked_reasons,
             results_by_id=results_by_id,
         )
+
+    @staticmethod
+    def _prepare_runners(
+        actions: list[ActionEvent],
+        runner: _ToolRunner,
+        prepare: _PrepareToolRunner | None,
+        stack: ExitStack,
+        cancel_token: CancellationToken | None,
+    ) -> dict[str, _ToolRunner]:
+        if cancel_token is not None and cancel_token.is_cancelled:
+            prepare = None
+        return {
+            ae.id: stack.enter_context(prepare(ae)) if prepare is not None else runner
+            for ae in actions
+        }
 
     def emit(
         self,
@@ -790,6 +819,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             tools=self.tools_map,
             cancel_token=conversation.cancel_token,
             span_owner=conversation,
+            prepare_tool_runner=lambda ae: self._prepared_tool_runner(conversation, ae),
         )
         batch.emit(conversation, on_event)
         batch.finalize(
@@ -832,6 +862,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             tools=self.tools_map,
             cancel_token=conversation.cancel_token,
             span_owner=conversation,
+            prepare_tool_runner=lambda ae: self._prepared_tool_runner(conversation, ae),
         )
         batch.emit(conversation, on_event)
         batch.finalize(
@@ -1694,10 +1725,26 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             stream.commit()
         return action_event
 
+    @contextmanager
+    def _prepared_tool_runner(
+        self,
+        conversation: LocalConversation,
+        action_event: ActionEvent,
+    ):
+        assert action_event.action is not None
+        tool = self.tools_map[action_event.tool_name]
+        with tool.prepare(
+            action_event.action,
+            conversation,
+            tool_call_id=action_event.tool_call_id,
+        ) as prepared:
+            yield lambda ae: self._execute_action_event(conversation, ae, prepared)
+
     def _execute_action_event(
         self,
         conversation: LocalConversation,
         action_event: ActionEvent,
+        prepared_tool: ToolDefinition | None = None,
     ) -> list[Event]:
         """Execute a single tool and return the resulting events.
 
@@ -1713,7 +1760,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         Returns a list of events (observation or error). Events are NOT
         emitted here — the caller is responsible for emitting them in order.
         """
-        tool = self.tools_map.get(action_event.tool_name, None)
+        tool = prepared_tool or self.tools_map.get(action_event.tool_name)
         if tool is None:
             raise RuntimeError(
                 f"Tool '{action_event.tool_name}' not found. This should not happen "

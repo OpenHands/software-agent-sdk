@@ -9,7 +9,8 @@ Moreover, it registers the two tool classes TaskTool (the individual tool)
 and TaskToolSet (the entry-point that wires up a TaskManager-backed executor).
 """
 
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, ClassVar, Final
 
 from pydantic import Field
@@ -37,6 +38,7 @@ from openhands.sdk.tool import (
 
 if TYPE_CHECKING:
     from openhands.sdk.agent.base import AgentBase
+    from openhands.sdk.conversation.impl.local_conversation import LocalConversation
     from openhands.sdk.conversation.state import ConversationState
     from openhands.tools.task.impl import TaskExecutor
     from openhands.tools.task.manager import ConfirmationHandler
@@ -62,6 +64,15 @@ class TaskAction(Action):
     resume: str | None = Field(
         default=None,
         description="Task ID of the task to resume from.",
+    )
+    fork: bool = Field(
+        default=False,
+        description=(
+            "Inherit the parent's completed conversation prefix and agent for a "
+            "short task that reuses its context. Keep false for independent, "
+            "long-running, or specialized tasks. Requires general-purpose and "
+            "cannot be combined with resume. Forked tasks cannot delegate again."
+        ),
     )
     max_turns: SkipJsonSchema[int | None] = Field(
         default=None,
@@ -139,6 +150,12 @@ When using the task tool:
 - Tell the agent what to report back (file paths, line numbers, code snippets)
 - The agent's results are authoritative — verify subagent results only when the task involves judgment or
   interpretation.
+- Use fork=true for a short task that mostly reuses facts already in your completed conversation.
+  This inherits your agent, tools, and completed prefix. It shares your live workspace, not a filesystem snapshot.
+- Keep fork=false for independent or long-running work and for specialized subagent types.
+- fork=true requires general-purpose, cannot be combined with resume, and prevents nested delegation.
+  Resume a forked task with its task ID and fork=false; it keeps its original fork configuration.
+- Matching cache keys and prefixes enable provider-dependent cache reuse; they do not guarantee a cache hit.
   
 {task_tool_examples}
 """  # noqa: E501
@@ -184,6 +201,20 @@ class TaskTool(ToolDefinition[TaskAction, TaskObservation]):
 
     def declared_resources(self, action: Action) -> DeclaredResources:  # noqa: ARG002
         return DeclaredResources(keys=(), declared=True)
+
+    @contextmanager
+    def prepare(
+        self,
+        action: TaskAction,
+        conversation: "LocalConversation | None" = None,
+        *,
+        tool_call_id: str | None = None,
+    ) -> Generator["TaskTool"]:
+        from openhands.tools.task.impl import TaskExecutor
+
+        assert isinstance(self.executor, TaskExecutor)
+        with self.executor.prepare(action, conversation, tool_call_id) as executor:
+            yield self.model_copy(update={"executor": executor})
 
     @classmethod
     def create(
