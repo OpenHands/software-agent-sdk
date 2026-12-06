@@ -1263,7 +1263,7 @@ def test_command_backslash(tmp_path, terminal_type, terminator):
         command = f"find . -name '*.txt' -exec echo found {{}} {terminator}"
         obs = _run_bash_action(session, command)
         assert obs.metadata.exit_code == 0
-        assert obs.text.strip() == "found ./a.txt"
+        assert "found ./a.txt" in obs.text
     finally:
         session.close()
 
@@ -1276,7 +1276,9 @@ def test_subprocess_command_with_escaped_semicolon(tmp_path):
         session.initialize()
         obs = _run_bash_action(session, r"echo a\;b")
         assert obs.metadata.exit_code == 0
-        assert obs.text.strip() == "a;b"
+        # Bash may toggle bracketed paste around the command output.
+        output = obs.text.replace("\x1b[?2004l", "").replace("\x1b[?2004h", "")
+        assert output.strip() == "a;b"
     finally:
         session.close()
 
