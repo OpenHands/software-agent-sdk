@@ -72,6 +72,7 @@ from openhands.agent_server.init_router import (
 )
 from openhands.agent_server.llm_router import llm_router
 from openhands.agent_server.local_secret_resolver import local_secret_resolution
+from openhands.agent_server.marketplaces_router import marketplaces_router
 from openhands.agent_server.mcp_router import mcp_oauth_redirect_router, mcp_router
 from openhands.agent_server.meta_profiles_router import meta_profiles_router
 from openhands.agent_server.middleware import CORSDispatcher
@@ -681,6 +682,7 @@ def _add_api_routes(app: FastAPI) -> None:
     api_router.include_router(skills_router)
     api_router.include_router(sub_agents_router)
     api_router.include_router(plugins_router)
+    api_router.include_router(marketplaces_router)
     api_router.include_router(canvas_extensions_router)
     api_router.include_router(hooks_router)
     api_router.include_router(llm_router)

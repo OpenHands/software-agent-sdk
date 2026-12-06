@@ -4136,7 +4136,7 @@ class EventService:
         return bool(self._pub_sub.subscriber_ids() - self._internal_subscriber_ids)
 
     def is_idle_evictable(self) -> bool:
-        """Check for active runs and external subscribers before idle eviction."""
+        """Check for active work and external subscribers before idle eviction."""
         run_active = self._run_task is not None and not self._run_task.done()
         goal_active = (
             self._goal_loop_task is not None and not self._goal_loop_task.done()
@@ -4154,6 +4154,12 @@ class EventService:
             or self._acp_internal_rerun_requested
             or self._trajectory_input_lock.locked()
             or self.has_external_subscribers()
+            # Eviction closes the scoped bash service, which kills running
+            # commands before their final output is written.
+            or (
+                self.bash_event_service is not None
+                and self.bash_event_service.has_running_commands()
+            )
         ):
             return False
         return True

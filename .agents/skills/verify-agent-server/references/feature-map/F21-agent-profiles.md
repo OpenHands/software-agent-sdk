@@ -62,6 +62,7 @@ Routes: `GET /api/agent-profiles`, `GET /api/agent-profiles/{name}`,
 - `F21.ts-payload-types`: the TypeScript client's exported `AgentProfileSummary`, `AgentProfileDiagnostics`, `OpenHandsAgentProfile` and `ACPAgentProfile` types accept the payloads the server sends, as its generated contract does: every field the server sends is declared and every required field is sent.
 - `F21.json-suffix-identity`: saving a name that ends in `.json` twice must keep one `id` and bump `revision`, like any other name, and deleting it while active must move the pointer off it (to `default`) (or the name must be refused with 422 and nothing stored).
 - `F21.sandbox-metadata`: both profile kinds take an optional `sandbox: {"spec_id": "..."}` (a sandbox spec the provisioning host offers): it is stored and served back by GET, absent means `null`, an empty or missing `spec_id`, an extra key or a non-object is 422 and saves nothing; it never enters the resolved launch (materialize gives the same `resolved_settings` as the same profile without it), and a conversation still starts from such a profile on a server that does not provision sandboxes.
+- `F21.sandbox-grouping-strategy`: both profile kinds take an optional `sandbox_grouping_strategy` string beside `sandbox` (the host's own value, at least one character): it is stored, served back by GET and replaced by an overwrite (the REST route and the TypeScript `AgentProfilesClient` alike), absent means `null`, an empty string or a non-string is 422 and saves nothing; it never enters the resolved launch (materialize gives the same `resolved_settings` as the same profile without it), and a conversation started from such a profile starts with the same agent settings and never mentions it.
 
 ## How to get to it (agent POV)
 
@@ -78,7 +79,10 @@ Routes: `GET /api/agent-profiles`, `GET /api/agent-profiles/{name}`,
   `POST /api/agent-profiles/{name}/materialize` (no body or `{}` for the
   stored profile, `{"profile": {...}}` for a draft). A profile body may
   carry `sandbox: {"spec_id": ...}` (`ProfileSandboxSettings`, the
-  same name in the TypeScript client). Every recipe below
+  same name in the TypeScript client) and `sandbox_grouping_strategy`
+  (a host-defined string, `null` by default; declared on the client's
+  `OpenHandsAgentProfile`, `ACPAgentProfile` and `AgentProfileSaveInput`).
+  Every recipe below
   drives these routes directly.
 - REST (other families, used here as second views or setup):
   `GET /api/settings` and `PATCH /api/settings` (`active_agent_profile_id`,
@@ -792,6 +796,95 @@ printf -- '---\nname: qa-f21-skill\ndescription: QA F21 user skill\n---\nQA_F21_
   identical (the preview's clock aside) and never mention the spec; the
   conversation starts `idle` from the profile on this local server, which
   provisions no sandbox.
+- **Sandbox grouping strategy (`F21.sandbox-grouping-strategy`).**
+  Self-contained like the sandbox bullet: an LLM profile of its own (no
+  key, never called), an OpenHands and an ACP profile with a strategy, a
+  twin without one, the refused values, an overwrite, the same field
+  through the TypeScript client, two previews and two conversation starts;
+  everything it creates is deleted at the end.
+  ```sh
+  control-agent-server llm set --profile qa-f21-grp-llm --model openai/qa-f21-grp --base-url http://127.0.0.1:9/v1 \
+    --no-api-key --no-validate --no-activate --num-retries 0
+  control-agent-server api POST /api/agent-profiles/qa-f21-grp --expect 201 \
+    --json '{"llm_profile_ref": "qa-f21-grp-llm", "tools": [], "mcp_server_refs": [], "sandbox_grouping_strategy": "qa-f21-group-by-repo"}'
+  GRP=$(control-agent-server api GET /api/agent-profiles/qa-f21-grp --check profile.sandbox_grouping_strategy eq qa-f21-group-by-repo \
+    --check profile.sandbox eq null --check profile.revision eq 0 --save F21.sandbox-grouping-strategy/get --field profile.id)
+  control-agent-server state cat home/.openhands/agent-profiles/qa-f21-grp.json --check sandbox_grouping_strategy eq qa-f21-group-by-repo
+  control-agent-server api POST /api/agent-profiles/qa-f21-grp-acp --expect 201 \
+    --json '{"agent_kind": "acp", "acp_server": "codex", "sandbox_grouping_strategy": "qa-f21-group-by-repo", "sandbox": {"spec_id": "qa-f21-img"}}'
+  control-agent-server api GET /api/agent-profiles/qa-f21-grp-acp --check profile.agent_kind eq acp \
+    --check profile.sandbox_grouping_strategy eq qa-f21-group-by-repo --check profile.sandbox.spec_id eq qa-f21-img \
+    --save F21.sandbox-grouping-strategy/acp
+  control-agent-server api POST /api/agent-profiles/qa-f21-nogrp --expect 201 --json '{"llm_profile_ref": "qa-f21-grp-llm", "tools": [], "mcp_server_refs": []}'
+  control-agent-server api GET /api/agent-profiles/qa-f21-nogrp --check profile.sandbox_grouping_strategy eq null \
+    --save F21.sandbox-grouping-strategy/default-null
+  control-agent-server api POST /api/agent-profiles/qa-f21-grp-bad --json '{"llm_profile_ref": "qa-f21-grp-llm", "sandbox_grouping_strategy": ""}' \
+    --expect 422 --check detail.0.type eq string_too_short --check detail.0.loc contains sandbox_grouping_strategy \
+    --save F21.sandbox-grouping-strategy/empty
+  control-agent-server api POST /api/agent-profiles/qa-f21-grp-bad --json '{"agent_kind": "acp", "acp_server": "codex", "sandbox_grouping_strategy": ""}' \
+    --expect 422 --check detail.0.type eq string_too_short --check detail.0.loc contains sandbox_grouping_strategy
+  control-agent-server api POST /api/agent-profiles/qa-f21-grp-bad --json '{"llm_profile_ref": "qa-f21-grp-llm", "sandbox_grouping_strategy": 7}' \
+    --expect 422 --check detail.0.type eq string_type --check detail.0.loc contains sandbox_grouping_strategy
+  control-agent-server api GET /api/agent-profiles/qa-f21-grp-bad --expect 404
+  control-agent-server state ls 'home/.openhands/agent-profiles/qa-f21-grp-bad*' --expect-count 0
+  GRP_DIR="$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f21-grp"
+  mkdir -p "$GRP_DIR"
+  cat > "$GRP_DIR/ts_strategy.mjs" <<'JS'
+  import assert from 'node:assert/strict';
+  import { resolve } from 'node:path';
+  import { pathToFileURL } from 'node:url';
+
+  const { AgentProfilesClient } = await import(pathToFileURL(resolve('clients/typescript/dist/clients.js')).href);
+  const client = new AgentProfilesClient({ host: process.env.AGENT_SERVER_URL, apiKey: process.env.SESSION_API_KEY });
+  const body = { agent_kind: 'openhands', llm_profile_ref: 'qa-f21-grp-llm', tools: [], mcp_server_refs: [],
+    sandbox_grouping_strategy: 'qa-f21-group-by-user' };
+  await client.saveAgentProfile('qa-f21-grp', body);
+  const saved = (await client.getAgentProfile('qa-f21-grp')).profile;
+  assert.equal(saved.sandbox_grouping_strategy, 'qa-f21-group-by-user');
+  assert.equal(saved.revision, 1);
+  await assert.rejects(client.saveAgentProfile('qa-f21-grp-bad', { ...body, sandbox_grouping_strategy: '' }),
+    (err) => err.name === 'HttpError' && err.status === 422);
+  client.close();
+  console.log('QA_F21_GRP_TS_OK');
+  JS
+  test -f clients/typescript/dist/clients.js || (cd clients/typescript && npm ci && npm run build)
+  control-agent-server exec --timeout 120 --expect-output QA_F21_GRP_TS_OK --save F21.sandbox-grouping-strategy/ts-client \
+    -- node "$GRP_DIR/ts_strategy.mjs"
+  control-agent-server api GET /api/agent-profiles/qa-f21-grp --check profile.id eq "$GRP" --check profile.revision eq 1 \
+    --check profile.sandbox_grouping_strategy eq qa-f21-group-by-user --save F21.sandbox-grouping-strategy/overwritten
+  control-agent-server api GET /api/agent-profiles/qa-f21-grp-bad --expect 404
+  NOGRP=$(control-agent-server api GET /api/agent-profiles/qa-f21-nogrp --field profile.id)
+  control-agent-server api POST /api/agent-profiles/qa-f21-grp/materialize --expect 200 --quiet --check valid eq true \
+    --check resolved_settings.llm.model eq openai/qa-f21-grp --raw-out "$GRP_DIR/with.json" --save F21.sandbox-grouping-strategy/materialize
+  control-agent-server api POST /api/agent-profiles/qa-f21-nogrp/materialize --expect 200 --quiet --check valid eq true \
+    --raw-out "$GRP_DIR/without.json"
+  jq -e -s '[.[] | .resolved_settings | del(.agent_context.current_datetime)] | (.[0] == .[1]) and ((.[0] | tostring | contains("qa-f21-group")) | not)' \
+    "$GRP_DIR/with.json" "$GRP_DIR/without.json"
+  GRP_CONV=$(control-agent-server api POST /api/conversations \
+    --json "{\"workspace\": {\"working_dir\": \"$GRP_DIR\"}, \"agent_profile_id\": \"$GRP\", \"autotitle\": false}" \
+    --expect 201 --check launched_agent_profile.agent_profile_id eq "$GRP" --check agent.llm.model eq openai/qa-f21-grp \
+    --check execution_status eq idle --raw-out "$GRP_DIR/conv-with.json" --save F21.sandbox-grouping-strategy/conversation --field id)
+  NOGRP_CONV=$(control-agent-server api POST /api/conversations \
+    --json "{\"workspace\": {\"working_dir\": \"$GRP_DIR\"}, \"agent_profile_id\": \"$NOGRP\", \"autotitle\": false}" \
+    --expect 201 --raw-out "$GRP_DIR/conv-without.json" --field id)
+  jq -e -s '[.[] | .agent | del(.agent_context.current_datetime)] | (.[0] == .[1]) and ((.[0] | tostring | contains("qa-f21-group")) | not)' \
+    "$GRP_DIR/conv-with.json" "$GRP_DIR/conv-without.json"
+  test "$(grep -c qa-f21-group "$GRP_DIR/conv-with.json")" = 0
+  control-agent-server api DELETE "/api/conversations/$GRP_CONV" --expect 200
+  control-agent-server api DELETE "/api/conversations/$NOGRP_CONV" --expect 200
+  control-agent-server api DELETE /api/agent-profiles/qa-f21-grp --expect 200
+  control-agent-server api DELETE /api/agent-profiles/qa-f21-grp-acp --expect 200
+  control-agent-server api DELETE /api/agent-profiles/qa-f21-nogrp --expect 200
+  control-agent-server api DELETE /api/profiles/qa-f21-grp-llm --expect 200
+  ```
+  GET and the stored file carry the strategy on both kinds (beside
+  `sandbox` on the ACP one) and `null` on the twin; an empty string on
+  either kind and a number are 422 at `sandbox_grouping_strategy` and leave
+  no file. The TypeScript client's save replaces it (revision 1, same id)
+  and its empty value rejects with a 422 `HttpError`. The two previews and
+  the two started conversations' agents are identical apart from the clock
+  and never mention the strategy: it is host metadata that the server
+  stores and serves but does not act on.
 - **TypeScript client (`F21.ts-client`).** Every `AgentProfilesClient`
   method from the built client (built here when missing), plus the same
   client reached through `AgentServerClient.agentProfiles`.
@@ -1042,9 +1135,9 @@ printf -- '---\nname: qa-f21-skill\ndescription: QA F21 user skill\n---\nQA_F21_
   SUMMARY=$(jq -c '.profiles[0] | with_entries(.value = true)' "$D/list.json")
   OPENHANDS=$(jq -c '.profile | with_entries(.value = true)' "$D/openhands.json")
   ACPKEYS=$(jq -c '.profile | with_entries(.value = true)' "$D/acp.json")
-  test "$(jq -c '[.profile | has("sandbox")]' "$D/openhands.json" "$D/acp.json" | paste -sd,)" = '[true],[true]'
-  CONTRACT_OPENHANDS=$(jq -c '.profile | del(.sandbox) | with_entries(.value = true)' "$D/openhands.json")
-  CONTRACT_ACP=$(jq -c '.profile | del(.sandbox) | with_entries(.value = true)' "$D/acp.json")
+  test "$(jq -c '[.profile | has("sandbox"), has("sandbox_grouping_strategy")]' "$D/openhands.json" "$D/acp.json" | paste -sd,)" = '[true,true],[true,true]'
+  CONTRACT_OPENHANDS=$(jq -c '.profile | del(.sandbox, .sandbox_grouping_strategy) | with_entries(.value = true)' "$D/openhands.json")
+  CONTRACT_ACP=$(jq -c '.profile | del(.sandbox, .sandbox_grouping_strategy) | with_entries(.value = true)' "$D/acp.json")
   DIAG=$(jq -c 'with_entries(.value = true)' "$D/diagnostics.json")
   DIST="$PWD/clients/typescript/dist"
   printf '%s\n' "import type { AgentProfileInfo, OpenHandsAgentProfile, AcpAgentProfile, AgentProfileDiagnostics } from '$DIST/generated/agent-server-schema.js';" \
@@ -1067,10 +1160,11 @@ printf -- '---\nname: qa-f21-skill\ndescription: QA F21 user skill\n---\nQA_F21_
   `disabled_skills`, `meta_profile_ref` and
   `enable_classify_and_switch_llm_tool` (and no `skills`, which a save
   refuses with 422 `extra_forbidden`), and `ACPAgentProfile` declares
-  `acp_startup_timeout`. Both profile kinds also carry `sandbox` (`null`
-  when unset, `F21.sandbox-metadata`), which the exported types declare;
+  `acp_startup_timeout`. Both profile kinds also carry `sandbox` and
+  `sandbox_grouping_strategy` (`null` when unset, `F21.sandbox-metadata`,
+  `F21.sandbox-grouping-strategy`), which the exported types declare;
   the generated contract is built from the published server schema and may
-  not list it yet, so `contract.ts` checks every other key. The client's unit test
+  not list them yet, so `contract.ts` checks every other key. The client's unit test
   `agent-server-contract-types.test.ts` pins the same key sets against the
   generated contract. `public_skills` is declared on `OpenHandsAgentProfile` and `ACPAgentProfile`,
   and `acp_effort` (which the server's ACP profile carries) on both the
