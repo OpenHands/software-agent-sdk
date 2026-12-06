@@ -4699,9 +4699,14 @@ def machine_capabilities() -> dict[str, dict[str, Any]]:
         or shutil.which("google-chrome")
         or next((str(p) for p in browsers.glob("chromium*")), None)
     )
-    vscode = shutil.which("openvscode-server") or next(
-        (str(p) for p in Path("/openhands").glob(".openvscode-server*")), None
+    # The server starts $CODE_SERVER_ROOT/bin/code-server (vscode_service.py),
+    # with /openhands/.code-server as the image's default root.
+    code_server = (
+        Path(os.environ.get("CODE_SERVER_ROOT", "/openhands/.code-server"))
+        / "bin"
+        / "code-server"
     )
+    vscode = str(code_server) if code_server.is_file() else None
     docker = Path("/var/run/docker.sock").exists() or bool(
         os.environ.get("DOCKER_HOST")
     )
@@ -4719,7 +4724,10 @@ def machine_capabilities() -> dict[str, dict[str, Any]]:
         "uvx": (bool(shutil.which("uvx")), shutil.which("uvx")),
         "docker": (docker, "docker daemon socket" if docker else "no docker daemon"),
         "chromium": (chromium is not None, chromium),
-        "vscode": (vscode is not None, vscode or "no openvscode-server binary"),
+        "vscode": (
+            vscode is not None,
+            vscode or f"no code-server at {code_server}",
+        ),
         "network": network_reachable("https://github.com"),
     }
     return {

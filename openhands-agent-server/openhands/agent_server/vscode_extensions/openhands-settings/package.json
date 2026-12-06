@@ -7,6 +7,11 @@
     "vscode": "^1.80.0"
   },
   "categories": ["Other"],
+  "contributes": {
+    "configurationDefaults": {
+      "chat.disableAIFeatures": true
+    }
+  },
   "activationEvents": ["*"],
   "main": "./extension.js"
 }
