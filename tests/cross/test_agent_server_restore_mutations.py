@@ -10,6 +10,7 @@ the restart (#4810).
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 from unittest.mock import AsyncMock, patch
@@ -18,14 +19,22 @@ from uuid import uuid4
 import pytest
 from pydantic import SecretStr
 
+import openhands.tools.project  # noqa: F401
 from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.event_service import EventService
+from openhands.agent_server.persistence import (
+    PersistedProjects,
+    PersistedSettings,
+    ProjectItem,
+    ServerStores,
+)
 from openhands.sdk import LLM, Agent
 from openhands.sdk.conversation.impl.local_conversation import LocalConversation
 from openhands.sdk.conversation.request import (
     StartChildConversationRequest,
     StartConversationRequest,
 )
+from openhands.sdk.profiles import OpenHandsAgentProfile
 from openhands.sdk.secret import LookupSecret, StaticSecret
 from openhands.sdk.security.confirmation_policy import (
     AlwaysConfirm,
@@ -36,6 +45,7 @@ from openhands.sdk.security.llm_analyzer import LLMSecurityAnalyzer
 from openhands.sdk.security.toolshield_llm_analyzer import (
     ToolShieldLLMSecurityAnalyzer,
 )
+from openhands.sdk.skills.skill import PUBLIC_SKILLS_ENABLED_ENV
 from openhands.sdk.utils.cipher import Cipher
 from openhands.sdk.workspace import LocalWorkspace
 
@@ -320,6 +330,111 @@ async def test_child_inherits_what_its_parent_has_now(tmp_path):
     }
     meta = json.loads((child_dir / "meta.json").read_text())
     assert not {"confirmation_policy", "security_analyzer", "secrets"} & set(meta)
+
+
+@pytest.mark.asyncio
+async def test_project_worker_inherits_what_its_coordinator_has_now(
+    tmp_path, monkeypatch
+):
+    """A project worker started on a real service gets the coordinator's
+    current policy, analyzer and secrets, the secrets narrowed to its agent
+    profile's secret_refs, in its own base_state.json and not in its meta.json.
+    The start does not wait for the coordinator's state lock, which the step
+    that starts the worker holds."""
+    conversations_dir = tmp_path / "conversations"
+    workspace_dir = tmp_path / "workspace"
+    workspace_dir.mkdir()
+    persistence_dir = tmp_path / ".openhands"
+    monkeypatch.setenv("OH_PERSISTENCE_DIR", str(persistence_dir))
+    monkeypatch.setenv(PUBLIC_SKILLS_ENABLED_ENV, "false")
+    cipher = Cipher("restore-mutations-key")
+    stores = ServerStores(
+        cipher=cipher, profile_dir=persistence_dir, workspace_dir=persistence_dir
+    )
+    stores.settings.save(PersistedSettings(experimental_features={"projects": True}))
+    stores.llm_profiles.save("default", LLM(model="gpt-4o", usage_id="test-llm"))
+    coordinator_profile = OpenHandsAgentProfile(
+        name="coordinator", llm_profile_ref="default", tools=[]
+    )
+    worker_profile = OpenHandsAgentProfile(
+        name="worker", llm_profile_ref="default", tools=[], secret_refs=["ALLOWED"]
+    )
+    stores.agent_profiles.save(coordinator_profile)
+    stores.agent_profiles.save(worker_profile)
+    project = ProjectItem(name="P", worker_agent_profile_id=worker_profile.id)
+    stores.projects.save(PersistedProjects(projects=[project]))
+
+    async with ConversationService(
+        conversations_dir=conversations_dir,
+        conversation_worktree_root=tmp_path / "worktrees",
+        stores=stores,
+        cipher=cipher,
+    ) as service:
+        coordinator = await service.projects.start_coordinator(
+            project.id.hex, str(workspace_dir), agent_profile_id=coordinator_profile.id
+        )
+        stores.projects.save(
+            PersistedProjects(
+                projects=[
+                    project.model_copy(
+                        update={"coordinator_conversation_id": coordinator.id}
+                    )
+                ]
+            )
+        )
+        coordinator_service = await service.get_event_service(coordinator.id)
+        assert coordinator_service is not None
+        coordinator_state = await coordinator_service.get_state()
+        assert isinstance(coordinator_state.confirmation_policy, NeverConfirm)
+        assert coordinator_state.security_analyzer is None
+        assert not coordinator_state.secret_registry.secret_sources
+        await coordinator_service.set_confirmation_policy(AlwaysConfirm())
+        await coordinator_service.set_security_analyzer(LLMSecurityAnalyzer())
+        await coordinator_service.update_secrets(
+            {"ALLOWED": "allowed-value", "OTHER": "other-value"}
+        )
+        loop = asyncio.get_running_loop()
+
+        def start_worker_inside_a_step():
+            with coordinator_state:
+                return asyncio.run_coroutine_threadsafe(
+                    service.start_child_conversation(
+                        coordinator.id,
+                        StartChildConversationRequest(
+                            task="Reply with ok.", title="Worker"
+                        ),
+                    ),
+                    loop,
+                ).result(timeout=30)
+
+        with patch.object(EventService, "run", new=AsyncMock()):
+            worker = await loop.run_in_executor(None, start_worker_inside_a_step)
+        assert worker is not None
+        worker_service = await service.get_event_service(worker.conversation_id)
+        assert worker_service is not None
+        worker_state = await worker_service.get_state()
+
+        assert isinstance(worker_state.confirmation_policy, AlwaysConfirm)
+        assert isinstance(worker_state.security_analyzer, LLMSecurityAnalyzer)
+        assert worker_state.security_analyzer is not coordinator_state.security_analyzer
+        secrets = worker_state.secret_registry.secret_sources
+        assert set(secrets) == {"ALLOWED"}
+        assert secrets["ALLOWED"].get_value() == "allowed-value"
+        coordinator_secrets = coordinator_state.secret_registry.secret_sources
+        assert set(coordinator_secrets) == {"ALLOWED", "OTHER"}
+        assert secrets["ALLOWED"] is not coordinator_secrets["ALLOWED"]
+
+    worker_dir = conversations_dir / worker.conversation_id.hex
+    base_state = json.loads((worker_dir / "base_state.json").read_text())
+    assert base_state["confirmation_policy"]["kind"] == "AlwaysConfirm"
+    assert set(base_state["secret_registry"]["secret_sources"]) == {"ALLOWED"}
+    meta = json.loads((worker_dir / "meta.json").read_text())
+    assert not {
+        "confirmation_policy",
+        "security_analyzer",
+        "secrets",
+        "secrets_encrypted",
+    } & set(meta)
 
 
 @pytest.mark.asyncio
