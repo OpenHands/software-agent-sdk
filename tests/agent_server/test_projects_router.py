@@ -1410,6 +1410,7 @@ async def test_a_project_started_from_a_conversation_tells_its_coordinator(
     )
     assert "read_conversation" in note
     assert f"by its id, {source.hex}" in note
+    assert "save what is useful there to project memory" in note
     # The conversation stays where it was.
     source_info = await service.get_conversation(source)
     assert source_info is not None and "project" not in source_info.tags
