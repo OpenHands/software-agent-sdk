@@ -5,7 +5,7 @@ import copy
 import json
 import threading
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from datetime import datetime
 from pathlib import Path, PurePath
@@ -17,6 +17,7 @@ from openhands.sdk.agent.stream_context import StreamProgressCallbackType
 from openhands.sdk.context.condenser import CondenserBase, LLMSummarizingCondenser
 from openhands.sdk.context.memory import load_memory
 from openhands.sdk.context.prompts.prompt import render_template
+from openhands.sdk.context.view import View
 from openhands.sdk.conversation.base import BaseConversation
 from openhands.sdk.conversation.cancellation import CancellationToken
 from openhands.sdk.conversation.event_store import ROOT_PARENT_ID, EventLog
@@ -43,6 +44,7 @@ from openhands.sdk.credential import CredentialBindingError
 from openhands.sdk.event import (
     ActionEvent,
     AgentErrorEvent,
+    Condensation,
     CondensationRequest,
     Event,
     EventID,
@@ -405,6 +407,9 @@ class LocalConversation(BaseConversation):
         self._cleanup_complete = False
         self._arun_task = None
         self._cancel_token = None
+        # Counts pause() calls; run()/arun() compare it with the value they saw
+        # when called (see _start_running).
+        self._pause_requests = 0
         self._step_holds_state_lock = False
 
         # Store plugin specs for lazy loading (no IO in constructor)
@@ -424,13 +429,6 @@ class LocalConversation(BaseConversation):
         # telemetry per usage_id); the call context carries them to every LLM
         # call. Agent LLMs are registered later, in _ensure_agent_ready().
         self.llm_registry = LLMRegistry()
-        self._llm_call_context = (
-            _parent_llm_call_context or LLMCallContext()
-        ).for_conversation(
-            str(desired_id),
-            prompt_cache_key=prompt_cache_key,
-            sessions=self.llm_registry.sessions,
-        )
 
         # Resolve client-defined tools, then register them and inject the matching
         # Tool specs into the agent so the agent can call them. Execution is
@@ -496,6 +494,16 @@ class LocalConversation(BaseConversation):
             stuck_detection=stuck_detection,
             cipher=cipher,
             tags=tags,
+        )
+        # Use the restored state on resume. Delegated conversations inherit
+        # the root's tags, even when they load a different LLM profile.
+        parent_context = _parent_llm_call_context or LLMCallContext(
+            tags=tuple(sorted(self._state.tags.items())),
+        )
+        self._llm_call_context = parent_context.for_conversation(
+            str(self._state.id),
+            prompt_cache_key=prompt_cache_key,
+            sessions=self.llm_registry.sessions,
         )
         # base_state.json is the source of truth for the agent. On resume with
         # ``agent=None`` the state holds the persisted agent; adopt it here so
@@ -934,6 +942,50 @@ class LocalConversation(BaseConversation):
         ):
             self._stuck_detector.mark_resumed()
 
+    def _start_running(self, pause_requests_at_call: int) -> bool:
+        """Move the conversation to RUNNING as :meth:`run`/:meth:`arun` starts.
+
+        Caller holds the state lock, after the agent is ready.
+        ``pause_requests_at_call`` is ``self._pause_requests`` as the run was
+        called. Returns ``False``, changing nothing, when a :meth:`pause` (or
+        :meth:`interrupt` falling back to it) came after that: a stop that lands
+        while the agent is being made ready (plugins, MCP servers, an ACP
+        subprocess) stops this run instead of being taken for a resume, whatever
+        status it found (``IDLE``, already ``PAUSED``, ``ERROR``, ``STUCK``,
+        ``WAITING_FOR_CONFIRMATION``); the run loop returns before the first step,
+        so pending actions are not confirmed.
+        """
+        if self._pause_requests != pause_requests_at_call:
+            logger.info("Pause requested while the run was starting; not starting")
+            return False
+        self._resume_if_stuck()
+        status = self._state.execution_status
+        if status in [
+            ConversationExecutionStatus.IDLE,
+            ConversationExecutionStatus.PAUSED,
+            ConversationExecutionStatus.ERROR,
+            ConversationExecutionStatus.STUCK,
+        ]:
+            self._state.transition(ConversationExecutionStatus.RUNNING, "run started")
+        return True
+
+    def _pause_interrupted_startup(self) -> None:
+        """Pause after :meth:`interrupt` cancelled :meth:`arun` during startup.
+
+        Like :meth:`pause`, only an ``IDLE`` or ``RUNNING`` conversation moves to
+        ``PAUSED``; any other status is left as it was, as when a pause lands
+        during startup (see :meth:`_start_running`).
+        """
+        with self._state:
+            if self._state.execution_status in (
+                ConversationExecutionStatus.IDLE,
+                ConversationExecutionStatus.RUNNING,
+            ):
+                self._state.transition(
+                    ConversationExecutionStatus.PAUSED, "run interrupted"
+                )
+                self._on_event(InterruptEvent())
+
     @property
     def stuck_detector(self) -> StuckDetector | None:
         """Get the stuck detector instance if enabled."""
@@ -1049,7 +1101,6 @@ class LocalConversation(BaseConversation):
                 # Same cipher as the source, so the fork's base_state.json keeps
                 # secrets encrypted rather than redacted (#5465).
                 cipher=self._cipher,
-                _parent_llm_call_context=self._llm_call_context,
             )
 
             # Branch slice copies path_to_root(event) (root-first, re-rootable);
@@ -1079,6 +1130,9 @@ class LocalConversation(BaseConversation):
                 )
                 fork_conv._state.ambient_plugin_mcp_servers = copy.copy(
                     self._state.ambient_plugin_mcp_servers
+                )
+                fork_conv._state.runtime_mcp_servers = list(
+                    self._state.runtime_mcp_servers
                 )
             # Full rebuild: the copied events may need property enforcement
             # (same posture as cold load).
@@ -1663,6 +1717,7 @@ class LocalConversation(BaseConversation):
         on_tools_changed: ToolsChangedCallback | None = None,
         on_tools_reconciled: ToolsReconciledCallback | None = None,
         startup_budget: float | None = None,
+        runtime_added: Collection[str] = (),
     ) -> list[ToolDefinition]:
         # Servers the user switched off stay in the settings map but must not
         # be connected to. Filter before the emptiness check so an all-disabled
@@ -1682,7 +1737,10 @@ class LocalConversation(BaseConversation):
         # One connection per server, so a server that fails or never answers
         # costs only its own tools. They start side by side: startup takes as
         # long as the slowest server, not all of them in a row.
-        prefixed = len(mcp_config) > 1
+        # Servers added at runtime were named `{server}_{tool}` when added; the
+        # others follow the startup rule "prefix only when there are several",
+        # counted without the runtime additions, so no name changes on reopen.
+        prefix_configured = len(mcp_config.keys() - set(runtime_added)) > 1
         pool = ThreadPoolExecutor(
             max_workers=len(mcp_config), thread_name_prefix="mcp-startup"
         )
@@ -1692,7 +1750,7 @@ class LocalConversation(BaseConversation):
                 name,
                 server,
                 create_kwargs,
-                prefixed,
+                prefix_configured or name in runtime_added,
             )
             for name, server in mcp_config.items()
         }
@@ -1808,6 +1866,7 @@ class LocalConversation(BaseConversation):
             on_tools_changed=lambda tools: self.agent._on_mcp_tools_changed(tools),
             on_tools_reconciled=self._on_mcp_tools_reconciled,
             startup_budget=self._mcp_startup_budget,
+            runtime_added=self._state.runtime_mcp_servers,
         )
 
     def _runtime_mcp_create_kwargs(self) -> dict[str, Any]:
@@ -1844,6 +1903,10 @@ class LocalConversation(BaseConversation):
             if duplicates:
                 raise ValueError(f"MCP server already exists: {sorted(duplicates)}")
             agent_ready = self._agent_ready
+            # Before its first message a conversation names an added server like
+            # a configured one; once started, the model may have seen the
+            # existing names, so the addition is named `{server}_{tool}`.
+            started = agent_ready or len(self._state.events) > 0
 
         runtime_tools: list[ToolDefinition] = []
         if agent_ready:
@@ -1877,6 +1940,11 @@ class LocalConversation(BaseConversation):
                 self._close_runtime_tools(runtime_tools)
                 raise
             self.agent = self._state.agent = updated_agent
+            if started:
+                self._state.runtime_mcp_servers = [
+                    *self._state.runtime_mcp_servers,
+                    *mcp_config,
+                ]
 
     def _mcp_start_failure_reason(self, exc: Exception) -> str:
         """One line saying why a server did not start, without its secrets."""
@@ -2652,22 +2720,14 @@ class LocalConversation(BaseConversation):
 
     def _run(self) -> None:
         """Implement :meth:`run` inside the active LLM context scope."""
+        pause_requests_at_call = self._pause_requests
         # Ensure agent is fully initialized (loads plugins and initializes agent)
         self._ensure_agent_ready()
         self._wait_for_late_mcp_tools()
         self._cancel_token = CancellationToken()
 
         with self._state:
-            self._resume_if_stuck()
-            if self._state.execution_status in [
-                ConversationExecutionStatus.IDLE,
-                ConversationExecutionStatus.PAUSED,
-                ConversationExecutionStatus.ERROR,
-                ConversationExecutionStatus.STUCK,
-            ]:
-                self._state.transition(
-                    ConversationExecutionStatus.RUNNING, "run started"
-                )
+            started = self._start_running(pause_requests_at_call)
 
         iteration = 0
         _run_start_event_count = len(self._state.events)
@@ -2678,7 +2738,7 @@ class LocalConversation(BaseConversation):
                     # Pause attempts to acquire the state lock
                     # Before value can be modified step can be taken
                     # Ensure step conditions are checked when lock is already acquired
-                    if self._state.execution_status in [
+                    if not started or self._state.execution_status in [
                         ConversationExecutionStatus.PAUSED,
                         ConversationExecutionStatus.STUCK,
                     ]:
@@ -2867,6 +2927,7 @@ class LocalConversation(BaseConversation):
         """Implement :meth:`arun` inside the active LLM context scope."""
         self._arun_task = asyncio.current_task()
         self._cancel_token = CancellationToken()
+        pause_requests_at_call = self._pause_requests
         # Off-load lazy init to a worker thread: init_state may block the loop
         # (an ACP agent resolves credentials via a synchronous LookupSecret
         # httpx.get). When the agent-server runs arun() on its event loop and
@@ -2874,8 +2935,20 @@ class LocalConversation(BaseConversation):
         # inline freezes the loop so the lookup can never be served — a
         # self-deadlock that ReadTimeouts after 30s (agent-canvas#1072).
         # _ensure_agent_ready is thread-safe and already runs off-loop in run().
-        await asyncio.to_thread(self._ensure_agent_ready)
-        await asyncio.to_thread(self._wait_for_late_mcp_tools)
+        try:
+            await asyncio.to_thread(self._ensure_agent_ready)
+            await asyncio.to_thread(self._wait_for_late_mcp_tools)
+        except asyncio.CancelledError:
+            # interrupt() landed while the agent was starting (or waiting for
+            # late MCP servers), before the run loop's handler below is in
+            # place. Stop like that handler does (not re-raised); no action is
+            # in flight yet. The worker thread finishes the startup on its own
+            # and holds the state lock meanwhile, so wait for the lock off the
+            # loop too.
+            logger.info("arun() interrupted while the agent was starting")
+            self._arun_task = None
+            await asyncio.to_thread(self._pause_interrupted_startup)
+            return
 
         with self._state:
             if isinstance(self.agent, ACPAgent) and self._state.execution_status in (
@@ -2893,16 +2966,7 @@ class LocalConversation(BaseConversation):
                     updated_agent_state.pop(ACP_INFLIGHT_PROMPT_USER_MESSAGE_ID, None)
                     self._state.agent_state = updated_agent_state
 
-            self._resume_if_stuck()
-            if self._state.execution_status in [
-                ConversationExecutionStatus.IDLE,
-                ConversationExecutionStatus.PAUSED,
-                ConversationExecutionStatus.ERROR,
-                ConversationExecutionStatus.STUCK,
-            ]:
-                self._state.transition(
-                    ConversationExecutionStatus.RUNNING, "run started"
-                )
+            started = self._start_running(pause_requests_at_call)
             last_acp_prompt_user_message_id = self._state.agent_state.get(
                 ACP_LAST_PROMPT_USER_MESSAGE_ID
             )
@@ -2915,7 +2979,7 @@ class LocalConversation(BaseConversation):
                 acp_step_user_message_id: str | None = None
                 acp_step_user_message: MessageEvent | None = None
                 with self._state:
-                    if self._state.execution_status in [
+                    if not started or self._state.execution_status in [
                         ConversationExecutionStatus.PAUSED,
                         ConversationExecutionStatus.STUCK,
                     ]:
@@ -3507,11 +3571,15 @@ class LocalConversation(BaseConversation):
         Note: If called during an LLM completion, the pause will not take
         effect until the current LLM call completes.
         """
-
-        if self._state.execution_status == ConversationExecutionStatus.PAUSED:
-            return
-
         with self._state:
+            # Counted under the lock, before the early return: a pause on an
+            # already-PAUSED conversation while run()/arun() is starting must still
+            # stop that run, and _start_running() reads the count under the same
+            # lock, so the pause cannot land between that read and RUNNING.
+            self._pause_requests += 1
+            if self._state.execution_status == ConversationExecutionStatus.PAUSED:
+                return
+
             # Only pause when running or idle
             if (
                 self._state.execution_status == ConversationExecutionStatus.IDLE
@@ -3796,15 +3864,33 @@ class LocalConversation(BaseConversation):
                 ")"
             )
 
-        # Add a condensation request event
-        condensation_request = CondensationRequest()
-        self._on_event(condensation_request)
-
-        # Force the agent to take a single step to process the condensation request
-        # This will trigger the condenser if it handles condensation requests
+        # Call the condenser directly: an agent step would first run any actions
+        # still awaiting confirmation.
         with self._state:
-            # Take a single step to process the condensation request
-            self.agent.step(self, on_event=self._on_event, on_token=self._on_token)
+            self._on_event(CondensationRequest())
+            view = self._state.view
+            # Only condense history before the actions awaiting confirmation, cut at
+            # a safe boundary, so their eventual results still follow their calls.
+            pending_ids = {
+                action.id
+                for action in ConversationState.get_unmatched_actions(
+                    self._state.active_branch()
+                )
+            }
+            first_pending = next(
+                (i for i, e in enumerate(view.events) if e.id in pending_ids), None
+            )
+            if first_pending is not None:
+                cut = max(i for i in view.manipulation_indices if i <= first_pending)
+                view = View(
+                    events=view.events[:cut], unhandled_condensation_request=True
+                )
+            # Match Agent._step: resolve the routed context window before the
+            # condenser picks a token target.
+            self.agent.llm.resolve_runtime_metadata()
+            condensation = self.agent.condenser.condense(view, agent_llm=self.agent.llm)
+            if isinstance(condensation, Condensation):
+                self._on_event(condensation)
 
         logger.info("Condensation request processed")
 

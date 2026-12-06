@@ -55,6 +55,7 @@ Routes: `POST /api/conversations/{conversation_id}/run`,
 - `F05.restart-hard-running`: a conversation running when the server is SIGKILLed comes back `error` on the next start, and `/run` resumes it.
 - `F05.restart-hard-tool-call`: a conversation SIGKILLed while a tool call runs comes back `error` with one `AgentErrorEvent` for that `tool_call_id` that says where it came from: `recovery_reason` `server_restart` and `classification` `{"kind": "internal", "retryable": false}`, on search, get-one and the events socket replay; an interrupted call's `AgentErrorEvent` has no `recovery_reason`.
 - `F05.pause-running-crash`: a pause accepted during a model call survives a SIGKILL: the conversation comes back `paused`, as its persisted `PauseEvent` and status update say, not `error`.
+- `F05.pause-during-startup`: a pause that lands while `POST /run` is still making a cold agent ready (the first run after a restart, a stdio MCP server still starting) stops that run: the conversation ends `paused` with a trailing `PauseEvent` and no model call, and the next `/run` makes the call and finishes; an interrupt in the same window does the same with a trailing `InterruptEvent`. The SDK twin is `S04.pause-during-startup`.
 
 ## How to get to it (agent POV)
 
@@ -763,6 +764,51 @@ control-agent-server api GET /api/conversations/count --query status=idle --chec
   on disk, and the pause reached `base_state.json` at once,
   `F05.pause-running-get`), so the restart does not treat it as crashed
   mid-run.
+- **A pause while a run is starting (`F05.pause-during-startup`).** Two
+  conversations of their own, `SP` and `SI`, each on its own `llm-stub` that
+  answers with plain text, and each with a stdio MCP server whose handshake
+  is 4 s late (`verify-sdk/programs/S09/mcp_server.py --slow-start 4`). Each
+  gets a message without a run, and a restart leaves both agents cold, so the
+  next `/run` first starts the MCP server. `SP` is paused and `SI`
+  interrupted 1 s into that startup; the 7 s wait outlasts the startup.
+  ```sh
+  MCP_PY=$(control-agent-server fixture mcp-server --name qa-f05-cold | jq -r .mcp_server.command)
+  SLOW_MCP=$(jq -nc --arg py "$MCP_PY" --arg srv "$PWD/.agents/skills/verify-sdk/programs/S09/mcp_server.py" '{command: $py, args: [$srv, "--slow-start", "4"]}')
+  COLDP=$(control-agent-server fixture llm-stub --name qa-f05-cold-p --step 'reply:QA_F05_COLD' --print-path)
+  COLDI=$(control-agent-server fixture llm-stub --name qa-f05-cold-i --step 'reply:QA_F05_COLD' --print-path)
+  SP=$(control-agent-server conversation start --body-json "$(jq -nc --arg b "$COLDP/v1" --argjson m "$SLOW_MCP" '{agent: {llm: {model: "openai/qa-stub", api_key: "qa-stub-key", base_url: $b, num_retries: 0}, tools: [], mcp_config: {"qa-f05-slow": $m}}}')" --no-autotitle --print-id)
+  SI=$(control-agent-server conversation start --body-json "$(jq -nc --arg b "$COLDI/v1" --argjson m "$SLOW_MCP" '{agent: {llm: {model: "openai/qa-stub", api_key: "qa-stub-key", base_url: $b, num_retries: 0}, tools: [], mcp_config: {"qa-f05-slow": $m}}}')" --no-autotitle --print-id)
+  control-agent-server conversation send "$SP" --text 'Reply with one word.' --no-run
+  control-agent-server conversation send "$SI" --text 'Reply with one word.' --no-run
+  control-agent-server restart
+  control-agent-server api POST "/api/conversations/$SP/run" --expect 200 --check success eq true
+  sleep 1
+  control-agent-server api POST "/api/conversations/$SP/pause" --expect 200 --check success eq true --save F05.pause-during-startup/pause
+  sleep 7
+  control-agent-server api GET "/api/conversations/$SP" --quiet --check execution_status eq paused --save F05.pause-during-startup/paused
+  control-agent-server sink read --name qa-f05-cold-p --expect-max 0 --save F05.pause-during-startup/no-model-call
+  control-agent-server api GET "/api/conversations/$SP/events/search" --query sort_order=TIMESTAMP_DESC --query limit=1 --check items.0.kind eq PauseEvent
+  control-agent-server api POST "/api/conversations/$SP/run" --expect 200 --check success eq true
+  control-agent-server conversation wait "$SP" --until finished --timeout 60
+  control-agent-server sink read --name qa-f05-cold-p --expect-min 1 --expect-max 1
+  control-agent-server api POST "/api/conversations/$SI/run" --expect 200 --check success eq true
+  sleep 1
+  control-agent-server api POST "/api/conversations/$SI/interrupt" --expect 200 --check success eq true --save F05.pause-during-startup/interrupt
+  sleep 7
+  control-agent-server api GET "/api/conversations/$SI" --quiet --check execution_status eq paused
+  control-agent-server sink read --name qa-f05-cold-i --expect-max 0
+  control-agent-server api GET "/api/conversations/$SI/events/search" --query sort_order=TIMESTAMP_DESC --query limit=1 --check items.0.kind eq InterruptEvent --save F05.pause-during-startup/interrupt-last-event
+  control-agent-server api POST "/api/conversations/$SI/run" --expect 200 --check success eq true
+  control-agent-server conversation wait "$SI" --until finished --timeout 60
+  control-agent-server sink read --name qa-f05-cold-i --expect-min 1 --expect-max 1
+  ```
+  The pause is accepted while the run is still starting the MCP server and
+  stops that run: `SP` stays `paused`, its stub got no request, and its last
+  event is the `PauseEvent`. The next `/run` makes exactly one model call and
+  finishes. The interrupt lands in the same window, cancels the start and
+  leaves `SI` `paused` with a trailing `InterruptEvent` and no model call;
+  the next `/run` finishes it with one call. The SDK twin is
+  `S04.pause-during-startup`.
 
 ## Gotchas
 

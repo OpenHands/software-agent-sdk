@@ -26,6 +26,7 @@ Routes: none
 - `F31.lease-dead-owner-takeover`: after a SIGKILL the lease still names the dead pid; the restarted server takes it over on first load with generation 2 and logs the takeover.
 - `F31.lease-zombie-owner-takeover`: a restarted server serves its own conversation at once and takes the lease over as generation 2 also when the SIGKILLed owner's pid is still in the process table as a zombie (killed, not reaped); the lease records the owner's process start time (`owner_started_at`).
 - `F31.crash-tool-call`: a conversation SIGKILLed during a tool call is loaded again at startup, comes back `error` with one `AgentErrorEvent` (`recovery_reason: server_restart`) answering the interrupted call and no observation, and the resumed run hands that error to the model. Same promise: `S05.unmatched-actions`.
+- `F31.crash-parallel-tool-calls`: a conversation SIGKILLed while the second of two parallel tool calls (one model response) runs comes back `error` with one recovery `AgentErrorEvent` per call of the batch, in call order, on the active branch, so the next model request pairs both calls with a result.
 - `F31.state-survives-restarts`: a conversation's title, tags and events, the settings, a stored secret and the LLM profiles read back unchanged after a graceful restart and after a SIGKILL.
 - `F31.no-plaintext-at-rest`: after a real model run, the provider key, a stored secret and a conversation secret appear nowhere in the run's persisted files or the server log, while the server still hands out the provider key and the stored secret and keeps the conversation secret encrypted in its registry.
 - `F31.second-instance-catalog`: a second server sharing the conversations directory lists, counts and reads conversations that existed when it started, without claiming their leases.
@@ -44,6 +45,7 @@ Routes: none
 - `F31.config-silent-env`: an `OH_*` boolean other than `1`/`true` is read as false (it overrides a `true` in the configuration file) and a `Literal` variable outside its choices falls back to the default; the server starts either way, while the same invalid choice in the file stops startup.
 - `F31.tmux-dir-cleanup`: a server that defaulted its own per-process `TMUX_TMPDIR` removes that directory when it stops.
 - `F31.storage-retention`: with the Docker runtime, `conversation_storage_retention_days` archives a stopped conversation inactive past the limit (events readable, resume and proxied routes 410, runtime directory gone), and `conversation_storage_disk_budget` sheds a stopped workspace's gitignored directories while keeping its files, ignored individual files and nested Git checkouts; the runtime remains resumable.
+- `F31.search-unreadable-record`: with one conversation's `base_state.json` failing validation and another's `meta.json` not parsing (both damaged on disk while the server was serving), search answers 200 after a restart with every readable conversation in `items` and each damaged one in `broken_items` (`reason` `state` with its stored title and tags, or `metadata` with no title), count includes them, and DELETE removes each damaged conversation's directory while the fork source and the workspace stay.
 
 ## How to get to it (agent POV)
 
@@ -267,6 +269,57 @@ Preconditions:
   "server_restart"` (`null` on errors not synthesized by recovery)
   and `classification` `{"kind": "internal", "retryable": false}`. The resumed model request carries that error as the tool
   result, and `T` finishes.
+- **Crash during a parallel tool-call batch (`F31.crash-parallel-tool-calls`), known bug #7221.**
+  A stub model answers with two `terminal` calls in one response: `A`
+  touches `a-done`, `B` touches `b-started` and sleeps 300 s. The server is
+  SIGKILLed while `B` runs (both calls are unmatched then: a batch's
+  observations are emitted only once every call finishes), then the stub is
+  rewritten to call `finish` and the run resumes. The SDK has no twin:
+  `LocalConversation` does not add restart-recovery errors when it reopens a
+  persisted conversation.
+  ```sh
+  QA_BATCH_DIR="$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f31-batch"
+  mkdir -p "$QA_BATCH_DIR"
+  BATCH_STEP=$(jq -rn --arg a "touch $QA_BATCH_DIR/a-done" --arg b "touch $QA_BATCH_DIR/b-started; sleep 300" \
+    '"tools:" + ([{tool: "terminal", args: {command: $a}}, {tool: "terminal", args: {command: $b}}] | tojson)')
+  BATCH=$(control-agent-server fixture llm-stub --name qa-f31-batch --step "$BATCH_STEP" --print-path)
+  BATCH_AGENT="{\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key\", \"base_url\": \"$BATCH/v1\", \"num_retries\": 0}, \"tools\": [{\"name\": \"terminal\"}]}"
+  PB=$(control-agent-server conversation start --body-json "{\"agent\": $BATCH_AGENT}" --no-autotitle --print-id)
+  control-agent-server conversation send "$PB" --text 'Deploy a and b.' --no-run
+  control-agent-server api POST "/api/conversations/$PB/run" --expect 200 --check success eq true
+  for i in $(seq 1 120); do test -f "$QA_BATCH_DIR/b-started" && break; sleep 0.5; done
+  test -f "$QA_BATCH_DIR/a-done"
+  test -f "$QA_BATCH_DIR/b-started"
+  control-agent-server api GET "/api/conversations/$PB/events/search" --query kind=$ACTION_KIND --check items len-eq 2 \
+    --save F31.crash-parallel-tool-calls/actions
+  CA=$(control-agent-server api GET "/api/conversations/$PB/events/search" --query kind=$ACTION_KIND --field items.0.tool_call_id)
+  CB=$(control-agent-server api GET "/api/conversations/$PB/events/search" --query kind=$ACTION_KIND --field items.1.tool_call_id)
+  control-agent-server api GET "/api/conversations/$PB/events/count" --query kind=$OBSERVATION_KIND --check . eq 0
+  control-agent-server restart --hard
+  control-agent-server api GET "/api/conversations/$PB" --check execution_status eq error --quiet
+  control-agent-server api GET "/api/conversations/$PB/events/search" --query kind=$AGENT_ERROR_KIND --check items.0.tool_call_id eq "$CA" \
+    --check items len-eq 2 --check items.1.tool_call_id eq "$CB" --check items.0.recovery_reason eq server_restart \
+    --check items.1.recovery_reason eq server_restart --save F31.crash-parallel-tool-calls/agent-errors  # bug: checks.0.ok eq true && response.body.items len-eq 1 && response.body.items.0.recovery_reason eq server_restart
+  control-agent-server api GET "/api/conversations/$PB/events/count" --query kind=$OBSERVATION_KIND --check . eq 0
+  control-agent-server fixture llm-stub --name qa-f31-batch --step 'tool:finish:{"message":"QA_F31_BATCH_RESUMED"}'
+  control-agent-server api POST "/api/conversations/$PB/run" --expect 200 --check success eq true
+  control-agent-server conversation wait "$PB" --until finished --timeout 60
+  control-agent-server api GET "/api/conversations/$PB/agent_final_response" --check response eq QA_F31_BATCH_RESUMED
+  control-agent-server sink read --name qa-f31-batch --contains "\"tool_call_id\": \"$CA\"" --expect-min 1
+  control-agent-server sink read --name qa-f31-batch --contains "\"tool_call_id\": \"$CB\"" --expect-min 1 \
+    --save F31.crash-parallel-tool-calls/resumed-request
+  ```
+  Both calls are recorded as `ActionEvent`s and neither has an observation
+  when the server dies. After the restart `PB` is `error` and must hold two
+  recovery `AgentErrorEvent`s (`recovery_reason: server_restart`), the first
+  for `A` and the second for `B`, both on the active branch, so the resumed
+  model request carries a tool result for each `tool_call_id` and `PB`
+  finishes. Known bug
+  [#7221](https://github.com/OpenHands/software-agent-sdk/issues/7221):
+  `EventService.start()` answers only `unmatched_actions[0]`, so there is one
+  `AgentErrorEvent`, for `A` (which had finished), parented to `A`'s action;
+  `B`'s action is left off the active branch and the next model request
+  never sees `B`.
 - **State survives restarts (`F31.state-survives-restarts`).** One
   conversation, a settings field, a stored secret and the two DeepSeek
   profiles, read back after a graceful restart and again after a SIGKILL.
@@ -848,6 +901,61 @@ Preconditions:
   individual files and a nested checkout keep their exact content; the
   conversation remains resumable and those files are readable after resume.
   The budget is checked against actual filesystem usage before the test.
+- **Unreadable persisted record (`F31.search-unreadable-record`).**
+  Two forks of a readable source, one (titled and tagged) with a `base_state.json` that fails
+  validation (`agent` null) and one with a `meta.json` that is not JSON,
+  written while the three conversations are cold (not loaded, so the
+  graceful restart does not rewrite them).
+  ```sh
+  QA_DMG_WS="$QA_WS/qa-f31-damaged"
+  mkdir -p "$QA_DMG_WS" && echo keep > "$QA_DMG_WS/qa-f31-keep.txt"
+  DP=$(control-agent-server conversation start --tools none --no-autotitle --title 'QA F31 damaged source' --workspace "$QA_DMG_WS" \
+    --prompt qa-f31-damaged --no-run --print-id)
+  DB=$(control-agent-server api POST "/api/conversations/$DP/fork" --json '{"title": "QA F31 bad state", "tags": {"qaf31": "badstate"}}' --expect 201 --field id)
+  DM=$(control-agent-server api POST "/api/conversations/$DP/fork" --expect 201 --field id)
+  control-agent-server api GET /api/conversations/search --query limit=100 --check items contains "$DB" --check items contains "$DM" --quiet
+  control-agent-server restart
+  CONV_DIR="$AGENT_SERVER_VERIFY_RUN/server/workspace/conversations"
+  control-agent-server state ls --conversation "$DB" owner_lease.json --expect-count 0
+  control-agent-server state ls --conversation "$DM" owner_lease.json --expect-count 0
+  printf '{"execution_status":"idle","agent":null}\n' > "$CONV_DIR/${DB//-/}/base_state.json"
+  printf '{not json\n' > "$CONV_DIR/${DM//-/}/meta.json"
+  control-agent-server restart
+  N=$(control-agent-server api GET /api/conversations/count --expect 200 --check . ge 3 --field .)
+  control-agent-server api GET /api/conversations/search --query limit=100 --expect 200 --check items contains "$DP" \
+    --check items not-contains "$DB" --check items not-contains "$DM" --check broken_items len-eq 2 \
+    --check broken_items.0.id eq "$DM" --check broken_items.0.reason eq metadata --check broken_items.0.title eq null \
+    --check broken_items.0.created_at exists \
+    --check broken_items.1.id eq "$DB" --check broken_items.1.reason eq state --check broken_items.1.title eq 'QA F31 bad state' \
+    --check broken_items.1.tags.qaf31 eq badstate --save F31.search-unreadable-record/search
+  control-agent-server api GET /api/conversations/search --query limit=1 --expect 200 --check items len-eq 0 \
+    --check broken_items len-eq 1 --check broken_items.0.id eq "$DM" --check next_page_id exists --quiet
+  control-agent-server api GET /api/conversations/search --query limit=100 --query status=idle --expect 200 \
+    --check items contains "$DP" --check broken_items len-eq 0 --quiet
+  control-agent-server api DELETE "/api/conversations/$DB" --expect 200 --check success eq true \
+    --save F31.search-unreadable-record/delete-bad-state
+  test ! -e "$CONV_DIR/${DB//-/}"
+  control-agent-server api DELETE "/api/conversations/$DM" --expect 200 --check success eq true \
+    --save F31.search-unreadable-record/delete-bad-meta
+  test ! -e "$CONV_DIR/${DM//-/}"
+  control-agent-server api GET /api/conversations/search --query limit=100 --expect 200 --check items contains "$DP" \
+    --check items not-contains "$DB" --check items not-contains "$DM" --check broken_items len-eq 0 --quiet
+  control-agent-server api GET /api/conversations/count --expect 200 --check . eq $((N - 2)) --quiet
+  control-agent-server api GET "/api/conversations/$DP" --expect 200 --check id eq "$DP" --quiet
+  test -f "$QA_DMG_WS/qa-f31-keep.txt"
+  ```
+  Expected: a damaged record costs only itself. Search answers 200 with the
+  readable source (and every other readable conversation) in `items` and
+  the two damaged forks only in `broken_items`, newest first like `items`:
+  the unparseable `meta.json` fork as `reason: metadata` with a null title
+  and `created_at` taken from the file's modification time, the fork whose
+  `base_state.json` fails validation as `reason: state` with the title and
+  tags its `meta.json` still holds. A damaged record fills a page slot
+  (`limit=1` returns only the newest one, with a `next_page_id`), a search
+  filtered by `status` leaves them out, and the unfiltered count
+  includes both. The normal DELETE
+  answers 200 for each and removes its directory; the source, its GET and
+  the shared workspace file stay, and search and count no longer list them.
 
 ## Gotchas
 
@@ -908,7 +1016,28 @@ Preconditions:
   `stop`; `--env TMUX_TMPDIR=` (empty) makes the server choose its own.
   Startup kills tmux sessions on the `openhands` sockets of whatever
   `TMUX_TMPDIR` it gets, so never share one between servers.
+- Startup never removes a dead tmux socket file: an `openhands-<32 hex>`
+  socket under `$TMUX_TMPDIR/tmux-<uid>/` whose tmux server was SIGKILLed, or
+  a socket file with no listener, is still there after the next start and
+  every restart, and startup probes each socket file by starting a `tmux`
+  client. A persistent `TMUX_TMPDIR` the user provides (not the per-process
+  default that `F31.tmux-dir-cleanup` removes) therefore grows without bound
+  and slows startup
+  ([#7130](https://github.com/OpenHands/software-agent-sdk/issues/7130)).
 - A second run launched with `--share-conversations-from` has its own
   `OH_SECRET_KEY`, settings, secrets and profiles: it does not share the
   owner's cipher, so the bullets above take over only conversations without
   secrets (a takeover of one with encrypted secrets is not mapped).
+- An unreadable conversation directory (a `meta.json` that does not parse,
+  or a `base_state.json` that fails validation) is reported in search's
+  `broken_items`, never in `items`, and only when no `status` filter is
+  given; it still takes a slot of `limit` and is in the
+  unfiltered count. Remove one with the normal DELETE
+  (`F31.search-unreadable-record`).
+- When the conversations disk fills during a run (`ENOSPC`), the run ends
+  without reaching `error`: no `ConversationErrorEvent` is stored or pushed,
+  the events socket sends nothing after `running`, and `GET` keeps
+  `execution_status` `running`, also after space is freed. The log shows
+  `State change callback failed for field execution_status` and `Failed to
+  publish backstop ConversationErrorEvent`
+  ([#7102](https://github.com/OpenHands/software-agent-sdk/issues/7102)).

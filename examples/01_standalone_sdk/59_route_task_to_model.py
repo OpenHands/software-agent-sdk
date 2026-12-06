@@ -40,7 +40,7 @@ STRONG_PROFILE = "example-router-strong"
 CLASSIFIER_PROFILE = "example-router-classifier"
 
 CHEAP_MODEL = "openai/gpt-5.5"
-STRONG_MODEL = "openai/prod/claude-sonnet-4-5-20250929"
+STRONG_MODEL = "openai/prod/claude-sonnet-5-5"
 
 api_key = os.getenv("LLM_API_KEY")
 assert api_key is not None, "LLM_API_KEY environment variable is not set."

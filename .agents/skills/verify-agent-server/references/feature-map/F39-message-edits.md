@@ -76,21 +76,27 @@ Preconditions:
   control-agent-server llm preset deepseek
   EC=$(control-agent-server conversation start --no-autotitle --tools none --print-id)
   control-agent-server conversation send "$EC" --wait --timeout 300 --text 'QA_F39_TOOL I need a port for the demo server. Ask me which port to use, in one short question, and wait for my answer.'
+  TEXT=llm_message.content.0.text
   ASK=$(control-agent-server api GET "/api/conversations/$EC/events/search" --query kind=MessageEvent \
-    --query source=agent --query sort_order=TIMESTAMP_DESC --query limit=1 --field items.0.id)
-  ASKED=$(control-agent-server api GET "/api/conversations/$EC/events/$ASK" --field llm_message.content.0.text)
+    --query source=agent --query sort_order=TIMESTAMP_DESC --query limit=1 --field items.0.id 2>/dev/null) || {
+    TEXT=action.message
+    ASK=$(control-agent-server api GET "/api/conversations/$EC/events/search" --query kind=ActionEvent \
+      --query source=agent --query sort_order=TIMESTAMP_DESC --query limit=1 --field items.0.id)
+    control-agent-server api GET "/api/conversations/$EC/events/$ASK" --check action.kind eq FinishAction
+  }
+  ASKED=$(control-agent-server api GET "/api/conversations/$EC/events/$ASK" --field "$TEXT")
   control-agent-server conversation send "$EC" --wait --timeout 300 --text 'Use 8080. Your question is answered now, so edit it the way the edit_message tool describes, then reply ok.'
   control-agent-server api GET "/api/conversations/$EC/events/search" --query kind=MessageEditEvent \
     --check items len-eq 1 --check items.0.source eq agent --check items.0.target_event_id eq "$ASK" \
     --check items.0.text contains '~~' --check items.0.text contains '[Edit:' --save F39.tool/edit
   control-agent-server api GET "/api/conversations/$EC/events/$ASK" \
-    --check llm_message.content.0.text eq "$ASKED" --save F39.tool/message-unchanged
+    --check "$TEXT" eq "$ASKED" --save F39.tool/message-unchanged
   ```
   The edit targets the agent's question, captured before the answer, and the
   question's stored text is exactly what it was: the edit lives only in the
-  new event. deepseek asks with a plain message; if a model asks through its
-  `finish` instead, `ASK` is that `finish` `ActionEvent` (read `kind=ActionEvent`
-  and compare `action.message`).
+  new event. A model may ask with a plain message or through its `finish`;
+  when no agent `MessageEvent` exists, `ASK` is that `finish` `ActionEvent`
+  and the recipe compares `action.message`.
 - **What the model sees (`F39.agent-sees`, `F39.miss`).** The prompt is
   observable only at the provider, so an `llm-stub` records it: the stub asks
   a question, then on the next turn edits a sentence it never wrote (a miss),

@@ -25,6 +25,7 @@ Examples: `examples/01_standalone_sdk/13_get_llm_metrics.py`, `examples/01_stand
 - `S02.prompted-tool-calling`: on the prompted path tools are described in the system prompt with in-context examples, the model's text is parsed back into `MessageToolCall`s, and conversion errors raise `FunctionCallConversionError` / `FunctionCallValidationError`. Unit: `tests/sdk/llm/test_llm_fncall_converter.py`, `tests/sdk/llm/test_llm_completion.py::test_llm_completion_non_function_call_mode`, `::test_llm_completion_function_call_vs_non_function_call_mode`. Example: none. Real-LLM: none.
 - `S02.metrics`: `llm.metrics` accumulates `accumulated_cost`, per-call `costs`, `token_usages` (prompt, completion, cache read, cache write, reasoning, context window), `response_latencies` and a cache hit rate; metrics merge, diff, deep-copy, reset and restore. Unit: `tests/sdk/llm/test_llm_metrics.py`, `tests/sdk/llm/test_llm_completion.py::test_llm_cost_tracking`, `::test_llm_token_usage_tracking`, `::test_llm_latency_tracking`, `tests/sdk/llm/test_llm.py::test_llm_reset_metrics`. Example: `examples/01_standalone_sdk/13_get_llm_metrics.py`. Real-LLM: none.
 - `S02.conversation-stats`: `conversation.conversation_stats` keeps one `Metrics` per `usage_id` (agent, condenser, any LLM added to `conversation.llm_registry`) and `get_combined_metrics()` sums them; restored metrics keep tracking after a resume. Unit: `tests/sdk/conversation/test_conversation_stats.py`, `tests/sdk/llm/test_llm.py::test_conversation_stats_restore_then_track`. Example: `examples/01_standalone_sdk/21_generate_extraneous_conversation_costs.py`. Real-LLM: none. Server: `F33.conversation-stats`.
+- `S02.combined-metrics-model`: `get_combined_metrics()` names the model it sums when every usage that names one names the same model (`model_name` and `accumulated_token_usage.model`), and stays `"default"` when they differ or one entry is already a `"default"` rollup; a task sub-agent's `conversation_stats.usage_to_metrics["task:<id>"]` entry is built this way, so it carries the sub-agent's model. Unit: `tests/sdk/conversation/test_conversation_stats.py::test_get_combined_metrics_attributes_single_model`, `::test_get_combined_metrics_mixed_models_keep_default_fallback`, `::test_get_combined_metrics_keeps_default_when_child_rollup_is_mixed`, `tests/tools/task/test_task_manager.py::TestTaskMetrics`. Example: none. Real-LLM: none.
 - `S02.pricing-override`: `input_cost_per_token` / `output_cost_per_token` override LiteLLM pricing for cost calculation. Unit: `tests/sdk/llm/test_llm_pricing_passthrough.py`, `tests/sdk/llm/test_llm_span_cost.py`. Example: none. Real-LLM: none.
 - `S02.retries`: rate-limit, connection and other transient errors are retried up to `num_retries` (default 5) with backoff from `retry_min_wait`/`retry_max_wait`/`retry_multiplier`; non-retryable errors raise at once; a retry listener sees each attempt. A LiteLLM `APIError` for a 2xx response whose body could not be parsed as JSON counts as transient and is retried; the same unparseable body with a 4xx status is not. Repeated timeouts are bounded separately (`S02.timeouts`), and each failed attempt is logged (`S20.llm-retry-log`). Unit: `tests/sdk/llm/test_api_connection_error_retry.py`, `tests/sdk/llm/test_llm.py::test_llm_retry_on_rate_limit`, `tests/sdk/llm/test_llm_retry_telemetry.py`, `tests/sdk/llm/test_auth_refresh_retry.py`, `tests/sdk/llm/test_retry_diagnostics.py::test_malformed_provider_response_uses_existing_retry_budget`, `::test_unrelated_api_errors_are_not_transient`, `::test_malformed_provider_response_recovers_on_async_retry`. Example: none. Real-LLM: none.
 - `S02.no-response-retry`: an empty provider response is retried with a temperature bump and finally raises `LLMNoResponseError`, on both chat and Responses paths, sync and async. On the chat path that covers a reply with no choices and a reply whose only choice has no text, no tool calls and no reasoning, streamed or not; a choice with reasoning or thinking only is returned as it is, and so is a content-free choice whose `finish_reason` is `length` (the output-token cap; a retry would give the same answer). Unit: `tests/sdk/llm/test_llm_no_response_retry.py`. Example: none. Real-LLM: none.
@@ -44,7 +45,7 @@ Examples: `examples/01_standalone_sdk/13_get_llm_metrics.py`, `examples/01_stand
 - `LLM(model=..., api_key=SecretStr(...), base_url=..., usage_id="agent")` from `openhands.sdk`; most behavior is constructor fields: `api_mode`, `stream`, `timeout`, `stream_idle_timeout`, `num_retries`, `retry_min_wait`, `retry_max_wait`, `retry_multiplier`, `reasoning_effort` (default `high`), `reasoning_summary`, `enable_encrypted_reasoning`, `extended_thinking_budget`, `native_tool_calling`, `caching_prompt`, `prompt_cache_retention`, `disable_vision`, `inline_image_urls`, `force_string_serializer`, `input_cost_per_token`, `output_cost_per_token`, `max_input_tokens`, `max_output_tokens`, `log_completions_to_file`, `log_completions_folder`, `custom_tokenizer`, `extra_headers`, `litellm_extra_body`, `capability_overrides`.
 - `llm.completion(...)`, `llm.responses(...)`, `llm.generate(...)` and their async forms; `on_token=` per call. Covers `S02.completion`, `S02.api-mode`, `S02.streaming`, `S02.responses-reasoning`.
 - `Conversation(agent=..., token_callbacks=[on_token])` streams an agent run. Covers `S02.streaming` inside the loop.
-- `llm.metrics` (`accumulated_cost`, `accumulated_token_usage`, `token_usages`, `costs`, `response_latencies`), `llm.reset_metrics()`, `llm.restore_metrics(...)`; `conversation.conversation_stats.get_combined_metrics()`, `.usage_to_metrics`. Covers `S02.metrics`, `S02.conversation-stats`.
+- `llm.metrics` (`accumulated_cost`, `accumulated_token_usage`, `token_usages`, `costs`, `response_latencies`), `llm.reset_metrics()`, `llm.restore_metrics(...)`; `conversation.conversation_stats.get_combined_metrics()`, `.usage_to_metrics`. Covers `S02.metrics`, `S02.conversation-stats`, `S02.combined-metrics-model`.
 - `llm.vision_is_active()`, `llm.is_caching_prompt_active()`, `llm.uses_responses_api()`, `llm.effective_max_input_tokens`, `llm.get_token_count(messages)`, `llm.format_messages_for_llm(...)`, `llm.format_messages_for_responses(...)`.
 - `LLMConvertibleEvent.events_to_messages(events)` and `Message`, `TextContent`, `ImageContent`, `ThinkingBlock`, `RedactedThinkingBlock`, `ReasoningItemModel` from `openhands.sdk.llm`.
 - Exceptions from `openhands.sdk.llm.exceptions` (`LLMContextWindowExceedError`, `LLMNoResponseError`, ...). Covers `S02.error-mapping`.
@@ -106,7 +107,7 @@ The scripted bullets point a real `LLM` (`openai/...`, `anthropic/...`) at `prog
     --check final_text eq "the answer" --check final_summary.0 eq "plan the reply" --check content_text eq "the answer" \
     --check summary_as_reasoning eq "plan the reply"
   ```
-  Expected: the summary reaches the callback as `delta.reasoning_content`, as chat-path reasoning does, and the answer as `delta.content`; the final message carries both. Known failure (reproduced 2026-11-17, [#6695](https://github.com/OpenHands/software-agent-sdk/issues/6695)): no summary delta reaches the callback at all (`summary_as_reasoning` is empty; every delta is the message's `content`, chunk id `msg_1`). With the installed LiteLLM (1.105.1) a `response.reasoning_summary_text.delta` event is parsed as a `GenericEvent`, never the `ReasoningSummaryTextDeltaEvent` that `LLM._process_stream_event` looks for, and that branch would emit it as `delta.content` rather than `delta.reasoning_content`. The final message still has the summary.
+  Expected: the summary reaches the callback as `delta.reasoning_content`, as chat-path reasoning does, and the answer as `delta.content`; the final message carries both. Known failure (reproduced 2026-11-20, [#6695](https://github.com/OpenHands/software-agent-sdk/issues/6695)): no summary delta reaches the callback at all (`summary_as_reasoning` is empty; every delta is the message's `content`, chunk id `msg_1`). With the installed LiteLLM (1.108.3) a `response.reasoning_summary_text.delta` event is parsed as a `GenericEvent`, never the `ReasoningSummaryTextDeltaEvent` that `LLM._process_stream_event` looks for, and that branch would emit it as `delta.content` rather than `delta.reasoning_content`. The final message still has the summary.
 - **Cache-write tokens on the Responses path (`S02.metrics`).** The same program: the Responses reply reports `input_tokens_details.cache_write_tokens: 600`, and a Chat Completions reply reports `prompt_tokens_details.cache_creation_tokens: 600`.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)
@@ -169,6 +170,16 @@ The scripted bullets point a real `LLM` (`openai/...`, `anthropic/...`) at `prog
     --check sent.openrouter.openrouter_headers eq true
   ```
   A reasoning model gets `reasoning_effort` (default `high`) and loses `temperature`/`top_p`; a non-reasoning model keeps them; Azure gets `max_tokens`. `deepseek-v4.1-flash`, which LiteLLM's registry does not mark as visual, is vision-capable from the SDK's own list, under a proxy prefix too, and keeps list content. For that model's vision, `sources` says `sdk`; LiteLLM registry metadata that says `supports_vision: false` does not change it, the same statement from the endpoint's model info does (`endpoint`), and a caller override beats the endpoint (`caller`); a model nobody describes resolves by `discovery`. (Prompt-cache keys show in the Responses bullet above.)
+- **Hyphenated provider ids (`S02.model-features`).** Some providers (Venice) publish DeepSeek V4.1 Flash with hyphens and suffixes; the table treats them as the same model, and leaves the `e2ee-` variants, which reject images, text-only.
+  ```sh
+  export SDK_VERIFY_RUN=$(control-sdk new --field run)
+  control-sdk program S02/llm_calls --arg features \
+    --check features.openai/deepseek-v4-1-flash-1017-uncensored.vision eq true \
+    --check features.openai/deepseek-v4-1-flash-1017-uncensored.vision_source eq sdk \
+    --check features.deepseek-v4-1-flash.vision eq true \
+    --check features.openai/e2ee-deepseek-v4-1-flash-1017.vision eq false
+  ```
+  Expected: `deepseek-v4-1-flash*` ids are vision-capable from the SDK's own list (`sdk`), with or without a provider prefix; `e2ee-deepseek-v4-1-flash-*` stays text-only.
 - **Prompted tool calling (`S02.prompted-tool-calling`, `S02.native-tool-calling`).** `native_tool_calling=False`: the agent's tools are described in the prompt and the model's `<function=...>` text becomes real tool calls.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)
@@ -297,7 +308,7 @@ The scripted bullets point a real `LLM` (`openai/...`, `anthropic/...`) at `prog
     --check tool_image.delivered_or_refused_once eq true \
     --check tool_image.error eq LLMBadRequestError --check tool_image.retries eq 0 --check tool_image.requests eq 0
   ```
-  Expected: with the installed LiteLLM (1.105.1) the adapter drops both images, so each call is refused once as `LLMBadRequestError` and the endpoint receives nothing; the refusal is not retried, also when LiteLLM wraps it as a provider error, while a provider failure on a request whose images were all delivered keeps its usual mapping and retries.
+  Expected: with the installed LiteLLM (1.108.3) the adapter drops both images, so each call is refused once as `LLMBadRequestError` and the endpoint receives nothing; the refusal is not retried, also when LiteLLM wraps it as a provider error, while a provider failure on a request whose images were all delivered keeps its usual mapping and retries.
 - **The completion-log flag and its alias (`S02.log-completions`).**
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)
@@ -331,6 +342,18 @@ The scripted bullets point a real `LLM` (`openai/...`, `anthropic/...`) at `prog
     --check resumed.restored_agent_cost eq 0.28 --check resumed.agent_cost_after eq 0.42 \
     --check resumed.agent_calls_after eq 3 --check resumed.status eq finished
   ```
+- **Sub-agent usage rolled up under one model name (`S02.combined-metrics-model`).** Two persisted priced parents (`openai/gpt-4o-mini`) with the task tool each delegate once: `kin` runs on the parent's LLM copy, `outsider` on `openai/gpt-4o`.
+  ```sh
+  export SDK_VERIFY_RUN=$(control-sdk new --field run)
+  control-sdk program S02/subagent_rollup \
+    --check same.status eq finished --check same.task.model_name eq openai/gpt-4o-mini \
+    --check same.task.usage_model eq openai/gpt-4o-mini --check same.task.cost eq 0.14 \
+    --check same.combined.model_name eq openai/gpt-4o-mini --check same.combined.usage_model eq openai/gpt-4o-mini \
+    --check same.combined.cost eq 0.42 --check same.combined.calls eq 3 \
+    --check mixed.status eq finished --check mixed.task.model_name eq openai/gpt-4o \
+    --check mixed.combined.model_name eq default --check mixed.combined.usage_model eq default \
+    --check mixed.combined.cost eq 0.42 --check mixed.combined.call_models len-eq 2
+  ```
 - **The same calls, live (`S02.completion`, `S02.streaming`, `S02.metrics`, `S02.api-mode`).**
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --llm deepseek-flash --field run)
@@ -361,7 +384,7 @@ The scripted bullets point a real `LLM` (`openai/...`, `anthropic/...`) at `prog
     --check results.duplicate_tool_call_id.error_type eq LLMMalformedConversationHistoryError \
     --check results.parallel_wrong_order.error_type eq LLMMalformedConversationHistoryError
   ```
-  Known failure (reproduced 2026-11-17, [#6658](https://github.com/OpenHands/software-agent-sdk/issues/6658)): DeepSeek rejects all eight. Five come back as `LLMMalformedConversationHistoryError`; the three whose provider message is "Messages with role 'tool' must be a response to a preceding message with 'tool_calls'" (unmatched tool result, duplicate id, parallel results in the wrong order) come back as the generic `LLMBadRequestError`, so a caller that recovers from malformed histories by catching the specific error misses them.
+  Expected: DeepSeek rejects all eight, each as `LLMMalformedConversationHistoryError`, including the three whose provider message is "Messages with role 'tool' must be a response to a preceding message with 'tool_calls'" (unmatched tool result, duplicate id, parallel results in the wrong order).
 - **Examples 22 and 23 and the thinking-block condenser test (`S02.anthropic-thinking`, `S02.responses-reasoning`), blocked.** Example 22 and `c01_thinking_block_condenser` need an Anthropic extended-thinking model and key; example 23 hardcodes `openhands/gpt-5-mini-2025-08-07` and needs an OpenHands provider key. The run's DeepSeek key reaches neither.
 
 ## Gotchas
@@ -382,3 +405,4 @@ The scripted bullets point a real `LLM` (`openai/...`, `anthropic/...`) at `prog
 - The image guard looks only at the latest user message. Images in older turns or in tool results never raise; for a model without vision they are dropped from the request.
 - The output budget default (at most 16384) applies to every model, so a model that advertises 64000 output tokens still gets 16384 per request until `max_output_tokens` is set.
 - Inline images from `localhost`/private addresses are refused unless `OH_INLINE_IMAGE_ALLOW_PRIVATE_HOSTS=1`; `force_string_serializer` keeps the list form for turns that carry an image.
+- For `zai/` models `max_output_tokens` is sent as `max_completion_tokens`, which LiteLLM's zai provider does not accept: with the default `drop_params=True` the request carries no output limit, and with `drop_params=False` every call fails with `LLMBadRequestError` (`UnsupportedParamsError: zai does not support parameters: ['max_completion_tokens']`) before anything is sent; `openai/` models send `max_completion_tokens` ([#7118](https://github.com/OpenHands/software-agent-sdk/issues/7118), `S02.completion`).
