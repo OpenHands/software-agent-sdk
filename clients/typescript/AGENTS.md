@@ -199,7 +199,7 @@ src/conversation/
 
 - Integrates with ILLM interface for LLM communication
 - Implements agent loop with tool calling support
-- Built-in tools: `execute_command`, `read_file`, `write_file`, `finish`
+- Built-in tools: `finish` with a stub `LocalWorkspace`; workspace tools (`execute_command`, `read_file`, `write_file`) require a functional workspace
 - Maintains message history for multi-turn conversations
 - Supports pause/resume functionality
 - Event emission with callback support
@@ -207,10 +207,10 @@ src/conversation/
 **Local Conversation Example**:
 
 ```typescript
-import { LocalWorkspace, LocalConversation, OpenRouterLLM } from '@openhands/typescript-client';
+import { RemoteWorkspace, LocalConversation, OpenRouterLLM } from '@openhands/typescript-client';
 
-// Create components
-const workspace = new LocalWorkspace({ workingDir: '/path/to/project' });
+// Create components; filesystem tools execute on the remote Agent Server.
+const workspace = new RemoteWorkspace({ host: 'http://localhost:8000', workingDir: '/workspace' });
 const llm = new OpenRouterLLM({
   apiKey: 'your-key',
   defaultModel: 'anthropic/claude-3.5-sonnet',
@@ -355,7 +355,7 @@ Integration tests are in `src/__tests__/integration/` and require a running agen
 ```bash
 # Set up environment
 export LLM_API_KEY="your-api-key"
-export LLM_MODEL="anthropic/claude-sonnet-4-5-20250929"
+export LLM_MODEL="anthropic/claude-sonnet-5-5"
 
 # Start agent-server in Docker (matching the pinned image in package.json -> config.agentServerImage)
 IMAGE=$(node -p "require('./package.json').config.agentServerImage")
