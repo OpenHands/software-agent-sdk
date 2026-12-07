@@ -59,13 +59,20 @@ def responses_usage_preserves_cost_type() -> bool:
 
 def is_ambiguous_responses_cost(usage: object) -> bool:
     if isinstance(usage, ResponseAPIUsage):
-        # LiteLLM normalizes JSON true and a numeric one to the same float.
-        return isinstance(usage.cost, bool) or (
-            usage.cost == 1.0 and not responses_usage_preserves_cost_type()
-        )
+        return usage.cost is True or is_unverified_responses_unit_cost(usage)
     if isinstance(usage, Mapping):
-        return isinstance(usage_cost_value(usage), bool)
+        return usage_cost_value(usage) is True
     return False
+
+
+def is_unverified_responses_unit_cost(usage: object) -> bool:
+    # LiteLLM normalizes JSON true and a numeric one to the same float.
+    return (
+        isinstance(usage, ResponseAPIUsage)
+        and not isinstance(usage.cost, bool)
+        and usage.cost == 1.0
+        and not responses_usage_preserves_cost_type()
+    )
 
 
 def response_without_usage_cost(response: ResponsesAPIResponse) -> ResponsesAPIResponse:

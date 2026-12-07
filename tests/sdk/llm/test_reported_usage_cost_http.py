@@ -459,3 +459,58 @@ def test_reported_cost_survives_conversation_restart(reported_cost_provider, tmp
         assert len(requests) == 2
     finally:
         resumed.close()
+
+
+def _responses_llm(base_url: str, model: str, streaming: bool, logs: list) -> LLM:
+    llm = LLM(
+        model=model,
+        api_key=SecretStr("synthetic-only"),
+        base_url=base_url,
+        stream=streaming,
+        num_retries=0,
+        log_completions_to_file=True,
+    )
+    llm.telemetry.set_log_completions_callback(
+        lambda _, data: logs.append(
+            json.loads(data, parse_constant=_reject_json_constant)
+        )
+    )
+    return llm
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_unobserved_responses_unit_cost_is_kept_and_flagged(
+    reported_cost_provider, streaming
+):
+    base_url, _, charges = reported_cost_provider
+    charges.extend([(None, {"cost": 1.0}), (None, {"cost": 1}), (None, {"cost": 0.5})])
+    coerced = (
+        ResponseAPIUsage.model_validate(
+            {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2, "cost": True}
+        ).cost
+        == 1.0
+    )
+    logs: list = []
+    llm = _responses_llm(base_url, "hosted_vllm/cost-auto", streaming, logs)
+    messages = [Message(role="user", content=[TextContent(text="Say ok.")])]
+    callback = (lambda _: None) if streaming else None
+    for _ in range(3):
+        llm.responses(messages, on_token=callback)
+    assert [row.cost for row in llm.metrics.costs] == pytest.approx([1.0, 1.0, 0.5])
+    assert [log["cost"] for log in logs] == pytest.approx([1.0, 1.0, 0.5])
+    status = "ambiguous_responses_usage" if coerced else None
+    assert [log.get("cost_status") for log in logs] == [status, status, None]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_reported_false_responses_cost_falls_back_to_pricing(
+    reported_cost_provider, streaming
+):
+    base_url, _, charges = reported_cost_provider
+    charges.append((None, {"cost": False}))
+    logs: list = []
+    llm = _responses_llm(base_url, "openai/gpt-4o", streaming, logs)
+    messages = [Message(role="user", content=[TextContent(text="Say ok.")])]
+    llm.responses(messages, on_token=(lambda _: None) if streaming else None)
+    assert [row.cost for row in llm.metrics.costs] == pytest.approx([0.00035])
+    assert "cost_status" not in logs[-1]

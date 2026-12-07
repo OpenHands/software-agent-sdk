@@ -29,6 +29,7 @@ from openhands.sdk.llm.utils.provider_usage import (
     ObservedCostHeader,
     ResponsesUsageObservation,
     is_ambiguous_responses_cost,
+    is_unverified_responses_unit_cost,
     json_safe_usage,
     reported_cost,
     reported_usage_cost,
@@ -189,6 +190,17 @@ def _ambiguous_responses_cost(
         return wire_usage.ambiguous
     return isinstance(response, ResponsesAPIResponse) and is_ambiguous_responses_cost(
         response.usage
+    )
+
+
+def _unverified_responses_unit_cost(
+    response: ModelResponse | ResponsesAPIResponse,
+    wire_usage: ResponsesUsageObservation | None,
+) -> bool:
+    return (
+        wire_usage is None
+        and isinstance(response, ResponsesAPIResponse)
+        and is_unverified_responses_unit_cost(response.usage)
     )
 
 
@@ -370,13 +382,12 @@ class Telemetry(BaseModel):
         )
 
         # 2) cost
-        cost = self._compute_cost(
+        cost, ambiguous_cost = self._select_cost(
             resp,
             provider_info=provider_info,
             wire_cost_header=wire_cost_header,
             wire_usage=wire_usage,
         )
-        ambiguous_cost = cost is None and _ambiguous_responses_cost(resp, wire_usage)
         cost_estimate = None
         if ambiguous_cost and isinstance(resp, ResponsesAPIResponse):
             cost_estimate = self._estimate_cost(
@@ -569,23 +580,50 @@ class Telemetry(BaseModel):
         wire_usage: ResponsesUsageObservation | None = None,
     ) -> float | None:
         """Try provider header, reported usage, then pricing; None is unavailable."""
+        return self._select_cost(
+            resp,
+            provider_info,
+            wire_cost_header=wire_cost_header,
+            wire_usage=wire_usage,
+        )[0]
+
+    def _select_cost(
+        self,
+        resp: ModelResponse | ResponsesAPIResponse,
+        provider_info: LLMProvider | None = None,
+        *,
+        wire_cost_header: ObservedCostHeader | None = None,
+        wire_usage: ResponsesUsageObservation | None = None,
+    ) -> tuple[float | None, bool]:
+        """Return the cost and whether it rests on an ambiguous Responses charge."""
         header = wire_cost_header
         if header is None and wire_usage is None:
             header = response_cost_header(resp)
         if header is not None:
             if header.cost is not None:
-                return header.cost
+                return header.cost, False
             logger.debug(
                 "Failed to get cost from LiteLLM headers: invalid response cost value"
             )
 
-        if _ambiguous_responses_cost(resp, wire_usage):
-            return None
+        rates = self._token_rates()
+        if _unverified_responses_unit_cost(resp, wire_usage):
+            if rates is None:
+                return 1.0, True
+        elif _ambiguous_responses_cost(resp, wire_usage):
+            return None, True
+        return self._priced_cost(resp, provider_info, rates, wire_usage), False
 
+    def _priced_cost(
+        self,
+        resp: ModelResponse | ResponsesAPIResponse,
+        provider_info: LLMProvider | None,
+        rates: CostPerToken | None,
+        wire_usage: ResponsesUsageObservation | None,
+    ) -> float | None:
         # Final usage can contain a charge for an alias absent from the static
         # price map. Select one total, never add header and usage copies. Explicit
         # token rates remain an intentional pricing override when no header exists.
-        rates = self._token_rates()
         if rates is None:
             # Read the typed field directly, without serializing all token details.
             # LiteLLM deletes absent optional Usage attributes after construction.
@@ -672,7 +710,9 @@ class Telemetry(BaseModel):
                 resp  # ModelResponse | ResponsesAPIResponse;
                 # serialized via _safe_json
             )
-            data["cost"] = None if ambiguous_cost else float(cost or 0.0)
+            data["cost"] = (
+                None if ambiguous_cost and cost is None else float(cost or 0.0)
+            )
             if ambiguous_cost:
                 data["cost_status"] = AMBIGUOUS_RESPONSES_USAGE
             if cost_estimate is not None:
