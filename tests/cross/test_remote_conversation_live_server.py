@@ -431,14 +431,15 @@ def test_pending_question_blocks_goal_resume_over_http(
         conversation.close()
 
 
-@pytest.mark.parametrize("compatible", [False, True])
+@pytest.mark.parametrize("rollout", ["unlisted", "listed", "*"])
 def test_recovery_provenance_served_over_http_and_websocket(
-    server_env, monkeypatch, compatible
+    server_env, monkeypatch, rollout
 ):
     conversation_id = uuid4()
+    compatible = rollout != "unlisted"
     monkeypatch.setenv(
         "OPENHANDS_NATIVE_TOOL_OUTCOME_COMPATIBLE_IDS",
-        str(conversation_id if compatible else uuid4()),
+        {"unlisted": str(uuid4()), "listed": str(conversation_id), "*": "*"}[rollout],
     )
     recovery = AgentErrorEvent(
         error="Interrupted execution",

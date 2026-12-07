@@ -388,7 +388,11 @@ class Telemetry(BaseModel):
         if capture is not None:
             reported_or_estimated = cost_estimate or (cost, cost_source)
             record_response_usage(
-                raw_resp if raw_resp is not None else resp, *reported_or_estimated
+                raw_resp if raw_resp is not None else resp,
+                *reported_or_estimated,
+                estimate_responses=lambda response: self._estimate_cost(
+                    response, provider_info, self._token_rates(), warn_on_error=False
+                ),
             )
 
         if usage is not None and usage.has_tokens:
@@ -628,6 +632,8 @@ class Telemetry(BaseModel):
         resp: ModelResponse | ResponsesAPIResponse,
         provider_info: LLMProvider | None,
         rates: CostPerToken | None,
+        *,
+        warn_on_error: bool = True,
     ) -> tuple[float, str] | None:
         extra_kwargs = {}
         source = "litellm_pricing"
@@ -648,7 +654,8 @@ class Telemetry(BaseModel):
             )
             return (cost, source) if cost is not None else None
         except Exception as e:
-            warnings.warn(f"Cost calculation failed: {e}")
+            if warn_on_error:
+                warnings.warn(f"Cost calculation failed: {e}")
             return None
 
     def log_llm_call(

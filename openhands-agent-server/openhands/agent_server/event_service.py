@@ -3734,15 +3734,19 @@ class EventService:
         """Close the client sockets subscribed to this conversation."""
         await self._pub_sub.close_connections(code, reason)
 
+    def begin_trajectory_shutdown(self) -> None:
+        if isinstance(self._conversation, LocalConversation):
+            self._conversation._begin_trajectory_shutdown()
+
     async def close(self):
         self._closing = True
+        self.begin_trajectory_shutdown()
         capture = (
             self._conversation._trajectory
             if isinstance(self._conversation, LocalConversation)
             else None
         )
         if capture is not None:
-            capture.begin_shutdown()
             await asyncio.to_thread(capture.checkpoint, self._write_guard)
         if self.bash_event_service is not None:
             await self.bash_event_service.close()

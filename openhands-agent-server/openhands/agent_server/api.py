@@ -424,6 +424,9 @@ async def api_lifespan(api: FastAPI) -> AsyncIterator[None]:
             try:
                 yield
             finally:
+                service = server_context_of(api).conversation_service
+                if service is not None:
+                    service.begin_trajectory_shutdown()
                 await init_service.teardown()
                 await stop_stateless_services()
             return
@@ -474,6 +477,7 @@ async def api_lifespan(api: FastAPI) -> AsyncIterator[None]:
             try:
                 yield
             finally:
+                service.begin_trajectory_shutdown()
                 session_store = getattr(api.state, "app_backend_session_store", None)
                 if session_store is not None:
                     await session_store.shutdown()

@@ -462,7 +462,14 @@ def boundary_evidence(
             )
         case "attempt_response":
             key = data["attempt_id"]
-            values = payloads[0]
+            values = (
+                {
+                    "response": payloads[0],
+                    "raw_terminal_cost": data["raw_terminal_cost"],
+                }
+                if "raw_terminal_cost" in data
+                else payloads[0]
+            )
         case "attempt_end" | "attempt_transport" | "stream_limit":
             key = data["attempt_id"]
         case "attempt_usage":

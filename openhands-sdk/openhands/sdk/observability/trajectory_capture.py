@@ -16,7 +16,7 @@ from pathlib import Path
 from shutil import copyfileobj
 from threading import Lock, RLock, Thread
 from time import monotonic
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, TypedDict
 from uuid import uuid4
 from zipfile import ZipFile
 
@@ -182,6 +182,12 @@ def _sdk_version() -> str | None:
 
 class ShadowCheckpointError(RuntimeError):
     pass
+
+
+def _event_body(event: BaseModel) -> dict[str, Any]:
+    return event.model_dump(
+        mode="json", context={"include_native_tool_outcome_fields": True}
+    )
 
 
 class ShadowCapture:
@@ -519,7 +525,7 @@ class ShadowCapture:
         if self._sink.witness is None:
             return
         with self._guard("native_event"):
-            body = event.model_dump(mode="json")
+            body = _event_body(event)
             event_id = body["id"]
             self._append_witness(
                 "native_event",
@@ -533,22 +539,8 @@ class ShadowCapture:
         if not self.enabled:
             return
         with self._guard("event"):
-            body = event.model_dump(mode="json")
+            body = _event_body(event)
             event_id, kind = body["id"], body["kind"]
-            if kind == "AgentErrorEvent":
-                typed_body = event.model_dump(
-                    mode="json", context={"include_native_tool_outcome_fields": True}
-                )
-                if typed_body != body:
-                    self.append(
-                        "capture_gap",
-                        {
-                            "gap_id": event_id,
-                            "kind": "native_tool_outcome",
-                            "error_type": "LegacyEventFormat",
-                        },
-                    )
-                    body = typed_body
             data = {
                 "event_id": event_id,
                 "event_kind": kind,
@@ -1341,6 +1333,28 @@ class UsageObservation:
     cost: float | None
 
 
+BodyCostSource = Literal["raw_responses_usage", "parsed_responses_usage"]
+
+
+class RawTerminalCost(TypedDict):
+    response_id: str
+    value: bool | int | float | str
+
+
+@dataclass(frozen=True)
+class ResponsesUsageObservation:
+    response: object
+    response_id: str
+    tokens: dict[str, int]
+    cost: float | None
+    cost_source: BodyCostSource
+    ambiguous: bool
+    raw_terminal_cost: RawTerminalCost | None
+
+    def matches(self, response: object, response_id: object) -> bool:
+        return self.response is response and self.response_id == response_id
+
+
 @dataclass
 class Attempt:
     request: Request
@@ -1351,7 +1365,9 @@ class Attempt:
     transport_model: str | None = None
     openai_adapter: bool = False
     streaming: bool = False
+    responses_stream: bool = False
     usage_observation: UsageObservation | None = None
+    responses_usage: ResponsesUsageObservation | None = None
     header_cost_observed: bool = False
     header_cost: float | None = None
     usage_recorded: bool = False
@@ -1467,6 +1483,9 @@ def capture_attempt() -> Iterator[None]:
                         cost=attempt.header_cost,
                         cost_source="provider_header",
                         cost_origin="stream_response",
+                        observed_header_cost=attempt.header_cost
+                        if attempt.responses_stream
+                        else None,
                     )
                 request.capture.append(
                     "attempt_end",
@@ -1632,6 +1651,13 @@ def transport_response(response: BaseModel | dict[str, Any]) -> None:
         with attempt.request.capture._guard("attempt_response"):
             body = _response_snapshot(response)
             attempt.received = True
+            observation = attempt.responses_usage
+            raw_cost = (
+                observation.raw_terminal_cost
+                if observation is not None
+                and observation.matches(response, body.get("id"))
+                else None
+            )
             attempt.request.capture.append(
                 "attempt_response",
                 {
@@ -1639,6 +1665,7 @@ def transport_response(response: BaseModel | dict[str, Any]) -> None:
                     "readable_reasoning": "available"
                     if _readable_reasoning(body)
                     else "unavailable",
+                    **({"raw_terminal_cost": raw_cost} if raw_cost is not None else {}),
                 },
                 payloads=(body,),
             )
@@ -1651,10 +1678,17 @@ def record_usage(
     cost: float | None,
     cost_source: str | None,
     cost_origin: Literal[
-        "stream_response", "raw_responses_usage", "strict_responses_usage"
+        "stream_response",
+        "raw_responses_stream_usage",
+        "raw_responses_usage",
+        "strict_responses_usage",
     ]
     | None = None,
     cost_status: Literal["ambiguous_responses_usage"] | None = None,
+    usage_status: Literal["usage_missing"] | None = None,
+    observed_body_cost: float | None = None,
+    body_cost_source: BodyCostSource | None = None,
+    observed_header_cost: float | None = None,
     estimated_cost: float | None = None,
     cost_estimate_source: str | None = None,
 ) -> None:
@@ -1677,6 +1711,20 @@ def record_usage(
             "cost_source": cost_source,
             **({"cost_origin": cost_origin} if cost_origin is not None else {}),
             **({"cost_status": cost_status} if cost_status is not None else {}),
+            **({"usage_status": usage_status} if usage_status is not None else {}),
+            **(
+                {
+                    "observed_body_cost_usd": observed_body_cost,
+                    "body_cost_source": body_cost_source,
+                }
+                if observed_body_cost is not None
+                else {}
+            ),
+            **(
+                {"observed_header_cost_usd": observed_header_cost}
+                if observed_header_cost is not None
+                else {}
+            ),
             **(
                 {
                     "estimated_cost_usd": estimated_cost,

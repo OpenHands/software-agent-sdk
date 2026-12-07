@@ -1,16 +1,25 @@
+import asyncio
 import os
 import signal
 import subprocess
 import sys
 import threading
 from textwrap import dedent
+from time import sleep
+from uuid import uuid4
 
+import httpx
 import pytest
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.trace import ProxyTracerProvider
 
 from openhands.agent_server.api import api_lifespan, create_app
 from openhands.agent_server.config import Config
+from openhands.agent_server.conversation_registry import ConversationRegistry
+from openhands.agent_server.init_router import InitRequest
+from openhands.agent_server.server_context import server_context_of
+from openhands.sdk.observability import trajectory_writer
+from openhands.sdk.observability.trajectory_journal import JournalEntry
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Requires POSIX signal delivery")
@@ -87,6 +96,96 @@ def test_sigterm_bounds_writer_flush_while_main_thread_waits(tmp_path, embedded)
     )
     assert result.returncode == (0 if embedded else -signal.SIGTERM), result.stderr
     assert "shutdown verified" in result.stdout
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+async def test_lifespan_bounds_owned_trajectory_writes_before_registry_shutdown(
+    monkeypatch, tmp_path, deferred
+):
+    first_id, other_id = uuid4(), uuid4()
+    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_IDS", f"{first_id},{other_id}")
+    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_SPOOL", str(tmp_path / "shadow"))
+    monkeypatch.setenv("OH_PERSISTENCE_DIR", str(tmp_path / "settings"))
+    monkeypatch.setattr(trajectory_writer, "_BATCH_RECORDS", 1)
+    monkeypatch.setattr(trajectory_writer, "_CLOSE_WAIT_SECONDS", 0.3)
+
+    def app_at(name, deferred_init=False):
+        return create_app(
+            Config(
+                deferred_init=deferred_init,
+                conversations_path=tmp_path / name / "conversations",
+                bash_events_dir=tmp_path / name / "bash",
+                enable_vscode=False,
+                preload_tools=False,
+            )
+        )
+
+    async def open_capture(app, conversation_id):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            response = await client.post(
+                "/api/conversations",
+                json={
+                    "conversation_id": str(conversation_id),
+                    "agent_settings": {
+                        "agent_kind": "openhands",
+                        "llm": {"model": "gpt-4o-mini"},
+                        "tools": [],
+                    },
+                    "workspace": {"working_dir": str(tmp_path)},
+                    "autotitle": False,
+                },
+            )
+            response.raise_for_status()
+        service = server_context_of(app).conversation_service
+        assert service is not None
+        event_service = await service.get_event_service(conversation_id)
+        assert event_service is not None
+        capture = event_service.get_conversation()._trajectory
+        assert capture is not None
+        return capture._writer
+
+    first_registry = None
+    results = []
+    shutdown = ConversationRegistry.shutdown
+
+    async def drain_registry(registry):
+        if registry is first_registry:
+            results.extend(
+                await asyncio.gather(
+                    asyncio.to_thread(first_writer.flush),
+                    asyncio.to_thread(other_writer.flush),
+                )
+            )
+        await shutdown(registry)
+
+    monkeypatch.setattr(ConversationRegistry, "shutdown", drain_registry)
+    first, other = app_at("first", deferred), app_at("other")
+    async with api_lifespan(other):
+        other_writer = await open_capture(other, other_id)
+        async with api_lifespan(first):
+            if deferred:
+                await first.state.init_service.initialize(InitRequest())
+            first_writer = await open_capture(first, first_id)
+            first_registry = server_context_of(first).conversation_registry
+            write = trajectory_writer.JournalSessions.write
+
+            def slow_write(sessions, journal, entries):
+                if entries:
+                    sleep(0.06)
+                write(sessions, journal, entries)
+
+            monkeypatch.setattr(trajectory_writer.JournalSessions, "write", slow_write)
+            for writer in (first_writer, other_writer):
+                for _ in range(16):
+                    writer.submit(
+                        trajectory_writer.CaptureWrite(
+                            JournalEntry.prepare("event", {}), None
+                        )
+                    )
+
+    assert results == [False, True]
 
 
 @pytest.mark.parametrize("outcome", [True, False, RuntimeError("exporter unavailable")])

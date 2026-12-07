@@ -1,7 +1,7 @@
 import hashlib
 import json
-from collections import defaultdict
-from collections.abc import Iterable, Iterator
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import asdict, dataclass, field
 from heapq import heapify, heappop, heappush
 from pathlib import PurePosixPath
@@ -31,6 +31,7 @@ from openhands.agent_server.persistence.trajectory_archive import (
     read_segments,
     verified_bytes,
 )
+from openhands.agent_server.persistence.trajectory_diagnostics import Diagnostics
 from openhands.agent_server.persistence.trajectory_provider_census import (
     ProviderFingerprintVersion,
     ProviderRequestObservation,
@@ -148,7 +149,7 @@ INGRESS_RECEIPTS = TypeAdapter(list[IngressReceipt])
 class DeliveryAuthorization(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    schema_version: Literal[4, 5]
+    schema_version: Literal[4, 5, 6]
     conversation_id: str
     seal_ref: ObjectRef
     through: NonNegativeInt
@@ -159,6 +160,9 @@ class DeliveryAuthorization(BaseModel):
     provider_final_hop_source_sha256: Hash | None
     delivery_limitations: list[Literal["provider_request_boundary_unverified"]]
     ingress_input_dispatches_sha256: Hash
+    reconciled_legacy_tool_outcomes_sha256: Hash | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 def _identity(value: str) -> str:
@@ -343,6 +347,7 @@ def verify_candidate(
     *,
     collect_provider_requests: bool = False,
     provider_fingerprint_version: ProviderFingerprintVersion = 1,
+    witness_evidence: Mapping[str, str] | None = None,
 ) -> Candidate:
     candidate = Candidate(
         conversation_id=conversation_id,
@@ -358,6 +363,7 @@ def verify_candidate(
                 read_segments(store, seal),
                 collect_provider_requests=collect_provider_requests,
                 provider_fingerprint_version=provider_fingerprint_version,
+                witness_evidence=witness_evidence,
             )
             return candidate.model_copy(
                 update={
@@ -625,7 +631,9 @@ def compare(
     legacy: Candidate | None,
     *,
     ingress_receipts: Iterable[IngressReceipt] | None = None,
+    _diagnostics: Diagnostics | None = None,
 ) -> dict[str, Any]:
+    diagnostics = _diagnostics or Diagnostics(admission.conversation_id)
     scope = _admission_scope(admission, ingress_receipts)
     verified = {"shadow": shadow.evidence, "legacy": legacy.evidence if legacy else {}}
     stores = {
@@ -660,6 +668,11 @@ def compare(
         if not has_final_hop and not any(provider_gaps)
         else []
     )
+    if not has_final_hop:
+        diagnostics.add(
+            "unverified:provider_request_boundary_unverified",
+            _PROVIDER_BOUNDARY_UNVERIFIED,
+        )
     if len(_identities(shadow.runs)) != len(shadow.runs):
         gaps.append("duplicate_run_identity")
     if admission.witness is None:
@@ -667,8 +680,20 @@ def compare(
     else:
         if admission.witness.native_events != shadow.native_events:
             gaps.append("native_event_inventory_mismatch")
+            diagnostics.inventory_mismatch(
+                "native_event_inventory_mismatch",
+                "event_id",
+                admission.witness.native_events,
+                shadow.native_events,
+            )
         if admission.witness.provider_attempts != shadow.provider_attempts:
             gaps.append("provider_attempt_inventory_mismatch")
+            diagnostics.inventory_mismatch(
+                "provider_attempt_inventory_mismatch",
+                "attempt_id",
+                admission.witness.provider_attempts,
+                shadow.provider_attempts,
+            )
         if admission.witness.operation_order != shadow.operation_order:
             gaps.append("operation_inventory_mismatch")
         if set(admission.witness.child_runs) != shadow.child_runs:
@@ -712,7 +737,7 @@ def compare(
         f"unproven_ingress_dispatch:{ref}"
         for ref in scope.requested_input_dispatches.keys() - ingress_dispatches.keys()
     }
-    return {
+    report = {
         "conversation_id": admission.conversation_id,
         "origin": admission.origin,
         "externally_enumerated": admission.externally_enumerated,
@@ -766,6 +791,12 @@ def compare(
             "utility_actions": sorted(shadow.utility_actions),
         },
     }
+    tags = diagnostics.report(report, {**scope.input_events, **input_events}, shadow)
+    report["shadow_diagnostics"] = tags
+    report["shadow_diagnostic_counts"] = dict(
+        sorted(Counter(tag["code"] for tag in tags).items())
+    )
+    return report
 
 
 def compare_verified_archive(
@@ -784,6 +815,7 @@ def compare_verified_archive(
     checksum = hashlib.sha256(
         encode({"seal": seal.model_dump(), "seal_ref": seal_ref.model_dump()}) + b"\n"
     )
+    diagnostics = Diagnostics(admission.conversation_id)
 
     def decoded_records() -> Iterator[DecodedRecord]:
         for item in read_segments(store, seal):
@@ -791,23 +823,33 @@ def compare_verified_archive(
                 encode({"record": item.record.model_dump(), "payloads": item.payloads})
                 + b"\n"
             )
+            diagnostics.observe(item.record)
             yield item
 
     shadow = coverage(
         decoded_records(),
         collect_provider_requests=admission.expected_provider_requests is not None,
         provider_fingerprint_version=admission.provider_fingerprint_version,
+        witness_evidence=admission.evidence if admission.witness is not None else None,
     )
-    report = compare(admission, shadow, legacy, ingress_receipts=ingress)
+    report = compare(
+        admission, shadow, legacy, ingress_receipts=ingress, _diagnostics=diagnostics
+    )
     report["shadow_archive"] = {
         "watermark": seal.through,
         "segments": len(seal.segments),
         "bytes": seal_ref.size + sum(segment.object.size for segment in seal.segments),
     }
     observation = admission.provider_request_observation
+    legacy_outcomes = shadow.reconciled_legacy_tool_outcome_ids
+    authorization_version: Literal[4, 5, 6] = 4
+    if legacy_outcomes:
+        authorization_version = 6
+    elif shadow.has_committed_tool_outcomes:
+        authorization_version = 5
     report["delivery_authorization"] = (
         DeliveryAuthorization(
-            schema_version=5 if shadow.has_committed_tool_outcomes else 4,
+            schema_version=authorization_version,
             conversation_id=seal.conversation_id,
             seal_ref=seal_ref,
             through=seal.through,
@@ -823,6 +865,9 @@ def compare_verified_archive(
             delivery_limitations=report["delivery_limitations"],
             ingress_input_dispatches_sha256=digest(
                 encode(report["ingress_input_dispatches"])
+            ),
+            reconciled_legacy_tool_outcomes_sha256=(
+                digest(encode(sorted(legacy_outcomes))) if legacy_outcomes else None
             ),
         ).model_dump()
         if report["shadow_eligible"]

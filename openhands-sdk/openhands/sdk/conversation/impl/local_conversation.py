@@ -437,12 +437,11 @@ class LocalConversation(BaseConversation):
 
         # Create-or-resume: factory inspects BASE_STATE to decide
         desired_id = conversation_id or uuid.uuid4()
-        self._emit_native_tool_outcome_fields = str(desired_id) in {
-            entry.strip()
-            for entry in getenv(
-                "OPENHANDS_NATIVE_TOOL_OUTCOME_COMPATIBLE_IDS", ""
-            ).split(",")
-        }
+        compatible_setting = getenv("OPENHANDS_NATIVE_TOOL_OUTCOME_COMPATIBLE_IDS", "")
+        compatible_ids = {entry.strip() for entry in compatible_setting.split(",")}
+        self._emit_native_tool_outcome_fields = (
+            compatible_setting.strip() == "*" or str(desired_id) in compatible_ids
+        )
         # The registry owns this conversation's LLM sessions (usage metrics and
         # telemetry per usage_id); the call context carries them to every LLM
         # call. Agent LLMs are registered later, in _ensure_agent_ready().

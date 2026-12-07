@@ -257,6 +257,12 @@ If the archive head disappears after publication, the uploader stops. Use the
 platform's retained acknowledgment to restore the latest verified head before
 resuming uploads.
 
+The private report has `shadow_diagnostics` for scoped findings. Each entry
+contains a stable `code`, a `scope`, scoped `ids`, and the original `detail`.
+`shadow_diagnostic_counts` groups them by code within that comparison. For a
+cohort count, select one comparison per seal and evidence basis before summing.
+The report can be produced after the original conversation span has ended.
+
 Archive each comparison with the admission inventory. Measure the admitted
 run denominator, explained and unexplained gaps by boundary, sequence
 coverage, readable reasoning, bytes, object writes, append latency and
@@ -303,25 +309,33 @@ original execution started before the interruption and the same paused run
 committed a native cancellation for that action. The transcript retains the
 cancellation and the journal retains the worker's result separately.
 
-For completed Responses attempts delivered as SDK streams, the comparison lists
-attempt IDs without trusted input and output token counts in
-`shadow.responses_stream_tokens_unavailable`. LiteLLM can synthesize counts
-before yielding the terminal event, so counts in private stream fragments
-cannot establish provider-reported usage. In `attempt_usage`, `tokens: null`
-means unavailable, while a recorded counter of zero is numeric evidence. This
-status is informational. Delivery eligibility covers the configured trajectory
-evidence. The journal stores a zero from an HTTP error under
+For a live Responses HTTP stream the journal reads explicit token counters from
+its matching raw `response.completed` event. A recorded zero is valid. Missing
+or synthesized counts, a buffered response surfaced as a stream, and an
+unmatched terminal response cannot establish provider usage. The comparison
+lists affected attempt IDs in `shadow.responses_stream_tokens_unavailable`.
+`usage_status: usage_missing` identifies an attempt without both primary
+counters. This limitation alone leaves eligibility unchanged.
+The journal stores a zero from an HTTP error under
 `cost_source: http_error_header` because a proxy can supply that value by default.
 If an accepted stream later fails, `cost_origin: stream_response` identifies a
 charge reported on that stream. Requalification withholds the cost total if an
 older failed attempt reports zero and lacks both a recorded response and stream
 provenance.
 
+SDK accounting uses a valid `x-litellm-response-cost` header for buffered and
+streaming Responses calls, including when capture is off. An explicit zero
+replaces a model-price estimate. A gateway that cannot price a call should
+omit the header.
+
 LiteLLM can coerce a Responses `usage.cost` boolean to `1.0`. Without a valid
 charge header, this normalized amount is recorded as unknown with
 `cost_status: ambiguous_responses_usage`. Any independent estimate is recorded
 as `estimated_cost_usd` with `cost_estimate_source`. An observed numeric one
 from an uncoerced Responses mapping has `cost_origin: raw_responses_usage`.
+A one-dollar charge confirmed by the matching raw terminal SSE response has
+`cost_origin: raw_responses_stream_usage`. Its raw value and response ID are
+bound to the same protected attempt.
 Once the installed LiteLLM parser preserves numeric one and rejects booleans,
 a typed numeric one has `cost_origin: strict_responses_usage`. Older sealed
 records retain their original bytes, and downstream requalification treats
@@ -329,22 +343,30 @@ unmarked body-only Responses charges of one as unknown.
 
 The SDK uses `AgentErrorEvent.action_id` and `AgentErrorEvent.cancelled` when
 committing tool outcomes. Newly written native events and public event
-responses use the previous shape by default. For projected errors, the private
-journal retains both fields when available, and comparison holds delivery
-with `native_tool_outcome:LegacyEventFormat`. Legacy errors with a repeated
-provider call ID may still lack an unambiguous owner on cold resume.
+responses use the previous shape by default. The private journal and witness
+use the complete event body. Legacy errors with a repeated provider call ID
+may still lack an unambiguous owner on cold resume.
+
+Previously sealed captures may contain a `native_tool_outcome:LegacyEventFormat`
+marker and a native digest of the projected event. Comparison can reconcile
+this encoding when the marker and the run-bound, inline tool outcome have
+matching witness receipts and the native digest matches the previous shape. The resulting schema 6
+authorization binds the reconciled IDs alongside the full decoded archive digest.
 
 Release and deploy the [reader-only change](https://github.com/OpenHands/software-agent-sdk/pull/7296)
 to Agent Server and strict Python clients before enabling typed writes.
 Retain an immutable compatible rollback image and test it on a mixed volume.
 Then set `OPENHANDS_NATIVE_TOOL_OUTCOME_COMPATIBLE_IDS` to a comma-separated
 list of canonical conversation UUIDs for volumes restricted to compatible
-readers. LocalConversation reads the list at open. Capture enrollment alone
-leaves the previous format in use. Child and fork destinations use their
-own UUID. A fork to an unlisted UUID copies typed errors in the previous shape.
+readers. Set the value to `*` by itself only when every conversation opened
+by the server has compatible readers, including after rollback. In a UUID
+list, a `*` entry has no effect. LocalConversation reads the setting at open.
+Capture enrollment alone leaves the previous format in use. Child and fork
+destinations use their own UUID. A fork to an unlisted UUID copies typed errors
+in the previous shape.
 
 An existing volume retains every field it already contains. Removing an ID
-from the list affects future writes when the conversation reopens. Keep
+or clearing the wildcard affects future writes when the conversation reopens. Keep
 compatible readers and rollback images for volumes previously written in the
 typed format. SDK 1.66.0 can treat such events as unreadable and execute the
 action again on resume.
@@ -357,8 +379,9 @@ journal from the same capture hook. Separate storage can expose a missing or
 changed journal record. A call that bypasses the hook can be absent from both.
 An independent transport observer is needed to detect that omission, including
 for child and auxiliary calls. Old witnesses remain readable for
-recovery. New comparisons use version 5 authorization for archives with committed
-tool outcome metadata and version 4 for archives without it. Versions 2 and 3
+recovery. Reconciled historical tool outcomes require version 6 authorization. Other
+comparisons use version 5 when the archive has committed tool outcome metadata
+and version 4 otherwise. Versions 2 and 3
 only represented delivery with a bound final-hop recording. Upgrade exporters
 before using the new comparisons.
 

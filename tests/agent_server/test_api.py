@@ -27,6 +27,7 @@ from openhands.agent_server.api import (
 )
 from openhands.agent_server.config import Config
 from openhands.agent_server.conversation_registry import ConversationRegistry
+from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.server_context import (
     ServerContext,
     build_server_context,
@@ -583,7 +584,7 @@ class TestServiceParallelization:
         # Create mock services that take some time to start
         mock_vscode_service = AsyncMock()
         mock_tool_preload_service = AsyncMock()
-        mock_conversation_service = AsyncMock()
+        mock_conversation_service = AsyncMock(spec=ConversationService)
 
         active_starts = 0
         max_concurrent_starts = 0
@@ -639,7 +640,7 @@ class TestServiceParallelization:
         # Create mock services that take some time to stop
         mock_vscode_service = AsyncMock()
         mock_tool_preload_service = AsyncMock()
-        mock_conversation_service = AsyncMock()
+        mock_conversation_service = AsyncMock(spec=ConversationService)
 
         # Make each service take 0.1 seconds to stop
         async def slow_stop():
@@ -683,7 +684,7 @@ class TestServiceParallelization:
 
     async def test_services_handle_none_values(self):
         """Test that the lifespan handles None service values correctly."""
-        mock_conversation_service = AsyncMock()
+        mock_conversation_service = AsyncMock(spec=ConversationService)
 
         # Mock all services as None (disabled)
         with (
@@ -713,7 +714,7 @@ class TestServiceParallelization:
             start=AsyncMock(side_effect=lambda: events.append("registry")),
             shutdown=AsyncMock(),
         )
-        service = AsyncMock()
+        service = AsyncMock(spec=ConversationService)
         service.__aenter__.side_effect = lambda: events.append("service") or service
 
         with (
@@ -744,7 +745,7 @@ class TestServiceParallelization:
             "openhands.agent_server.api._default_server_tmux_tmpdir",
             lambda: expected_tmux_tmpdir,
         )
-        mock_conversation_service = AsyncMock()
+        mock_conversation_service = AsyncMock(spec=ConversationService)
 
         with (
             patch(
@@ -770,7 +771,7 @@ class TestServiceParallelization:
         user_tmux_tmpdir = short_tmp_path / "user-tmux"
         user_tmux_tmpdir.mkdir()
         monkeypatch.setenv("TMUX_TMPDIR", str(user_tmux_tmpdir))
-        mock_conversation_service = AsyncMock()
+        mock_conversation_service = AsyncMock(spec=ConversationService)
 
         with (
             patch(
@@ -804,7 +805,7 @@ class TestServiceParallelization:
             "openhands.agent_server.api._default_server_tmux_tmpdir",
             lambda: short_tmp_path / "tmux",
         )
-        mock_conversation_service = AsyncMock()
+        mock_conversation_service = AsyncMock(spec=ConversationService)
 
         with (
             patch(
@@ -835,7 +836,7 @@ class TestServiceParallelization:
             "openhands.agent_server.api._fits_tmux_socket",
             lambda path: path == substitute,
         )
-        mock_conversation_service = AsyncMock()
+        mock_conversation_service = AsyncMock(spec=ConversationService)
 
         with (
             patch(
@@ -872,7 +873,7 @@ class TestServiceParallelization:
         monkeypatch.setattr(
             "openhands.agent_server.api.shutil", SimpleNamespace(rmtree=fail_rmtree)
         )
-        mock_conversation_service = AsyncMock()
+        mock_conversation_service = AsyncMock(spec=ConversationService)
 
         with (
             patch(
@@ -901,7 +902,7 @@ class TestServiceParallelization:
             "openhands.agent_server.api._default_server_tmux_tmpdir",
             lambda: expected_tmux_tmpdir,
         )
-        mock_conversation_service = AsyncMock()
+        mock_conversation_service = AsyncMock(spec=ConversationService)
 
         with (
             patch(

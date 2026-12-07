@@ -29,13 +29,13 @@ def reported_cost(value: object) -> float | None:
     return cost if math.isfinite(cost) and cost >= 0 else None
 
 
-def _usage_cost_value(usage: Mapping[str, object]) -> object:
+def usage_cost_value(usage: Mapping[str, object]) -> object:
     value = usage.get("cost")
     return value.get("total_cost") if isinstance(value, Mapping) else value
 
 
 def reported_usage_cost(usage: Mapping[str, object]) -> float | None:
-    return reported_cost(_usage_cost_value(usage))
+    return reported_cost(usage_cost_value(usage))
 
 
 @cache
@@ -62,7 +62,7 @@ def is_ambiguous_responses_cost(usage: object) -> bool:
             usage.cost == 1.0 and not responses_usage_preserves_cost_type()
         )
     if isinstance(usage, Mapping):
-        return isinstance(_usage_cost_value(usage), bool)
+        return isinstance(usage_cost_value(usage), bool)
     return False
 
 

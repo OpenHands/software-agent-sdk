@@ -1,7 +1,9 @@
 import json
 import sys
-from collections.abc import Iterator, Mapping
+from base64 import b64decode, b64encode
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
 import httpx
@@ -14,9 +16,16 @@ from openai import APIStatusError
 from openhands.sdk.llm.utils.provider_usage import (
     is_ambiguous_responses_cost,
     observed_cost_header,
+    reported_cost,
     reported_usage_cost,
+    response_without_usage_cost,
+    usage_cost_value,
 )
 from openhands.sdk.observability.trajectory_capture import (
+    Attempt,
+    BodyCostSource,
+    RawTerminalCost,
+    ResponsesUsageObservation,
     UsageObservation,
     active_usage_attempt,
     record_usage,
@@ -24,6 +33,7 @@ from openhands.sdk.observability.trajectory_capture import (
 
 
 _ESTIMATE_SOURCES = {"configured_token_rates", "litellm_pricing"}
+_PRIMARY_TOKENS = {"prompt_tokens", "completion_tokens"}
 
 
 def _header_cost(
@@ -127,6 +137,81 @@ def _body_cost(usage: Mapping[str, Any]) -> float | None:
     return amount if amount is not None and amount > 0 else None
 
 
+def _responses_usage(
+    response: ResponsesAPIResponse,
+    usage: object,
+    *,
+    wire_response_id: str | None = None,
+) -> ResponsesUsageObservation:
+    source: BodyCostSource = "raw_responses_usage"
+    ambiguous = is_ambiguous_responses_cost(usage)
+    if isinstance(usage, ResponseAPIUsage):
+        source = "parsed_responses_usage"
+        usage = usage.model_dump(exclude_unset=True)
+    fields = usage if isinstance(usage, Mapping) else {}
+    value = usage_cost_value(fields)
+    cost = reported_cost(value)
+    wire_cost: RawTerminalCost | None = None
+    if wire_response_id is not None and isinstance(value, (bool, int, float, str)):
+        if isinstance(value, bool) or cost == 1:
+            wire_cost = {"response_id": wire_response_id, "value": value}
+            if isinstance(value, str):
+                try:
+                    ambiguous = Decimal(value) != 1
+                except InvalidOperation:
+                    ambiguous = True
+    return ResponsesUsageObservation(
+        response,
+        response.id,
+        _fields(fields, responses=True, primary_zero=True),
+        cost,
+        source,
+        ambiguous,
+        wire_cost,
+    )
+
+
+def _matches_wire_id(wire_id: str, response_id: str) -> bool:
+    if wire_id == response_id:
+        return True
+    if not response_id.startswith("resp_"):
+        return False
+    encoded = response_id.removeprefix("resp_")
+    try:
+        decoded = b64decode(encoded, validate=True)
+        parts = decoded.decode().split(";", 2)
+    except ValueError:
+        return False
+    return (
+        len(parts) == 3
+        and parts[0].startswith("litellm:custom_llm_provider:")
+        and parts[1].startswith("model_id:")
+        and parts[2] == f"response_id:{wire_id}"
+        and b64encode(decoded).decode() == encoded
+    )
+
+
+def responses_stream_usage(
+    data: str, response: ResponsesAPIResponse
+) -> ResponsesUsageObservation | None:
+    try:
+        event = json.loads(data)
+    except ValueError:
+        return None
+    if not isinstance(event, dict) or event.get("type") != "response.completed":
+        return None
+    body = event.get("response")
+    if (
+        not isinstance(body, dict)
+        or not isinstance(wire_id := body.get("id"), str)
+        or not wire_id
+        or not isinstance(response.id, str)
+        or not _matches_wire_id(wire_id, response.id)
+    ):
+        return None
+    return _responses_usage(response, body.get("usage"), wire_response_id=wire_id)
+
+
 def observe_chat_usage(kwargs: dict[str, Any]) -> dict[str, Any]:
     attempt = active_usage_attempt()
     if attempt is None or attempt.streaming or not attempt.openai_adapter:
@@ -194,9 +279,16 @@ def record_response_usage(
     response: ModelResponse | ResponsesAPIResponse,
     estimated_cost: float | None,
     estimate_source: str | None,
+    *,
+    estimate_responses: Callable[[ResponsesAPIResponse], tuple[float, str] | None],
 ) -> None:
     attempt = active_usage_attempt()
     if attempt is None:
+        return
+    if isinstance(response, ResponsesAPIResponse):
+        _record_responses_usage(
+            attempt, response, estimated_cost, estimate_source, estimate_responses
+        )
         return
     observation = attempt.usage_observation
     tokens: dict[str, int] = {}
@@ -204,47 +296,78 @@ def record_response_usage(
     if not attempt.header_cost_observed:
         _, cost = _header_cost(response)
     source = "provider_header" if cost is not None else None
-    origin: Literal["raw_responses_usage", "strict_responses_usage"] | None = None
-    usage = response.usage if isinstance(response, ResponsesAPIResponse) else None
-    ambiguous = cost is None and is_ambiguous_responses_cost(usage)
     if observation is not None and observation.response_id in (None, response.id):
         tokens = observation.tokens
         if cost is None and observation.cost is not None:
             cost, source = observation.cost, "provider_usage"
-    elif (
-        attempt.openai_adapter
-        and isinstance(response, ResponsesAPIResponse)
-        and "headers" in response._hidden_params
-        and not response._hidden_params.get("provider_response_model")
-    ):
-        typed_usage = isinstance(usage, ResponseAPIUsage)
-        if typed_usage:
-            usage = usage.model_dump(exclude_unset=True)
-        if isinstance(usage, Mapping):
-            tokens = _fields(usage, responses=True, primary_zero=True)
-            if (
-                cost is None
-                and not ambiguous
-                and (amount := _body_cost(usage)) is not None
-            ):
-                cost, source = amount, "provider_usage"
-                if amount == 1:
-                    origin = (
-                        "strict_responses_usage"
-                        if typed_usage
-                        else "raw_responses_usage"
-                    )
-    estimate = None
     if (
         cost is None
         and estimated_cost is not None
         and estimate_source in _ESTIMATE_SOURCES
-        and {"prompt_tokens", "completion_tokens"} <= tokens.keys()
+        and _PRIMARY_TOKENS <= tokens.keys()
     ):
-        if ambiguous:
-            estimate = estimated_cost
+        cost, source = estimated_cost, estimate_source
+    record_usage(
+        served_model=response.model if isinstance(response.model, str) else None,
+        tokens=tokens or None,
+        cost=cost,
+        cost_source=source,
+    )
+
+
+def _record_responses_usage(
+    attempt: Attempt,
+    response: ResponsesAPIResponse,
+    estimated_cost: float | None,
+    estimate_source: str | None,
+    estimate_responses: Callable[[ResponsesAPIResponse], tuple[float, str] | None],
+) -> None:
+    observation = attempt.responses_usage
+    header = attempt.header_cost
+    if attempt.responses_stream:
+        if observation is not None and not observation.matches(response, response.id):
+            observation = None
+    else:
+        _, header = _header_cost(response)
+        if (
+            attempt.openai_adapter
+            and "headers" in response._hidden_params
+            and not response._hidden_params.get("provider_response_model")
+        ):
+            observation = _responses_usage(response, response.usage)
+
+    tokens = observation.tokens if observation is not None else {}
+    body = observation.cost if observation is not None else None
+    ambiguous = header is None and observation is not None and observation.ambiguous
+    complete_usage = _PRIMARY_TOKENS <= tokens.keys()
+    estimate = None
+    if complete_usage and estimated_cost is not None:
+        if estimate_source in _ESTIMATE_SOURCES:
+            estimate = (estimated_cost, estimate_source)
         else:
-            cost, source = estimated_cost, estimate_source
+            estimate = estimate_responses(response_without_usage_cost(response))
+
+    cost, source = header, "provider_header" if header is not None else None
+    origin: (
+        Literal[
+            "raw_responses_stream_usage",
+            "raw_responses_usage",
+            "strict_responses_usage",
+        ]
+        | None
+    ) = None
+    if header is None and not ambiguous:
+        if observation is not None and body is not None and body > 0:
+            cost, source = body, "provider_usage"
+            if body == 1:
+                if observation.raw_terminal_cost is not None:
+                    origin = "raw_responses_stream_usage"
+                elif observation.cost_source == "parsed_responses_usage":
+                    origin = "strict_responses_usage"
+                else:
+                    origin = "raw_responses_usage"
+        elif estimate is not None:
+            cost, source = estimate
     record_usage(
         served_model=response.model if isinstance(response.model, str) else None,
         tokens=tokens or None,
@@ -252,6 +375,10 @@ def record_response_usage(
         cost_source=source,
         cost_origin=origin,
         cost_status="ambiguous_responses_usage" if ambiguous else None,
-        estimated_cost=estimate,
-        cost_estimate_source=estimate_source if estimate is not None else None,
+        usage_status=None if complete_usage else "usage_missing",
+        observed_body_cost=body,
+        body_cost_source=observation.cost_source if observation is not None else None,
+        observed_header_cost=header,
+        estimated_cost=estimate[0] if estimate is not None else None,
+        cost_estimate_source=estimate[1] if estimate is not None else None,
     )
