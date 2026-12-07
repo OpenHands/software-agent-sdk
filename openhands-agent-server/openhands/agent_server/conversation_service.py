@@ -18,6 +18,7 @@ from weakref import WeakValueDictionary
 import httpx
 from pydantic import BaseModel
 
+from openhands.agent_server.auth import primary_session_api_key
 from openhands.agent_server.config import ACPSkillSourcing, Config, WebhookSpec
 from openhands.agent_server.conversation_lease import (
     DEFAULT_LEASE_TTL_SECONDS,
@@ -2722,9 +2723,7 @@ class ConversationService:
         return ConversationService(
             conversations_dir=config.conversations_path,
             webhook_specs=config.webhooks,
-            session_api_key=(
-                config.session_api_keys[0] if config.session_api_keys else None
-            ),
+            session_api_key=primary_session_api_key(config),
             cipher=config.cipher,
             mcp_tool_provider=create_settings_backed_mcp_tool_provider(
                 config, stores.settings
