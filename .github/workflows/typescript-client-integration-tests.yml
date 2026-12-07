@@ -103,6 +103,7 @@ jobs:
                     -p 127.0.0.1:${{ env.AGENT_SERVER_PORT }}:8000 \
                     -v ${{ env.HOST_WORKSPACE_DIR }}:${{ env.AGENT_WORKSPACE_DIR }} \
                     -e LOG_JSON=true \
+                    -e OH_AUTH_DISABLED=true \
                     ${{ env.BRANCH_AGENT_SERVER_IMAGE }} --host 0.0.0.0
 
                   # Wait for container to start
@@ -250,6 +251,7 @@ jobs:
                     --name agent-server \
                     -p 127.0.0.1:8010:8000 \
                     -v /tmp/agent-workspace:/workspace \
+                    -e OH_AUTH_DISABLED=true \
                     ${{ env.AGENT_SERVER_IMAGE }} --host 0.0.0.0
 
                   # Wait for server

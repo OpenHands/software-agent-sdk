@@ -7,6 +7,7 @@ import pytest
 from openhands.sdk import LLM, Agent
 from openhands.sdk.agent.base import PROJECT_COORDINATOR_PROMPT
 from openhands.sdk.conversation.state import ConversationState
+from openhands.sdk.utils.internal_credential import is_internal_credential
 from openhands.sdk.workspace import LocalWorkspace
 from openhands.tools.project import (
     ListWorkersAction,
@@ -95,7 +96,6 @@ class _Server:
 @pytest.fixture(autouse=True)
 def _server_env(monkeypatch):
     monkeypatch.setenv("OH_INTERNAL_SERVER_URL", "http://agent-server:9000/")
-    monkeypatch.setenv("OH_SESSION_API_KEYS_0", "session-key")
 
 
 def test_tool_names():
@@ -116,7 +116,7 @@ def test_tools_bind_to_conversation_and_reject_parameters(tmp_path):
         ListWorkersTool.create(state, project="x")
 
 
-def test_list_reads_project_from_tags_with_session_key(tmp_path):
+def test_list_reads_project_from_tags_with_internal_credential(tmp_path):
     conversations = [
         _conversation("waiting_for_confirmation", "needs_you", "asks"),
         _conversation("running", "working", "busy"),
@@ -133,7 +133,7 @@ def test_list_reads_project_from_tags_with_session_key(tmp_path):
     assert str(request.url) == (
         f"http://agent-server:9000/api/projects/{PROJECT_ID}/conversations"
     )
-    assert request.headers["X-Session-API-Key"] == "session-key"
+    assert is_internal_credential(request.headers["X-Session-API-Key"])
     assert observation.project_id == PROJECT_ID
     assert [t.title for t in observation.conversations] == ["asks", "busy"]
     for conversation in observation.conversations:
@@ -693,7 +693,7 @@ def test_resolve_posts_the_agent_resolve_for_its_own_conversation(
         f"{state.id.hex}/resolve"
     )
     assert json.loads(request.content) == {"by": "agent"}
-    assert request.headers["X-Session-API-Key"] == "session-key"
+    assert is_internal_credential(request.headers["X-Session-API-Key"])
 
 
 def test_resolve_outside_a_project_makes_no_request(tmp_path):
