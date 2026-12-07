@@ -361,6 +361,7 @@ export LLM_MODEL="anthropic/claude-sonnet-5-5"
 IMAGE=$(node -p "require('./package.json').config.agentServerImage")
 docker run -d --name agent-server -p 127.0.0.1:8010:8000 \
   -v /tmp/agent-workspace:/workspace \
+  -e OH_AUTH_DISABLED=true \
   "$IMAGE" --host 0.0.0.0
 
 # Run integration tests

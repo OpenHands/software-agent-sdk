@@ -10,7 +10,7 @@ These two routes sit in their own auth group: they accept the
 `X-Session-API-Key` header or the `oh_workspace_session_key` cookie, so Agent
 Canvas can embed agent-made HTML, images and PDFs in `<iframe>` and `<img>`.
 The VS Code routes report whether the bundled editor (code-server) is enabled
-and running, and build its URL (`tkn` is the first session key, `folder` the
+and running, and build its URL (`tkn` is the editor's own random token, `folder` the
 workspace; the conversation-scoped variant defaults the folder to the
 conversation's workspace and refuses folders outside it). They are header-only.
 The URL opens the editor's own port, where a proxy in front of code-server
@@ -48,7 +48,7 @@ Routes: `GET /api/conversations/{conversation_id}/workspace`,
 - `F16.vscode-scoped-guards`: the conversation-scoped VS Code routes answer 404 for an unknown conversation, 422 for a non-UUID id, and 422 `workspace_dir must be inside the conversation workspace` for a relative or outside folder, before looking at VS Code.
 - `F16.vscode-auth`: all four VS Code routes need the header (401 otherwise), and the workspace cookie, whose path covers the scoped routes, does not open them.
 - `F16.vscode-enabled-status`: with `enable_vscode` on and VS Code unable to start (its port taken, or no binary), both status routes answer `{"running": false, "enabled": true}` and the server keeps serving.
-- `F16.vscode-url-shape`: while VS Code runs, the URL is `http://localhost:<vscode_port>/?tkn=<first session key>&folder=workspace`; `base_url` replaces the origin, `workspace_dir` sets the folder, the scoped route defaults the folder to the conversation's `workspace.working_dir`, and `vscode_base_path` is inserted after the origin.
+- `F16.vscode-url-shape`: while VS Code runs, the URL is `http://localhost:<vscode_port>/?tkn=<editor token>&folder=workspace`; `base_url` replaces the origin, `workspace_dir` sets the folder, the scoped route defaults the folder to the conversation's `workspace.working_dir`, and `vscode_base_path` is inserted after the origin.
 - `F16.vscode-url-not-running`: a VS Code that is not running must not be advertised: `url` is null while `running` is false, also on a server booted with a session key.
 - `F16.vscode-url-no-key`: a server without session keys, with VS Code enabled but not running (no binary), answers `{"url": null}` on both URL routes.
 - `F16.vscode-url-after-init`: a deferred-init server that receives its session key through `POST /api/init`, with VS Code enabled but not running (no binary), answers `{"url": null}`.
@@ -75,7 +75,7 @@ Routes: `GET /api/conversations/{conversation_id}/workspace`,
   inside it). Header only.
 - The editor port (`vscode_port`), which the URL points at: a proxy
   (`code_server_proxy.cjs`) in front of code-server, which itself listens only
-  on a private Unix socket. `GET /?tkn=<first session key>&folder=...` answers
+  on a private Unix socket. `GET /?tkn=<editor token>&folder=...` answers
   303 to the same URL without `tkn` and sets an `openhands_editor_<hash>`
   cookie (`HttpOnly`); every other request, the editor's own resource requests
   included, needs that cookie and is 401 without it. No agent-server route
@@ -92,9 +92,10 @@ Routes: `GET /api/conversations/{conversation_id}/workspace`,
 - Configuration: `enable_vscode` (`OH_ENABLE_VSCODE`, default true in the
   server, off in `launch` unless `--vscode`), `vscode_port`
   (`OH_VSCODE_PORT`, default 8001; `launch` picks a free one),
-  `vscode_base_path` (`OH_VSCODE_BASE_PATH`), and the session keys (the first
-  is the VS Code token; on a deferred-init server they arrive with
-  `POST /api/init`, F03). `OH_CONVERSATION_RUNTIME=docker` swaps the workspace
+  `vscode_base_path` (`OH_VSCODE_BASE_PATH`), and the session keys (on a
+  deferred-init server they arrive with `POST /api/init`, F03). The VS Code
+  token is random per process and not derived from a session key.
+  `OH_CONVERSATION_RUNTIME=docker` swaps the workspace
   file route for a proxy into the conversation's container. A conversation
   started with `worktree: true` (F04) is served from its worktree.
 - Agent Canvas embeds workspace files in iframes after minting the cookie, and
@@ -417,21 +418,21 @@ Preconditions:
   control-agent-server restart --config-json '{"vscode_port": '"$URL_PORT"'}'
   control-agent-server doctor
   control-agent-server api GET /api/vscode/status --expect 200 --check running eq true
-  KEY=$(cat "$AGENT_SERVER_VERIFY_RUN/private/session_api_key")
-  control-agent-server api GET /api/vscode/url --expect 200 --check url eq "http://localhost:$URL_PORT/?tkn=$KEY&folder=workspace" --save F16.vscode-url-shape/global
+  TKN='[0-9a-f]{64}'
+  control-agent-server api GET /api/vscode/url --expect 200 --check url matches "^http://localhost:$URL_PORT/\?tkn=$TKN&folder=workspace$" --save F16.vscode-url-shape/global
   control-agent-server api GET /api/vscode/url --query base_url=https://qa-f16.example:9443/ --query workspace_dir=/qa/f16 --expect 200 \
-    --check url eq "https://qa-f16.example:9443/?tkn=$KEY&folder=/qa/f16"
-  control-agent-server api GET "/api/conversations/$CID/vscode/url" --expect 200 --check url eq "http://localhost:$URL_PORT/?tkn=$KEY&folder=$WS" --save F16.vscode-url-shape/scoped
-  control-agent-server api GET "/api/conversations/$CID/vscode/url" --query "workspace_dir=$WS/sub" --expect 200 --check url eq "http://localhost:$URL_PORT/?tkn=$KEY&folder=$WS/sub"
+    --check url matches "^https://qa-f16.example:9443/\?tkn=$TKN&folder=/qa/f16$"
+  control-agent-server api GET "/api/conversations/$CID/vscode/url" --expect 200 --check url matches "^http://localhost:$URL_PORT/\?tkn=$TKN&folder=$WS$" --save F16.vscode-url-shape/scoped
+  control-agent-server api GET "/api/conversations/$CID/vscode/url" --query "workspace_dir=$WS/sub" --expect 200 --check url matches "^http://localhost:$URL_PORT/\?tkn=$TKN&folder=$WS/sub$"
   control-agent-server restart --config-json '{"vscode_base_path": "/qa-f16/vscode/"}'
   control-agent-server doctor
-  control-agent-server api GET /api/vscode/url --expect 200 --check url eq "http://localhost:$URL_PORT/qa-f16/vscode/?tkn=$KEY&folder=workspace" --save F16.vscode-url-shape/base-path
+  control-agent-server api GET /api/vscode/url --expect 200 --check url matches "^http://localhost:$URL_PORT/qa-f16/vscode/\?tkn=$TKN&folder=workspace$" --save F16.vscode-url-shape/base-path
   control-agent-server api GET "/api/conversations/$CID/vscode/url" --query base_url=https://qa-f16.example --expect 200 \
-    --check url eq "https://qa-f16.example/qa-f16/vscode/?tkn=$KEY&folder=$WS"
-  unset KEY
+    --check url matches "^https://qa-f16.example/qa-f16/vscode/\?tkn=$TKN&folder=$WS$"
+  unset TKN
   control-agent-server restart --reset-config --config-json '{"enable_vscode": true, "vscode_port": '"$VPORT"'}'
   ```
-  The token is the run's session key (redacted in output and evidence), the
+  The token is a random 64-hex-character string, the
   port is `vscode_port`, `base_url` loses its trailing slash, the scoped
   default folder is the conversation's working directory, and the base path
   sits between the origin and `/?tkn=`.
@@ -514,9 +515,8 @@ Preconditions:
   control-agent-server stop --run "$DI"
   ```
   The delivered key is enforced (401 without it) and status is
-  `{"running": false, "enabled": true}`. The URL is null: `/api/init` hands
-  the key to VS Code only when it is running (`set_connection_token`), and a
-  server that is not running advertises no URL, like the keyed boot of
+  `{"running": false, "enabled": true}`. The URL is null: a
+  server whose VS Code is not running advertises no URL, like the keyed boot of
   `F16.vscode-url-not-running`.
 - **Docker-mode root and the cookie (`F16.docker-root-cookie`), known bug.**
   A second server with `OH_CONVERSATION_RUNTIME=docker`. Translated: no
@@ -659,12 +659,14 @@ Preconditions:
   ED=$(control-agent-server launch --new --vscode --name f16-editor --env "CODE_SERVER_ROOT=$ROOT" --print-run)
   trap stop_editor EXIT
   control-agent-server api GET /api/vscode/status --run "$ED" --expect 200 --check . eq '{"running": true, "enabled": true}'
-  EPORT=$(control-agent-server api GET /api/vscode/url --run "$ED" --expect 200 --check url matches '^http://localhost:[0-9]+/\?tkn=' --field url)
-  EPORT=${EPORT#http://localhost:}
+  EURL=$(control-agent-server api GET /api/vscode/url --run "$ED" --expect 200 --check url matches '^http://localhost:[0-9]+/\?tkn=' --field url)
+  ETKN=${EURL#*tkn=}
+  ETKN=${ETKN%%&*}
+  EPORT=${EURL#http://localhost:}
   EPORT=${EPORT%%/*}
-  PX=$(QA_F16_TKN=$(cat "$ED/private/session_api_key") control-agent-server attach --url "http://127.0.0.1:$EPORT" --key-env QA_F16_TKN --name f16-editor-port --print-run)
+  PX=$(QA_F16_TKN=$ETKN control-agent-server attach --url "http://127.0.0.1:$EPORT" --key-env QA_F16_TKN --name f16-editor-port --print-run)
   control-agent-server api --run "$PX" --auth none GET /stable-qa-f16/vscode-remote-resource --query path=/qa-f16/theme.json --expect 401
-  control-agent-server api --run "$PX" --auth none --jar qa-f16-editor GET / --query "tkn=$(cat "$PX/private/session_api_key")" --query folder=workspace \
+  control-agent-server api --run "$PX" --auth none --jar qa-f16-editor GET / --query "tkn=$ETKN" --query folder=workspace \
     --expect 303 --check-header location eq '/?folder=workspace' --check-header set-cookie contains openhands_editor_ \
     --check-header set-cookie contains HttpOnly --save F16.vscode-resource-empty-tkn/exchange
   control-agent-server api --run "$PX" --auth none --jar qa-f16-editor GET / --query folder=workspace --expect 200 \

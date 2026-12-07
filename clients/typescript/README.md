@@ -152,11 +152,11 @@ const uploadResult = await conversation.workspace.fileUpload(
   '/remote/path/file.txt'
 );
 
-// Download a file
-const downloadResult = await conversation.workspace.fileDownload(
-  '/remote/path/file.txt',
-  './downloaded-file.txt'
-);
+// Download the raw bytes: content is a Blob and file_size is its byte length
+const downloadResult = await conversation.workspace.fileDownload('/remote/path/file.txt');
+
+// Read UTF-8 text explicitly
+const text = await conversation.workspace.downloadAsText('/remote/path/file.txt');
 ```
 
 ### Server-wide Operations
@@ -391,10 +391,35 @@ Handles remote command execution and file operations.
 
 - `executeCommand(command, cwd?, timeout?)` - Execute a bash command
 - `fileUpload(sourcePath, destinationPath)` - Upload a file
-- `fileDownload(sourcePath, destinationPath)` - Download a file
+- `fileDownload(sourcePath)` - Download raw bytes in `result.content` as a `Blob`
+- `downloadAsBlob(sourcePath)` - Download raw bytes as a `Blob`
+- `downloadAsText(sourcePath)` - Download and decode UTF-8 text
 - `gitChanges(path)` - Get git changes for a path
 - `gitDiff(path)` - Get git diff for a path
 - `close()` - Clean up resources
+
+#### Download compatibility
+
+Successful `RemoteWorkspace.fileDownload()` calls return a `Blob` in `content`
+for every file, including text files. `file_size` is the number of downloaded
+bytes. This preserves binary data that earlier versions could corrupt by
+decoding it as UTF-8.
+
+If you previously treated `result.content` as a string, use `downloadAsText()`
+or decode the returned Blob explicitly. The declared result type still allows
+`string | Blob`, so narrow it before calling Blob methods:
+
+```typescript
+const result = await workspace.fileDownload('/remote/path/file.txt');
+if (result.content instanceof Blob) {
+  const text = await result.content.text();
+  console.log(text);
+}
+```
+
+`fileDownload()` takes only the remote source path and returns the content; it
+does not write a local file. To trigger a browser download, use
+`workspace.downloadAndSave(sourcePath, saveAsFileName)`.
 
 ### RemoteState
 
@@ -557,6 +582,7 @@ Integration tests require a running agent-server in Docker with a mounted worksp
      --name agent-server \
      -p 127.0.0.1:8010:8000 \
      -v /tmp/agent-workspace:/workspace \
+     -e OH_AUTH_DISABLED=true \
      ghcr.io/openhands/agent-server:1.44.0-python --host 0.0.0.0
    ```
 
