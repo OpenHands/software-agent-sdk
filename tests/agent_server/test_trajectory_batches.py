@@ -575,8 +575,12 @@ async def test_retries_after_the_run_finishes(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_unmarked_receiver_404_keeps_retrying_the_missing_stream(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize(
+    ("method", "fallback"),
+    [("GET", "404"), ("POST", "405"), ("GET", "html"), ("POST", "invalid_ack")],
+)
+async def test_idle_upload_retries_an_incompatible_receiver(
+    tmp_path, monkeypatch, caplog, method, fallback
 ):
     identifier = str(uuid4())
     journal = Journal(tmp_path / "spool", identifier)
@@ -591,10 +595,16 @@ async def test_unmarked_receiver_404_keeps_retrying_the_missing_stream(
 
     def handle(request):
         stream = request.url.path.rsplit("/", 1)[-1]
-        if stream == "witness" and len(denied) < 4:
+        if stream == "witness" and request.method == method and len(denied) < 4:
             denied.append(request)
             headers = {"Retry-After": "75"} if len(denied) == 1 else {}
-            return httpx.Response(404, headers=headers)
+            if fallback == "html":
+                return httpx.Response(
+                    200, text="<html>old receiver</html>", headers=headers
+                )
+            if fallback == "invalid_ack":
+                return httpx.Response(200, json={"acked_through": "1"}, headers=headers)
+            return httpx.Response(int(fallback), headers=headers)
         if request.method == "POST":
             accepted[stream].append(request.content)
         if not accepted[stream]:
@@ -627,6 +637,111 @@ async def test_unmarked_receiver_404_keeps_retrying_the_missing_stream(
     assert 30 <= delays[1] <= 60
     assert all(60 <= delay <= 120 for delay in delays[2:])
     assert [len(sent) for sent in accepted.values()] == [1, 1]
+    if method == "POST":
+        assert all(request.content == accepted["witness"][0] for request in denied)
+    failures = [
+        message
+        for message in caplog.messages
+        if "Cloud trajectory upload failed" in message
+    ]
+    assert len(failures) == 2
+    assert all("retry=True" in failure for failure in failures)
+    assert "old receiver" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_malformed_fragment_acknowledgment_retries_upload(tmp_path, monkeypatch):
+    journal = Journal(tmp_path / "spool", str(uuid4()))
+    journal.append("run_end", {"status": "finished"}, run_id=uuid4().hex)
+    monkeypatch.setattr(trajectory_webhook, "MAX_BATCH_BYTES", 64)
+    fragments = []
+
+    def handle(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={"acked_through": 0})
+        if request.method == "PUT":
+            fragments.append(request.content)
+            if len(fragments) == 1:
+                return httpx.Response(200, json={"key": "missing-fragment-metadata"})
+            return httpx.Response(
+                200,
+                json={
+                    "key": "fragment",
+                    "sha256": digest(request.content),
+                    "size": len(request.content),
+                },
+            )
+        return httpx.Response(200, json={"acked_through": 1})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        stream = trajectory_webhook._Stream("https://cloud.test/journal", journal)
+        now = asyncio.get_running_loop().time()
+        await stream.flush(client, now)
+        assert not stream.stopped
+        assert not stream.caught_up
+        assert stream.after == 0
+        assert 15 <= stream.retry_at - now < 31
+        await stream.flush(client, stream.retry_at)
+    assert stream.caught_up
+    assert stream.after == 1
+    assert fragments[0] == fragments[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conflict", ["lineage", "prefix", "range", "fragment"])
+async def test_upload_stops_on_conflicting_receiver_evidence(
+    tmp_path, monkeypatch, caplog, conflict
+):
+    journal = Journal(tmp_path / "spool", str(uuid4()))
+    journal.append("run_end", {"status": "finished"}, run_id=uuid4().hex)
+
+    def handle(request):
+        requests.append(request.method)
+        if conflict == "lineage":
+            return httpx.Response(
+                409, json={"detail": "Trajectory capture identity conflicts"}
+            )
+        if request.method == "GET":
+            payload = (
+                {"acked_through": 1, "prefix_sha256": "0" * 64}
+                if conflict == "prefix"
+                else {"acked_through": 0}
+            )
+            return httpx.Response(200, json=payload)
+        if request.method == "PUT":
+            return httpx.Response(
+                200,
+                json={
+                    "key": "fragment",
+                    "sha256": "0" * 64,
+                    "size": len(request.content),
+                },
+            )
+        return httpx.Response(200, json={"acked_through": 2})
+
+    requests = []
+    if conflict == "fragment":
+        monkeypatch.setattr(trajectory_webhook, "MAX_BATCH_BYTES", 64)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        loop = asyncio.get_running_loop()
+        stream = trajectory_webhook._Stream("https://cloud.test/journal", journal)
+        await stream.flush(client, loop.time())
+        assert stream.stopped
+        assert not stream.caught_up
+        assert stream.after in (None, 0)
+        await stream.flush(client, loop.time() + 120)
+    assert (
+        requests
+        == {
+            "lineage": ["GET"],
+            "prefix": ["GET"],
+            "range": ["GET", "POST"],
+            "fragment": ["GET", "PUT"],
+        }[conflict]
+    )
+    assert "retry=False" in caplog.text
+    with journal.read() as (head, _):
+        assert head == 1
 
 
 @pytest.mark.asyncio

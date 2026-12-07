@@ -96,9 +96,10 @@ prevents an incomplete capture from receiving a final watermark.
 
 The receipt publisher replays pending operations in order without delaying
 input or execution. Temporary receiver failures, including authentication
-outages, leave the records pending. An unmarked 404 retries with jittered
-backoff even while the conversation is idle. The delay grows to 60–120
-seconds per stream, or longer if requested by `Retry-After`.
+outages, leave the records pending. An unmarked 404, a 405, a malformed
+upload acknowledgment, or a fallback HTML page retries with jittered backoff
+even while the conversation is idle. The delay grows to 60–120 seconds per
+stream, or longer if requested by `Retry-After`.
 An explicit `capture-disabled` 404 settles receipts locally.
 Conflicting receiver responses leave retained conflict records and require
 investigation before authorizing an archive. Retain the persistent

@@ -4,13 +4,14 @@ import sqlite3
 from dataclasses import dataclass, field
 from random import uniform
 from threading import Lock
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 from weakref import WeakKeyDictionary
 
 import httpx
+from pydantic import BaseModel, Field, ValidationError
 
-from openhands.agent_server.persistence.trajectory_archive import ObjectRef
+from openhands.agent_server.persistence.trajectory_archive import Hash, ObjectRef
 from openhands.agent_server.persistence.trajectory_batches import (
     EMPTY_PREFIX_SHA256,
     MAX_BATCH_BYTES,
@@ -27,6 +28,7 @@ from openhands.sdk.observability.trajectory_journal import Journal, digest
 
 logger = logging.getLogger(__name__)
 _INTERVAL = 2
+_MISSING_ROUTE_STATUSES = frozenset({404, 405})
 TRAJECTORY_ERROR_HEADER = "X-OpenHands-Trajectory-Error"
 CAPTURE_DISABLED = "capture-disabled"
 IngressChannel = Literal["websocket", "agent_server_api"]
@@ -66,13 +68,36 @@ class IngressReceipt:
     forwarded: bool = False
 
 
-def _ack(response: httpx.Response) -> int:
+class _Acknowledgment(BaseModel):
+    acked_through: Annotated[int, Field(ge=0, strict=True)]
+    prefix_sha256: Hash | None = None
+
+
+class _InvalidReceiverResponse(httpx.HTTPError):
+    def __init__(self, response: httpx.Response) -> None:
+        super().__init__("Malformed Cloud trajectory response")
+        self.response = response
+
+
+def _parse_response[Model: BaseModel](
+    response: httpx.Response, model: type[Model]
+) -> Model:
     response.raise_for_status()
-    data = response.json()
-    value = data.get("acked_through") if isinstance(data, dict) else None
-    if type(value) is not int or value < 0:
-        raise ValueError("Invalid Cloud trajectory acknowledgment")
-    return value
+    try:
+        return model.model_validate_json(response.content)
+    except ValidationError:
+        raise _InvalidReceiverResponse(response) from None
+
+
+def require_receipt_acknowledgment(response: httpx.Response) -> None:
+    response.raise_for_status()
+    media_type = response.headers.get("content-type", "").split(";", 1)[0]
+    prefix = response.content[:256].removeprefix(b"\xef\xbb\xbf").lstrip().lower()
+    if prefix and (
+        media_type.strip().lower() in {"text/html", "application/xhtml+xml"}
+        or prefix.startswith((b"<!doctype html", b"<html"))
+    ):
+        raise _InvalidReceiverResponse(response)
 
 
 @dataclass(frozen=True)
@@ -110,11 +135,12 @@ async def _local_prefix(journal: Journal, through: int) -> _Prefix:
 
 async def _watermark(client: httpx.AsyncClient, url: str, journal: Journal) -> _Prefix:
     response = await client.get(url, params={"prefix": "true"})
-    after = _ack(response)
+    acknowledgment = _parse_response(response, _Acknowledgment)
+    after = acknowledgment.acked_through
     if not after:
         return _EMPTY_PREFIX
     expected = await _local_prefix(journal, after)
-    received = response.json().get("prefix_sha256")
+    received = acknowledgment.prefix_sha256
     if received is None:
         return _EMPTY_PREFIX
     if received != expected.sha256:
@@ -145,8 +171,7 @@ async def _post_batch(
         part = data[offset : offset + MAX_BATCH_BYTES]
         checksum = digest(part)
         response = await client.put(f"{url}/fragments/{checksum}", content=part)
-        response.raise_for_status()
-        ref = ObjectRef.model_validate_json(response.content)
+        ref = _parse_response(response, ObjectRef)
         if ref.sha256 != checksum or ref.size != len(part):
             raise ValueError("Cloud returned a different trajectory fragment")
         fragments.append(ref)
@@ -161,8 +186,12 @@ async def _post_batch(
 def _retryable(error: Exception) -> bool:
     if isinstance(error, httpx.HTTPStatusError):
         status = error.response.status_code
-        return status in (404, 408, 429) or status >= 500
-    return isinstance(error, (httpx.RequestError, sqlite3.OperationalError))
+        return (
+            status in _MISSING_ROUTE_STATUSES or status in (408, 429) or status >= 500
+        )
+    return isinstance(
+        error, (_InvalidReceiverResponse, httpx.RequestError, sqlite3.OperationalError)
+    )
 
 
 def _auth_failure(error: Exception) -> bool:
@@ -178,8 +207,11 @@ def _retry_delay(error: Exception, failures: int) -> float:
         return uniform(cap / 2, cap)
     cap = min(60, 2 ** min(failures, 6))
     minimum = 0
-    if isinstance(error, httpx.HTTPStatusError):
-        if error.response.status_code == 404:
+    if isinstance(error, (httpx.HTTPStatusError, _InvalidReceiverResponse)):
+        if (
+            isinstance(error, _InvalidReceiverResponse)
+            or error.response.status_code in _MISSING_ROUTE_STATUSES
+        ):
             cap = 15 * 2 ** min(failures, 3)
         header = error.response.headers.get("Retry-After", "")
         if len(header) <= 6 and header.isascii() and header.isdecimal():
@@ -225,7 +257,7 @@ class _Stream:
             response = await _post_batch(
                 client, self.url, prefix.through + 1, data, prefix.sha256
             )
-            if _ack(response) != through:
+            if _parse_response(response, _Acknowledgment).acked_through != through:
                 raise ValueError("Cloud acknowledged a different trajectory range")
             checksum = await asyncio.to_thread(batch_prefix, prefix.sha256, data)
             prefix = _Prefix(through, checksum)

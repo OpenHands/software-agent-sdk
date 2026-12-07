@@ -390,6 +390,77 @@ def test_cloud_404_receipt_outcomes(pilot, monkeypatch, disabled):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fallback", ["405", "html", "unlabeled_html"])
+async def test_legacy_admission_response_keeps_later_receipts_pending(
+    tmp_path, monkeypatch, caplog, fallback
+):
+    outbox = trajectory_ingress.IngressOutbox(tmp_path, nullcontext)
+    capture = uuid4().hex
+    run = uuid4().hex
+    receipt = trajectory_webhook.IngressReceipt(
+        uuid4().hex, "agent_server_api", "input", False, "checksum"
+    )
+    outbox.admit(capture, run, "interactive")
+    outbox.record(capture, receipt, "requested")
+    outbox.record(capture, receipt, "accepted", event_id=str(UUID(receipt.reference)))
+    pending = {
+        path: path.read_bytes() for path in tmp_path.glob(".trajectory-ingress-*.json")
+    }
+    requests = []
+
+    def handle(request):
+        phase = json.loads(request.content).get("phase", "admitted")
+        requests.append(phase)
+        if len(requests) <= 4:
+            assert phase == "admitted"
+            assert all(path.read_bytes() == data for path, data in pending.items())
+            headers = {"Retry-After": "75"} if len(requests) == 1 else {}
+            if fallback == "405":
+                return httpx.Response(405, headers=headers)
+            if fallback == "html":
+                headers["Content-Type"] = "Text/HTML; charset=utf-8"
+                body = b"<title>old receiver</title>"
+            else:
+                body = b"\xef\xbb\xbf <!doctype html><html>old receiver</html>"
+            return httpx.Response(200, content=body, headers=headers)
+        if phase == "admitted":
+            return httpx.Response(204, headers={"Content-Type": "text/html"})
+        if phase == "requested":
+            return httpx.Response(200, text="OK")
+        return httpx.Response(200, json={"ok": True})
+
+    delays = []
+    retry_delay = trajectory_ingress._retry_delay
+
+    def expedite(error, attempts):
+        delays.append(retry_delay(error, attempts))
+        return 0
+
+    monkeypatch.setattr(
+        trajectory_ingress.httpx,
+        "AsyncClient",
+        partial(httpx.AsyncClient, transport=httpx.MockTransport(handle)),
+    )
+    monkeypatch.setattr(trajectory_ingress, "_retry_delay", expedite)
+    await asyncio.wait_for(
+        outbox.publish(
+            str(uuid4()), ("https://cloud.example/webhooks", {}), asyncio.Event()
+        ),
+        2,
+    )
+    assert requests == ["admitted"] * 5 + ["requested", "accepted"]
+    assert delays[0] == 75
+    assert 30 <= delays[1] <= 60
+    assert all(60 <= delay <= 120 for delay in delays[2:])
+    assert all(json.loads(path.read_bytes())["delivery"] == "sent" for path in pending)
+    assert (
+        sum("Cloud trajectory receipts pending" in item for item in caplog.messages)
+        == 2
+    )
+    assert "old receiver" not in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_compacted_acknowledgments_preserve_replay_and_pending_entries(
     tmp_path, monkeypatch
 ):

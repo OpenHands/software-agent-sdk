@@ -18,6 +18,7 @@ from openhands.agent_server.persistence.trajectory_webhook import (
     _retry_delay,
     capture_disabled,
     disable_cloud_capture,
+    require_receipt_acknowledgment,
 )
 from openhands.sdk.errors import Conflict, Unavailable
 from openhands.sdk.observability.trajectory_capture import (
@@ -444,7 +445,7 @@ class IngressOutbox:
                             f"{url}/ingress/{receipt.reference}", json=receipt.body
                         )
                     try:
-                        response.raise_for_status()
+                        require_receipt_acknowledgment(response)
                     except httpx.HTTPStatusError as error:
                         if capture_disabled(response):
                             disable_cloud_capture(conversation_id, cloud_disabled)
