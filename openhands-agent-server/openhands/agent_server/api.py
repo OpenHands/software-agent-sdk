@@ -638,7 +638,7 @@ def _add_api_routes(app: FastAPI) -> None:
     app.include_router(server_details_router)
 
     # The /api/init endpoint bypasses both the session-key auth and the
-    # dormant gate. It has its own X-Init-API-Key auth. When
+    # dormant gate. It has its own auth (init-scoped JWT or X-Init-API-Key). When
     # ``deferred_init`` is False the endpoints are still mounted but return
     # 404 because no InitService is registered on app.state — see
     # ``get_init_service``.

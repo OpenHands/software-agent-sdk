@@ -10,7 +10,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi.testclient import TestClient
 from joserfc import jwk, jwt
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 
 from openhands.agent_server.api import create_app
 from openhands.agent_server.auth import CredentialKind, auth_enabled, authenticate
@@ -354,3 +354,86 @@ def test_bearer_jwt_is_not_accepted_by_the_workspace_cookie_routes(client, es384
     )
 
     assert response.status_code == 401
+
+
+@pytest.fixture
+def dormant_app(tmp_path, monkeypatch):
+    monkeypatch.setenv("OH_PERSISTENCE_DIR", str(tmp_path / "persistence"))
+
+    def build(*issuers: Issuer, **overrides) -> TestClient:
+        config = Config(
+            deferred_init=True,
+            auth_public_keys=[
+                issuer.public_key_config(scopes=["api", "init"]) for issuer in issuers
+            ],
+            conversations_path=tmp_path / "conversations",
+            bash_events_dir=tmp_path / "bash",
+            enable_vscode=False,
+            preload_tools=False,
+            **overrides,
+        )
+        return TestClient(create_app(config), raise_server_exceptions=False)
+
+    return build
+
+
+def test_dormant_server_is_initialized_by_init_scoped_jwt(dormant_app, es384):
+    with dormant_app(es384) as client:
+        response = client.post(
+            "/api/init", json={}, headers=bearer(es384.token(scope="init"))
+        )
+
+        assert response.status_code == 200
+        assert client.get("/api/init").json()["state"] == "ready"
+
+
+def test_dormant_server_accepts_api_jwt_only_after_init(dormant_app, es384):
+    with dormant_app(es384) as client:
+        api_token = bearer(es384.token(scope="api"))
+
+        assert (
+            client.get("/api/conversations/search", headers=api_token).status_code
+            == 503
+        )
+        client.post("/api/init", json={}, headers=bearer(es384.token(scope="init")))
+
+        assert (
+            client.get("/api/conversations/search", headers=api_token).status_code
+            == 200
+        )
+
+
+def test_init_rejects_api_scoped_jwt(dormant_app, es384):
+    with dormant_app(es384) as client:
+        response = client.post(
+            "/api/init", json={}, headers=bearer(es384.token(scope="api"))
+        )
+
+        assert response.status_code == 401
+        assert client.get("/api/init").json()["state"] == "dormant"
+
+
+def test_init_rejects_jwt_from_an_unknown_key(dormant_app, es384):
+    impostor = Issuer(jwk.ECKey.generate_key("P-384"), "ES384", es384.kid)
+    with dormant_app(es384) as client:
+        response = client.post(
+            "/api/init", json={}, headers=bearer(impostor.token(scope="init"))
+        )
+
+        assert response.status_code == 401
+
+
+def test_init_is_not_open_when_only_public_keys_are_configured(dormant_app, es384):
+    with dormant_app(es384) as client:
+        assert client.post("/api/init", json={}).status_code == 401
+        assert client.get("/api/init").json()["state"] == "dormant"
+
+
+def test_init_still_accepts_secret_key_next_to_public_keys(dormant_app, es384):
+    with dormant_app(es384, secret_key=SecretStr("bootstrap")) as client:
+        assert client.post("/api/init", json={}).status_code == 401
+        response = client.post(
+            "/api/init", json={}, headers={"X-Init-API-Key": "bootstrap"}
+        )
+
+        assert response.status_code == 200
