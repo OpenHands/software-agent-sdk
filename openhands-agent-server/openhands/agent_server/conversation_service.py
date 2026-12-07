@@ -2146,7 +2146,7 @@ class ConversationService:
         budget_updated = "max_budget_per_run" in request.model_fields_set
         # Persist first: a refused write (e.g. lost lease ownership) must leave
         # the in-memory metadata and state untouched.
-        await event_service.save_meta(event_service.stored.model_copy(update=update))
+        await event_service.save_meta(lambda current: current.model_copy(update=update))
         if request.tags is not None:
             # Keep the persisted ConversationState update under the state lock so
             # autosave and state-change callbacks observe a consistent mutation.
@@ -3038,11 +3038,15 @@ class AutoTitleSubscriber(Subscriber):
                     self.service.stored.prompt,
                 )
                 if title and self.service.stored.title is None:
-                    await self.service.save_meta(
-                        self.service.stored.model_copy(
+
+                    def set_title(current: StoredConversation) -> StoredConversation:
+                        if current.title is not None:
+                            return current
+                        return current.model_copy(
                             update={"title": title, "updated_at": utc_now()}
                         )
-                    )
+
+                    await self.service.save_meta(set_title)
             except Exception:
                 logger.warning(
                     f"Auto-title generation failed for "

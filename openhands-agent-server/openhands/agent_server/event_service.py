@@ -36,6 +36,7 @@ from openhands.agent_server.models import (
     EventSortOrder,
     StoredConversation,
 )
+from openhands.agent_server.persistence.async_store import run_store
 from openhands.agent_server.pub_sub import PubSub, Subscriber
 from openhands.agent_server.server_details_router import update_last_execution_time
 from openhands.sdk import LLM, AgentBase, Event, Message, TextContent, get_logger
@@ -269,6 +270,25 @@ def _without_agent_context_secret(
     )
 
 
+type _MetadataUpdate = (
+    StoredConversation | Callable[[StoredConversation], StoredConversation]
+)
+
+
+async def _await_owned_task[R](task: asyncio.Task[R]) -> R:
+    """Keep submitted persistence work owned through caller cancellation."""
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+    result = task.result()
+    if cancelled:
+        raise asyncio.CancelledError
+    return result
+
+
 @dataclass
 class EventService:
     """
@@ -317,6 +337,7 @@ class EventService:
     _explicit_interrupt_generation: int = field(default=0, init=False)
     _closing: bool = field(default=False, init=False)
     _run_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
+    _meta_write_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
     _gateway_run_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
     _active_gateway_runs: int = field(default=0, init=False)
     _callback_wrapper: AsyncCallbackWrapper | None = field(default=None, init=False)
@@ -371,13 +392,30 @@ class EventService:
             context=cipher_context(self.cipher),
         )
 
-    async def save_meta(self, stored: StoredConversation | None = None) -> None:
+    async def save_meta(self, stored: _MetadataUpdate | None = None) -> None:
         """Persist ``stored`` (default: the current metadata) to ``meta.json``.
 
         A new ``stored`` becomes ``self.stored`` only after the write succeeds,
         so a refused write (e.g. lost lease ownership) leaves no visible change.
+        An updater receives the latest metadata inside the write boundary;
+        returning that same object leaves metadata unchanged.
         """
-        new_stored = self.stored if stored is None else stored
+        await self._run_meta_write(partial(self._save_meta_sync, stored))
+
+    async def _run_meta_write(self, fn: Callable[[], None]) -> None:
+        async with self._meta_write_lock:
+            if self._closing:
+                raise ServiceInactive()
+            await _await_owned_task(asyncio.create_task(run_store(fn)))
+
+    def _save_meta_sync(self, stored: _MetadataUpdate | None) -> None:
+        current = self.stored
+        if callable(stored):
+            new_stored = stored(current)
+            if new_stored is current:
+                return
+        else:
+            new_stored = current if stored is None else stored
         with self._write_guard():
             meta_file = self.conversation_dir / "meta.json"
             atomic_write_text(
@@ -399,7 +437,7 @@ class EventService:
         self,
         credential_bindings: Mapping[str, VersionedCredentialBinding] | None = None,
     ) -> None:
-        bindings = (
+        bindings = dict(
             self.credential_bindings
             if credential_bindings is None
             else credential_bindings
@@ -407,6 +445,21 @@ class EventService:
         if not bindings:
             return
 
+        legacy_auth_file = self.conversation_dir / "acp" / "codex" / "auth.json"
+        codex_binding = bindings.get(CODEX_AUTH_SECRET_NAME)
+        if codex_binding is not None and await run_store(legacy_auth_file.exists):
+            resolved = await codex_binding.load()
+            if not is_valid_codex_auth(resolved.value):
+                raise CredentialNeedsReauthentication(
+                    "ChatGPT authentication is invalid. Please sign in again."
+                )
+        await self._run_meta_write(
+            partial(self._scrub_persisted_credentials_sync, bindings)
+        )
+
+    def _scrub_persisted_credentials_sync(
+        self, bindings: Mapping[str, VersionedCredentialBinding]
+    ) -> None:
         required_bindings = {
             name
             for name, binding in bindings.items()
@@ -428,12 +481,6 @@ class EventService:
         meta_file = self.conversation_dir / "meta.json"
         legacy_auth_file = self.conversation_dir / "acp" / "codex" / "auth.json"
         codex_binding = bindings.get(CODEX_AUTH_SECRET_NAME)
-        if codex_binding is not None and legacy_auth_file.exists():
-            resolved = await codex_binding.load()
-            if not is_valid_codex_auth(resolved.value):
-                raise CredentialNeedsReauthentication(
-                    "ChatGPT authentication is invalid. Please sign in again."
-                )
         for secret_name in bindings:
             self.stored = self._without_stored_secret(secret_name)
 
@@ -551,8 +598,8 @@ class EventService:
 
         await self.run_state_op(contextvars.copy_context().run, _update)
         await self.save_meta(
-            self.stored.model_copy(
-                update={"secrets": {**self.stored.secrets, **secrets}}
+            lambda current: current.model_copy(
+                update={"secrets": {**current.secrets, **secrets}}
             )
         )
 
@@ -588,7 +635,9 @@ class EventService:
         try:
             while True:
                 await asyncio.sleep(LEASE_RENEW_INTERVAL_SECONDS)
-                self.renew_lease()
+                await _await_owned_task(
+                    asyncio.create_task(run_store(self.renew_lease))
+                )
         except asyncio.CancelledError:
             raise
 
@@ -2461,9 +2510,10 @@ class EventService:
             secrets = dict(secrets)
             secrets.pop(CODEX_AUTH_SECRET_NAME, None)
 
-        stored = self.stored
-        profile = stored.launched_agent_profile
-        if profile is not None and profile.secret_refs is not None and secrets:
+        def add_secret_refs(stored: StoredConversation) -> StoredConversation:
+            profile = stored.launched_agent_profile
+            if profile is None or profile.secret_refs is None or not secrets:
+                return stored
             next_secret_refs = list(profile.secret_refs)
             known_secret_refs = set(next_secret_refs)
             for name in secrets:
@@ -2471,17 +2521,20 @@ class EventService:
                     next_secret_refs.append(name)
                     known_secret_refs.add(name)
             if next_secret_refs != profile.secret_refs:
-                stored = stored.model_copy(
+                return stored.model_copy(
                     update={
                         "launched_agent_profile": profile.model_copy(
                             update={"secret_refs": next_secret_refs}
                         )
                     }
                 )
+            return stored
 
+        current = self.stored
+        needs_update = add_secret_refs(current) is not current
         await self.run_state_op(self._conversation.update_secrets, secrets)
-        if stored is not self.stored:
-            await self.save_meta(stored)
+        if needs_update:
+            await self.save_meta(add_secret_refs)
 
     async def set_confirmation_policy(self, policy: ConfirmationPolicyBase):
         """Set the confirmation policy for the conversation."""
@@ -2554,6 +2607,15 @@ class EventService:
         """Close the client sockets subscribed to this conversation."""
         await self._pub_sub.close_connections(code, reason)
 
+    async def _close_metadata_writes(self) -> None:
+        async with self._meta_write_lock:
+            try:
+                if self._lease is not None and self._lease_generation is not None:
+                    await run_store(self._lease.release, self._lease_generation)
+            finally:
+                self._lease_generation = None
+                self._lease = None
+
     async def close(self):
         if self.bash_event_service is not None:
             await self.bash_event_service.close()
@@ -2619,10 +2681,7 @@ class EventService:
             self._state_executor = None
         self.credential_bindings = {}
 
-        if self._lease is not None and self._lease_generation is not None:
-            self._lease.release(self._lease_generation)
-        self._lease_generation = None
-        self._lease = None
+        await _await_owned_task(asyncio.create_task(self._close_metadata_writes()))
 
     async def generate_title(
         self, llm: "LLM | None" = None, max_length: int = 50
