@@ -1035,17 +1035,18 @@ def test_slow_and_queued_auto_titles_are_saved(tmp_path, monkeypatch):
     )
     calls = Queue()
     release_slow_titles = threading.Event()
-    retry_started = threading.Event()
+    retry_attempts: list[float] = []
 
     class TitleProvider(BaseHTTPRequestHandler):
         def do_POST(self):
             payload = self.rfile.read(int(self.headers["Content-Length"])).decode()
             slow = "Slow title" in payload
             calls.put(slow)
-            if "Retry title" in payload and not retry_started.is_set():
-                retry_started.set()
-                self.send_error(500)
-                return
+            if "Retry title" in payload:
+                retry_attempts.append(time.monotonic())
+                if len(retry_attempts) <= 2:
+                    self.send_error(500)
+                    return
             if slow:
                 assert release_slow_titles.wait(45)
             title = (
@@ -1084,9 +1085,9 @@ def test_slow_and_queued_auto_titles_are_saved(tmp_path, monkeypatch):
                 model="gpt-4o-mini",
                 api_key=SecretStr("test"),
                 base_url=f"http://127.0.0.1:{provider.server_port}/v1",
-                num_retries=2,
-                retry_min_wait=0,
-                retry_max_wait=0,
+                num_retries=3,
+                retry_min_wait=1,
+                retry_max_wait=1,
             )
             agent = Agent(llm=llm, tools=[])
             with (
@@ -1138,8 +1139,15 @@ def test_slow_and_queued_auto_titles_are_saved(tmp_path, monkeypatch):
                 release_after = time.monotonic() + 12.5
                 send_title(ninth, "Retry title")
                 check_title(ninth, time.monotonic() + 8)
-                assert calls.get(timeout=1) is False
-                assert calls.get(timeout=1) is False
+                for _ in range(llm.num_retries):
+                    assert calls.get(timeout=1) is False
+                assert len(retry_attempts) == 3
+                assert all(
+                    after - before >= 1
+                    for before, after in zip(
+                        retry_attempts, retry_attempts[1:], strict=False
+                    )
+                )
 
                 start_slow_titles(range(8, 10))
                 for index, path in enumerate(queued):

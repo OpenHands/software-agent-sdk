@@ -3404,7 +3404,7 @@ async def test_close_drains_running_title_without_saving(event_service):
     with TitleExecutor(max_workers=1) as executor:
         event_service._title_executor = executor
         event_service.schedule_auto_title(
-            lambda: event_service._run_title(generate_title, result_wait_seconds=5)
+            lambda: event_service._run_title(generate_title)
         )
         try:
             await asyncio.wait_for(title_started.wait(), timeout=2)

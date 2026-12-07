@@ -38,10 +38,7 @@ from openhands.agent_server.models import (
 )
 from openhands.agent_server.pub_sub import PubSub, Subscriber
 from openhands.agent_server.server_details_router import update_last_execution_time
-from openhands.agent_server.title_executor import (
-    TitleExecutor,
-    prepare_title_llm,
-)
+from openhands.agent_server.title_executor import TitleExecutor
 from openhands.agent_server.utils import utc_now
 from openhands.sdk import LLM, AgentBase, Event, Message, TextContent, get_logger
 from openhands.sdk.agent import ACPAgent
@@ -2664,12 +2661,8 @@ class EventService:
                 conversation.llm_registry.add(llm)
                 resolved_llm = llm
 
-        title_llm, result_wait_seconds = prepare_title_llm(
-            resolved_llm or conversation.agent.llm
-        )
         title = await self._run_title(
-            partial(conversation.generate_title, title_llm, max_length),
-            result_wait_seconds=result_wait_seconds,
+            partial(conversation.generate_title, resolved_llm, max_length),
         )
         if title is not None:
             return title
@@ -2716,7 +2709,6 @@ class EventService:
         self,
         generate: Callable[[], R],
         *,
-        result_wait_seconds: float,
         allow_queue: bool = False,
     ) -> R | None:
         if self._closing:
@@ -2742,8 +2734,7 @@ class EventService:
 
         future.add_done_callback(forget)
         try:
-            done, _ = await asyncio.wait((future,), timeout=result_wait_seconds)
-            return future.result() if done else None
+            return await asyncio.shield(future)
         except asyncio.CancelledError:
             worker.cancel()
             raise
