@@ -529,20 +529,29 @@ async def test_parallel_error_and_success_keep_their_native_actions(
 
 
 @pytest.mark.parametrize(
-    ("capture", "compatible"),
-    [(False, False), (True, False), (True, True)],
-    ids=["ordinary", "shadow-only", "compatible"],
+    ("capture", "rollout", "compatible", "compatible_fork"),
+    [
+        (False, None, False, False),
+        (True, "{fork_id}", False, True),
+        (True, "{conversation_id}", True, False),
+        (True, " * ", True, True),
+        (False, "*,{fork_id}", False, True),
+    ],
+    ids=["ordinary", "shadow-only", "compatible", "all", "mixed-wildcard"],
 )
 async def test_native_tool_outcome_projection_from_live_interrupt(
-    tmp_path, monkeypatch, capture, compatible
+    tmp_path, monkeypatch, capture, rollout, compatible, compatible_fork
 ):
     register_tool(ReceiptTool.name, ReceiptTool)
     conversation_id, fork_id = uuid4(), uuid4()
     fields = {"action_id", "cancelled"}
-    monkeypatch.setenv(
-        "OPENHANDS_NATIVE_TOOL_OUTCOME_COMPATIBLE_IDS",
-        str(conversation_id if compatible else fork_id),
-    )
+    gate = "OPENHANDS_NATIVE_TOOL_OUTCOME_COMPATIBLE_IDS"
+    if rollout is None:
+        monkeypatch.delenv(gate, raising=False)
+    else:
+        monkeypatch.setenv(
+            gate, rollout.format(conversation_id=conversation_id, fork_id=fork_id)
+        )
     shadow = tmp_path / "shadow"
     witness = tmp_path / "witness"
     if capture:
@@ -611,7 +620,9 @@ async def test_native_tool_outcome_projection_from_live_interrupt(
         original = saved_event(conversation_id, error.id)
         with closing(conversation.fork(conversation_id=fork_id)) as fork:
             persisted_fork = json.loads(saved_event(fork_id, error.id))
-            assert fields.isdisjoint(persisted_fork)
+            assert fields.intersection(persisted_fork) == (
+                fields if compatible and compatible_fork else set()
+            )
             assert not fork.state.get_unmatched_actions(fork.state.active_branch())
         assert saved_event(conversation_id, error.id) == original
 
@@ -638,6 +649,7 @@ async def test_native_tool_outcome_projection_from_live_interrupt(
                 ]
             assert observed == digest(encode(payload))
 
+    monkeypatch.delenv(gate, raising=False)
     with closing(
         LocalConversation(
             agent=None,

@@ -205,12 +205,15 @@ to Agent Server and strict Python clients before enabling typed writes.
 Retain an immutable compatible rollback image and test it on a mixed volume.
 Then set `OPENHANDS_NATIVE_TOOL_OUTCOME_COMPATIBLE_IDS` to a comma-separated
 list of canonical conversation UUIDs for volumes restricted to compatible
-readers. LocalConversation reads the list at open. Capture enrollment alone
-leaves the previous format in use. Child and fork destinations use their
-own UUID. A fork to an unlisted UUID copies typed errors in the previous shape.
+readers. Set the value to `*` by itself only when every conversation opened
+by the server has compatible readers, including after rollback. In a UUID
+list, a `*` entry has no effect. LocalConversation reads the setting at open.
+Capture enrollment alone leaves the previous format in use. Child and fork
+destinations use their own UUID. A fork to an unlisted UUID copies typed errors
+in the previous shape.
 
 An existing volume retains every field it already contains. Removing an ID
-from the list affects future writes when the conversation reopens. Keep
+or clearing the wildcard affects future writes when the conversation reopens. Keep
 compatible readers and rollback images for volumes previously written in the
 typed format. SDK 1.66.0 can treat such events as unreadable and execute the
 action again on resume.
