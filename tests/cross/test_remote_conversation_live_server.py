@@ -1193,6 +1193,58 @@ def test_slow_and_queued_auto_titles_are_saved(tmp_path, monkeypatch):
             thread.join()
 
 
+def test_llm_switch_wait_does_not_block_ready_endpoint(server_env, monkeypatch):
+    base_url = server_env["host"]
+    with httpx.Client(base_url=base_url, timeout=5) as client:
+        agent = Agent(llm=LLM(model="gpt-4o-mini", api_key=SecretStr("test")), tools=[])
+        response = client.post(
+            "/api/conversations",
+            json={
+                "agent": agent.model_dump(
+                    mode="json", context={"expose_secrets": True}
+                ),
+                "workspace": {"working_dir": str(server_env["workspace_path"])},
+            },
+        ).raise_for_status()
+        conversation_id = UUID(response.json()["id"])
+        service = server_env["conversation_service"]._event_services[conversation_id]
+        conversation = service.get_conversation()
+        locked, release, switching = (
+            threading.Event(),
+            threading.Event(),
+            threading.Event(),
+        )
+        switch_llm = conversation.switch_llm
+
+        def hold_state():
+            with conversation._state:
+                locked.set()
+                assert release.wait(5)
+
+        def traced_switch(llm):
+            switching.set()
+            switch_llm(llm)
+
+        monkeypatch.setattr(conversation, "switch_llm", traced_switch)
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            holder = workers.submit(hold_state)
+            try:
+                assert locked.wait(2)
+                pending = workers.submit(
+                    client.post,
+                    f"/api/conversations/{conversation_id}/switch_llm",
+                    json={"llm": {"model": "gpt-4o", "api_key": "test"}},
+                )
+                assert switching.wait(2)
+                assert client.get("/ready", timeout=1).status_code == 200
+                assert not pending.done()
+            finally:
+                release.set()
+            holder.result(2)
+            assert pending.result(2).status_code == 200
+            assert conversation.agent.llm.model == "gpt-4o"
+
+
 def test_websocket_attach_wait_does_not_block_ready_endpoint(server_env):
     """A blocked websocket snapshot must not stall the live server event loop.
 

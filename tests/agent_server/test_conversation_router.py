@@ -110,6 +110,7 @@ def mock_conversation_service():
 def mock_event_service():
     """Create a mock EventService for testing."""
     service = AsyncMock(spec=EventService)
+    service.run_model_update.side_effect = lambda operation, *args: operation(*args)
     return service
 
 
