@@ -113,6 +113,12 @@ If the archive head disappears after publication, the uploader stops. Use the
 platform's retained acknowledgment to restore the latest verified head before
 resuming uploads.
 
+The private report has `shadow_diagnostics` for scoped findings. Each entry
+contains a stable `code`, a `scope`, scoped `ids`, and the original `detail`.
+`shadow_diagnostic_counts` groups them by code within that comparison. For a
+cohort count, select one comparison per seal and evidence basis before summing.
+The report can be produced after the original conversation span has ended.
+
 Archive each comparison with the admission inventory. Measure the admitted
 run denominator, explained and unexplained gaps by boundary, sequence
 coverage, readable reasoning, bytes, object writes, append latency and
@@ -159,14 +165,14 @@ original execution started before the interruption and the same paused run
 committed a native cancellation for that action. The transcript retains the
 cancellation and the journal retains the worker's result separately.
 
-For completed Responses attempts delivered as SDK streams, the comparison lists
-attempt IDs without trusted input and output token counts in
-`shadow.responses_stream_tokens_unavailable`. LiteLLM can synthesize counts
-before yielding the terminal event, so counts in private stream fragments
-cannot establish provider-reported usage. In `attempt_usage`, `tokens: null`
-means unavailable, while a recorded counter of zero is numeric evidence. This
-status is informational. Delivery eligibility covers the configured trajectory
-evidence. The journal stores a zero from an HTTP error under
+For a live Responses HTTP stream the journal reads explicit token counters from
+its matching raw `response.completed` event. A recorded zero is valid. Missing
+or synthesized counts, a buffered response surfaced as a stream, and an
+unmatched terminal response cannot establish provider usage. The comparison
+lists affected attempt IDs in `shadow.responses_stream_tokens_unavailable`.
+`usage_status: usage_missing` identifies an attempt without both primary
+counters. This limitation alone leaves eligibility unchanged.
+The journal stores a zero from an HTTP error under
 `cost_source: http_error_header` because a proxy can supply that value by default.
 If an accepted stream later fails, `cost_origin: stream_response` identifies a
 charge reported on that stream. Requalification withholds the cost total if an
@@ -196,8 +202,8 @@ may still lack an unambiguous owner on cold resume.
 
 Previously sealed captures may contain a `native_tool_outcome:LegacyEventFormat`
 marker and a native digest of the projected event. Comparison can reconcile
-this encoding if the witness receipts match the marker and complete event,
-and the native digest matches the exact previous shape. The resulting schema 6
+this encoding when the marker and the run-bound, inline tool outcome have
+matching witness receipts and the native digest matches the previous shape. The resulting schema 6
 authorization binds the reconciled IDs alongside the full decoded archive digest.
 
 Release and deploy the [reader-only change](https://github.com/OpenHands/software-agent-sdk/pull/7296)
