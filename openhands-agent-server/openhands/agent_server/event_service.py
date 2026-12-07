@@ -1589,31 +1589,39 @@ class EventService:
             )
             # Crash recovery scans the full log, not the active branch: the
             # process may have died between writing an event file and persisting
-            # the advanced HEAD, so the leaf can lag the on-disk events. (Remote
-            # branching is unsupported — #3749 — so there are no abandoned
-            # branches to exclude here anyway.)
+            # the advanced HEAD, so the leaf can lag the on-disk events. The last
+            # unmatched action belongs to the batch that was running (the calls
+            # of one LLM response); a batch's results are emitted only once all
+            # of its calls finish, so every unmatched call in it was interrupted.
+            # Unmatched actions of other batches were left by an earlier crash
+            # and stay where they are.
             unmatched_actions = ConversationState.get_unmatched_actions(state.events)
             if unmatched_actions:
-                first_action = unmatched_actions[0]
-                # Skip if any observation-like event already exists for this
-                # tool_call_id, to avoid duplicate observations when an
-                # observation matches by tool_call_id but not action_id.
-                already_observed = any(
-                    isinstance(e, ObservationBaseEvent)
-                    and e.tool_call_id == first_action.tool_call_id
-                    for e in state.events
-                )
-                if not already_observed:
-                    # The persisted HEAD can lag this action when the process
-                    # dies after writing the event file but before autosaving
-                    # leaf_event_id. Parent the recovery result to the action
-                    # explicitly; otherwise normal tree stamping attaches it to
-                    # the stale HEAD, making the action and result siblings and
-                    # leaving an orphan tool result on the active branch.
+                last_action = unmatched_actions[-1]
+                parent_id = last_action.id
+                for action in unmatched_actions:
+                    if action.llm_response_id != last_action.llm_response_id:
+                        continue
+                    # Skip if any observation-like event already exists for this
+                    # tool_call_id, to avoid duplicate observations when an
+                    # observation matches by tool_call_id but not action_id.
+                    already_observed = any(
+                        isinstance(e, ObservationBaseEvent)
+                        and e.tool_call_id == action.tool_call_id
+                        for e in state.events
+                    )
+                    if already_observed:
+                        continue
+                    # The persisted HEAD can lag the batch when the process dies
+                    # after writing an event file but before autosaving
+                    # leaf_event_id. Parent the first recovery result to the last
+                    # action explicitly and chain the rest after it; otherwise
+                    # normal tree stamping attaches them to the stale HEAD,
+                    # leaving orphan tool results on the active branch.
                     error_event = AgentErrorEvent(
-                        parent_id=first_action.id,
-                        tool_name=first_action.tool_name,
-                        tool_call_id=first_action.tool_call_id,
+                        parent_id=parent_id,
+                        tool_name=action.tool_name,
+                        tool_call_id=action.tool_call_id,
                         error=(
                             "A restart occurred while this tool was in progress. "
                             "This may indicate a fatal memory error or system crash. "
@@ -1625,6 +1633,7 @@ class EventService:
                         recovery_reason="server_restart",
                     )
                     self._conversation._on_event(error_event)
+                    parent_id = error_event.id
 
         # Likewise, no goal loop survives a reload: a last goal status that is
         # still active was left by a shutdown or crash mid-loop (close() skips

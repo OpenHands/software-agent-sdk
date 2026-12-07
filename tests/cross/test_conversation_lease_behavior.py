@@ -14,7 +14,10 @@ from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.models import StartConversationRequest
 from openhands.sdk import LLM, Agent
 from openhands.sdk.context.view import View, get_observation_dispositions
-from openhands.sdk.conversation.state import ConversationExecutionStatus
+from openhands.sdk.conversation.state import (
+    ConversationExecutionStatus,
+    ConversationState,
+)
 from openhands.sdk.event import (
     ActionEvent,
     AgentErrorEvent,
@@ -39,7 +42,9 @@ def _request(workspace_dir: Path) -> StartConversationRequest:
     )
 
 
-def _create_running_terminal_action(tool_call_id: str = "call_1") -> ActionEvent:
+def _create_running_terminal_action(
+    tool_call_id: str = "call_1", llm_response_id: str = "response_1"
+) -> ActionEvent:
     tool_call = MessageToolCall.from_chat_tool_call(
         ChatCompletionMessageToolCall(
             id=tool_call_id,
@@ -56,7 +61,7 @@ def _create_running_terminal_action(tool_call_id: str = "call_1") -> ActionEvent
         tool_name="terminal",
         tool_call_id=tool_call_id,
         tool_call=tool_call,
-        llm_response_id="response_1",
+        llm_response_id=llm_response_id,
         security_risk=SecurityRisk.LOW,
         summary="run sleep",
     )
@@ -268,3 +273,110 @@ async def test_crash_recovery_error_is_on_active_branch_for_next_turn(tmp_path):
             # Must not raise: the next turn/condenser needs a valid tool-call
             # boundary in the active branch.
             recovered_state.view.manipulation_indices
+
+
+def _user_message(text: str) -> MessageEvent:
+    return MessageEvent(
+        source="user",
+        llm_message=Message(role="user", content=[TextContent(text=text)]),
+    )
+
+
+@pytest.mark.asyncio
+async def test_crash_recovery_answers_every_call_of_the_running_batch(tmp_path):
+    """A restart during a batch of parallel tool calls answers each of them.
+
+    A batch's observations are emitted only after all of its calls finish, so a
+    crash mid-batch leaves every call unmatched. Each one needs a recovery
+    result on the active branch, or the call that was running drops out of the
+    agent's context.
+    """
+    conversations_dir = tmp_path / "conversations"
+    workspace_dir = tmp_path / "workspace"
+    workspace_dir.mkdir()
+
+    async with ConversationService(conversations_dir=conversations_dir) as primary:
+        conversation_info, _ = await primary.start_conversation(_request(workspace_dir))
+        assert primary._event_services is not None
+        event_service = primary._event_services[conversation_info.id]
+        state = await event_service.get_state()
+        conversation = event_service._conversation
+        assert conversation is not None
+        conversation_dir = conversations_dir / conversation_info.id.hex
+
+        conversation._on_event(_user_message("deploy a and b"))
+        batch = [
+            _create_running_terminal_action("call_a"),
+            _create_running_terminal_action("call_b"),
+        ]
+        for action in batch:
+            conversation._on_event(action)
+        state.execution_status = ConversationExecutionStatus.RUNNING
+        _expire_lease(conversation_dir)
+
+        async with ConversationService(
+            conversations_dir=conversations_dir
+        ) as secondary:
+            assert secondary._event_services is not None
+            recovered = secondary._event_services[conversation_info.id]
+            recovered_state = await recovered.get_state()
+
+            branch = recovered_state.active_branch()
+            errors = [e for e in branch if isinstance(e, AgentErrorEvent)]
+            assert [e.tool_call_id for e in errors] == ["call_a", "call_b"]
+            assert {action.id for action in batch} <= {e.id for e in branch}
+            assert ConversationState.get_unmatched_actions(branch) == []
+
+
+@pytest.mark.asyncio
+async def test_crash_recovery_leaves_an_earlier_crash_alone(tmp_path):
+    """A call left unmatched by an earlier crash must not pull HEAD back.
+
+    The earlier recovery answered call_a only, so call_b stayed unmatched on an
+    abandoned branch. The next restart must answer the call that was running
+    then, and keep the turns since the first crash on the active branch.
+    """
+    conversations_dir = tmp_path / "conversations"
+    workspace_dir = tmp_path / "workspace"
+    workspace_dir.mkdir()
+
+    async with ConversationService(conversations_dir=conversations_dir) as primary:
+        conversation_info, _ = await primary.start_conversation(_request(workspace_dir))
+        assert primary._event_services is not None
+        event_service = primary._event_services[conversation_info.id]
+        state = await event_service.get_state()
+        conversation = event_service._conversation
+        assert conversation is not None
+        conversation_dir = conversations_dir / conversation_info.id.hex
+
+        conversation._on_event(_user_message("deploy a and b"))
+        call_a = _create_running_terminal_action("call_a")
+        conversation._on_event(call_a)
+        conversation._on_event(_create_running_terminal_action("call_b"))
+        conversation._on_event(
+            AgentErrorEvent(
+                parent_id=call_a.id,
+                tool_name=call_a.tool_name,
+                tool_call_id=call_a.tool_call_id,
+                error="A restart occurred while this tool was in progress.",
+            )
+        )
+        later_message = _user_message("now deploy c")
+        conversation._on_event(later_message)
+        call_c = _create_running_terminal_action("call_c", "response_2")
+        conversation._on_event(call_c)
+        state.execution_status = ConversationExecutionStatus.RUNNING
+        _expire_lease(conversation_dir)
+
+        async with ConversationService(
+            conversations_dir=conversations_dir
+        ) as secondary:
+            assert secondary._event_services is not None
+            recovered = secondary._event_services[conversation_info.id]
+            recovered_state = await recovered.get_state()
+
+            branch = recovered_state.active_branch()
+            errors = [e for e in branch if isinstance(e, AgentErrorEvent)]
+            assert [e.tool_call_id for e in errors] == ["call_a", "call_c"]
+            assert later_message.id in {e.id for e in branch}
+            assert recovered_state.waiting_actions() == []
