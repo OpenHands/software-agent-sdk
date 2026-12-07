@@ -546,6 +546,7 @@ def test_comparison_rejects_reordered_native_events(tmp_path, enrolled_archive):
         ("historical", None, None),
         ("changed_owner", "native_event_inventory_mismatch", "event:error"),
         ("changed_receipt", "native_event_inventory_mismatch", "event:error"),
+        ("bare_event", "native_event_inventory_mismatch", None),
         ("absent_marker", "native_event_inventory_mismatch", None),
         ("duplicate_marker", "duplicate_evidence:capture_gap:error", None),
         ("sibling_child", "native_event_inventory_mismatch", None),
@@ -603,7 +604,12 @@ def test_comparison_verifies_legacy_tool_outcome_projection(
         )
         if case not in {"current", "absent_marker", "wrong_run"}:
             capture.append("capture_gap", marker)
-        capture.append_event(typed, tool_outcome=committed_tool_outcome(typed))
+        capture.append_event(
+            typed,
+            tool_outcome=(
+                None if case == "bare_event" else committed_tool_outcome(typed)
+            ),
+        )
     admission = read_witness(witness, "interactive", {ticket.run_id})
     store = DirectoryStore(tmp_path / "archive")
     ref = seal_journal(journal, store)

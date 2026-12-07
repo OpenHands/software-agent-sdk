@@ -1415,10 +1415,11 @@ def coverage(
                     if (
                         projection in legacy_projections
                         and _LEGACY_TOOL_OUTCOME_FIELDS.intersection(event)
+                        and "tool_outcome" in data
                         and evidence is not None
                         and witnessed.get(evidence[0]) == evidence[1]
                     ):
-                        # The receipt binds fields omitted from the native digest.
+                        # The inline receipt binds the full event and its run.
                         legacy_projections.remove(projection)
                         inventory_body = {
                             key: value
