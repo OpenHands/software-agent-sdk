@@ -36,7 +36,7 @@ from openhands.sdk.observability.trajectory_capture import (
 def responses_stream_cost_header(stream: object) -> ObservedCostHeader | None:
     if isinstance(
         stream, (ResponsesAPIStreamingIterator, SyncResponsesAPIStreamingIterator)
-    ):
+    ) and "response" in vars(stream):
         return observed_cost_header(stream.response.headers)
     return None
 
@@ -51,11 +51,13 @@ def record_responses_delivery(response: object, transport: ResponsesTransport) -
     elif isinstance(
         response, (ResponsesAPIStreamingIterator, SyncResponsesAPIStreamingIterator)
     ):
-        wire_mode = responses_wire_mode(response.response.headers)
         header = transport.observe_stream(response)
-        if attempt is not None and header is not None:
-            attempt.header_cost_observed = True
-            attempt.header_cost = header.cost
+        if attempt is not None:
+            if "response" in vars(response):
+                wire_mode = responses_wire_mode(response.response.headers)
+            if header is not None:
+                attempt.header_cost_observed = True
+                attempt.header_cost = header.cost
     elif isinstance(
         response, MockResponsesAPIStreamingIterator
     ) and response.call_type in {"responses", "aresponses"}:
