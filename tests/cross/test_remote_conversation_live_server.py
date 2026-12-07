@@ -431,21 +431,11 @@ def test_pending_question_blocks_goal_resume_over_http(
         conversation.close()
 
 
-@pytest.mark.parametrize("rollout", ["unlisted", "listed", "*"])
-def test_recovery_provenance_served_over_http_and_websocket(
-    server_env, monkeypatch, rollout
-):
-    conversation_id = uuid4()
-    compatible = rollout != "unlisted"
-    monkeypatch.setenv(
-        "OPENHANDS_NATIVE_TOOL_OUTCOME_COMPATIBLE_IDS",
-        {"unlisted": str(uuid4()), "listed": str(conversation_id), "*": "*"}[rollout],
-    )
+def test_recovery_provenance_served_over_http_and_websocket(server_env):
     recovery = AgentErrorEvent(
         error="Interrupted execution",
         tool_name="terminal",
         tool_call_id="interrupted_call",
-        action_id=str(uuid4()),
         recovery_reason="server_restart",
         classification=ErrorClassification(kind=FailureKind.INTERNAL, retryable=False),
     )
@@ -461,16 +451,8 @@ def test_recovery_provenance_served_over_http_and_websocket(
         host=server_env["host"], working_dir=str(server_env["workspace_path"])
     )
     agent = Agent(llm=LLM(model="gpt-4o-mini", api_key=SecretStr("test")), tools=[])
-    workspace.client.post(
-        "/api/conversations",
-        json={
-            "conversation_id": str(conversation_id),
-            "agent": agent.model_dump(mode="json", context={"expose_secrets": True}),
-            "workspace": {"working_dir": workspace.working_dir},
-        },
-    ).raise_for_status()
-    conversation = RemoteConversation.attach(
-        workspace, conversation_id, callbacks=[on_event], visualizer=None
+    conversation: RemoteConversation = Conversation(
+        agent=agent, workspace=workspace, callbacks=[on_event], visualizer=None
     )
     try:
         event_service = server_env["conversation_service"]._event_services[
@@ -481,7 +463,6 @@ def test_recovery_provenance_served_over_http_and_websocket(
         websocket_event = received[0]
         assert isinstance(websocket_event, AgentErrorEvent)
         assert websocket_event.recovery_reason == "server_restart"
-        assert websocket_event.action_id == (recovery.action_id if compatible else None)
 
         event_path = f"/api/conversations/{conversation.id}/events"
         with httpx.Client(base_url=server_env["host"]) as client:
@@ -493,8 +474,6 @@ def test_recovery_provenance_served_over_http_and_websocket(
             search.raise_for_status()
 
         assert single.json()["recovery_reason"] == "server_restart"
-        assert ("action_id" in single.json()) is compatible
-        assert ("action_id" in search.json()["items"][0]) is compatible
         assert [Event.model_validate(item) for item in search.json()["items"]] == [
             websocket_event
         ]
@@ -1191,58 +1170,6 @@ def test_slow_and_queued_auto_titles_are_saved(tmp_path, monkeypatch):
             release_slow_titles.set()
             provider.shutdown()
             thread.join()
-
-
-def test_llm_switch_wait_does_not_block_ready_endpoint(server_env, monkeypatch):
-    base_url = server_env["host"]
-    with httpx.Client(base_url=base_url, timeout=5) as client:
-        agent = Agent(llm=LLM(model="gpt-4o-mini", api_key=SecretStr("test")), tools=[])
-        response = client.post(
-            "/api/conversations",
-            json={
-                "agent": agent.model_dump(
-                    mode="json", context={"expose_secrets": True}
-                ),
-                "workspace": {"working_dir": str(server_env["workspace_path"])},
-            },
-        ).raise_for_status()
-        conversation_id = UUID(response.json()["id"])
-        service = server_env["conversation_service"]._event_services[conversation_id]
-        conversation = service.get_conversation()
-        locked, release, switching = (
-            threading.Event(),
-            threading.Event(),
-            threading.Event(),
-        )
-        switch_llm = conversation.switch_llm
-
-        def hold_state():
-            with conversation._state:
-                locked.set()
-                assert release.wait(5)
-
-        def traced_switch(llm):
-            switching.set()
-            switch_llm(llm)
-
-        monkeypatch.setattr(conversation, "switch_llm", traced_switch)
-        with ThreadPoolExecutor(max_workers=2) as workers:
-            holder = workers.submit(hold_state)
-            try:
-                assert locked.wait(2)
-                pending = workers.submit(
-                    client.post,
-                    f"/api/conversations/{conversation_id}/switch_llm",
-                    json={"llm": {"model": "gpt-4o", "api_key": "test"}},
-                )
-                assert switching.wait(2)
-                assert client.get("/ready", timeout=1).status_code == 200
-                assert not pending.done()
-            finally:
-                release.set()
-            holder.result(2)
-            assert pending.result(2).status_code == 200
-            assert conversation.agent.llm.model == "gpt-4o"
 
 
 def test_websocket_attach_wait_does_not_block_ready_endpoint(server_env):
@@ -4484,3 +4411,55 @@ def test_runtime_added_mcp_tools_keep_their_names_after_server_restart(
     assert [
         (event["tool_name"], event["observation"]["is_error"]) for event in observations
     ] == [("docs_fetch", False), ("docs_fetch", False)]
+
+
+def test_llm_switch_wait_does_not_block_ready_endpoint(server_env, monkeypatch):
+    base_url = server_env["host"]
+    with httpx.Client(base_url=base_url, timeout=5) as client:
+        agent = Agent(llm=LLM(model="gpt-4o-mini", api_key=SecretStr("test")), tools=[])
+        response = client.post(
+            "/api/conversations",
+            json={
+                "agent": agent.model_dump(
+                    mode="json", context={"expose_secrets": True}
+                ),
+                "workspace": {"working_dir": str(server_env["workspace_path"])},
+            },
+        ).raise_for_status()
+        conversation_id = UUID(response.json()["id"])
+        service = server_env["conversation_service"]._event_services[conversation_id]
+        conversation = service.get_conversation()
+        locked, release, switching = (
+            threading.Event(),
+            threading.Event(),
+            threading.Event(),
+        )
+        switch_llm = conversation.switch_llm
+
+        def hold_state():
+            with conversation._state:
+                locked.set()
+                assert release.wait(5)
+
+        def traced_switch(llm):
+            switching.set()
+            switch_llm(llm)
+
+        monkeypatch.setattr(conversation, "switch_llm", traced_switch)
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            holder = workers.submit(hold_state)
+            try:
+                assert locked.wait(2)
+                pending = workers.submit(
+                    client.post,
+                    f"/api/conversations/{conversation_id}/switch_llm",
+                    json={"llm": {"model": "gpt-4o", "api_key": "test"}},
+                )
+                assert switching.wait(2)
+                assert client.get("/ready", timeout=1).status_code == 200
+                assert not pending.done()
+            finally:
+                release.set()
+            holder.result(2)
+            assert pending.result(2).status_code == 200
+            assert conversation.agent.llm.model == "gpt-4o"

@@ -20,6 +20,7 @@ from openhands.agent_server.dependencies import (
     get_conversation_service,
 )
 from openhands.agent_server.event_service import EventService
+from openhands.sdk.utils.internal_credential import internal_credential_headers
 from openhands.sdk.workspace import LocalWorkspace
 
 
@@ -122,6 +123,17 @@ def test_mint_session_rejects_bad_header(client_factory):
         headers={"X-Session-API-Key": "wrong"},
     )
     assert resp.status_code == 401
+
+
+def test_mint_session_never_hands_out_the_internal_credential(client_factory):
+    client = client_factory(conversation_id=uuid4())
+
+    resp = client.post(
+        "/api/auth/workspace-session", headers=internal_credential_headers()
+    )
+
+    assert resp.status_code == 401
+    assert "set-cookie" not in {k.lower() for k in resp.headers}
 
 
 def test_mint_session_returns_cookie_attrs_over_https(client_factory):

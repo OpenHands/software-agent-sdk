@@ -13,18 +13,19 @@ logger = getLogger(__name__)
 
 
 class ObservationUniquenessProperty(ViewPropertyBase):
-    """Keep one observation per action while allowing reused provider IDs."""
+    """Keep the first outcome for each native action."""
 
     def enforce(
         self,
         current_view_events: list[LLMConvertibleEvent],
-        all_events: Sequence[Event],  # noqa: ARG002
+        all_events: Sequence[Event],
     ) -> set[EventID]:
-        """Drop observation-like events after the first outcome per action."""
+        current_ids = {event.id for event in current_view_events}
         return {
             event_id
-            for disposition in get_observation_dispositions(current_view_events)
+            for disposition in get_observation_dispositions(all_events)
             for event_id in disposition.out_of_view_event_ids
+            if event_id in current_ids
         }
 
     def manipulation_indices(
@@ -37,5 +38,4 @@ class ObservationUniquenessProperty(ViewPropertyBase):
                     "Duplicate observation-like event for tool_call_id=%s",
                     disposition.tool_call_id,
                 )
-
         return ManipulationIndices.complete(current_view_events)

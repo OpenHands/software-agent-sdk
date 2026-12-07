@@ -21,6 +21,7 @@ from openhands.agent_server.dependencies import (
 from openhands.agent_server.errors import status_for
 from openhands.agent_server.openai.router import _parse_observability_overrides
 from openhands.sdk.errors import DomainError
+from openhands.sdk.utils.internal_credential import internal_credential_headers
 
 
 @pytest.fixture
@@ -95,6 +96,13 @@ def test_api_auth_invalid_key(client_with_auth):
         "/api/conversations", headers={"X-Session-API-Key": "wrong-key"}
     )
     assert response.status_code == 401
+
+
+def test_api_auth_accepts_internal_credential(client_with_auth):
+    response = client_with_auth.get(
+        "/api/conversations", headers=internal_credential_headers()
+    )
+    assert response.status_code != 401
 
 
 def test_api_auth_valid_key(client_with_auth):
