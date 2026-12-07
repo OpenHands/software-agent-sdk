@@ -178,6 +178,7 @@ export interface AgentProfileDiagnostics {
 
   // OpenHands LLM reference.
   llm_profile_ref: string | null;
+  dangling_llm_profile_refs?: string[];
   llm_profile_resolved: boolean;
   llm_api_key_set: boolean;
 

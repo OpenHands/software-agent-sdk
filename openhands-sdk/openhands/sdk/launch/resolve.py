@@ -162,7 +162,7 @@ def _resolve_openhands(
     )
     if dangling_llm_refs or dangling_mcp or dangling_meta or dangling_meta_llms:
         raise UnresolvedProfileReferences(
-            llm_profile_ref=dangling_llm_refs[0] if dangling_llm_refs else None,
+            llm_profile_refs=dangling_llm_refs,
             mcp_server_refs=dangling_mcp,
             meta_profile_ref=dangling_meta,
             meta_profile_llm_refs=dangling_meta_llms,

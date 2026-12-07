@@ -298,7 +298,12 @@ describe('Agent Server generated contract aliases', () => {
         keyof GeneratedACPAgentProfile | 'sandbox' | 'sandbox_grouping_strategy'
       >
     >(true);
-    assertType<Equal<keyof AgentProfileDiagnostics, keyof GeneratedAgentProfileDiagnostics>>(true);
+    assertType<
+      Equal<
+        keyof AgentProfileDiagnostics,
+        keyof GeneratedAgentProfileDiagnostics | 'dangling_llm_profile_refs'
+      >
+    >(true);
   });
 
   it('keeps multi-LLM routes typed, optional and nullable on OpenHands profiles and save inputs', () => {

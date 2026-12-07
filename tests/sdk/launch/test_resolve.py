@@ -125,6 +125,7 @@ def test_every_dangling_reference_is_reported_together():
     detail = exc_info.value.to_detail()
     assert detail["code"] == "unresolved_profile_references"
     assert detail["dangling_llm_profile_ref"] == "missing-llm"
+    assert detail["dangling_llm_profile_refs"] == ["missing-llm"]
     assert detail["dangling_mcp_server_refs"] == ["missing-mcp"]
     assert detail["dangling_meta_profile_ref"] == "missing-meta"
 
@@ -176,7 +177,31 @@ def test_multi_llm_profile_reports_missing_additional_route():
     with pytest.raises(UnresolvedProfileReferences) as exc_info:
         resolve(profile, fakes.stores())
 
-    assert exc_info.value.to_detail()["dangling_llm_profile_ref"] == "missing"
+    detail = exc_info.value.to_detail()
+    assert detail["dangling_llm_profile_ref"] == "missing"
+    assert detail["dangling_llm_profile_refs"] == ["missing"]
+
+
+def test_multi_llm_profile_reports_every_missing_route():
+    profile = OpenHandsAgentProfile(
+        name="p",
+        llm_profile_ref="missing-default",
+        available_llm_profile_refs=["missing-fast", "missing-default", "missing-slow"],
+    )
+
+    with pytest.raises(UnresolvedProfileReferences) as exc_info:
+        resolve(profile, fakes.stores(llms={}))
+
+    detail = exc_info.value.to_detail()
+    assert detail["dangling_llm_profile_ref"] == "missing-default"
+    assert detail["dangling_llm_profile_refs"] == [
+        "missing-default",
+        "missing-fast",
+        "missing-slow",
+    ]
+    assert exc_info.value.problems == [
+        "LLM profile(s) not found: missing-default, missing-fast, missing-slow"
+    ]
 
 
 def test_the_profile_llm_streams_without_changing_the_stored_llm():
