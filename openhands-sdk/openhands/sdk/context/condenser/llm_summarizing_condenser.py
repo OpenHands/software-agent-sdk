@@ -17,7 +17,7 @@ from openhands.sdk.context.condenser.utils import (
 from openhands.sdk.context.prompts import render_template
 from openhands.sdk.context.view import View
 from openhands.sdk.event.base import LLMConvertibleEvent
-from openhands.sdk.event.condenser import Condensation
+from openhands.sdk.event.condenser import Condensation, CondensationSummaryEvent
 from openhands.sdk.event.llm_convertible import SystemPromptEvent
 from openhands.sdk.llm import LLM, Message, TextContent
 from openhands.sdk.logger import get_logger
@@ -351,6 +351,12 @@ class LLMSummarizingCondenser(RollingCondenser):
 
         # Extract events to forget using boundary-aware indices
         forgotten_events = view[forgetting_start:forgetting_end]
+        if forgotten_events and all(
+            isinstance(event, CondensationSummaryEvent) for event in forgotten_events
+        ):
+            raise NoCondensationAvailableException(
+                "The selected range contains only previous summaries."
+            )
 
         # Summary offset is the same as forgetting_start
         return forgotten_events, forgetting_start
