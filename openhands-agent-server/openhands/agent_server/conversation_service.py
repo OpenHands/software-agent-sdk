@@ -84,6 +84,7 @@ from openhands.agent_server.telemetry import (
     get_telemetry_sink,
 )
 from openhands.agent_server.telemetry.sanitizer import model_family, safe_token
+from openhands.agent_server.title_executor import TitleExecutor
 from openhands.agent_server.utils import safe_rmtree, utc_now
 from openhands.sdk import LLM, Event, Message, TextContent
 from openhands.sdk.agent import ACPAgent
@@ -100,6 +101,7 @@ from openhands.sdk.conversation.state import (
 )
 from openhands.sdk.conversation.title_utils import (
     extract_message_text,
+    generate_fallback_title,
     generate_title_from_message,
 )
 from openhands.sdk.conversation.types import (
@@ -649,6 +651,7 @@ class ConversationService:
     reconcile_projects_on_start: bool = False
     projects: ProjectService = field(init=False)
     _run_executor: ThreadPoolExecutor | None = field(default=None, init=False)
+    _title_executor: TitleExecutor | None = field(default=None, init=False)
     _run_semaphore: asyncio.Semaphore | None = field(default=None, init=False)
     _credential_bindings: dict[UUID, dict[str, VersionedCredentialBinding]] = field(
         default_factory=dict, init=False
@@ -2503,6 +2506,7 @@ class ConversationService:
             max_workers=self.max_concurrent_runs,
             thread_name_prefix="conversation-run",
         )
+        self._title_executor = TitleExecutor()
         self._run_semaphore = asyncio.Semaphore(self.max_concurrent_runs)
         self._event_services = {}
         self._conversation_records, self._broken_metadata = await asyncio.to_thread(
@@ -2699,6 +2703,9 @@ class ConversationService:
         if self._run_executor is not None:
             self._run_executor.shutdown(wait=False)
             self._run_executor = None
+        if self._title_executor is not None and not failures:
+            self._title_executor.shutdown(wait=False, cancel_futures=True)
+            self._title_executor = None
         if failures:
             assert self._event_services is not None
             for event_service in self._event_services.values():
@@ -2777,6 +2784,7 @@ class ConversationService:
         if gateway_run:
             event_service._active_gateway_runs += 1
         event_service._run_executor = self._run_executor
+        event_service._title_executor = self._title_executor
         event_service._run_semaphore = self._run_semaphore
 
         try:
@@ -2999,10 +3007,6 @@ class AutoTitleSubscriber(Subscriber):
         # Only act on incoming user messages
         if not isinstance(event, MessageEvent) or event.source != "user":
             return
-        # Guard: skip if a title was already set (e.g. by a concurrent task)
-        if self.service.stored.title is not None:
-            return
-
         # Extract the message text now, before spawning the background task,
         # to avoid a race where the event hasn't been persisted to the events
         # list yet when title generation tries to read it.
@@ -3010,46 +3014,35 @@ class AutoTitleSubscriber(Subscriber):
         if not message_text:
             return
 
-        # Precedence: title_llm_profile (if configured and loads) → agent.llm →
-        # truncation. This keeps auto-titling non-breaking for consumers who
-        # don't configure title_llm_profile.
         conversation = self.service._conversation
-        title_llm = await run_store(self._load_title_llm)
-        if title_llm is None:
-            title_llm = conversation.agent.llm if conversation else None
 
-        # Surface an LLM failure during auto-titling to the UI (issue #16686);
-        # generation itself stays non-fatal and falls back to truncation.
         def _on_title_error(exc: Exception) -> None:
-            self.service._publish_error_event_sync(exc)
+            if not self.service._closing and self.service.stored.title is None:
+                self.service._publish_error_event_sync(exc)
 
-        async def _generate_and_save() -> None:
-            try:
-                loop = asyncio.get_running_loop()
-                title = await loop.run_in_executor(
-                    None,
-                    _generate_title_traced,
-                    conversation,
-                    message_text,
-                    title_llm,
-                    50,
-                    _on_title_error,
-                    self.service.stored.prompt,
-                )
-                if title and self.service.stored.title is None:
-                    await self.service.save_meta(
-                        self.service.stored.model_copy(
-                            update={"title": title, "updated_at": utc_now()}
-                        )
-                    )
-            except Exception:
-                logger.warning(
-                    f"Auto-title generation failed for "
-                    f"conversation {self.service.stored.id}",
-                    exc_info=True,
-                )
+        def _generate(title_llm: LLM | None) -> str | None:
+            if self.service.stored.title is not None:
+                return None
+            return _generate_title_traced(
+                conversation,
+                message_text,
+                title_llm,
+                50,
+                _on_title_error,
+                self.service.stored.prompt,
+            )
 
-        asyncio.create_task(_generate_and_save())
+        async def _generate_with_profile() -> str | None:
+            title_llm = await run_store(self._load_title_llm)
+            if title_llm is None and conversation is not None:
+                title_llm = conversation.agent.llm
+            title = await self.service._run_title(
+                partial(_generate, title_llm),
+                allow_queue=True,
+            )
+            return title if title is not None else generate_fallback_title(message_text)
+
+        self.service.schedule_auto_title(_generate_with_profile)
 
     def _load_title_llm(self) -> LLM | None:
         """Load the LLM for title generation from profile store.

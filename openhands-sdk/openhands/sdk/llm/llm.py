@@ -203,6 +203,7 @@ ENV_ALLOW_SHORT_CONTEXT_WINDOWS: Final[str] = "ALLOW_SHORT_CONTEXT_WINDOWS"
 # This cap prevents requesting output that exceeds the context window.
 # 16384 is a safe default that works for most models (GPT-4o: 16k, Claude: 8k).
 DEFAULT_MAX_OUTPUT_TOKENS_CAP: Final[int] = 16384
+DEFAULT_LLM_TIMEOUT_SECONDS: Final[int] = 300
 
 # Some providers (notably AWS Bedrock for Anthropic models) enforce
 # ``input_tokens + max_tokens <= context_window`` on a single shared window.
@@ -397,7 +398,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
     )
 
     timeout: int | None = Field(
-        default=300,
+        default=DEFAULT_LLM_TIMEOUT_SECONDS,
         ge=0,
         description=(
             "HTTP and hard per-attempt timeout in seconds. Default is 300s "
