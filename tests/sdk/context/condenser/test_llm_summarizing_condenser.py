@@ -1,3 +1,4 @@
+import itertools
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -757,6 +758,41 @@ def test_condensation_requirement_returns_hard(
     ):
         result = condenser.condensation_requirement(view)
         assert result == CondensationRequirement.HARD
+
+
+def test_every_non_empty_reason_set_requires_condensation(
+    mock_llm: LLM,
+) -> None:
+    """Any reason to condense must produce a requirement.
+
+    ``condensation_requirement`` classifies a reason set by checking specific
+    members (TOKENS, then a subset of EVENTS, then REQUEST) and returns ``None``
+    implicitly if none of them match. That works today only because ``Reason``
+    has exactly those three members. Adding a fourth member without updating the
+    classifier would make condensation silently stop firing while the context
+    keeps growing -- the failure mode is invisible and shows up much later.
+
+    This pins the invariant for every non-empty subset of ``Reason`` so a new
+    member fails here, loudly, instead of disabling condensation in production.
+    """
+    condenser = LLMSummarizingCondenser(llm=mock_llm, max_size=100, keep_first=2)
+    events: list[Event] = [message_event(f"Event {i}") for i in range(10)]
+    view = View.from_events(events)
+
+    for size in range(1, len(Reason) + 1):
+        for combination in itertools.combinations(Reason, size):
+            reasons = set(combination)
+            with patch.object(
+                LLMSummarizingCondenser,
+                "get_condensation_reasons",
+                return_value=reasons,
+            ):
+                result = condenser.condensation_requirement(view)
+
+            assert result is not None, (
+                f"reasons={[r.name for r in combination]} produced no requirement,"
+                " so condensation would be skipped"
+            )
 
 
 def test_condense_with_hard_requirement_and_no_condensation_available(
