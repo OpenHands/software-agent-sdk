@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 
 import pytest
+from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
 from pydantic import SecretStr
 
 from openhands.sdk import LLM, Agent, Conversation
@@ -51,6 +52,8 @@ def reported_cost_provider():
                     ],
                     "usage": usage,
                 }
+                if body["model"] == "raw-cost-auto":
+                    response["parallel_tool_calls"] = "invalid boolean"
                 if body.get("stream"):
                     event = {"type": "response.completed", "response": response}
                     payload = f"data: {json.dumps(event)}\n\n".encode()
@@ -271,6 +274,138 @@ async def test_wire_cost_and_nonfinite_usage_through_http(
     assert sorted(log["usage_summary"]["reasoning_tokens"] for log in logs) == (
         expected_reasoning
     )
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    "model,rates,estimate,estimate_source",
+    [
+        ("cost-auto", {}, None, None),
+        ("gpt-4o", {}, 0.00035, "litellm_pricing"),
+        (
+            "cost-auto",
+            {"input_cost_per_token": 0.01, "output_cost_per_token": 0.0},
+            1.0,
+            "configured_token_rates",
+        ),
+    ],
+)
+async def test_responses_ambiguous_usage_cost_through_http(
+    reported_cost_provider,
+    streaming,
+    use_async,
+    model,
+    rates,
+    estimate,
+    estimate_source,
+):
+    base_url, requests, charges = reported_cost_provider
+    cases = [
+        (None, True, None),
+        ("invalid", {"total_cost": True}, None),
+        (None, 1.0, None),
+        ("0", True, 0.0),
+        ("1", True, 1.0),
+        ("0.03", True, 0.03),
+    ]
+    charges.extend((header, {"cost": usage}) for header, usage, _ in cases)
+    coerced = (
+        ResponseAPIUsage.model_validate(
+            {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2, "cost": True}
+        ).cost
+        == 1.0
+    )
+    llm = LLM(
+        model=f"openai/{model}",
+        api_key=SecretStr("synthetic-only"),
+        base_url=base_url,
+        stream=streaming,
+        num_retries=0,
+        log_completions_to_file=True,
+        **rates,
+    )
+    logs = []
+    llm.telemetry.set_log_completions_callback(
+        lambda _, data: logs.append(
+            json.loads(data, parse_constant=_reject_json_constant)
+        )
+    )
+    messages = [Message(role="user", content=[TextContent(text="Say ok.")])]
+    callback = (lambda _: None) if streaming else None
+    expected_costs = []
+    for _, wire_cost, expected in cases:
+        ambiguous = coerced and expected is None
+        if not coerced and expected is None:
+            expected = 1.0 if isinstance(wire_cost, float) else estimate
+        if expected is not None:
+            expected_costs.append(expected)
+        result = (
+            await llm.aresponses(messages, on_token=callback)
+            if use_async
+            else llm.responses(messages, on_token=callback)
+        )
+        assert result.message.content == [TextContent(text="ok")]
+        assert isinstance(result.raw_response, ResponsesAPIResponse)
+        assert isinstance(result.raw_response.usage, ResponseAPIUsage)
+        log = logs[-1]
+        if coerced or isinstance(wire_cost, float):
+            assert result.raw_response.usage.cost == 1.0
+            assert log["response"]["usage"]["cost"] == 1.0
+        assert log["usage_summary"]["prompt_tokens"] == 100
+        if ambiguous:
+            assert log["cost"] is None
+            assert log["cost_status"] == "ambiguous_responses_usage"
+            if estimate is None:
+                assert "estimated_cost_usd" not in log
+            else:
+                assert log["estimated_cost_usd"] == pytest.approx(estimate)
+                assert log["cost_estimate_source"] == estimate_source
+        else:
+            assert log["cost"] == pytest.approx(expected or 0.0)
+            assert "cost_status" not in log
+            assert "estimated_cost_usd" not in log
+    assert [row.cost for row in llm.metrics.costs] == pytest.approx(expected_costs)
+    assert llm.metrics.accumulated_cost == pytest.approx(sum(expected_costs))
+    assert len(llm.metrics.token_usages) == len(requests) == len(cases)
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_responses_raw_cost_mapping_through_http(
+    reported_cost_provider, use_async
+):
+    base_url, _, charges = reported_cost_provider
+    costs = [
+        True,
+        {"total_cost": True},
+        1.0,
+        {"total_cost": 1},
+        "1.0",
+        {"total_cost": "1.0"},
+    ]
+    charges.extend((None, {"cost": cost}) for cost in costs)
+    llm = LLM(
+        model="openai/raw-cost-auto",
+        api_key=SecretStr("synthetic-only"),
+        base_url=base_url,
+        num_retries=0,
+        log_completions_to_file=True,
+    )
+    logs = []
+    llm.telemetry.set_log_completions_callback(
+        lambda _, data: logs.append(json.loads(data))
+    )
+    messages = [Message(role="user", content=[TextContent(text="Say ok.")])]
+    for wire, expected in zip(costs, [None, None, 1.0, 1.0, 1.0, 1.0], strict=True):
+        result = (
+            await llm.aresponses(messages) if use_async else llm.responses(messages)
+        )
+        assert isinstance(result.raw_response, ResponsesAPIResponse)
+        assert isinstance(result.raw_response.usage, dict)
+        assert result.raw_response.usage["cost"] == wire
+        assert logs[-1]["cost"] == expected
+    assert [row.cost for row in llm.metrics.costs] == [1.0] * 4
+    assert [row.prompt_tokens for row in llm.metrics.token_usages] == [100] * len(costs)
 
 
 def test_reported_cost_survives_conversation_restart(reported_cost_provider, tmp_path):

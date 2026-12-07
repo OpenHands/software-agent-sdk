@@ -2,13 +2,16 @@ import math
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass
+from functools import cache
 from typing import Any
 
-from litellm.types.llms.openai import ResponsesAPIResponse
+from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.utils import ModelResponse
+from pydantic import ValidationError
 
 
 _COST_HEADER = "x-litellm-response-cost"
+AMBIGUOUS_RESPONSES_USAGE = "ambiguous_responses_usage"
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,6 +27,58 @@ def reported_cost(value: object) -> float | None:
     except (ValueError, OverflowError):
         return None
     return cost if math.isfinite(cost) and cost >= 0 else None
+
+
+def _usage_cost_value(usage: Mapping[str, object]) -> object:
+    value = usage.get("cost")
+    return value.get("total_cost") if isinstance(value, Mapping) else value
+
+
+def reported_usage_cost(usage: Mapping[str, object]) -> float | None:
+    return reported_cost(_usage_cost_value(usage))
+
+
+@cache
+def responses_usage_preserves_cost_type() -> bool:
+    tokens = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+    try:
+        numeric = ResponseAPIUsage.model_validate({**tokens, "cost": 1.0})
+        if reported_cost(numeric.cost) != 1.0:
+            return False
+    except ValidationError:
+        return False
+    for boolean in (True, {"total_cost": True}):
+        with suppress(ValidationError):
+            parsed = ResponseAPIUsage.model_validate({**tokens, "cost": boolean})
+            if reported_cost(parsed.cost) is not None:
+                return False
+    return True
+
+
+def is_ambiguous_responses_cost(usage: object) -> bool:
+    if isinstance(usage, ResponseAPIUsage):
+        # LiteLLM normalizes JSON true and a numeric one to the same float.
+        return isinstance(usage.cost, bool) or (
+            usage.cost == 1.0 and not responses_usage_preserves_cost_type()
+        )
+    if isinstance(usage, Mapping):
+        return isinstance(_usage_cost_value(usage), bool)
+    return False
+
+
+def response_without_usage_cost(response: ResponsesAPIResponse) -> ResponsesAPIResponse:
+    usage: object = response.usage
+    if isinstance(usage, ResponseAPIUsage):
+        usage = usage.model_copy(update={"cost": None})
+    elif isinstance(usage, Mapping):
+        usage = {key: value for key, value in usage.items() if key != "cost"}
+    result = response.model_copy(update={"usage": usage})
+    result._hidden_params = {
+        key: value
+        for key, value in (response._hidden_params or {}).items()
+        if key not in {"headers", "additional_headers", "response_cost"}
+    }
+    return result
 
 
 def observed_cost_header(

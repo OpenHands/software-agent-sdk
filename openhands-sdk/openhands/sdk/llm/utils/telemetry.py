@@ -25,10 +25,14 @@ from openhands.sdk.llm.utils.litellm_provider import LLMProvider
 from openhands.sdk.llm.utils.metrics import Metrics
 from openhands.sdk.llm.utils.openhands_provider import litellm_call_kwargs
 from openhands.sdk.llm.utils.provider_usage import (
+    AMBIGUOUS_RESPONSES_USAGE,
     ObservedCostHeader,
+    is_ambiguous_responses_cost,
     json_safe_usage,
     reported_cost,
+    reported_usage_cost,
     response_cost_header,
+    response_without_usage_cost,
 )
 from openhands.sdk.logger import get_logger
 from openhands.sdk.utils.deprecation import warn_deprecated
@@ -356,6 +360,17 @@ class Telemetry(BaseModel):
         cost = self._compute_cost(
             resp, provider_info=provider_info, wire_cost_header=wire_cost_header
         )
+        ambiguous_cost = False
+        cost_estimate = None
+        if (
+            cost is None
+            and isinstance(resp, ResponsesAPIResponse)
+            and is_ambiguous_responses_cost(resp.usage)
+        ):
+            ambiguous_cost = True
+            cost_estimate = self._estimate_cost(
+                response_without_usage_cost(resp), provider_info, self._token_rates()
+            )
         # A confirmed zero charge is different from unavailable pricing.
         if cost is not None:
             self.metrics.add_cost(cost, model_name=self.model_name)
@@ -370,11 +385,17 @@ class Telemetry(BaseModel):
 
         # 4) optional logging
         if self.completion_logging_enabled:
-            self.log_llm_call(resp, cost, raw_resp=raw_resp)
+            self.log_llm_call(
+                resp,
+                cost,
+                raw_resp=raw_resp,
+                ambiguous_cost=ambiguous_cost,
+                cost_estimate=cost_estimate,
+            )
 
         # 5) authoritative cost + cache buckets onto the span, before it closes
         self._annotate_span_messages("output", lambda: _response_messages(resp))
-        self._annotate_span(cost, usage)
+        self._annotate_span(cost, usage, cost_estimate=cost_estimate)
         self._close_span()
 
         # 6) notify about stats update
@@ -462,7 +483,13 @@ class Telemetry(BaseModel):
             logger.debug("Failed to open LLM span", exc_info=True)
             self._span = self._span_cm = None
 
-    def _annotate_span(self, cost: float | None, usage: UsageSnapshot | None) -> None:
+    def _annotate_span(
+        self,
+        cost: float | None,
+        usage: UsageSnapshot | None,
+        *,
+        cost_estimate: tuple[float, str] | None = None,
+    ) -> None:
         span = self._span
         if span is None:
             return
@@ -472,6 +499,9 @@ class Telemetry(BaseModel):
                 # x-litellm-response-cost header, which is already cache-aware
                 # and priced by the real backend rather than by a name lookup.
                 span.set_attribute("gen_ai.usage.cost", float(cost))
+            if cost_estimate is not None:
+                span.set_attribute("openhands.estimated_cost_usd", cost_estimate[0])
+                span.set_attribute("openhands.cost_estimate_source", cost_estimate[1])
             if usage is not None and usage.has_tokens:
                 span.set_attribute("gen_ai.usage.input_tokens", usage.prompt_tokens)
                 span.set_attribute(
@@ -527,18 +557,6 @@ class Telemetry(BaseModel):
         wire_cost_header: ObservedCostHeader | None = None,
     ) -> float | None:
         """Try provider header, reported usage, then pricing; None is unavailable."""
-        extra_kwargs = {}
-        if (
-            self.input_cost_per_token is not None
-            and self.output_cost_per_token is not None
-        ):
-            cost_per_token = CostPerToken(
-                input_cost_per_token=self.input_cost_per_token,
-                output_cost_per_token=self.output_cost_per_token,
-            )
-            logger.debug(f"Using custom cost per token: {cost_per_token}")
-            extra_kwargs["custom_cost_per_token"] = cost_per_token
-
         if (header := wire_cost_header or response_cost_header(resp)) is not None:
             if header.cost is not None:
                 return header.cost
@@ -546,16 +564,22 @@ class Telemetry(BaseModel):
                 "Failed to get cost from LiteLLM headers: invalid response cost value"
             )
 
+        usage = _response_usage(resp)
+        if isinstance(resp, ResponsesAPIResponse) and is_ambiguous_responses_cost(
+            usage
+        ):
+            return None
+
         # Final usage can contain a charge for an alias absent from the static
         # price map. Select one total, never add header and usage copies. Explicit
         # token rates remain an intentional pricing override when no header exists.
-        if "custom_cost_per_token" not in extra_kwargs:
-            usage = _response_usage(resp)
+        rates = self._token_rates()
+        if rates is None:
             # Read the typed field directly, without serializing all token details.
             # LiteLLM deletes absent optional Usage attributes after construction.
             try:
                 if isinstance(usage, Mapping):
-                    cost = reported_cost(usage.get("cost"))
+                    cost = reported_usage_cost(usage)
                 else:
                     cost = reported_cost(usage.cost) if usage is not None else None
             except AttributeError:
@@ -566,6 +590,29 @@ class Telemetry(BaseModel):
             if cost is not None and cost > 0:
                 return cost
 
+        estimate = self._estimate_cost(resp, provider_info, rates)
+        return estimate[0] if estimate is not None else None
+
+    def _token_rates(self) -> CostPerToken | None:
+        if self.input_cost_per_token is None or self.output_cost_per_token is None:
+            return None
+        return CostPerToken(
+            input_cost_per_token=self.input_cost_per_token,
+            output_cost_per_token=self.output_cost_per_token,
+        )
+
+    def _estimate_cost(
+        self,
+        resp: ModelResponse | ResponsesAPIResponse,
+        provider_info: LLMProvider | None,
+        rates: CostPerToken | None,
+    ) -> tuple[float, str] | None:
+        extra_kwargs = {}
+        source = "litellm_pricing"
+        if rates is not None:
+            logger.debug(f"Using custom cost per token: {rates}")
+            extra_kwargs["custom_cost_per_token"] = rates
+            source = "configured_token_rates"
         if provider_info is None:
             call_kwargs = litellm_call_kwargs(self.model_name, None)
             provider_info = LLMProvider.from_model(
@@ -574,9 +621,10 @@ class Telemetry(BaseModel):
             )
         extra_kwargs.update(provider_info.as_litellm_call_kwargs())
         try:
-            return reported_cost(
+            cost = reported_cost(
                 litellm_completion_cost(completion_response=resp, **extra_kwargs)
             )
+            return (cost, source) if cost is not None else None
         except Exception as e:
             warnings.warn(f"Cost calculation failed: {e}")
             return None
@@ -586,6 +634,9 @@ class Telemetry(BaseModel):
         resp: ModelResponse | ResponsesAPIResponse,
         cost: float | None,
         raw_resp: ModelResponse | ResponsesAPIResponse | None = None,
+        *,
+        ambiguous_cost: bool = False,
+        cost_estimate: tuple[float, str] | None = None,
     ) -> None:
         # Skip if neither file logging nor callback is configured
         if not self.log_dir and not self._log_completions_callback:
@@ -603,7 +654,11 @@ class Telemetry(BaseModel):
                 resp  # ModelResponse | ResponsesAPIResponse;
                 # serialized via _safe_json
             )
-            data["cost"] = float(cost or 0.0)
+            data["cost"] = None if ambiguous_cost else float(cost or 0.0)
+            if ambiguous_cost:
+                data["cost_status"] = AMBIGUOUS_RESPONSES_USAGE
+            if cost_estimate is not None:
+                data["estimated_cost_usd"], data["cost_estimate_source"] = cost_estimate
             data["timestamp"] = time.time()
             data["latency_sec"] = self._last_latency
 

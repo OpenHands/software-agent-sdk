@@ -187,6 +187,43 @@ def test_responses_api_reported_cost():
     assert len(metrics.costs) == 1
 
 
+def test_ambiguous_responses_cost_is_excluded_from_the_valuation_copy(monkeypatch):
+    monkeypatch.setattr(
+        "openhands.sdk.llm.utils.provider_usage.responses_usage_preserves_cost_type",
+        lambda: False,
+    )
+    response = ResponsesAPIResponse(
+        id="responses-cost",
+        created_at=1,
+        output=[],
+        usage=ResponseAPIUsage(
+            input_tokens=100, output_tokens=10, total_tokens=110, cost=1.0
+        ),
+    )
+    headers = {"x-litellm-response-cost": "invalid"}
+    hidden = {"headers": headers, "response_cost": 1.0}
+    response._hidden_params = hidden
+
+    def price(*, completion_response, **_):
+        assert completion_response.usage.cost is None
+        assert completion_response.usage.input_tokens == 100
+        assert completion_response.usage.output_tokens == 10
+        assert "headers" not in completion_response._hidden_params
+        assert "response_cost" not in completion_response._hidden_params
+        completion_response._hidden_params["estimated"] = True
+        completion_response.usage.cost = 0.02
+        return 0.02
+
+    monkeypatch.setattr(
+        "openhands.sdk.llm.utils.telemetry.litellm_completion_cost", price
+    )
+    telemetry = Telemetry(model_name="cost-auto", metrics=Metrics())
+    assert not telemetry.on_response(response).costs
+    assert response.usage is not None and response.usage.cost == 1.0
+    assert response._hidden_params == hidden
+    assert hidden == {"headers": headers, "response_cost": 1.0}
+
+
 @pytest.mark.parametrize("header", [None, "0", "0.09"])
 def test_missing_or_valid_header_does_not_log_rejection(header, caplog):
     response = ModelResponse(model="cost-auto", choices=[], usage={"cost": 0.04})
