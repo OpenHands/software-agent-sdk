@@ -90,6 +90,46 @@ def test_invalid_header_falls_back_to_reported_usage(header, caplog):
     assert "Failed to get cost from LiteLLM headers:" in caplog.text
 
 
+@pytest.mark.parametrize(
+    ("wire_header", "hidden_header", "cost"),
+    [(None, None, 0.23), (None, "nan", 0.04), ("inf", "0.19", 0.04), ("0", "0.19", 0)],
+)
+def test_chat_cost_uses_first_present_header(wire_header, hidden_header, cost):
+    response = ModelResponse(model="cost-auto", choices=[], usage={"cost": 0.04})
+    if wire_header is not None:
+        response._response_headers = {"X-LiteLLM-Response-Cost": wire_header}
+    if hidden_header is not None:
+        response._hidden_params["headers"] = {"x-litellm-response-cost": hidden_header}
+    response._hidden_params["additional_headers"] = {
+        "llm_provider-x-litellm-response-cost": "0.23"
+    }
+    metrics = Telemetry(model_name="cost-auto", metrics=Metrics()).on_response(response)
+    assert [entry.cost for entry in metrics.costs] == [cost]
+
+
+@pytest.mark.parametrize("invalid_estimate", [float("nan"), float("inf")])
+def test_nonfinite_estimate_does_not_poison_next_metrics_update(
+    monkeypatch, invalid_estimate
+):
+    estimates = iter([invalid_estimate, 0.02])
+    monkeypatch.setattr(
+        "openhands.sdk.llm.utils.telemetry.litellm_completion_cost",
+        lambda **_: next(estimates),
+    )
+    response = ModelResponse(
+        model="gpt-4o",
+        choices=[],
+        usage={"prompt_tokens": 100, "completion_tokens": 10},
+    )
+    telemetry = Telemetry(model_name="gpt-4o", metrics=Metrics())
+    first = telemetry.on_response(response)
+    second = telemetry.on_response(response)
+    assert not first.costs
+    assert [entry.cost for entry in second.costs] == [0.02]
+    assert second.accumulated_cost == 0.02
+    assert [usage.prompt_tokens for usage in second.token_usages] == [100, 100]
+
+
 @pytest.mark.parametrize("cost", [0.0, -0.1, float("nan"), float("inf"), None])
 def test_invalid_or_absent_usage_cost_stays_unavailable(cost):
     response = ModelResponse(model="cost-auto", choices=[], usage={"cost": cost})
@@ -145,6 +185,43 @@ def test_responses_api_reported_cost():
     metrics = telemetry.on_response(response)
     assert metrics.accumulated_cost == cost
     assert len(metrics.costs) == 1
+
+
+def test_ambiguous_responses_cost_is_excluded_from_the_valuation_copy(monkeypatch):
+    monkeypatch.setattr(
+        "openhands.sdk.llm.utils.provider_usage.responses_usage_preserves_cost_type",
+        lambda: False,
+    )
+    response = ResponsesAPIResponse(
+        id="responses-cost",
+        created_at=1,
+        output=[],
+        usage=ResponseAPIUsage(
+            input_tokens=100, output_tokens=10, total_tokens=110, cost=1.0
+        ),
+    )
+    headers = {"x-litellm-response-cost": "invalid"}
+    hidden = {"headers": headers, "response_cost": 1.0}
+    response._hidden_params = hidden
+
+    def price(*, completion_response, **_):
+        assert completion_response.usage.cost is None
+        assert completion_response.usage.input_tokens == 100
+        assert completion_response.usage.output_tokens == 10
+        assert "headers" not in completion_response._hidden_params
+        assert "response_cost" not in completion_response._hidden_params
+        completion_response._hidden_params["estimated"] = True
+        completion_response.usage.cost = 0.02
+        return 0.02
+
+    monkeypatch.setattr(
+        "openhands.sdk.llm.utils.telemetry.litellm_completion_cost", price
+    )
+    telemetry = Telemetry(model_name="cost-auto", metrics=Metrics())
+    assert not telemetry.on_response(response).costs
+    assert response.usage is not None and response.usage.cost == 1.0
+    assert response._hidden_params == hidden
+    assert hidden == {"headers": headers, "response_cost": 1.0}
 
 
 @pytest.mark.parametrize("header", [None, "0", "0.09"])

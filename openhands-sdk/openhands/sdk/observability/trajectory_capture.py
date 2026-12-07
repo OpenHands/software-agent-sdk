@@ -16,7 +16,7 @@ from pathlib import Path
 from shutil import copyfileobj
 from threading import Lock, RLock, Thread
 from time import monotonic
-from typing import TYPE_CHECKING, Any, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 from zipfile import ZipFile
 
@@ -44,6 +44,10 @@ from openhands.sdk.observability.trajectory_writer import (
 
 if TYPE_CHECKING:
     from openhands.sdk.event.tool_outcomes import CommittedToolOutcome
+    from openhands.sdk.llm.utils.provider_usage import (
+        BodyCostSource,
+        ResponsesUsageObservation,
+    )
 
 
 logger = get_logger(__name__)
@@ -1333,28 +1337,6 @@ class UsageObservation:
     cost: float | None
 
 
-BodyCostSource = Literal["raw_responses_usage", "parsed_responses_usage"]
-
-
-class RawTerminalCost(TypedDict):
-    response_id: str
-    value: bool | int | float | str
-
-
-@dataclass(frozen=True)
-class ResponsesUsageObservation:
-    response: object
-    response_id: str
-    tokens: dict[str, int]
-    cost: float | None
-    cost_source: BodyCostSource
-    ambiguous: bool
-    raw_terminal_cost: RawTerminalCost | None
-
-    def matches(self, response: object, response_id: object) -> bool:
-        return self.response is response and self.response_id == response_id
-
-
 @dataclass
 class Attempt:
     request: Request
@@ -1366,6 +1348,7 @@ class Attempt:
     openai_adapter: bool = False
     streaming: bool = False
     responses_stream: bool = False
+    responses_buffered_wire: bool = False
     usage_observation: UsageObservation | None = None
     responses_usage: ResponsesUsageObservation | None = None
     header_cost_observed: bool = False
@@ -1680,6 +1663,7 @@ def record_usage(
     cost_origin: Literal[
         "stream_response",
         "raw_responses_stream_usage",
+        "raw_responses_buffered_usage",
         "raw_responses_usage",
         "strict_responses_usage",
     ]

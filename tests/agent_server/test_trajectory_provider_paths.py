@@ -316,14 +316,9 @@ async def test_responses_witnesses_delivery_separate_from_request_stream(
         row.record.data for row in records if row.record.kind == "attempt_usage"
     )
     reported = coverage(iter(records)).responses_stream_tokens_unavailable
-    if request_stream and not wire_stream:
-        assert usage["tokens"] is None
-        assert usage["usage_status"] == "usage_missing"
-        assert reported == [attempt_id]
-    else:
-        assert usage["tokens"] == {"prompt_tokens": 10, "completion_tokens": 0}
-        assert "usage_status" not in usage
-        assert reported == []
+    assert usage["tokens"] == {"prompt_tokens": 10, "completion_tokens": 0}
+    assert "usage_status" not in usage
+    assert reported == []
     with witness.read() as (_, items):
         assert any(
             record.data.get("key") == f"attempt_transport:{attempt_id}"
@@ -497,7 +492,7 @@ def test_responses_provider_census_verifies_instructions_and_temperature(
         legacy = compare_fingerprints([fingerprint(base)], historical)
         assert legacy["shadow_eligible"] is False
         assert legacy["shadow_gaps"] == ["provider_request_mismatch:1"]
-        assert legacy["delivery_authorization"] is None
+        assert legacy["strict_delivery_authorization"] is None
 
     historical_fields = (
         base
@@ -519,7 +514,7 @@ def test_responses_provider_census_verifies_instructions_and_temperature(
     assert report["shadow_eligible"] is matches
     assert report["shadow"]["responses_stream_tokens_unavailable"] == []
     if matches:
-        assert report["delivery_authorization"] is not None
+        assert report["strict_delivery_authorization"] is not None
     else:
         assert report["shadow_gaps"] == ["provider_request_mismatch:1"]
-        assert report["delivery_authorization"] is None
+        assert report["strict_delivery_authorization"] is None
