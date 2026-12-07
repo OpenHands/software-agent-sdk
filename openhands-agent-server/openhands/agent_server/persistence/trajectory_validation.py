@@ -3,9 +3,10 @@ import json
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import asdict, dataclass, field
-from heapq import heapify, heappop, heappush
+from heapq import heapify, heappop, heappush, nsmallest
+from itertools import islice
 from pathlib import PurePosixPath
-from typing import Any, Literal
+from typing import Any, Literal, Self
 from uuid import UUID
 
 from pydantic import (
@@ -15,6 +16,7 @@ from pydantic import (
     NonNegativeInt,
     TypeAdapter,
     field_validator,
+    model_validator,
 )
 
 from openhands.agent_server.persistence.trajectory_archive import (
@@ -112,7 +114,19 @@ class Admission(BaseModel):
     expected_through: NonNegativeInt | None = None
     expected_provider_requests: list[Hash] | None = None
     provider_request_observation: ProviderRequestObservation | None = None
+    provider_census_status: Literal["invalid"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     witness: WitnessFacts | None = None
+
+    @model_validator(mode="after")
+    def _check_census_status(self) -> Self:
+        if self.provider_census_status is not None and (
+            self.expected_provider_requests is not None
+            or self.provider_request_observation is not None
+        ):
+            raise ValueError("An invalid census cannot supply provider requests")
+        return self
 
     @property
     def provider_fingerprint_version(self) -> ProviderFingerprintVersion:
@@ -608,6 +622,8 @@ _PROVIDER_BOUNDARY_UNVERIFIED = "provider_request_boundary_unverified"
 
 
 def _provider_observation_gap(admission: Admission) -> str | None:
+    if admission.provider_census_status == "invalid":
+        return "invalid_provider_census"
     observation = admission.provider_request_observation
     if observation is None:
         if admission.expected_provider_requests is not None:
@@ -665,6 +681,29 @@ def _provider_census_gap(
     return None
 
 
+_MAX_PROVIDER_LOCATORS = 16
+
+
+def _provider_count_locators(
+    expected: list[str], observed: list[ProviderInterval]
+) -> dict[str, str]:
+    balance = Counter(expected)
+    balance.subtract(interval.digest for interval in observed)
+    expected_positions = islice(
+        (i for i, request in enumerate(expected, 1) if balance[request] > 0),
+        _MAX_PROVIDER_LOCATORS,
+    )
+    observed_sequences = nsmallest(
+        _MAX_PROVIDER_LOCATORS,
+        {interval.start for interval in observed if balance[interval.digest] < 0},
+    )
+    locators = {
+        "expected_positions": ",".join(map(str, expected_positions)),
+        "observed_sequences": ",".join(map(str, observed_sequences)),
+    }
+    return {key: value for key, value in locators.items() if value}
+
+
 def compare(
     admission: Admission,
     shadow: Coverage,
@@ -694,12 +733,23 @@ def compare(
     unenumerated = sorted(scope.runs - scope.independent_runs)
     gaps = _partial_state(shadow) + shadow.proof_gaps
     expected_requests = admission.expected_provider_requests
-    provider_gaps = (
-        _provider_observation_gap(admission),
+    request_gap = (
         _provider_census_gap(expected_requests, shadow.provider_intervals)
         if expected_requests is not None
-        else None,
+        else None
     )
+    if (
+        request_gap is not None
+        and request_gap.startswith("provider_request_count:")
+        and expected_requests is not None
+        and shadow.provider_intervals is not None
+    ):
+        diagnostics.scoped_gap(
+            "integrity:provider_request_count",
+            request_gap,
+            **_provider_count_locators(expected_requests, shadow.provider_intervals),
+        )
+    provider_gaps = (_provider_observation_gap(admission), request_gap)
     gaps.extend(gap for gap in provider_gaps if gap is not None)
     has_final_hop = _has_provider_final_hop(admission)
     provider_requests_verified = has_final_hop and not any(provider_gaps)
