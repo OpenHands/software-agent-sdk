@@ -18,7 +18,6 @@ from pydantic import (
     PrivateAttr,
     SecretStr,
     TypeAdapter,
-    ValidationError,
     model_validator,
 )
 
@@ -63,7 +62,13 @@ class UsageSnapshot:
         return self.prompt_tokens > 0 or self.completion_tokens > 0
 
 
-def normalize_usage(usage: Usage | ResponseAPIUsage | None) -> UsageSnapshot | None:
+def _reported_token_count(value: object) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def normalize_usage(
+    usage: Usage | ResponseAPIUsage | Mapping[str, object] | None,
+) -> UsageSnapshot | None:
     """Return a :class:`UsageSnapshot` for either provider usage shape.
 
     ``None`` means "no token accounting": the provider reported no usage, or
@@ -121,12 +126,36 @@ def normalize_usage(usage: Usage | ResponseAPIUsage | None) -> UsageSnapshot | N
             ),
         )
 
+    if isinstance(usage, Mapping):
+        prompt = _reported_token_count(usage.get("input_tokens"))
+        completion = _reported_token_count(usage.get("output_tokens"))
+        if prompt is None or completion is None:
+            return None
+        input_details = usage.get("input_tokens_details")
+        output_details = usage.get("output_tokens_details")
+        cached = (
+            input_details.get("cached_tokens")
+            if isinstance(input_details, Mapping)
+            else None
+        )
+        reasoning = (
+            output_details.get("reasoning_tokens")
+            if isinstance(output_details, Mapping)
+            else None
+        )
+        return UsageSnapshot(
+            prompt_tokens=prompt,
+            completion_tokens=completion,
+            reasoning_tokens=_reported_token_count(reasoning) or 0,
+            cache_read_tokens=_reported_token_count(cached) or 0,
+        )
+
     return None
 
 
 def _response_usage(
     resp: ModelResponse | ResponsesAPIResponse,
-) -> Usage | ResponseAPIUsage | None:
+) -> Usage | ResponseAPIUsage | Mapping[str, object] | None:
     """Return the usage object a response carries, if any.
 
     ``ResponsesAPIResponse`` declares ``usage`` as a field. ``ModelResponse``
@@ -135,16 +164,8 @@ def _response_usage(
     typed equivalent of probing for a possibly-absent attribute.
     """
     if isinstance(resp, ResponsesAPIResponse):
-        usage = resp.usage
-        if isinstance(usage, dict):
-            # LiteLLM can return an unvalidated mapping when cost parsing fails.
-            try:
-                return ResponseAPIUsage.model_validate(
-                    usage | {"cost": reported_cost(usage.get("cost"))}
-                )
-            except ValidationError:
-                return None
-        return usage
+        # LiteLLM falls back to the raw mapping if usage validation fails.
+        return resp.usage
     if isinstance(resp, ModelResponse):
         extra = resp.model_extra
         if not extra:
@@ -533,7 +554,10 @@ class Telemetry(BaseModel):
             # Read the typed field directly, without serializing all token details.
             # LiteLLM deletes absent optional Usage attributes after construction.
             try:
-                cost = reported_cost(usage.cost) if usage is not None else None
+                if isinstance(usage, Mapping):
+                    cost = reported_cost(usage.get("cost"))
+                else:
+                    cost = reported_cost(usage.cost) if usage is not None else None
             except AttributeError:
                 cost = None
             # Zero usage can be a gateway's unavailable-price placeholder. Keep

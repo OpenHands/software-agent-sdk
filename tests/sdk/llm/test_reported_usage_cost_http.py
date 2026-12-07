@@ -15,7 +15,7 @@ from openhands.sdk.llm import Message, TextContent
 @pytest.fixture
 def reported_cost_provider():
     requests = []
-    charges: list[tuple[str | None, str | float | None]] = []
+    charges: list[tuple[str | None, dict[str, object]]] = []
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
@@ -24,16 +24,15 @@ def reported_cost_provider():
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append(body)
-            header, cost = charges.pop(0) if charges else (None, 0.04)
+            header, usage_values = charges.pop(0) if charges else (None, {"cost": 0.04})
             base = {"id": "reported-cost", "model": body["model"], "created": 1}
             responses_api = self.path.endswith("/responses")
-            usage: dict[str, int | float | str] = {"total_tokens": 110}
+            usage: dict[str, object] = {"total_tokens": 110}
             if responses_api:
                 usage.update(input_tokens=100, output_tokens=10)
             else:
                 usage.update(prompt_tokens=100, completion_tokens=10)
-            if cost is not None:
-                usage["cost"] = cost
+            usage.update(usage_values)
             if responses_api:
                 response = {
                     "id": base["id"],
@@ -185,14 +184,32 @@ async def test_wire_cost_and_nonfinite_usage_through_http(
     base_url, requests, charges = reported_cost_provider
     charges.extend(
         [
-            (None, "NaN"),
-            ("inf", "Infinity"),
-            ("0", 0.04),
-            ("0.03", 0.04),
-            (None, "1,2"),
-            ("0.02", "1,2"),
+            (None, {"cost": "NaN"}),
+            ("inf", {"cost": "Infinity"}),
+            ("0", {"cost": 0.04}),
+            ("0.03", {"cost": 0.04}),
+            (None, {"cost": "1,2"}),
+            ("0.02", {"cost": "1,2"}),
         ]
     )
+    expected_costs = [None, None, 0.0, 0.03, None, 0.02]
+    expected_reasoning = [0] * 6
+    if api == "responses":
+        charges.extend(
+            [
+                (None, {"total_tokens": "1,2", "cost": 0.04}),
+                (
+                    None,
+                    {
+                        "input_tokens_details": {"cached_tokens": "n/a"},
+                        "output_tokens_details": {"reasoning_tokens": 4},
+                        "cost": 0.08,
+                    },
+                ),
+            ]
+        )
+        expected_costs.extend([0.04, 0.08])
+        expected_reasoning.extend([0, 4])
     monkeypatch.setattr(
         "openhands.sdk.llm.utils.telemetry.litellm_completion_cost", lambda **_: "n/a"
     )
@@ -212,7 +229,8 @@ async def test_wire_cost_and_nonfinite_usage_through_http(
     ]
     callback = (lambda _: None) if streaming else None
 
-    for total in (0.0, 0.0, 0.0, 0.03, 0.03, 0.05):
+    total = 0.0
+    for cost in expected_costs:
         if api == "responses":
             result = (
                 await llm.aresponses(messages, on_token=callback)
@@ -226,20 +244,33 @@ async def test_wire_cost_and_nonfinite_usage_through_http(
                 else llm.completion(messages, on_token=callback)
             )
         assert result.message.content == [TextContent(text="ok")]
-        assert result.metrics.accumulated_cost == total
+        total += cost or 0.0
+        assert result.metrics.accumulated_cost == pytest.approx(total)
 
-    assert len(requests) == 6
-    assert [bool(request.get("stream")) for request in requests] == [streaming] * 6
-    assert [cost.cost for cost in llm.metrics.costs] == [0.0, 0.03, 0.02]
-    assert [usage.prompt_tokens for usage in llm.metrics.token_usages] == [100] * 6
-    assert [usage.completion_tokens for usage in llm.metrics.token_usages] == [10] * 6
+    count = len(expected_costs)
+    assert [bool(request.get("stream")) for request in requests] == [streaming] * count
+    assert [cost.cost for cost in llm.metrics.costs] == [
+        cost for cost in expected_costs if cost is not None
+    ]
+    assert [usage.prompt_tokens for usage in llm.metrics.token_usages] == [100] * count
+    assert [usage.completion_tokens for usage in llm.metrics.token_usages] == [
+        10
+    ] * count
+    assert [usage.reasoning_tokens for usage in llm.metrics.token_usages] == (
+        expected_reasoning
+    )
     logs = [
         json.loads(path.read_text(), parse_constant=_reject_json_constant)
         for path in tmp_path.glob("*.json")
     ]
-    assert sorted(log["cost"] for log in logs) == [0.0, 0.0, 0.0, 0.0, 0.02, 0.03]
-    assert [log["usage_summary"]["prompt_tokens"] for log in logs] == [100] * 6
-    assert [log["usage_summary"]["completion_tokens"] for log in logs] == [10] * 6
+    assert sorted(log["cost"] for log in logs) == sorted(
+        cost or 0.0 for cost in expected_costs
+    )
+    assert [log["usage_summary"]["prompt_tokens"] for log in logs] == [100] * count
+    assert [log["usage_summary"]["completion_tokens"] for log in logs] == [10] * count
+    assert sorted(log["usage_summary"]["reasoning_tokens"] for log in logs) == (
+        expected_reasoning
+    )
 
 
 def test_reported_cost_survives_conversation_restart(reported_cost_provider, tmp_path):
