@@ -18,6 +18,7 @@ from pydantic import (
     PrivateAttr,
     SecretStr,
     TypeAdapter,
+    ValidationError,
     model_validator,
 )
 
@@ -133,7 +134,16 @@ def _response_usage(
     typed equivalent of probing for a possibly-absent attribute.
     """
     if isinstance(resp, ResponsesAPIResponse):
-        return resp.usage
+        usage = resp.usage
+        if isinstance(usage, dict):
+            # LiteLLM can return an unvalidated mapping when cost parsing fails.
+            try:
+                return ResponseAPIUsage.model_validate(
+                    usage | {"cost": reported_cost(usage.get("cost"))}
+                )
+            except ValidationError:
+                return None
+        return usage
     if isinstance(resp, ModelResponse):
         extra = resp.model_extra
         if not extra:
