@@ -22,6 +22,7 @@ import asyncio
 import contextvars
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
 from typing import TYPE_CHECKING
 
 from openhands.sdk.conversation.cancellation import CancellationToken
@@ -46,6 +47,14 @@ logger = get_logger(__name__)
 
 #: Unexpected internal failure - should surface as a diagnostic, not an outcome.
 _INTERNAL = ErrorClassification(kind=FailureKind.INTERNAL, retryable=False)
+
+
+class _ToolBatchCancelled(asyncio.CancelledError):
+    """Cancellation carrying only results completed before batch teardown."""
+
+    def __init__(self, results_by_id: dict[str, list[Event]]) -> None:
+        super().__init__()
+        self.results_by_id = results_by_id
 
 
 class ParallelToolExecutor:
@@ -158,48 +167,47 @@ class ParallelToolExecutor:
         def _resolve(ae: ActionEvent) -> ToolDefinition | None:
             return tools.get(ae.tool_name) if tools else None
 
-        if len(action_events) == 1 or self._max_workers == 1:
-            # Not the shared default executor: arun() holds the conversation
-            # state lock across this await, and callers waiting on that lock
-            # (state snapshots, send_message) park default-executor threads.
-            # Once they fill it, the tool never starts and the lock is never
-            # released. Shut down without waiting so an interrupt that cancels
-            # this await does not block the event loop on the tool thread.
-            pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="aexecute_seq")
-            try:
-                return [
-                    await self._arun_safe(
-                        action,
-                        tool_runner,
-                        _resolve(action),
-                        cancel_token,
-                        pool,
-                        span_owner,
-                    )
-                    for action in action_events
-                ]
-            finally:
-                pool.shutdown(wait=False)
+        completed: dict[str, list[Event]] = {}
+        completed_lock = Lock()
 
-        with ThreadPoolExecutor(
-            max_workers=self._max_workers,
-            thread_name_prefix="aexecute_batch",
-        ) as pool:
-            return list(
-                await asyncio.gather(
-                    *[
-                        self._arun_safe(
-                            action,
-                            tool_runner,
-                            _resolve(action),
-                            cancel_token,
-                            pool,
-                            span_owner,
-                        )
-                        for action in action_events
-                    ]
-                )
+        def record_result(action: ActionEvent, events: list[Event]) -> None:
+            # Only the event-loop thread may emit events into the conversation.
+            with completed_lock:
+                completed[action.id] = events
+
+        # Keep even serial calls off the shared default executor: its threads
+        # can all be waiting for the conversation state lock held by arun().
+        sequential = len(action_events) == 1 or self._max_workers == 1
+        pool = ThreadPoolExecutor(
+            max_workers=1 if sequential else self._max_workers,
+            thread_name_prefix="aexecute_seq" if sequential else "aexecute_batch",
+        )
+
+        async def run(action: ActionEvent) -> list[Event]:
+            return await self._arun_safe(
+                action,
+                tool_runner,
+                _resolve(action),
+                cancel_token,
+                pool,
+                span_owner,
+                on_result=record_result,
             )
+
+        try:
+            if sequential:
+                return [await run(action) for action in action_events]
+            return list(
+                await asyncio.gather(*(run(action) for action in action_events))
+            )
+        except asyncio.CancelledError as exc:
+            # Late completions must not change the results persisted on interrupt.
+            with completed_lock:
+                results = completed.copy()
+            raise _ToolBatchCancelled(results) from exc
+        finally:
+            # A tool that ignores interrupt must not block the event loop.
+            pool.shutdown(wait=False, cancel_futures=True)
 
     async def _arun_safe(
         self,
@@ -209,6 +217,8 @@ class ParallelToolExecutor:
         cancel_token: CancellationToken | None = None,
         executor: ThreadPoolExecutor | None = None,
         span_owner: object | None = None,
+        *,
+        on_result: Callable[[ActionEvent, list[Event]], None] | None = None,
     ) -> list[Event]:
         """Run :meth:`_run_safe` in a thread via ``run_in_executor``.
 
@@ -235,7 +245,7 @@ class ParallelToolExecutor:
         ctx = contextvars.copy_context()
 
         def run_in_caller_context() -> list[Event]:
-            return ctx.run(
+            events = ctx.run(
                 self._run_safe,
                 action,
                 tool_runner,
@@ -243,6 +253,9 @@ class ParallelToolExecutor:
                 cancel_token,
                 span_owner,
             )
+            if on_result is not None:
+                on_result(action, events)
+            return events
 
         fut = loop.run_in_executor(executor, run_in_caller_context)
         try:
