@@ -612,14 +612,14 @@ def _read_config_file(path: Path) -> dict[str, Any]:
 def export_session_api_key(config: Config) -> None:
     """Publish the server's first session key to the process environment.
 
-    In-process callers of this server read the key from the environment:
-    the ``start_child_conversation`` tool and the managed LLM key refresh look
-    at ``OH_SESSION_API_KEYS_0`` / ``SESSION_API_KEY``, which is the contract
-    the Docker and remote runtimes meet by setting one of them before the
-    server boots. A key delivered through a config file or ``POST /api/init``
-    exists only in :class:`Config` until it is exported here. The effective
-    key always wins, so a dormant process that booted with one key and was
-    initialized with another ends up with the one it authenticates with.
+    Kept for callers that still read the key from the environment: the managed
+    LLM key refresh header template and launchers other than this server, via
+    ``OH_SESSION_API_KEYS_0`` / ``SESSION_API_KEY``. This server's own tools
+    use the in-memory internal credential instead. A key delivered through a
+    config file or ``POST /api/init`` exists only in :class:`Config` until it
+    is exported here. The effective key always wins, so a dormant process that
+    booted with one key and was initialized with another ends up with the one
+    it authenticates with.
     """
     if config.session_api_keys:
         os.environ[V1_SESSION_API_KEY_ENV] = config.session_api_keys[0]

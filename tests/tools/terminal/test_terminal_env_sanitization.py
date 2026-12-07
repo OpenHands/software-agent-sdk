@@ -5,6 +5,7 @@ import tempfile
 import pytest
 from rich.text import Text
 
+from openhands.sdk.utils.internal_credential import internal_credential_headers
 from openhands.tools.terminal.definition import TerminalAction, TerminalObservation
 from openhands.tools.terminal.impl import TerminalExecutor
 from openhands.tools.terminal.terminal import create_terminal_session
@@ -57,3 +58,25 @@ def test_pooled_terminal_does_not_expose_sanitized_env_vars():
             executor.close()
 
     _assert_sanitized(obs)
+
+
+@pytest.mark.parametrize("terminal_type", ["tmux", "subprocess"])
+def test_terminal_session_cannot_read_the_internal_credential(terminal_type):
+    credential = internal_credential_headers()["X-Session-API-Key"]
+    with tempfile.TemporaryDirectory() as work_dir:
+        session = create_terminal_session(
+            work_dir=work_dir, terminal_type=terminal_type
+        )
+        session.initialize()
+        try:
+            obs = session.execute(
+                TerminalAction(
+                    command="env; tr '\\0' '\\n' < /proc/self/environ; echo done"
+                )
+            )
+        finally:
+            session.close()
+
+    output = Text.from_ansi(obs.text).plain
+    assert "done" in output
+    assert credential not in output
