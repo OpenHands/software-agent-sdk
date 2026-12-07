@@ -490,7 +490,9 @@ class ShadowCapture:
                     ):
                         if stream is not None:
                             backup = Path(spool) / name
-                            manifest[name] = stream.backup(backup)
+                            manifest[name] = stream.backup(
+                                backup, deadline=lambda: self._writer.shutdown_deadline
+                            )
                             archive.write(backup, name)
                             backup.unlink()
                     if self._checkpoint_witness is not None:

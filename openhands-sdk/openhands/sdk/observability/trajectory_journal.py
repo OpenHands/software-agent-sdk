@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from itertools import zip_longest
 from pathlib import Path
 from threading import RLock
+from time import monotonic
 from typing import IO, Any, Literal
 from uuid import uuid4
 
@@ -175,9 +176,21 @@ class Journal:
                 with self._connect() as db:
                     db.execute("INSERT OR IGNORE INTO metadata VALUES ('fenced', '1')")
 
-    def backup(self, path: Path) -> int:
-        with self._connect() as source, closing(sqlite3.connect(path)) as target:
-            source.backup(target)
+    def backup(self, path: Path, *, deadline: Callable[[], float] | None = None) -> int:
+        def check_deadline(*_: int) -> None:
+            if deadline is not None and monotonic() >= deadline():
+                raise TimeoutError("Trajectory checkpoint backup deadline expired")
+
+        check_deadline()
+        timeout = 0.05 if deadline is not None else 5.0
+        with (
+            self._connect() as source,
+            closing(sqlite3.connect(path, timeout=timeout)) as target,
+        ):
+            if deadline is None:
+                source.backup(target)
+            else:
+                source.backup(target, pages=256, progress=check_deadline, sleep=0.05)
             target.execute("PRAGMA journal_mode = DELETE")
             return int(
                 target.execute(
