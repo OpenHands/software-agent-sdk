@@ -9,10 +9,12 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from openhands.agent_server.config import Config
+from openhands.sdk.utils.internal_credential import is_internal_credential
 
 
 class CredentialKind(StrEnum):
     SESSION_API_KEY = "session_api_key"
+    INTERNAL = "internal"
     ANONYMOUS = "anonymous"
 
 
@@ -42,7 +44,10 @@ def authenticate(config: Config, *presented: str | None) -> Principal | None:
 
     ``presented`` holds every credential value the caller found in a source the
     endpoint accepts (header, bearer token, cookie, query, first frame).
+    The process's own internal credential is accepted wherever a session key is.
     """
+    if any(is_internal_credential(candidate) for candidate in presented):
+        return Principal(CredentialKind.INTERNAL)
     if not config.session_api_keys:
         return ANONYMOUS
     for candidate in presented:
@@ -52,6 +57,6 @@ def authenticate(config: Config, *presented: str | None) -> Principal | None:
 
 
 def primary_session_api_key(config: Config) -> str | None:
-    """The session key this server presents when it calls out or a peer must
-    prove it knows the server's credential (webhooks, VSCode, MCP OAuth)."""
+    """The session key this server presents to outside peers that must know the
+    server's credential (webhook subscribers, MCP OAuth write-back)."""
     return config.session_api_keys[0] if config.session_api_keys else None

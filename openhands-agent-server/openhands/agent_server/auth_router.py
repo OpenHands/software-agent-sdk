@@ -24,6 +24,7 @@ from fastapi import APIRouter, Request, Response, status
 from openhands.agent_server.dependencies import WORKSPACE_SESSION_COOKIE_NAME
 from openhands.agent_server.errors import error_responses
 from openhands.sdk.errors import Unauthenticated
+from openhands.sdk.utils.internal_credential import is_internal_credential
 
 
 auth_router = APIRouter(prefix="/auth", tags=["Auth"])
@@ -163,6 +164,8 @@ async def create_workspace_session(request: Request, response: Response) -> Resp
     workspace HTML cannot read it back.
     """
     session_api_key = request.headers.get("x-session-api-key", "")
+    if is_internal_credential(session_api_key):
+        raise Unauthenticated()
     _set_workspace_cookie(
         response,
         value=session_api_key,

@@ -20,7 +20,7 @@ from openhands.sdk.tool.tool import ToolExecutor
 from openhands.tools.child_conversation.impl import (
     internal_server_url,
     response_detail,
-    session_api_key_headers,
+    server_auth_headers,
 )
 from openhands.tools.conversation_mentions.definition import (
     ConversationMentionsObservation,
@@ -92,9 +92,10 @@ class FindConversationsExecutor(
         self._transport = transport
 
     def _client(self) -> httpx.Client:
+        base_url = self.server_url or internal_server_url()
         return httpx.Client(
-            base_url=self.server_url or internal_server_url(),
-            headers=session_api_key_headers(),
+            base_url=base_url,
+            headers=server_auth_headers(base_url),
             timeout=self.timeout,
             transport=self._transport,
         )
@@ -169,9 +170,10 @@ class ReadConversationExecutor(
         self._transport = transport
 
     def _client(self) -> httpx.Client:
+        base_url = self.server_url or internal_server_url()
         return httpx.Client(
-            base_url=self.server_url or internal_server_url(),
-            headers=session_api_key_headers(),
+            base_url=base_url,
+            headers=server_auth_headers(base_url),
             timeout=self.timeout,
             transport=self._transport,
         )

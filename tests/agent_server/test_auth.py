@@ -8,6 +8,7 @@ from openhands.agent_server.auth import (
     primary_session_api_key,
 )
 from openhands.agent_server.config import Config
+from openhands.sdk.utils.internal_credential import internal_credential_headers
 
 
 def test_no_credentials_configured_authenticates_everyone_as_anonymous():
@@ -24,6 +25,16 @@ def test_valid_session_key_is_authenticated():
 
     assert principal is not None
     assert principal.kind is CredentialKind.SESSION_API_KEY
+
+
+@pytest.mark.parametrize("session_api_keys", [[], ["secret"]])
+def test_internal_credential_is_its_own_principal_kind(session_api_keys):
+    internal = internal_credential_headers()["X-Session-API-Key"]
+
+    principal = authenticate(Config(session_api_keys=session_api_keys), internal)
+
+    assert principal is not None
+    assert principal.kind is CredentialKind.INTERNAL
 
 
 @pytest.mark.parametrize("presented", [(), (None,), ("",), ("wrong",), (None, "x")])

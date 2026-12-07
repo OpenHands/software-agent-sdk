@@ -8,7 +8,6 @@ import sys
 from pathlib import Path
 from urllib.parse import quote, urlencode
 
-from openhands.agent_server.auth import primary_session_api_key
 from openhands.agent_server.config import Config
 from openhands.sdk.logger import get_logger
 from openhands.sdk.utils import sanitized_env
@@ -102,20 +101,6 @@ class VSCodeService:
                     await asyncio.gather(self._output_task, return_exceptions=True)
                     self._output_task = None
                 self.process = None
-
-    async def set_connection_token(self, connection_token: str) -> None:
-        """Restart a running server with a new connection token.
-
-        The editor adapter reads its token only at startup, so the server is
-        stopped and started again with the new one. A server that is not
-        running keeps its token, so ``get_vscode_url`` doesn't advertise a
-        server that isn't there (for example, in images without VSCode).
-        """
-        if not self.is_running() or connection_token == self.connection_token:
-            return
-        self.connection_token = connection_token
-        await self.stop()
-        await self.start()
 
     def get_vscode_url(
         self,
@@ -310,6 +295,5 @@ def create_vscode_service(config: Config) -> VSCodeService | None:
         return None
     return VSCodeService(
         port=config.vscode_port,
-        connection_token=primary_session_api_key(config),
         server_base_path=config.vscode_base_path,
     )
