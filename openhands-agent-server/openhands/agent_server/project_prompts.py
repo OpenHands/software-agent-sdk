@@ -168,6 +168,25 @@ def paused_line(title: str | None, conversation_id: UUID) -> str:
     )
 
 
+SYSTEM_PREFIX = "[System: "
+
+
+def source_conversation_note(title: str | None, conversation_id: UUID) -> str:
+    """The first message of a coordinator whose project the user started from
+    another conversation."""
+    return (
+        f"{SYSTEM_PREFIX}the user started this project from the conversation "
+        f"{_name(title, conversation_id)}.] Read that conversation with "
+        "read_conversation. If you need more of its history than that "
+        "returns, look the conversation up on this server by its id, "
+        f"{conversation_id.hex}, for example with the OpenHands SDK skill, or "
+        "with the OpenHands API if you are running in a cloud sandbox. "
+        "A suggestion for your first step: save what is useful there to "
+        "project memory, such as the user's goal, preferences and decisions, "
+        "so later conversations in the project start with it."
+    )
+
+
 def update_text(text: str | None) -> str:
     """The member's final message, cut to :data:`UPDATE_TEXT_MAX`."""
     text = (text or "").strip()
