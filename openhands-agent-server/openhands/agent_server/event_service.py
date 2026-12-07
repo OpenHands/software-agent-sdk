@@ -1543,8 +1543,12 @@ class EventService:
             mcp_startup_budget=MCP_STARTUP_BUDGET_SECONDS,
         )
 
-        conversation.set_confirmation_policy(self.stored.confirmation_policy)
-        conversation.set_security_analyzer(self.stored.security_analyzer)
+        # meta.json holds the create-time policy and analyzer. On resume,
+        # base_state.json already holds the current ones (possibly changed via
+        # the API since), so only seed them on a new conversation.
+        if not base_state_exists:
+            conversation.set_confirmation_policy(self.stored.confirmation_policy)
+            conversation.set_security_analyzer(self.stored.security_analyzer)
         # On resume the agent was unknown at construction time (loaded from
         # base_state.json), so decide token streaming now and disable it when the
         # resolved agent can't emit token callbacks.
@@ -2506,6 +2510,18 @@ class EventService:
                 )
 
         await self.run_state_op(self._conversation.update_secrets, secrets)
+        # base_state.json now holds these values. Do not let create-time
+        # secrets from meta.json override them on the next resume.
+        if stored.secrets.keys() & secrets.keys():
+            stored = stored.model_copy(
+                update={
+                    "secrets": {
+                        name: value
+                        for name, value in stored.secrets.items()
+                        if name not in secrets
+                    }
+                }
+            )
         if stored is not self.stored:
             await self.save_meta(stored)
 
