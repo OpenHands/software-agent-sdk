@@ -246,7 +246,7 @@ def test_provider_count_tag_locates_repeated_and_extra_requests(enrolled_archive
     assert not report["provider_requests_verified"]
 
 
-def test_corrupt_census_fallback_preserves_independent_witness(
+def test_corrupt_census_keeps_independent_witness_by_default(
     tmp_path, monkeypatch, capsys, enrolled_archive
 ):
     store, ref, original, receipts, _, witness = enrolled_archive
@@ -272,13 +272,7 @@ def test_corrupt_census_fallback_preserves_independent_witness(
         "--provider-final-hop-requests",
         str(source),
     ]
-    monkeypatch.setattr(sys, "argv", args)
-    with pytest.raises(SystemExit) as failure:
-        main()
-    assert failure.value.code == 2
-    assert not capsys.readouterr().out
-
-    fallback = [*args, "--allow-invalid-provider-census"]
+    fallback = args
     monkeypatch.setattr(sys, "argv", fallback)
     main()
     admission_bytes = capsys.readouterr().out.encode()
@@ -353,6 +347,27 @@ def test_readable_conflicting_records_carry_an_integrity_tag(tmp_path):
         "ids": {"conversation_id": "conversation", "run_id": "run"},
         "detail": "conflicting_evidence:run_end:run",
     } in report["delivery_authorization"]["delivery_limitations"]
+
+
+def test_repeated_diagnostics_are_bounded_per_code_and_scope(tmp_path):
+    journal = Journal(tmp_path / "spool", "conversation")
+    for index in range(40):
+        journal.append("run_start", {}, run_id=f"run-{index:02}")
+    store = DirectoryStore(tmp_path / "archive")
+    report = compare_verified_archive(store, seal_journal(journal, store))
+    tags = report["delivery_authorization"]["delivery_limitations"]
+    unfinished = [tag for tag in tags if tag["code"] == "incomplete:unfinished_run"]
+    assert len(unfinished) == 16
+    assert {
+        "code": "incomplete:diagnostics_truncated",
+        "scope": "conversation",
+        "ids": {"conversation_id": "conversation"},
+        "detail": "incomplete:unfinished_run:run:24",
+    } in tags
+    assert report["shadow_diagnostic_counts"]["incomplete:unfinished_run"] == 40
+    assert report["delivery_authorization"]["diagnostics_sha256"] == digest(
+        encode(tags)
+    )
 
 
 def test_lifecycle_lookup_failure_refuses_comparison(enrolled_archive, monkeypatch):

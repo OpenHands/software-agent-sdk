@@ -4,8 +4,8 @@ import asyncio
 import hashlib
 import math
 import os
-from collections.abc import Awaitable, Callable, Coroutine, Iterator
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import cache, wraps
@@ -450,17 +450,30 @@ class ShadowCapture:
         record_id: str | None = None,
         payloads: tuple[Any, ...] = (),
     ) -> None:
-        sink = self._sink
-        run_id, scoped = self._scope()
-        with sink._lock_for_write() as acquired:
-            if not acquired or sink._closed:
-                return
-            through = self._append(kind, data, record_id, payloads, run_id)
+        through, scoped = self._submit_record(kind, data, record_id, payloads)
         if through is not None and (
             not scoped
             or kind in ("run_start", "run_end", "tool_result", "tool_late_result")
         ):
-            sink.flush(through)
+            self._sink.flush(through)
+
+    def append_nowait(self, kind: str, data: dict[str, Any]) -> int | None:
+        """Append without waiting for durability; return the watermark to flush."""
+        return self._submit_record(kind, data, None, ())[0]
+
+    def _submit_record(
+        self,
+        kind: str,
+        data: dict[str, Any],
+        record_id: str | None,
+        payloads: tuple[Any, ...],
+    ) -> tuple[int | None, bool]:
+        sink = self._sink
+        run_id, scoped = self._scope()
+        with sink._lock_for_write() as acquired:
+            if not acquired or sink._closed:
+                return None, scoped
+            return self._append(kind, data, record_id, payloads, run_id), scoped
 
     def _append(
         self,
@@ -849,11 +862,7 @@ def _child_capture_scope(child: ShadowCapture | None) -> Iterator[None]:
 
 
 @contextmanager
-def capture_run(
-    capture: ShadowCapture | None,
-    branch_head: Callable[[], str | None],
-    outcome: Callable[[], str],
-) -> Iterator[None]:
+def _run_scope(capture: ShadowCapture | None) -> Iterator[Run | None]:
     run = None
     if capture is not None:
         admitted = _ADMISSION.get()
@@ -868,17 +877,40 @@ def capture_run(
     request_token = _REQUEST.set(None)
     attempt_token = _ATTEMPT.set(None)
     try:
+        yield run
+    finally:
+        _ATTEMPT.reset(attempt_token)
+        _REQUEST.reset(request_token)
+        _TOOL_ACTION.reset(action_token)
+        _OPERATION.reset(operation_token)
+        _RUN.reset(run_token)
+
+
+def _run_start(
+    capture: ShadowCapture, branch_head: Callable[[], str | None]
+) -> dict[str, Any]:
+    return {
+        "branch_head": branch_head(),
+        "origin": capture.origin,
+        "sdk_version": _sdk_version(),
+    }
+
+
+def _failed_status(error: BaseException) -> str:
+    return "cancelled" if isinstance(error, asyncio.CancelledError) else "error"
+
+
+@contextmanager
+def capture_run(
+    capture: ShadowCapture | None,
+    branch_head: Callable[[], str | None],
+    outcome: Callable[[], str],
+) -> Iterator[None]:
+    with _run_scope(capture) as run:
         if capture is None:
             yield
             return
-        capture.append(
-            "run_start",
-            {
-                "branch_head": branch_head(),
-                "origin": capture.origin,
-                "sdk_version": _sdk_version(),
-            },
-        )
+        capture.append("run_start", _run_start(capture, branch_head))
 
         def finish(status: str) -> None:
             head = branch_head()
@@ -889,19 +921,65 @@ def capture_run(
         try:
             yield
         except BaseException as error:
-            status = (
-                "cancelled" if isinstance(error, asyncio.CancelledError) else "error"
-            )
-            finish(status)
+            finish(_failed_status(error))
             raise
         else:
             finish(outcome())
-    finally:
-        _ATTEMPT.reset(attempt_token)
-        _REQUEST.reset(request_token)
-        _TOOL_ACTION.reset(action_token)
-        _OPERATION.reset(operation_token)
-        _RUN.reset(run_token)
+
+
+async def _flush_off_loop(capture: ShadowCapture, through: int | None) -> None:
+    if through is None:
+        return
+    task = asyncio.current_task()
+    flushed = asyncio.ensure_future(asyncio.to_thread(capture.flush, through))
+    cancelled = False
+    while not flushed.done():
+        try:
+            await asyncio.shield(flushed)
+        except asyncio.CancelledError:
+            if task is None:
+                raise
+            task.uncancel()
+            cancelled = True
+    flushed.result()
+    if cancelled and task is not None:
+        # Re-deliver where a blocking flush would have surfaced it.
+        task.cancel()
+
+
+@asynccontextmanager
+async def acapture_run(
+    capture: ShadowCapture | None,
+    branch_head: Callable[[], str | None],
+    outcome: Callable[[], str],
+) -> AsyncIterator[None]:
+    with _run_scope(capture) as run:
+        if capture is None:
+            yield
+            return
+        await _flush_off_loop(
+            capture,
+            capture.append_nowait("run_start", _run_start(capture, branch_head)),
+        )
+
+        async def finish(status: str) -> None:
+            head = branch_head()
+            await _flush_off_loop(
+                capture,
+                capture.append_nowait(
+                    "run_end", {"status": status, "branch_head": head}
+                ),
+            )
+            if run is not None and head is not None:
+                capture.last_run = (run.run_id, head)
+
+        try:
+            yield
+        except BaseException as error:
+            await finish(_failed_status(error))
+            raise
+        else:
+            await finish(outcome())
 
 
 @dataclass

@@ -2,6 +2,7 @@ import argparse
 import json
 import re
 import sqlite3
+import sys
 from pathlib import Path
 from uuid import UUID
 
@@ -105,11 +106,6 @@ def main() -> None:
         "--provider-final-hop-requests",
         type=Path,
         help="Independent request recording at the provider-facing boundary",
-    )
-    witness.add_argument(
-        "--allow-invalid-provider-census",
-        action="store_true",
-        help="Keep the independently read witness if the provider census is malformed",
     )
     witness.add_argument("--expected-through", type=int)
     census = commands.add_parser(
@@ -216,9 +212,8 @@ def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
         invalid_census = False
         try:
             inventory = _provider_inventory(args)
-        except ValueError:
-            if not args.allow_invalid_provider_census:
-                raise
+        except ValueError as exc:
+            print(f"Invalid provider census: {exc}", file=sys.stderr)
             inventory = None
             invalid_census = True
         if inventory is not None and _identity(

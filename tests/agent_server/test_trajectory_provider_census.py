@@ -169,6 +169,19 @@ def test_witness_validates_gateway_inventory_source(
         main()
         return json.loads(capsys.readouterr().out)
 
+    def invalid_census(option, source):
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["trajectory", "witness", str(spool), conversation, option, str(source)],
+        )
+        main()
+        captured = capsys.readouterr()
+        admission = json.loads(captured.out)
+        assert admission["provider_census_status"] == "invalid"
+        assert admission["expected_provider_requests"] is None
+        return captured.err
+
     admission = witness("--expected-provider-requests", exported)
     assert admission == witness("--provider-census-recording", path)
     assert admission["expected_provider_requests"] == [fingerprint]
@@ -181,10 +194,9 @@ def test_witness_validates_gateway_inventory_source(
         {**data, "fingerprints": ["0" * 64]},
     ):
         exported.write_text(json.dumps(changed))
-        with pytest.raises(SystemExit) as failure:
-            witness("--expected-provider-requests", exported)
-        assert failure.value.code == 2
-        assert "does not match its source SHA-256" in capsys.readouterr().err
+        assert "does not match its source SHA-256" in invalid_census(
+            "--expected-provider-requests", exported
+        )
 
     for duplicate, conflicting_value in (
         ("source_sha256", "0" * 64),
@@ -197,10 +209,9 @@ def test_witness_validates_gateway_inventory_source(
                 f'"{duplicate}": {json.dumps(conflicting_value)}, "{duplicate}":',
             )
         )
-        with pytest.raises(SystemExit) as failure:
-            witness("--expected-provider-requests", exported)
-        assert failure.value.code == 2
-        assert "Duplicate field" in capsys.readouterr().err
+        assert "Duplicate field" in invalid_census(
+            "--expected-provider-requests", exported
+        )
 
     path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
     admission = witness("--provider-census-recording", path)
@@ -212,10 +223,9 @@ def test_witness_validates_gateway_inventory_source(
 
     with path.open("ab") as stream:
         stream.write(b"\n")
-    with pytest.raises(SystemExit) as failure:
-        witness("--provider-census-recording", path)
-    assert failure.value.code == 2
-    assert "Invalid provider census checkpoint" in capsys.readouterr().err
+    assert "Invalid provider census checkpoint" in invalid_census(
+        "--provider-census-recording", path
+    )
 
 
 @pytest.mark.parametrize(

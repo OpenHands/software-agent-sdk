@@ -1,4 +1,4 @@
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal, TypedDict
 
@@ -123,9 +123,13 @@ _COST_SOURCES = {
 }
 
 
+_MAX_DIAGNOSTICS_PER_SCOPE = 16
+
+
 class Diagnostics:
     def __init__(self, conversation_id: str) -> None:
         self._conversation_id = conversation_id
+        self.counts: Counter[str] = Counter()
         self._diagnostics: dict[
             tuple[str, str, tuple[tuple[str, str], ...], str], Diagnostic
         ] = {}
@@ -363,7 +367,42 @@ class Diagnostics:
                 run_id=run,
                 child_conversation_id=child,
             )
-        return [self._diagnostics[key] for key in sorted(self._diagnostics)]
+        return self._bounded(
+            [self._diagnostics[key] for key in sorted(self._diagnostics)]
+        )
+
+    def _bounded(self, diagnostics: list[Diagnostic]) -> list[Diagnostic]:
+        kept: list[Diagnostic] = []
+        seen: Counter[tuple[str, str]] = Counter()
+        for diagnostic in diagnostics:
+            group = (diagnostic["code"], diagnostic["scope"])
+            seen[group] += 1
+            if seen[group] <= _MAX_DIAGNOSTICS_PER_SCOPE:
+                kept.append(diagnostic)
+        for (code, scope), total in sorted(seen.items()):
+            if total > _MAX_DIAGNOSTICS_PER_SCOPE:
+                category = code.partition(":")[0]
+                kept.append(
+                    Diagnostic(
+                        code=f"{category}:diagnostics_truncated",
+                        scope="conversation",
+                        ids={"conversation_id": self._conversation_id},
+                        detail=f"{code}:{scope}:{total - _MAX_DIAGNOSTICS_PER_SCOPE}",
+                    )
+                )
+        self.counts = Counter(diagnostic["code"] for diagnostic in diagnostics)
+        self.counts.update(
+            d["code"] for d in kept if d["code"].endswith(":diagnostics_truncated")
+        )
+        return sorted(
+            kept,
+            key=lambda d: (
+                d["code"],
+                d["scope"],
+                sorted(d["ids"].items()),
+                d["detail"],
+            ),
+        )
 
 
 def _rows_by_id(rows: Sequence[tuple[Any, ...]]) -> dict[str, list[tuple[Any, ...]]]:
