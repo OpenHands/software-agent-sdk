@@ -54,7 +54,7 @@ from openhands.agent_server.credential_binding import (
     router as credential_binding_router,
 )
 from openhands.agent_server.dependencies import (
-    check_session_api_key,
+    check_api_credential,
     check_workspace_session,
 )
 from openhands.agent_server.errors import GatewayTimeout, status_for
@@ -652,13 +652,13 @@ def _add_api_routes(app: FastAPI) -> None:
     # Header-only auth: applied to every /api/* route EXCEPT the workspace
     # static-file routes (handled separately below). Cookies are NOT honored
     # here so that we don't expand the CSRF surface across the whole API.
-    # check_session_api_key reads the server context at request time, so keys
+    # check_api_credential reads the server context at request time, so keys
     # delivered via POST /api/init are honoured without re-registering routes.
     dependencies = [
         # Dormant gate: 503s every /api/* route until POST /api/init completes.
         # No-op for non-deferred deployments.
         Depends(require_initialized),
-        Depends(check_session_api_key),
+        Depends(check_api_credential),
     ]
 
     api_router = APIRouter(prefix="/api", dependencies=dependencies)

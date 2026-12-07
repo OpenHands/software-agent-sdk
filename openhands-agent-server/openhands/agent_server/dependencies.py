@@ -14,7 +14,12 @@ from uuid import UUID
 
 from fastapi import Depends, Request, WebSocketException, status
 from fastapi.exceptions import RequestValidationError
-from fastapi.security import APIKeyCookie, APIKeyHeader
+from fastapi.security import (
+    APIKeyCookie,
+    APIKeyHeader,
+    HTTPAuthorizationCredentials,
+    HTTPBearer,
+)
 from pydantic import TypeAdapter, ValidationError
 from starlette.requests import HTTPConnection
 
@@ -47,6 +52,7 @@ from openhands.sdk.utils.cipher import Cipher
 WORKSPACE_SESSION_COOKIE_NAME = "oh_workspace_session_key"
 
 _SESSION_API_KEY_HEADER = APIKeyHeader(name="X-Session-API-Key", auto_error=False)
+_BEARER_TOKEN = HTTPBearer(auto_error=False, description="Signed JWT (public-key auth)")
 _WORKSPACE_SESSION_COOKIE = APIKeyCookie(
     name=WORKSPACE_SESSION_COOKIE_NAME, auto_error=False
 )
@@ -135,6 +141,19 @@ def check_session_api_key(
 ) -> None:
     """Reject the request if the supplied key is not in the current session keys."""
     if authenticate(config, session_api_key) is None:
+        raise Unauthenticated()
+
+
+def check_api_credential(
+    config: Annotated[Config, Depends(get_config)],
+    session_api_key: Annotated[str | None, Depends(_SESSION_API_KEY_HEADER)],
+    bearer: Annotated[HTTPAuthorizationCredentials | None, Depends(_BEARER_TOKEN)],
+) -> None:
+    """Auth gate for the regular ``/api/*`` routes: a session API key in
+    ``X-Session-API-Key``, or a signed JWT with the ``api`` scope in
+    ``Authorization: Bearer``."""
+    token = bearer.credentials if bearer else None
+    if authenticate(config, session_api_key, bearer_token=token) is None:
         raise Unauthenticated()
 
 

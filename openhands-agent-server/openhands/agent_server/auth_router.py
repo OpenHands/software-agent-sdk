@@ -19,9 +19,15 @@ keeping cookies off the rest of the API removes the CSRF surface that
 cookie auth would otherwise add.
 """
 
-from fastapi import APIRouter, Request, Response, status
+from typing import Annotated
 
-from openhands.agent_server.dependencies import WORKSPACE_SESSION_COOKIE_NAME
+from fastapi import APIRouter, Depends, Request, Response, status
+
+from openhands.agent_server.config import Config
+from openhands.agent_server.dependencies import (
+    WORKSPACE_SESSION_COOKIE_NAME,
+    get_config,
+)
 from openhands.agent_server.errors import error_responses
 from openhands.sdk.errors import Unauthenticated
 from openhands.sdk.utils.internal_credential import is_internal_credential
@@ -155,7 +161,11 @@ def _append_partitioned_to_last_set_cookie(
         ),
     },
 )
-async def create_workspace_session(request: Request, response: Response) -> Response:
+async def create_workspace_session(
+    request: Request,
+    response: Response,
+    config: Annotated[Config, Depends(get_config)],
+) -> Response:
     """Mint a workspace-scoped session cookie.
 
     Caller must already be authenticated by the ``X-Session-API-Key``
@@ -164,7 +174,11 @@ async def create_workspace_session(request: Request, response: Response) -> Resp
     workspace HTML cannot read it back.
     """
     session_api_key = request.headers.get("x-session-api-key", "")
-    if is_internal_credential(session_api_key):
+    # A JWT caller has no session key to turn into a cookie.
+    credentialed = bool(config.session_api_keys or config.auth_public_keys)
+    if is_internal_credential(session_api_key) or (
+        credentialed and session_api_key not in config.session_api_keys
+    ):
         raise Unauthenticated()
     _set_workspace_cookie(
         response,
