@@ -3473,6 +3473,9 @@ class TestEventServiceClose:
         conversation = MagicMock(spec=LocalConversation)
         capture = MagicMock(spec=ShadowCapture, writer_failed=False)
         conversation._trajectory = capture
+        conversation._begin_trajectory_shutdown.side_effect = lambda: (
+            LocalConversation._begin_trajectory_shutdown(conversation)
+        )
         call_order: list[str] = []
         capture.begin_shutdown.side_effect = lambda: call_order.append(
             "trajectory_shutdown"
