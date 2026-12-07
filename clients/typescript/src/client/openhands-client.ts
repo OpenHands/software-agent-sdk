@@ -10,6 +10,7 @@ import { HttpClient, type ResponseType } from './http-client';
 import { LLMMetadataClient } from './llm-client';
 import { MCPClient } from './mcp-client';
 import { MetaProfilesClient } from './meta-profiles-client';
+import { MarketplacesClient } from './marketplaces-client';
 import { PluginsClient } from './plugins-client';
 import { ProfilesClient } from './profiles-client';
 import { ServerClient } from './server-client';
@@ -138,6 +139,7 @@ export class AgentServerClient extends OpenHandsClient {
   readonly git: GitClient;
   readonly mcp: MCPClient;
   readonly plugins: PluginsClient;
+  readonly marketplaces: MarketplacesClient;
   readonly tools: ToolClient;
   readonly vscode: VSCodeClient;
   readonly shared: SharedClient;
@@ -175,6 +177,7 @@ export class AgentServerClient extends OpenHandsClient {
     this.git = new GitClient(clientOptions);
     this.mcp = new MCPClient(clientOptions);
     this.plugins = new PluginsClient(clientOptions);
+    this.marketplaces = new MarketplacesClient(clientOptions);
     this.tools = new ToolClient(clientOptions);
     this.vscode = new VSCodeClient(clientOptions);
     this.shared = new SharedClient(clientOptions);

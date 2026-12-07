@@ -2732,17 +2732,21 @@ def stub_completion(step: dict[str, Any], model: str) -> dict[str, Any]:
     usage = step.get("usage") or [10, 5]
     message: dict[str, Any] = {"role": "assistant", "content": step.get("reply")}
     finish = "stop"
-    if "tool" in step:
-        message["content"] = step.get("reply")
+    calls = [step] if "tool" in step else step.get("tools") or []
+    if calls:
+        # One response may carry several tool calls (a parallel batch); their
+        # ids share a prefix and end in the call's index, in order.
+        prefix = f"call_qa_{secrets.token_hex(4)}"
         message["tool_calls"] = [
             {
-                "id": f"call_qa_{secrets.token_hex(4)}",
+                "id": prefix if len(calls) == 1 else f"{prefix}_{i}",
                 "type": "function",
                 "function": {
-                    "name": step["tool"],
-                    "arguments": json.dumps(step.get("args", {})),
+                    "name": call["tool"],
+                    "arguments": json.dumps(call.get("args", {})),
                 },
             }
+            for i, call in enumerate(calls)
         ]
         finish = "tool_calls"
     return {
@@ -2786,6 +2790,10 @@ def stub_stream(completion: dict[str, Any]) -> bytes:
     return body.encode()
 
 
+# Credentials a client sends to the stub stay out of its request log.
+STUB_UNLOGGED_HEADERS = {"authorization", "api-key", "x-api-key"}
+
+
 def serve_llm_stub(port: int, script: Path, out: Path) -> None:
     """Hidden helper process: an OpenAI-compatible provider that replays a script."""
     calls = {"n": 0}
@@ -2821,6 +2829,11 @@ def serve_llm_stub(port: int, script: Path, out: Path) -> None:
                             "call": index,
                             "step": step,
                             "body": request,
+                            "headers": {
+                                name.lower(): value
+                                for name, value in self.headers.items()
+                                if name.lower() not in STUB_UNLOGGED_HEADERS
+                            },
                         }
                     )
                     + "\n"
@@ -2869,6 +2882,27 @@ def parse_stub_step(text: str) -> dict[str, Any]:
     if kind == "tool":
         name, _, args = rest.partition(":")
         return {"tool": name, "args": json.loads(args) if args else {}}
+    if kind == "tools":
+        try:
+            calls = json.loads(rest) if rest else None
+        except ValueError:
+            calls = None
+        if (
+            not isinstance(calls, list)
+            or not calls
+            or not all(
+                isinstance(c, dict) and isinstance(c.get("tool"), str) for c in calls
+            )
+        ):
+            usage_error(
+                f"Bad stub step {text!r}: tools: takes a JSON list of"
+                ' {"tool": NAME, "args": {...}} objects',
+                example='--step \'tools:[{"tool":"terminal","args":{"command":"true"}},'
+                '{"tool":"terminal","args":{"command":"sleep 300"}}]\'',
+            )
+        return {
+            "tools": [{"tool": c["tool"], "args": c.get("args", {})} for c in calls]
+        }
     if kind == "status":
         code, _, body = rest.partition(":")
         step = {"status": int(code)}
@@ -2879,7 +2913,7 @@ def parse_stub_step(text: str) -> dict[str, Any]:
         return {"hang": float(rest)}
     usage_error(
         f"Unknown stub step {text!r}",
-        example='--step reply:hello --step \'tool:finish:{"message":"done"}\' --step status:500 --step hang:60',
+        example='--step reply:hello --step \'tool:finish:{"message":"done"}\' --step \'tools:[{"tool":"terminal","args":{"command":"ls"}},{"tool":"terminal","args":{"command":"pwd"}}]\' --step status:500 --step hang:60',
     )
 
 
@@ -4665,9 +4699,14 @@ def machine_capabilities() -> dict[str, dict[str, Any]]:
         or shutil.which("google-chrome")
         or next((str(p) for p in browsers.glob("chromium*")), None)
     )
-    vscode = shutil.which("openvscode-server") or next(
-        (str(p) for p in Path("/openhands").glob(".openvscode-server*")), None
+    # The server starts $CODE_SERVER_ROOT/bin/code-server (vscode_service.py),
+    # with /openhands/.code-server as the image's default root.
+    code_server = (
+        Path(os.environ.get("CODE_SERVER_ROOT", "/openhands/.code-server"))
+        / "bin"
+        / "code-server"
     )
+    vscode = str(code_server) if code_server.is_file() else None
     docker = Path("/var/run/docker.sock").exists() or bool(
         os.environ.get("DOCKER_HOST")
     )
@@ -4685,7 +4724,10 @@ def machine_capabilities() -> dict[str, dict[str, Any]]:
         "uvx": (bool(shutil.which("uvx")), shutil.which("uvx")),
         "docker": (docker, "docker daemon socket" if docker else "no docker daemon"),
         "chromium": (chromium is not None, chromium),
-        "vscode": (vscode is not None, vscode or "no openvscode-server binary"),
+        "vscode": (
+            vscode is not None,
+            vscode or f"no code-server at {code_server}",
+        ),
         "network": network_reachable("https://github.com"),
     }
     return {
@@ -6109,14 +6151,18 @@ Without --body-json agent fields, the agent comes from GET /api/settings
   {CLI} fixture http-sink --name creds --body '{{"token": "qa"}}' --status 200
   {CLI} fixture llm-stub --name qa-stub --step 'tool:finish:{{"message":"done"}}'
   {CLI} fixture llm-stub --name qa-stub --step status:500      # rewrites the script of a running stub
+  {CLI} fixture llm-stub --name qa-batch --step 'tools:[{{"tool":"terminal","args":{{"command":"true"}}}},{{"tool":"terminal","args":{{"command":"sleep 300"}}}}]'   # two parallel calls in one response
   {CLI} fixture llm-stub --name qa-quota --step 'status:429:{{"error":{{"message":"Quota exceeded","type":"insufficient_quota","code":"insufficient_quota"}}}}'
   {CLI} fixture list
 
 llm-stub is an OpenAI-compatible provider on 127.0.0.1 that answers each
-chat completion with the next scripted step (the last step repeats). Use it
+chat completion with the next scripted step (the last step repeats); a
+`tools:` step answers with several tool calls in one response (a parallel
+batch, ids `call_qa_<hex>_<index>`). Use it
 only for provider behavior a real model cannot produce on demand (errors,
 hangs, an exact tool call); happy paths use a real model. Its requests are
-readable with `sink read --name <stub>`.""",
+readable with `sink read --name <stub>`; each record holds the request's
+path, body and headers (`Authorization` and API-key headers left out).""",
         cmd_fixture,
     )
     p.add_argument(
@@ -6136,7 +6182,7 @@ readable with `sink read --name <stub>`.""",
         "--step",
         action="append",
         metavar="STEP",
-        help="llm-stub script step: reply:TEXT[@usage=P,C] | tool:NAME:JSON | status:CODE[:JSON] | hang:SECONDS",
+        help="llm-stub script step: reply:TEXT[@usage=P,C] | tool:NAME:JSON | tools:JSON_LIST (parallel calls) | status:CODE[:JSON] | hang:SECONDS",
     )
 
     hp = commands.add_parser(
