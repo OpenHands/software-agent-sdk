@@ -3959,7 +3959,7 @@ class TestAutoTitle:
 
         with PausedExecutor(max_workers=1) as executor:
             task = asyncio.create_task(
-                service._run_title(executor, provider_called.set, result_wait_seconds=5)
+                service._run_title(executor, provider_called.set)
             )
             try:
                 await asyncio.wait_for(entering.wait(), timeout=2)
@@ -4105,40 +4105,82 @@ class TestAutoTitle:
                 assert generate.call_count == worker_count + 1
 
     @pytest.mark.asyncio
-    async def test_autotitle_uses_fallback_when_a_worker_outlasts_result_deadline(
-        self, monkeypatch
+    async def test_explicit_title_preserves_fallback_policy_without_outer_deadline(
+        self, tmp_path
     ):
-        monkeypatch.setattr(
-            "openhands.agent_server.conversation_service.prepare_title_llm",
-            lambda llm: (llm, 0.05),
+        from litellm.types.utils import (
+            Choices,
+            Message as LiteLLMMessage,
+            ModelResponse,
         )
-        service = self._make_service()
-        release_title = threading.Event()
 
-        def generate_title(*_args, **_kwargs):
-            assert release_title.wait(5)
-            return "Late title"
+        from openhands.sdk.llm.fallback_strategy import FallbackStrategy
 
-        with (
-            TitleExecutor(max_workers=1) as executor,
-            patch(self._GENERATE_TITLE_PATH, side_effect=generate_title) as generate,
-        ):
-            subscriber = AutoTitleSubscriber(service=service, executor=executor)
-            try:
-                await subscriber(self._user_message_event())
-                await self._drain_title_task(lambda: service.stored.title is not None)
-                assert service.stored.title == "Fix the login bug"
-                generate.assert_called_once()
-            finally:
-                release_title.set()
-        service.save_meta.assert_awaited_once()
+        profile_dir = tmp_path / "fallback-profiles"
+        fallback_llm = LLM(
+            model="gpt-4o-mini", api_key=SecretStr("test"), timeout=900, num_retries=1
+        )
+        LLMProfileStore(profile_dir).save("backup", fallback_llm, include_secrets=True)
+        llm = LLM(
+            model="gpt-4o",
+            api_key=SecretStr("test"),
+            timeout=600,
+            num_retries=1,
+            fallback_strategy=FallbackStrategy(
+                fallback_llms=["backup"], profile_store_dir=profile_dir
+            ),
+        )
+        request = StartConversationRequest(
+            agent=_sample_agent(),
+            workspace=LocalWorkspace(working_dir=tmp_path / "workspace"),
+            autotitle=False,
+        )
+        completion = ModelResponse(
+            model=fallback_llm.model,
+            choices=[
+                Choices(
+                    index=0,
+                    finish_reason="stop",
+                    message=LiteLLMMessage(role="assistant", content="Explicit title"),
+                )
+            ],
+        )
+        error = APIConnectionError(
+            message="down", llm_provider="openai", model=llm.model
+        )
+        async with ConversationService(
+            conversations_dir=tmp_path / "conversations"
+        ) as service:
+            info, _ = await service.start_conversation(request)
+            events = await service.get_event_service(info.id)
+            assert events is not None
+            await events.send_message(self._user_message_event().llm_message, run=False)
+            with (
+                patch(
+                    "openhands.sdk.llm.llm.litellm_completion",
+                    side_effect=[error, completion],
+                ) as provider,
+                patch(
+                    "openhands.agent_server.event_service.asyncio.wait",
+                    wraps=asyncio.wait,
+                ) as wait,
+            ):
+                assert await service.generate_conversation_title(info.id, llm=llm) == (
+                    "Explicit title"
+                )
+
+            assert [
+                (call.kwargs["model"], call.kwargs["timeout"])
+                for call in provider.call_args_list
+            ] == [("gpt-4o", 600), ("gpt-4o-mini", 900)]
+            wait.assert_not_called()
 
     @pytest.mark.parametrize(
-        ("timeout", "num_retries", "title_timeout", "attempts"),
-        [(None, 5, 300, 2), (180, 2, 180, 2), (3, 1, 3, 1), (3, 0, 3, 1)],
+        ("timeout", "num_retries", "attempts"),
+        [(None, 3, 3), (180, 5, 5), (3, 1, 1), (3, 0, 1)],
     )
-    async def test_autotitle_limits_provider_timeouts_and_retries(
-        self, timeout, num_retries, title_timeout, attempts
+    async def test_autotitle_preserves_provider_timeout_and_retries(
+        self, timeout, num_retries, attempts
     ):
         service = self._make_service()
         llm = LLM(
@@ -4162,11 +4204,8 @@ class TestAutoTitle:
             await self._drain_title_task(lambda: service.stored.title is not None)
 
         assert call.call_count == attempts
-        assert service._run_title.call_args.kwargs["result_wait_seconds"] == (
-            title_timeout * attempts + 8 * (attempts - 1) + 2
-        )
         for attempt in call.call_args_list:
-            assert attempt.kwargs["timeout"] == title_timeout
+            assert attempt.kwargs["timeout"] == timeout
             assert attempt.kwargs["api_key"] == "test"
         assert service.stored.title == "Fix the login bug"
         assert llm.timeout == timeout

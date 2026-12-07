@@ -38,10 +38,11 @@ def _responses_reply(model, usage):
 
 
 @pytest.fixture
-def usage_provider():
+def usage_provider(request):
     calls = []
     failure_headers = deque()
     stream_replies = deque()
+    response_usage = getattr(request, "param", {})
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
@@ -75,6 +76,7 @@ def usage_provider():
                 usage["cost"] = 0.04
             if self.path.endswith("/responses"):
                 usage.update(input_tokens=tokens[0], output_tokens=tokens[1])
+                usage.update(response_usage)
                 reply = _responses_reply(model, usage)
                 events = [{"type": "response.completed", "response": reply}]
                 partial = {
@@ -198,6 +200,47 @@ def test_invalid_stream_usage_preserves_capture_and_valid_wire_charge(
     with witness.read() as (_, records):
         keys = [record.data.get("key", "") for record, _ in records]
     assert sum(key.startswith("attempt_response:") for key in keys) == 6
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("api", ["responses", "aresponses"])
+@pytest.mark.parametrize(
+    "usage_provider",
+    [{"input_tokens": 100, "output_tokens": 10, "total_tokens": 110, "cost": "1,2"}],
+    indirect=True,
+)
+async def test_responses_malformed_cost_preserves_valid_tokens(
+    usage_provider, tmp_path, monkeypatch, stream, api
+):
+    base_url, calls, _, stream_replies = usage_provider
+    stream_replies.append(("0.03", None))
+    monkeypatch.setattr(
+        "openhands.sdk.llm.utils.telemetry.litellm_completion_cost", lambda **_: "n/a"
+    )
+    llm = LLM(model="openai/gpt-4o", base_url=base_url, api_key="local", num_retries=0)
+    journal = Journal(tmp_path / "shadow", "usage")
+    capture = ShadowCapture(journal)
+    messages = [
+        Message(role="system", content=[TextContent(text="Reply briefly")]),
+        Message(role="user", content=[TextContent(text="Say OK")]),
+    ]
+    with capture_run(capture, lambda: None, lambda: "finished"):
+        outcome = getattr(llm, api)(messages, stream=stream, on_token=lambda _: None)
+        if api == "aresponses":
+            outcome = await outcome
+    capture.close()
+
+    assert outcome.message.content == [TextContent(text="OK")]
+    assert calls == (["0.03"] if stream else [None])
+    [metrics] = llm.metrics.token_usages
+    assert (metrics.prompt_tokens, metrics.completion_tokens) == (100, 10)
+    with journal.read() as (_, records):
+        [evidence] = [row.data for row, _ in records if row.kind == "attempt_usage"]
+    assert evidence["tokens"] == (
+        None if stream else {"prompt_tokens": 100, "completion_tokens": 10}
+    )
+    assert evidence["cost_usd"] == (0.03 if stream else None)
+    assert evidence["cost_source"] == ("provider_header" if stream else None)
 
 
 @pytest.mark.parametrize(
