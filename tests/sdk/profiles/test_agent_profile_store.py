@@ -418,6 +418,7 @@ def test_list_summaries_projects_only_fk_fields(
         "agent_kind",
         "revision",
         "llm_profile_ref",
+        "llm_profile_refs",
         "mcp_server_refs",
     }
 
