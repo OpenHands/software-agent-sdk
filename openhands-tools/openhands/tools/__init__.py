@@ -24,6 +24,7 @@ from openhands.tools.ask_oracle import AskOracleTool
 from openhands.tools.delegate import (
     definition as _legacy_delegate_definition,  # noqa: F401
 )
+from openhands.tools.file import FileToolSet
 from openhands.tools.file_editor import FileEditorTool
 from openhands.tools.preset.default import (
     get_default_agent,
@@ -48,6 +49,7 @@ __all__ = [
     "AskOracleTool",
     "DelegationVisualizer",
     "FileEditorTool",
+    "FileToolSet",
     "TaskToolSet",
     "TaskTrackerTool",
     "TerminalTool",

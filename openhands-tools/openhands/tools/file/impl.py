@@ -1,0 +1,533 @@
+"""Executors for the flat file toolset (read, edit, write)."""
+
+import base64
+import mimetypes
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from binaryornot.check import is_binary
+
+from openhands.sdk import ImageContent, TextContent
+from openhands.sdk.tool import ToolExecutor
+from openhands.tools.file.definition import (
+    DEFAULT_READ_DIR_LIMIT,
+    DEFAULT_READ_LINE_LIMIT,
+    MAX_DIFF_OLD_CONTENT_BYTES,
+    MAX_FILE_SIZE_BYTES,
+    MAX_READ_BYTES,
+    MAX_READ_LINE_LENGTH,
+    FileEditAction,
+    FileEditObservation,
+    FileReadAction,
+    FileReadObservation,
+    FileWriteAction,
+    FileWriteObservation,
+    resolve_file_path,
+)
+
+
+if TYPE_CHECKING:
+    from openhands.sdk.conversation import LocalConversation
+
+
+IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"})
+_EDIT_SNIPPET_CONTEXT_LINES = 3
+
+
+class FileReadExecutor(ToolExecutor[FileReadAction, FileReadObservation]):
+    """Executor for the flat ``read`` tool."""
+
+    def __init__(self, workspace_root: str, vision_enabled: bool = False):
+        self.workspace_root = Path(workspace_root)
+        self.vision_enabled = vision_enabled
+
+    def __call__(
+        self,
+        action: FileReadAction,
+        conversation: "LocalConversation | None" = None,  # noqa: ARG002
+    ) -> FileReadObservation:
+        try:
+            resolved_path = resolve_file_path(self.workspace_root, action.path)
+        except ValueError as exc:
+            return FileReadObservation.from_text(text=f"Error: {exc}", is_error=True)
+
+        if not resolved_path.exists():
+            return FileReadObservation.from_text(
+                text=f"Error: Path not found: {resolved_path}",
+                is_error=True,
+                path=str(resolved_path),
+            )
+
+        if resolved_path.is_dir():
+            return self._read_directory(resolved_path, action)
+
+        return self._read_file(resolved_path, action)
+
+    def _read_directory(
+        self, resolved_path: Path, action: FileReadAction
+    ) -> FileReadObservation:
+        offset = action.offset or 1
+        limit = action.limit or DEFAULT_READ_DIR_LIMIT
+
+        try:
+            entries = sorted(
+                (
+                    f"{entry.name}/" if entry.is_dir() else entry.name
+                    for entry in resolved_path.iterdir()
+                ),
+                key=str.lower,
+            )
+        except PermissionError:
+            return FileReadObservation.from_text(
+                text=f"Error: Permission denied: {resolved_path}",
+                is_error=True,
+                path=str(resolved_path),
+                is_directory=True,
+            )
+        except OSError as exc:
+            return FileReadObservation.from_text(
+                text=f"Error listing directory {resolved_path}: {exc}",
+                is_error=True,
+                path=str(resolved_path),
+                is_directory=True,
+            )
+
+        total = len(entries)
+        if total == 0:
+            return FileReadObservation.from_text(
+                text=f"Directory: {resolved_path} (empty directory)",
+                path=str(resolved_path),
+                is_directory=True,
+                total_lines=0,
+            )
+
+        if offset > total:
+            return FileReadObservation.from_text(
+                text=(
+                    f"Error: Offset {offset} exceeds directory entry count ({total})."
+                ),
+                is_error=True,
+                path=str(resolved_path),
+                is_directory=True,
+                total_lines=total,
+            )
+
+        start_idx = offset - 1
+        end_idx = min(start_idx + limit, total)
+        shown = entries[start_idx:end_idx]
+        is_truncated = end_idx < total
+
+        header = f"Directory: {resolved_path} ({total} entries"
+        if is_truncated:
+            header += f", showing {offset}-{end_idx}"
+        header += ")"
+
+        body = "\n".join(shown)
+        if is_truncated:
+            body += (
+                f"\n\n(More entries available. Use read(path={action.path!r}, "
+                f"offset={end_idx + 1}, limit={limit}) to see more.)"
+            )
+
+        return FileReadObservation.from_text(
+            text=f"{header}\n{body}",
+            path=str(resolved_path),
+            is_directory=True,
+            total_lines=total,
+            lines_shown=(offset, end_idx),
+            is_truncated=is_truncated,
+        )
+
+    def _read_image(self, resolved_path: Path) -> FileReadObservation:
+        try:
+            file_size = resolved_path.stat().st_size
+            if file_size > MAX_FILE_SIZE_BYTES:
+                return FileReadObservation.from_text(
+                    text=(
+                        f"Error: Image file {resolved_path} is too large "
+                        f"({file_size} bytes; limit is {MAX_FILE_SIZE_BYTES} bytes)."
+                    ),
+                    is_error=True,
+                    path=str(resolved_path),
+                )
+            image_bytes = resolved_path.read_bytes()
+        except OSError as exc:
+            return FileReadObservation.from_text(
+                text=f"Error reading image {resolved_path}: {exc}",
+                is_error=True,
+                path=str(resolved_path),
+            )
+
+        mime_type, _ = mimetypes.guess_type(str(resolved_path))
+        if not mime_type or not mime_type.startswith("image/"):
+            mime_type = "image/png"
+        encoded = base64.b64encode(image_bytes).decode("utf-8")
+        return FileReadObservation(
+            content=[
+                TextContent(text=f"Read image file: {resolved_path}"),
+                ImageContent(image_urls=[f"data:{mime_type};base64,{encoded}"]),
+            ],
+            path=str(resolved_path),
+        )
+
+    def _read_file(
+        self, resolved_path: Path, action: FileReadAction
+    ) -> FileReadObservation:
+        if self.vision_enabled and resolved_path.suffix.lower() in IMAGE_EXTENSIONS:
+            return self._read_image(resolved_path)
+
+        try:
+            file_size = resolved_path.stat().st_size
+        except OSError as exc:
+            return FileReadObservation.from_text(
+                text=f"Error inspecting file {resolved_path}: {exc}",
+                is_error=True,
+                path=str(resolved_path),
+            )
+
+        if file_size == 0:
+            if action.offset is not None and action.offset > 1:
+                return FileReadObservation.from_text(
+                    text=(
+                        f"Error: Offset {action.offset} is beyond file length "
+                        "(0 lines)."
+                    ),
+                    is_error=True,
+                    path=str(resolved_path),
+                    total_lines=0,
+                )
+            return FileReadObservation.from_text(
+                text=f"Read file: {resolved_path} (empty file)",
+                path=str(resolved_path),
+                total_lines=0,
+            )
+
+        if is_binary(str(resolved_path)):
+            return FileReadObservation.from_text(
+                text=f"Error: Cannot read binary file: {resolved_path}",
+                is_error=True,
+                path=str(resolved_path),
+            )
+
+        offset = action.offset or 1
+        limit = action.limit or DEFAULT_READ_LINE_LIMIT
+
+        try:
+            output_lines: list[str] = []
+            bytes_used = 0
+            total_lines = 0
+            truncated_by_bytes = False
+            has_more = False
+
+            with open(resolved_path, encoding="utf-8", errors="replace") as f:
+                for line_no, raw_line in enumerate(f, start=1):
+                    total_lines = line_no
+                    if line_no < offset:
+                        continue
+                    if len(output_lines) >= limit:
+                        has_more = True
+                        if file_size > MAX_FILE_SIZE_BYTES:
+                            break
+                        continue
+                    if truncated_by_bytes:
+                        has_more = True
+                        if file_size > MAX_FILE_SIZE_BYTES:
+                            break
+                        continue
+
+                    line_text = raw_line.rstrip("\r\n")
+                    if len(line_text) > MAX_READ_LINE_LENGTH:
+                        line_text = (
+                            line_text[:MAX_READ_LINE_LENGTH] + "... [line truncated]"
+                        )
+                    formatted = f"{line_no:6d}\t{line_text}"
+                    line_bytes = len(formatted.encode("utf-8")) + 1
+                    if output_lines and bytes_used + line_bytes > MAX_READ_BYTES:
+                        truncated_by_bytes = True
+                        has_more = True
+                        if file_size > MAX_FILE_SIZE_BYTES:
+                            break
+                        continue
+                    output_lines.append(formatted)
+                    bytes_used += line_bytes
+        except PermissionError:
+            return FileReadObservation.from_text(
+                text=f"Error: Permission denied: {resolved_path}",
+                is_error=True,
+                path=str(resolved_path),
+            )
+        except OSError as exc:
+            return FileReadObservation.from_text(
+                text=f"Error reading file {resolved_path}: {exc}",
+                is_error=True,
+                path=str(resolved_path),
+            )
+
+        if not output_lines:
+            return FileReadObservation.from_text(
+                text=(
+                    f"Error: Offset {offset} is beyond file length "
+                    f"({total_lines} lines)."
+                ),
+                is_error=True,
+                path=str(resolved_path),
+                total_lines=total_lines,
+            )
+
+        end_line = offset + len(output_lines) - 1
+        known_total = total_lines if file_size <= MAX_FILE_SIZE_BYTES else None
+        is_truncated = has_more
+
+        header = f"Read file: {resolved_path}"
+        if is_truncated:
+            if known_total is not None:
+                header += f" (showing lines {offset}-{end_line} of {known_total})"
+            else:
+                header += f" (showing lines {offset}-{end_line}, more lines remain)"
+            if truncated_by_bytes:
+                header += " [output capped at 50 KB]"
+
+        body = "\n".join(output_lines)
+        if is_truncated:
+            body += (
+                f"\n\n(More lines available. Use read(path={action.path!r}, "
+                f"offset={end_line + 1}, limit={limit}) to read more.)"
+            )
+
+        return FileReadObservation.from_text(
+            text=f"{header}\n{body}",
+            path=str(resolved_path),
+            total_lines=known_total,
+            lines_shown=(offset, end_line),
+            is_truncated=is_truncated,
+        )
+
+
+class FileEditExecutor(ToolExecutor[FileEditAction, FileEditObservation]):
+    """Executor for the flat ``edit`` tool."""
+
+    def __init__(self, workspace_root: str):
+        self.workspace_root = Path(workspace_root)
+
+    def __call__(
+        self,
+        action: FileEditAction,
+        conversation: "LocalConversation | None" = None,  # noqa: ARG002
+    ) -> FileEditObservation:
+        try:
+            resolved_path = resolve_file_path(self.workspace_root, action.path)
+        except ValueError as exc:
+            return FileEditObservation.from_text(text=f"Error: {exc}", is_error=True)
+
+        if action.old_string == "":
+            return FileEditObservation.from_text(
+                text=(
+                    "Error: old_string must be non-empty. "
+                    "Use the write tool to create or overwrite a file."
+                ),
+                is_error=True,
+                path=str(resolved_path),
+            )
+
+        if action.old_string == action.new_string:
+            return FileEditObservation.from_text(
+                text="Error: old_string and new_string must differ.",
+                is_error=True,
+                path=str(resolved_path),
+            )
+
+        if not resolved_path.exists():
+            return FileEditObservation.from_text(
+                text=(
+                    f"Error: File not found: {resolved_path}. "
+                    "Use the write tool to create a new file."
+                ),
+                is_error=True,
+                path=str(resolved_path),
+            )
+
+        if resolved_path.is_dir():
+            return FileEditObservation.from_text(
+                text=f"Error: Path is a directory, not a file: {resolved_path}",
+                is_error=True,
+                path=str(resolved_path),
+            )
+
+        try:
+            file_size = resolved_path.stat().st_size
+            if file_size > MAX_FILE_SIZE_BYTES:
+                return FileEditObservation.from_text(
+                    text=(
+                        f"Error: File {resolved_path} is too large to edit "
+                        f"({file_size} bytes; limit is {MAX_FILE_SIZE_BYTES} bytes)."
+                    ),
+                    is_error=True,
+                    path=str(resolved_path),
+                )
+            with open(
+                resolved_path, encoding="utf-8", errors="replace", newline=""
+            ) as f:
+                old_content = f.read()
+        except PermissionError:
+            return FileEditObservation.from_text(
+                text=f"Error: Permission denied: {resolved_path}",
+                is_error=True,
+                path=str(resolved_path),
+            )
+        except OSError as exc:
+            return FileEditObservation.from_text(
+                text=f"Error reading file {resolved_path}: {exc}",
+                is_error=True,
+                path=str(resolved_path),
+            )
+
+        target_old = action.old_string
+        target_new = action.new_string
+        occurrences = old_content.count(target_old)
+
+        # Match LF old_string against CRLF files without corrupting line endings.
+        if occurrences == 0 and "\r\n" in old_content and "\r\n" not in target_old:
+            crlf_old = target_old.replace("\n", "\r\n")
+            crlf_count = old_content.count(crlf_old)
+            if crlf_count > 0:
+                target_old = crlf_old
+                target_new = target_new.replace("\r\n", "\n").replace("\n", "\r\n")
+                occurrences = crlf_count
+
+        if occurrences == 0:
+            return FileEditObservation.from_text(
+                text=(
+                    f"Error: old_string not found in {resolved_path}. "
+                    "Use read to verify the exact text and indentation."
+                ),
+                is_error=True,
+                path=str(resolved_path),
+            )
+
+        if occurrences > 1 and not action.replace_all:
+            return FileEditObservation.from_text(
+                text=(
+                    f"Error: Found {occurrences} occurrences of old_string in "
+                    f"{resolved_path}. Include more surrounding context to make it "
+                    "unique, or set replace_all=true."
+                ),
+                is_error=True,
+                path=str(resolved_path),
+            )
+
+        first_index = old_content.find(target_old)
+        if action.replace_all:
+            new_content = old_content.replace(target_old, target_new)
+            replacements_made = occurrences
+        else:
+            new_content = old_content.replace(target_old, target_new, 1)
+            replacements_made = 1
+
+        try:
+            with open(resolved_path, "w", encoding="utf-8", newline="") as f:
+                f.write(new_content)
+        except PermissionError:
+            return FileEditObservation.from_text(
+                text=f"Error: Permission denied: {resolved_path}",
+                is_error=True,
+                path=str(resolved_path),
+            )
+        except OSError as exc:
+            return FileEditObservation.from_text(
+                text=f"Error writing file {resolved_path}: {exc}",
+                is_error=True,
+                path=str(resolved_path),
+            )
+
+        snippet = _format_edit_snippet(new_content, first_index, target_new)
+        summary = (
+            f"Successfully edited {resolved_path} ({replacements_made} replacement(s))."
+        )
+        if snippet:
+            summary += f"\n{snippet}"
+
+        return FileEditObservation.from_text(
+            text=summary,
+            path=str(resolved_path),
+            replacements_made=replacements_made,
+            old_content=old_content,
+            new_content=new_content,
+        )
+
+
+def _format_edit_snippet(new_content: str, first_index: int, target_new: str) -> str:
+    """Return a short line-numbered snippet around the first applied edit."""
+    start_line = new_content[:first_index].count("\n") + 1
+    inserted_lines = target_new.count("\n")
+    lines = new_content.splitlines()
+    if not lines:
+        return ""
+    window_start = max(1, start_line - _EDIT_SNIPPET_CONTEXT_LINES)
+    window_end = min(
+        len(lines), start_line + inserted_lines + _EDIT_SNIPPET_CONTEXT_LINES
+    )
+    return "\n".join(
+        f"{line_no:6d}\t{lines[line_no - 1]}"
+        for line_no in range(window_start, window_end + 1)
+    )
+
+
+class FileWriteExecutor(ToolExecutor[FileWriteAction, FileWriteObservation]):
+    """Executor for the flat ``write`` tool."""
+
+    def __init__(self, workspace_root: str):
+        self.workspace_root = Path(workspace_root)
+
+    def __call__(
+        self,
+        action: FileWriteAction,
+        conversation: "LocalConversation | None" = None,  # noqa: ARG002
+    ) -> FileWriteObservation:
+        try:
+            resolved_path = resolve_file_path(self.workspace_root, action.path)
+        except ValueError as exc:
+            return FileWriteObservation.from_text(text=f"Error: {exc}", is_error=True)
+
+        if resolved_path.exists() and resolved_path.is_dir():
+            return FileWriteObservation.from_text(
+                text=f"Error: Path is a directory, not a file: {resolved_path}",
+                is_error=True,
+                path=str(resolved_path),
+            )
+
+        is_new_file = not resolved_path.exists()
+        old_content: str | None = None
+        if not is_new_file:
+            try:
+                if resolved_path.stat().st_size <= MAX_DIFF_OLD_CONTENT_BYTES:
+                    with open(resolved_path, encoding="utf-8", errors="replace") as f:
+                        old_content = f.read()
+            except OSError:
+                old_content = None
+
+        try:
+            resolved_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(resolved_path, "w", encoding="utf-8") as f:
+                f.write(action.content)
+        except PermissionError:
+            return FileWriteObservation.from_text(
+                text=f"Error: Permission denied: {resolved_path}",
+                is_error=True,
+                path=str(resolved_path),
+            )
+        except OSError as exc:
+            return FileWriteObservation.from_text(
+                text=f"Error writing file {resolved_path}: {exc}",
+                is_error=True,
+                path=str(resolved_path),
+            )
+
+        verb = "Created" if is_new_file else "Updated"
+        line_count = len(action.content.splitlines())
+        return FileWriteObservation.from_text(
+            text=f"{verb} file: {resolved_path} ({line_count} lines)",
+            path=str(resolved_path),
+            is_new_file=is_new_file,
+            old_content=old_content,
+            new_content=action.content,
+        )
