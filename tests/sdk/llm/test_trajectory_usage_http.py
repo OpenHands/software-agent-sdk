@@ -13,7 +13,6 @@ from litellm.types.llms.openai import ResponseCompletedEvent, ResponsesAPIRespon
 
 from openhands.sdk import LLM, FallbackStrategy, LLMProfileStore
 from openhands.sdk.llm import Message, TextContent, llm as llm_module
-from openhands.sdk.llm.utils.provider_usage import responses_usage_preserves_cost_type
 from openhands.sdk.observability.trajectory_capture import ShadowCapture, capture_run
 from openhands.sdk.observability.trajectory_journal import Journal, boundary_evidence
 
@@ -620,21 +619,15 @@ async def test_responses_one_dollar_requires_provenance(
     capture.close()
 
     assert calls == [header] * 2
-    strict = responses_usage_preserves_cost_type()
-    reported_one = cost_kind == "raw-one" or (
-        strict and cost_kind in {"typed-one", "typed-rounded"}
-    )
+    reported_one = "one" in cost_kind
     expected_cost = (
         float(header) if header is not None else (1.0 if reported_one else None)
     )
-    ambiguous = header is None and (
-        cost_kind == "raw-bool" or (not strict and not reported_one)
-    )
+    ambiguous = header is None and not reported_one
     assert [cost.cost for cost in llm.metrics.costs] == (
         [] if expected_cost is None else [expected_cost] * 2
     )
-    log_cost = 0.0 if expected_cost is None and not ambiguous else expected_cost
-    assert [log["cost"] for log in logs] == [log_cost] * 2
+    assert [log["cost"] for log in logs] == [expected_cost] * 2
     expected_status = "ambiguous_responses_usage" if ambiguous else None
     assert [log.get("cost_status") for log in logs] == [expected_status] * 2
     with journal.read() as (_, records):
@@ -642,43 +635,26 @@ async def test_responses_one_dollar_requires_provenance(
     [evidence] = [row.data for row in rows if row.kind == "attempt_usage"]
     [response] = [row.data for row in rows if row.kind == "attempt_response"]
     assert response["attempt_id"] == evidence["attempt_id"]
-    if stream:
-        wire = response["raw_terminal_cost"]
-        assert wire == {"response_id": "resp_probe", "value": wire_value}
-        assert type(wire["value"]) is type(wire_value)
-    else:
-        assert "raw_terminal_cost" not in response
-    if stream:
-        journal_one = "one" in cost_kind
-        expected_status = (
-            "ambiguous_responses_usage" if header is None and not journal_one else None
-        )
-    else:
-        journal_one = reported_one
+    wire = response["raw_terminal_cost"]
+    assert wire == {"response_id": "resp_probe", "value": wire_value}
+    assert type(wire["value"]) is type(wire_value)
     assert evidence.get("cost_status") == expected_status
     if header is not None:
         assert evidence["cost_usd"] == expected_cost
         assert evidence["cost_source"] == "provider_header"
-    elif journal_one:
+    elif reported_one:
         assert evidence["cost_usd"] == 1.0
         assert evidence["cost_source"] == "provider_usage"
-        if stream:
-            expected_origin = "raw_responses_stream_usage"
-        elif cost_kind == "raw-one":
-            expected_origin = "raw_responses_usage"
-        else:
-            expected_origin = "strict_responses_usage"
+        expected_origin = (
+            "raw_responses_stream_usage" if stream else "raw_responses_buffered_usage"
+        )
         assert evidence["cost_origin"] == expected_origin
     else:
         assert evidence["cost_usd"] is None
         assert evidence["cost_source"] is None
     if "one" in cost_kind or cost_kind == "typed-rounded":
         assert evidence["observed_body_cost_usd"] == 1.0
-        assert evidence["body_cost_source"] == (
-            "raw_responses_usage"
-            if stream or cost_kind == "raw-one"
-            else "parsed_responses_usage"
-        )
+        assert evidence["body_cost_source"] == "raw_responses_usage"
     if header is not None:
         assert evidence["observed_header_cost_usd"] == float(header)
     assert "estimated_cost_usd" not in evidence
@@ -744,17 +720,26 @@ async def test_responses_wire_price_witness_binds_transformed_proxy_id(
 
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(
-    "usage_provider",
-    [{"cost": 1.0, "input_tokens": 10, "output_tokens": 5, "total_tokens": 15}],
-    indirect=True,
+    ("usage_provider", "reported"),
+    [
+        (
+            {"cost": 1.0, "input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+            1.0,
+        ),
+        (
+            {"cost": True, "input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+            None,
+        ),
+        (
+            {"cost": 0.37, "input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+            0.37,
+        ),
+    ],
+    indirect=["usage_provider"],
 )
-def test_responses_ambiguous_retry_keeps_header_and_estimate_separate(
-    usage_provider, tmp_path, monkeypatch, stream
+def test_responses_retry_keeps_provider_and_configured_cost_separate(
+    usage_provider, tmp_path, stream, reported
 ):
-    monkeypatch.setattr(
-        "openhands.sdk.llm.utils.provider_usage.responses_usage_preserves_cost_type",
-        lambda: False,
-    )
     base_url, calls, failures, replies = usage_provider
     failures.append("1.0")
     replies.append((None, None))
@@ -764,12 +749,17 @@ def test_responses_ambiguous_retry_keeps_header_and_estimate_separate(
         api_key="local",
         input_cost_per_token=0.1,
         output_cost_per_token=0.2,
+        log_completions_to_file=True,
         num_retries=2,
         retry_min_wait=0,
         retry_max_wait=0,
     )
     journal = Journal(tmp_path / "shadow", "usage")
     capture = ShadowCapture(journal)
+    completion_logs = []
+    llm.telemetry.set_log_completions_callback(
+        lambda _, body: completion_logs.append(json.loads(body))
+    )
     with capture_run(capture, lambda: None, lambda: "finished"):
         llm.responses(
             [Message(role="user", content=[TextContent(text="Say OK")])],
@@ -779,7 +769,16 @@ def test_responses_ambiguous_retry_keeps_header_and_estimate_separate(
     capture.close()
 
     assert calls == ["1.0", None]
-    assert not llm.metrics.costs
+    completed_log = completion_logs[-1]
+    assert completed_log["estimated_cost_usd"] == pytest.approx(2.0)
+    assert completed_log["cost_estimate_source"] == "configured_token_rates"
+    assert completed_log.get("observed_body_cost_usd") == reported
+    if reported is None:
+        assert not llm.metrics.costs
+        assert completed_log["cost"] is None
+    else:
+        assert [cost.cost for cost in llm.metrics.costs] == [pytest.approx(2.0)]
+        assert completed_log["cost"] == pytest.approx(2.0)
     with journal.read() as (_, records):
         rows = [row for row, _ in records]
     assert [row.data["status"] for row in rows if row.kind == "attempt_end"] == [
@@ -790,19 +789,23 @@ def test_responses_ambiguous_retry_keeps_header_and_estimate_separate(
     assert failed["cost_usd"] == 1.0
     assert failed["cost_source"] == "provider_header"
     assert "estimated_cost_usd" not in failed
-    if stream:
-        assert completed["cost_usd"] == 1.0
+    if reported is not None:
+        assert completed["cost_usd"] == reported
         assert completed["cost_source"] == "provider_usage"
-        assert completed["cost_origin"] == "raw_responses_stream_usage"
+        if reported == 1.0:
+            assert completed["cost_origin"] == (
+                "raw_responses_stream_usage"
+                if stream
+                else "raw_responses_buffered_usage"
+            )
         assert "cost_status" not in completed
     else:
         assert completed["cost_usd"] is None
         assert completed["cost_source"] is None
         assert completed["cost_status"] == "ambiguous_responses_usage"
-    assert completed["observed_body_cost_usd"] == 1.0
-    assert completed["body_cost_source"] == (
-        "raw_responses_usage" if stream else "parsed_responses_usage"
-    )
+    assert completed.get("observed_body_cost_usd") == reported
+    if reported is not None:
+        assert completed["body_cost_source"] == "raw_responses_usage"
     assert completed["estimated_cost_usd"] == pytest.approx(2.0)
     assert completed["cost_estimate_source"] == "configured_token_rates"
     assert completed["priced_model"] == "openai/gpt-4o"
