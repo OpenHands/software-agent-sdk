@@ -10,6 +10,7 @@ from litellm import ModelResponse
 
 from openhands.sdk import LLM, FallbackStrategy, LLMProfileStore
 from openhands.sdk.llm import Message, TextContent
+from openhands.sdk.llm.utils.provider_usage import responses_usage_preserves_cost_type
 from openhands.sdk.observability.trajectory_capture import ShadowCapture, capture_run
 from openhands.sdk.observability.trajectory_journal import Journal
 
@@ -41,7 +42,7 @@ def _responses_reply(model, usage):
 def usage_provider(request):
     calls = []
     failure_headers = deque()
-    stream_replies = deque()
+    response_replies = deque()
     response_usage = getattr(request, "param", {})
 
     class Handler(BaseHTTPRequestHandler):
@@ -64,8 +65,8 @@ def usage_provider(request):
             stream = request.get("stream")
             empty = None
             header = _COST_HEADERS[len(calls) % len(_COST_HEADERS)] if stream else None
-            if stream and stream_replies:
-                header, empty = stream_replies.popleft()
+            if response_replies:
+                header, empty = response_replies.popleft()
             interrupted = empty is not None
             calls.append(header)
             tokens = (-8, 0) if stream else (10, 5)
@@ -144,7 +145,7 @@ def usage_provider(request):
             f"http://127.0.0.1:{server.server_port}/v1",
             calls,
             failure_headers,
-            stream_replies,
+            response_replies,
         )
     finally:
         server.shutdown()
@@ -246,7 +247,8 @@ async def test_responses_malformed_usage_preserves_valid_fields(
     usage_provider, tmp_path, monkeypatch, stream, api, reported_cost, reasoning
 ):
     base_url, calls, _, stream_replies = usage_provider
-    stream_replies.append(("0.03", None))
+    if stream:
+        stream_replies.append(("0.03", None))
     monkeypatch.setattr(
         "openhands.sdk.llm.utils.telemetry.litellm_completion_cost", lambda **_: "n/a"
     )
@@ -281,6 +283,147 @@ async def test_responses_malformed_usage_preserves_valid_fields(
     assert evidence["cost_usd"] == (0.03 if stream else reported_cost)
     cost_source = "provider_usage" if reported_cost is not None else None
     assert evidence["cost_source"] == ("provider_header" if stream else cost_source)
+
+
+@pytest.mark.parametrize("api", ["responses", "aresponses"])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "usage_provider,header,cost_kind",
+    [
+        pytest.param({"cost": True}, None, "typed-bool", id="typed-boolean"),
+        pytest.param({"cost": 1.0}, None, "typed-one", id="typed-numeric"),
+        pytest.param({"cost": True}, "0", "typed-bool", id="header-zero"),
+        pytest.param({"cost": True}, "0.03", "typed-bool", id="header-fraction"),
+        pytest.param({"cost": True}, "1.0", "typed-bool", id="header-numeric"),
+        pytest.param(
+            {"cost": True, "total_tokens": "invalid"},
+            None,
+            "raw-bool",
+            id="raw-boolean",
+        ),
+        pytest.param(
+            {"cost": 1.0, "total_tokens": "invalid"}, None, "raw-one", id="raw-numeric"
+        ),
+        pytest.param(
+            {"cost": "1.0", "total_tokens": "invalid"}, None, "raw-one", id="raw-string"
+        ),
+    ],
+    indirect=["usage_provider"],
+)
+async def test_responses_one_dollar_requires_provenance(
+    usage_provider, tmp_path, monkeypatch, api, stream, header, cost_kind
+):
+    base_url, calls, _, replies = usage_provider
+    replies.extend([(header, None)] * 2)
+    monkeypatch.setattr(
+        "openhands.sdk.llm.utils.telemetry.litellm_completion_cost", lambda **_: None
+    )
+    llm = LLM(
+        model="openai/gpt-4o",
+        base_url=base_url,
+        api_key="local",
+        num_retries=0,
+        log_completions_to_file=True,
+    )
+    logs = []
+    llm.telemetry.set_log_completions_callback(
+        lambda _, body: logs.append(json.loads(body))
+    )
+    journal = Journal(tmp_path / "shadow", "usage")
+    capture = ShadowCapture(journal)
+    messages = [Message(role="user", content=[TextContent(text="Say OK")])]
+    for enrollment in (
+        nullcontext(),
+        capture_run(capture, lambda: None, lambda: "finished"),
+    ):
+        with enrollment:
+            result = getattr(llm, api)(messages, stream=stream, on_token=lambda _: None)
+            if api == "aresponses":
+                result = await result
+            assert result.message.content == [TextContent(text="OK")]
+    capture.close()
+
+    assert calls == [header] * 2
+    strict = responses_usage_preserves_cost_type()
+    reported_one = cost_kind == "raw-one" or (strict and cost_kind == "typed-one")
+    expected_cost = (
+        float(header) if header is not None else (1.0 if reported_one else None)
+    )
+    ambiguous = header is None and (
+        cost_kind == "raw-bool" or (not strict and not reported_one)
+    )
+    assert [cost.cost for cost in llm.metrics.costs] == (
+        [] if expected_cost is None else [expected_cost] * 2
+    )
+    log_cost = 0.0 if expected_cost is None and not ambiguous else expected_cost
+    assert [log["cost"] for log in logs] == [log_cost] * 2
+    expected_status = "ambiguous_responses_usage" if ambiguous else None
+    assert [log.get("cost_status") for log in logs] == [expected_status] * 2
+    with journal.read() as (_, records):
+        [evidence] = [row.data for row, _ in records if row.kind == "attempt_usage"]
+    assert evidence.get("cost_status") == expected_status
+    if header is not None:
+        assert evidence["cost_usd"] == expected_cost
+        assert evidence["cost_source"] == "provider_header"
+    elif reported_one and not stream:
+        assert evidence["cost_usd"] == 1.0
+        assert evidence["cost_source"] == "provider_usage"
+        expected_origin = (
+            "raw_responses_usage"
+            if cost_kind == "raw-one"
+            else "strict_responses_usage"
+        )
+        assert evidence["cost_origin"] == expected_origin
+    else:
+        assert evidence["cost_usd"] is None
+        assert evidence["cost_source"] is None
+    assert "estimated_cost_usd" not in evidence
+
+
+@pytest.mark.parametrize("usage_provider", [{"cost": 1.0}], indirect=True)
+def test_responses_ambiguous_retry_keeps_header_and_estimate_separate(
+    usage_provider, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        "openhands.sdk.llm.utils.provider_usage.responses_usage_preserves_cost_type",
+        lambda: False,
+    )
+    base_url, calls, failures, _ = usage_provider
+    failures.append("1.0")
+    llm = LLM(
+        model="openai/gpt-4o",
+        base_url=base_url,
+        api_key="local",
+        input_cost_per_token=0.1,
+        output_cost_per_token=0.2,
+        num_retries=2,
+        retry_min_wait=0,
+        retry_max_wait=0,
+    )
+    journal = Journal(tmp_path / "shadow", "usage")
+    capture = ShadowCapture(journal)
+    with capture_run(capture, lambda: None, lambda: "finished"):
+        llm.responses([Message(role="user", content=[TextContent(text="Say OK")])])
+    capture.close()
+
+    assert calls == ["1.0", None]
+    assert not llm.metrics.costs
+    with journal.read() as (_, records):
+        rows = [row for row, _ in records]
+    assert [row.data["status"] for row in rows if row.kind == "attempt_end"] == [
+        "failed",
+        "completed",
+    ]
+    failed, completed = [row.data for row in rows if row.kind == "attempt_usage"]
+    assert failed["cost_usd"] == 1.0
+    assert failed["cost_source"] == "provider_header"
+    assert "estimated_cost_usd" not in failed
+    assert completed["cost_usd"] is None
+    assert completed["cost_source"] is None
+    assert completed["cost_status"] == "ambiguous_responses_usage"
+    assert completed["estimated_cost_usd"] == pytest.approx(2.0)
+    assert completed["cost_estimate_source"] == "configured_token_rates"
+    assert completed["priced_model"] == "openai/gpt-4o"
 
 
 @pytest.mark.parametrize(

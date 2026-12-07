@@ -1,9 +1,8 @@
 import json
-import math
 import sys
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
@@ -12,6 +11,11 @@ from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.utils import ModelResponse, ModelResponseStream
 from openai import APIStatusError
 
+from openhands.sdk.llm.utils.provider_usage import (
+    is_ambiguous_responses_cost,
+    observed_cost_header,
+    reported_usage_cost,
+)
 from openhands.sdk.observability.trajectory_capture import (
     UsageObservation,
     active_usage_attempt,
@@ -19,18 +23,7 @@ from openhands.sdk.observability.trajectory_capture import (
 )
 
 
-_COST_HEADER = "x-litellm-response-cost"
 _ESTIMATE_SOURCES = {"configured_token_rates", "litellm_pricing"}
-
-
-def reported_cost(value: object) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
-        return None
-    try:
-        cost = float(value)
-    except (ValueError, OverflowError):
-        return None
-    return cost if math.isfinite(cost) and cost >= 0 else None
 
 
 def _header_cost(
@@ -43,17 +36,8 @@ def _header_cost(
     )
     hidden = response._hidden_params or {}
     for headers in (headers_from_transport, hidden.get("headers")):
-        if isinstance(headers, Mapping):
-            found, cost = observed_cost_header(headers)
-            if found:
-                return found, cost
-    return False, None
-
-
-def observed_cost_header(headers: Mapping[str, object]) -> tuple[bool, float | None]:
-    for name, value in headers.items():
-        if isinstance(name, str) and name.lower() == _COST_HEADER:
-            return True, reported_cost(value)
+        if (header := observed_cost_header(headers)) is not None:
+            return True, header.cost
     return False, None
 
 
@@ -84,7 +68,8 @@ def _failed_response_cost(
                 return None
             response = candidate
         current = current.__cause__ or current.__context__
-    return observed_cost_header(response.headers)[1] if response is not None else None
+    header = observed_cost_header(response.headers) if response is not None else None
+    return header.cost if header is not None else None
 
 
 @contextmanager
@@ -138,10 +123,7 @@ def _fields(
 
 
 def _body_cost(usage: Mapping[str, Any]) -> float | None:
-    cost = usage.get("cost")
-    if isinstance(cost, Mapping):
-        cost = cost.get("total_cost")
-    amount = reported_cost(cost)
+    amount = reported_usage_cost(usage)
     return amount if amount is not None and amount > 0 else None
 
 
@@ -222,6 +204,9 @@ def record_response_usage(
     if not attempt.header_cost_observed:
         _, cost = _header_cost(response)
     source = "provider_header" if cost is not None else None
+    origin: Literal["raw_responses_usage", "strict_responses_usage"] | None = None
+    usage = response.usage if isinstance(response, ResponsesAPIResponse) else None
+    ambiguous = cost is None and is_ambiguous_responses_cost(usage)
     if observation is not None and observation.response_id in (None, response.id):
         tokens = observation.tokens
         if cost is None and observation.cost is not None:
@@ -232,23 +217,41 @@ def record_response_usage(
         and "headers" in response._hidden_params
         and not response._hidden_params.get("provider_response_model")
     ):
-        usage = response.usage
-        if isinstance(usage, ResponseAPIUsage):
+        typed_usage = isinstance(usage, ResponseAPIUsage)
+        if typed_usage:
             usage = usage.model_dump(exclude_unset=True)
         if isinstance(usage, Mapping):
             tokens = _fields(usage, responses=True, primary_zero=True)
-            if cost is None and (amount := _body_cost(usage)) is not None:
+            if (
+                cost is None
+                and not ambiguous
+                and (amount := _body_cost(usage)) is not None
+            ):
                 cost, source = amount, "provider_usage"
+                if amount == 1:
+                    origin = (
+                        "strict_responses_usage"
+                        if typed_usage
+                        else "raw_responses_usage"
+                    )
+    estimate = None
     if (
         cost is None
         and estimated_cost is not None
         and estimate_source in _ESTIMATE_SOURCES
         and {"prompt_tokens", "completion_tokens"} <= tokens.keys()
     ):
-        cost, source = estimated_cost, estimate_source
+        if ambiguous:
+            estimate = estimated_cost
+        else:
+            cost, source = estimated_cost, estimate_source
     record_usage(
         served_model=response.model if isinstance(response.model, str) else None,
         tokens=tokens or None,
         cost=cost,
         cost_source=source,
+        cost_origin=origin,
+        cost_status="ambiguous_responses_usage" if ambiguous else None,
+        estimated_cost=estimate,
+        cost_estimate_source=estimate_source if estimate is not None else None,
     )

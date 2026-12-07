@@ -1230,7 +1230,13 @@ def record_usage(
     tokens: dict[str, int] | None,
     cost: float | None,
     cost_source: str | None,
-    cost_origin: Literal["stream_response"] | None = None,
+    cost_origin: Literal[
+        "stream_response", "raw_responses_usage", "strict_responses_usage"
+    ]
+    | None = None,
+    cost_status: Literal["ambiguous_responses_usage"] | None = None,
+    estimated_cost: float | None = None,
+    cost_estimate_source: str | None = None,
 ) -> None:
     attempt = active_usage_attempt()
     if attempt is None:
@@ -1250,8 +1256,17 @@ def record_usage(
             "cost_usd": cost,
             "cost_source": cost_source,
             **({"cost_origin": cost_origin} if cost_origin is not None else {}),
+            **({"cost_status": cost_status} if cost_status is not None else {}),
+            **(
+                {
+                    "estimated_cost_usd": estimated_cost,
+                    "cost_estimate_source": cost_estimate_source,
+                }
+                if estimated_cost is not None
+                else {}
+            ),
             "priced_model": attempt.requested_model
-            if cost_source == "configured_token_rates"
+            if "configured_token_rates" in (cost_source, cost_estimate_source)
             else None,
         },
         record_id=f"attempt_usage:{attempt.id}:{scope}",
