@@ -50,7 +50,7 @@ _GAPS = {
     ("integrity", "attempt_id"): (
         "invalid_attempt_start attempt_record_order attempt_operation_owner "
         "attempt_outside_operation invalid_delivery_mode stream_fragment_order "
-        "invalid_attempt_status"
+        "invalid_attempt_status echo_reference"
     ),
     ("integrity", "execution_id"): (
         "duplicate_execution execution_owner duplicate_execution_result"

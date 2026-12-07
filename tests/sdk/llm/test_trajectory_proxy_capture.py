@@ -4,6 +4,14 @@ from threading import Thread
 
 import pytest
 
+from openhands.agent_server.persistence.trajectory_archive import (
+    DirectoryStore,
+    seal_journal,
+)
+from openhands.agent_server.persistence.trajectory_validation import (
+    Admission,
+    compare_verified_archive,
+)
 from openhands.sdk import LLM
 from openhands.sdk.llm import Message, TextContent
 from openhands.sdk.observability.trajectory_capture import ShadowCapture, capture_run
@@ -155,6 +163,20 @@ def _capture(tmp_path, call):
         return list(records)
 
 
+def _compare(tmp_path, records):
+    journal = Journal(tmp_path / "shadow", "proxy")
+    store = DirectoryStore(tmp_path / "archive")
+    admission = Admission(
+        conversation_id="proxy",
+        origin="interactive",
+        run_ids={record.run_id for record, _ in records if record.kind == "run_start"},
+        evidence={},
+    )
+    return compare_verified_archive(
+        store, seal_journal(journal, store), admission.model_dump_json().encode()
+    )
+
+
 def _payload(payloads):
     (body,) = payloads.values()
     return body
@@ -223,6 +245,8 @@ def test_repeated_responses_echo_is_stored_once(proxy_provider, tmp_path):
     ]
     assert set(data["echo_omitted"]) == {"instructions", "tools"}
     assert body["output"][0]["content"][0]["text"] == "OK"
+    report = _compare(tmp_path, records)
+    assert not any(gap.startswith("echo_reference") for gap in report["shadow_gaps"])
 
 
 @pytest.mark.parametrize("stream", [False, True])

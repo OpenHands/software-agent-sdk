@@ -1,3 +1,4 @@
+import hashlib
 import json
 import shutil
 import sys
@@ -2601,3 +2602,73 @@ def test_comparison_tags_unavailable_cost_and_malformed_header(tmp_path):
     assert ("cost:malformed_header", "bad-header") in tagged
     assert ("cost:unavailable", "free") not in tagged
     assert ("cost:provider_header", "free") in tagged
+
+
+@pytest.mark.parametrize(
+    ("stored_in", "forged_digest", "flagged"),
+    [
+        ("stream_fragment:0", False, False),
+        ("stream_fragment:9", False, True),
+        ("stream_fragment:0", True, True),
+    ],
+)
+def test_comparison_checks_omitted_echo_references(
+    tmp_path, stored_in, forged_digest, flagged
+):
+    instructions = "Follow the repository rules."
+    digest = hashlib.sha256(encode(instructions)).hexdigest()
+    journal = Journal(tmp_path / "shadow", "conversation")
+    journal.append("run_start", {}, run_id="run")
+    journal.append(
+        "attempt_start",
+        {
+            "attempt_id": "attempt",
+            "request_id": "request",
+            "adapter": "responses",
+            "parameters": {},
+            "input_key": "input",
+            "input_count": 0,
+        },
+        payloads=(None,),
+        run_id="run",
+    )
+    response = {"id": "resp", "object": "response", "status": "in_progress"}
+    journal.append(
+        "stream_fragment",
+        {"attempt_id": "attempt", "index": 0},
+        payloads=(
+            {
+                "type": "response.created",
+                "response": {**response, "instructions": instructions},
+            },
+        ),
+        run_id="run",
+    )
+    journal.append(
+        "stream_fragment",
+        {
+            "attempt_id": "attempt",
+            "index": 1,
+            "echo_omitted": {
+                "instructions": {
+                    "sha256": "0" * 64 if forged_digest else digest,
+                    "stored_in": stored_in,
+                }
+            },
+        },
+        payloads=({"type": "response.in_progress", "response": response},),
+        run_id="run",
+    )
+    store = DirectoryStore(tmp_path / "archive")
+    ref = seal_journal(journal, store)
+    admission = Admission(
+        conversation_id="conversation",
+        origin="interactive",
+        run_ids={"run"},
+        evidence={},
+    )
+    report = compare_verified_archive(store, ref, admission.model_dump_json().encode())
+
+    assert ("echo_reference:attempt" in report["shadow_gaps"]) is flagged
+    codes = {tag["code"] for tag in report["shadow_diagnostics"]}
+    assert ("integrity:echo_reference" in codes) is flagged

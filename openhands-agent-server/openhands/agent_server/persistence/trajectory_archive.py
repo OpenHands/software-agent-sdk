@@ -854,6 +854,7 @@ class _ModelCoverage:
     deliveries: dict[str, tuple[str, str | None]] = field(default_factory=dict)
     attempts_with_token_counts: set[str] = field(default_factory=set)
     fragments: dict[str, int] = field(default_factory=dict)
+    echoes: dict[str, dict[tuple[str, str], str]] = field(default_factory=dict)
     response_ids: dict[str, str] = field(default_factory=dict)
     raw_body_cost_ones: dict[str, _ChildScope] = field(default_factory=dict)
     body_cost_one_claims: dict[str, tuple[int, str, _ChildScope] | None] = field(
@@ -956,6 +957,7 @@ class _ModelCoverage:
                 self.report.model_responses[attempt_id] = data["readable_reasoning"]
                 if isinstance(response_id := response.get("id"), str):
                     self.response_ids[attempt_id] = response_id
+                self._echoes(attempt_id, data, response, "attempt_response")
             case "attempt_transport":
                 mode, boundary = data["delivery_mode"], data["boundary"]
                 if (
@@ -1013,6 +1015,10 @@ class _ModelCoverage:
                         f"stream_fragment_order:{attempt_id}"
                     )
                 self.fragments[attempt_id] = index + 1
+                if isinstance(fragment := payloads[0], dict):
+                    self._echoes(
+                        attempt_id, data, fragment, f"stream_fragment:{data['index']}"
+                    )
             case "stream_limit":
                 self.truncated_streams.add(attempt_id)
                 self.report.observed_gaps.append(f"truncated_stream:{attempt_id}")
@@ -1020,6 +1026,28 @@ class _ModelCoverage:
                 self.finish_attempt(record, attempt_id, adapter)
                 if (interval := self.provider_intervals.get(attempt_id)) is not None:
                     interval.end = record.sequence
+
+    def _echoes(
+        self, attempt_id: str, data: dict[str, Any], body: dict[str, Any], at: str
+    ) -> None:
+        nested = body.get("response")
+        response = nested if isinstance(nested, dict) else body
+        stored = self.echoes.setdefault(attempt_id, {})
+        omitted = data.get("echo_omitted", {})
+        if not isinstance(omitted, dict):
+            omitted = {None: None}
+        for name, ref in omitted.items():
+            if (
+                not isinstance(ref, dict)
+                or name in response
+                or stored.get((str(name), str(ref.get("stored_in"))))
+                != ref.get("sha256")
+            ):
+                self.report.observed_gaps.append(f"echo_reference:{attempt_id}")
+                return
+        for name in ("instructions", "tools"):
+            if value := response.get(name):
+                stored[(name, at)] = hashlib.sha256(encode(value)).hexdigest()
 
     def finish_attempt(self, record: Record, attempt_id: str, adapter: str) -> None:
         status = record.data["status"]
