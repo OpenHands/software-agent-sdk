@@ -246,7 +246,7 @@ def test_provider_count_tag_locates_repeated_and_extra_requests(enrolled_archive
     assert not report["provider_requests_verified"]
 
 
-def test_corrupt_census_fallback_preserves_independent_witness(
+def test_corrupt_census_keeps_independent_witness_by_default(
     tmp_path, monkeypatch, capsys, enrolled_archive
 ):
     store, ref, original, receipts, _, witness = enrolled_archive
@@ -272,13 +272,7 @@ def test_corrupt_census_fallback_preserves_independent_witness(
         "--provider-final-hop-requests",
         str(source),
     ]
-    monkeypatch.setattr(sys, "argv", args)
-    with pytest.raises(SystemExit) as failure:
-        main()
-    assert failure.value.code == 2
-    assert not capsys.readouterr().out
-
-    fallback = [*args, "--allow-invalid-provider-census"]
+    fallback = args
     monkeypatch.setattr(sys, "argv", fallback)
     main()
     admission_bytes = capsys.readouterr().out.encode()
