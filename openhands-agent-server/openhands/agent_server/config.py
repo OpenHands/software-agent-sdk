@@ -23,6 +23,7 @@ from openhands.agent_server.env_parser import (
     get_env_parser,
     merge,
 )
+from openhands.agent_server.jwt_auth import AuthPublicKey
 from openhands.agent_server.telemetry_types import DeploymentKind
 from openhands.sdk.marketplace.registration import MarketplaceRegistration
 from openhands.sdk.utils.cipher import Cipher
@@ -253,6 +254,29 @@ class Config(BaseModel):
             "to the list, then clients are updated with the new key, and finally the "
             "old key is removed from the list. "
         ),
+    )
+    auth_public_keys: list[AuthPublicKey] = Field(
+        default_factory=list,
+        description=(
+            "Public keys that verify signed bearer tokens (JWTs) sent as "
+            "``Authorization: Bearer <jwt>`` to the ``/api/*`` routes. Only "
+            "public keys are configured, so every server of a deployment can "
+            "share them. Several keys may be listed to rotate the issuer's "
+            "key without downtime. Set with OH_AUTH_PUBLIC_KEYS_0_KID, "
+            "OH_AUTH_PUBLIC_KEYS_0_PUBLIC_KEY, and so on."
+        ),
+    )
+    auth_token_max_lifetime_seconds: int = Field(
+        default=3600,
+        gt=0,
+        description=(
+            "Longest accepted lifetime (``exp`` minus ``nbf``) of a bearer token."
+        ),
+    )
+    auth_token_leeway_seconds: int = Field(
+        default=30,
+        ge=0,
+        description="Clock skew tolerated when checking ``exp`` and ``nbf``.",
     )
     auth_disabled: bool = Field(
         default=False,
@@ -547,6 +571,16 @@ class Config(BaseModel):
         # An empty key (e.g. ``OH_SESSION_API_KEYS_0=``) is never a real
         # credential; keeping it would make an empty string authenticate.
         return [key for key in value if key]
+
+    @field_validator("auth_public_keys")
+    @classmethod
+    def _auth_key_ids_are_unique(
+        cls, value: list[AuthPublicKey]
+    ) -> list[AuthPublicKey]:
+        kids = [key.kid for key in value]
+        if len(kids) != len(set(kids)):
+            raise ValueError("auth_public_keys must have unique kid values")
+        return value
 
     @field_validator("secret_key")
     @classmethod
