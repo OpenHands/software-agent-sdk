@@ -317,6 +317,16 @@ charge reported on that stream. Requalification withholds the cost total if an
 older failed attempt reports zero and lacks both a recorded response and stream
 provenance.
 
+LiteLLM can coerce a Responses `usage.cost` boolean to `1.0`. Without a valid
+charge header, this normalized amount is recorded as unknown with
+`cost_status: ambiguous_responses_usage`. Any independent estimate is recorded
+as `estimated_cost_usd` with `cost_estimate_source`. An observed numeric one
+from an uncoerced Responses mapping has `cost_origin: raw_responses_usage`.
+Once the installed LiteLLM parser preserves numeric one and rejects booleans,
+a typed numeric one has `cost_origin: strict_responses_usage`. Older sealed
+records retain their original bytes, and downstream requalification treats
+unmarked body-only Responses charges of one as unknown.
+
 The SDK uses `AgentErrorEvent.action_id` and `AgentErrorEvent.cancelled` when
 committing tool outcomes. Newly written native events and public event
 responses use the previous shape by default. For projected errors, the private

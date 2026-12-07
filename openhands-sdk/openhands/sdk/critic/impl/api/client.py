@@ -15,7 +15,7 @@ from pydantic import (
 from pydantic.json_schema import SkipJsonSchema
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
-from openhands.sdk.llm.utils.trajectory_usage import reported_cost
+from openhands.sdk.llm.utils.provider_usage import reported_cost
 from openhands.sdk.observability.trajectory_capture import (
     active_capture,
     active_usage_attempt,
