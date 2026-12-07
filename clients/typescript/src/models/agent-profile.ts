@@ -81,8 +81,10 @@ interface AgentProfileBase {
 /** `agent_kind="openhands"` variant — references an LLM profile by name. */
 export interface OpenHandsAgentProfile extends AgentProfileBase {
   agent_kind: 'openhands';
-  /** Name of the LLM profile to resolve. */
+  /** Name of the default LLM route to resolve. */
   llm_profile_ref: string;
+  /** LLM routes available to this profile; 'all' exposes every saved route at launch. */
+  available_llm_profile_refs?: string[] | 'all' | null;
   agent: string;
   /**
    * Names of server-discovered skills to exclude (a deny-list over the
@@ -152,6 +154,7 @@ export interface AgentProfileSummary {
   agent_kind: AgentKind;
   revision: number | null;
   llm_profile_ref: string | null;
+  available_llm_profile_refs?: string[] | 'all' | null;
   mcp_server_refs: string[] | null;
 }
 
@@ -175,6 +178,7 @@ export interface AgentProfileDiagnostics {
 
   // OpenHands LLM reference.
   llm_profile_ref: string | null;
+  dangling_llm_profile_refs?: string[];
   llm_profile_resolved: boolean;
   llm_api_key_set: boolean;
 

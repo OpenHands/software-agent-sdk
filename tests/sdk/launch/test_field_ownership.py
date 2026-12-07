@@ -109,7 +109,7 @@ OPENHANDS_FIELDS: dict[str, Any] = {
     "schema_version": STRUCTURAL,
     "agent_kind": STRUCTURAL,
     "agent": PROFILE,
-    "llm": Reference("llm_profile_ref"),
+    "llm": Reference("llm_profile_ref", also=("available_llm_profile_refs",)),
     "tools": PROFILE,
     "enable_classify_and_switch_llm_tool": PROFILE,
     "active_meta_profile": Reference("meta_profile_ref"),

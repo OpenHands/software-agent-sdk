@@ -24,11 +24,22 @@ import {
   readWorkspaceFile,
   deleteWorkspaceFile,
   uniqueFileName,
+  registerConversationCleanup,
 } from './test-utils';
 
 const SKIP_TESTS = skipIfNoConfig();
 // Skip flaky tests that depend on LLM behavior in CI
 const SKIP_FLAKY_TESTS = process.env.SKIP_FLAKY_TESTS !== 'false';
+
+async function startTestConversation(
+  conversation: RemoteConversation,
+  options?: Parameters<RemoteConversation['start']>[0]
+): Promise<void> {
+  // Starting the conversation replaces the workspace client with a scoped client.
+  const client = conversation.workspace.client;
+  await conversation.start(options);
+  registerConversationCleanup(client, conversation.id, () => conversation.close());
+}
 
 describe('Conversation Integration Tests', () => {
   let config: ReturnType<typeof getTestConfig>;
@@ -59,15 +70,12 @@ describe('Conversation Integration Tests', () => {
         const conversation = new Conversation(agent, workspace);
 
         // Start the conversation
-        await conversation.start();
+        await startTestConversation(conversation);
 
         expect(conversation).toBeInstanceOf(RemoteConversation);
         expect(conversation.id).toBeDefined();
         expect(typeof conversation.id).toBe('string');
         expect(conversation.id.length).toBeGreaterThan(0);
-
-        // Cleanup
-        await conversation.close();
       },
       config?.testTimeout || 60000
     );
@@ -89,15 +97,12 @@ describe('Conversation Integration Tests', () => {
         const conversation = new Conversation(agent, workspace);
 
         // Start with initial message
-        await conversation.start({
+        await startTestConversation(conversation, {
           initialMessage: 'Hello, this is an initial message.',
           maxIterations: 5,
         });
 
         expect(conversation.id).toBeDefined();
-
-        // Cleanup
-        await conversation.close();
       },
       config?.testTimeout || 60000
     );
@@ -119,7 +124,7 @@ describe('Conversation Integration Tests', () => {
         });
 
         const conversation = new Conversation(agent, workspace);
-        await conversation.start();
+        await startTestConversation(conversation);
 
         // Access state
         const state = conversation.state;
@@ -129,9 +134,6 @@ describe('Conversation Integration Tests', () => {
         // Get agent status
         const status = await state.getAgentStatus();
         expect(Object.values(AgentExecutionStatus)).toContain(status);
-
-        // Cleanup
-        await conversation.close();
       },
       config?.testTimeout || 60000
     );
@@ -151,13 +153,10 @@ describe('Conversation Integration Tests', () => {
         });
 
         const conversation = new Conversation(agent, workspace);
-        await conversation.start();
+        await startTestConversation(conversation);
 
         const stats = await conversation.conversationStats();
         expect(stats).toBeDefined();
-
-        // Cleanup
-        await conversation.close();
       },
       config?.testTimeout || 60000
     );
@@ -179,13 +178,10 @@ describe('Conversation Integration Tests', () => {
         });
 
         const conversation = new Conversation(agent, workspace);
-        await conversation.start();
+        await startTestConversation(conversation);
 
         // Send message (should not throw)
         await conversation.sendMessage('What is 2 + 2?');
-
-        // Cleanup
-        await conversation.close();
       },
       config?.testTimeout || 60000
     );
@@ -205,16 +201,13 @@ describe('Conversation Integration Tests', () => {
         });
 
         const conversation = new Conversation(agent, workspace);
-        await conversation.start();
+        await startTestConversation(conversation);
 
         // Send message as Message object
         await conversation.sendMessage({
           role: 'user',
           content: [{ type: 'text', text: 'Hello from Message object' }],
         });
-
-        // Cleanup
-        await conversation.close();
       },
       config?.testTimeout || 60000
     );
@@ -239,7 +232,7 @@ describe('Conversation Integration Tests', () => {
         });
 
         const conversation = new Conversation(agent, workspace);
-        await conversation.start({ maxIterations: 10 });
+        await startTestConversation(conversation, { maxIterations: 10 });
 
         // Send a simple message
         await conversation.sendMessage('Reply with only the word "ACKNOWLEDGED".');
@@ -254,9 +247,6 @@ describe('Conversation Integration Tests', () => {
 
         const finalStatus = await conversation.state.getAgentStatus();
         expect([AgentExecutionStatus.IDLE, AgentExecutionStatus.FINISHED]).toContain(finalStatus);
-
-        // Cleanup
-        await conversation.close();
       },
       config?.testTimeout || 120000
     );
@@ -276,7 +266,7 @@ describe('Conversation Integration Tests', () => {
         });
 
         const conversation = new Conversation(agent, workspace);
-        await conversation.start({ maxIterations: 50 });
+        await startTestConversation(conversation, { maxIterations: 50 });
 
         // Send a message that might take a while
         await conversation.sendMessage('Count from 1 to 100, saying each number.');
@@ -289,9 +279,6 @@ describe('Conversation Integration Tests', () => {
 
         // Pause (should not throw, even if agent is idle)
         await conversation.pause();
-
-        // Cleanup
-        await conversation.close();
       },
       config?.testTimeout || 60000
     );
@@ -318,7 +305,7 @@ describe('Conversation Integration Tests', () => {
         };
 
         const conversation = new Conversation(agent, workspace, { callback });
-        await conversation.start({ maxIterations: 10 });
+        await startTestConversation(conversation, { maxIterations: 10 });
 
         // Start WebSocket client for events
         await conversation.startWebSocketClient();
@@ -340,10 +327,6 @@ describe('Conversation Integration Tests', () => {
 
         // Should have received some events
         expect(receivedEvents.length).toBeGreaterThan(0);
-
-        // Cleanup
-        await conversation.stopWebSocketClient();
-        await conversation.close();
       },
       config?.testTimeout || 120000
     );
@@ -368,7 +351,7 @@ describe('Conversation Integration Tests', () => {
         };
 
         const conversation = new Conversation(agent, workspace, { callback });
-        await conversation.start({ maxIterations: 10 });
+        await startTestConversation(conversation, { maxIterations: 10 });
 
         await conversation.startWebSocketClient();
         await sleep(500);
@@ -384,10 +367,6 @@ describe('Conversation Integration Tests', () => {
 
         // Should have received multiple event types
         expect(eventTypes.size).toBeGreaterThan(0);
-
-        // Cleanup
-        await conversation.stopWebSocketClient();
-        await conversation.close();
       },
       config?.testTimeout || 120000
     );
@@ -412,7 +391,7 @@ describe('Conversation Integration Tests', () => {
         });
 
         const conversation = new Conversation(agent, workspace);
-        await conversation.start({ maxIterations: 10 });
+        await startTestConversation(conversation, { maxIterations: 10 });
 
         await conversation.sendMessage('Just say "OK".');
         await conversation.run();
@@ -431,9 +410,6 @@ describe('Conversation Integration Tests', () => {
           expect(event.kind).toBeDefined();
           expect(event.timestamp).toBeDefined();
         }
-
-        // Cleanup
-        await conversation.close();
       },
       config?.testTimeout || 120000
     );
@@ -458,7 +434,7 @@ describe('Conversation Integration Tests', () => {
         });
 
         const conversation = new Conversation(agent, workspace);
-        await conversation.start({ maxIterations: 10 });
+        await startTestConversation(conversation, { maxIterations: 10 });
 
         // Send a message about a specific topic
         await conversation.sendMessage('Tell me about TypeScript testing best practices.');
@@ -467,9 +443,6 @@ describe('Conversation Integration Tests', () => {
         await waitForAgentIdle(async () => {
           return await conversation.state.getAgentStatus();
         });
-
-        // Cleanup
-        await conversation.close();
       },
       config?.testTimeout || 120000
     );
@@ -491,16 +464,13 @@ describe('Conversation Integration Tests', () => {
         });
 
         const conversation = new Conversation(agent, workspace);
-        await conversation.start({ maxIterations: 5 });
+        await startTestConversation(conversation, { maxIterations: 5 });
 
         // Update secrets (should not throw)
         await conversation.updateSecrets({
           TEST_SECRET: 'test-value',
           ANOTHER_SECRET: () => 'dynamic-value',
         });
-
-        // Cleanup
-        await conversation.close();
       },
       config?.testTimeout || 60000
     );
@@ -530,7 +500,7 @@ describe('Conversation Integration Tests', () => {
         });
 
         const conversation = new Conversation(agent, workspace);
-        await conversation.start({ maxIterations: 20 });
+        await startTestConversation(conversation, { maxIterations: 20 });
 
         // Ask the agent to create a file
         await conversation.sendMessage(
@@ -558,9 +528,6 @@ describe('Conversation Integration Tests', () => {
           expect(content.trim()).toContain(expectedContent);
           deleteWorkspaceFile(fileName);
         }
-
-        // Cleanup
-        await conversation.close();
       },
       config?.testTimeout || 180000
     );
@@ -594,7 +561,7 @@ describe('Conversation Integration Tests', () => {
         };
 
         const conversation = new Conversation(agent, workspace, { callback });
-        await conversation.start({ maxIterations: 20 });
+        await startTestConversation(conversation, { maxIterations: 20 });
         await conversation.startWebSocketClient();
         await sleep(500);
 
@@ -624,8 +591,6 @@ describe('Conversation Integration Tests', () => {
 
         // Cleanup
         deleteWorkspaceFile(fileName);
-        await conversation.stopWebSocketClient();
-        await conversation.close();
       },
       config?.testTimeout || 180000
     );

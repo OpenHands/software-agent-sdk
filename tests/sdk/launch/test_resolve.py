@@ -13,6 +13,7 @@ from openhands.sdk.launch import (
 )
 from openhands.sdk.llm.meta_profile_store import MetaProfile, MetaProfileClass
 from openhands.sdk.llm.provider_connection_store import ProviderConnectionNotFound
+from openhands.sdk.llm.router import RouterLLM
 from openhands.sdk.marketplace import MarketplaceRegistration
 from openhands.sdk.mcp.config import MCPServer
 from openhands.sdk.profiles.agent_profile import (
@@ -124,8 +125,83 @@ def test_every_dangling_reference_is_reported_together():
     detail = exc_info.value.to_detail()
     assert detail["code"] == "unresolved_profile_references"
     assert detail["dangling_llm_profile_ref"] == "missing-llm"
+    assert detail["dangling_llm_profile_refs"] == ["missing-llm"]
     assert detail["dangling_mcp_server_refs"] == ["missing-mcp"]
     assert detail["dangling_meta_profile_ref"] == "missing-meta"
+
+
+def test_multi_llm_profile_materializes_router_with_default_route():
+    llms = {
+        "slow": fakes.llm("slow-model"),
+        "fast": fakes.llm("fast-model"),
+    }
+    profile = OpenHandsAgentProfile(
+        name="p", llm_profile_ref="slow", available_llm_profile_refs=["fast"]
+    )
+
+    settings = _openhands(resolve(profile, fakes.stores(llms=llms)))
+
+    assert isinstance(settings.llm, RouterLLM)
+    assert settings.llm.active_route_name == "slow"
+    assert settings.llm.available_routes() == ("slow", "fast")
+    assert settings.llm.active_llm is not None
+    assert settings.llm.active_llm.model == "slow-model"
+
+
+def test_multi_llm_profile_honors_launch_override_as_default_route():
+    llms = {
+        "slow": fakes.llm("slow-model"),
+        "fast": fakes.llm("fast-model"),
+    }
+    profile = OpenHandsAgentProfile(
+        name="p", llm_profile_ref="slow", available_llm_profile_refs=["fast"]
+    )
+
+    resolved = resolve(
+        profile, fakes.stores(llms=llms), selected_llm_profile_ref="fast"
+    )
+    settings = _openhands(resolved)
+
+    assert isinstance(settings.llm, RouterLLM)
+    assert settings.llm.active_route_name == "fast"
+    assert settings.llm.available_routes() == ("fast", "slow")
+    assert resolved.profile is not None
+    assert resolved.profile.llm_profile_ref == "fast"
+
+
+def test_multi_llm_profile_reports_missing_additional_route():
+    profile = OpenHandsAgentProfile(
+        name="p", llm_profile_ref="default", available_llm_profile_refs=["missing"]
+    )
+
+    with pytest.raises(UnresolvedProfileReferences) as exc_info:
+        resolve(profile, fakes.stores())
+
+    detail = exc_info.value.to_detail()
+    assert detail["dangling_llm_profile_ref"] == "missing"
+    assert detail["dangling_llm_profile_refs"] == ["missing"]
+
+
+def test_multi_llm_profile_reports_every_missing_route():
+    profile = OpenHandsAgentProfile(
+        name="p",
+        llm_profile_ref="missing-default",
+        available_llm_profile_refs=["missing-fast", "missing-default", "missing-slow"],
+    )
+
+    with pytest.raises(UnresolvedProfileReferences) as exc_info:
+        resolve(profile, fakes.stores(llms={}))
+
+    detail = exc_info.value.to_detail()
+    assert detail["dangling_llm_profile_ref"] == "missing-default"
+    assert detail["dangling_llm_profile_refs"] == [
+        "missing-default",
+        "missing-fast",
+        "missing-slow",
+    ]
+    assert exc_info.value.problems == [
+        "LLM profile(s) not found: missing-default, missing-fast, missing-slow"
+    ]
 
 
 def test_the_profile_llm_streams_without_changing_the_stored_llm():
@@ -138,19 +214,77 @@ def test_the_profile_llm_streams_without_changing_the_stored_llm():
     assert stored_llm.stream is False
 
 
-def test_a_per_launch_llm_override_is_used_and_recorded():
+def test_a_per_launch_selected_llm_override_is_used_and_recorded():
     llms = {"default": fakes.llm("default-model"), "fast": fakes.llm("fast-model")}
+    profile = _profile(available_llm_profile_refs=["fast"])
 
-    resolved = resolve(_profile(), fakes.stores(llms=llms), llm_profile_ref="fast")
+    resolved = resolve(
+        profile, fakes.stores(llms=llms), selected_llm_profile_ref="fast"
+    )
 
-    assert _openhands(resolved).llm.model == "fast-model"
+    llm = _openhands(resolved).llm
+    assert isinstance(llm, RouterLLM)
+    assert llm.active_route_name == "fast"
     assert resolved.profile is not None
     assert resolved.profile.llm_profile_ref == "fast"
 
 
+def test_legacy_per_launch_llm_override_alias_still_works():
+    llms = {"default": fakes.llm("default-model"), "fast": fakes.llm("fast-model")}
+    profile = _profile(available_llm_profile_refs=["fast"])
+
+    resolved = resolve(profile, fakes.stores(llms=llms), llm_profile_ref="fast")
+
+    llm = _openhands(resolved).llm
+    assert isinstance(llm, RouterLLM)
+    assert llm.active_route_name == "fast"
+    assert resolved.profile is not None
+    assert resolved.profile.llm_profile_ref == "fast"
+
+
+def test_per_launch_llm_override_must_be_available_to_the_profile_when_scoped():
+    llms = {"default": fakes.llm("default-model"), "fast": fakes.llm("fast-model")}
+    profile = _profile(available_llm_profile_refs=["default"])
+
+    with pytest.raises(AgentLaunchError, match="not available"):
+        resolve(profile, fakes.stores(llms=llms), selected_llm_profile_ref="fast")
+
+
+def test_unscoped_profile_keeps_legacy_per_launch_llm_override_behavior():
+    llms = {"default": fakes.llm("default-model"), "fast": fakes.llm("fast-model")}
+
+    resolved = resolve(
+        _profile(), fakes.stores(llms=llms), selected_llm_profile_ref="fast"
+    )
+
+    assert _openhands(resolved).llm.model == "fast-model"
+
+
+def test_all_available_llm_profiles_materializes_every_saved_route():
+    llms = {
+        "default": fakes.llm("default-model"),
+        "fast": fakes.llm("fast-model"),
+        "slow": fakes.llm("slow-model"),
+    }
+    profile = _profile(available_llm_profile_refs="all")
+
+    resolved = resolve(
+        profile, fakes.stores(llms=llms), selected_llm_profile_ref="fast"
+    )
+    settings = _openhands(resolved)
+
+    assert isinstance(settings.llm, RouterLLM)
+    assert settings.llm.active_route_name == "fast"
+    assert settings.llm.available_routes() == ("fast", "default", "slow")
+
+
 def test_an_llm_override_for_an_acp_profile_is_rejected():
     with pytest.raises(AgentLaunchError, match="OpenHands"):
-        resolve(ACPAgentProfile(name="a"), fakes.stores(), llm_profile_ref="fast")
+        resolve(
+            ACPAgentProfile(name="a"),
+            fakes.stores(),
+            selected_llm_profile_ref="fast",
+        )
 
 
 @pytest.mark.parametrize(
