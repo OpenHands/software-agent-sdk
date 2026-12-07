@@ -2,6 +2,7 @@ import argparse
 import json
 import re
 import sqlite3
+import sys
 from pathlib import Path
 from uuid import UUID
 
@@ -211,7 +212,8 @@ def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
         invalid_census = False
         try:
             inventory = _provider_inventory(args)
-        except ValueError:
+        except ValueError as exc:
+            print(f"Invalid provider census: {exc}", file=sys.stderr)
             inventory = None
             invalid_census = True
         if inventory is not None and _identity(
