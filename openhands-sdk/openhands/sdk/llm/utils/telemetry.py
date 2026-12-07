@@ -6,6 +6,7 @@ import traceback
 import uuid
 import warnings
 from collections.abc import Callable, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, ClassVar, Self
 
@@ -192,8 +193,16 @@ class Telemetry(BaseModel):
         default=None
     )
     _stats_update_callback: Callable[[], None] | None = PrivateAttr(default=None)
-    _span_cm: Any = PrivateAttr(default=None)
-    _span: Any = PrivateAttr(default=None)
+    # Per-call span state, isolated per asyncio task / thread via a ContextVar.
+    # One Telemetry (one LLM/session) is shared by concurrent calls — the agent
+    # loop, auto-title generation and the condenser all run on the same LLM — so
+    # instance attributes would let one call close another call's span and exit
+    # its context manager in the wrong task, popping the wrong level of Laminar's
+    # isolated context (orphan root spans, empty/mis-attributed LLM spans).
+    # Holds ``(span_cm, span)`` for the call active in the current context.
+    _span_state: ContextVar = PrivateAttr(
+        default_factory=lambda: ContextVar("telemetry_span_state", default=None)
+    )
 
     model_config: ClassVar[ConfigDict] = ConfigDict(
         extra="forbid", arbitrary_types_allowed=True
@@ -262,8 +271,7 @@ class Telemetry(BaseModel):
         )
         copied = super().model_copy(update=normalized, deep=deep)
         # Each copy owns its request span, even while the original is active.
-        copied._span = None
-        copied._span_cm = None
+        copied._span_state = ContextVar("telemetry_span_state", default=None)
         copied._req_ctx = {}
         copied._req_start = 0.0
         return copied
@@ -326,6 +334,12 @@ class Telemetry(BaseModel):
         )
 
         # 2) cost
+        if provider_info is None:
+            call_kwargs = litellm_call_kwargs(self.model_name, None)
+            provider_info = LLMProvider.from_model(
+                model=call_kwargs["model"],
+                api_base=call_kwargs["api_base"],
+            )
         cost = self._compute_cost(resp, provider_info=provider_info)
         # A confirmed zero charge is different from unavailable pricing.
         if cost is not None:
@@ -346,6 +360,7 @@ class Telemetry(BaseModel):
         # 5) authoritative cost + cache buckets onto the span, before it closes
         self._annotate_span_messages("output", lambda: _response_messages(resp))
         self._annotate_span(cost, usage)
+        self._annotate_span_model(resp, provider_info)
         self._close_span()
 
         # 6) notify about stats update
@@ -427,14 +442,19 @@ class Telemetry(BaseModel):
             from openhands.sdk.observability.laminar import llm_call_span
 
             cm = llm_call_span(f"llm.{self.model_name}")
-            self._span = cm.__enter__()
-            self._span_cm = cm
+            span = cm.__enter__()
+            self._span_state.set((cm, span))
         except Exception:
             logger.debug("Failed to open LLM span", exc_info=True)
-            self._span = self._span_cm = None
+            self._span_state.set(None)
+
+    def _current_span(self) -> Any:
+        """The span of the call active in the current task/thread, if any."""
+        state = self._span_state.get()
+        return state[1] if state is not None else None
 
     def _annotate_span(self, cost: float | None, usage: UsageSnapshot | None) -> None:
-        span = self._span
+        span = self._current_span()
         if span is None:
             return
         try:
@@ -462,10 +482,37 @@ class Telemetry(BaseModel):
         except Exception:
             logger.debug("Failed to annotate LLM span", exc_info=True)
 
+    def _annotate_span_model(
+        self,
+        resp: ModelResponse | ResponsesAPIResponse,
+        provider_info: LLMProvider | None,
+    ) -> None:
+        """Record provider + model so backends can price the call.
+
+        Laminar matches custom model costs on ``gen_ai.system`` (provider) and
+        the model name; without these the span carries tokens but no cost.
+        """
+        span = self._current_span()
+        if span is None:
+            return
+        try:
+            if provider_info is not None:
+                if provider_info.name:
+                    span.set_attribute("gen_ai.system", provider_info.name)
+                if provider_info.model:
+                    span.set_attribute("gen_ai.request.model", provider_info.model)
+            resp_model = getattr(resp, "model", None)
+            if resp_model:
+                span.set_attribute("gen_ai.response.model", resp_model)
+            elif provider_info is not None and provider_info.model:
+                span.set_attribute("gen_ai.response.model", provider_info.model)
+        except Exception:
+            logger.debug("Failed to annotate LLM span model", exc_info=True)
+
     def _annotate_span_messages(
         self, direction: str, messages: Callable[[], list[Any]]
     ) -> None:
-        span = self._span
+        span = self._current_span()
         if span is None:
             return
         try:
@@ -479,7 +526,9 @@ class Telemetry(BaseModel):
             logger.debug("Failed to annotate LLM span messages", exc_info=True)
 
     def _close_span(self, err: BaseException | None = None) -> None:
-        cm, self._span_cm, self._span = self._span_cm, None, None
+        state = self._span_state.get()
+        self._span_state.set(None)
+        cm = state[0] if state is not None else None
         if cm is None:
             return
         try:
