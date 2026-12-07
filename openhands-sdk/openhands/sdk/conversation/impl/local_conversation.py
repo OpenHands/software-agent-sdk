@@ -116,6 +116,7 @@ from openhands.sdk.observability.laminar import (
 from openhands.sdk.observability.trajectory_capture import (
     Run,
     ShadowCapture,
+    acapture_run,
     capture_operation,
     capture_run,
 )
@@ -2991,13 +2992,11 @@ class LocalConversation(BaseConversation):
         observation is patched with a synthetic ``AgentErrorEvent`` so
         the LLM conversation history stays consistent.
         """
-        with (
-            llm_call_context_scope(self._llm_call_context),
-            capture_run(
+        with llm_call_context_scope(self._llm_call_context):
+            async with acapture_run(
                 self._trajectory, self._trajectory_head, self._trajectory_status
-            ),
-        ):
-            await self._arun()
+            ):
+                await self._arun()
 
     async def _arun(self) -> None:
         """Implement :meth:`arun` inside the active LLM context scope."""

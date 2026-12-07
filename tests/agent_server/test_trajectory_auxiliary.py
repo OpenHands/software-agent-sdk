@@ -1,5 +1,7 @@
 import asyncio
 import json
+import threading
+import time
 from contextlib import closing
 from uuid import uuid4
 
@@ -26,6 +28,7 @@ from openhands.sdk.observability.trajectory_capture import (
     capture_run,
 )
 from openhands.sdk.observability.trajectory_journal import Journal
+from openhands.sdk.observability.trajectory_writer import TrajectoryWriter
 from openhands.sdk.tool.builtins import (
     ClassifyAndSwitchLLMAction,
     ClassifyAndSwitchLLMObservation,
@@ -364,3 +367,85 @@ async def test_server_resolution_judge_captures_provider_request(
         if record.kind == "attempt_start" and record.run_id is None
     ]
     assert attempt.data["operation_id"] == start.data["operation_id"]
+
+
+async def test_async_run_waits_for_durable_run_records_off_the_loop(
+    tmp_path, monkeypatch, enrolled
+):
+    conversation_id, root = enrolled
+    _script_provider(monkeypatch, iter(["Done"]))
+    flush = TrajectoryWriter.flush
+
+    def slow_flush(self, through=None):
+        time.sleep(0.4)
+        return flush(self, through)
+
+    with closing(
+        LocalConversation(
+            Agent(llm=_llm("agent")),
+            workspace=str(tmp_path),
+            conversation_id=conversation_id,
+            visualizer=None,
+        )
+    ) as conversation:
+        conversation.send_message("Do the work")
+        monkeypatch.setattr(TrajectoryWriter, "flush", slow_flush)
+        loop = asyncio.get_running_loop()
+        lags: list[float] = []
+        stop = asyncio.Event()
+
+        async def probe() -> None:
+            while not stop.is_set():
+                before = loop.time()
+                await asyncio.sleep(0.01)
+                lags.append(loop.time() - before - 0.01)
+
+        ticker = asyncio.create_task(probe())
+        try:
+            await conversation.arun()
+        finally:
+            stop.set()
+            await ticker
+
+    assert max(lags) < 0.2
+    kinds = [record.kind for record in _records(root, conversation_id)]
+    assert kinds.index("run_start") < kinds.index("attempt_start")
+    assert kinds[-1] == "run_end" or kinds.index("run_end") > kinds.index(
+        "attempt_start"
+    )
+
+
+async def test_interrupt_during_run_start_flush_reaches_the_run(
+    tmp_path, monkeypatch, enrolled
+):
+    conversation_id, root = enrolled
+    _script_provider(monkeypatch, iter(["Done"]))
+    flush = TrajectoryWriter.flush
+    flushing = threading.Event()
+
+    def slow_flush(self, through=None):
+        flushing.set()
+        time.sleep(0.3)
+        return flush(self, through)
+
+    with closing(
+        LocalConversation(
+            Agent(llm=_llm("agent")),
+            workspace=str(tmp_path),
+            conversation_id=conversation_id,
+            visualizer=None,
+        )
+    ) as conversation:
+        conversation.send_message("Do the work")
+        monkeypatch.setattr(TrajectoryWriter, "flush", slow_flush)
+        run = asyncio.create_task(conversation.arun())
+        await asyncio.to_thread(flushing.wait, 5)
+        run.cancel()
+        await run
+        assert not run.cancelled()
+        assert conversation.state.execution_status.value == "paused"
+
+    records = _records(root, conversation_id)
+    (end,) = [record for record in records if record.kind == "run_end"]
+    assert end.data["status"] == "paused"
+    assert not [record for record in records if record.kind == "attempt_start"]
