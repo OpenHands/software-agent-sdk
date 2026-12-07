@@ -28,6 +28,7 @@ from openhands.sdk.observability.trajectory_journal import Journal, digest
 
 logger = logging.getLogger(__name__)
 _INTERVAL = 2
+_FINAL_GRACE = 3
 _MISSING_ROUTE_STATUSES = frozenset({404, 405})
 TRAJECTORY_ERROR_HEADER = "X-OpenHands-Trajectory-Error"
 CAPTURE_DISABLED = "capture-disabled"
@@ -310,9 +311,10 @@ async def publish(
     idle: asyncio.Event,
     dirty: asyncio.Event | None = None,
     cloud_disabled: asyncio.Event | None = None,
-) -> None:
+) -> bool:
+    """Upload the capture; return True if the final grace left records unsent."""
     if capture.journal is None or capture.writer_failed:
-        return
+        return False
     journal = capture.journal
     url = f"{base_url}/trajectories/{journal.conversation_id}/{journal.instance_id}"
     if cloud_disabled is None:
@@ -325,12 +327,15 @@ async def publish(
 
     loop = asyncio.get_running_loop()
     final_check = False
+    final_until: float | None = None
     async with httpx.AsyncClient(headers=headers, timeout=12) as client:
         while not capture.writer_failed and not cloud_disabled.is_set():
             if not final_check and capture.fenced:
                 final_check = True
+                final_until = loop.time() + _FINAL_GRACE
                 for stream in streams:
                     stream.recheck_prefix()
+                    stream.retry_at = 0
             changed = dirty is None or dirty.is_set()
             if dirty is not None:
                 dirty.clear()
@@ -344,7 +349,7 @@ async def publish(
                 )
             )
             if cloud_disabled.is_set() or all(stream.stopped for stream in streams):
-                return
+                return False
             if not final_check and capture.fenced:
                 continue
             is_idle = idle.is_set()
@@ -352,12 +357,14 @@ async def publish(
                 if not was_idle or (dirty is not None and dirty.is_set()):
                     continue
                 if all(stream.caught_up or stream.stopped for stream in streams):
-                    return
+                    return False
             delay = min(
                 max(_INTERVAL, stream.retry_at - loop.time())
                 for stream in streams
                 if not stream.stopped and (not is_idle or not stream.caught_up)
             )
+            if final_until is not None and loop.time() + delay > final_until:
+                return any(not (s.caught_up or s.stopped) for s in streams)
             signal = dirty if is_idle else idle
             if signal is None:
                 await asyncio.sleep(delay)
@@ -366,3 +373,4 @@ async def publish(
                     await asyncio.wait_for(signal.wait(), delay)
                 except TimeoutError:
                     pass
+    return False

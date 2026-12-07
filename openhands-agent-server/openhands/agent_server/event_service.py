@@ -2541,9 +2541,9 @@ class EventService:
 
     async def _publish_trajectory(
         self, capture: ShadowCapture, base_url: str, headers: dict[str, str]
-    ) -> None:
+    ) -> bool:
         try:
-            await trajectory_webhook.publish(
+            return await trajectory_webhook.publish(
                 capture,
                 base_url,
                 headers,
@@ -2555,6 +2555,7 @@ class EventService:
             logger.warning(
                 "Cloud trajectory uploader stopped (%s)", type(error).__name__
             )
+            return False
 
     async def run(
         self,
@@ -3875,9 +3876,11 @@ class EventService:
                     else:
                         self._trajectory_idle.set()
                         try:
-                            await asyncio.wait_for(self._trajectory_upload, 5)
+                            unsent = await asyncio.wait_for(self._trajectory_upload, 5)
                         except TimeoutError:
                             self.trajectory_delivery_interrupted = True
+                        else:
+                            self.trajectory_delivery_interrupted |= unsent
             finally:
                 self._trajectory_upload = None
                 if self._state_executor is not None:
