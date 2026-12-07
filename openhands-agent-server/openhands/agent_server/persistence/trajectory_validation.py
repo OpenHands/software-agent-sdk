@@ -884,9 +884,7 @@ def compare(
     tags = diagnostics.report(report, {**scope.input_events, **input_events}, shadow)
     report["shadow"].pop("_corroborated_body_cost_sequences")
     report["shadow_diagnostics"] = tags
-    report["shadow_diagnostic_counts"] = dict(
-        sorted(Counter(tag["code"] for tag in tags).items())
-    )
+    report["shadow_diagnostic_counts"] = dict(sorted(diagnostics.counts.items()))
     return report
 
 

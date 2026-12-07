@@ -349,6 +349,27 @@ def test_readable_conflicting_records_carry_an_integrity_tag(tmp_path):
     } in report["delivery_authorization"]["delivery_limitations"]
 
 
+def test_repeated_diagnostics_are_bounded_per_code_and_scope(tmp_path):
+    journal = Journal(tmp_path / "spool", "conversation")
+    for index in range(40):
+        journal.append("run_start", {}, run_id=f"run-{index:02}")
+    store = DirectoryStore(tmp_path / "archive")
+    report = compare_verified_archive(store, seal_journal(journal, store))
+    tags = report["delivery_authorization"]["delivery_limitations"]
+    unfinished = [tag for tag in tags if tag["code"] == "incomplete:unfinished_run"]
+    assert len(unfinished) == 16
+    assert {
+        "code": "incomplete:diagnostics_truncated",
+        "scope": "conversation",
+        "ids": {"conversation_id": "conversation"},
+        "detail": "incomplete:unfinished_run:run:24",
+    } in tags
+    assert report["shadow_diagnostic_counts"]["incomplete:unfinished_run"] == 40
+    assert report["delivery_authorization"]["diagnostics_sha256"] == digest(
+        encode(tags)
+    )
+
+
 def test_lifecycle_lookup_failure_refuses_comparison(enrolled_archive, monkeypatch):
     store, ref, admission, receipts, *_ = enrolled_archive
 
