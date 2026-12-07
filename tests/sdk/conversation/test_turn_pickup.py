@@ -663,6 +663,35 @@ def test_healthy_busy_reply_does_not_open_cooldown(endpoint):
     assert next_pickup is not None
 
 
+def test_timely_reply_survives_slow_settlement(endpoint, monkeypatch):
+    cls = turn_pickup_module.TurnPickup
+    exchange = cls._exchange
+
+    def exchange_then_expire(pickup, socket_path, request):
+        result = exchange(pickup, socket_path, request)
+        pickup.deadline = 0
+        return result
+
+    monkeypatch.setattr(cls, "_exchange", exchange_then_expire)
+    results = []
+    hook = TurnPickupHook(endpoint.path)
+    hook.start(str(uuid4()), ["message"], time.time_ns(), results.append)
+    _wait_until(lambda: bool(results))
+    assert results[0]["status"] == "acknowledged"
+    assert hook._endpoint.retry_at == 0
+
+
+def test_nested_conversation_does_not_notify_pickup_hook(tmp_path, endpoint):
+    conversation = _conversation(tmp_path, _reply("done"), _enable_turn_pickup=False)
+    try:
+        conversation.send_message("delegated instruction")
+        conversation.run()
+        assert conversation._turn_pickup_hook is None
+        assert not endpoint.requests and not _pickups(conversation)
+    finally:
+        conversation.close()
+
+
 def test_deadline_is_absolute_and_late_reply_is_ignored(endpoint):
     endpoint.release.clear()
     results = []

@@ -47,15 +47,21 @@ _ResultCallback = Callable[[PickupResult], None]
 _METADATA: Queue[tuple[_ResultCallback, PickupResult]] = Queue(maxsize=64)
 _METADATA_LOCK = threading.Lock()
 _metadata_started = False
+_dropped_metadata = 0
 
 
 def _write_metadata() -> None:
+    global _dropped_metadata
     while True:
         callback, result = _METADATA.get()
+        with _METADATA_LOCK:
+            dropped, _dropped_metadata = _dropped_metadata, 0
+        if dropped:
+            logger.warning("Turn pickup metadata queue dropped %d receipts", dropped)
         try:
             callback(result)
         except Exception:
-            logger.debug("Could not record turn pickup", exc_info=True)
+            logger.warning("Could not record turn pickup", exc_info=True)
         finally:
             _METADATA.task_done()
             del callback, result
@@ -72,10 +78,12 @@ def _ensure_metadata_writer() -> None:
 
 
 def _submit_metadata(callback: _ResultCallback, result: PickupResult) -> None:
+    global _dropped_metadata
     try:
         _METADATA.put_nowait((callback, result))
     except Full:
-        pass
+        with _METADATA_LOCK:
+            _dropped_metadata += 1
 
 
 class _Endpoint:
@@ -145,8 +153,6 @@ class TurnPickup:
         with self._lock:
             if self._finished:
                 return
-            if time.monotonic() >= self.deadline:
-                status, reason, receipt = "error", "hook deadline exceeded", None
             with self._endpoint.lock:
                 if status == "acknowledged":
                     self._endpoint.retry_at = 0
@@ -199,18 +205,21 @@ class TurnPickupHook:
         self.timeout = min(timeout, MAX_HOOK_SECONDS)
         with _ENDPOINTS_LOCK:
             self._endpoint = _ENDPOINTS.setdefault(socket_path, _Endpoint())
-        with contextlib.suppress(Exception):
-            _ensure_metadata_writer()
+        _ensure_metadata_writer()
 
     @classmethod
     def from_env(cls) -> "TurnPickupHook | None":
         path = os.environ.get(SOCKET_ENV)
-        if not path or not hasattr(socket, "AF_UNIX"):
+        if not path:
+            return None
+        if not hasattr(socket, "AF_UNIX"):
+            logger.warning("Turn pickup hook requires Unix socket support")
             return None
         try:
             timeout = float(os.environ.get(TIMEOUT_ENV, str(MAX_HOOK_SECONDS)))
             return cls(path, timeout)
-        except (ValueError, OSError):
+        except (ValueError, OSError, RuntimeError):
+            logger.warning("Could not configure turn pickup hook")
             return None
 
     def start(
@@ -283,6 +292,8 @@ class TurnPickupHook:
         try:
             try:
                 status, receipt = pickup._exchange(self.socket_path, request)
+            except TimeoutError:
+                pickup._settle("error", "hook deadline exceeded")
             except Exception:
                 pickup._settle("error", "hook request failed")
             else:

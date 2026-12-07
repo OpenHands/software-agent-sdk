@@ -85,6 +85,7 @@ class EventLog(EventsListBase):
         self._event_cache: dict[int, Event] = {}
         self._lock_path = f"{dir_path}/{LOCK_FILE_NAME}"
         self._write_guard = None
+        self._pickup_view_cache: tuple[object, _PickupIndex | None] | None = None
         self._length = self._scan_and_build_index()
 
     def set_write_guard(
@@ -432,15 +433,41 @@ class EventLog(EventsListBase):
                 except Exception:
                     continue
 
+    def _pickup_directory_versions(self) -> tuple[object, ...] | None:
+        if not isinstance(self._fs, LocalFileStore):
+            return None
+        versions: list[object] = []
+        for directory in (TURN_PICKUP_DIR, LEGACY_PICKUP_DIR):
+            try:
+                path = Path(self._fs.get_absolute_path(f"{self._dir}/{directory}"))
+                stamp = path.stat()
+                versions.append(
+                    (stamp.st_dev, stamp.st_ino, stamp.st_mtime_ns, stamp.st_ctime_ns)
+                )
+            except FileNotFoundError:
+                versions.append(None)
+            except OSError:
+                return None
+        return tuple(versions)
+
     def with_turn_pickups(self) -> "EventLog | _EventLogWithPickups":
         length = len(self)
-        pickups = [
-            (after, event) for after, event in self._read_pickups() if after <= length
-        ]
-        if not pickups:
-            return self
-        pickups.sort(key=lambda item: (item[0], item[1].timestamp, item[1].id))
-        return _EventLogWithPickups(self, length, pickups)
+        versions = self._pickup_directory_versions()
+        cache_key = (length, versions)
+        cached = self._pickup_view_cache
+        if versions is not None and cached is not None and cached[0] == cache_key:
+            index = cached[1]
+        else:
+            pickups = [
+                (after, event)
+                for after, event in self._read_pickups()
+                if after <= length
+            ]
+            pickups.sort(key=lambda item: (item[0], item[1].timestamp, item[1].id))
+            index = _PickupIndex(pickups) if pickups else None
+            if versions is not None:
+                self._pickup_view_cache = (cache_key, index)
+        return _EventLogWithPickups(self, length, index) if index is not None else self
 
     def _marker_path(self, length: int) -> str:
         return f"{self._dir}/{LENGTH_MARKER_PATTERN.format(length=length)}"
@@ -583,30 +610,30 @@ class EventLog(EventsListBase):
         return len(found)
 
 
-class _EventLogWithPickups(Sequence[Event]):
-    def __init__(
-        self,
-        events: EventLog,
-        length: int,
-        pickups: list[tuple[int, TurnPickupEvent]],
-    ) -> None:
-        self._events = events
-        self._length = length + len(pickups)
-        self._anchors = [after for after, _ in pickups]
-        self._positions = [after + i for i, (after, _) in enumerate(pickups)]
-        self._pickups = dict(
-            zip(self._positions, (event for _, event in pickups), strict=True)
+class _PickupIndex:
+    def __init__(self, pickups: list[tuple[int, TurnPickupEvent]]) -> None:
+        self.anchors = [after for after, _ in pickups]
+        self.positions = [after + i for i, (after, _) in enumerate(pickups)]
+        self.pickups = dict(
+            zip(self.positions, (event for _, event in pickups), strict=True)
         )
-        self._ids = {event.id: index for index, event in self._pickups.items()}
+        self.ids = {event.id: index for index, event in self.pickups.items()}
+
+
+class _EventLogWithPickups(Sequence[Event]):
+    def __init__(self, events: EventLog, length: int, index: _PickupIndex) -> None:
+        self._events = events
+        self._length = length + len(index.positions)
+        self._index = index
 
     def __len__(self) -> int:
         return self._length
 
     def get_index(self, event_id: EventID) -> int:
-        if event_id in self._ids:
-            return self._ids[event_id]
+        if event_id in self._index.ids:
+            return self._index.ids[event_id]
         index = self._events.get_index(event_id)
-        return index + bisect.bisect_right(self._anchors, index)
+        return index + bisect.bisect_right(self._index.anchors, index)
 
     @overload
     def __getitem__(self, index: int) -> Event: ...
@@ -621,7 +648,7 @@ class _EventLogWithPickups(Sequence[Event]):
             index += len(self)
         if not 0 <= index < len(self):
             raise IndexError(index)
-        event = self._pickups.get(index)
+        event = self._index.pickups.get(index)
         if event is not None:
             return event
-        return self._events[index - bisect.bisect_left(self._positions, index)]
+        return self._events[index - bisect.bisect_left(self._index.positions, index)]

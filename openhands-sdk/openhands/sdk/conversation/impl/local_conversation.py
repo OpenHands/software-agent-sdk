@@ -330,6 +330,7 @@ class LocalConversation(BaseConversation):
         mcp_startup_budget: float | None = None,
         _parent_llm_call_context: LLMCallContext | None = None,
         _mcp_config_from_parent: bool = False,
+        _enable_turn_pickup: bool = True,
         **_: object,
     ):
         """Initialize the conversation.
@@ -617,12 +618,17 @@ class LocalConversation(BaseConversation):
         # This runs on first run()/send_message() call and handles both
         # explicit hooks and plugin hooks in one place
         self._hook_processor = None
-        self._turn_pickup_hook = TurnPickupHook.from_env()
+        self._turn_pickup_hook = (
+            TurnPickupHook.from_env() if _enable_turn_pickup else None
+        )
         self._turn_pickup: TurnPickup | None = None
         self._pickup_messages: dict[EventID, int] = {}
         if self._turn_pickup_hook is not None and not isinstance(agent, ACPAgent):
-            with self._state, contextlib.suppress(Exception):
-                self._recover_pickup_messages()
+            try:
+                with self._state:
+                    self._recover_pickup_messages()
+            except Exception:
+                logger.warning("Could not recover queued turn pickups", exc_info=True)
         self._on_event = self._tree_stamping(self._rules_injecting(base_callback))
         self._on_token = (
             BaseConversation.compose_callbacks(token_callbacks)
@@ -2722,10 +2728,7 @@ class LocalConversation(BaseConversation):
 
     def _recover_pickup_messages(self) -> None:
         state = self._state
-        if (
-            state.execution_status != ConversationExecutionStatus.IDLE
-            or state.last_user_message_id is None
-        ):
+        if state.last_user_message_id is None:
             return
         messages: list[EventID] = []
         consumed: set[EventID] = set()
@@ -2744,9 +2747,21 @@ class LocalConversation(BaseConversation):
             oldest_seq = events.get_seq(events.get_index(messages[-1]))
             for _, pickup in events._read_pickups(oldest_seq):
                 consumed.update(pickup.message_ids)
-            for message_id in reversed(messages):
-                if message_id not in consumed:
-                    self._queue_pickup_message(message_id)
+            pending = [
+                message_id
+                for message_id in reversed(messages)
+                if message_id not in consumed
+            ]
+            if state.execution_status != ConversationExecutionStatus.IDLE:
+                if pending:
+                    logger.warning(
+                        "Turn pickup reload left %d messages unresolved (%s)",
+                        len(pending),
+                        state.execution_status,
+                    )
+                return
+            for message_id in pending:
+                self._queue_pickup_message(message_id)
 
     def _on_native_pickup(self, prompt_events: Sequence[Event]) -> None:
         if not self._pickup_messages:
@@ -2763,17 +2778,21 @@ class LocalConversation(BaseConversation):
             if message_ids:
                 self._start_turn_pickup(message_ids[::-1])
         except Exception:
-            logger.debug("Could not notify hook of native turn pickup", exc_info=True)
+            logger.warning("Could not notify hook of native turn pickup", exc_info=True)
 
     def _on_acp_pickup(self, prompt_message: MessageEvent) -> None:
         if self._turn_pickup_hook is not None and prompt_message.source == "user":
-            with self._state:
-                with contextlib.suppress(Exception):
+            try:
+                with self._state:
                     if any(
                         event.id == prompt_message.id
                         for event in self._state.walk_back(until=prompt_message.id)
                     ):
                         self._start_turn_pickup([prompt_message.id])
+            except Exception:
+                logger.warning(
+                    "Could not notify hook of ACP turn pickup", exc_info=True
+                )
 
     def _start_turn_pickup(self, message_ids: list[EventID]) -> None:
         hook = self._turn_pickup_hook
@@ -2810,7 +2829,7 @@ class LocalConversation(BaseConversation):
                 if self._cleanup_initiated:
                     self._abandon_turn_pickup("conversation closed")
         except Exception:
-            logger.debug("Could not start turn pickup hook", exc_info=True)
+            logger.warning("Could not start turn pickup hook", exc_info=True)
 
     def _abandon_turn_pickup(self, reason: str) -> None:
         pickup, self._turn_pickup = self._turn_pickup, None

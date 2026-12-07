@@ -98,6 +98,24 @@ async def test_http_history_search_paginates_pickup_metadata_after_reopen(
     service = EventService.for_persisted_events(stored, tmp_path)
     app.dependency_overrides[get_event_service] = lambda: service
     path = f"/api/conversations/{stored.id}/events"
+    reader = service._events_for_read()
+    cached_view = reader.with_turn_pickups()
+    cached_index = reader._pickup_view_cache
+    assert cached_index is not None
+    assert len(reader.with_turn_pickups()) == len(cached_view)
+    assert reader._pickup_view_cache is cached_index
+    late = TurnPickupEvent(
+        parent_id=user.id,
+        message_ids=[user.id],
+        pickup_id=uuid4().hex,
+        status="skipped",
+    )
+    events.record_turn_pickup(0, late)
+    updated_view = reader.with_turn_pickups()
+    assert reader._pickup_view_cache is not cached_index
+    assert updated_view[updated_view.get_index(late.id)] == late
+    (tmp_path / stored.id.hex / f"events/turn-pickups/00000-{late.id}.json").unlink()
+    assert len(reader.with_turn_pickups()) == len(cached_view)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://local"
     ) as client:
