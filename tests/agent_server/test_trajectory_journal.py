@@ -10,6 +10,7 @@ import threading
 from contextlib import closing
 from pathlib import Path
 from select import select as wait_for_readable
+from time import monotonic
 from uuid import uuid4
 from zipfile import ZipFile
 
@@ -485,10 +486,10 @@ async def test_stalled_writer_defers_sender_lease_release(
         else:
             backup = journal.backup
 
-            def stall_before_backup(destination):
+            def stall_before_backup(destination, *, deadline):
                 writing.set()
                 assert release.wait(5)
-                return backup(destination)
+                return backup(destination, deadline=deadline)
 
             monkeypatch.setattr(journal, "backup", stall_before_backup)
             write = asyncio.to_thread(capture.checkpoint, owner._write_guard)
@@ -645,7 +646,7 @@ def test_durable_checkpoint_propagates_backup_failure_and_refuses_stale_replacem
     active = _checkpoint_capture(tmp_path / "active", persistent, monkeypatch)
     active.append("capture_gap", {"gap_id": "first"})
 
-    def fail_backup(self, path):
+    def fail_backup(self, path, *, deadline):
         raise OSError("synthetic backup failure")
 
     with monkeypatch.context() as patch:
@@ -668,6 +669,32 @@ def test_durable_checkpoint_propagates_backup_failure_and_refuses_stale_replacem
     assert (manifest["shadow"], manifest["witness"]) == (2, 3)
     standby.close()
     active.close()
+
+
+def test_backup_checks_deadline_while_sqlite_destination_is_busy(tmp_path):
+    source = Journal(tmp_path / "source", "conversation")
+    source.append("fork", {"example": "kept"})
+    target = tmp_path / "checkpoint.sqlite3"
+    locked, release = threading.Event(), threading.Event()
+
+    def hold_destination():
+        with closing(sqlite3.connect(target)) as db:
+            db.execute("BEGIN EXCLUSIVE")
+            locked.set()
+            release.wait(3)
+
+    holder = threading.Thread(target=hold_destination)
+    holder.start()
+    try:
+        assert locked.wait(2)
+        deadline = monotonic() + 0.15
+        with pytest.raises(TimeoutError, match="backup deadline expired"):
+            source.backup(target, deadline=lambda: deadline)
+    finally:
+        release.set()
+        holder.join()
+
+    assert source.backup(target) == 1
 
 
 @pytest.mark.parametrize("options", [{}, {"unexpected_provider_option": True}])
