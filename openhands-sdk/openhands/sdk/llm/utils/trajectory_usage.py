@@ -1,7 +1,9 @@
 import json
 import sys
+from base64 import b64decode, b64encode
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
 import httpx
@@ -14,12 +16,15 @@ from openai import APIStatusError
 from openhands.sdk.llm.utils.provider_usage import (
     is_ambiguous_responses_cost,
     observed_cost_header,
+    reported_cost,
     reported_usage_cost,
     response_without_usage_cost,
+    usage_cost_value,
 )
 from openhands.sdk.observability.trajectory_capture import (
     Attempt,
     BodyCostSource,
+    RawTerminalCost,
     ResponsesUsageObservation,
     UsageObservation,
     active_usage_attempt,
@@ -133,7 +138,10 @@ def _body_cost(usage: Mapping[str, Any]) -> float | None:
 
 
 def _responses_usage(
-    response: ResponsesAPIResponse, usage: object
+    response: ResponsesAPIResponse,
+    usage: object,
+    *,
+    wire_response_id: str | None = None,
 ) -> ResponsesUsageObservation:
     source: BodyCostSource = "raw_responses_usage"
     ambiguous = is_ambiguous_responses_cost(usage)
@@ -141,13 +149,45 @@ def _responses_usage(
         source = "parsed_responses_usage"
         usage = usage.model_dump(exclude_unset=True)
     fields = usage if isinstance(usage, Mapping) else {}
+    value = usage_cost_value(fields)
+    cost = reported_cost(value)
+    wire_cost: RawTerminalCost | None = None
+    if wire_response_id is not None and isinstance(value, (bool, int, float, str)):
+        if isinstance(value, bool) or cost == 1:
+            wire_cost = {"response_id": wire_response_id, "value": value}
+            if isinstance(value, str):
+                try:
+                    ambiguous = Decimal(value) != 1
+                except InvalidOperation:
+                    ambiguous = True
     return ResponsesUsageObservation(
         response,
         response.id,
         _fields(fields, responses=True, primary_zero=True),
-        reported_usage_cost(fields),
+        cost,
         source,
         ambiguous,
+        wire_cost,
+    )
+
+
+def _matches_wire_id(wire_id: str, response_id: str) -> bool:
+    if wire_id == response_id:
+        return True
+    if not response_id.startswith("resp_"):
+        return False
+    encoded = response_id.removeprefix("resp_")
+    try:
+        decoded = b64decode(encoded, validate=True)
+        parts = decoded.decode().split(";", 2)
+    except ValueError:
+        return False
+    return (
+        len(parts) == 3
+        and parts[0].startswith("litellm:custom_llm_provider:")
+        and parts[1].startswith("model_id:")
+        and parts[2] == f"response_id:{wire_id}"
+        and b64encode(decoded).decode() == encoded
     )
 
 
@@ -163,11 +203,13 @@ def responses_stream_usage(
     body = event.get("response")
     if (
         not isinstance(body, dict)
-        or not isinstance(body.get("id"), str)
-        or not body["id"]
+        or not isinstance(wire_id := body.get("id"), str)
+        or not wire_id
+        or not isinstance(response.id, str)
+        or not _matches_wire_id(wire_id, response.id)
     ):
         return None
-    return _responses_usage(response, body.get("usage"))
+    return _responses_usage(response, body.get("usage"), wire_response_id=wire_id)
 
 
 def observe_chat_usage(kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -283,10 +325,7 @@ def _record_responses_usage(
     observation = attempt.responses_usage
     header = attempt.header_cost
     if attempt.responses_stream:
-        if observation is not None and (
-            observation.response is not response
-            or observation.response_id != response.id
-        ):
+        if observation is not None and not observation.matches(response, response.id):
             observation = None
     else:
         _, header = _header_cost(response)
@@ -299,14 +338,7 @@ def _record_responses_usage(
 
     tokens = observation.tokens if observation is not None else {}
     body = observation.cost if observation is not None else None
-    ambiguous = (
-        header is None
-        and observation is not None
-        and (
-            observation.ambiguous
-            or (body == 1 and is_ambiguous_responses_cost(response.usage))
-        )
-    )
+    ambiguous = header is None and observation is not None and observation.ambiguous
     complete_usage = _PRIMARY_TOKENS <= tokens.keys()
     estimate = None
     if complete_usage and estimated_cost is not None:
@@ -316,16 +348,24 @@ def _record_responses_usage(
             estimate = estimate_responses(response_without_usage_cost(response))
 
     cost, source = header, "provider_header" if header is not None else None
-    origin: Literal["raw_responses_usage", "strict_responses_usage"] | None = None
+    origin: (
+        Literal[
+            "raw_responses_stream_usage",
+            "raw_responses_usage",
+            "strict_responses_usage",
+        ]
+        | None
+    ) = None
     if header is None and not ambiguous:
         if observation is not None and body is not None and body > 0:
             cost, source = body, "provider_usage"
             if body == 1:
-                origin = (
-                    "strict_responses_usage"
-                    if isinstance(response.usage, ResponseAPIUsage)
-                    else "raw_responses_usage"
-                )
+                if observation.raw_terminal_cost is not None:
+                    origin = "raw_responses_stream_usage"
+                elif observation.cost_source == "parsed_responses_usage":
+                    origin = "strict_responses_usage"
+                else:
+                    origin = "raw_responses_usage"
         elif estimate is not None:
             cost, source = estimate
     record_usage(

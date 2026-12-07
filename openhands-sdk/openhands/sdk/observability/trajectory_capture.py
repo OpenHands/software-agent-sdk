@@ -12,7 +12,7 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from threading import Lock
 from time import monotonic
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, TypedDict
 from uuid import uuid4
 
 from litellm.llms.base_llm.base_utils import type_to_response_format_param
@@ -917,6 +917,11 @@ class UsageObservation:
 BodyCostSource = Literal["raw_responses_usage", "parsed_responses_usage"]
 
 
+class RawTerminalCost(TypedDict):
+    response_id: str
+    value: bool | int | float | str
+
+
 @dataclass(frozen=True)
 class ResponsesUsageObservation:
     response: object
@@ -925,6 +930,10 @@ class ResponsesUsageObservation:
     cost: float | None
     cost_source: BodyCostSource
     ambiguous: bool
+    raw_terminal_cost: RawTerminalCost | None
+
+    def matches(self, response: object, response_id: object) -> bool:
+        return self.response is response and self.response_id == response_id
 
 
 @dataclass
@@ -1222,6 +1231,13 @@ def transport_response(response: BaseModel | dict[str, Any]) -> None:
         with attempt.request.capture._guard("attempt_response"):
             body = _response_snapshot(response)
             attempt.received = True
+            observation = attempt.responses_usage
+            raw_cost = (
+                observation.raw_terminal_cost
+                if observation is not None
+                and observation.matches(response, body.get("id"))
+                else None
+            )
             attempt.request.capture.append(
                 "attempt_response",
                 {
@@ -1229,6 +1245,7 @@ def transport_response(response: BaseModel | dict[str, Any]) -> None:
                     "readable_reasoning": "available"
                     if _readable_reasoning(body)
                     else "unavailable",
+                    **({"raw_terminal_cost": raw_cost} if raw_cost is not None else {}),
                 },
                 payloads=(body,),
             )
@@ -1241,7 +1258,10 @@ def record_usage(
     cost: float | None,
     cost_source: str | None,
     cost_origin: Literal[
-        "stream_response", "raw_responses_usage", "strict_responses_usage"
+        "stream_response",
+        "raw_responses_stream_usage",
+        "raw_responses_usage",
+        "strict_responses_usage",
     ]
     | None = None,
     cost_status: Literal["ambiguous_responses_usage"] | None = None,

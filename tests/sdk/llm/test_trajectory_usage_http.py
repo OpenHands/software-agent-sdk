@@ -7,6 +7,7 @@ from threading import Thread
 import httpx
 import pytest
 from litellm import ModelResponse
+from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.responses.streaming_iterator import SyncResponsesAPIStreamingIterator
 from litellm.types.llms.openai import ResponseCompletedEvent, ResponsesAPIResponse
 
@@ -14,7 +15,7 @@ from openhands.sdk import LLM, FallbackStrategy, LLMProfileStore
 from openhands.sdk.llm import Message, TextContent, llm as llm_module
 from openhands.sdk.llm.utils.provider_usage import responses_usage_preserves_cost_type
 from openhands.sdk.observability.trajectory_capture import ShadowCapture, capture_run
-from openhands.sdk.observability.trajectory_journal import Journal
+from openhands.sdk.observability.trajectory_journal import Journal, boundary_evidence
 
 
 _COST_HEADERS = ("nan", "-0.031", "unparseable", None, "0.031")
@@ -461,6 +462,9 @@ async def test_responses_stream_retry_uses_only_final_attempt_evidence(
         rows = [row for row, _ in records]
     failed, completed = [row.data for row in rows if row.kind == "attempt_end"]
     assert [failed["status"], completed["status"]] == ["failed", "completed"]
+    [response] = [row.data for row in rows if row.kind == "attempt_response"]
+    assert response["attempt_id"] == completed["attempt_id"]
+    assert "raw_terminal_cost" not in response
     evidence = [row.data for row in rows if row.kind == "attempt_usage"]
     assert [
         (row["attempt_id"], row["observed_header_cost_usd"]) for row in evidence
@@ -472,9 +476,10 @@ async def test_responses_stream_retry_uses_only_final_attempt_evidence(
         assert "estimated_cost_usd" not in row
 
 
-@pytest.mark.parametrize("usage_provider", [{"cost": 0.03}], indirect=True)
-def test_replaced_responses_stream_completion_cannot_claim_wire_usage(
-    usage_provider, tmp_path, monkeypatch
+@pytest.mark.parametrize("mismatch", ["wire-id", "response-object"])
+@pytest.mark.parametrize("usage_provider", [{"cost": 1.0}], indirect=True)
+def test_mismatched_responses_stream_completion_cannot_claim_wire_usage(
+    usage_provider, tmp_path, monkeypatch, mismatch
 ):
     base_url, _, _, replies = usage_provider
     replies.append((None, None))
@@ -496,7 +501,20 @@ def test_replaced_responses_stream_completion_cannot_claim_wire_usage(
         monkeypatch.setattr(stream, "_call_post_streaming_deployment_hook", hook)
         return stream
 
-    monkeypatch.setattr(llm_module, "litellm_responses", replace_completion)
+    transform = OpenAIResponsesAPIConfig.transform_streaming_response
+
+    def replace_wire_id(self, model, parsed_chunk, logging_obj):
+        event = transform(self, model, parsed_chunk, logging_obj)
+        if isinstance(event, ResponseCompletedEvent):
+            event.response.id = "resp_wrong"
+        return event
+
+    if mismatch == "wire-id":
+        monkeypatch.setattr(
+            OpenAIResponsesAPIConfig, "transform_streaming_response", replace_wire_id
+        )
+    else:
+        monkeypatch.setattr(llm_module, "litellm_responses", replace_completion)
     journal = Journal(tmp_path / "shadow", "usage")
     capture = ShadowCapture(journal)
     with capture_run(capture, lambda: None, lambda: "finished"):
@@ -509,39 +527,67 @@ def test_replaced_responses_stream_completion_cannot_claim_wire_usage(
 
     assert result.message.content == [TextContent(text="OK")]
     with journal.read() as (_, records):
-        [evidence] = [row.data for row, _ in records if row.kind == "attempt_usage"]
+        rows = [row for row, _ in records]
+    [evidence] = [row.data for row in rows if row.kind == "attempt_usage"]
+    [response] = [row.data for row in rows if row.kind == "attempt_response"]
     assert evidence["tokens"] is evidence["cost_usd"] is None
     assert evidence["usage_status"] == "usage_missing"
     assert "observed_body_cost_usd" not in evidence
+    assert "raw_terminal_cost" not in response
 
 
 @pytest.mark.parametrize("api", ["responses", "aresponses"])
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(
-    "usage_provider,header,cost_kind",
+    "usage_provider,header,cost_kind,wire_value",
     [
-        pytest.param({"cost": True}, None, "typed-bool", id="typed-boolean"),
-        pytest.param({"cost": 1.0}, None, "typed-one", id="typed-numeric"),
-        pytest.param({"cost": True}, "0", "typed-bool", id="header-zero"),
-        pytest.param({"cost": True}, "0.03", "typed-bool", id="header-fraction"),
-        pytest.param({"cost": True}, "1.0", "typed-bool", id="header-numeric"),
+        pytest.param({"cost": True}, None, "typed-bool", True, id="typed-boolean"),
+        pytest.param(
+            {"cost": {"total_cost": True}},
+            None,
+            "typed-bool",
+            True,
+            id="typed-nested-boolean",
+        ),
+        pytest.param({"cost": 1}, None, "typed-one", 1, id="typed-integer"),
+        pytest.param({"cost": 1.0}, None, "typed-one", 1.0, id="typed-float"),
+        pytest.param({"cost": "1.0"}, None, "typed-one", "1.0", id="typed-string"),
+        pytest.param(
+            {"cost": "1.00000000000000000001"},
+            None,
+            "typed-rounded",
+            "1.00000000000000000001",
+            id="string-rounds-to-one",
+        ),
+        pytest.param({"cost": True}, "0", "typed-bool", True, id="header-zero"),
+        pytest.param({"cost": True}, "0.03", "typed-bool", True, id="header-fraction"),
+        pytest.param({"cost": True}, "1.0", "typed-bool", True, id="header-numeric"),
         pytest.param(
             {"cost": True, "total_tokens": "invalid"},
             None,
             "raw-bool",
+            True,
             id="raw-boolean",
         ),
         pytest.param(
-            {"cost": 1.0, "total_tokens": "invalid"}, None, "raw-one", id="raw-numeric"
+            {"cost": 1.0, "total_tokens": "invalid"},
+            None,
+            "raw-one",
+            1.0,
+            id="raw-numeric",
         ),
         pytest.param(
-            {"cost": "1.0", "total_tokens": "invalid"}, None, "raw-one", id="raw-string"
+            {"cost": "1.0", "total_tokens": "invalid"},
+            None,
+            "raw-one",
+            "1.0",
+            id="raw-string",
         ),
     ],
     indirect=["usage_provider"],
 )
 async def test_responses_one_dollar_requires_provenance(
-    usage_provider, tmp_path, monkeypatch, api, stream, header, cost_kind
+    usage_provider, tmp_path, monkeypatch, api, stream, header, cost_kind, wire_value
 ):
     base_url, calls, _, replies = usage_provider
     replies.extend([(header, None)] * 2)
@@ -575,7 +621,9 @@ async def test_responses_one_dollar_requires_provenance(
 
     assert calls == [header] * 2
     strict = responses_usage_preserves_cost_type()
-    reported_one = cost_kind == "raw-one" or (strict and cost_kind == "typed-one")
+    reported_one = cost_kind == "raw-one" or (
+        strict and cost_kind in {"typed-one", "typed-rounded"}
+    )
     expected_cost = (
         float(header) if header is not None else (1.0 if reported_one else None)
     )
@@ -590,24 +638,41 @@ async def test_responses_one_dollar_requires_provenance(
     expected_status = "ambiguous_responses_usage" if ambiguous else None
     assert [log.get("cost_status") for log in logs] == [expected_status] * 2
     with journal.read() as (_, records):
-        [evidence] = [row.data for row, _ in records if row.kind == "attempt_usage"]
+        rows = [row for row, _ in records]
+    [evidence] = [row.data for row in rows if row.kind == "attempt_usage"]
+    [response] = [row.data for row in rows if row.kind == "attempt_response"]
+    assert response["attempt_id"] == evidence["attempt_id"]
+    if stream:
+        wire = response["raw_terminal_cost"]
+        assert wire == {"response_id": "resp_probe", "value": wire_value}
+        assert type(wire["value"]) is type(wire_value)
+    else:
+        assert "raw_terminal_cost" not in response
+    if stream:
+        journal_one = "one" in cost_kind
+        expected_status = (
+            "ambiguous_responses_usage" if header is None and not journal_one else None
+        )
+    else:
+        journal_one = reported_one
     assert evidence.get("cost_status") == expected_status
     if header is not None:
         assert evidence["cost_usd"] == expected_cost
         assert evidence["cost_source"] == "provider_header"
-    elif reported_one:
+    elif journal_one:
         assert evidence["cost_usd"] == 1.0
         assert evidence["cost_source"] == "provider_usage"
-        expected_origin = (
-            "raw_responses_usage"
-            if cost_kind == "raw-one"
-            else "strict_responses_usage"
-        )
+        if stream:
+            expected_origin = "raw_responses_stream_usage"
+        elif cost_kind == "raw-one":
+            expected_origin = "raw_responses_usage"
+        else:
+            expected_origin = "strict_responses_usage"
         assert evidence["cost_origin"] == expected_origin
     else:
         assert evidence["cost_usd"] is None
         assert evidence["cost_source"] is None
-    if "one" in cost_kind:
+    if "one" in cost_kind or cost_kind == "typed-rounded":
         assert evidence["observed_body_cost_usd"] == 1.0
         assert evidence["body_cost_source"] == (
             "raw_responses_usage"
@@ -617,6 +682,64 @@ async def test_responses_one_dollar_requires_provenance(
     if header is not None:
         assert evidence["observed_header_cost_usd"] == float(header)
     assert "estimated_cost_usd" not in evidence
+
+
+@pytest.mark.parametrize("usage_provider", [{"cost": 1.0}], indirect=True)
+async def test_responses_wire_price_witness_binds_transformed_proxy_id(
+    usage_provider, tmp_path
+):
+    base_url, calls, _, replies = usage_provider
+    replies.append((None, None))
+    llm = LLM(
+        model="litellm_proxy/gpt-4o", base_url=base_url, api_key="local", num_retries=0
+    )
+    journal = Journal(tmp_path / "shadow", "usage")
+    witness = Journal(tmp_path / "witness", "usage")
+    capture = ShadowCapture(journal, witness)
+    with capture_run(capture, lambda: None, lambda: "finished"):
+        outcome = await llm.aresponses(
+            [Message(role="user", content=[TextContent(text="Say OK")])],
+            stream=True,
+            on_token=lambda _: None,
+        )
+    capture.close()
+
+    assert calls == [None]
+    with journal.read() as (_, records):
+        rows = list(records)
+    [(response, payloads)] = [
+        (row, blobs) for row, blobs in rows if row.kind == "attempt_response"
+    ]
+    [evidence] = [row.data for row, _ in rows if row.kind == "attempt_usage"]
+    body = payloads[response.data["payload_refs"][0]]
+    assert isinstance(outcome.raw_response, ResponsesAPIResponse)
+    assert body["id"] == outcome.raw_response.id
+    assert body["id"] != "resp_probe"
+    assert response.data["raw_terminal_cost"] == {
+        "response_id": "resp_probe",
+        "value": 1.0,
+    }
+    assert evidence["attempt_id"] == response.data["attempt_id"]
+    assert evidence["cost_usd"] == 1.0
+    assert evidence["cost_origin"] == "raw_responses_stream_usage"
+
+    with witness.read() as (_, records):
+        [receipt] = [
+            row.data
+            for row, _ in records
+            if row.data.get("key") == f"attempt_response:{evidence['attempt_id']}"
+        ]
+    assert boundary_evidence(
+        response.kind, response.run_id, response.data, (body,)
+    ) == (receipt["key"], receipt["sha256"])
+    changed = {
+        **response.data,
+        "raw_terminal_cost": {**response.data["raw_terminal_cost"], "value": True},
+    }
+    assert boundary_evidence(response.kind, response.run_id, changed, (body,)) != (
+        receipt["key"],
+        receipt["sha256"],
+    )
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -667,9 +790,15 @@ def test_responses_ambiguous_retry_keeps_header_and_estimate_separate(
     assert failed["cost_usd"] == 1.0
     assert failed["cost_source"] == "provider_header"
     assert "estimated_cost_usd" not in failed
-    assert completed["cost_usd"] is None
-    assert completed["cost_source"] is None
-    assert completed["cost_status"] == "ambiguous_responses_usage"
+    if stream:
+        assert completed["cost_usd"] == 1.0
+        assert completed["cost_source"] == "provider_usage"
+        assert completed["cost_origin"] == "raw_responses_stream_usage"
+        assert "cost_status" not in completed
+    else:
+        assert completed["cost_usd"] is None
+        assert completed["cost_source"] is None
+        assert completed["cost_status"] == "ambiguous_responses_usage"
     assert completed["observed_body_cost_usd"] == 1.0
     assert completed["body_cost_source"] == (
         "raw_responses_usage" if stream else "parsed_responses_usage"
