@@ -592,6 +592,7 @@ async def test_idle_upload_retries_an_incompatible_receiver(
     idle.set()
     denied = []
     accepted = {"journal": [], "witness": []}
+    stores = {name: DirectoryStore(tmp_path / name / "archive") for name in accepted}
 
     def handle(request):
         stream = request.url.path.rsplit("/", 1)[-1]
@@ -606,13 +607,19 @@ async def test_idle_upload_retries_an_incompatible_receiver(
                 return httpx.Response(200, json={"acked_through": "1"}, headers=headers)
             return httpx.Response(int(fallback), headers=headers)
         if request.method == "POST":
+            commit_batch(
+                stores[stream],
+                identifier,
+                int(request.url.params["first"]),
+                request.content,
+                expected_prefix=request.url.params["prefix_sha256"],
+                require_prefix=True,
+            )
             accepted[stream].append(request.content)
-        if not accepted[stream]:
-            return httpx.Response(200, json={"acked_through": 0})
-        prefix = trajectory_batches.batch_prefix(
-            trajectory_batches.EMPTY_PREFIX_SHA256, accepted[stream][0]
+        through, prefix = archive_checkpoint(stores[stream], identifier)
+        return httpx.Response(
+            200, json={"acked_through": through, "prefix_sha256": prefix}
         )
-        return httpx.Response(200, json={"acked_through": 1, "prefix_sha256": prefix})
 
     client = httpx.AsyncClient
     monkeypatch.setattr(
@@ -637,6 +644,9 @@ async def test_idle_upload_retries_an_incompatible_receiver(
     assert 30 <= delays[1] <= 60
     assert all(60 <= delay <= 120 for delay in delays[2:])
     assert [len(sent) for sent in accepted.values()] == [1, 1]
+    for source, store in ((journal, stores["journal"]), (witness, stores["witness"])):
+        with source.read() as (head, _):
+            assert archive_through(store, identifier) == head
     if method == "POST":
         assert all(request.content == accepted["witness"][0] for request in denied)
     failures = [
