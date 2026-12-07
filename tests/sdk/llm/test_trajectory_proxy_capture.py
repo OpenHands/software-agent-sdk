@@ -129,12 +129,16 @@ def proxy_provider():
                 },
                 {"type": "response.completed", "response": done},
             ]
+            header = getattr(self.server, "responses_cost_header", None)
+            if not request.get("stream"):
+                _reply(self, json.dumps(done), "application/json", header)
+                return
             body = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
-            _reply(self, body, "text/event-stream")
+            _reply(self, body, "text/event-stream", header)
 
     server, thread = _serve(Handler)
     try:
-        yield f"http://127.0.0.1:{server.server_port}/v1"
+        yield f"http://127.0.0.1:{server.server_port}/v1", server
     finally:
         server.shutdown()
         server.server_close()
@@ -166,7 +170,7 @@ def test_proxy_chat_usage_is_captured_like_openai(
 ):
     llm = LLM(
         model=f"{provider}/gpt-4o",
-        base_url=proxy_provider,
+        base_url=proxy_provider[0],
         api_key="local",
         num_retries=0,
     )
@@ -185,7 +189,10 @@ def test_proxy_chat_usage_is_captured_like_openai(
 
 def test_repeated_responses_echo_is_stored_once(proxy_provider, tmp_path):
     llm = LLM(
-        model="openai/gpt-4o", base_url=proxy_provider, api_key="local", num_retries=0
+        model="openai/gpt-4o",
+        base_url=proxy_provider[0],
+        api_key="local",
+        num_retries=0,
     )
     records = _capture(
         tmp_path,
@@ -216,3 +223,20 @@ def test_repeated_responses_echo_is_stored_once(proxy_provider, tmp_path):
     ]
     assert set(data["echo_omitted"]) == {"instructions", "tools"}
     assert body["output"][0]["content"][0]["text"] == "OK"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_unparseable_responses_cost_header_is_recorded(
+    proxy_provider, tmp_path, stream
+):
+    base_url, server = proxy_provider
+    server.responses_cost_header = "abc"
+    llm = LLM(model="openai/gpt-4o", base_url=base_url, api_key="local", num_retries=0)
+    callback = (lambda _: None) if stream else None
+    records = _capture(
+        tmp_path,
+        lambda: llm.responses(_MESSAGES, stream=stream, on_token=callback),
+    )
+    (usage,) = [record.data for record, _ in records if record.kind == "attempt_usage"]
+    assert usage["malformed_header_cost"] is True
+    assert usage["cost_source"] != "provider_header"

@@ -234,12 +234,12 @@ def _record_responses_usage(
     estimate_responses: Callable[[ResponsesAPIResponse], tuple[float, str] | None],
 ) -> None:
     observation = attempt.responses_usage
-    header = attempt.header_cost
+    header_observed, header = attempt.header_cost_observed, attempt.header_cost
     if observation is not None and not observation.matches(response, response.id):
         observation = None
     if not attempt.responses_stream:
         if not attempt.responses_buffered_wire:
-            _, header = _header_cost(response)
+            header_observed, header = _header_cost(response)
         if (
             observation is None
             and attempt.openai_adapter
@@ -301,4 +301,5 @@ def _record_responses_usage(
         observed_header_cost=header,
         estimated_cost=estimate[0] if estimate is not None else None,
         cost_estimate_source=estimate[1] if estimate is not None else None,
+        malformed_header_cost=header_observed and header is None,
     )
