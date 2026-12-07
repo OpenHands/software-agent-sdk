@@ -173,6 +173,11 @@ charge reported on that stream. Requalification withholds the cost total if an
 older failed attempt reports zero and lacks both a recorded response and stream
 provenance.
 
+SDK accounting uses a valid `x-litellm-response-cost` header for buffered and
+streaming Responses calls, including when capture is off. An explicit zero
+replaces a model-price estimate. A gateway that cannot price a call should
+omit the header.
+
 LiteLLM can coerce a Responses `usage.cost` boolean to `1.0`. Without a valid
 charge header, this normalized amount is recorded as unknown with
 `cost_status: ambiguous_responses_usage`. Any independent estimate is recorded
@@ -185,10 +190,15 @@ unmarked body-only Responses charges of one as unknown.
 
 The SDK uses `AgentErrorEvent.action_id` and `AgentErrorEvent.cancelled` when
 committing tool outcomes. Newly written native events and public event
-responses use the previous shape by default. For projected errors, the private
-journal retains both fields when available, and comparison holds delivery
-with `native_tool_outcome:LegacyEventFormat`. Legacy errors with a repeated
-provider call ID may still lack an unambiguous owner on cold resume.
+responses use the previous shape by default. The private journal and witness
+use the complete event body. Legacy errors with a repeated provider call ID
+may still lack an unambiguous owner on cold resume.
+
+Previously sealed captures may contain a `native_tool_outcome:LegacyEventFormat`
+marker and a native digest of the projected event. Comparison can reconcile
+this encoding if the witness receipts match the marker and complete event,
+and the native digest matches the exact previous shape. The resulting schema 6
+authorization binds the reconciled IDs alongside the full decoded archive digest.
 
 Release and deploy the [reader-only change](https://github.com/OpenHands/software-agent-sdk/pull/7296)
 to Agent Server and strict Python clients before enabling typed writes.
@@ -213,8 +223,9 @@ journal from the same capture hook. Separate storage can expose a missing or
 changed journal record. A call that bypasses the hook can be absent from both.
 An independent transport observer is needed to detect that omission, including
 for child and auxiliary calls. Old witnesses remain readable for
-recovery. New comparisons use version 5 authorization for archives with committed
-tool outcome metadata and version 4 for archives without it. Versions 2 and 3
+recovery. Reconciled historical tool outcomes require version 6 authorization. Other
+comparisons use version 5 when the archive has committed tool outcome metadata
+and version 4 otherwise. Versions 2 and 3
 only represented delivery with a bound final-hop recording. Upgrade exporters
 before using the new comparisons.
 
