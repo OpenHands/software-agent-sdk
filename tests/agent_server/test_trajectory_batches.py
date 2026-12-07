@@ -1038,3 +1038,137 @@ async def test_publish_reuses_stream_prefixes_across_tasks(
     assert consumed[reopened] == list(range(1, 9))
     assert uploads == []
     assert archive_through(journal_store, identifier) == 8
+
+
+def _fenced_backoff_receiver(tmp_path, identifier, healthy_after_fence):
+    store = DirectoryStore(tmp_path / "archive")
+    posts = []
+    first_failure = asyncio.Event()
+
+    def handle(request):
+        if request.method == "POST":
+            posts.append(request)
+            if len(posts) == 1 or not healthy_after_fence:
+                first_failure.set()
+                return httpx.Response(503, headers={"Retry-After": "60"})
+            through = commit_batch(
+                store, identifier, int(request.url.params["first"]), request.content
+            )
+            return httpx.Response(200, json={"acked_through": through})
+        return httpx.Response(
+            200, json={"acked_through": archive_through(store, identifier)}
+        )
+
+    return store, posts, first_failure, handle
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("healthy_after_fence", [True, False])
+async def test_fence_wakes_the_retry_backoff_for_one_bounded_attempt(
+    tmp_path, monkeypatch, healthy_after_fence
+):
+    identifier = str(uuid4())
+    journal = Journal(tmp_path / "spool", identifier)
+    journal.append("run_end", {"status": "finished"}, run_id=uuid4().hex)
+    capture = ShadowCapture(journal)
+    store, posts, first_failure, handle = _fenced_backoff_receiver(
+        tmp_path, identifier, healthy_after_fence
+    )
+    client_type = httpx.AsyncClient
+    monkeypatch.setattr(
+        trajectory_webhook.httpx,
+        "AsyncClient",
+        lambda **kwargs: client_type(transport=httpx.MockTransport(handle), **kwargs),
+    )
+    idle, dirty = asyncio.Event(), asyncio.Event()
+    idle.set()
+    upload = asyncio.create_task(
+        trajectory_webhook.publish(capture, "https://cloud.test", {}, idle, dirty)
+    )
+    await asyncio.wait_for(first_failure.wait(), 2)
+    capture.close()
+    dirty.set()
+    started = asyncio.get_running_loop().time()
+
+    unsent = await asyncio.wait_for(upload, 4)
+
+    assert asyncio.get_running_loop().time() - started < 1
+    assert len(posts) == 2
+    assert unsent is not healthy_after_fence
+    assert archive_through(store, identifier) == (1 if healthy_after_fence else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recovers", [True, False])
+async def test_close_during_upload_backoff_is_bounded(tmp_path, monkeypatch, recovers):
+    conversation = uuid4()
+    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_IDS", str(conversation))
+    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_SPOOL", str(tmp_path / "spool"))
+    monkeypatch.setenv(
+        "OPENHANDS_TRAJECTORY_WITNESS_SPOOL", str(tmp_path / "witness-spool")
+    )
+    stores = {name: DirectoryStore(tmp_path / name) for name in ("journal", "witness")}
+    failing = False
+    failed = asyncio.Event()
+    client_type = httpx.AsyncClient
+
+    def handle(request):
+        stream_store = stores[request.url.path.rsplit("/", 1)[-1]]
+        if request.method == "POST" and failing:
+            failed.set()
+            return httpx.Response(503, headers={"Retry-After": "60"})
+        if request.method == "GET":
+            through, checksum = archive_checkpoint(stream_store, str(conversation))
+            return httpx.Response(
+                200, json={"acked_through": through, "prefix_sha256": checksum}
+            )
+        through = commit_batch(
+            stream_store,
+            str(conversation),
+            int(request.url.params["first"]),
+            request.content,
+        )
+        return httpx.Response(200, json={"acked_through": through})
+
+    monkeypatch.setattr(
+        trajectory_webhook.httpx,
+        "AsyncClient",
+        lambda **kw: client_type(transport=httpx.MockTransport(handle), **kw),
+    )
+    service = EventService(
+        stored=StoredConversation(
+            id=conversation,
+            workspace=LocalWorkspace(working_dir=str(tmp_path / "workspace")),
+            confirmation_policy=NeverConfirm(),
+            created_at=datetime.now(UTC),
+            updated_at=datetime.now(UTC),
+        ),
+        conversations_dir=tmp_path / "conversations",
+        agent=Agent(llm=LLM(model="gpt-4o")),
+        trajectory_webhook=("https://cloud.test", {}),
+    )
+    async with service:
+        await service.send_message(
+            Message(role="user", content=[TextContent(text="first")]), run=False
+        )
+        assert service._trajectory_upload is not None
+        await asyncio.wait_for(service._trajectory_upload, 5)
+        first_acked = archive_through(stores["journal"], str(conversation))
+        failing = True
+        await service.send_message(
+            Message(role="user", content=[TextContent(text="second")]), run=False
+        )
+        await asyncio.wait_for(failed.wait(), 5)
+        failing = not recovers
+        loop = asyncio.get_running_loop()
+        closing_at = loop.time()
+    closed_in = loop.time() - closing_at
+
+    spool = Journal(tmp_path / "spool", str(conversation))
+    with spool.read() as (head, _):
+        pass
+    acked = archive_through(stores["journal"], str(conversation))
+    assert head > first_acked > 0
+    assert closed_in < 4
+    assert service.trajectory_delivery_interrupted is not recovers
+    assert (acked == head) is recovers
