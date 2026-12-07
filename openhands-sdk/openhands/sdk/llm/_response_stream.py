@@ -2,6 +2,10 @@ from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator
 from typing import Protocol, runtime_checkable
 
 from litellm.exceptions import APIConnectionError
+from litellm.responses.streaming_iterator import (
+    ResponsesAPIStreamingIterator,
+    SyncResponsesAPIStreamingIterator,
+)
 from litellm.types.llms.base import BaseLiteLLMOpenAIResponseObject
 from litellm.types.llms.openai import (
     OutputTextDeltaEvent,
@@ -13,6 +17,10 @@ from litellm.types.llms.openai import (
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from openhands.sdk.llm.exceptions import LLMNoResponseError
+from openhands.sdk.llm.utils.provider_usage import (
+    ObservedCostHeader,
+    observed_cost_header,
+)
 
 
 @runtime_checkable
@@ -46,6 +54,14 @@ ResponseStreamEvent = (
     | ReasoningSummaryTextDeltaEvent
     | OutputItemEvent
 )
+
+
+def responses_stream_cost_header(stream: object) -> ObservedCostHeader | None:
+    if isinstance(
+        stream, (ResponsesAPIStreamingIterator, SyncResponsesAPIStreamingIterator)
+    ):
+        return observed_cost_header(stream.response.headers)
+    return None
 
 
 def completed_response(

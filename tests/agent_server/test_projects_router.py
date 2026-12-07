@@ -1369,11 +1369,81 @@ async def test_creating_a_project_can_start_its_coordinator(
         "agent_profile_id": None,
         "title": "Cat",
         "options": {"tags": {}, "max_iterations": 42},
+        "first_note": None,
     }
     listed = (await client.get(f"/api/projects/{project['id']}")).json()
     assert (
         listed["coordinator_conversation_id"] == project["coordinator_conversation_id"]
     )
+
+
+@pytest.mark.asyncio
+async def test_a_project_started_from_a_conversation_tells_its_coordinator(
+    client, service, tmp_path, monkeypatch
+):
+    source = await _start(service, tmp_path, title="Markdown notes to static site")
+    notes: list = []
+
+    async def start_coordinator(project_hex, working_dir, **kwargs):
+        notes.append(kwargs["first_note"])
+        coordinator = await _start(service, tmp_path, tags={"project": project_hex})
+        return SimpleNamespace(id=coordinator)
+
+    monkeypatch.setattr(service.projects, "start_coordinator", start_coordinator)
+
+    response = await client.post(
+        "/api/projects",
+        json={
+            "name": "P",
+            "coordinator": {
+                "working_dir": str(tmp_path),
+                "source_conversation_id": str(source),
+            },
+        },
+    )
+
+    assert response.status_code == 201, response.text
+    (note,) = notes
+    assert note.startswith(
+        "[System: the user started this project from the conversation "
+        f"[Markdown notes to static site](conversation:{source.hex}).]"
+    )
+    assert "read_conversation" in note
+    assert f"by its id, {source.hex}" in note
+    assert "save what is useful there to project memory" in note
+    # The conversation stays where it was.
+    source_info = await service.get_conversation(source)
+    assert source_info is not None and "project" not in source_info.tags
+
+
+@pytest.mark.asyncio
+async def test_a_project_starts_only_from_a_conversation_outside_projects(
+    client, service, tmp_path
+):
+    member = await _start(service, tmp_path)
+    existing = (await client.post("/api/projects", json={"name": "Old"})).json()
+    await _join(service, existing["id"], member)
+
+    def create(source):
+        return client.post(
+            "/api/projects",
+            json={
+                "name": "P",
+                "coordinator": {
+                    "working_dir": str(tmp_path),
+                    "source_conversation_id": str(source),
+                },
+            },
+        )
+
+    unknown = await create(uuid4())
+    taken = await create(member)
+
+    assert unknown.status_code == 404
+    assert taken.status_code == 422
+    assert "already in a project" in taken.json()["detail"]
+    names = [p["name"] for p in (await client.get("/api/projects")).json()["projects"]]
+    assert names == ["Old"]
 
 
 @pytest.mark.asyncio

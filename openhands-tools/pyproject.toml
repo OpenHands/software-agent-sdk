@@ -1,6 +1,6 @@
 [project]
 name = "openhands-tools"
-version = "1.64.1"
+version = "1.66.0"
 description = "OpenHands Tools - Runtime tools for AI agents"
 
 requires-python = ">=3.12"
@@ -11,8 +11,8 @@ dependencies = [
     "tree-sitter-bash>=0.23",
     "binaryornot>=0.6.0",
     "cachetools",
-    "filelock>=4.2.12",
-    "libtmux>=0.62.0",
+    "filelock>=4.3.2",
+    "libtmux>=0.68.0",
     "psutil>=7.2.2",
     "pydantic>=2.14.4",
     "browser-use>=0.8.0",

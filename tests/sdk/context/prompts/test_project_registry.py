@@ -155,7 +155,7 @@ def test_the_project_block_is_dynamic_and_only_when_set(preset: PromptPreset) ->
 
 def _agent(**kwargs: object) -> Agent:
     return Agent(
-        llm=LLM(model="claude-sonnet-4-5", api_key="k", usage_id="agent"),
+        llm=LLM(model="claude-sonnet-5-5", api_key="k", usage_id="agent"),
         **kwargs,  # type: ignore[arg-type]
     )
 
