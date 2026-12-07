@@ -3,7 +3,7 @@ import hashlib
 import json
 import os
 import zlib
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -362,6 +362,7 @@ class Coverage:
     provider_intervals: list[ProviderInterval] | None = None
     proof_gaps: list[str] = field(default_factory=list)
     has_committed_tool_outcomes: bool = False
+    reconciled_legacy_tool_outcome_ids: list[str] = field(default_factory=list)
 
     @property
     def provider_requests(self) -> list[str] | None:
@@ -372,6 +373,8 @@ class Coverage:
 
 _NATIVE_OUTCOMES = {"AgentErrorEvent", "ObservationEvent", "UserRejectObservation"}
 _TOOL_STATUSES = {"success", "error", "cancelled", "rejected"}
+_LEGACY_TOOL_OUTCOME_GAP = "native_tool_outcome:LegacyEventFormat"
+_LEGACY_TOOL_OUTCOME_FIELDS = {"action_id", "cancelled"}
 
 
 def _outcome_status(event: dict[str, Any]) -> str:
@@ -1287,12 +1290,15 @@ def coverage(
     *,
     collect_provider_requests: bool = False,
     provider_fingerprint_version: ProviderFingerprintVersion = 1,
+    witness_evidence: Mapping[str, str] | None = None,
 ) -> Coverage:
     result = Coverage(provider_intervals=[] if collect_provider_requests else None)
     tools = _ToolCoverage(result)
     models = _ModelCoverage(result, provider_fingerprint_version)
     children = _ChildCoverage(result, tools, models)
     inputs = _InputDispatchCoverage(result)
+    witnessed = witness_evidence or {}
+    legacy_projections: set[tuple[str, str | None, str | None, _ChildScope]] = set()
     for item in records:
         record, data = item.record, item.record.data
         result.through = record.sequence
@@ -1316,7 +1322,23 @@ def coverage(
                 result.operation_order.setdefault(child, []).append(key)
         match record.kind:
             case "capture_gap":
-                result.observed_gaps.append(f"{data['kind']}:{data['error_type']}")
+                gap = f"{data['kind']}:{data['error_type']}"
+                if (
+                    gap == _LEGACY_TOOL_OUTCOME_GAP
+                    and not item.payloads
+                    and evidence is not None
+                    and witnessed.get(evidence[0]) == evidence[1]
+                ):
+                    legacy_projections.add(
+                        (
+                            data["gap_id"],
+                            record.run_id,
+                            data.get("operation_id"),
+                            _child_scope(record),
+                        )
+                    )
+                else:
+                    result.observed_gaps.append(gap)
             case "run_start" | "run_end":
                 if record.run_id is None:
                     raise ArchiveGap("Run record is missing a run ID")
@@ -1382,8 +1404,30 @@ def coverage(
                 child = data.get("child_conversation_id", "")
                 if not child:
                     inputs.event(record, event)
+                inventory_body = event
+                if legacy_projections and kind == "AgentErrorEvent":
+                    projection = (
+                        event_id,
+                        record.run_id,
+                        data.get("operation_id"),
+                        _child_scope(record),
+                    )
+                    if (
+                        projection in legacy_projections
+                        and _LEGACY_TOOL_OUTCOME_FIELDS.intersection(event)
+                        and evidence is not None
+                        and witnessed.get(evidence[0]) == evidence[1]
+                    ):
+                        # The receipt binds fields omitted from the native digest.
+                        legacy_projections.remove(projection)
+                        inventory_body = {
+                            key: value
+                            for key, value in event.items()
+                            if key not in _LEGACY_TOOL_OUTCOME_FIELDS
+                        }
+                        result.reconciled_legacy_tool_outcome_ids.append(event_id)
                 result.native_events.setdefault(child, []).append(
-                    (event_id, digest(encode(event)))
+                    (event_id, digest(encode(inventory_body)))
                 )
                 if kind == "Condensation" and event.get("llm_response_id"):
                     models.condensation_events.add(event_id)
@@ -1445,6 +1489,8 @@ def coverage(
                 pass
             case _:
                 result.observed_gaps.append(f"unknown_record:{record.kind}")
+    if legacy_projections:
+        result.observed_gaps.append(_LEGACY_TOOL_OUTCOME_GAP)
     tools.finish()
     models.finish()
     children.finish()

@@ -1,7 +1,7 @@
 import hashlib
 import json
 from collections import defaultdict
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import asdict, dataclass, field
 from heapq import heapify, heappop, heappush
 from pathlib import PurePosixPath
@@ -148,7 +148,7 @@ INGRESS_RECEIPTS = TypeAdapter(list[IngressReceipt])
 class DeliveryAuthorization(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    schema_version: Literal[4, 5]
+    schema_version: Literal[4, 5, 6]
     conversation_id: str
     seal_ref: ObjectRef
     through: NonNegativeInt
@@ -159,6 +159,9 @@ class DeliveryAuthorization(BaseModel):
     provider_final_hop_source_sha256: Hash | None
     delivery_limitations: list[Literal["provider_request_boundary_unverified"]]
     ingress_input_dispatches_sha256: Hash
+    reconciled_legacy_tool_outcomes_sha256: Hash | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 def _identity(value: str) -> str:
@@ -343,6 +346,7 @@ def verify_candidate(
     *,
     collect_provider_requests: bool = False,
     provider_fingerprint_version: ProviderFingerprintVersion = 1,
+    witness_evidence: Mapping[str, str] | None = None,
 ) -> Candidate:
     candidate = Candidate(
         conversation_id=conversation_id,
@@ -358,6 +362,7 @@ def verify_candidate(
                 read_segments(store, seal),
                 collect_provider_requests=collect_provider_requests,
                 provider_fingerprint_version=provider_fingerprint_version,
+                witness_evidence=witness_evidence,
             )
             return candidate.model_copy(
                 update={
@@ -797,6 +802,7 @@ def compare_verified_archive(
         decoded_records(),
         collect_provider_requests=admission.expected_provider_requests is not None,
         provider_fingerprint_version=admission.provider_fingerprint_version,
+        witness_evidence=admission.evidence if admission.witness is not None else None,
     )
     report = compare(admission, shadow, legacy, ingress_receipts=ingress)
     report["shadow_archive"] = {
@@ -805,9 +811,15 @@ def compare_verified_archive(
         "bytes": seal_ref.size + sum(segment.object.size for segment in seal.segments),
     }
     observation = admission.provider_request_observation
+    legacy_outcomes = shadow.reconciled_legacy_tool_outcome_ids
+    authorization_version: Literal[4, 5, 6] = 4
+    if legacy_outcomes:
+        authorization_version = 6
+    elif shadow.has_committed_tool_outcomes:
+        authorization_version = 5
     report["delivery_authorization"] = (
         DeliveryAuthorization(
-            schema_version=5 if shadow.has_committed_tool_outcomes else 4,
+            schema_version=authorization_version,
             conversation_id=seal.conversation_id,
             seal_ref=seal_ref,
             through=seal.through,
@@ -823,6 +835,9 @@ def compare_verified_archive(
             delivery_limitations=report["delivery_limitations"],
             ingress_input_dispatches_sha256=digest(
                 encode(report["ingress_input_dispatches"])
+            ),
+            reconciled_legacy_tool_outcomes_sha256=(
+                digest(encode(sorted(legacy_outcomes))) if legacy_outcomes else None
             ),
         ).model_dump()
         if report["shadow_eligible"]

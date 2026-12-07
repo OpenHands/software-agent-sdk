@@ -28,7 +28,7 @@ from openhands.sdk.llm import (
 )
 from openhands.sdk.llm.streaming import TokenCallbackType
 from openhands.sdk.observability.trajectory_capture import ShadowCapture
-from openhands.sdk.observability.trajectory_journal import Journal
+from openhands.sdk.observability.trajectory_journal import Journal, digest, encode
 from openhands.sdk.testing import TestLLM
 from openhands.sdk.tool import ToolExecutor, register_tool
 from openhands.sdk.tool.tool import DeclaredResources
@@ -616,22 +616,27 @@ async def test_native_tool_outcome_projection_from_live_interrupt(
         assert saved_event(conversation_id, error.id) == original
 
     if capture:
-        with Journal(shadow, str(conversation_id)).read() as (_, records):
-            rows = list(records)
-        (payload,) = [
-            payloads[record.data["payload_refs"][0]]
-            for record, payloads in rows
-            if record.kind == "event" and record.data["event_id"] == error.id
-        ]
-        assert payload["action_id"] == error.action_id and payload["cancelled"]
-        assert (
-            any(
-                record.kind == "capture_gap"
-                and record.data["error_type"] == "LegacyEventFormat"
-                for record, _ in rows
-            )
-            is not compatible
-        )
+        for cid in (conversation_id, fork_id):
+            with Journal(shadow, str(cid)).read() as (_, records):
+                rows = list(records)
+            (payload,) = [
+                payloads[record.data["payload_refs"][0]]
+                for record, payloads in rows
+                if record.kind == "event" and record.data["event_id"] == error.id
+            ]
+            if cid == conversation_id or compatible:
+                assert payload["action_id"] == error.action_id and payload["cancelled"]
+            else:
+                assert fields.isdisjoint(payload)
+            assert not any(record.kind == "capture_gap" for record, _ in rows)
+            with Journal(witness, str(cid)).read() as (_, records):
+                (observed,) = [
+                    record.data["sha256"]
+                    for record, _ in records
+                    if record.kind == "native_event"
+                    and record.data["event_id"] == error.id
+                ]
+            assert observed == digest(encode(payload))
 
     with closing(
         LocalConversation(

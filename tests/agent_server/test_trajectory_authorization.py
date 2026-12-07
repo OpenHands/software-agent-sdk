@@ -32,10 +32,11 @@ from openhands.agent_server.persistence.trajectory_validation import (
     select,
     verify_candidate,
 )
-from openhands.sdk.event import AgentErrorEvent, Condensation, MessageEvent
+from openhands.sdk.event import ActionEvent, AgentErrorEvent, Condensation, MessageEvent
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
+from openhands.sdk.event.tool_outcomes import committed_tool_outcome
 from openhands.sdk.event.types import SourceType
-from openhands.sdk.llm import LLM, Message, TextContent
+from openhands.sdk.llm import LLM, Message, MessageToolCall, TextContent
 from openhands.sdk.observability.trajectory_capture import (
     ShadowCapture,
     capture_operation,
@@ -536,6 +537,137 @@ def test_comparison_rejects_reordered_native_events(tmp_path, enrolled_archive):
     assert not any(report["stores"]["shadow"].values())
     assert report["shadow_gaps"] == ["native_event_inventory_mismatch"]
     assert report["delivery_authorization"] is None
+
+
+@pytest.mark.parametrize(
+    ("case", "gap", "conflict"),
+    [
+        ("current", None, None),
+        ("historical", None, None),
+        ("changed_owner", "native_event_inventory_mismatch", "event:error"),
+        ("changed_receipt", "native_event_inventory_mismatch", "event:error"),
+        ("absent_marker", "native_event_inventory_mismatch", None),
+        ("duplicate_marker", "duplicate_evidence:capture_gap:error", None),
+        ("sibling_child", "native_event_inventory_mismatch", None),
+        ("wrong_run", "native_event_inventory_mismatch", None),
+    ],
+)
+def test_comparison_verifies_legacy_tool_outcome_projection(
+    tmp_path, case, gap, conflict
+):
+    cid = str(uuid4())
+    journal = Journal(tmp_path / "shadow", cid)
+    witness = Journal(tmp_path / "witness", cid)
+    capture = ShadowCapture(journal, witness, origin="interactive")
+    marker = {
+        "gap_id": "error",
+        "kind": "native_tool_outcome",
+        "error_type": "LegacyEventFormat",
+    }
+    call = MessageToolCall(
+        id="call", name="missing", arguments="{}", origin="completion"
+    )
+    action = ActionEvent(
+        id="action",
+        thought=[],
+        tool_name=call.name,
+        tool_call_id=call.id,
+        tool_call=call,
+        llm_response_id="response",
+        action=None,
+    )
+    error = AgentErrorEvent(
+        id="error",
+        action_id=action.id,
+        parent_id=action.id,
+        tool_name=action.tool_name,
+        tool_call_id=action.tool_call_id,
+        error="Tool is unavailable.",
+    )
+    ticket = capture.admit()
+    assert ticket is not None
+    capture.witness_event(action)
+    capture.append_event(action)
+    if case == "changed_owner":
+        other_action = action.model_copy(update={"id": "other-action"})
+        capture.witness_event(other_action)
+        capture.append_event(other_action)
+    if case == "wrong_run":
+        capture.append("capture_gap", marker)
+    with use_admission(ticket), capture_run(capture, lambda: None, lambda: "finished"):
+        typed = error._with_legacy_tool_outcome_shape()
+        capture.witness_event(
+            typed
+            if case == "current"
+            else AgentErrorEvent.model_validate(typed.model_dump())
+        )
+        if case not in {"current", "absent_marker", "wrong_run"}:
+            capture.append("capture_gap", marker)
+        capture.append_event(typed, tool_outcome=committed_tool_outcome(typed))
+    admission = read_witness(witness, "interactive", {ticket.run_id})
+    store = DirectoryStore(tmp_path / "archive")
+    ref = seal_journal(journal, store)
+    seal = read_seal(store, ref)
+    if case in {"changed_owner", "duplicate_marker", "sibling_child"}:
+        items = list(read_segments(store, seal))
+        if case == "changed_owner":
+            event_index = next(
+                index
+                for index, item in enumerate(items)
+                if item.record.kind == "event"
+                and item.record.data["event_id"] == "error"
+            )
+            item = items[event_index]
+            items[event_index] = replace(
+                item,
+                record=item.record.model_copy(
+                    update={"data": {**item.record.data, "action_id": "other-action"}}
+                ),
+                payloads=({**item.payloads[0], "action_id": "other-action"},),
+            )
+        else:
+            index = next(
+                i for i, item in enumerate(items) if item.record.kind == "capture_gap"
+            )
+            if case == "duplicate_marker":
+                items.insert(index, items[index])
+            else:
+                item = items[index]
+                record = item.record
+                scoped_marker = {
+                    **record.data,
+                    "child_operation_id": "delegation",
+                    "child_conversation_id": "sibling",
+                }
+                items[index] = replace(
+                    item, record=record.model_copy(update={"data": scoped_marker})
+                )
+                evidence = boundary_evidence(
+                    record.kind, record.run_id, scoped_marker, ()
+                )
+                assert evidence is not None
+                admission.evidence[evidence[0]] = evidence[1]
+        store, ref = _rewrite_archive(tmp_path, items, cid)
+    if case == "changed_receipt":
+        admission.evidence["event:error"] = "0" * 64
+    admission = admission.model_copy(
+        update={"expected_through": read_seal(store, ref).through}
+    )
+    report = compare_verified_archive(store, ref, admission.model_dump_json().encode())
+    authorization = report["delivery_authorization"]
+    if gap:
+        assert gap in report["shadow_gaps"]
+        assert authorization is None
+    else:
+        assert not report["shadow_gaps"]
+        assert authorization["schema_version"] == (5 if case == "current" else 6)
+        if case == "historical":
+            assert authorization["reconciled_legacy_tool_outcomes_sha256"] == digest(
+                encode(["error"])
+            )
+        else:
+            assert "reconciled_legacy_tool_outcomes_sha256" not in authorization
+    assert report["stores"]["shadow"]["conflicting"] == ([conflict] if conflict else [])
 
 
 @pytest.fixture

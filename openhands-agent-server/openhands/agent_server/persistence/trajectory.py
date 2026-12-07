@@ -119,6 +119,9 @@ def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
                 collect_provider_requests=admission.expected_provider_requests
                 is not None,
                 provider_fingerprint_version=admission.provider_fingerprint_version,
+                witness_evidence=(
+                    admission.evidence if admission.witness is not None else None
+                ),
             )
             for source in sources
         ]
