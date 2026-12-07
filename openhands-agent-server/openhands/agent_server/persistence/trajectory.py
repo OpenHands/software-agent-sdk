@@ -20,6 +20,7 @@ from openhands.agent_server.persistence.trajectory_archive import (
 from openhands.agent_server.persistence.trajectory_gcs import GCSStore
 from openhands.agent_server.persistence.trajectory_lifecycle import LifecycleSource
 from openhands.agent_server.persistence.trajectory_provider_census import (
+    ProviderRequestInventory,
     read_final_hop_inventory,
     read_gateway_inventory,
     read_provider_census,
@@ -28,6 +29,7 @@ from openhands.agent_server.persistence.trajectory_validation import (
     INGRESS_RECEIPTS,
     Admission,
     CandidateSource,
+    _identity,
     compare_verified_archive,
     read_witness,
     read_witness_records,
@@ -60,6 +62,16 @@ def _lifecycle_source(location: str) -> LifecycleSource | None:
     if capture := match["capture"]:
         UUID(capture)
     return LifecycleSource(_store(match["scope"]), str(UUID(match["conversation"])))
+
+
+def _provider_inventory(args: argparse.Namespace) -> ProviderRequestInventory | None:
+    if args.provider_final_hop_requests:
+        return read_final_hop_inventory(args.provider_final_hop_requests)
+    if args.provider_census_recording:
+        return read_provider_census(args.provider_census_recording)
+    if args.expected_provider_requests:
+        return read_gateway_inventory(args.expected_provider_requests)
+    return None
 
 
 def main() -> None:
@@ -100,6 +112,11 @@ def main() -> None:
             "--provider-final-hop-requests",
             type=Path,
             help="Independent request recording at the provider-facing boundary",
+        )
+        command.add_argument(
+            "--allow-invalid-provider-census",
+            action="store_true",
+            help="Keep the verified witness if the provider census is malformed",
         )
         command.add_argument("--expected-through", type=int)
     census = commands.add_parser(
@@ -214,13 +231,18 @@ def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
             if args.expected_inputs
             else {}
         )
-        inventory = None
-        if args.provider_final_hop_requests:
-            inventory = read_final_hop_inventory(args.provider_final_hop_requests)
-        elif args.provider_census_recording:
-            inventory = read_provider_census(args.provider_census_recording)
-        elif args.expected_provider_requests:
-            inventory = read_gateway_inventory(args.expected_provider_requests)
+        invalid_census = False
+        try:
+            inventory = _provider_inventory(args)
+        except ValueError:
+            if not args.allow_invalid_provider_census:
+                raise
+            inventory = None
+            invalid_census = True
+        if inventory is not None and _identity(
+            inventory.observation.conversation_id
+        ) != _identity(admission.conversation_id):
+            raise ArchiveGap("Provider observation and witness conversation IDs differ")
         admission = admission.model_copy(
             update={
                 "expected_inputs": inputs,
@@ -230,6 +252,7 @@ def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
                 "provider_request_observation": (
                     inventory.observation if inventory else None
                 ),
+                "provider_census_status": "invalid" if invalid_census else None,
                 "expected_through": args.expected_through,
             }
         )

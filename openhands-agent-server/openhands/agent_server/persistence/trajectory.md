@@ -255,6 +255,16 @@ by the exact scope of a limitation. The comparison and its authorization are
 private inputs to the exporter. Exporters redact raw details and identifiers
 before publishing an artifact.
 
+If the witness is unavailable, compare the pinned journal without an admission
+file or supply any independently retained admission evidence. For an otherwise
+valid witness with a malformed provider census, run `witness-archive` or
+`witness` with
+`--allow-invalid-provider-census`. The resulting admission keeps the witness
+and records `unverified:invalid_provider_census` at comparison. This receipt
+permits ordinary delivery with limited verification. The default witness
+command still rejects a malformed census, and a census that names another
+conversation is rejected in either mode.
+
 For protected Cloud journal stores under
 `users/<owner>/trajectory-pilot/<conversation>/<capture>/journal`, comparison
 checks the conversation-root `lifecycle/conversation_deleted.json` marker.
@@ -460,6 +470,10 @@ tags. Malformed or mismatched evidence sources fail validation. Recompute untype
 legacy inventories from their original recordings to compare them under this
 policy. The unverified boundary limitation also applies when direct-provider or
 customer-key traffic lacks a final-hop observer.
+Count mismatches include up to 16 candidate census positions and archived
+attempt-start sequence numbers per side. These positions reflect missing or
+extra occurrences of the same request fingerprint. Repetitions can leave more
+than one candidate. The tags carry positions only, without fingerprints.
 Use an empty `requests` array only for a trusted recording that covered the
 entire conversation and saw zero dispatches.
 
