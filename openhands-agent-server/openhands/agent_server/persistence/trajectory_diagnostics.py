@@ -88,7 +88,7 @@ _GAPS = {
     ),
     ("unverified", ""): (
         "missing_provider_request_observation missing_provider_request_inventory "
-        "unverified_provider_requests "
+        "unverified_provider_requests invalid_provider_census "
         "missing_capture_witness_v2 missing_external_run_inventory "
         "empty_admission_inventory missing_ingress_inventory missing_expected_through"
     ),
@@ -131,7 +131,7 @@ class Diagnostics:
         ] = {}
         self._capture_gaps: list[Record] = []
         self._missing_usage: set[str] = set()
-        self._inventories: set[str] = set()
+        self._scoped_gaps: set[str] = set()
 
     def add(self, code: str, detail: str, **refs: object) -> None:
         ids = {
@@ -153,6 +153,10 @@ class Diagnostics:
             ids={"conversation_id": self._conversation_id, **ids},
             detail=detail,
         )
+
+    def scoped_gap(self, code: str, detail: str, **refs: str) -> None:
+        self._scoped_gaps.add(detail)
+        self.add(code, detail, **refs)
 
     def observe(self, record: Record) -> None:
         if record.kind == "capture_gap":
@@ -206,6 +210,21 @@ class Diagnostics:
             self.add(
                 "cost:ambiguous_responses_usage", "ambiguous_responses_usage", **ids
             )
+        malformed = data.get("malformed_body_cost")
+        if isinstance(malformed, dict):
+            kind, provenance = malformed.get("type"), malformed.get("source")
+            if kind in (
+                "string",
+                "number",
+                "boolean",
+                "object",
+                "array",
+            ) and provenance in ("wire", "parsed"):
+                self.add(
+                    "cost:malformed_body_cost",
+                    f"attempt_usage:malformed_body_cost:{provenance}:{kind}",
+                    **ids,
+                )
         source = data.get("cost_source")
         amount = data.get("cost_usd")
         selected = (
@@ -263,7 +282,7 @@ class Diagnostics:
         expected: Mapping[str, Sequence[tuple[Any, ...]]],
         observed: Mapping[str, Sequence[tuple[Any, ...]]],
     ) -> None:
-        self._inventories.add(name)
+        self._scoped_gaps.add(name)
         for child in expected.keys() | observed.keys():
             before, after = expected.get(child, ()), observed.get(child, ())
             if before == after:
@@ -287,7 +306,7 @@ class Diagnostics:
         capture_details = {
             self._capture_gap(record, shadow.events) for record in self._capture_gaps
         }
-        details = set(comparison["shadow_gaps"]) - capture_details - self._inventories
+        details = set(comparison["shadow_gaps"]) - capture_details - self._scoped_gaps
         details.update(comparison["ingress_gaps"])
         for field in (
             "missing_runs",
