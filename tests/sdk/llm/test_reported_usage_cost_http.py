@@ -285,8 +285,8 @@ async def test_wire_cost_and_nonfinite_usage_through_http(
         ("gpt-4o", {}, 0.00035, "litellm_pricing"),
         (
             "cost-auto",
-            {"input_cost_per_token": 0.01, "output_cost_per_token": 0.0},
-            1.0,
+            {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002},
+            0.12,
             "configured_token_rates",
         ),
     ],
@@ -301,10 +301,13 @@ async def test_responses_ambiguous_usage_cost_through_http(
     estimate_source,
 ):
     base_url, requests, charges = reported_cost_provider
+    body_cost = estimate if rates else 1.0
     cases = [
         (None, True, None),
         ("invalid", {"total_cost": True}, None),
-        (None, 1.0, None),
+        (None, 1.0, body_cost),
+        (None, {"total_cost": 1}, body_cost),
+        ("invalid", "1.0", body_cost),
         ("0", True, 0.0),
         ("1", True, 1.0),
         ("0.03", True, 0.03),
@@ -334,10 +337,7 @@ async def test_responses_ambiguous_usage_cost_through_http(
     messages = [Message(role="user", content=[TextContent(text="Say ok.")])]
     callback = (lambda _: None) if streaming else None
     expected_costs = []
-    for _, wire_cost, expected in cases:
-        ambiguous = coerced and expected is None
-        if not coerced and expected is None:
-            expected = 1.0 if isinstance(wire_cost, float) else estimate
+    for _, _, expected in cases:
         if expected is not None:
             expected_costs.append(expected)
         result = (
@@ -349,11 +349,11 @@ async def test_responses_ambiguous_usage_cost_through_http(
         assert isinstance(result.raw_response, ResponsesAPIResponse)
         assert isinstance(result.raw_response.usage, ResponseAPIUsage)
         log = logs[-1]
-        if coerced or isinstance(wire_cost, float):
+        if coerced:
             assert result.raw_response.usage.cost == 1.0
             assert log["response"]["usage"]["cost"] == 1.0
         assert log["usage_summary"]["prompt_tokens"] == 100
-        if ambiguous:
+        if expected is None:
             assert log["cost"] is None
             assert log["cost_status"] == "ambiguous_responses_usage"
             if estimate is None:

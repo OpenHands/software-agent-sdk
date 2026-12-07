@@ -27,6 +27,7 @@ from openhands.sdk.llm.utils.openhands_provider import litellm_call_kwargs
 from openhands.sdk.llm.utils.provider_usage import (
     AMBIGUOUS_RESPONSES_USAGE,
     ObservedCostHeader,
+    ResponsesUsageObservation,
     is_ambiguous_responses_cost,
     json_safe_usage,
     reported_cost,
@@ -178,6 +179,17 @@ def _response_usage(
         if isinstance(usage, (Usage, ResponseAPIUsage)):
             return usage
     return None
+
+
+def _ambiguous_responses_cost(
+    response: ModelResponse | ResponsesAPIResponse,
+    wire_usage: ResponsesUsageObservation | None,
+) -> bool:
+    if wire_usage is not None:
+        return wire_usage.ambiguous
+    return isinstance(response, ResponsesAPIResponse) and is_ambiguous_responses_cost(
+        response.usage
+    )
 
 
 class Telemetry(BaseModel):
@@ -343,6 +355,7 @@ class Telemetry(BaseModel):
         provider_info: LLMProvider | None = None,
         *,
         wire_cost_header: ObservedCostHeader | None = None,
+        wire_usage: ResponsesUsageObservation | None = None,
     ) -> Metrics:
         """
         Side-effects:
@@ -358,16 +371,14 @@ class Telemetry(BaseModel):
 
         # 2) cost
         cost = self._compute_cost(
-            resp, provider_info=provider_info, wire_cost_header=wire_cost_header
+            resp,
+            provider_info=provider_info,
+            wire_cost_header=wire_cost_header,
+            wire_usage=wire_usage,
         )
-        ambiguous_cost = False
+        ambiguous_cost = cost is None and _ambiguous_responses_cost(resp, wire_usage)
         cost_estimate = None
-        if (
-            cost is None
-            and isinstance(resp, ResponsesAPIResponse)
-            and is_ambiguous_responses_cost(resp.usage)
-        ):
-            ambiguous_cost = True
+        if ambiguous_cost and isinstance(resp, ResponsesAPIResponse):
             cost_estimate = self._estimate_cost(
                 response_without_usage_cost(resp), provider_info, self._token_rates()
             )
@@ -555,19 +566,20 @@ class Telemetry(BaseModel):
         provider_info: LLMProvider | None = None,
         *,
         wire_cost_header: ObservedCostHeader | None = None,
+        wire_usage: ResponsesUsageObservation | None = None,
     ) -> float | None:
         """Try provider header, reported usage, then pricing; None is unavailable."""
-        if (header := wire_cost_header or response_cost_header(resp)) is not None:
+        header = wire_cost_header
+        if header is None and wire_usage is None:
+            header = response_cost_header(resp)
+        if header is not None:
             if header.cost is not None:
                 return header.cost
             logger.debug(
                 "Failed to get cost from LiteLLM headers: invalid response cost value"
             )
 
-        usage = _response_usage(resp)
-        if isinstance(resp, ResponsesAPIResponse) and is_ambiguous_responses_cost(
-            usage
-        ):
+        if _ambiguous_responses_cost(resp, wire_usage):
             return None
 
         # Final usage can contain a charge for an alias absent from the static
@@ -577,19 +589,25 @@ class Telemetry(BaseModel):
         if rates is None:
             # Read the typed field directly, without serializing all token details.
             # LiteLLM deletes absent optional Usage attributes after construction.
-            try:
-                if isinstance(usage, Mapping):
-                    cost = reported_usage_cost(usage)
-                else:
-                    cost = reported_cost(usage.cost) if usage is not None else None
-            except AttributeError:
-                cost = None
+            if wire_usage is not None:
+                cost = wire_usage.cost
+            else:
+                usage = _response_usage(resp)
+                try:
+                    if isinstance(usage, Mapping):
+                        cost = reported_usage_cost(usage)
+                    else:
+                        cost = reported_cost(usage.cost) if usage is not None else None
+                except AttributeError:
+                    cost = None
             # Zero usage can be a gateway's unavailable-price placeholder. Keep
             # existing static pricing in that case; explicit zero headers above
             # remain authoritative. This fallback repairs positive charges only.
             if cost is not None and cost > 0:
                 return cost
 
+        if wire_usage is not None and isinstance(resp, ResponsesAPIResponse):
+            resp = response_without_usage_cost(resp)
         estimate = self._estimate_cost(resp, provider_info, rates)
         return estimate[0] if estimate is not None else None
 
