@@ -2639,6 +2639,11 @@ class ConversationService:
                     for secret_name, binding in bindings.items():
                         pending.setdefault(secret_name, binding)
 
+    def begin_trajectory_shutdown(self) -> None:
+        if self._event_services is not None:
+            for event_service in self._event_services.values():
+                event_service.begin_trajectory_shutdown()
+
     async def __aexit__(self, exc_type, exc_value, traceback):
         await self.projects.close()
         if self._eviction_task is not None:

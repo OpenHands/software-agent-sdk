@@ -2589,10 +2589,13 @@ class EventService:
         """Close the client sockets subscribed to this conversation."""
         await self._pub_sub.close_connections(code, reason)
 
-    async def close(self):
-        self._closing = True
+    def begin_trajectory_shutdown(self) -> None:
         if isinstance(self._conversation, LocalConversation):
             self._conversation._begin_trajectory_shutdown()
+
+    async def close(self):
+        self._closing = True
+        self.begin_trajectory_shutdown()
         if self.bash_event_service is not None:
             await self.bash_event_service.close()
         self._explicit_interrupt_generation += 1
