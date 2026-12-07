@@ -40,6 +40,35 @@ def reported_usage_cost(usage: Mapping[str, object]) -> float | None:
     return reported_cost(usage_cost_value(usage))
 
 
+class MalformedBodyCost(TypedDict):
+    type: Literal["string", "number", "boolean", "object", "array"]
+    source: Literal["wire", "parsed"]
+
+
+def malformed_body_cost(
+    usage: Mapping[str, object], *, source: Literal["wire", "parsed"]
+) -> MalformedBodyCost | None:
+    value = usage_cost_value(usage)
+    if value is None:
+        outer = usage.get("cost")
+        if isinstance(outer, Mapping) and "total_cost" not in outer:
+            return {"type": "object", "source": source}
+        return None
+    if reported_cost(value) is not None:
+        return None
+    if isinstance(value, bool):
+        return {"type": "boolean", "source": source}
+    if isinstance(value, str):
+        return {"type": "string", "source": source}
+    if isinstance(value, (int, float)):
+        return {"type": "number", "source": source}
+    if isinstance(value, Mapping):
+        return {"type": "object", "source": source}
+    if isinstance(value, list):
+        return {"type": "array", "source": source}
+    return None
+
+
 @cache
 def responses_usage_preserves_cost_type() -> bool:
     tokens = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
@@ -128,6 +157,7 @@ class ResponsesUsageObservation:
     cost_source: BodyCostSource
     ambiguous: bool
     raw_terminal_cost: RawTerminalCost | None
+    malformed_body_cost: MalformedBodyCost | None = None
 
     def matches(self, response: object, response_id: object) -> bool:
         return self.response is response and self.response_id == response_id
@@ -199,6 +229,11 @@ def observe_responses_usage(
         source,
         ambiguous,
         wire_cost,
+        malformed_body_cost(
+            fields, source="wire" if wire_response_id is not None else "parsed"
+        )
+        if collect_tokens and cost is None
+        else None,
     )
 
 

@@ -111,6 +111,8 @@ def usage_provider(request):
                 }
             else:
                 usage.update(prompt_tokens=tokens[0], completion_tokens=tokens[1])
+                if response_usage is not None:
+                    usage.update(response_usage)
                 base = {"id": "chat_probe", "model": model, "created": 1}
                 message = {"role": "assistant", "content": "OK"}
                 reply = {
@@ -311,6 +313,102 @@ async def test_responses_malformed_usage_preserves_valid_fields(
     assert evidence["cost_source"] == ("provider_header" if stream else cost_source)
 
 
+@pytest.mark.parametrize(
+    "api", ["completion", "acompletion", "responses", "aresponses"]
+)
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "usage_provider,wire_type",
+    [
+        pytest.param({"cost": "invalid-secret-value"}, "string", id="invalid-string"),
+        pytest.param({"cost": "inf"}, "string", id="infinite-string"),
+        pytest.param({"cost": float("nan")}, "number", id="nan"),
+        pytest.param({"cost": -0.25}, "number", id="negative"),
+        pytest.param({"cost": {"value": 1}}, "object", id="unrecognized-object"),
+        pytest.param({"cost": [1]}, "array", id="array"),
+        pytest.param({"cost": None}, None, id="null"),
+        pytest.param({"cost": 0}, None, id="zero"),
+    ],
+    indirect=["usage_provider"],
+)
+async def test_malformed_body_cost_records_only_type_and_source(
+    usage_provider, tmp_path, stream, api, wire_type
+):
+    base_url, calls, _, replies = usage_provider
+    replies.append(("0", None))
+    llm = LLM(model="openai/gpt-4o", base_url=base_url, api_key="local", num_retries=0)
+    journal = Journal(tmp_path / "shadow", "usage")
+    capture = ShadowCapture(journal)
+    messages = [Message(role="user", content=[TextContent(text="Say OK")])]
+    with capture_run(capture, lambda: None, lambda: "finished"):
+        outcome = getattr(llm, api)(messages, stream=stream, on_token=lambda _: None)
+        if api.startswith("a"):
+            outcome = await outcome
+    capture.close()
+
+    assert calls == ["0"]
+    assert outcome.message.content == [TextContent(text="OK")]
+    with journal.read() as (_, records):
+        [evidence] = [row.data for row, _ in records if row.kind == "attempt_usage"]
+    source = "parsed" if "completion" in api and stream else "wire"
+    expected = {"type": wire_type, "source": source} if wire_type is not None else None
+    assert evidence.get("malformed_body_cost") == expected
+    assert evidence["cost_usd"] == 0
+    assert evidence["cost_source"] == "provider_header"
+    if wire_type is not None:
+        assert "observed_body_cost_usd" not in evidence
+    assert "invalid-secret-value" not in json.dumps(evidence)
+
+
+@pytest.mark.parametrize("api", ["completion", "aresponses"])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "usage_provider",
+    [
+        {
+            "cost": -0.25,
+            "prompt_tokens": 10,
+            "completion_tokens": 5,
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "total_tokens": 15,
+        }
+    ],
+    indirect=True,
+)
+async def test_malformed_body_cost_preserves_independent_estimate(
+    usage_provider, tmp_path, stream, api
+):
+    base_url, calls, _, replies = usage_provider
+    replies.append((None, None))
+    llm = LLM(
+        model="openai/gpt-4o",
+        base_url=base_url,
+        api_key="local",
+        num_retries=0,
+        input_cost_per_token=0.1,
+        output_cost_per_token=0.2,
+    )
+    journal = Journal(tmp_path / "shadow", "usage")
+    capture = ShadowCapture(journal)
+    messages = [Message(role="user", content=[TextContent(text="Say OK")])]
+    with capture_run(capture, lambda: None, lambda: "finished"):
+        outcome = getattr(llm, api)(messages, stream=stream, on_token=lambda _: None)
+        if api.startswith("a"):
+            outcome = await outcome
+    capture.close()
+
+    assert calls == [None]
+    assert outcome.message.content == [TextContent(text="OK")]
+    with journal.read() as (_, records):
+        [evidence] = [row.data for row, _ in records if row.kind == "attempt_usage"]
+    assert evidence["malformed_body_cost"]["type"] == "number"
+    assert evidence["cost_source"] == "configured_token_rates"
+    assert evidence["cost_estimate_source"] == "configured_token_rates"
+    assert evidence["estimated_cost_usd"] == pytest.approx(2.0)
+    assert "observed_body_cost_usd" not in evidence
+
+
 @pytest.mark.parametrize("api", ["responses", "aresponses"])
 @pytest.mark.parametrize(
     ("usage_provider", "expected"),
@@ -476,7 +574,9 @@ async def test_responses_stream_retry_uses_only_final_attempt_evidence(
 
 
 @pytest.mark.parametrize("mismatch", ["wire-id", "response-object"])
-@pytest.mark.parametrize("usage_provider", [{"cost": 1.0}], indirect=True)
+@pytest.mark.parametrize(
+    "usage_provider", [{"cost": 1.0}, {"cost": "invalid"}], indirect=True
+)
 def test_mismatched_responses_stream_completion_cannot_claim_wire_usage(
     usage_provider, tmp_path, monkeypatch, mismatch
 ):
@@ -505,6 +605,10 @@ def test_mismatched_responses_stream_completion_cannot_claim_wire_usage(
     def replace_wire_id(self, model, parsed_chunk, logging_obj):
         event = transform(self, model, parsed_chunk, logging_obj)
         if isinstance(event, ResponseCompletedEvent):
+            if isinstance(event.response, dict):
+                return event.model_copy(
+                    update={"response": {**event.response, "id": "resp_wrong"}}
+                )
             event.response.id = "resp_wrong"
         return event
 
@@ -532,6 +636,7 @@ def test_mismatched_responses_stream_completion_cannot_claim_wire_usage(
     assert evidence["tokens"] is evidence["cost_usd"] is None
     assert evidence["usage_status"] == "usage_missing"
     assert "observed_body_cost_usd" not in evidence
+    assert "malformed_body_cost" not in evidence
     assert "raw_terminal_cost" not in response
 
 
@@ -638,6 +743,10 @@ async def test_responses_one_dollar_requires_provenance(
     wire = response["raw_terminal_cost"]
     assert wire == {"response_id": "resp_probe", "value": wire_value}
     assert type(wire["value"]) is type(wire_value)
+    if isinstance(wire_value, bool):
+        assert evidence["malformed_body_cost"] == {"type": "boolean", "source": "wire"}
+    else:
+        assert "malformed_body_cost" not in evidence
     assert evidence.get("cost_status") == expected_status
     if header is not None:
         assert evidence["cost_usd"] == expected_cost
