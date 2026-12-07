@@ -19,16 +19,16 @@ from openhands.sdk.testing import TestLLM
 from openhands.sdk.tool import Tool, resolve_tool
 from openhands.sdk.workspace import LocalWorkspace
 from openhands.tools.file import (
-    FileEditAction,
-    FileEditObservation,
-    FileEditTool,
-    FileReadAction,
-    FileReadObservation,
-    FileReadTool,
     FileToolSet,
-    FileWriteAction,
-    FileWriteObservation,
-    FileWriteTool,
+    FlatFileEditAction,
+    FlatFileEditObservation,
+    FlatFileEditTool,
+    FlatFileReadAction,
+    FlatFileReadObservation,
+    FlatFileReadTool,
+    FlatFileWriteAction,
+    FlatFileWriteObservation,
+    FlatFileWriteTool,
 )
 from openhands.tools.preset import get_flat_file_agent, get_flat_file_tools
 
@@ -56,18 +56,18 @@ def test_file_read_text_and_pagination(tmp_path: Path) -> None:
     target = tmp_path / "sample.py"
     target.write_text("line1\nline2\nline3\nline4\nline5\n", encoding="utf-8")
 
-    read_tool = FileReadTool.create(_conv_state(tmp_path))[0]
+    read_tool = FlatFileReadTool.create(_conv_state(tmp_path))[0]
 
-    full = read_tool(FileReadAction(path="sample.py"))
-    assert isinstance(full, FileReadObservation)
+    full = read_tool(FlatFileReadAction(path="sample.py"))
+    assert isinstance(full, FlatFileReadObservation)
     assert not full.is_error
     assert full.total_lines == 5
     assert not full.is_truncated
     assert "     1\tline1" in full.text
     assert "     5\tline5" in full.text
 
-    sliced = read_tool(FileReadAction(path=str(target), offset=2, limit=2))
-    assert isinstance(sliced, FileReadObservation)
+    sliced = read_tool(FlatFileReadAction(path=str(target), offset=2, limit=2))
+    assert isinstance(sliced, FlatFileReadObservation)
     assert not sliced.is_error
     assert sliced.is_truncated
     assert sliced.lines_shown == (2, 3)
@@ -83,38 +83,40 @@ def test_file_read_empty_file_and_edge_errors(tmp_path: Path) -> None:
     binary = tmp_path / "blob.bin"
     binary.write_bytes(b"\x00\x01\x02\xff\xfe\xfd" * 32)
 
-    read_tool = FileReadTool.create(_conv_state(tmp_path))[0]
+    read_tool = FlatFileReadTool.create(_conv_state(tmp_path))[0]
 
-    empty_obs = read_tool(FileReadAction(path="empty.txt"))
+    empty_obs = read_tool(FlatFileReadAction(path="empty.txt"))
     assert not empty_obs.is_error
     assert "empty file" in empty_obs.text
 
-    bad_offset_empty = read_tool(FileReadAction(path="empty.txt", offset=2))
+    bad_offset_empty = read_tool(FlatFileReadAction(path="empty.txt", offset=2))
     assert bad_offset_empty.is_error
 
-    missing_obs = read_tool(FileReadAction(path="does_not_exist.py"))
+    missing_obs = read_tool(FlatFileReadAction(path="does_not_exist.py"))
     assert missing_obs.is_error
     assert "not found" in missing_obs.text.lower()
 
-    binary_obs = read_tool(FileReadAction(path="blob.bin"))
+    binary_obs = read_tool(FlatFileReadAction(path="blob.bin"))
     assert binary_obs.is_error
     assert "binary" in binary_obs.text.lower()
 
-    blank_path_obs = read_tool(FileReadAction(path="   "))
+    blank_path_obs = read_tool(FlatFileReadAction(path="   "))
     assert blank_path_obs.is_error
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX-only drive-path rejection check")
 def test_file_tools_reject_windows_drive_paths_on_posix(tmp_path: Path) -> None:
     state = _conv_state(tmp_path)
-    read_tool = FileReadTool.create(state)[0]
-    write_tool = FileWriteTool.create(state)[0]
-    edit_tool = FileEditTool.create(state)[0]
+    read_tool = FlatFileReadTool.create(state)[0]
+    write_tool = FlatFileWriteTool.create(state)[0]
+    edit_tool = FlatFileEditTool.create(state)[0]
 
-    assert read_tool(FileReadAction(path=r"C:\temp\foo.txt")).is_error
-    assert write_tool(FileWriteAction(path=r"C:\temp\foo.txt", content="x")).is_error
+    assert read_tool(FlatFileReadAction(path=r"C:\temp\foo.txt")).is_error
+    assert write_tool(
+        FlatFileWriteAction(path=r"C:\temp\foo.txt", content="x")
+    ).is_error
     assert edit_tool(
-        FileEditAction(path=r"C:\temp\foo.txt", old_string="a", new_string="b")
+        FlatFileEditAction(path=r"C:\temp\foo.txt", old_string="a", new_string="b")
     ).is_error
     assert not list(tmp_path.iterdir())
 
@@ -124,30 +126,30 @@ def test_file_read_directory_listing_and_pagination(tmp_path: Path) -> None:
     (tmp_path / "b.txt").write_text("b", encoding="utf-8")
     (tmp_path / "a.txt").write_text("a", encoding="utf-8")
 
-    read_tool = FileReadTool.create(_conv_state(tmp_path))[0]
+    read_tool = FlatFileReadTool.create(_conv_state(tmp_path))[0]
 
-    obs = read_tool(FileReadAction(path="."))
-    assert isinstance(obs, FileReadObservation)
+    obs = read_tool(FlatFileReadAction(path="."))
+    assert isinstance(obs, FlatFileReadObservation)
     assert not obs.is_error
     assert obs.is_directory
     assert obs.total_lines == 3
     assert "a.txt" in obs.text
     assert "subdir/" in obs.text
 
-    page = read_tool(FileReadAction(path=".", offset=2, limit=1))
-    assert isinstance(page, FileReadObservation)
+    page = read_tool(FlatFileReadAction(path=".", offset=2, limit=1))
+    assert isinstance(page, FlatFileReadObservation)
     assert not page.is_error
     assert page.is_truncated
     assert page.lines_shown == (2, 2)
     assert "b.txt" in page.text
     assert "a.txt" not in page.text
 
-    past_end = read_tool(FileReadAction(path=".", offset=10))
+    past_end = read_tool(FlatFileReadAction(path=".", offset=10))
     assert past_end.is_error
 
     empty_dir = tmp_path / "empty_dir"
     empty_dir.mkdir()
-    empty_obs = read_tool(FileReadAction(path="empty_dir"))
+    empty_obs = read_tool(FlatFileReadAction(path="empty_dir"))
     assert not empty_obs.is_error
     assert "empty directory" in empty_obs.text
 
@@ -162,14 +164,14 @@ def test_file_read_caps_long_lines_and_total_bytes(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    read_tool = FileReadTool.create(_conv_state(tmp_path))[0]
+    read_tool = FlatFileReadTool.create(_conv_state(tmp_path))[0]
 
-    minified_obs = read_tool(FileReadAction(path="minified.js"))
+    minified_obs = read_tool(FlatFileReadAction(path="minified.js"))
     assert not minified_obs.is_error
     assert "[line truncated]" in minified_obs.text
 
-    big_obs = read_tool(FileReadAction(path="big.txt"))
-    assert isinstance(big_obs, FileReadObservation)
+    big_obs = read_tool(FlatFileReadAction(path="big.txt"))
+    assert isinstance(big_obs, FlatFileReadObservation)
     assert not big_obs.is_error
     assert big_obs.is_truncated
     assert "50 KB" in big_obs.text
@@ -179,13 +181,13 @@ def test_file_read_image_respects_vision_capability(tmp_path: Path) -> None:
     img = tmp_path / "dot.png"
     img.write_bytes(_MINIMAL_PNG)
 
-    vision_tool = FileReadTool.create(_conv_state(tmp_path, vision=True))[0]
-    vision_obs = vision_tool(FileReadAction(path="dot.png"))
+    vision_tool = FlatFileReadTool.create(_conv_state(tmp_path, vision=True))[0]
+    vision_obs = vision_tool(FlatFileReadAction(path="dot.png"))
     assert not vision_obs.is_error
     assert any(isinstance(block, ImageContent) for block in vision_obs.content)
 
-    text_only_tool = FileReadTool.create(_conv_state(tmp_path, vision=False))[0]
-    text_only_obs = text_only_tool(FileReadAction(path="dot.png"))
+    text_only_tool = FlatFileReadTool.create(_conv_state(tmp_path, vision=False))[0]
+    text_only_obs = text_only_tool(FlatFileReadAction(path="dot.png"))
     assert text_only_obs.is_error
     assert "binary" in text_only_obs.text.lower()
 
@@ -193,11 +195,11 @@ def test_file_read_image_respects_vision_capability(tmp_path: Path) -> None:
 def test_file_edit_exact_replace_all_crlf_and_errors(tmp_path: Path) -> None:
     target = tmp_path / "code.py"
     target.write_text("foo = 1\nbar = foo + 1\n", encoding="utf-8")
-    edit_tool = FileEditTool.create(_conv_state(tmp_path))[0]
+    edit_tool = FlatFileEditTool.create(_conv_state(tmp_path))[0]
 
     # Ambiguous without replace_all fails
     ambiguous = edit_tool(
-        FileEditAction(path="code.py", old_string="foo", new_string="baz")
+        FlatFileEditAction(path="code.py", old_string="foo", new_string="baz")
     )
     assert ambiguous.is_error
     assert "2 occurrences" in ambiguous.text
@@ -205,20 +207,20 @@ def test_file_edit_exact_replace_all_crlf_and_errors(tmp_path: Path) -> None:
 
     # Unique replacement succeeds
     unique = edit_tool(
-        FileEditAction(path="code.py", old_string="foo = 1", new_string="foo = 2")
+        FlatFileEditAction(path="code.py", old_string="foo = 1", new_string="foo = 2")
     )
-    assert isinstance(unique, FileEditObservation)
+    assert isinstance(unique, FlatFileEditObservation)
     assert not unique.is_error
     assert unique.replacements_made == 1
     assert target.read_text(encoding="utf-8") == "foo = 2\nbar = foo + 1\n"
 
     # replace_all replaces every occurrence
     replaced_all = edit_tool(
-        FileEditAction(
+        FlatFileEditAction(
             path="code.py", old_string="foo", new_string="baz", replace_all=True
         )
     )
-    assert isinstance(replaced_all, FileEditObservation)
+    assert isinstance(replaced_all, FlatFileEditObservation)
     assert not replaced_all.is_error
     assert replaced_all.replacements_made == 2
     assert target.read_text(encoding="utf-8") == "baz = 2\nbar = baz + 1\n"
@@ -227,7 +229,7 @@ def test_file_edit_exact_replace_all_crlf_and_errors(tmp_path: Path) -> None:
     crlf = tmp_path / "win.txt"
     crlf.write_bytes(b"alpha\r\nbeta\r\ngamma\r\n")
     crlf_obs = edit_tool(
-        FileEditAction(
+        FlatFileEditAction(
             path="win.txt", old_string="alpha\nbeta", new_string="alpha\nBETA"
         )
     )
@@ -236,27 +238,29 @@ def test_file_edit_exact_replace_all_crlf_and_errors(tmp_path: Path) -> None:
 
     # Error cases
     assert edit_tool(
-        FileEditAction(path="code.py", old_string="", new_string="x")
+        FlatFileEditAction(path="code.py", old_string="", new_string="x")
     ).is_error
     assert edit_tool(
-        FileEditAction(path="code.py", old_string="baz", new_string="baz")
+        FlatFileEditAction(path="code.py", old_string="baz", new_string="baz")
     ).is_error
     assert edit_tool(
-        FileEditAction(path="code.py", old_string="missing", new_string="x")
+        FlatFileEditAction(path="code.py", old_string="missing", new_string="x")
     ).is_error
     assert edit_tool(
-        FileEditAction(path="missing.py", old_string="a", new_string="b")
+        FlatFileEditAction(path="missing.py", old_string="a", new_string="b")
     ).is_error
-    assert edit_tool(FileEditAction(path=".", old_string="a", new_string="b")).is_error
+    assert edit_tool(
+        FlatFileEditAction(path=".", old_string="a", new_string="b")
+    ).is_error
 
 
 def test_file_write_create_overwrite_and_errors(tmp_path: Path) -> None:
-    write_tool = FileWriteTool.create(_conv_state(tmp_path))[0]
+    write_tool = FlatFileWriteTool.create(_conv_state(tmp_path))[0]
 
     created = write_tool(
-        FileWriteAction(path="nested/dir/new.py", content="print('hi')\n")
+        FlatFileWriteAction(path="nested/dir/new.py", content="print('hi')\n")
     )
-    assert isinstance(created, FileWriteObservation)
+    assert isinstance(created, FlatFileWriteObservation)
     assert not created.is_error
     assert created.is_new_file
     assert created.old_content is None
@@ -265,15 +269,15 @@ def test_file_write_create_overwrite_and_errors(tmp_path: Path) -> None:
     )
 
     updated = write_tool(
-        FileWriteAction(path="nested/dir/new.py", content="print('bye')\n")
+        FlatFileWriteAction(path="nested/dir/new.py", content="print('bye')\n")
     )
-    assert isinstance(updated, FileWriteObservation)
+    assert isinstance(updated, FlatFileWriteObservation)
     assert not updated.is_error
     assert not updated.is_new_file
     assert updated.old_content == "print('hi')\n"
     assert updated.new_content == "print('bye')\n"
 
-    dir_err = write_tool(FileWriteAction(path="nested/dir", content="x"))
+    dir_err = write_tool(FlatFileWriteAction(path="nested/dir", content="x"))
     assert dir_err.is_error
 
 
@@ -299,18 +303,18 @@ def test_file_tool_set_expands_flat_tools_and_schemas(tmp_path: Path) -> None:
 
 def test_file_tool_set_cross_tool_locking(tmp_path: Path) -> None:
     state = _conv_state(tmp_path)
-    read_tool = FileReadTool.create(state)[0]
-    edit_tool = FileEditTool.create(state)[0]
-    write_tool = FileWriteTool.create(state)[0]
+    read_tool = FlatFileReadTool.create(state)[0]
+    edit_tool = FlatFileEditTool.create(state)[0]
+    write_tool = FlatFileWriteTool.create(state)[0]
 
-    rel_read = read_tool.declared_resources(FileReadAction(path="a.py"))
+    rel_read = read_tool.declared_resources(FlatFileReadAction(path="a.py"))
     abs_edit = edit_tool.declared_resources(
-        FileEditAction(path=str(tmp_path / "a.py"), old_string="x", new_string="y")
+        FlatFileEditAction(path=str(tmp_path / "a.py"), old_string="x", new_string="y")
     )
     abs_write = write_tool.declared_resources(
-        FileWriteAction(path=str(tmp_path / "a.py"), content="z")
+        FlatFileWriteAction(path=str(tmp_path / "a.py"), content="z")
     )
-    other_read = read_tool.declared_resources(FileReadAction(path="b.py"))
+    other_read = read_tool.declared_resources(FlatFileReadAction(path="b.py"))
 
     assert rel_read.declared and abs_edit.declared and abs_write.declared
     assert rel_read.keys == abs_edit.keys == abs_write.keys
@@ -354,7 +358,7 @@ def test_file_tool_set_triggers_path_rules_and_coexists_with_gemini(
         target = tmp_path / "src" / "app.py"
         action_event = ActionEvent(
             thought=[TextContent(text="write file")],
-            action=FileWriteAction(path=str(target), content="x = 1\n"),
+            action=FlatFileWriteAction(path=str(target), content="x = 1\n"),
             tool_name="write",
             tool_call_id="tc1",
             tool_call=MessageToolCall(
@@ -367,7 +371,7 @@ def test_file_tool_set_triggers_path_rules_and_coexists_with_gemini(
             conv._on_event(action_event)
 
         obs_event = ObservationEvent(
-            observation=FileWriteObservation.from_text(
+            observation=FlatFileWriteObservation.from_text(
                 text="Created file", path=str(target), is_new_file=True
             ),
             action_id=action_event.id,
@@ -410,9 +414,11 @@ def test_file_tool_set_event_round_trip_serialization() -> None:
     from openhands.sdk.tool import Action, Observation
 
     actions = [
-        FileReadAction(path="a.py", offset=1, limit=50),
-        FileEditAction(path="a.py", old_string="x", new_string="y", replace_all=True),
-        FileWriteAction(path="b.py", content="hello\n"),
+        FlatFileReadAction(path="a.py", offset=1, limit=50),
+        FlatFileEditAction(
+            path="a.py", old_string="x", new_string="y", replace_all=True
+        ),
+        FlatFileWriteAction(path="b.py", content="hello\n"),
     ]
     for action in actions:
         restored = Action.model_validate_json(action.model_dump_json())
@@ -420,17 +426,17 @@ def test_file_tool_set_event_round_trip_serialization() -> None:
         assert restored == action
 
     observations = [
-        FileReadObservation.from_text(
+        FlatFileReadObservation.from_text(
             text="1\tx", path="/tmp/a.py", total_lines=1, lines_shown=(1, 1)
         ),
-        FileEditObservation.from_text(
+        FlatFileEditObservation.from_text(
             text="edited",
             path="/tmp/a.py",
             replacements_made=1,
             old_content="x",
             new_content="y",
         ),
-        FileWriteObservation.from_text(
+        FlatFileWriteObservation.from_text(
             text="created",
             path="/tmp/b.py",
             is_new_file=True,
@@ -441,3 +447,68 @@ def test_file_tool_set_event_round_trip_serialization() -> None:
         restored_obs = Observation.model_validate_json(obs.model_dump_json())
         assert type(restored_obs) is type(obs)
         assert restored_obs == obs
+
+
+def test_file_edit_refuses_binary_and_preserves_cp1252(tmp_path: Path) -> None:
+    state = _conv_state(tmp_path)
+    read_tool = FlatFileReadTool.create(state)[0]
+    edit_tool = FlatFileEditTool.create(state)[0]
+
+    # Binary file containing an ASCII marker must be rejected without modification.
+    binary = tmp_path / "payload.bin"
+    raw_binary = b"\x00\x01\x02hello_marker\x00\xff\xfe"
+    binary.write_bytes(raw_binary)
+    bin_obs = edit_tool(
+        FlatFileEditAction(
+            path="payload.bin", old_string="hello_marker", new_string="changed"
+        )
+    )
+    assert bin_obs.is_error
+    assert "binary" in bin_obs.text.lower()
+    assert binary.read_bytes() == raw_binary
+
+    # Non-UTF-8 (cp1252) text file must read cleanly and preserve encoding on edit.
+    cp1252_file = tmp_path / "legacy.py"
+    cp1252_file.write_bytes("café = 1\n".encode("cp1252"))
+    read_obs = read_tool(FlatFileReadAction(path="legacy.py"))
+    assert not read_obs.is_error
+    assert "café = 1" in read_obs.text
+    assert "\ufffd" not in read_obs.text
+
+    edit_obs = edit_tool(
+        FlatFileEditAction(
+            path="legacy.py", old_string="café = 1", new_string="café = 2"
+        )
+    )
+    assert not edit_obs.is_error
+    assert cp1252_file.read_bytes() == "café = 2\n".encode("cp1252")
+
+
+def test_file_edit_and_write_atomic_on_replace_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = _conv_state(tmp_path)
+    edit_tool = FlatFileEditTool.create(state)[0]
+    write_tool = FlatFileWriteTool.create(state)[0]
+
+    target = tmp_path / "important.py"
+    target.write_text("original = 1\n", encoding="utf-8")
+
+    def _fail_replace(self: Path, dst: Path) -> Path:
+        raise OSError("simulated ENOSPC during replace")
+
+    monkeypatch.setattr(Path, "replace", _fail_replace)
+
+    edit_obs = edit_tool(
+        FlatFileEditAction(
+            path="important.py", old_string="original = 1", new_string="updated = 2"
+        )
+    )
+    assert edit_obs.is_error
+    assert target.read_text(encoding="utf-8") == "original = 1\n"
+    assert [p.name for p in tmp_path.iterdir()] == ["important.py"]
+
+    write_obs = write_tool(FlatFileWriteAction(path="important.py", content="wiped\n"))
+    assert write_obs.is_error
+    assert target.read_text(encoding="utf-8") == "original = 1\n"
+    assert [p.name for p in tmp_path.iterdir()] == ["important.py"]
