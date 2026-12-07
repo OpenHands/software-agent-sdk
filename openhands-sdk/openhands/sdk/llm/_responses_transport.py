@@ -62,14 +62,16 @@ class ResponsesTransport:
     buffered: bool = False
     buffered_header: ObservedCostHeader | None = None
 
-    def prepare_client(self, kwargs: dict[str, Any], *, use_async: bool) -> None:
+    def with_observed_client(
+        self, kwargs: dict[str, Any], *, use_async: bool
+    ) -> dict[str, Any]:
         provider = kwargs.get("custom_llm_provider")
         if (
             not isinstance(provider, str)
             or provider not in _HTTP_RESPONSES_PROVIDERS
             or kwargs.get("use_chat_completions_api")
         ):
-            return
+            return kwargs
         client = kwargs.get("client")
         params = {"ssl_verify": kwargs.get("ssl_verify")}
         if use_async:
@@ -80,12 +82,19 @@ class ResponsesTransport:
                     shared_session=kwargs.get("shared_session"),
                 )
             if isinstance(client, AsyncHTTPHandler):
-                kwargs["client"] = _ObservedAsyncHTTPHandler(client, self.observe_http)
+                return {
+                    **kwargs,
+                    "client": _ObservedAsyncHTTPHandler(client, self.observe_http),
+                }
         else:
             if client is None:
                 client = get_httpx_client(params=params)
             if isinstance(client, HTTPHandler):
-                kwargs["client"] = _ObservedHTTPHandler(client, self.observe_http)
+                return {
+                    **kwargs,
+                    "client": _ObservedHTTPHandler(client, self.observe_http),
+                }
+        return kwargs
 
     def observe_http(self, response: httpx.Response) -> None:
         self.usage = None

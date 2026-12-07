@@ -2311,8 +2311,9 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 input_items, instructions, resp_tools, final_kwargs
             )
             transport = ResponsesTransport(collect_tokens=False)
-            transport.prepare_client(litellm_kwargs, use_async=False)
-            ret = litellm_responses(**litellm_kwargs)
+            ret = litellm_responses(
+                **transport.with_observed_client(litellm_kwargs, use_async=False)
+            )
 
             if isinstance(ret, ResponsesAPIResponse):
                 wire_usage = transport.bind(ret)
@@ -2496,8 +2497,9 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 auth_values=auth_values,
             )
             transport = ResponsesTransport(collect_tokens=False)
-            transport.prepare_client(litellm_kwargs, use_async=True)
-            ret = await litellm_aresponses(**litellm_kwargs)
+            ret = await litellm_aresponses(
+                **transport.with_observed_client(litellm_kwargs, use_async=True)
+            )
 
             if isinstance(ret, ResponsesAPIResponse):
                 wire_usage = transport.bind(ret)

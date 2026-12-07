@@ -341,7 +341,7 @@ class Telemetry(BaseModel):
 
     def on_request(self, telemetry_ctx: dict | None) -> None:
         self._req_start = time.time()
-        self._req_ctx = _redact_request_credentials(telemetry_ctx or {})
+        self._req_ctx = _sanitize_request_context(telemetry_ctx or {})
         # Span lifecycle and content annotation are controlled by whether an OTel
         # exporter is configured (see openhands.sdk.observability), independently
         # of completion_logging_enabled.
@@ -725,19 +725,15 @@ class Telemetry(BaseModel):
             warnings.warn(f"Telemetry logging failed: {e}")
 
 
-def _redact_request_credentials(ctx: dict[str, Any]) -> dict[str, Any]:
-    """Return ``ctx`` with its logged request credentials copied and redacted.
-
-    The logged ``kwargs`` share their header dicts with the live call, and some
-    LiteLLM providers write ``Authorization`` into them in place. Copying here,
-    before the call, keeps such mutations and caller-supplied credential
-    options and headers out of completion logs.
-    """
+def _sanitize_request_context(ctx: dict[str, Any]) -> dict[str, Any]:
+    """Snapshot request kwargs before LiteLLM mutates their auth headers."""
     kwargs = ctx.get("kwargs")
     if not isinstance(kwargs, dict):
         return ctx
     logged_kwargs = {}
     for key, value in kwargs.items():
+        if key in {"client", "shared_session"}:
+            continue
         if isinstance(value, (str, SecretStr)) and is_secret_key(key):
             logged_kwargs[key] = sanitize_dict({key: value})[key]
         else:
