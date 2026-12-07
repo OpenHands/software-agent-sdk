@@ -29,6 +29,7 @@ from openhands.sdk.llm.utils.provider_usage import (
     ObservedCostHeader,
     ResponsesUsageObservation,
     is_ambiguous_responses_cost,
+    is_unverified_responses_unit_cost,
     json_safe_usage,
     reported_cost,
     reported_usage_cost,
@@ -191,6 +192,28 @@ def _ambiguous_responses_cost(
         return wire_usage.ambiguous
     return isinstance(response, ResponsesAPIResponse) and is_ambiguous_responses_cost(
         response.usage
+    )
+
+
+def _header_cost(
+    wire_cost_header: ObservedCostHeader | None,
+    response: ModelResponse | ResponsesAPIResponse,
+    wire_usage: ResponsesUsageObservation | None,
+) -> float | None:
+    header = wire_cost_header
+    if header is None and wire_usage is None:
+        header = response_cost_header(response)
+    return header.cost if header is not None else None
+
+
+def _unverified_responses_unit_cost(
+    response: ModelResponse | ResponsesAPIResponse,
+    wire_usage: ResponsesUsageObservation | None,
+) -> bool:
+    return (
+        wire_usage is None
+        and isinstance(response, ResponsesAPIResponse)
+        and is_unverified_responses_unit_cost(response.usage)
     )
 
 
@@ -388,7 +411,16 @@ class Telemetry(BaseModel):
                 wire_usage=wire_usage,
             )
             cost_source = None
-        ambiguous_cost = cost is None and _ambiguous_responses_cost(resp, wire_usage)
+        ambiguous_cost = _ambiguous_responses_cost(resp, wire_usage) and (
+            cost is None
+            or (
+                cost_source in (None, "provider_usage")
+                and cost == 1.0
+                and _unverified_responses_unit_cost(resp, wire_usage)
+                and self._token_rates() is None
+                and _header_cost(wire_cost_header, resp, wire_usage) is None
+            )
+        )
         cost_estimate = None
         if ambiguous_cost and isinstance(resp, ResponsesAPIResponse):
             cost_estimate = self._estimate_cost(
@@ -622,13 +654,16 @@ class Telemetry(BaseModel):
                 "Failed to get cost from LiteLLM headers: invalid response cost value"
             )
 
-        if _ambiguous_responses_cost(resp, wire_usage):
+        rates = self._token_rates()
+        if _unverified_responses_unit_cost(resp, wire_usage):
+            if rates is None:
+                return 1.0, "provider_usage"
+        elif _ambiguous_responses_cost(resp, wire_usage):
             return None, None
 
         # Final usage can contain a charge for an alias absent from the static
         # price map. Select one total, never add header and usage copies. Explicit
         # token rates remain an intentional pricing override when no header exists.
-        rates = self._token_rates()
         if rates is None:
             if wire_usage is not None:
                 cost = wire_usage.cost
@@ -716,7 +751,9 @@ class Telemetry(BaseModel):
                 resp  # ModelResponse | ResponsesAPIResponse;
                 # serialized via _safe_json
             )
-            data["cost"] = None if ambiguous_cost else float(cost or 0.0)
+            data["cost"] = (
+                None if ambiguous_cost and cost is None else float(cost or 0.0)
+            )
             if ambiguous_cost:
                 data["cost_status"] = AMBIGUOUS_RESPONSES_USAGE
             if cost_estimate is not None:

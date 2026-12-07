@@ -187,7 +187,9 @@ def test_responses_api_reported_cost():
     assert len(metrics.costs) == 1
 
 
-def test_ambiguous_responses_cost_is_excluded_from_the_valuation_copy(monkeypatch):
+def test_unverified_responses_unit_cost_is_kept_and_valued_without_it(
+    monkeypatch,
+):
     monkeypatch.setattr(
         "openhands.sdk.llm.utils.provider_usage.responses_usage_preserves_cost_type",
         lambda: False,
@@ -218,7 +220,7 @@ def test_ambiguous_responses_cost_is_excluded_from_the_valuation_copy(monkeypatc
         "openhands.sdk.llm.utils.telemetry.litellm_completion_cost", price
     )
     telemetry = Telemetry(model_name="cost-auto", metrics=Metrics())
-    assert not telemetry.on_response(response).costs
+    assert [entry.cost for entry in telemetry.on_response(response).costs] == [1.0]
     assert response.usage is not None and response.usage.cost == 1.0
     assert response._hidden_params == hidden
     assert hidden == {"headers": headers, "response_cost": 1.0}
