@@ -33,7 +33,6 @@ from pydantic import (
 from pydantic_core import CoreSchema, core_schema
 
 from openhands.sdk.utils.cipher import FERNET_TOKEN_PREFIX, Cipher
-from openhands.sdk.utils.deprecation import deprecated
 
 
 REDACTED_SECRET_VALUE = "**********"
@@ -380,51 +379,6 @@ class SecretField:
 
 def _raw(entry: str | SecretStr) -> str:
     return entry.get_secret_value() if isinstance(entry, SecretStr) else entry
-
-
-@deprecated(
-    deprecated_in="1.62.0",
-    removed_in="1.67.0",
-    details="Annotate the field with SecretField instead.",
-)
-def serialize_secret(v: SecretStr | None, info):
-    """Serialize one secret under ``info.context`` (redact/encrypt/plaintext)."""
-    return SecretField().write(v, info.context)
-
-
-@deprecated(
-    deprecated_in="1.62.0",
-    removed_in="1.67.0",
-    details="Annotate the field with SecretField instead.",
-)
-def validate_secret(v: str | SecretStr | None, info) -> SecretStr | None:
-    """Read one secret: blank/redacted → ``None``, Fernet token → decrypted."""
-    if v is not None and not isinstance(v, (str, SecretStr)):
-        if not v:
-            return None
-        raise TypeError(f"A secret must be a string, not {type(v).__name__}")
-    return SecretField().read(v, info.context)
-
-
-@deprecated(
-    deprecated_in="1.62.0",
-    removed_in="1.67.0",
-    details=(
-        "Annotate the field with "
-        "SecretField(undecryptable='keep', keep_unusable=True) instead."
-    ),
-)
-def validate_secret_dict(
-    value: Any,
-    info: ValidationInfo,
-    *,
-    description: str = "secret",  # noqa: ARG001
-) -> Any:
-    """Decrypt every Fernet-encrypted entry in a ``dict[str, str]`` field."""
-    if _context_cipher(info.context) is None:
-        return value
-    field = SecretField(undecryptable="keep", keep_unusable=True)
-    return field._plaintext_map(value, info.context)
 
 
 @overload
