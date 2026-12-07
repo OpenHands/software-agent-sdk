@@ -177,9 +177,8 @@ async def test_expired_lease_takeover_fences_stale_writer_with_disk_events(tmp_p
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("with_completed_sibling", [False, True])
-@pytest.mark.parametrize("compatible_reader", [False, True], ids=["legacy", "typed"])
 async def test_crash_recovery_error_is_on_active_branch_for_next_turn(
-    tmp_path, monkeypatch, with_completed_sibling: bool, compatible_reader: bool
+    tmp_path, monkeypatch, with_completed_sibling: bool
 ):
     conversations_dir = tmp_path / "conversations"
     workspace_dir = tmp_path / "workspace"
@@ -229,12 +228,9 @@ async def test_crash_recovery_error_is_on_active_branch_for_next_turn(
         base_state["leaf_event_id"] = stale_leaf
         base_state_path.write_text(json.dumps(base_state))
         _expire_lease(conversation_dir)
-
-        outcome_gate = "OPENHANDS_NATIVE_TOOL_OUTCOME_COMPATIBLE_IDS"
-        if compatible_reader:
-            monkeypatch.setenv(outcome_gate, str(conversation_info.id))
-        else:
-            monkeypatch.delenv(outcome_gate, raising=False)
+        monkeypatch.setenv(
+            "OPENHANDS_NATIVE_TOOL_OUTCOME_COMPATIBLE_IDS", str(conversation_info.id)
+        )
 
         async with ConversationService(
             conversations_dir=conversations_dir
@@ -248,19 +244,11 @@ async def test_crash_recovery_error_is_on_active_branch_for_next_turn(
                 event for event in disk_events if isinstance(event, AgentErrorEvent)
             )
             assert recovery_error.tool_call_id == running_action.tool_call_id
-            assert recovery_error.action_id == (
-                running_action.id if compatible_reader else None
-            )
+            assert recovery_error.action_id == running_action.id
             assert recovery_error.recovery_reason == "server_restart"
             assert recovery_error.classification is not None
             assert recovery_error.classification.kind == FailureKind.INTERNAL
             assert recovery_error.classification.retryable is False
-            assert not recovered_state.get_unmatched_actions(
-                recovered_state.active_branch()
-            )
-            assert recovery_error.id in {
-                event.id for event in recovered_state.view.events
-            }
 
             # Resume exactly as a follow-up automation does.
             await recovered.send_message(
@@ -279,18 +267,12 @@ async def test_crash_recovery_error_is_on_active_branch_for_next_turn(
 
             dispositions = get_observation_dispositions(disk_events)
 
-            recovery_disposition = next(
-                disposition
-                for disposition in dispositions
-                if disposition.canonical_event_id == recovery_error.id
-            )
-            exact_owner = compatible_reader or sibling_result is None
-            assert recovery_disposition.out_of_view_event_ids == (
-                (late_result.id,) if exact_owner else ()
-            )
+            recovery_disposition = dispositions[-1]
+            assert recovery_disposition.canonical_event_id == recovery_error.id
+            assert recovery_disposition.out_of_view_event_ids == (late_result.id,)
             view_ids = {event.id for event in View.from_events(disk_events).events}
-            assert (recovery_error.id in view_ids) is exact_owner
-            assert (late_result.id in view_ids) is not exact_owner
+            assert recovery_error.id in view_ids
+            assert late_result.id not in view_ids
             if sibling_result is not None:
                 assert sibling_result.id in view_ids
                 assert sibling_result.id in {
@@ -536,6 +518,13 @@ async def test_killed_tool_batch_resumes_before_fresh_user_input(
         (action.id, action.tool_call_id) for action in actions
     ]
     assert all(error.recovery_reason == "server_restart" for error in errors)
+    disk_errors = [
+        event
+        for event in _load_disk_events(conversation_dir)
+        if isinstance(event, AgentErrorEvent)
+    ]
+    assert [error.id for error in disk_errors] == [error.id for error in errors]
+    assert all(error.action_id is None for error in disk_errors)
 
 
 if __name__ == "__main__":

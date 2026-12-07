@@ -30,6 +30,7 @@ from fastapi import (
 from pydantic import BaseModel
 from starlette.websockets import WebSocketState
 
+from openhands.agent_server.auth import authenticate
 from openhands.agent_server.bash_service import BashEventService
 from openhands.agent_server.config import Config
 from openhands.agent_server.conversation_service import ConversationService
@@ -140,14 +141,14 @@ async def _accept_authenticated_websocket(
     """
     resolved_key = _resolve_websocket_session_api_key(websocket, session_api_key)
 
-    # No auth configured — accept unconditionally.
-    if not config.session_api_keys:
+    # Nothing presented: only a server that requires no credential passes.
+    if authenticate(config) is not None:
         await websocket.accept()
         return True
 
     # Legacy path: key supplied via query param or header.
     if resolved_key is not None:
-        if resolved_key and resolved_key in config.session_api_keys:
+        if authenticate(config, resolved_key) is not None:
             logger.warning(
                 "session_api_key passed via query param or header is deprecated. "
                 "Use first-message auth instead."
@@ -205,7 +206,10 @@ async def _accept_authenticated_websocket(
         )
         return False
     presented_key = data.get("session_api_key")
-    if not presented_key or presented_key not in config.session_api_keys:
+    if (
+        not isinstance(presented_key, str)
+        or authenticate(config, presented_key) is None
+    ):
         logger.warning("WebSocket first-message auth failed: invalid API key")
         await _safe_close_websocket(
             websocket, code=4001, reason="Authentication failed"

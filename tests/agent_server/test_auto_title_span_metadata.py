@@ -83,7 +83,11 @@ def _probe_auto_title_spans() -> dict[str, Any]:
     service.stored = stored
     service._conversation = conversation
     service._closing = False
-    service._title_jobs = {}
+    service._auto_title_task = None
+    service._title_executor = None
+    service.schedule_auto_title.side_effect = partial(
+        EventService.schedule_auto_title, service
+    )
     service._run_title.side_effect = partial(EventService._run_title, service)
 
     async def save_meta(new_stored: StoredConversation | None = None) -> None:

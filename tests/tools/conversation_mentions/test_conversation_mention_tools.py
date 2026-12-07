@@ -9,6 +9,7 @@ import pytest
 from openhands.sdk.event import ActionEvent, MessageEvent
 from openhands.sdk.llm import Message, MessageToolCall, TextContent
 from openhands.sdk.tool.builtins.finish import FinishAction
+from openhands.sdk.utils.internal_credential import is_internal_credential
 from openhands.tools.conversation_mentions import (
     FindConversationsAction,
     FindConversationsTool,
@@ -288,7 +289,7 @@ def test_tools_call_the_server_like_start_child_conversation(monkeypatch):
     executor(FindConversationsAction())
 
     assert str(seen[0].url).startswith("http://internal:9000/api/conversations/search")
-    assert seen[0].headers["X-Session-API-Key"] == "qa-key"
+    assert is_internal_credential(seen[0].headers["X-Session-API-Key"])
 
 
 def test_a_slow_server_reads_as_a_timeout():

@@ -1,92 +1,45 @@
-"""Test observation uniqueness during view rebuilds."""
-
-from unittest.mock import create_autospec
-
 from openhands.sdk.context.view.manipulation_indices import ManipulationIndices
 from openhands.sdk.context.view.properties.observation_uniqueness import (
     ObservationUniquenessProperty,
 )
-from openhands.sdk.event.base import LLMConvertibleEvent
-from openhands.sdk.event.llm_convertible import (
-    ActionEvent,
-    AgentErrorEvent,
-    ObservationEvent,
+from openhands.sdk.event import AgentErrorEvent
+from tests.sdk.context.view.conftest import (
+    create_action_event,
+    create_observation_event,
 )
-from tests.sdk.context.view.conftest import create_action_event
 
 
 def test_enforce_drops_late_observation_after_agent_error() -> None:
-    """Crash-recovery scenario: AgentErrorEvent and a late ObservationEvent
-    share the same tool_call_id. The later observation-like event must be
-    dropped; the first one (the AgentErrorEvent the agent already saw) is
-    kept.
-    """
     property = ObservationUniquenessProperty()
-
     action = create_action_event("response_1", "call_1", "terminal")
-
-    agent_error = AgentErrorEvent(
+    error = AgentErrorEvent(
         error="A restart occurred while this tool was in progress.",
-        tool_name="terminal",
-        tool_call_id="call_1",
+        tool_name=action.tool_name,
+        tool_call_id=action.tool_call_id,
     )
-
-    late_observation = create_autospec(ObservationEvent, instance=True)
-    late_observation.action_id = action.id
-    late_observation.tool_call_id = "call_1"
-    late_observation.id = "obs_late"
-
-    events: list[LLMConvertibleEvent] = [action, agent_error, late_observation]
+    late_observation = create_observation_event(action)
+    events = [action, error, late_observation]
 
     assert property.enforce(events, events) == {late_observation.id}
 
 
 def test_enforce_no_duplicates_returns_empty() -> None:
     property = ObservationUniquenessProperty()
+    action = create_action_event("response_1", "call_1")
+    events = [action, create_observation_event(action)]
 
-    action = create_autospec(ActionEvent, instance=True)
-    action.tool_call_id = "call_1"
-    action.id = "action_1"
-
-    observation = create_autospec(ObservationEvent, instance=True)
-    observation.action_id = action.id
-    observation.tool_call_id = "call_1"
-    observation.id = "obs_1"
-
-    events: list[LLMConvertibleEvent] = [action, observation]
     assert property.enforce(events, events) == set()
-
-
-def test_manipulation_indices_returns_complete_for_well_formed_view() -> None:
-    property = ObservationUniquenessProperty()
-
-    action = create_autospec(ActionEvent, instance=True)
-    action.tool_call_id = "call_1"
-    action.id = "action_1"
-
-    observation = create_autospec(ObservationEvent, instance=True)
-    observation.action_id = action.id
-    observation.tool_call_id = "call_1"
-    observation.id = "obs_1"
-
-    events: list[LLMConvertibleEvent] = [action, observation]
     assert property.manipulation_indices(events) == ManipulationIndices.complete(events)
 
 
 def test_manipulation_indices_warns_but_does_not_crash_on_duplicates(caplog) -> None:
     property = ObservationUniquenessProperty()
-
-    observation_a = create_autospec(ObservationEvent, instance=True)
-    observation_a.action_id = "action_1"
-    observation_a.tool_call_id = "call_1"
-    observation_a.id = "obs_a"
-
-    observation_b = create_autospec(ObservationEvent, instance=True)
-    observation_b.action_id = "action_1"
-    observation_b.tool_call_id = "call_1"
-    observation_b.id = "obs_b"
-
-    events: list[LLMConvertibleEvent] = [observation_a, observation_b]
+    action = create_action_event("response_1", "call_1")
+    events = [
+        action,
+        create_observation_event(action),
+        create_observation_event(action),
+    ]
 
     with caplog.at_level("WARNING"):
         indices = property.manipulation_indices(events)

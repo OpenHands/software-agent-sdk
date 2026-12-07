@@ -450,7 +450,7 @@ class _ActionBatch:
         cancel_token: CancellationToken | None = None,
         span_owner: object | None = None,
         *,
-        on_cancel: Callable[[_ActionBatch], None] | None = None,
+        on_cancel: Callable[[_ActionBatch], None],
     ) -> _ActionBatch:
         """Async variant of :meth:`prepare`.
 
@@ -470,6 +470,7 @@ class _ActionBatch:
                 executable.append(ae)
 
         execution_ids: dict[str, str] = {}
+        interrupted: _ToolBatchCancelled | None = None
         try:
             executed_results = await executor.aexecute_batch(
                 executable,
@@ -479,24 +480,13 @@ class _ActionBatch:
                 span_owner=span_owner,
                 on_execution=execution_ids.__setitem__,
             )
+            results_by_id = dict(zip([ae.id for ae in executable], executed_results))
         except _ToolBatchCancelled as exc:
-            if on_cancel is not None:
-                cls._one_edit_per_message(executable, exc.results_by_id, tools)
-                on_cancel(
-                    cls(
-                        action_events=action_events,
-                        has_finish=has_finish,
-                        ends_turn=cls._ends_turn(executable, exc.results_by_id, tools),
-                        blocked_reasons=blocked_reasons,
-                        results_by_id=exc.results_by_id,
-                        execution_ids=execution_ids,
-                    )
-                )
-            raise
-        results_by_id = dict(zip([ae.id for ae in executable], executed_results))
+            interrupted = exc
+            results_by_id = exc.results_by_id
         cls._one_edit_per_message(executable, results_by_id, tools)
 
-        return cls(
+        batch = cls(
             action_events=action_events,
             has_finish=has_finish,
             ends_turn=cls._ends_turn(executable, results_by_id, tools),
@@ -504,6 +494,10 @@ class _ActionBatch:
             results_by_id=results_by_id,
             execution_ids=execution_ids,
         )
+        if interrupted is not None:
+            on_cancel(batch)
+            raise interrupted
+        return batch
 
     def emit(
         self,

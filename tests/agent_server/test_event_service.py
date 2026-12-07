@@ -42,6 +42,7 @@ from openhands.agent_server.models import (
     StoredConversation,
 )
 from openhands.agent_server.pub_sub import Subscriber
+from openhands.agent_server.title_executor import TitleExecutor
 from openhands.sdk import LLM, Agent, AgentBase, Conversation, Message
 from openhands.sdk.agent import ACPAgent
 from openhands.sdk.context import AgentContext
@@ -2661,8 +2662,6 @@ class TestEventServiceStartWithRunningStatus:
             assert len(error_event_calls) == 1
 
             error_event = error_event_calls[0][0][0]
-            assert error_event.action_id == unmatched_action.id
-            assert error_event.parent_id == unmatched_action.id
             assert error_event.tool_name == "terminal"
             assert error_event.tool_call_id == "call_1"
             assert "restart occurred" in error_event.error
@@ -2773,13 +2772,16 @@ class TestEventServiceStartWithRunningStatus:
             assert len(error_event_calls) == 0
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "has_completed_sibling",
-        [pytest.param(False, id="same_action"), pytest.param(True, id="sibling")],
-    )
-    async def test_start_recovers_only_actions_without_their_own_observation(
-        self, event_service, tmp_path, has_completed_sibling
+    async def test_start_skips_error_event_when_observation_already_exists(
+        self, event_service, tmp_path
     ):
+        """Don't synthesize AgentErrorEvent if the loaded state already carries an
+        ObservationBaseEvent for the unmatched action's tool_call_id.
+
+        Reproduces the gap get_unmatched_actions misses: an ObservationEvent that
+        matches by tool_call_id but not by action_id (e.g. action_id rewritten on
+        replay) — without this guard we'd emit a duplicate observation-like event.
+        """
         event_service.conversations_dir = tmp_path
         conv_dir = tmp_path / event_service.stored.id.hex
         conv_dir.mkdir(parents=True, exist_ok=True)
@@ -2792,7 +2794,7 @@ class TestEventServiceStartWithRunningStatus:
             mock_state = _status_tracking_mock()
             mock_agent = MagicMock()
 
-            action = ActionEvent(
+            unmatched_action = ActionEvent(
                 source="agent",
                 thought=[TextContent(text="run ls")],
                 action=TerminalAction(command="ls"),
@@ -2806,27 +2808,21 @@ class TestEventServiceStartWithRunningStatus:
                 ),
                 llm_response_id="response_1",
             )
-            events = EventLog(InMemoryFileStore())
-            events.append(action)
-            completed_action = action
-            if has_completed_sibling:
-                completed_action = action.model_copy(
-                    update={"id": "sibling", "parent_id": action.id}
-                )
-                events.append(completed_action)
-            observation = ObservationEvent(
-                parent_id=completed_action.id,
+            # Observation matches by tool_call_id but with a different action_id,
+            # so get_unmatched_actions still reports the action as unmatched.
+            stale_observation = ObservationEvent(
                 observation=TerminalObservation.from_text(
                     "done", command="ls", exit_code=0
                 ),
-                action_id=completed_action.id,
+                action_id="some_other_action_id",
                 tool_name="terminal",
                 tool_call_id="call_1",
             )
-            events.append(observation)
 
             mock_state.execution_status = ConversationExecutionStatus.RUNNING
-            mock_state.events = events
+            mock_state.events = EventLog(InMemoryFileStore())
+            mock_state.events.append(unmatched_action)
+            mock_state.events.append(stale_observation)
             mock_state.stats = MagicMock()
 
             mock_agent.get_all_llms.return_value = []
@@ -2839,17 +2835,12 @@ class TestEventServiceStartWithRunningStatus:
             await event_service.start()
 
             assert mock_state.execution_status == ConversationExecutionStatus.ERROR
-            errors = [
-                call[0][0]
+            error_event_calls = [
+                call
                 for call in mock_conv._on_event.call_args_list
                 if isinstance(call[0][0], AgentErrorEvent)
             ]
-            if has_completed_sibling:
-                (error,) = errors
-                assert error.action_id == action.id
-                assert error.parent_id == observation.id
-            else:
-                assert errors == []
+            assert len(error_event_calls) == 0
 
     @pytest.mark.skipif(not shutil.which("git"), reason="git executable not found")
     @pytest.mark.asyncio
@@ -2938,6 +2929,85 @@ class TestEventServiceStartWithRunningStatus:
         assert (workspace_dir / ".git").exists()
         assert marker.exists()
         assert marker.read_text() == "preexisting"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "has_completed_sibling",
+        [pytest.param(False, id="same_action"), pytest.param(True, id="sibling")],
+    )
+    async def test_start_recovers_only_actions_without_their_own_observation(
+        self, event_service, tmp_path, has_completed_sibling
+    ):
+        event_service.conversations_dir = tmp_path
+        conv_dir = tmp_path / event_service.stored.id.hex
+        conv_dir.mkdir(parents=True, exist_ok=True)
+        event_service.stored.workspace = LocalWorkspace(working_dir=str(tmp_path))
+
+        with patch(
+            "openhands.agent_server.event_service.LocalConversation"
+        ) as MockConversation:
+            mock_conv = MagicMock()
+            mock_state = _status_tracking_mock()
+            mock_agent = MagicMock()
+
+            action = ActionEvent(
+                source="agent",
+                thought=[TextContent(text="run ls")],
+                action=TerminalAction(command="ls"),
+                tool_name="terminal",
+                tool_call_id="call_1",
+                tool_call=MessageToolCall(
+                    id="call_1",
+                    name="terminal",
+                    arguments='{"command": "ls"}',
+                    origin="completion",
+                ),
+                llm_response_id="response_1",
+            )
+            events = EventLog(InMemoryFileStore())
+            events.append(action)
+            completed_action = action
+            if has_completed_sibling:
+                completed_action = action.model_copy(
+                    update={"id": "sibling", "parent_id": action.id}
+                )
+                events.append(completed_action)
+            observation = ObservationEvent(
+                parent_id=completed_action.id,
+                observation=TerminalObservation.from_text(
+                    "done", command="ls", exit_code=0
+                ),
+                action_id=completed_action.id,
+                tool_name="terminal",
+                tool_call_id="call_1",
+            )
+            events.append(observation)
+
+            mock_state.execution_status = ConversationExecutionStatus.RUNNING
+            mock_state.events = events
+            mock_state.stats = MagicMock()
+
+            mock_agent.get_all_llms.return_value = []
+            mock_conv._state = mock_state
+            mock_conv.state = mock_state
+            mock_conv.agent = mock_agent
+            mock_conv._on_event = MagicMock()
+            MockConversation.return_value = mock_conv
+
+            await event_service.start()
+
+            assert mock_state.execution_status == ConversationExecutionStatus.ERROR
+            errors = [
+                call[0][0]
+                for call in mock_conv._on_event.call_args_list
+                if isinstance(call[0][0], AgentErrorEvent)
+            ]
+            if has_completed_sibling:
+                (error,) = errors
+                assert error.action_id == action.id
+                assert error.parent_id == observation.id
+            else:
+                assert errors == []
 
 
 class TestEventServiceConcurrentSubscriptions:
@@ -3398,6 +3468,42 @@ class _SyncOnlyAgent(AgentBase):
 
     def step(self, conversation, on_event, on_token=None):
         pass
+
+
+@pytest.mark.asyncio
+async def test_close_drains_running_title_without_saving(event_service):
+    conversation = MagicMock()
+    event_service._conversation = conversation
+    event_service.save_meta = AsyncMock()
+    loop = asyncio.get_running_loop()
+    title_started = asyncio.Event()
+    release_title = threading.Event()
+
+    def generate_title():
+        loop.call_soon_threadsafe(title_started.set)
+        assert release_title.wait(5)
+        return "Generated Title"
+
+    with TitleExecutor(max_workers=1) as executor:
+        event_service._title_executor = executor
+        event_service.schedule_auto_title(
+            lambda: event_service._run_title(generate_title)
+        )
+        try:
+            await asyncio.wait_for(title_started.wait(), timeout=2)
+            close = asyncio.create_task(event_service.close())
+            try:
+                with pytest.raises(TimeoutError):
+                    await asyncio.wait_for(asyncio.shield(close), timeout=0.05)
+                conversation.close.assert_not_called()
+            finally:
+                release_title.set()
+                await close
+        finally:
+            release_title.set()
+
+    conversation.close.assert_called_once()
+    event_service.save_meta.assert_not_called()
 
 
 class TestEventServiceClose:

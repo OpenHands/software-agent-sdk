@@ -4,9 +4,11 @@ run-name: >-
     Run Integration Tests ${{ inputs.reason || github.event.label.name || 'manual' }}
 
 on:
-    # Use pull_request_target to access secrets even on fork PRs.
-    # Labeled PR runs are gated per job to supported test labels.
-    pull_request_target:
+    # Plain pull_request: GitHub blocks pull_request_target in public
+    # repositories by default since 2026-12-02. A labeled PR from a branch of
+    # this repository (release PRs included) gets the repository's secrets here.
+    # Fork PRs move to an automation (enyst/automations#17).
+    pull_request:
         types:
             - labeled
     workflow_dispatch:
@@ -60,10 +62,13 @@ env:
 jobs:
     setup-matrix:
         if: >-
-            github.event_name != 'pull_request_target' ||
-            github.event.label.name == 'integration-test' ||
-            github.event.label.name == 'behavior-test' ||
-            github.event.label.name == 'condenser-test'
+            github.event_name != 'pull_request' || (
+                github.event.pull_request.head.repo.full_name == github.repository && (
+                    github.event.label.name == 'integration-test' ||
+                    github.event.label.name == 'behavior-test' ||
+                    github.event.label.name == 'condenser-test'
+                )
+            )
         runs-on: ubuntu-latest
         outputs:
             matrix: ${{ steps.resolve-models.outputs.matrix }}
@@ -186,7 +191,8 @@ jobs:
     # Post initial comment for label triggers (no dependencies - runs immediately)
     post-label-comment:
         if: >
-            github.event_name == 'pull_request_target' && (
+            github.event_name == 'pull_request' &&
+            github.event.pull_request.head.repo.full_name == github.repository && (
                 github.event.label.name == 'integration-test' ||
                 github.event.label.name == 'behavior-test' ||
                 github.event.label.name == 'condenser-test' ||
@@ -269,7 +275,8 @@ jobs:
         if: |
             always() && (
                 (
-                    github.event_name == 'pull_request_target' && (
+                    github.event_name == 'pull_request' &&
+                    github.event.pull_request.head.repo.full_name == github.repository && (
                         github.event.label.name == 'integration-test' ||
                         github.event.label.name == 'behavior-test' ||
                         github.event.label.name == 'condenser-test'
@@ -294,7 +301,7 @@ jobs:
             - name: Checkout repository
               uses: actions/checkout@v7.0.1
               with:
-                  # For pull_request_target: checkout fork PR code (requires explicit repository)
+                  # Labeled runs: check out the PR head (same-repo PRs only, see `on:`)
                   # For other events: fallback to current repository and ref
                   repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
                   ref: ${{ github.event.pull_request.head.sha || github.ref }}
@@ -327,13 +334,13 @@ jobs:
                   TEST_TYPE_INPUT: ${{ github.event.inputs.test_type }}
               run: |
                   TEST_TYPE_ARGS=""
-                  if [ "${{ github.event_name }}" = "pull_request_target" ] && [ "${{ github.event.label.name }}" = "condenser-test" ]; then
+                  if [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ github.event.label.name }}" = "condenser-test" ]; then
                     TEST_TYPE_ARGS="--test-type condenser"
                     echo "condenser-test label detected; running condenser tests only."
-                  elif [ "${{ github.event_name }}" = "pull_request_target" ] && [ "${{ github.event.label.name }}" = "behavior-test" ]; then
+                  elif [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ github.event.label.name }}" = "behavior-test" ]; then
                     TEST_TYPE_ARGS="--test-type behavior"
                     echo "behavior-test label detected; running behavior tests only."
-                  elif [ "${{ github.event_name }}" = "pull_request_target" ] && [ "${{ github.event.label.name }}" = "integration-test" ]; then
+                  elif [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ github.event.label.name }}" = "integration-test" ]; then
                     TEST_TYPE_ARGS="--test-type integration"
                     echo "integration-test label detected; running integration tests only."
                   elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
@@ -438,7 +445,8 @@ jobs:
         if: |
             always() && (
                 (
-                    github.event_name == 'pull_request_target' && (
+                    github.event_name == 'pull_request' &&
+                    github.event.pull_request.head.repo.full_name == github.repository && (
                         github.event.label.name == 'integration-test' ||
                         github.event.label.name == 'behavior-test' ||
                         github.event.label.name == 'condenser-test'
@@ -455,7 +463,7 @@ jobs:
             - name: Checkout repository
               uses: actions/checkout@v7.0.1
               with:
-                  # When using pull_request_target, explicitly checkout the PR branch
+                  # Labeled runs: check out the PR head
                   # This ensures we use the scripts from the actual PR code
                   ref: ${{ github.event.pull_request.head.sha || github.ref }}
 
@@ -485,7 +493,7 @@ jobs:
             - name: Consolidate test results
               env:
                   MANUAL_REASON: ${{ github.event.inputs.reason }}
-                  COMMIT_SHA: ${{ github.sha }}
+                  COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
                   PYTHONPATH: ${{ github.workspace }}
                   GITHUB_SERVER_URL: ${{ github.server_url }}
                   GITHUB_REPOSITORY: ${{ github.repository }}
@@ -509,7 +517,7 @@ jobs:
                   path: consolidated_report.md
 
             - name: Create consolidated PR comment
-              if: github.event_name == 'pull_request_target'
+              if: github.event_name == 'pull_request'
               run: |
                   # Sanitize @OpenHands mentions to prevent self-mention loops
                   COMMENT_BODY=$(uv run python -c "from openhands.sdk.utils.github import sanitize_openhands_mentions; import sys; print(sanitize_openhands_mentions(sys.stdin.read()), end='')" < consolidated_report.md)
@@ -532,7 +540,8 @@ jobs:
 
     run-api-compliance-tests:
         if: >-
-            (github.event_name == 'pull_request_target' &&
+            (github.event_name == 'pull_request' &&
+             github.event.pull_request.head.repo.full_name == github.repository &&
              github.event.label.name == 'api-compliance-test') ||
             (github.event_name == 'workflow_dispatch' &&
              inputs.run_api_compliance)
@@ -587,7 +596,7 @@ jobs:
             - name: Post API compliance report
               if: >-
                   always() &&
-                  (github.event_name == 'pull_request_target' ||
+                  (github.event_name == 'pull_request' ||
                    (github.event_name == 'workflow_dispatch' &&
                     github.event.inputs.issue_number != ''))
               env:
@@ -598,7 +607,7 @@ jobs:
                   REPORT=$(find compliance-results -name compliance_report.md -type f -print -quit)
                   if [ -n "$REPORT" ]; then
                     COMMENT_BODY=$(uv run python -c "from openhands.sdk.utils.github import sanitize_openhands_mentions; import sys; print(sanitize_openhands_mentions(sys.stdin.read()), end='')" < "$REPORT")
-                    if [ "$EVENT_NAME" = "pull_request_target" ]; then
+                    if [ "$EVENT_NAME" = "pull_request" ]; then
                       printf '%s' "$COMMENT_BODY" | gh pr comment "$ISSUE_NUMBER" \
                         --repo "$GITHUB_REPOSITORY" --body-file -
                     else

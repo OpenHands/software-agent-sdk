@@ -229,12 +229,21 @@ def test_new_user_message_resets_validation_streak(make_conversation):
     assert len(nudges(conv)) == 1
 
 
-def test_validation_details_round_trip_and_old_events_load(make_conversation):
+@pytest.mark.parametrize("emit_fields", [False, True])
+def test_validation_details_round_trip_and_old_events_load(
+    make_conversation, monkeypatch, emit_fields
+):
+    conversation_id = uuid.uuid4()
+    if emit_fields:
+        monkeypatch.setenv(
+            "OPENHANDS_NATIVE_TOOL_OUTCOME_COMPATIBLE_IDS", str(conversation_id)
+        )
     conv = make_conversation(
         [
             plan_message(0, [{"title": "sensitive argument", "status": "blocked"}]),
             finished(),
-        ]
+        ],
+        conversation_id=conversation_id,
     )
     conv.run()
     error = errors(conv)[0]
@@ -243,10 +252,12 @@ def test_validation_details_round_trip_and_old_events_load(make_conversation):
         {"type": "literal_error", "loc": ["task_list", 0, "status"]}
     ]
     assert "sensitive argument" not in json.dumps(data["validation_errors"])
-    restored = AgentErrorEvent.model_validate_json(error.model_dump_json())
     assert error.action_id is not None
-    assert restored.action_id is None
-    assert restored.model_dump(mode="json") == data
+    assert (data.get("action_id") == error.action_id) is emit_fields
+    round_tripped = AgentErrorEvent.model_validate_json(error.model_dump_json())
+    assert round_tripped.model_dump(mode="json") == data
+    if emit_fields:
+        assert round_tripped == error
     data.pop("validation_errors")
     assert AgentErrorEvent.model_validate(data).validation_errors is None
 

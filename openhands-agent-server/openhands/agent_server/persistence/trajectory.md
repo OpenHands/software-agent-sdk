@@ -258,13 +258,11 @@ before publishing an artifact.
 
 If the witness is unavailable, compare the pinned journal without an admission
 file or supply any independently retained admission evidence. For an otherwise
-valid witness with a malformed provider census, run `witness-archive` or
-`witness` with
-`--allow-invalid-provider-census`. The resulting admission keeps the witness
+valid witness with a malformed provider census, `witness` and `witness-archive`
+keep the witness
 and records `unverified:invalid_provider_census` at comparison. This receipt
-permits ordinary delivery with limited verification. The default witness
-command still rejects a malformed census, and a census that names another
-conversation is rejected in either mode.
+permits ordinary delivery with limited verification. A census that names
+another conversation is rejected.
 
 For protected Cloud journal stores under
 `users/<owner>/trajectory-pilot/<conversation>/<capture>/journal`, comparison

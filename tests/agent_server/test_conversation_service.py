@@ -3831,7 +3831,11 @@ class TestAutoTitle:
         service = AsyncMock(spec=EventService)
         service.stored = stored
         service._closing = False
-        service._title_jobs = {}
+        service._auto_title_task = None
+        service._title_executor = None
+        service.schedule_auto_title.side_effect = partial(
+            EventService.schedule_auto_title, service
+        )
         service._run_title.side_effect = partial(EventService._run_title, service)
         _adopt_saved_meta(service)
 
@@ -3896,120 +3900,47 @@ class TestAutoTitle:
             ) as load,
             patch(self._GENERATE_TITLE_PATH, return_value="First Title") as generate,
         ):
-            first = asyncio.create_task(subscriber(self._user_message_event("First")))
             try:
+                await asyncio.wait_for(
+                    subscriber(self._user_message_event("First")), timeout=2
+                )
                 await asyncio.wait_for(profile_started.wait(), timeout=2)
                 await asyncio.wait_for(
                     subscriber(self._user_message_event("Second")), timeout=2
                 )
             finally:
                 release_profile.set()
-                await first
                 await self._drain_title_task(lambda: service.stored.title is not None)
             load.assert_awaited_once()
             generate.assert_called_once()
             assert generate.call_args.args[0] == "First"
 
     @pytest.mark.asyncio
-    async def test_close_drains_running_autotitle_without_saving(self):
+    async def test_autotitle_preserves_manual_title_set_during_generation(self):
         service = self._make_service()
+        subscriber = AutoTitleSubscriber(service=service)
         loop = asyncio.get_running_loop()
         title_started = asyncio.Event()
         release_title = threading.Event()
 
         def generate_title(*_args, **_kwargs):
             loop.call_soon_threadsafe(title_started.set)
-            if not release_title.wait(5):
-                raise TimeoutError("Test did not release title generation")
+            assert release_title.wait(5)
             return "Generated Title"
 
-        with (
-            TitleExecutor(max_workers=1) as executor,
-            patch(self._GENERATE_TITLE_PATH, side_effect=generate_title),
-        ):
-            subscriber = AutoTitleSubscriber(service=service, executor=executor)
+        with patch(self._GENERATE_TITLE_PATH, side_effect=generate_title):
             await subscriber(self._user_message_event())
-            await asyncio.wait_for(title_started.wait(), timeout=2)
-            await subscriber.close()
-            close = asyncio.create_task(EventService._drain_title_jobs(service))
             try:
-                await asyncio.sleep(0)
-                assert not close.done()
+                await asyncio.wait_for(title_started.wait(), timeout=2)
+                await service.save_meta(
+                    service.stored.model_copy(update={"title": "Manual Title"})
+                )
             finally:
                 release_title.set()
-                await close
-        service.save_meta.assert_not_called()
+                await self._drain_title_task(lambda: service._auto_title_task is None)
 
-    @pytest.mark.asyncio
-    async def test_close_cancels_title_worker_entering_at_cutoff(self):
-        service = self._make_service()
-        loop = asyncio.get_running_loop()
-        entering = asyncio.Event()
-        release_entry = threading.Event()
-        provider_called = threading.Event()
-
-        class PausedExecutor(TitleExecutor):
-            def submit(self, fn, /, *args, **kwargs):
-                def enter():
-                    loop.call_soon_threadsafe(entering.set)
-                    assert release_entry.wait(5)
-                    return fn(*args, **kwargs)
-
-                return super().submit(enter)
-
-        with PausedExecutor(max_workers=1) as executor:
-            task = asyncio.create_task(
-                service._run_title(executor, provider_called.set)
-            )
-            try:
-                await asyncio.wait_for(entering.wait(), timeout=2)
-                service._closing = True
-                close = asyncio.create_task(EventService._drain_title_jobs(service))
-                await asyncio.sleep(0)
-                release_entry.set()
-                await close
-            finally:
-                release_entry.set()
-                with pytest.raises(ServiceInactive):
-                    await task
-        assert not provider_called.is_set()
-
-    @pytest.mark.asyncio
-    async def test_autotitle_does_not_block_another_conversation_create(self, tmp_path):
-        loop = asyncio.get_running_loop()
-        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
-        title_started = asyncio.Event()
-        release_title = threading.Event()
-
-        def generate_title(*_args, **_kwargs):
-            loop.call_soon_threadsafe(title_started.set)
-            if not release_title.wait(5):
-                raise TimeoutError("Test did not release title generation")
-            return "Generated Title"
-
-        request = StartConversationRequest(
-            agent=Agent(llm=LLM(model="gpt-4o")),
-            workspace=LocalWorkspace(working_dir=tmp_path / "workspace"),
-        )
-        async with ConversationService(
-            conversations_dir=tmp_path / "conversations"
-        ) as service:
-            with patch(self._GENERATE_TITLE_PATH, side_effect=generate_title):
-                first, _ = await service.start_conversation(request)
-                events = await service.get_event_service(first.id)
-                assert events is not None
-                await events.send_message(
-                    Message(role="user", content=[TextContent(text="Start title")]),
-                    run=False,
-                )
-                try:
-                    await asyncio.wait_for(title_started.wait(), timeout=2)
-                    second, _ = await asyncio.wait_for(
-                        service.start_conversation(request), timeout=2
-                    )
-                    assert first.id != second.id
-                finally:
-                    release_title.set()
+        service.save_meta.assert_awaited_once()
+        assert service.stored.title == "Manual Title"
 
     @pytest.mark.asyncio
     async def test_hung_titles_allow_explicit_fallback_and_idle_eviction(
@@ -4282,11 +4213,13 @@ class TestAutoTitle:
         """A failed title generation is logged as a warning and not re-raised."""
         service = self._make_service()
 
-        with patch(self._GENERATE_TITLE_PATH, side_effect=Exception("LLM unavailable")):
+        with patch(
+            self._GENERATE_TITLE_PATH, side_effect=Exception("LLM unavailable")
+        ) as generate:
             subscriber = AutoTitleSubscriber(service=service)
-            # Should not raise
             await subscriber(self._user_message_event())
-            await asyncio.sleep(0)
+            await self._drain_title_task(lambda: service._auto_title_task is None)
+            generate.assert_called_once()
 
         # Title remains unset; save_meta was never called
         assert service.stored.title is None
@@ -4663,6 +4596,77 @@ class TestAutoTitle:
         assert seen_keys == ["plaintext-title-key"], (
             f"Expected title LLM to receive decrypted key, got: {seen_keys}"
         )
+
+    @pytest.mark.asyncio
+    async def test_autotitle_does_not_block_another_conversation_create(self, tmp_path):
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        title_started = asyncio.Event()
+        release_title = threading.Event()
+
+        def generate_title(*_args, **_kwargs):
+            loop.call_soon_threadsafe(title_started.set)
+            if not release_title.wait(5):
+                raise TimeoutError("Test did not release title generation")
+            return "Generated Title"
+
+        request = StartConversationRequest(
+            agent=Agent(llm=LLM(model="gpt-4o")),
+            workspace=LocalWorkspace(working_dir=tmp_path / "workspace"),
+        )
+        async with ConversationService(
+            conversations_dir=tmp_path / "conversations"
+        ) as service:
+            with patch(self._GENERATE_TITLE_PATH, side_effect=generate_title):
+                first, _ = await service.start_conversation(request)
+                events = await service.get_event_service(first.id)
+                assert events is not None
+                await events.send_message(
+                    Message(role="user", content=[TextContent(text="Start title")]),
+                    run=False,
+                )
+                try:
+                    await asyncio.wait_for(title_started.wait(), timeout=2)
+                    second, _ = await asyncio.wait_for(
+                        service.start_conversation(request), timeout=2
+                    )
+                    assert first.id != second.id
+                finally:
+                    release_title.set()
+
+    @pytest.mark.asyncio
+    async def test_close_cancels_title_worker_entering_at_cutoff(self):
+        service = self._make_service()
+        loop = asyncio.get_running_loop()
+        entering = asyncio.Event()
+        release_entry = threading.Event()
+        provider_called = threading.Event()
+
+        class PausedExecutor(TitleExecutor):
+            def submit(self, fn, /, *args, **kwargs):
+                def enter():
+                    loop.call_soon_threadsafe(entering.set)
+                    assert release_entry.wait(5)
+                    return fn(*args, **kwargs)
+
+                return super().submit(enter)
+
+        with PausedExecutor(max_workers=1) as executor:
+            service._title_executor = executor
+            service._title_jobs = {}
+            task = asyncio.create_task(service._run_title(provider_called.set))
+            try:
+                await asyncio.wait_for(entering.wait(), timeout=2)
+                service._closing = True
+                close = asyncio.create_task(EventService._drain_title_jobs(service))
+                await asyncio.sleep(0)
+                release_entry.set()
+                await close
+            finally:
+                release_entry.set()
+                with pytest.raises(ServiceInactive):
+                    await task
+        assert not provider_called.is_set()
 
 
 class TestACPActivityHeartbeatWiring:

@@ -19,6 +19,7 @@ from weakref import WeakValueDictionary
 import httpx
 from pydantic import BaseModel
 
+from openhands.agent_server.auth import primary_session_api_key
 from openhands.agent_server.config import ACPSkillSourcing, Config, WebhookSpec
 from openhands.agent_server.conversation_lease import (
     DEFAULT_LEASE_TTL_SECONDS,
@@ -2339,9 +2340,7 @@ class ConversationService:
             return None
 
         # Delegate to EventService to avoid accessing private conversation internals
-        title = await event_service.generate_title(
-            llm=llm, max_length=max_length, executor=self._title_executor
-        )
+        title = await event_service.generate_title(llm=llm, max_length=max_length)
         return title
 
     async def ask_agent(self, conversation_id: UUID, question: str) -> str | None:
@@ -2953,9 +2952,7 @@ class ConversationService:
         return ConversationService(
             conversations_dir=config.conversations_path,
             webhook_specs=config.webhooks,
-            session_api_key=(
-                config.session_api_keys[0] if config.session_api_keys else None
-            ),
+            session_api_key=primary_session_api_key(config),
             cipher=config.cipher,
             mcp_tool_provider=create_settings_backed_mcp_tool_provider(
                 config, stores.settings
@@ -3021,6 +3018,7 @@ class ConversationService:
         if gateway_run:
             event_service._active_gateway_runs += 1
         event_service._run_executor = self._run_executor
+        event_service._title_executor = self._title_executor
         event_service._run_semaphore = self._run_semaphore
         event_service.trajectory_webhook = self._trajectory_webhook_configuration()
 
@@ -3038,7 +3036,6 @@ class ConversationService:
                 await event_service.subscribe_to_events(
                     AutoTitleSubscriber(
                         service=event_service,
-                        executor=self._title_executor,
                         llm_profile_store=(
                             self.stores.llm_profiles if self.stores else None
                         ),
@@ -3245,22 +3242,14 @@ class AutoTitleSubscriber(Subscriber):
     # Where ``title_llm_profile`` is looked up; ``None`` leaves titling to the
     # agent's own LLM.
     llm_profile_store: LLMProfileStore | None = None
-    executor: TitleExecutor | None = None
-    _task: asyncio.Task[None] | None = field(default=None, init=False)
-    _closed: bool = field(default=False, init=False)
 
     async def __call__(self, event: Event) -> None:
+        # Only act on incoming user messages
         if not isinstance(event, MessageEvent) or event.source != "user":
             return
-        if (
-            self.service._closing
-            or self._closed
-            or self.service.stored.title is not None
-        ):
-            return
-        if self._task is not None and not self._task.done():
-            return
-
+        # Extract the message text now, before spawning the background task,
+        # to avoid a race where the event hasn't been persisted to the events
+        # list yet when title generation tries to read it.
         message_text = extract_message_text(event)
         if not message_text:
             return
@@ -3268,15 +3257,11 @@ class AutoTitleSubscriber(Subscriber):
         conversation = self.service._conversation
 
         def _on_title_error(exc: Exception) -> None:
-            if (
-                not self.service._closing
-                and not self._closed
-                and self.service.stored.title is None
-            ):
+            if not self.service._closing and self.service.stored.title is None:
                 self.service._publish_error_event_sync(exc)
 
         def _generate(title_llm: LLM | None) -> str | None:
-            if self._closed or self.service.stored.title is not None:
+            if self.service.stored.title is not None:
                 return None
             return _generate_title_traced(
                 conversation,
@@ -3288,44 +3273,17 @@ class AutoTitleSubscriber(Subscriber):
                 event.id,
             )
 
-        async def _generate_and_save() -> None:
-            try:
-                title_llm = await run_store(self._load_title_llm)
-                if title_llm is None and conversation is not None:
-                    title_llm = conversation.agent.llm
-                title = await self.service._run_title(
-                    self.executor,
-                    partial(_generate, title_llm),
-                    allow_queue=True,
-                )
-                if title is None:
-                    title = generate_fallback_title(message_text)
-                if (
-                    title
-                    and not self.service._closing
-                    and not self._closed
-                    and self.service.stored.title is None
-                ):
-                    await self.service.save_meta(
-                        self.service.stored.model_copy(
-                            update={"title": title, "updated_at": utc_now()}
-                        )
-                    )
-            except Exception:
-                logger.warning(
-                    f"Auto-title generation failed for "
-                    f"conversation {self.service.stored.id}",
-                    exc_info=True,
-                )
+        async def _generate_with_profile() -> str | None:
+            title_llm = await run_store(self._load_title_llm)
+            if title_llm is None and conversation is not None:
+                title_llm = conversation.agent.llm
+            title = await self.service._run_title(
+                partial(_generate, title_llm),
+                allow_queue=True,
+            )
+            return title if title is not None else generate_fallback_title(message_text)
 
-        self._task = asyncio.create_task(_generate_and_save())
-
-    async def close(self) -> None:
-        self._closed = True
-        if self._task is not None and not self._task.done():
-            self._task.cancel()
-            with suppress(asyncio.CancelledError):
-                await self._task
+        self.service.schedule_auto_title(_generate_with_profile)
 
     def _load_title_llm(self) -> LLM | None:
         """Load the LLM for title generation from profile store.

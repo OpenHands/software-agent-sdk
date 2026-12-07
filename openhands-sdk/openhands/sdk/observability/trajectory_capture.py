@@ -1,13 +1,19 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import math
 import os
 import re
 import tempfile
-from collections.abc import Awaitable, Callable, Coroutine, Iterator
-from contextlib import AbstractContextManager, ExitStack, contextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator
+from contextlib import (
+    AbstractContextManager,
+    ExitStack,
+    asynccontextmanager,
+    contextmanager,
+)
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import cache, wraps
@@ -765,17 +771,32 @@ class ShadowCapture:
         record_id: str | None = None,
         payloads: tuple[Any, ...] = (),
     ) -> None:
-        sink = self._sink
-        run_id, scoped = self._scope()
-        with sink._lock_for_write() as acquired:
-            if not acquired or sink._fenced or sink._closed:
-                return
-            through = self._append(kind, data, record_id, payloads, run_id)
+        through, scoped = self._submit_record(kind, data, record_id, payloads)
         if through is not None and (
             not scoped
             or kind in ("run_start", "run_end", "tool_result", "tool_late_result")
         ):
-            sink.flush(through)
+            self._sink.flush(through)
+
+    def append_nowait(
+        self, kind: str, data: dict[str, Any], *, record_id: str | None = None
+    ) -> int | None:
+        """Append without waiting for durability; return the watermark to flush."""
+        return self._submit_record(kind, data, record_id, ())[0]
+
+    def _submit_record(
+        self,
+        kind: str,
+        data: dict[str, Any],
+        record_id: str | None,
+        payloads: tuple[Any, ...],
+    ) -> tuple[int | None, bool]:
+        sink = self._sink
+        run_id, scoped = self._scope()
+        with sink._lock_for_write() as acquired:
+            if not acquired or sink._fenced or sink._closed:
+                return None, scoped
+            return self._append(kind, data, record_id, payloads, run_id), scoped
 
     def _append(
         self,
@@ -972,6 +993,10 @@ def _restore_spools(checkpoint: Path, paths: dict[str, Path]) -> bytes:
         for path, backup in replacements.items():
             restore_checkpoint(path, backup)
         return encoded_manifest
+
+
+# LiteLLM serves these through its OpenAI client, so the raw body is observable.
+OPENAI_WIRE_PROVIDERS = frozenset({"openai", "litellm_proxy"})
 
 
 @dataclass(frozen=True)
@@ -1252,11 +1277,7 @@ def _child_capture_scope(child: ShadowCapture | None) -> Iterator[None]:
 
 
 @contextmanager
-def capture_run(
-    capture: ShadowCapture | None,
-    branch_head: Callable[[], str | None],
-    outcome: Callable[[], str],
-) -> Iterator[None]:
+def _run_scope(capture: ShadowCapture | None) -> Iterator[Run | None]:
     run = None
     if capture is not None:
         admitted = _ADMISSION.get()
@@ -1271,22 +1292,44 @@ def capture_run(
     request_token = _REQUEST.set(None)
     attempt_token = _ATTEMPT.set(None)
     try:
+        yield run
+    finally:
+        _ATTEMPT.reset(attempt_token)
+        _REQUEST.reset(request_token)
+        _TOOL_ACTION.reset(action_token)
+        _OPERATION.reset(operation_token)
+        _RUN.reset(run_token)
+
+
+def _run_start(capture: ShadowCapture, start_head: str | None) -> dict[str, Any]:
+    build = os.environ.get("OPENHANDS_BUILD_GIT_SHA", "")
+    return {
+        "branch_head": start_head,
+        "origin": capture.origin,
+        "sdk_version": _sdk_version(),
+        "sdk_build_git_sha": build if re.fullmatch(r"[a-f0-9]{40}", build) else None,
+    }
+
+
+def _failed_status(error: BaseException) -> str:
+    return "cancelled" if isinstance(error, asyncio.CancelledError) else "error"
+
+
+@contextmanager
+def capture_run(
+    capture: ShadowCapture | None,
+    branch_head: Callable[[], str | None],
+    outcome: Callable[[], str],
+) -> Iterator[None]:
+    with _run_scope(capture) as run:
         if capture is None:
             yield
             return
-        build = os.environ.get("OPENHANDS_BUILD_GIT_SHA", "")
         assert run is not None
         start_head = branch_head()
         capture.append(
             "run_start",
-            {
-                "branch_head": start_head,
-                "origin": capture.origin,
-                "sdk_version": _sdk_version(),
-                "sdk_build_git_sha": build
-                if re.fullmatch(r"[a-f0-9]{40}", build)
-                else None,
-            },
+            _run_start(capture, start_head),
             record_id=f"run_start:{run.run_id}",
         )
 
@@ -1305,19 +1348,75 @@ def capture_run(
                 run.on_start(start_head)
             yield
         except BaseException as error:
-            status = (
-                "cancelled" if isinstance(error, asyncio.CancelledError) else "error"
-            )
-            finish(status)
+            finish(_failed_status(error))
             raise
         else:
             finish(outcome())
-    finally:
-        _ATTEMPT.reset(attempt_token)
-        _REQUEST.reset(request_token)
-        _TOOL_ACTION.reset(action_token)
-        _OPERATION.reset(operation_token)
-        _RUN.reset(run_token)
+
+
+async def _flush_off_loop(capture: ShadowCapture, through: int | None) -> None:
+    if through is None:
+        return
+    task = asyncio.current_task()
+    flushed = asyncio.ensure_future(asyncio.to_thread(capture.flush, through))
+    cancelled = False
+    while not flushed.done():
+        try:
+            await asyncio.shield(flushed)
+        except asyncio.CancelledError:
+            if task is None:
+                raise
+            task.uncancel()
+            cancelled = True
+    flushed.result()
+    if cancelled and task is not None:
+        # Re-deliver where a blocking flush would have surfaced it.
+        task.cancel()
+
+
+@asynccontextmanager
+async def acapture_run(
+    capture: ShadowCapture | None,
+    branch_head: Callable[[], str | None],
+    outcome: Callable[[], str],
+) -> AsyncIterator[None]:
+    with _run_scope(capture) as run:
+        if capture is None:
+            yield
+            return
+        assert run is not None
+        start_head = branch_head()
+        await _flush_off_loop(
+            capture,
+            capture.append_nowait(
+                "run_start",
+                _run_start(capture, start_head),
+                record_id=f"run_start:{run.run_id}",
+            ),
+        )
+
+        async def finish(status: str) -> None:
+            head = branch_head()
+            await _flush_off_loop(
+                capture,
+                capture.append_nowait(
+                    "run_end",
+                    {"status": status, "branch_head": head},
+                    record_id=f"run_end:{run.run_id}",
+                ),
+            )
+            if head is not None:
+                capture.last_run = (run.run_id, head)
+
+        try:
+            if run.on_start is not None:
+                run.on_start(start_head)
+            yield
+        except BaseException as error:
+            await finish(_failed_status(error))
+            raise
+        else:
+            await finish(outcome())
 
 
 @dataclass
@@ -1362,6 +1461,7 @@ class Attempt:
     stream_index: int = 0
     stream_bytes: int = 0
     stream_truncated: bool = False
+    echo_refs: dict[str, tuple[str, str]] = field(default_factory=dict)
     closed: bool = False
     lock: Lock = field(default_factory=Lock)
 
@@ -1526,7 +1626,7 @@ def transport_request(
     attempt.transport_model = model if isinstance(model, str) else None
     attempt.openai_adapter = kwargs.get(
         "custom_llm_provider"
-    ) == "openai" and not kwargs.get("use_chat_completions_api")
+    ) in OPENAI_WIRE_PROVIDERS and not kwargs.get("use_chat_completions_api")
     attempt.streaming = kwargs.get("stream") is True
     attempt.request.attempts += 1
     operation = attempt.request.operation
@@ -1632,11 +1732,40 @@ def _response_snapshot(response: BaseModel | dict[str, Any]) -> dict[str, Any]:
     return body
 
 
+_ECHO_FIELDS = ("instructions", "tools")
+
+
+def _omit_repeated_echo(
+    attempt: Attempt, body: dict[str, Any], locator: str
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, tuple[str, str]]]:
+    nested = isinstance(body.get("response"), dict)
+    response = body["response"] if nested else body
+    if response.get("object") != "response":
+        return body, {}, {}
+    kept, omitted, first = dict(response), {}, {}
+    for name in _ECHO_FIELDS:
+        if not (value := response.get(name)):
+            continue
+        digest = hashlib.sha256(encode(value)).hexdigest()
+        ref = attempt.echo_refs.get(name)
+        if ref is None:
+            first[name] = (digest, locator)
+        elif ref[0] == digest:
+            del kept[name]
+            omitted[name] = {"sha256": digest, "stored_in": ref[1]}
+    if not omitted:
+        return body, {}, first
+    return ({**body, "response": kept} if nested else kept), omitted, first
+
+
 def transport_response(response: BaseModel | dict[str, Any]) -> None:
     attempt = _ATTEMPT.get()
     if attempt is not None and attempt.usage_scope is not None:
         with attempt.request.capture._guard("attempt_response"):
             body = _response_snapshot(response)
+            body, omitted, first = _omit_repeated_echo(
+                attempt, body, "attempt_response"
+            )
             attempt.received = True
             observation = attempt.responses_usage
             raw_cost = (
@@ -1653,9 +1782,11 @@ def transport_response(response: BaseModel | dict[str, Any]) -> None:
                     if _readable_reasoning(body)
                     else "unavailable",
                     **({"raw_terminal_cost": raw_cost} if raw_cost is not None else {}),
+                    **({"echo_omitted": omitted} if omitted else {}),
                 },
                 payloads=(body,),
             )
+            attempt.echo_refs.update(first)
 
 
 def record_usage(
@@ -1680,6 +1811,7 @@ def record_usage(
     observed_header_cost: float | None = None,
     estimated_cost: float | None = None,
     cost_estimate_source: str | None = None,
+    malformed_header_cost: bool = False,
 ) -> None:
     attempt = active_usage_attempt()
     if attempt is None:
@@ -1706,6 +1838,7 @@ def record_usage(
                 else {}
             ),
             **({"usage_status": usage_status} if usage_status is not None else {}),
+            **({"malformed_header_cost": True} if malformed_header_cost else {}),
             **(
                 {
                     "observed_body_cost_usd": observed_body_cost,
@@ -1744,14 +1877,23 @@ def transport_fragment(fragment: object) -> None:
             return
         with attempt.request.capture._guard("stream_fragment"):
             if isinstance(fragment, BaseModel):
-                body = _response_snapshot(fragment)
+                body, omitted, first = _omit_repeated_echo(
+                    attempt,
+                    _response_snapshot(fragment),
+                    f"stream_fragment:{attempt.stream_index}",
+                )
                 attempt.stream_bytes += len(encode(body))
                 if attempt.stream_bytes <= _MAX_STREAM_BYTES:
                     attempt.request.capture.append(
                         "stream_fragment",
-                        {"attempt_id": attempt.id, "index": attempt.stream_index},
+                        {
+                            "attempt_id": attempt.id,
+                            "index": attempt.stream_index,
+                            **({"echo_omitted": omitted} if omitted else {}),
+                        },
                         payloads=(body,),
                     )
+                    attempt.echo_refs.update(first)
                     attempt.stream_index += 1
                     return
             attempt.stream_truncated = True

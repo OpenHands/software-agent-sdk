@@ -4,7 +4,7 @@ import sqlite3
 import threading
 import time
 import traceback
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field, replace
@@ -49,6 +49,7 @@ from openhands.agent_server.persistence.trajectory_webhook import (
 from openhands.agent_server.pub_sub import PubSub, Subscriber
 from openhands.agent_server.server_details_router import update_last_execution_time
 from openhands.agent_server.title_executor import TitleExecutor
+from openhands.agent_server.utils import utc_now
 from openhands.sdk import LLM, AgentBase, Event, Message, TextContent, get_logger
 from openhands.sdk.agent import ACPAgent
 from openhands.sdk.agent.acp_agent import ACTIVITY_SIGNAL_INTERVAL
@@ -153,6 +154,7 @@ INITIAL_STATE_PUSH_TIMEOUT_SECONDS = 0.5
 # join the agent once they are ready.
 MCP_STARTUP_BUDGET_SECONDS = 1.0
 QUEUED_INPUT_DISPATCH_TIMEOUT_SECONDS = 1.0
+_TITLE_CLOSE_GRACE_SECONDS = 1.0
 
 
 logger = get_logger(__name__)
@@ -421,6 +423,11 @@ class EventService:
     _lease_task: asyncio.Task | None = field(default=None, init=False)
     _external_lease_renewal: bool = field(default=False, init=False)
     _run_executor: ThreadPoolExecutor | None = field(default=None, init=False)
+    _title_executor: TitleExecutor | None = field(default=None, init=False)
+    _auto_title_task: asyncio.Task[None] | None = field(default=None, init=False)
+    _title_jobs: dict[asyncio.Future[Any], Future[Any]] = field(
+        default_factory=dict, init=False
+    )
     # Runs calls that may block on this conversation's state lock, which a run
     # holds across whole tool steps. On the shared default executor those
     # waiters starve lock-free work server-wide (other conversations' event
@@ -3758,6 +3765,11 @@ class EventService:
         )
         if capture is not None:
             await asyncio.to_thread(capture.checkpoint, self._write_guard)
+        if self._auto_title_task is not None:
+            self._auto_title_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._auto_title_task
+            self._auto_title_task = None
         if self.bash_event_service is not None:
             await self.bash_event_service.close()
         self._explicit_interrupt_generation += 1
@@ -3890,8 +3902,6 @@ class EventService:
         self,
         llm: "LLM | None" = None,
         max_length: int = 50,
-        *,
-        executor: TitleExecutor | None = None,
     ) -> str:
         """Generate a title for the conversation.
 
@@ -3913,7 +3923,6 @@ class EventService:
                 resolved_llm = llm
 
         title = await self._run_title(
-            executor,
             partial(conversation.generate_title, resolved_llm, max_length),
         )
         if title is not None:
@@ -3927,16 +3936,45 @@ class EventService:
 
         return await self.run_state_op(fallback)
 
+    def schedule_auto_title(
+        self, generate: Callable[[], Awaitable[str | None]]
+    ) -> None:
+        if (
+            self._closing
+            or self.stored.title is not None
+            or self._auto_title_task is not None
+        ):
+            return
+
+        async def generate_and_save() -> None:
+            try:
+                title = await generate()
+                if title and not self._closing and self.stored.title is None:
+                    await self.save_meta(
+                        self.stored.model_copy(
+                            update={"title": title, "updated_at": utc_now()}
+                        )
+                    )
+            except Exception:
+                logger.warning(
+                    "Auto-title generation failed for conversation %s",
+                    self.stored.id,
+                    exc_info=True,
+                )
+            finally:
+                self._auto_title_task = None
+
+        self._auto_title_task = asyncio.create_task(generate_and_save())
+
     async def _run_title[R](
         self,
-        executor: TitleExecutor | None,
         generate: Callable[[], R],
         *,
         allow_queue: bool = False,
     ) -> R | None:
         if self._closing:
             raise ServiceInactive()
-        if executor is None:
+        if self._title_executor is None:
             return await asyncio.get_running_loop().run_in_executor(None, generate)
 
         def run() -> R:
@@ -3944,10 +3982,9 @@ class EventService:
                 raise ServiceInactive()
             return generate()
 
-        worker = await executor.try_submit(run, allow_queue=allow_queue)
+        worker = await self._title_executor.try_submit(run, allow_queue=allow_queue)
         if worker is None:
             return None
-
         future = asyncio.wrap_future(worker)
         self._title_jobs[future] = worker
 
