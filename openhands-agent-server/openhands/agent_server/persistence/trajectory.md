@@ -189,6 +189,9 @@ charge header, this normalized amount is recorded as unknown with
 `cost_status: ambiguous_responses_usage`. Any independent estimate is recorded
 as `estimated_cost_usd` with `cost_estimate_source`. An observed numeric one
 from an uncoerced Responses mapping has `cost_origin: raw_responses_usage`.
+A one-dollar charge confirmed by the matching raw terminal SSE response has
+`cost_origin: raw_responses_stream_usage`. Its raw value and response ID are
+bound to the same protected attempt.
 Once the installed LiteLLM parser preserves numeric one and rejects booleans,
 a typed numeric one has `cost_origin: strict_responses_usage`. Older sealed
 records retain their original bytes, and downstream requalification treats
