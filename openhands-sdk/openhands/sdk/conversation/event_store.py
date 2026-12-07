@@ -2,6 +2,7 @@
 import bisect
 import itertools
 import operator
+import os
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
@@ -44,6 +45,7 @@ LENGTH_MARKER_PATTERN: Final[str] = ".eventlog-len-{length}.marker"
 # Holes listed by name in the lost-files warning; the rest are only counted.
 MAX_REPORTED_HOLES: Final[int] = 5
 TURN_PICKUP_DIR: Final[str] = "turn-pickups"
+_PickupFiles = tuple[tuple[str, str, int], ...]
 
 # ROOT_PARENT_ID now lives in event.types (single source of truth); it is used
 # below in _effective_parent_id and re-exported here so existing
@@ -85,7 +87,9 @@ class EventLog(EventsListBase):
         self._event_cache: dict[int, Event] = {}
         self._lock_path = f"{dir_path}/{LOCK_FILE_NAME}"
         self._write_guard = None
-        self._pickup_view_cache: tuple[object, _PickupIndex | None] | None = None
+        self._pickup_view_cache: (
+            tuple[tuple[int, _PickupFiles], _PickupIndex | None] | None
+        ) = None
         self._length = self._scan_and_build_index()
 
     def set_write_guard(
@@ -402,70 +406,83 @@ class EventLog(EventsListBase):
         else:
             self._fs.write(path, payload)
 
-    def _read_pickups(
-        self, minimum_seq: int = 0
-    ) -> Iterator[tuple[int, TurnPickupEvent]]:
+    def _pickup_files(self) -> Iterator[tuple[str, str, int]]:
         for directory in (TURN_PICKUP_DIR, LEGACY_PICKUP_DIR):
+            folder = f"{self._dir}/{directory}"
+            if isinstance(self._fs, LocalFileStore):
+                try:
+                    with os.scandir(self._fs.get_absolute_path(folder)) as entries:
+                        for entry in entries:
+                            if entry.name.endswith(".json") and entry.is_file(
+                                follow_symlinks=False
+                            ):
+                                yield directory, f"{folder}/{entry.name}", entry.inode()
+                except FileNotFoundError:
+                    continue
+                continue
             try:
-                paths = self._fs.list(f"{self._dir}/{directory}")
+                paths = self._fs.list(folder)
             except Exception:
                 continue
             for path in paths:
-                try:
-                    seq_text, _, _ = posix_path_name(path).partition("-")
-                    seq = int(seq_text)
-                    if seq < minimum_seq:
-                        continue
-                    after = self.index_after_seq(seq)
-                    if after == 0 or self.get_seq(after - 1) != seq:
-                        continue
-                    payload = self._fs.read(path)
-                    event = (
-                        read_legacy_pickup(payload)
-                        if directory == LEGACY_PICKUP_DIR
-                        else TurnPickupEvent.model_validate_json(payload)
-                    )
-                    if event.parent_id not in self or any(
-                        message_id not in self for message_id in event.message_ids
-                    ):
-                        continue
-                    yield after, event
-                except Exception:
-                    continue
+                yield directory, path, 0
 
-    def _pickup_directory_versions(self) -> tuple[object, ...] | None:
-        if not isinstance(self._fs, LocalFileStore):
-            return None
-        versions: list[object] = []
-        for directory in (TURN_PICKUP_DIR, LEGACY_PICKUP_DIR):
+    def _read_pickups(
+        self, minimum_seq: int = 0, files: _PickupFiles | None = None
+    ) -> Iterator[tuple[int, TurnPickupEvent]]:
+        if files is None:
             try:
-                path = Path(self._fs.get_absolute_path(f"{self._dir}/{directory}"))
-                stamp = path.stat()
-                versions.append(
-                    (stamp.st_dev, stamp.st_ino, stamp.st_mtime_ns, stamp.st_ctime_ns)
-                )
-            except FileNotFoundError:
-                versions.append(None)
+                files = tuple(self._pickup_files())
             except OSError:
-                return None
-        return tuple(versions)
+                return
+        for directory, path, _ in files:
+            try:
+                seq_text, _, _ = posix_path_name(path).partition("-")
+                seq = int(seq_text)
+                if seq < minimum_seq:
+                    continue
+                after = self.index_after_seq(seq)
+                if after == 0 or self.get_seq(after - 1) != seq:
+                    continue
+                if isinstance(self._fs, LocalFileStore):
+                    payload = Path(self._fs.get_absolute_path(path)).read_text(
+                        encoding="utf-8"
+                    )
+                else:
+                    payload = self._fs.read(path)
+                event = (
+                    read_legacy_pickup(payload)
+                    if directory == LEGACY_PICKUP_DIR
+                    else TurnPickupEvent.model_validate_json(payload)
+                )
+                if event.parent_id not in self or any(
+                    message_id not in self for message_id in event.message_ids
+                ):
+                    continue
+                yield after, event
+            except Exception:
+                continue
 
     def with_turn_pickups(self) -> "EventLog | _EventLogWithPickups":
         length = len(self)
-        versions = self._pickup_directory_versions()
-        cache_key = (length, versions)
+        try:
+            files = tuple(sorted(self._pickup_files()))
+        except OSError:
+            return self
+        cache_key = (length, files)
+        cacheable = isinstance(self._fs, LocalFileStore)
         cached = self._pickup_view_cache
-        if versions is not None and cached is not None and cached[0] == cache_key:
+        if cacheable and cached is not None and cached[0] == cache_key:
             index = cached[1]
         else:
             pickups = [
                 (after, event)
-                for after, event in self._read_pickups()
+                for after, event in self._read_pickups(files=files)
                 if after <= length
             ]
             pickups.sort(key=lambda item: (item[0], item[1].timestamp, item[1].id))
             index = _PickupIndex(pickups) if pickups else None
-            if versions is not None:
+            if cacheable:
                 self._pickup_view_cache = (cache_key, index)
         return _EventLogWithPickups(self, length, index) if index is not None else self
 
