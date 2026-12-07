@@ -13,6 +13,8 @@ from openhands.sdk.launch.errors import (
     UnresolvedProfileReferences,
 )
 from openhands.sdk.llm.meta_profile_store import MetaProfile
+from openhands.sdk.llm.router import RouterLLM
+from openhands.sdk.llm.router.state import ModelRouterSelection
 from openhands.sdk.marketplace import MarketplaceRegistration
 from openhands.sdk.mcp.config import MCPServer
 from openhands.sdk.profiles.agent_profile import (
@@ -152,17 +154,19 @@ def _resolve_openhands(
     llm_profile_ref: str | None,
 ) -> OpenHandsAgentSettings | ACPAgentSettings:
     llm_ref = llm_profile_ref or profile.llm_profile_ref
-    llm = _load_llm(stores, llm_ref)
+    llm, dangling_llm_refs = _load_profile_llm_routes(profile, stores, llm_ref)
     meta_profile, meta_llms, dangling_meta, dangling_meta_llms = _load_meta_profile(
         profile, stores
     )
-    if llm is None or dangling_mcp or dangling_meta or dangling_meta_llms:
+    if dangling_llm_refs or dangling_mcp or dangling_meta or dangling_meta_llms:
         raise UnresolvedProfileReferences(
-            llm_profile_ref=llm_ref if llm is None else None,
+            llm_profile_ref=dangling_llm_refs[0] if dangling_llm_refs else None,
             mcp_server_refs=dangling_mcp,
             meta_profile_ref=dangling_meta,
             meta_profile_llm_refs=dangling_meta_llms,
         )
+    if llm is None:
+        raise AgentLaunchError("Resolved profile LLM was unexpectedly empty.")
     try:
         return _build_openhands_settings(
             profile,
@@ -219,6 +223,39 @@ def _load_public_skill_names(
         return frozenset(stores.public_skill_names())
     except Exception as exc:
         raise LaunchStoreError(f"Skill discovery failed: {exc}") from exc
+
+
+def _profile_llm_refs(profile: OpenHandsAgentProfile, selected_ref: str) -> list[str]:
+    if profile.llm_profile_refs is None:
+        return [selected_ref]
+    return list(dict.fromkeys([selected_ref, *profile.llm_profile_refs]))
+
+
+def _load_profile_llm_routes(
+    profile: OpenHandsAgentProfile, stores: LaunchStores, selected_ref: str
+) -> tuple[LLM | None, list[str]]:
+    refs = _profile_llm_refs(profile, selected_ref)
+    loaded: dict[str, LLM] = {}
+    dangling: list[str] = []
+    for ref in refs:
+        llm = _load_llm(stores, ref)
+        if llm is None:
+            dangling.append(ref)
+        else:
+            loaded[ref] = llm.model_copy(update={"stream": True})
+    if dangling:
+        return None, dangling
+    if len(loaded) == 1:
+        return next(iter(loaded.values())), []
+    return (
+        RouterLLM(
+            llms_for_routing=loaded,
+            selection=ModelRouterSelection(
+                mode="manual", manual_route_name=selected_ref
+            ),
+        ),
+        [],
+    )
 
 
 def _load_llm(stores: LaunchStores, name: str) -> LLM | None:

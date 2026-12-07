@@ -1003,3 +1003,13 @@ def test_sandbox_grouping_strategy_rejects_an_empty_value() -> None:
         validate_agent_profile(
             {"name": "p", "llm_profile_ref": "default", "sandbox_grouping_strategy": ""}
         )
+
+
+def test_openhands_profile_normalizes_multi_llm_refs_with_default_first():
+    profile = OpenHandsAgentProfile(
+        name="multi",
+        llm_profile_ref="default",
+        llm_profile_refs=["fast", "default", "slow", "fast"],
+    )
+
+    assert profile.llm_profile_refs == ["default", "fast", "slow"]

@@ -2256,6 +2256,10 @@ export type AgentProfileDiagnostics = {
    */
   llm_profile_ref?: string | null;
   /**
+   * Llm Profile Refs
+   */
+  llm_profile_refs?: Array<string> | null;
+  /**
    * Llm Profile Resolved
    */
   llm_profile_resolved?: boolean;
@@ -11395,6 +11399,10 @@ export type OpenHandsAgentProfile = {
    * Name of the saved LLM profile to resolve for this agent. The profile itself stores no LLM credential — it lives on the referenced LLM profile.
    */
   llm_profile_ref: string;
+  /**
+   * Ordered names of saved LLM profiles this agent may use. When more than one route is present, launch materializes a RouterLLM with `llm_profile_ref` selected as the default route. null preserves legacy single-LLM behavior.
+   */
+  llm_profile_refs?: string[] | null;
   /**
    * Mcp Server Refs
    *

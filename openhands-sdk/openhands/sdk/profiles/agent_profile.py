@@ -112,6 +112,7 @@ class AgentProfileInfo(BaseModel):
     agent_kind: str = "openhands"
     revision: int | None = None
     llm_profile_ref: str | None = None
+    llm_profile_refs: list[str] | None = None
     mcp_server_refs: list[str] | None = None
 
 
@@ -238,9 +239,19 @@ class OpenHandsAgentProfile(AgentProfileBase):
     llm_profile_ref: str = Field(
         min_length=1,
         description=(
-            "Name of the saved LLM profile to resolve for this agent. The "
-            "profile itself stores no LLM credential — it lives on the "
-            "referenced LLM profile."
+            "Name of the saved LLM profile to use as this agent's default "
+            "route. The profile itself stores no LLM credential — it lives on "
+            "the referenced LLM profile."
+        ),
+    )
+    llm_profile_refs: list[str] | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "Ordered names of saved LLM profiles this agent may use. When more "
+            "than one route is present, launch materializes a RouterLLM with "
+            "`llm_profile_ref` selected as the default route. null preserves "
+            "legacy single-LLM behavior."
         ),
     )
     agent: str = Field(
@@ -328,6 +339,15 @@ class OpenHandsAgentProfile(AgentProfileBase):
             "step. 1 = sequential (default)."
         ),
     )
+
+    @model_validator(mode="after")
+    def _normalize_llm_profile_refs(self) -> OpenHandsAgentProfile:
+        if self.llm_profile_refs is None:
+            return self
+        refs = [self.llm_profile_ref, *self.llm_profile_refs]
+        normalized = list(dict.fromkeys(refs))
+        self.llm_profile_refs = normalized
+        return self
 
     @model_validator(mode="before")
     @classmethod

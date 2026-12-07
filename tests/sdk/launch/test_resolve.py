@@ -13,6 +13,7 @@ from openhands.sdk.launch import (
 )
 from openhands.sdk.llm.meta_profile_store import MetaProfile, MetaProfileClass
 from openhands.sdk.llm.provider_connection_store import ProviderConnectionNotFound
+from openhands.sdk.llm.router import RouterLLM
 from openhands.sdk.marketplace import MarketplaceRegistration
 from openhands.sdk.mcp.config import MCPServer
 from openhands.sdk.profiles.agent_profile import (
@@ -126,6 +127,54 @@ def test_every_dangling_reference_is_reported_together():
     assert detail["dangling_llm_profile_ref"] == "missing-llm"
     assert detail["dangling_mcp_server_refs"] == ["missing-mcp"]
     assert detail["dangling_meta_profile_ref"] == "missing-meta"
+
+
+def test_multi_llm_profile_materializes_router_with_default_route():
+    llms = {
+        "slow": fakes.llm("slow-model"),
+        "fast": fakes.llm("fast-model"),
+    }
+    profile = OpenHandsAgentProfile(
+        name="p", llm_profile_ref="slow", llm_profile_refs=["fast"]
+    )
+
+    settings = _openhands(resolve(profile, fakes.stores(llms=llms)))
+
+    assert isinstance(settings.llm, RouterLLM)
+    assert settings.llm.active_route_name == "slow"
+    assert settings.llm.available_routes() == ("slow", "fast")
+    assert settings.llm.active_llm is not None
+    assert settings.llm.active_llm.model == "slow-model"
+
+
+def test_multi_llm_profile_honors_launch_override_as_default_route():
+    llms = {
+        "slow": fakes.llm("slow-model"),
+        "fast": fakes.llm("fast-model"),
+    }
+    profile = OpenHandsAgentProfile(
+        name="p", llm_profile_ref="slow", llm_profile_refs=["fast"]
+    )
+
+    resolved = resolve(profile, fakes.stores(llms=llms), llm_profile_ref="fast")
+    settings = _openhands(resolved)
+
+    assert isinstance(settings.llm, RouterLLM)
+    assert settings.llm.active_route_name == "fast"
+    assert settings.llm.available_routes() == ("fast", "slow")
+    assert resolved.profile is not None
+    assert resolved.profile.llm_profile_ref == "fast"
+
+
+def test_multi_llm_profile_reports_missing_additional_route():
+    profile = OpenHandsAgentProfile(
+        name="p", llm_profile_ref="default", llm_profile_refs=["missing"]
+    )
+
+    with pytest.raises(UnresolvedProfileReferences) as exc_info:
+        resolve(profile, fakes.stores())
+
+    assert exc_info.value.to_detail()["dangling_llm_profile_ref"] == "missing"
 
 
 def test_the_profile_llm_streams_without_changing_the_stored_llm():
