@@ -43,6 +43,9 @@ def responses_stream_cost_header(stream: object) -> ObservedCostHeader | None:
 
 def record_responses_delivery(response: object, transport: ResponsesTransport) -> None:
     attempt = active_usage_attempt()
+    if attempt is None:
+        transport.observe_stream(response)
+        return
     wire_mode: Literal["streaming", "non_streaming", "unknown"] = "unknown"
     delivery_mode: Literal["streaming", "non_streaming"] = "streaming"
     if isinstance(response, ResponsesAPIResponse):
@@ -52,22 +55,18 @@ def record_responses_delivery(response: object, transport: ResponsesTransport) -
         response, (ResponsesAPIStreamingIterator, SyncResponsesAPIStreamingIterator)
     ):
         header = transport.observe_stream(response)
-        if attempt is not None:
-            if "response" in vars(response):
-                wire_mode = responses_wire_mode(response.response.headers)
-            if header is not None:
-                attempt.header_cost_observed = True
-                attempt.header_cost = header.cost
+        if "response" in vars(response):
+            wire_mode = responses_wire_mode(response.response.headers)
+        if header is not None:
+            attempt.header_cost_observed = True
+            attempt.header_cost = header.cost
     elif isinstance(
         response, MockResponsesAPIStreamingIterator
     ) and response.call_type in {"responses", "aresponses"}:
         # LiteLLM's HTTP handler sets call_type when wrapping a buffered response.
         wire_mode = "non_streaming"
-    if attempt is not None:
-        attempt.responses_stream = delivery_mode == "streaming"
-        transport_delivery(
-            delivery_mode, boundary="litellm_return", wire_mode=wire_mode
-        )
+    attempt.responses_stream = delivery_mode == "streaming"
+    transport_delivery(delivery_mode, boundary="litellm_return", wire_mode=wire_mode)
 
 
 def bind_responses_usage(
