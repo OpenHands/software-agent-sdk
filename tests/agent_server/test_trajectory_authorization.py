@@ -2475,3 +2475,56 @@ def test_authorizes_only_complete_witnessed_interrupted_workers(tmp_path, case, 
         assert report["strict_delivery_authorization"]["schema_version"] == 5
         assert observed.actions == {action_id: ["cancelled"]}
         assert observed.executions == {execution_id: late_status}
+
+
+def test_comparison_tags_unavailable_cost_and_malformed_header(tmp_path):
+    journal = Journal(tmp_path / "shadow", "conversation")
+    journal.append("run_start", {}, run_id="run")
+    for attempt_id, usage in (
+        ("unpriced", {"cost_usd": None, "cost_source": None}),
+        ("bad-header", {"cost_usd": None, "malformed_header_cost": True}),
+        ("free", {"cost_usd": 0.0, "cost_source": "provider_header"}),
+    ):
+        journal.append(
+            "attempt_start",
+            {
+                "attempt_id": attempt_id,
+                "request_id": "request",
+                "adapter": "completion",
+                "parameters": {},
+                "input_key": "messages",
+                "input_count": 0,
+            },
+            payloads=(None,),
+            run_id="run",
+        )
+        journal.append(
+            "attempt_usage",
+            {
+                "attempt_id": attempt_id,
+                "evidence_version": 1,
+                "scope": "conversation",
+                "tokens": {"prompt_tokens": 1, "completion_tokens": 1},
+                **usage,
+            },
+            run_id="run",
+        )
+    store = DirectoryStore(tmp_path / "archive")
+    ref = seal_journal(journal, store)
+    admission = Admission(
+        conversation_id="conversation",
+        origin="interactive",
+        run_ids={"run"},
+        evidence={},
+    )
+    report = compare_verified_archive(store, ref, admission.model_dump_json().encode())
+
+    tagged = {
+        (tag["code"], tag["ids"].get("attempt_id"))
+        for tag in report["shadow_diagnostics"]
+    }
+    assert ("cost:unavailable", "unpriced") in tagged
+    assert ("cost:unavailable", "bad-header") in tagged
+    assert ("cost:malformed_header", "bad-header") in tagged
+    assert ("cost:unavailable", "free") not in tagged
+    assert ("cost:provider_header", "free") in tagged

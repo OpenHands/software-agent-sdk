@@ -20,6 +20,7 @@ from openhands.sdk.llm.utils.provider_usage import (
     response_without_usage_cost,
 )
 from openhands.sdk.observability.trajectory_capture import (
+    OPENAI_WIRE_PROVIDERS,
     Attempt,
     UsageObservation,
     active_usage_attempt,
@@ -155,7 +156,7 @@ def observe_chat_stream(stream: object, *, collect_usage: bool = True) -> None:
         not collect_usage
         or not attempt.openai_adapter
         or type(stream) is not CustomStreamWrapper
-        or stream.custom_llm_provider != "openai"
+        or stream.custom_llm_provider not in OPENAI_WIRE_PROVIDERS
     ):
         return
     tokens = {}
@@ -194,9 +195,9 @@ def record_response_usage(
         return
     observation = attempt.usage_observation
     tokens: dict[str, int] = {}
-    cost = attempt.header_cost
-    if not attempt.header_cost_observed:
-        _, cost = _header_cost(response)
+    header_observed, cost = attempt.header_cost_observed, attempt.header_cost
+    if not header_observed:
+        header_observed, cost = _header_cost(response)
     source = "provider_header" if cost is not None else None
     malformed = None
     if observation is not None and observation.response_id in (None, response.id):
@@ -218,8 +219,10 @@ def record_response_usage(
         cost=cost,
         cost_source=source,
         malformed_body_cost=malformed,
+        usage_status=None if _PRIMARY_TOKENS <= tokens.keys() else "usage_missing",
         estimated_cost=estimate,
         cost_estimate_source=source if estimate is not None else None,
+        malformed_header_cost=header_observed and source != "provider_header",
     )
 
 

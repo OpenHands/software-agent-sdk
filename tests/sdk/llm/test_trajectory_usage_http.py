@@ -221,9 +221,7 @@ def test_invalid_stream_usage_preserves_capture_and_valid_wire_charge(
     ]
     stream_tokens = {"completion_tokens": 0} if api == "responses" else None
     assert all(row["tokens"] == stream_tokens for row in evidence[:-1])
-    assert [row.get("usage_status") for row in evidence[:-1]] == [
-        "usage_missing" if api == "responses" else None
-    ] * 5
+    assert [row.get("usage_status") for row in evidence[:-1]] == ["usage_missing"] * 5
     assert evidence[-1]["tokens"] == {"prompt_tokens": 10, "completion_tokens": 5}
     with witness.read() as (_, records):
         keys = [record.data.get("key", "") for record, _ in records]

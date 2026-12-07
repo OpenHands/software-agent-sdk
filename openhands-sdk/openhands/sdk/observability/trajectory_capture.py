@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import math
 import os
 from collections.abc import Awaitable, Callable, Coroutine, Iterator
@@ -580,6 +581,10 @@ def _open_spool(root: str, conversation_id: str, name: str) -> Journal | None:
         return None
 
 
+# LiteLLM serves these through its OpenAI client, so the raw body is observable.
+OPENAI_WIRE_PROVIDERS = frozenset({"openai", "litellm_proxy"})
+
+
 @dataclass(frozen=True)
 class Run:
     capture: ShadowCapture
@@ -941,6 +946,7 @@ class Attempt:
     stream_index: int = 0
     stream_bytes: int = 0
     stream_truncated: bool = False
+    echo_refs: dict[str, tuple[str, str]] = field(default_factory=dict)
     closed: bool = False
     lock: Lock = field(default_factory=Lock)
 
@@ -1104,7 +1110,7 @@ def transport_request(
     attempt.transport_model = model if isinstance(model, str) else None
     attempt.openai_adapter = kwargs.get(
         "custom_llm_provider"
-    ) == "openai" and not kwargs.get("use_chat_completions_api")
+    ) in OPENAI_WIRE_PROVIDERS and not kwargs.get("use_chat_completions_api")
     attempt.streaming = kwargs.get("stream") is True
     attempt.request.attempts += 1
     operation = attempt.request.operation
@@ -1210,11 +1216,40 @@ def _response_snapshot(response: BaseModel | dict[str, Any]) -> dict[str, Any]:
     return body
 
 
+_ECHO_FIELDS = ("instructions", "tools")
+
+
+def _omit_repeated_echo(
+    attempt: Attempt, body: dict[str, Any], locator: str
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, tuple[str, str]]]:
+    nested = isinstance(body.get("response"), dict)
+    response = body["response"] if nested else body
+    if response.get("object") != "response":
+        return body, {}, {}
+    kept, omitted, first = dict(response), {}, {}
+    for name in _ECHO_FIELDS:
+        if not (value := response.get(name)):
+            continue
+        digest = hashlib.sha256(encode(value)).hexdigest()
+        ref = attempt.echo_refs.get(name)
+        if ref is None:
+            first[name] = (digest, locator)
+        elif ref[0] == digest:
+            del kept[name]
+            omitted[name] = {"sha256": digest, "stored_in": ref[1]}
+    if not omitted:
+        return body, {}, first
+    return ({**body, "response": kept} if nested else kept), omitted, first
+
+
 def transport_response(response: BaseModel | dict[str, Any]) -> None:
     attempt = _ATTEMPT.get()
     if attempt is not None and attempt.usage_scope is not None:
         with attempt.request.capture._guard("attempt_response"):
             body = _response_snapshot(response)
+            body, omitted, first = _omit_repeated_echo(
+                attempt, body, "attempt_response"
+            )
             attempt.received = True
             observation = attempt.responses_usage
             raw_cost = (
@@ -1231,9 +1266,11 @@ def transport_response(response: BaseModel | dict[str, Any]) -> None:
                     if _readable_reasoning(body)
                     else "unavailable",
                     **({"raw_terminal_cost": raw_cost} if raw_cost is not None else {}),
+                    **({"echo_omitted": omitted} if omitted else {}),
                 },
                 payloads=(body,),
             )
+            attempt.echo_refs.update(first)
 
 
 def record_usage(
@@ -1258,6 +1295,7 @@ def record_usage(
     observed_header_cost: float | None = None,
     estimated_cost: float | None = None,
     cost_estimate_source: str | None = None,
+    malformed_header_cost: bool = False,
 ) -> None:
     attempt = active_usage_attempt()
     if attempt is None:
@@ -1284,6 +1322,7 @@ def record_usage(
                 else {}
             ),
             **({"usage_status": usage_status} if usage_status is not None else {}),
+            **({"malformed_header_cost": True} if malformed_header_cost else {}),
             **(
                 {
                     "observed_body_cost_usd": observed_body_cost,
@@ -1322,14 +1361,23 @@ def transport_fragment(fragment: object) -> None:
             return
         with attempt.request.capture._guard("stream_fragment"):
             if isinstance(fragment, BaseModel):
-                body = _response_snapshot(fragment)
+                body, omitted, first = _omit_repeated_echo(
+                    attempt,
+                    _response_snapshot(fragment),
+                    f"stream_fragment:{attempt.stream_index}",
+                )
                 attempt.stream_bytes += len(encode(body))
                 if attempt.stream_bytes <= _MAX_STREAM_BYTES:
                     attempt.request.capture.append(
                         "stream_fragment",
-                        {"attempt_id": attempt.id, "index": attempt.stream_index},
+                        {
+                            "attempt_id": attempt.id,
+                            "index": attempt.stream_index,
+                            **({"echo_omitted": omitted} if omitted else {}),
+                        },
                         payloads=(body,),
                     )
+                    attempt.echo_refs.update(first)
                     attempt.stream_index += 1
                     return
             attempt.stream_truncated = True

@@ -255,6 +255,10 @@ class Diagnostics:
         if data.get("usage_status") == "usage_missing":
             self._missing_usage.add(attempt_id)
             self.add("cost:usage_missing", "usage_missing", **ids)
+        if data.get("malformed_header_cost") is True:
+            self.add("cost:malformed_header", "attempt_usage:malformed_header", **ids)
+        if not _is_cost(amount) and data.get("cost_status") is None:
+            self.add("cost:unavailable", "attempt_usage:cost_unavailable", **ids)
 
     def _gap(self, detail: str, input_events: dict[str, str]) -> None:
         name, _, ref = detail.partition(":")
