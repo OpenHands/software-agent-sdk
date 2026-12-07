@@ -1180,6 +1180,118 @@ def test_comparison_preserves_unrecognized_gap_and_keeps_code_bounded(enrolled_a
     assert report["shadow_diagnostics"][0]["detail"] == "future_gap:opaque"
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        "stream",
+        "buffered",
+        "raw-string",
+        "different-response",
+        "wrong-wire",
+        "boolean",
+        "rounded-string",
+        "historical",
+        "missing-raw",
+        "failed",
+    ],
+)
+def test_comparison_labels_only_corroborated_raw_dollar_as_provider_usage(
+    tmp_path, case
+):
+    journal = Journal(tmp_path / "spool", "conversation")
+    attempt = {"attempt_id": "attempt"}
+    journal.append("run_start", {}, run_id="run")
+    journal.append(
+        "attempt_start",
+        {
+            **attempt,
+            "request_id": "request",
+            "adapter": "responses",
+            "parameters": {},
+            "input_key": "input",
+            "input_count": 0,
+        },
+        payloads=(None,),
+        run_id="run",
+    )
+    buffered = case == "buffered"
+    journal.append(
+        "attempt_transport",
+        {
+            **attempt,
+            "boundary": "litellm_return",
+            "delivery_mode": "streaming",
+            "wire_mode": "non_streaming"
+            if buffered or case == "wrong-wire"
+            else "streaming",
+        },
+        run_id="run",
+    )
+    journal.append(
+        "stream_fragment", {**attempt, "index": 0}, payloads=({},), run_id="run"
+    )
+    journal.append(
+        "attempt_usage",
+        {
+            **attempt,
+            "scope": "conversation",
+            "evidence_version": 1,
+            "cost_usd": 1.0,
+            "cost_source": "provider_usage",
+            "observed_body_cost_usd": 1.0,
+            "body_cost_source": "raw_responses_usage",
+            "cost_origin": {
+                "historical": "raw_responses_usage",
+                "buffered": "raw_responses_buffered_usage",
+            }.get(case, "raw_responses_stream_usage"),
+        },
+        run_id="run",
+    )
+    raw = (
+        {}
+        if case in ("missing-raw", "historical")
+        else {
+            "raw_terminal_cost": {
+                "response_id": "unrelated"
+                if case == "different-response"
+                else "response",
+                "value": {
+                    "boolean": True,
+                    "raw-string": "1.0",
+                    "rounded-string": "1.00000000000000000001",
+                }.get(case, 1.0),
+            },
+        }
+    )
+    journal.append(
+        "attempt_response",
+        {
+            **attempt,
+            **raw,
+            "readable_reasoning": "unavailable",
+        },
+        payloads=({"id": "response"},),
+        run_id="run",
+    )
+    journal.append(
+        "attempt_end",
+        {**attempt, "status": "failed" if case == "failed" else "completed"},
+        run_id="run",
+    )
+    store = DirectoryStore(tmp_path / "archive")
+    report = compare_verified_archive(store, seal_journal(journal, store))
+    cost_codes = {
+        tag["code"]
+        for tag in report["delivery_authorization"]["delivery_limitations"]
+        if tag["code"] in {"cost:provider_usage", "cost:body_observed"}
+    }
+    assert cost_codes == {
+        "cost:provider_usage"
+        if case in ("stream", "buffered", "raw-string")
+        else "cost:body_observed"
+    }
+
+
 @pytest.fixture
 def condensation_records(tmp_path):
     journal = Journal(tmp_path / "spool", "conversation")

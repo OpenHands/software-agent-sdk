@@ -132,6 +132,7 @@ class Diagnostics:
         self._capture_gaps: list[Record] = []
         self._missing_usage: set[str] = set()
         self._scoped_gaps: set[str] = set()
+        self._dollar_body_usage: list[Record] = []
 
     def add(self, code: str, detail: str, **refs: object) -> None:
         ids = {
@@ -166,7 +167,13 @@ class Diagnostics:
             and type(version := record.data.get("evidence_version")) is int
             and version == 1
         ):
-            self._usage(record)
+            if (
+                record.data.get("cost_source") == "provider_usage"
+                and record.data.get("cost_usd") == 1
+            ):
+                self._dollar_body_usage.append(record)
+            else:
+                self._usage(record)
 
     def _capture_gap(self, record: Record, events: dict[str, str]) -> str:
         data = record.data
@@ -195,7 +202,7 @@ class Diagnostics:
         )
         return detail
 
-    def _usage(self, record: Record) -> None:
+    def _usage(self, record: Record, *, corroborated: bool = False) -> None:
         data = record.data
         attempt_id = data.get("attempt_id")
         if not isinstance(attempt_id, str) or not attempt_id:
@@ -232,7 +239,9 @@ class Diagnostics:
             if isinstance(source, str) and _is_cost(amount)
             else None
         )
-        if selected == "provider_usage" and (ambiguous or amount == 1):
+        if selected == "provider_usage" and (
+            ambiguous or (amount == 1 and not corroborated)
+        ):
             selected = "body_observed"
         if selected:
             self.add(f"cost:{selected}", f"attempt_usage:cost_source:{source}", **ids)
@@ -303,6 +312,12 @@ class Diagnostics:
         input_events: dict[str, str],
         shadow: Coverage,
     ) -> list[Diagnostic]:
+        for record in self._dollar_body_usage:
+            self._usage(
+                record,
+                corroborated=record.sequence
+                in shadow._corroborated_body_cost_sequences,
+            )
         capture_details = {
             self._capture_gap(record, shadow.events) for record in self._capture_gaps
         }

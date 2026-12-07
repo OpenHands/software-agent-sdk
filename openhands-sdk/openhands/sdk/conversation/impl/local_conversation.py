@@ -2778,9 +2778,11 @@ class LocalConversation(BaseConversation):
         try:
             yield
         finally:
-            lock.reacquire(depth)
-            state._save_depth = save_depth
-            self._step_holds_state_lock = held_flag
+            try:
+                await lock.areacquire(depth)
+            finally:
+                state._save_depth = save_depth
+                self._step_holds_state_lock = held_flag
 
     @observe(name="conversation.run")
     def run(self) -> None:

@@ -2,6 +2,7 @@
 Test FIFO lock implementation for fairness and correctness.
 """
 
+import asyncio
 import threading
 import time
 from collections import deque
@@ -374,6 +375,62 @@ def test_release_all_then_reacquire_hands_off_to_waiter_first():
     t.join()
 
     assert order == ["waiter", "releaser"]
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_async_reacquire_preserves_fifo_and_depth_after_cancellation(cancel):
+    lock = FIFOLock()
+    held, release = threading.Event(), threading.Event()
+    order = []
+
+    def owner():
+        with lock:
+            held.set()
+            release.wait(5)
+
+    def waiter():
+        with lock:
+            order.append("thread")
+
+    async def restore():
+        try:
+            await lock.areacquire(2)
+        finally:
+            assert lock.owned()
+            order.append("async")
+            lock.release()
+            assert lock.owned()
+            lock.release()
+
+    holder = threading.Thread(target=owner)
+    holder.start()
+    contender = threading.Thread(target=waiter)
+    try:
+        assert await asyncio.to_thread(held.wait, 2)
+        resumed = asyncio.create_task(restore())
+        await asyncio.sleep(0)
+        assert not resumed.done()
+        contender.start()
+        if cancel:
+            resumed.cancel()
+            await asyncio.sleep(0)
+            resumed.cancel()
+            await asyncio.sleep(0)
+            assert not resumed.done()
+        release.set()
+        if cancel:
+            with pytest.raises(asyncio.CancelledError):
+                await resumed
+        else:
+            await resumed
+    finally:
+        release.set()
+        holder.join()
+        if contender.ident is not None:
+            contender.join()
+
+    assert order == ["async", "thread"]
+    assert not lock.locked()
 
 
 if __name__ == "__main__":

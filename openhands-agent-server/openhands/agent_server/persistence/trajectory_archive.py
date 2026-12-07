@@ -17,6 +17,10 @@ from openhands.agent_server.persistence.trajectory_provider_census import (
     provider_request_fingerprint,
 )
 from openhands.sdk.conversation.state import ConversationExecutionStatus
+from openhands.sdk.llm.utils.provider_usage import (
+    matches_responses_wire_id,
+    observe_responses_usage,
+)
 from openhands.sdk.observability.trajectory_journal import (
     SCHEMA_VERSION,
     Journal,
@@ -371,6 +375,7 @@ class Coverage:
     proof_gaps: list[str] = field(default_factory=list)
     has_committed_tool_outcomes: bool = False
     reconciled_legacy_tool_outcome_ids: list[str] = field(default_factory=list)
+    _corroborated_body_cost_sequences: set[int] = field(default_factory=set)
 
     @property
     def provider_requests(self) -> list[str] | None:
@@ -819,6 +824,25 @@ _OPERATION_KINDS = {
 }
 
 
+def _raw_response_cost_one(evidence: object, response_id: object) -> bool:
+    if (
+        not isinstance(evidence, dict)
+        or evidence.keys() != {"response_id", "value"}
+        or not isinstance(wire_id := evidence["response_id"], str)
+        or not wire_id
+        or not isinstance(response_id, str)
+        or not matches_responses_wire_id(wire_id, response_id)
+    ):
+        return False
+    observed = observe_responses_usage(
+        None,
+        {"cost": evidence["value"]},
+        wire_response_id=wire_id,
+        collect_tokens=False,
+    )
+    return observed.cost == 1 and not observed.ambiguous
+
+
 @dataclass
 class _ModelCoverage:
     report: Coverage
@@ -831,6 +855,11 @@ class _ModelCoverage:
     attempts_with_token_counts: set[str] = field(default_factory=set)
     fragments: dict[str, int] = field(default_factory=dict)
     response_ids: dict[str, str] = field(default_factory=dict)
+    raw_body_cost_ones: dict[str, _ChildScope] = field(default_factory=dict)
+    body_cost_one_claims: dict[str, tuple[int, str, _ChildScope] | None] = field(
+        default_factory=dict
+    )
+    truncated_streams: set[str] = field(default_factory=set)
     model_events: dict[str, tuple[str, str | None]] = field(default_factory=dict)
     native_model_events: dict[str, tuple[str, str | None]] = field(default_factory=dict)
     operation_starts: dict[str, tuple[str | None, dict[str, Any]]] = field(
@@ -915,10 +944,16 @@ class _ModelCoverage:
             self.report.observed_gaps.append(f"attempt_outside_operation:{attempt_id}")
         match record.kind:
             case "attempt_response":
-                self.report.model_responses[attempt_id] = data["readable_reasoning"]
                 (response,) = payloads
                 if not isinstance(response, dict):
                     raise ArchiveGap(f"Invalid provider response for {attempt_id}")
+                if attempt_id in self.report.model_responses:
+                    self.raw_body_cost_ones.pop(attempt_id, None)
+                elif adapter == "responses" and _raw_response_cost_one(
+                    data.get("raw_terminal_cost"), response.get("id")
+                ):
+                    self.raw_body_cost_ones[attempt_id] = _child_scope(record)
+                self.report.model_responses[attempt_id] = data["readable_reasoning"]
                 if isinstance(response_id := response.get("id"), str):
                     self.response_ids[attempt_id] = response_id
             case "attempt_transport":
@@ -940,6 +975,27 @@ class _ModelCoverage:
             case "attempt_usage":
                 if (
                     adapter == "responses"
+                    and type(data.get("evidence_version")) is int
+                    and data["evidence_version"] == 1
+                    and data.get("cost_source") == "provider_usage"
+                    and data.get("body_cost_source") == "raw_responses_usage"
+                    and data.get("cost_status") is None
+                    and data.get("malformed_body_cost") is None
+                    and type(amount := data.get("cost_usd")) in (int, float)
+                    and amount == 1
+                    and type(observed := data.get("observed_body_cost_usd"))
+                    in (int, float)
+                    and observed == 1
+                    and (origin := data.get("cost_origin"))
+                    in ("raw_responses_stream_usage", "raw_responses_buffered_usage")
+                ):
+                    self.body_cost_one_claims[attempt_id] = (
+                        None
+                        if attempt_id in self.body_cost_one_claims
+                        else (record.sequence, origin, _child_scope(record))
+                    )
+                if (
+                    adapter == "responses"
                     and self.deliveries.get(attempt_id, (None, None))[0] == "streaming"
                     and type(version := data.get("evidence_version")) is int
                     and version == 1
@@ -958,16 +1014,15 @@ class _ModelCoverage:
                     )
                 self.fragments[attempt_id] = index + 1
             case "stream_limit":
+                self.truncated_streams.add(attempt_id)
                 self.report.observed_gaps.append(f"truncated_stream:{attempt_id}")
             case "attempt_end":
-                self.finish_attempt(data, attempt_id, adapter)
+                self.finish_attempt(record, attempt_id, adapter)
                 if (interval := self.provider_intervals.get(attempt_id)) is not None:
                     interval.end = record.sequence
 
-    def finish_attempt(
-        self, data: dict[str, Any], attempt_id: str, adapter: str
-    ) -> None:
-        status = data["status"]
+    def finish_attempt(self, record: Record, attempt_id: str, adapter: str) -> None:
+        status = record.data["status"]
         received = attempt_id in self.report.model_responses
         if status not in _MODEL_STATUSES:
             self.report.observed_gaps.append(f"invalid_attempt_status:{attempt_id}")
@@ -992,6 +1047,20 @@ class _ModelCoverage:
         ):
             self.report.responses_stream_tokens_unavailable.append(attempt_id)
         self.report.attempts[attempt_id] = status
+        claim = self.body_cost_one_claims.get(attempt_id)
+        if status == "completed" and claim is not None:
+            sequence, origin, scope = claim
+            expected_transport = (
+                mode == wire_mode == "streaming"
+                if origin == "raw_responses_stream_usage"
+                else wire_mode == "non_streaming"
+                and mode in ("streaming", "non_streaming")
+                and attempt_id not in self.truncated_streams
+            )
+            if expected_transport and scope == _child_scope(
+                record
+            ) == self.raw_body_cost_ones.get(attempt_id):
+                self.report._corroborated_body_cost_sequences.add(sequence)
 
     def request_end(self, record: Record) -> None:
         data = record.data

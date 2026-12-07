@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     from openhands.sdk.event.tool_outcomes import CommittedToolOutcome
     from openhands.sdk.llm.utils.provider_usage import (
         BodyCostSource,
+        MalformedBodyCost,
         ResponsesUsageObservation,
     )
 
@@ -1337,6 +1338,7 @@ class UsageObservation:
     response_id: str | None
     tokens: dict[str, int]
     cost: float | None
+    malformed_body_cost: MalformedBodyCost | None = None
 
 
 @dataclass
@@ -1671,6 +1673,7 @@ def record_usage(
     ]
     | None = None,
     cost_status: Literal["ambiguous_responses_usage"] | None = None,
+    malformed_body_cost: MalformedBodyCost | None = None,
     usage_status: Literal["usage_missing"] | None = None,
     observed_body_cost: float | None = None,
     body_cost_source: BodyCostSource | None = None,
@@ -1697,6 +1700,11 @@ def record_usage(
             "cost_source": cost_source,
             **({"cost_origin": cost_origin} if cost_origin is not None else {}),
             **({"cost_status": cost_status} if cost_status is not None else {}),
+            **(
+                {"malformed_body_cost": malformed_body_cost}
+                if malformed_body_cost is not None
+                else {}
+            ),
             **({"usage_status": usage_status} if usage_status is not None else {}),
             **(
                 {

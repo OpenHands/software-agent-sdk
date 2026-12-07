@@ -12,6 +12,7 @@ from litellm.types.utils import ModelResponse, ModelResponseStream
 from openai import APIStatusError
 
 from openhands.sdk.llm.utils.provider_usage import (
+    malformed_body_cost,
     observe_responses_usage,
     observed_cost_header,
     reported_token_fields,
@@ -128,12 +129,16 @@ def observe_chat_usage(kwargs: dict[str, Any]) -> dict[str, Any]:
                 if isinstance(response_id, str) and response_id:
                     usage = body.get("usage")
                     usage = usage if isinstance(usage, Mapping) else {}
+                    cost = _body_cost(usage)
                     current.usage_observation = UsageObservation(
                         response_id,
                         reported_token_fields(
                             usage, responses=False, primary_zero=True
                         ),
-                        _body_cost(usage),
+                        cost,
+                        malformed_body_cost(usage, source="wire")
+                        if cost is None
+                        else None,
                     )
         if callable(logger_fn):
             logger_fn(details)
@@ -155,6 +160,7 @@ def observe_chat_stream(stream: object, *, collect_usage: bool = True) -> None:
         return
     tokens = {}
     cost = None
+    malformed = None
     # LiteLLM appends synthesized usage to the yielded stream, outside chunks.
     for chunk in stream.chunks:
         if not isinstance(chunk, ModelResponseStream):
@@ -166,7 +172,9 @@ def observe_chat_stream(stream: object, *, collect_usage: bool = True) -> None:
             )
             if (amount := _body_cost(usage)) is not None:
                 cost = amount
-    attempt.usage_observation = UsageObservation(None, tokens, cost)
+            else:
+                malformed = malformed_body_cost(usage, source="parsed") or malformed
+    attempt.usage_observation = UsageObservation(None, tokens, cost, malformed)
 
 
 def record_response_usage(
@@ -190,8 +198,10 @@ def record_response_usage(
     if not attempt.header_cost_observed:
         _, cost = _header_cost(response)
     source = "provider_header" if cost is not None else None
+    malformed = None
     if observation is not None and observation.response_id in (None, response.id):
         tokens = observation.tokens
+        malformed = observation.malformed_body_cost
         if cost is None and observation.cost is not None:
             cost, source = observation.cost, "provider_usage"
     if (
@@ -201,11 +211,15 @@ def record_response_usage(
         and _PRIMARY_TOKENS <= tokens.keys()
     ):
         cost, source = estimated_cost, estimate_source
+    estimate = cost if malformed is not None and source in _ESTIMATE_SOURCES else None
     record_usage(
         served_model=response.model if isinstance(response.model, str) else None,
         tokens=tokens or None,
         cost=cost,
         cost_source=source,
+        malformed_body_cost=malformed,
+        estimated_cost=estimate,
+        cost_estimate_source=source if estimate is not None else None,
     )
 
 
@@ -275,6 +289,9 @@ def _record_responses_usage(
         cost_source=source,
         cost_origin=origin,
         cost_status="ambiguous_responses_usage" if ambiguous else None,
+        malformed_body_cost=(
+            observation.malformed_body_cost if observation is not None else None
+        ),
         usage_status=None if complete_usage else "usage_missing",
         observed_body_cost=body,
         body_cost_source=observation.cost_source if observation is not None else None,
