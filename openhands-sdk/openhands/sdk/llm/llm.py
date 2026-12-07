@@ -2353,9 +2353,11 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             transport = ResponsesTransport(
                 collect_tokens=active_usage_attempt() is not None
             )
-            transport.prepare_client(litellm_kwargs, use_async=False)
+            transport_kwargs = transport.with_observed_client(
+                litellm_kwargs, use_async=False
+            )
             with observe_transport_error():
-                ret = litellm_responses(**litellm_kwargs)
+                ret = litellm_responses(**transport_kwargs)
 
             if isinstance(ret, ResponsesAPIResponse):
                 record_responses_delivery(ret, transport)
@@ -2554,9 +2556,11 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             transport = ResponsesTransport(
                 collect_tokens=active_usage_attempt() is not None
             )
-            transport.prepare_client(litellm_kwargs, use_async=True)
+            transport_kwargs = transport.with_observed_client(
+                litellm_kwargs, use_async=True
+            )
             with observe_transport_error():
-                ret = await litellm_aresponses(**litellm_kwargs)
+                ret = await litellm_aresponses(**transport_kwargs)
 
             if isinstance(ret, ResponsesAPIResponse):
                 record_responses_delivery(ret, transport)

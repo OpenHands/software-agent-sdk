@@ -579,7 +579,11 @@ class TestTelemetryLogging:
                             "content": [{"type": "output_text", "text": "hi"}],
                         },
                     ],
-                    "kwargs": {"foo": "bar"},
+                    "kwargs": {
+                        "temperature": 1,
+                        "client": MagicMock(),
+                        "shared_session": MagicMock(),
+                    },
                 }
             )
 
@@ -596,6 +600,7 @@ class TestTelemetryLogging:
             assert data["context_window"] == 4096
             assert data["instructions"] == "test instructions"
             assert data["input"][0]["type"] == "reasoning"
+            assert data["kwargs"] == {"temperature": 1}
             assert "error" in data
             assert data["error"]["type"] == "ValueError"
             assert data["error"]["message"] == "boom"
