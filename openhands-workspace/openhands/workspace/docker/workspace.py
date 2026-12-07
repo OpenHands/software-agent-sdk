@@ -1,22 +1,175 @@
 """Docker-based remote workspace implementation."""
 
 import os
+import secrets
+import shlex
 import subprocess
 import sys
 import threading
 import time
 import uuid
-from typing import Any
-from urllib.request import urlopen
+from collections.abc import Callable
+from http.client import HTTPException
+from typing import Annotated, Any
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 
 from pydantic import Field, PrivateAttr, model_validator
 
 from openhands.sdk.logger import get_logger
-from openhands.sdk.utils.command import execute_command
+from openhands.sdk.utils.command import execute_command, sanitized_env
+from openhands.sdk.utils.pydantic_secrets import SecretField
+from openhands.sdk.utils.redact import redact_text_secrets
 from openhands.sdk.workspace import PlatformType, RemoteWorkspace
 
 
 logger = get_logger(__name__)
+
+_SESSION_API_KEY_ENV = "OH_SESSION_API_KEYS_0"
+_LEGACY_SESSION_API_KEY_ENV = "SESSION_API_KEY"
+_SESSION_API_KEYS_ENV = "OH_SESSION_API_KEYS"
+_SECRET_KEY_ENV = "OH_SECRET_KEY"
+
+
+def _is_session_api_key_env(name: str) -> bool:
+    return (
+        name == _LEGACY_SESSION_API_KEY_ENV
+        or name == _SESSION_API_KEYS_ENV
+        or name.startswith(f"{_SESSION_API_KEYS_ENV}_")
+    )
+
+
+def select_session_api_key(explicit: str | None) -> tuple[str, bool]:
+    """Pick the session key for a launch and report whether it was generated.
+
+    Order: the explicit ``api_key``, ``OH_SESSION_API_KEYS_0``,
+    ``SESSION_API_KEY``, then a new random key.
+    """
+    configured = (
+        explicit
+        or os.environ.get(_SESSION_API_KEY_ENV)
+        or os.environ.get(_LEGACY_SESSION_API_KEY_ENV)
+    )
+    if configured:
+        return configured, False
+    return secrets.token_urlsafe(32), True
+
+
+def warn_about_session_key_changes(
+    *,
+    api_key: str,
+    generated: bool,
+    forward_env: list[str],
+    persistent: bool,
+    secret_key_set: bool,
+    is_session_key: Callable[[str], bool] = _is_session_api_key_env,
+) -> None:
+    """Warn about setups that worked before the launcher owned the session key."""
+    for name in forward_env:
+        if is_session_key(name) and os.environ.get(name, api_key) != api_key:
+            logger.warning(
+                "%s is listed in forward_env but is not forwarded. The agent "
+                "server accepts only the workspace session key, so a client "
+                "that sends the value of %s gets HTTP 401.",
+                name,
+                name,
+            )
+    if not persistent or secret_key_set:
+        return
+    if generated:
+        logger.warning(
+            "A session key was generated for this launch and %s is not set. "
+            "The agent server derives its secret-encryption key from the "
+            "session key, so secrets saved on a mounted path cannot be read "
+            "by the next launch. Set %s, or set %s to a fixed value.",
+            _SECRET_KEY_ENV,
+            _SECRET_KEY_ENV,
+            _SESSION_API_KEY_ENV,
+        )
+        return
+    # Without OH_SECRET_KEY the server derived its encryption key from
+    # SESSION_API_KEY, or from OH_SESSION_API_KEYS_0 when that was unset.
+    for name in (_LEGACY_SESSION_API_KEY_ENV, _SESSION_API_KEY_ENV):
+        previous = os.environ.get(name)
+        if not previous:
+            continue
+        if previous != api_key:
+            logger.warning(
+                "%s differs from the workspace session key and %s is not set. "
+                "Secrets that an earlier launch saved on a mounted path were "
+                "encrypted with the %s value. Set %s to that value to keep "
+                "reading them.",
+                name,
+                _SECRET_KEY_ENV,
+                name,
+                _SECRET_KEY_ENV,
+            )
+        return
+
+
+def _probe_status(url: str, headers: dict[str, str]) -> int | None:
+    """Return the HTTP status, or None when the server gave no answer."""
+    try:
+        with urlopen(Request(url, headers=headers), timeout=10.0) as resp:
+            return resp.status
+    except HTTPError as e:
+        return e.code
+    except (URLError, OSError, HTTPException):
+        return None
+
+
+def session_api_key_enforced(base_url: str, api_key: str) -> bool:
+    """Check that the agent server rejects a missing key and accepts ``api_key``.
+
+    The launcher passes the key through the container runtime. This check
+    catches a server that never received it, or received a different value.
+
+    Returns False when a probe got no answer, so the caller can retry. Raises
+    RuntimeError when the server answers a request without the key, or
+    rejects the key. Any other status, such as the 503 of a server that waits
+    for deferred initialization, is not treated as a failure.
+    """
+    url = f"{base_url.rstrip('/')}/api/bash/bash_events/search?limit=1"
+    without_key = _probe_status(url, {})
+    if without_key is None:
+        return False
+    if 200 <= without_key < 300:
+        raise RuntimeError(
+            "The agent server accepted a request without the session key."
+        )
+    with_key = _probe_status(url, {"X-Session-API-Key": api_key})
+    if with_key is None:
+        return False
+    if with_key == 401:
+        raise RuntimeError(
+            "The agent server rejected the session key that the workspace gave it."
+        )
+    return True
+
+
+def _run_docker(
+    cmd: list[str], env: dict[str, str]
+) -> subprocess.CompletedProcess[str]:
+    """Run a docker command with ``env`` exactly as given.
+
+    ``execute_command`` removes the session and secret keys from the child
+    environment, and docker has to pass them on. Like that helper, this logs
+    the command and echoes docker's progress output, such as an image pull.
+    """
+    logger.info("$ %s", redact_text_secrets(shlex.join(cmd)))
+    with subprocess.Popen(
+        cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    ) as proc:
+        assert proc.stdout is not None and proc.stderr is not None
+        stderr_lines: list[str] = []
+        for line in proc.stderr:
+            sys.stderr.write(line)
+            sys.stderr.flush()
+            stderr_lines.append(line)
+        stdout = proc.stdout.read()
+    return subprocess.CompletedProcess(
+        cmd, proc.returncode, stdout, "".join(stderr_lines)
+    )
 
 
 def check_port_available(port: int) -> bool:
@@ -27,7 +180,7 @@ def check_port_available(port: int) -> bool:
     try:
         sock.bind(("0.0.0.0", port))
         return True
-    except OSError:
+    except (OSError, OverflowError):  # OverflowError: port outside 0-65535
         time.sleep(0.1)
         return False
     finally:
@@ -76,6 +229,15 @@ class DockerWorkspace(RemoteWorkspace):
         default="",
         description=("Remote host URL (set automatically during container startup)."),
     )
+    api_key: Annotated[str | None, SecretField(redact_as_text=True)] = Field(
+        default=None,
+        repr=False,
+        description=(
+            "Session API key used by the container and workspace connections. "
+            "Defaults to OH_SESSION_API_KEYS_0 or SESSION_API_KEY from the "
+            "environment. A key is generated when neither variable is set."
+        ),
+    )
 
     # Docker-specific configuration
     server_image: str | None = Field(
@@ -86,13 +248,13 @@ class DockerWorkspace(RemoteWorkspace):
         default=None,
         description="Port to bind the container to. If None, finds available port.",
     )
+    public: bool = Field(
+        default=False,
+        description="Whether to publish container ports on all host interfaces.",
+    )
     forward_env: list[str] = Field(
-        default_factory=lambda: ["DEBUG", "SESSION_API_KEY", "OH_SESSION_API_KEYS_0"],
-        description=(
-            "Environment variables to forward to the container. The session "
-            "API key variables are forwarded so the sandboxed agent server can "
-            "authenticate network-bound requests when it binds 0.0.0.0."
-        ),
+        default_factory=lambda: ["DEBUG"],
+        description="Environment variables to forward to the container.",
     )
     volumes: list[str] = Field(
         default_factory=list,
@@ -150,6 +312,16 @@ class DockerWorkspace(RemoteWorkspace):
 
     def model_post_init(self, context: Any) -> None:
         """Set up the Docker container and initialize the remote workspace."""
+        api_key, generated = select_session_api_key(self.api_key)
+        object.__setattr__(self, "api_key", api_key)
+        warn_about_session_key_changes(
+            api_key=api_key,
+            generated=generated,
+            forward_env=self.forward_env,
+            persistent=bool(self.volumes),
+            secret_key_set=bool(os.environ.get(_SECRET_KEY_ENV)),
+        )
+
         # Subclasses should call get_image() to get the image to use
         # This allows them to build or prepare the image before container startup
         image = self.get_image()
@@ -212,22 +384,38 @@ class DockerWorkspace(RemoteWorkspace):
             )
 
         # Prepare Docker run flags
+        # Every variable is passed by name. Docker reads the values from its
+        # own environment, so they stay off the command line and arrive
+        # unchanged.
+        assert self.api_key is not None
+        process_env = {
+            key: value
+            for key, value in sanitized_env().items()
+            if not _is_session_api_key_env(key)
+        }
+        container_env = {_SESSION_API_KEY_ENV: self.api_key}
+        for key in (_SECRET_KEY_ENV, *self.forward_env):
+            if not _is_session_api_key_env(key) and os.environ.get(key):
+                container_env[key] = os.environ[key]
+        process_env.update(container_env)
         flags: list[str] = []
-        for key in self.forward_env:
-            if key in os.environ:
-                flags += ["-e", f"{key}={os.environ[key]}"]
+        for key in container_env:
+            flags += ["-e", key]
 
         for volume in self.volumes:
             flags += ["-v", volume]
             logger.info(f"Adding volume mount: {volume}")
 
-        ports = ["-p", f"127.0.0.1:{self.host_port}:8000"]
-        if self.extra_ports:
-            ports += [
-                "-p",
-                f"127.0.0.1:{self.host_port + 1}:8001",  # VSCode
-            ]
-        flags += ports
+        # Host networking ignores published ports, so the server binds the
+        # chosen address and port itself.
+        bind_host = "0.0.0.0" if self.public else "127.0.0.1"
+        if self.network == "host":
+            server_args = ["--host", bind_host, "--port", str(self.host_port)]
+        else:
+            server_args = ["--host", "0.0.0.0", "--port", "8000"]
+            flags += ["-p", f"{bind_host}:{self.host_port}:8000"]
+            if self.extra_ports:
+                flags += ["-p", f"{bind_host}:{self.host_port + 1}:8001"]  # VSCode
 
         # Add GPU support if enabled
         if self.enable_gpu:
@@ -251,12 +439,9 @@ class DockerWorkspace(RemoteWorkspace):
             f"agent-server-{uuid.uuid4()}",
             *flags,
             image,
-            "--host",
-            "0.0.0.0",
-            "--port",
-            "8000",
+            *server_args,
         ]
-        proc = execute_command(run_cmd)
+        proc = _run_docker(run_cmd, process_env)
         if proc.returncode != 0:
             raise RuntimeError(f"Failed to run docker container: {proc.stderr}")
 
@@ -275,16 +460,6 @@ class DockerWorkspace(RemoteWorkspace):
         # Override parent's host initialization
         if not self.host:
             object.__setattr__(self, "host", f"http://127.0.0.1:{self.host_port}")
-        # Resolve in the same order as the agent server in this container
-        # (`config.py`: the V1 `OH_SESSION_API_KEYS_0` variable is read by the
-        # env parser, and V0 `SESSION_API_KEY` is only a fallback used when V1
-        # is absent). Both are forwarded into the container by `forward_env`,
-        # so preferring V0 here would send a key the server rejects.
-        session_api_key = os.environ.get(
-            "OH_SESSION_API_KEYS_0", os.environ.get("SESSION_API_KEY")
-        )
-        object.__setattr__(self, "api_key", session_api_key)
-
         # Wait for container to be healthy
         self._wait_for_health(timeout=self.health_check_timeout)
         logger.info(f"Docker workspace is ready at {self.host}")
@@ -330,10 +505,12 @@ class DockerWorkspace(RemoteWorkspace):
         while time.time() - start < timeout:
             try:
                 with urlopen(health_url, timeout=1.0) as resp:
-                    if 200 <= getattr(resp, "status", 200) < 300:
-                        return
+                    healthy = 200 <= getattr(resp, "status", 200) < 300
             except Exception:
-                pass
+                healthy = False
+            assert self.api_key is not None
+            if healthy and session_api_key_enforced(base_url, self.api_key):
+                return
 
             # Check if container is still running
             if self._container_id:
@@ -361,8 +538,11 @@ class DockerWorkspace(RemoteWorkspace):
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:  # type: ignore[no-untyped-def]
-        """Context manager exit - cleans up the Docker container."""
-        self.cleanup()
+        """Send the completion callback, then clean up the Docker container."""
+        try:
+            super().__exit__(exc_type, exc_val, exc_tb)
+        finally:
+            self.cleanup()
 
     def __del__(self) -> None:
         """Clean up the Docker container when the workspace is destroyed."""
@@ -377,7 +557,12 @@ class DockerWorkspace(RemoteWorkspace):
         if self._container_id:
             # Stop logs streaming
             self._stop_logs.set()
-            if self._logs_thread and self._logs_thread.is_alive():
+            # __del__ can run on the logs thread itself, which cannot join itself.
+            if (
+                self._logs_thread
+                and self._logs_thread.is_alive()
+                and self._logs_thread is not threading.current_thread()
+            ):
                 self._logs_thread.join(timeout=2)
 
             # Stop and remove the container

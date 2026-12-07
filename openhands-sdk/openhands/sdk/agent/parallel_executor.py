@@ -171,56 +171,43 @@ class ParallelToolExecutor:
         completed_lock = Lock()
 
         def record_result(action: ActionEvent, events: list[Event]) -> None:
-            # Workers only record results. Event emission belongs to the caller
-            # on the event-loop thread, while it owns the conversation state.
+            # Only the event-loop thread may emit events into the conversation.
             with completed_lock:
                 completed[action.id] = events
 
-        try:
-            if len(action_events) == 1 or self._max_workers == 1:
-                return [
-                    await self._arun_safe(
-                        action,
-                        tool_runner,
-                        _resolve(action),
-                        cancel_token,
-                        span_owner=span_owner,
-                        on_result=record_result,
-                    )
-                    for action in action_events
-                ]
+        # Keep even serial calls off the shared default executor: its threads
+        # can all be waiting for the conversation state lock held by arun().
+        sequential = len(action_events) == 1 or self._max_workers == 1
+        pool = ThreadPoolExecutor(
+            max_workers=1 if sequential else self._max_workers,
+            thread_name_prefix="aexecute_seq" if sequential else "aexecute_batch",
+        )
 
-            pool = ThreadPoolExecutor(
-                max_workers=self._max_workers,
-                thread_name_prefix="aexecute_batch",
+        async def run(action: ActionEvent) -> list[Event]:
+            return await self._arun_safe(
+                action,
+                tool_runner,
+                _resolve(action),
+                cancel_token,
+                pool,
+                span_owner,
+                on_result=record_result,
             )
-            try:
-                return list(
-                    await asyncio.gather(
-                        *[
-                            self._arun_safe(
-                                action,
-                                tool_runner,
-                                _resolve(action),
-                                cancel_token,
-                                pool,
-                                span_owner,
-                                on_result=record_result,
-                            )
-                            for action in action_events
-                        ]
-                    )
-                )
-            finally:
-                # Cancellation cannot forcibly stop an uncooperative thread;
-                # do not block the event loop waiting for it to finish.
-                pool.shutdown(wait=False, cancel_futures=True)
+
+        try:
+            if sequential:
+                return [await run(action) for action in action_events]
+            return list(
+                await asyncio.gather(*(run(action) for action in action_events))
+            )
         except asyncio.CancelledError as exc:
-            # Do not await unfinished workers. A late result must not mutate
-            # the snapshot that the caller will persist during cancellation.
+            # Late completions must not change the results persisted on interrupt.
             with completed_lock:
                 results = completed.copy()
             raise _ToolBatchCancelled(results) from exc
+        finally:
+            # A tool that ignores interrupt must not block the event loop.
+            pool.shutdown(wait=False, cancel_futures=True)
 
     async def _arun_safe(
         self,
@@ -240,9 +227,8 @@ class ParallelToolExecutor:
         locks are acquired on the worker thread, not the event-loop
         thread.
 
-        When *executor* is ``None`` the asyncio default pool is used
-        (suitable for one-off / single-action calls); batch callers
-        should pass a dedicated pool so concurrent tool calls don't
+        When *executor* is ``None`` the asyncio default pool is used;
+        batch callers should pass a dedicated pool so tool calls don't
         contend with other ``run_in_executor`` users on the shared
         default pool.
 

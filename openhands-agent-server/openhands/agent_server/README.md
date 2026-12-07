@@ -27,7 +27,7 @@ make build
 The server can be started using Python's module execution:
 
 ```bash
-# Start with default settings (host: 0.0.0.0, port: 8000)
+# Start with default settings (host: 127.0.0.1, or 0.0.0.0 when SESSION_API_KEY is set; port: 8000)
 uv run python -m openhands.agent_server
 
 # Start with custom host and port
@@ -39,7 +39,7 @@ uv run python -m openhands.agent_server --reload
 
 ### Command Line Options
 
-- `--host`: Host to bind to (default: `0.0.0.0`)
+- `--host`: Host to bind to (default: `127.0.0.1`, or `0.0.0.0` when a session API key is configured). Without a credential the server refuses to bind a non-loopback host unless `OH_AUTH_DISABLED=true`
 - `--port`: Port to bind to (default: `8000`)
 - `--reload`: Enable auto-reload
 
@@ -53,6 +53,7 @@ The server can be configured using environment variables or a JSON configuration
 |----------|-------------|---------|
 | `OPENHANDS_AGENT_SERVER_CONFIG_PATH` | Path to JSON configuration file | `workspace/openhands_agent_server_config.json` |
 | `SESSION_API_KEY` | API key for authentication (optional) | None |
+| `OH_AUTH_DISABLED` | Allow starting on a non-loopback host with no credential configured | `false` |
 | `OH_SECRET_KEY` | Secret key for encrypting sensitive data (LLM API keys, secrets) in stored conversations. **Required for persistence across restarts.** Falls back to the first session API key. | None |
 | `OH_PREVIOUS_SECRET_KEYS` | Earlier secret keys, used only to decrypt, as a JSON list (or `OH_PREVIOUS_SECRET_KEYS_0`, `_1`, ...). See [Rotating the key](#rotating-the-key). | None |
 | `OH_CONVERSATION_RUNTIME` | Conversation runtime execution mode: `local` (in-process) or `docker` (isolated per-conversation containers). | `local` |
@@ -112,10 +113,22 @@ It is **disabled by default** and does nothing unless a deployment opts in.
 | Feature | What it collects | Where it goes |
 |---|---|---|
 | **Telemetry** (this section) | Allowlisted lifecycle/failure events. Never prompts, messages, file contents, paths, secrets, request/response bodies, or tracebacks. | PostHog, when configured |
-| **LLM completion logging** (`log_completions`) | Full prompts, responses, and raw provider payloads — deliberately high fidelity for debugging. | Local disk only |
-| **Laminar / OpenTelemetry tracing** | Distributed traces and spans for latency analysis. | Your OTel/Laminar backend |
+| **LLM completion logging** (`LLM.log_completions_to_file`) | Full prompts, responses, and raw provider payloads for debugging. | The configured folder or completion-log callback. Agent-server can stream these records through completion-log events. |
+| **Laminar / OpenTelemetry tracing** | Model/tool spans, timing, usage and SDK LLM message content when tracing is configured. | Your configured OTel/Laminar backend |
 
 Nothing from completion logging or tracing is ever forwarded to telemetry.
+
+The completion-logging option belongs to the SDK and also works in standalone
+SDK programs. Its default is `false`. Tracing is enabled separately through
+observability configuration, such as an OTLP endpoint or Laminar initialization.
+Completion logging remains useful for debugging with a folder or callback.
+
+`log_completions` is a deprecated alias for `log_completions_to_file`. Internally,
+`Telemetry.completion_logging_enabled` replaces `Telemetry.log_enabled`. Both old
+names remain accepted during the deprecation period. The SDK keeps old and new
+values synchronized and includes the old keys in serialized settings for older
+SDK/server consumers. Supplying conflicting values for both names raises an
+error. Deprecation begins in v1.63.0, with removal scheduled for v1.68.0.
 
 #### Consent
 

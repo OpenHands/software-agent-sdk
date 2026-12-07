@@ -38,7 +38,7 @@ ARG ENABLE_VSCODE=true
 # newly published Debian packages have a three-day observation period.
 ####################################################################################
 FROM python:3.13.15-slim-trixie AS python-runtime
-FROM node:24.22.2-trixie-slim AS node-runtime
+FROM node:24.22.3-trixie-slim AS node-runtime
 
 # pip 26.2.2 vendors urllib3 2.7.0 (CVE-2026-97689) and msgpack 1.1.2
 # (GHSA-6v7p-g79w-8964), and no pip release vendors the fixed versions yet.
@@ -93,7 +93,16 @@ ARG APT_OPTS="-o Acquire::Retries=5 -o Acquire::http::Timeout=120 -o Acquire::ht
 # CVE-2026-109518, root code execution through a download-verification
 # bypass), first published in snapshot 20261104T120337Z. debian:trixie-slim
 # already ships apt 3.0.4, so older snapshots fail to install apt-utils.
-ARG DEBIAN_SNAPSHOT=20261105T000000Z
+# zlib 1:1.3.dfsg+really1.3.1-1+deb13u1 (CVE-2026-76844, CVE-2026-85091)
+# first appears in trixie-security snapshot 20261107T075304Z.
+# 20261114 skips the three-day window to pick up linux-libc-dev 6.12.117-1
+# (DSA-6628-1: CVE-2026-98466, CVE-2026-98715, CVE-2026-98853, CVE-2026-99109,
+# CVE-2026-99281, CVE-2026-99288), first published in snapshot 20261113T212035Z.
+# 20261123 picks up krb5 1.21.3-5+deb13u2 and linux-libc-dev 6.12.118-1, first
+# published in trixie-security snapshots 20261122T195129Z and 20261122T200302Z.
+# 20261124 picks up chromium 156.0.8078.108-1~deb13u1, first published in
+# trixie-security snapshot 20261123T041347Z.
+ARG DEBIAN_SNAPSHOT=20261124T000000Z
 
 COPY --from=python-runtime /usr/local /usr/local
 COPY --from=node-runtime /usr/local/bin/node /usr/local/bin/node
@@ -301,13 +310,13 @@ RUN set -eux; \
     rm -rf /var/lib/apt/lists/*; \
     ARCH=$(uname -m); \
     case "$ARCH" in \
-      x86_64|amd64) NARCH=x64; NODE_SHA256=48cc0e21e048790e54c0cf5749c2725005313d652651c40b7a21feb9697aaf75;; \
-      aarch64|arm64) NARCH=arm64; NODE_SHA256=eb187837a2230d4047161ac0be008584e16b46f726e9c9490ee35dc6b17d9ba8;; \
+      x86_64|amd64) NARCH=x64; NODE_SHA256=4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb;; \
+      aarch64|arm64) NARCH=arm64; NODE_SHA256=6e51a2ada00f0011cc266f65d98922b403d7ad88f809ca2aa615a5fe1ce6e86c;; \
       *) echo "Unsupported architecture for ACP providers: '$ARCH'" >&2; exit 1;; \
     esac; \
-    NODE_TARBALL="/tmp/node-v24.22.2-linux-${NARCH}.tar.xz"; \
+    NODE_TARBALL="/tmp/node-v24.22.3-linux-${NARCH}.tar.xz"; \
     curl -fsSL --retry 5 --retry-delay 2 --retry-connrefused \
-        "https://nodejs.org/dist/v24.22.2/node-v24.22.2-linux-${NARCH}.tar.xz" -o "$NODE_TARBALL"; \
+        "https://nodejs.org/dist/v24.22.3/node-v24.22.3-linux-${NARCH}.tar.xz" -o "$NODE_TARBALL"; \
     echo "$NODE_SHA256  $NODE_TARBALL" | sha256sum -c -; \
     tar -xJ --strip-components=1 -C "$ACP_NODE_DIR" -f "$NODE_TARBALL"; \
     rm -f "$NODE_TARBALL"; \
@@ -534,9 +543,17 @@ ARG CODE_SERVER_VERSION="4.145.0"
 ARG CODE_SERVER_AMD64_SHA256=771bf6038658034d7caf509fcc44af50f0b8bdac5e738177b6cf9c4181dd3382
 ARG CODE_SERVER_ARM64_SHA256=425d3bc5167c85dc070427d2aa93760083b02aec852ea9ce75c2906c99138f45
 # code-server's bundled Node must stay at or above the version that fixed
-# the Brotli decoder overflow (CVE-2026-111497). This is a floor, not an
-# exact pin, so upstream patch bumps do not churn the image build.
-ARG CODE_SERVER_NODE_MIN_VERSION=24.22.1
+# the Brotli decoder overflow (CVE-2026-111497) and the 19 CVEs in
+# CERTFR-2026-AVI-1531. This is a floor, not an exact pin, so upstream patch
+# bumps do not churn the image build.
+ARG CODE_SERVER_NODE_MIN_VERSION=24.22.3
+# Official Node builds used to replace the editor's bundled Node while the
+# bundled copy is below the floor above. Raise the floor and its digests
+# together, and keep it at or above the node-runtime stage pin (a guard
+# test checks both). Digests are the linux 64-bit tarballs listed in
+# nodejs.org/dist/v${CODE_SERVER_NODE_MIN_VERSION}/SHASUMS256.txt.
+ARG CODE_SERVER_NODE_AMD64_SHA256=061ec3e3062115705b56b51fa9cc330ab50d34b6969387d4e4b1a50c6809acc2
+ARG CODE_SERVER_NODE_ARM64_SHA256=261af2af250dfd7e9f25cf151d1b2713a0adf8f10a9ad116c4947f68627affe8
 # Minimum undici the editor may ship with (7.29.1 in 4.145.0 is vulnerable
 # to CVE-2026-109383, CVE-2026-109829, CVE-2026-109869, CVE-2026-87018).
 # If the bundled copy is below this floor it is replaced with exactly this
@@ -551,17 +568,46 @@ RUN set -eux; \
     esac; \
     CODE_SERVER_NODE="${CODE_SERVER_ROOT}/lib/node"; \
     case "$(uname -m)" in \
-      x86_64) arch=amd64; sha256="${CODE_SERVER_AMD64_SHA256}";; \
-      aarch64) arch=arm64; sha256="${CODE_SERVER_ARM64_SHA256}";; \
+      x86_64) arch=amd64; sha256="${CODE_SERVER_AMD64_SHA256}"; \
+              node_arch=x64; node_sha256="${CODE_SERVER_NODE_AMD64_SHA256}";; \
+      aarch64) arch=arm64; sha256="${CODE_SERVER_ARM64_SHA256}"; \
+               node_arch=arm64; node_sha256="${CODE_SERVER_NODE_ARM64_SHA256}";; \
       *) echo "Unsupported code-server architecture" >&2; exit 1;; \
     esac; \
-    wget -O /tmp/code-server.tar.gz "https://github.com/coder/code-server/releases/download/v${CODE_SERVER_VERSION}/code-server-${CODE_SERVER_VERSION}-linux-${arch}.tar.gz"; \
+    curl -fsSL --retry 5 --retry-delay 2 --retry-connrefused \
+        -o /tmp/code-server.tar.gz "https://github.com/coder/code-server/releases/download/v${CODE_SERVER_VERSION}/code-server-${CODE_SERVER_VERSION}-linux-${arch}.tar.gz"; \
     echo "${sha256}  /tmp/code-server.tar.gz" | sha256sum -c -; \
     mkdir -p "${CODE_SERVER_ROOT}"; \
     tar -xzf /tmp/code-server.tar.gz -C "${CODE_SERVER_ROOT}" --strip-components=1; \
     rm /tmp/code-server.tar.gz; \
     cp "${CODE_SERVER_ROOT}/lib/vscode/bin/remote-cli/code-server" "${CODE_SERVER_ROOT}/lib/vscode/bin/remote-cli/code"; \
     BUNDLED_NODE_VERSION=$("${CODE_SERVER_NODE}" --version | sed 's/^v//'); \
+    # Self-retiring Node floor: replace the bundled binary only while it is
+    # below CODE_SERVER_NODE_MIN_VERSION, the way the undici block below
+    # replaces a vulnerable bundled copy. Once code-server ships at or above
+    # the floor, the download is skipped and only the check remains.
+    if [ "$(printf '%s\n%s\n' "${CODE_SERVER_NODE_MIN_VERSION}" "${BUNDLED_NODE_VERSION}" | sort -V | head -n1)" != "${CODE_SERVER_NODE_MIN_VERSION}" ]; then \
+        NODE_TMP=$(mktemp -d); \
+        curl -fsSL --retry 5 --retry-delay 2 --retry-connrefused \
+            -o "${NODE_TMP}/node.tar.gz" "https://nodejs.org/dist/v${CODE_SERVER_NODE_MIN_VERSION}/node-v${CODE_SERVER_NODE_MIN_VERSION}-linux-${node_arch}.tar.gz"; \
+        echo "${node_sha256}  ${NODE_TMP}/node.tar.gz" | sha256sum -c -; \
+        tar -xzf "${NODE_TMP}/node.tar.gz" -C "${NODE_TMP}" --strip-components=2 \
+            "node-v${CODE_SERVER_NODE_MIN_VERSION}-linux-${node_arch}/bin/node"; \
+        # The editor's native add-ons (node-pty, @parcel/watcher, ...) load
+        # only under the Node ABI they were compiled for. A replacement from
+        # another major would pass the floor check and break VS Code
+        # terminals at runtime, so refuse it here; move CODE_SERVER_VERSION
+        # to a release built on that major instead.
+        BUNDLED_NODE_ABI=$("${CODE_SERVER_NODE}" -p process.versions.modules); \
+        REPLACEMENT_NODE_ABI=$("${NODE_TMP}/node" -p process.versions.modules); \
+        if [ "${BUNDLED_NODE_ABI}" != "${REPLACEMENT_NODE_ABI}" ]; then \
+            echo "Node ${CODE_SERVER_NODE_MIN_VERSION} (ABI ${REPLACEMENT_NODE_ABI}) cannot replace code-server's bundled Node ${BUNDLED_NODE_VERSION} (ABI ${BUNDLED_NODE_ABI})" >&2; \
+            exit 1; \
+        fi; \
+        cp "${NODE_TMP}/node" "${CODE_SERVER_NODE}"; \
+        rm -rf "${NODE_TMP}"; \
+        BUNDLED_NODE_VERSION=$("${CODE_SERVER_NODE}" --version | sed 's/^v//'); \
+    fi; \
     if [ "$(printf '%s\n%s\n' "${CODE_SERVER_NODE_MIN_VERSION}" "${BUNDLED_NODE_VERSION}" | sort -V | head -n1)" != "${CODE_SERVER_NODE_MIN_VERSION}" ]; then \
         echo "code-server bundled Node ${BUNDLED_NODE_VERSION} is below required floor ${CODE_SERVER_NODE_MIN_VERSION}" >&2; \
         exit 1; \
@@ -599,6 +645,10 @@ RUN --mount=type=bind,from=builder,source=/agent-server/openhands-agent-server/o
     chown -R ${USERNAME}:${USERNAME} "${CODE_SERVER_ROOT}/lib/vscode/extensions"
 
 # --- Docker ---
+# Pin the executable to include the x/net fix for CVE-2026-78669.
+ARG BUILDX_VERSION=0.39.0
+ARG BUILDX_AMD64_SHA256=5fb31a097304fbf6dd4038649a0decf32c2b9510e4047acd7d68b9d700c46194
+ARG BUILDX_ARM64_SHA256=722cdcdfdd6f3fb943fa1ba75102d057feb18ba72aab93b1b0a8cf2b2b48a25f
 RUN set -eux; \
     case ",$INSTALL_CAPABILITIES," in \
       *,docker,*) ;; \
@@ -633,6 +683,22 @@ RUN set -eux; \
     # Configure Docker daemon with MTU 1450 to prevent packet fragmentation issues
     mkdir -p /etc/docker; \
     echo '{"mtu": 1450}' > /etc/docker/daemon.json
+
+# Replace the apt-provided plugin in place so no vulnerable duplicate remains.
+RUN set -eux; \
+    case ",$INSTALL_CAPABILITIES," in \
+      *,docker,*) ;; \
+      *) echo "INSTALL_CAPABILITIES excludes docker; skipping Buildx"; exit 0;; \
+    esac; \
+    case "$(dpkg --print-architecture)" in \
+      amd64) buildx_arch=amd64; buildx_sha256="$BUILDX_AMD64_SHA256" ;; \
+      arm64) buildx_arch=arm64; buildx_sha256="$BUILDX_ARM64_SHA256" ;; \
+      *) echo "Unsupported Buildx architecture" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL --retry 5 "https://github.com/docker/buildx/releases/download/v${BUILDX_VERSION}/buildx-v${BUILDX_VERSION}.linux-${buildx_arch}" -o /tmp/docker-buildx; \
+    echo "$buildx_sha256  /tmp/docker-buildx" | sha256sum -c -; \
+    install -m 0755 /tmp/docker-buildx /usr/libexec/docker/cli-plugins/docker-buildx; \
+    rm /tmp/docker-buildx
 
 # --- GitHub CLI ---
 RUN set -eux; \
