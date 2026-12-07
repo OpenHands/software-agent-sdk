@@ -1545,7 +1545,6 @@ class EventService:
             observability_parent_span_context=self.stored.observability_parent_span_context,
             mcp_tool_provider=self.mcp_tool_provider,
             mcp_startup_budget=MCP_STARTUP_BUDGET_SECONDS,
-            _allow_tools_before_pickup=True,
         )
 
         conversation.set_confirmation_policy(self.stored.confirmation_policy)

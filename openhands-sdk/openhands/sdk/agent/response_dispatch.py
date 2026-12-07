@@ -95,13 +95,6 @@ class ResponseDispatchMixin:
     if TYPE_CHECKING:
         critic: CriticBase | None
 
-        def _can_dispatch_before_turn_pickup(
-            self,
-            conversation: LocalConversation,
-            message: Message,
-            on_event: ConversationCallbackType,
-        ) -> bool: ...
-
         def _get_action_event(
             self,
             tool_call: MessageToolCall,
@@ -130,8 +123,6 @@ class ResponseDispatchMixin:
             conversation: LocalConversation,
             action_events: list[ActionEvent],
             on_event: ConversationCallbackType,
-            *,
-            before_pickup: bool = False,
         ) -> None: ...
 
         def _requires_user_confirmation(
@@ -171,11 +162,6 @@ class ResponseDispatchMixin:
         stream: StreamContext | None = None,
     ) -> None:
         """Handle LLM response containing tool calls."""
-        before_pickup = self._can_dispatch_before_turn_pickup(
-            conversation, message, on_event
-        )
-        if not before_pickup:
-            conversation._wait_for_turn_pickup()
         if not all(isinstance(c, TextContent) for c in message.content):
             logger.warning(
                 "LLM returned tool calls but message content is not all "
@@ -230,11 +216,6 @@ class ResponseDispatchMixin:
         tool call runs in its own thread and multiple calls are scheduled
         concurrently via :func:`asyncio.gather`.
         """
-        before_pickup = self._can_dispatch_before_turn_pickup(
-            conversation, message, on_event
-        )
-        if not before_pickup:
-            await conversation._await_turn_pickup()
         if not all(isinstance(c, TextContent) for c in message.content):
             logger.warning(
                 "LLM returned tool calls but message content is not all "
@@ -272,12 +253,7 @@ class ResponseDispatchMixin:
             return
 
         if action_events:
-            if before_pickup:
-                await self._aexecute_actions(
-                    conversation, action_events, on_event, before_pickup=True
-                )
-            else:
-                await self._aexecute_actions(conversation, action_events, on_event)
+            await self._aexecute_actions(conversation, action_events, on_event)
 
         self._maybe_emit_vllm_tokens(llm_response, on_event)
 

@@ -4368,7 +4368,6 @@ class ACPAgent(AgentBase):
 
             for attempt in range(max_retries + 1):
                 try:
-                    conversation._wait_for_turn_pickup()
                     response = self._executor.run_async(_prompt)
                     break
                 except TimeoutError:
@@ -4545,7 +4544,6 @@ class ACPAgent(AgentBase):
             max_retries = _ACP_PROMPT_MAX_RETRIES
             for attempt in range(max_retries + 1):
                 try:
-                    await conversation._await_turn_pickup()
                     # Schedule the ACP prompt on the portal loop (where the
                     # connection lives); await the future back on the caller
                     # loop.  Shield the portal task from wait_for timeout so

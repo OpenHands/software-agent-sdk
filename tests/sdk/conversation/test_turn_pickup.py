@@ -7,7 +7,6 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import ClassVar
 from unittest.mock import MagicMock
@@ -25,7 +24,6 @@ from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.conversation.turn_pickup import (
     SOCKET_ENV,
     TIMEOUT_ENV,
-    WAIT_MS_ENV,
     TurnPickupHook,
 )
 from openhands.sdk.event import (
@@ -144,7 +142,6 @@ def endpoint(monkeypatch):
     TIMELINE.clear()
     d = FakeEndpoint()
     monkeypatch.setenv(SOCKET_ENV, d.path)
-    monkeypatch.delenv(WAIT_MS_ENV, raising=False)
     yield d
     d.close()
 
@@ -215,7 +212,9 @@ def _user_events(events):
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
-def test_default_pickup_gate_at_pickup_before_actions(tmp_path, endpoint, mode):
+def test_pickup_links_queued_messages_without_changing_tool_order(
+    tmp_path, endpoint, mode
+):
     from openhands.sdk.hooks import HookConfig, HookEventType
 
     hooks = HookConfig.model_validate(
@@ -242,7 +241,6 @@ def test_default_pickup_gate_at_pickup_before_actions(tmp_path, endpoint, mode):
             assert processor.hook_manager.has_hooks(HookEventType.PRE_TOOL_USE)
             _run(conversation, mode)
         _wait_until(lambda: len(_pickups(conversation)) == 1)
-        assert TIMELINE.index("ack") < TIMELINE.index("hook")
         assert TIMELINE.index("hook") < TIMELINE.index("event:ActionEvent")
         assert TIMELINE.index("event:ActionEvent") < TIMELINE.index("tool")
         events = conversation.state.events
@@ -252,8 +250,7 @@ def test_default_pickup_gate_at_pickup_before_actions(tmp_path, endpoint, mode):
         assert event.message_ids == message_ids
         assert event.parent_id == message_ids[-1]
         assert event.status == "acknowledged"
-        assert event.wait_ms == 50
-        assert event.ack_before_release == 1
+        assert event.wait_ms is None and event.ack_before_release is None
         pickup_ns = event.pickup_realtime_ns
         assert pickup_ns is not None and before_pickup <= pickup_ns <= time.time_ns()
         assert UUID(hex=event.pickup_id).hex == event.pickup_id
@@ -280,11 +277,9 @@ def test_default_pickup_gate_at_pickup_before_actions(tmp_path, endpoint, mode):
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
-@pytest.mark.parametrize("wait_ms", [0, 10])
 def test_background_pickup_survives_tools_and_overlapping_pickup(
-    tmp_path, endpoint, mode, monkeypatch, wait_ms
+    tmp_path, endpoint, mode
 ):
-    monkeypatch.setenv(WAIT_MS_ENV, str(wait_ms))
     endpoint.release.clear()
     conversation = _conversation(
         tmp_path,
@@ -308,8 +303,6 @@ def test_background_pickup_survives_tools_and_overlapping_pickup(
         skipped = _pickups(conversation)[0]
         assert skipped.status == "skipped"
         assert skipped.reason == "hook already in flight"
-        assert skipped.wait_ms == 0
-        assert skipped.ack_before_release is None
         assert len(endpoint.requests) == 1
         assert TIMELINE.count("tool") == 2
         assert "ack" not in TIMELINE
@@ -320,8 +313,6 @@ def test_background_pickup_survives_tools_and_overlapping_pickup(
         ids = [m.id for m in _user_events(conversation.state.events)]
         assert first.message_ids == ids[:2]
         assert first.status == "acknowledged"
-        assert first.wait_ms == wait_ms
-        assert first.ack_before_release == 0
         assert first.pickup_id == endpoint.requests[0]["pickup_id"]
         assert second.message_ids == ids[2:]
         assert second.pickup_id != first.pickup_id
@@ -329,10 +320,7 @@ def test_background_pickup_survives_tools_and_overlapping_pickup(
         conversation.close()
 
 
-def test_new_pickup_does_not_wait_on_preceding_text_turn(
-    tmp_path, endpoint, monkeypatch
-):
-    monkeypatch.setenv(WAIT_MS_ENV, "2000")
+def test_new_pickup_does_not_wait_on_preceding_text_turn(tmp_path, endpoint):
     endpoint.release.clear()
     conversation = _conversation(
         tmp_path, _reply("first"), _tool_call(), _reply("done")
@@ -349,18 +337,14 @@ def test_new_pickup_does_not_wait_on_preceding_text_turn(
 
         endpoint.release.set()
         _wait_until(lambda: len(_pickups(conversation)) == 2)
-        first, second = _pickups(conversation)
-        assert first.ack_before_release == 0
+        _, second = _pickups(conversation)
         assert second.reason == "hook already in flight"
     finally:
         conversation.close()
 
 
 @pytest.mark.parametrize("original", ["A", "C"])
-def test_late_ack_records_release_before_response(
-    tmp_path, endpoint, monkeypatch, original
-):
-    monkeypatch.setenv(WAIT_MS_ENV, "0")
+def test_tool_mutates_before_hook_response(tmp_path, endpoint, monkeypatch, original):
     endpoint.release.clear()
     marker = tmp_path / "workspace" / "marker"
     marker.parent.mkdir()
@@ -388,17 +372,14 @@ def test_late_ack_records_release_before_response(
         assert pickup.pickup_id == endpoint.requests[0]["pickup_id"]
         assert pickup.status == "acknowledged"
         assert pickup.receipt == {**endpoint.receipt, "detail": ""}
-        assert pickup.wait_ms == 0
-        assert pickup.ack_before_release == 0
     finally:
         conversation.close()
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
-def test_nonresponsive_peer_does_not_delay_tools_after_first_gate(
+def test_nonresponsive_peer_times_out_without_delaying_tools(
     tmp_path, endpoint, mode, monkeypatch
 ):
-    monkeypatch.setenv(WAIT_MS_ENV, "10")
     monkeypatch.setenv(TIMEOUT_ENV, "0.2")
     endpoint.release.clear()
     conversation = _conversation(
@@ -505,7 +486,6 @@ def test_egress_does_not_report_abandoned_messages(tmp_path, endpoint):
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_acp_pickups_only_the_prompt_sent(tmp_path, endpoint, mode, monkeypatch):
-    monkeypatch.setenv(WAIT_MS_ENV, "0")
     endpoint.release.clear()
     endpoint.mode = "acknowledged"
     endpoint.reason = "provider detail"
@@ -546,7 +526,6 @@ async def test_acp_pickups_only_the_prompt_sent(tmp_path, endpoint, mode, monkey
         assert event.message_ids == [expected.id]
         assert event.status == "acknowledged"
         assert event.receipt["detail"] == "provider detail"
-        assert event.wait_ms == 0
         assert len(endpoint.requests) == 1
     finally:
         conversation.close()
@@ -590,13 +569,11 @@ def test_unusable_hook_responses_fail_open(endpoint, invalid_reply):
     hook = TurnPickupHook(endpoint.path)
     pickup = hook.start(str(uuid4()), ["message"], time.time_ns(), results.append)
     assert pickup is not None
-    pickup.wait_before_mutation()
     _wait_until(lambda: bool(results))
     assert results == [
         {
             "pickup_id": pickup.id,
             "status": "error",
-            "wait_ms": 50,
             "reason": "hook request failed",
         }
     ]
@@ -626,7 +603,6 @@ def test_bad_reply_settles_and_trips_shared_cooldown(endpoint, status):
     snap = TurnPickupHook(endpoint.path, timeout=1)
     pickup = snap.start(conversation_id, ["message"], time.time_ns(), results.append)
     assert pickup is not None
-    pickup.wait_before_mutation()
     _wait_until(lambda: bool(results))
     assert results[0]["status"] == "error"
     assert (
@@ -642,7 +618,7 @@ def test_bad_reply_settles_and_trips_shared_cooldown(endpoint, status):
 
 def test_recovery_probe_and_busy_reply_are_fail_open(endpoint, monkeypatch):
     monkeypatch.setattr(turn_pickup_module, "RETRY_SECONDS", 0)
-    snap = TurnPickupHook(endpoint.path, wait_ms=2000)
+    snap = TurnPickupHook(endpoint.path)
     conversation_id = str(uuid4())
     results = []
 
@@ -657,20 +633,15 @@ def test_recovery_probe_and_busy_reply_are_fail_open(endpoint, monkeypatch):
 
     request("error")
     _wait_until(lambda: len(results) == 1 and not snap._endpoint.active)
-    busy = request("skipped", "busy")
-    assert not busy.gated
+    request("skipped", "busy")
     _wait_until(lambda: len(results) == 2 and not snap._endpoint.active)
     assert results[1]["receipt"]["detail"] == "busy"
 
     endpoint.release.clear()
-    probe = request("acknowledged")
-    probe.wait_before_mutation()
-    assert probe.pending
+    request("acknowledged")
     endpoint.release.set()
     _wait_until(lambda: len(results) == 3 and not snap._endpoint.active)
-    assert results[2].get("ack_before_release") == 0
-    endpoint.release.clear()
-    assert request("acknowledged").gated
+    assert results[2]["status"] == "acknowledged"
 
 
 def test_healthy_busy_reply_does_not_open_cooldown(endpoint):
@@ -689,102 +660,21 @@ def test_healthy_busy_reply_does_not_open_cooldown(endpoint):
     next_pickup = snap.start(
         conversation_id, ["message"], time.time_ns(), results.append
     )
-    assert next_pickup is not None and next_pickup.gated
-
-
-def test_zero_wait_can_observe_ack_before_release(endpoint):
-    results = []
-    snap = TurnPickupHook(endpoint.path, wait_ms=0)
-    pickup = snap.start(str(uuid4()), ["message"], time.time_ns(), results.append)
-    assert pickup is not None
-    _wait_until(lambda: bool(results))
-    pickup.wait_before_mutation()
-    assert results[0]["status"] == "acknowledged"
-    assert results[0].get("ack_before_release") == 1
-
-
-@pytest.mark.asyncio
-async def test_sync_and_async_waiters_share_gate_and_cancellation(
-    endpoint, monkeypatch
-):
-    endpoint.release.clear()
-    snap = TurnPickupHook(endpoint.path, wait_ms=1000)
-    results = []
-    pickup = snap.start(str(uuid4()), ["message"], time.time_ns(), results.append)
-    assert pickup is not None
-    entered = threading.Event()
-    original = pickup._gate_budget
-
-    def budget():
-        remaining = original()
-        entered.set()
-        return remaining
-
-    monkeypatch.setattr(pickup, "_gate_budget", budget)
-    async_wait = asyncio.create_task(pickup.await_before_mutation())
-    await asyncio.sleep(0)
-    assert entered.is_set()
-    deadline = pickup._gate_deadline
-    entered.clear()
-    sync_wait = asyncio.create_task(asyncio.to_thread(pickup.wait_before_mutation))
-    assert await asyncio.to_thread(entered.wait, 0.5)
-    assert pickup._gate_deadline == deadline
-    async_wait.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await async_wait
-    assert pickup.pending
-    assert not sync_wait.done()
-    endpoint.release.set()
-    await sync_wait
-    _wait_until(lambda: bool(results))
-    assert results[0].get("ack_before_release") == 1
+    assert next_pickup is not None
 
 
 def test_deadline_is_absolute_and_late_reply_is_ignored(endpoint):
     endpoint.release.clear()
     results = []
-    snap = TurnPickupHook(endpoint.path, timeout=0.07, wait_ms=0)
+    snap = TurnPickupHook(endpoint.path, timeout=0.07)
     pickup = snap.start(str(uuid4()), ["message"], time.time_ns(), results.append)
     assert pickup is not None
     _wait_until(lambda: bool(endpoint.requests))
-    _wait_until(lambda: not pickup.pending)
+    _wait_until(lambda: not snap._endpoint.active)
     endpoint.release.set()
     _wait_until(lambda: "ack" in TIMELINE)
     _wait_until(lambda: bool(results))
     assert [r["status"] for r in results] == ["error"]
-
-
-def test_sync_gate_releases_conversation_state_lock(tmp_path, endpoint, monkeypatch):
-    from openhands.sdk.conversation.turn_pickup import TurnPickup
-
-    monkeypatch.setenv(WAIT_MS_ENV, "50")
-    endpoint.release.clear()
-    conversation = _conversation(tmp_path, _tool_call(), _reply("done"))
-    gated = threading.Event()
-    acquired = threading.Event()
-    original = TurnPickup.wait_before_mutation
-
-    def gate(pickup):
-        gated.set()
-        assert acquired.wait(0.25)
-        original(pickup)
-
-    def access_state():
-        assert gated.wait(3)
-        with conversation.state:
-            acquired.set()
-
-    monkeypatch.setattr(TurnPickup, "wait_before_mutation", gate)
-    thread = threading.Thread(target=access_state)
-    thread.start()
-    try:
-        conversation.send_message("run tool")
-        conversation.run()
-        assert acquired.is_set()
-        assert "tool" in TIMELINE
-    finally:
-        thread.join(timeout=3)
-        conversation.close()
 
 
 def _hold_pickup_after_recording_action(tmp_path, endpoint):
@@ -819,95 +709,6 @@ def _hold_pickup_after_recording_action(tmp_path, endpoint):
     return conversation
 
 
-def test_direct_tool_and_replay_wait_on_the_same_pickup(
-    tmp_path, endpoint, monkeypatch
-):
-    from openhands.sdk.conversation.turn_pickup import TurnPickup
-
-    monkeypatch.setenv(WAIT_MS_ENV, "1000")
-    conversation = _hold_pickup_after_recording_action(tmp_path, endpoint)
-    replay_log = tmp_path / "replay"
-    initialized = tmp_path / "initialized"
-    executed = []
-    waiting = []
-    shared = threading.Event()
-    original_wait = TurnPickup.wait_before_mutation
-    original_initialize = conversation._ensure_agent_ready
-    original_execute = RecordExecutor.__call__
-
-    def wait(pickup):
-        waiting.append(pickup.id)
-        if len(waiting) == 2:
-            shared.set()
-        original_wait(pickup)
-
-    def initialize():
-        initialized.touch()
-        original_initialize()
-
-    def execute(executor, action, conversation=None):
-        executed.append(action.note)
-        return original_execute(executor, action, conversation)
-
-    monkeypatch.setattr(TurnPickup, "wait_before_mutation", wait)
-    monkeypatch.setattr(conversation, "_ensure_agent_ready", initialize)
-    monkeypatch.setattr(RecordExecutor, "__call__", execute)
-    try:
-        with ThreadPoolExecutor(max_workers=2) as pool, conversation.state:
-            direct = pool.submit(
-                conversation.execute_tool, RecordTool.name, RecordAction(note="direct")
-            )
-            replay = pool.submit(conversation.rerun_actions, replay_log)
-            try:
-                assert shared.wait(0.75)
-                assert conversation.state._lock.owned()
-                assert not initialized.exists()
-                assert not replay_log.exists()
-                assert not executed
-            finally:
-                endpoint.release.set()
-            assert direct.result(timeout=2).text == "recorded"
-            assert replay.result(timeout=2)
-        assert waiting == [endpoint.requests[0]["pickup_id"]] * 2
-        assert sorted(executed) == ["", "direct"]
-        assert replay_log.is_dir()
-        _wait_until(lambda: bool(_pickups(conversation)))
-        assert _pickups(conversation)[0].ack_before_release == 1
-    finally:
-        conversation.close()
-
-
-@pytest.mark.parametrize("entry_point", ["direct", "replay"])
-async def test_sync_tool_call_on_event_loop_releases_without_waiting(
-    tmp_path, endpoint, monkeypatch, entry_point
-):
-    from openhands.sdk.conversation.turn_pickup import TurnPickup
-
-    monkeypatch.setenv(WAIT_MS_ENV, "1000")
-    conversation = await asyncio.to_thread(
-        _hold_pickup_after_recording_action, tmp_path, endpoint
-    )
-
-    def forbidden_wait(pickup):
-        pytest.fail("sync tool entry must not wait for pickup on an event-loop thread")
-
-    monkeypatch.setattr(TurnPickup, "wait_before_mutation", forbidden_wait)
-    try:
-        if entry_point == "direct":
-            assert conversation.execute_tool(RecordTool.name, RecordAction()).text == (
-                "recorded"
-            )
-        else:
-            assert conversation.rerun_actions(tmp_path / "replay")
-        endpoint.release.set()
-        await asyncio.to_thread(_wait_until, lambda: bool(_pickups(conversation)))
-        pickup = _pickups(conversation)[0]
-        assert pickup.status == "acknowledged"
-        assert pickup.ack_before_release == 0
-    finally:
-        conversation.close()
-
-
 def test_concurrent_requests_have_bounded_admission_and_skipped_receipts(endpoint):
     endpoint.release.clear()
     hook = TurnPickupHook(endpoint.path)
@@ -938,11 +739,7 @@ def test_bad_timeout_disables_pickup_opt_in(endpoint, monkeypatch, invalid):
     assert TurnPickupHook.from_env() is None
 
 
-@pytest.mark.parametrize("wait_ms", [0, 10])
-def test_close_cancels_pending_background_pickup(
-    tmp_path, endpoint, monkeypatch, wait_ms
-):
-    monkeypatch.setenv(WAIT_MS_ENV, str(wait_ms))
+def test_close_cancels_pending_background_pickup(tmp_path, endpoint):
     endpoint.release.clear()
     conversation = _conversation(
         tmp_path, _tool_call(), _reply("done"), delete_on_close=False
@@ -966,29 +763,8 @@ def test_close_cancels_pending_background_pickup(
         conversation.close()
 
 
-@pytest.mark.parametrize(
-    ("value", "expected"),
-    [
-        (None, 50),
-        ("0", 0),
-        ("50", 50),
-        ("10", 10),
-        ("2000", 2000),
-        ("-1", None),
-        ("2001", None),
-        ("bad", None),
-    ],
-)
-def test_pickup_gate_mode(endpoint, monkeypatch, value, expected):
-    if value is not None:
-        monkeypatch.setenv(WAIT_MS_ENV, value)
-    hook = TurnPickupHook.from_env()
-    assert (hook.wait_ms if hook is not None else None) == expected
-
-
-def test_pickup_gate_config_does_not_enable_pickup_without_socket(monkeypatch):
+def test_pickup_requires_socket(monkeypatch):
     monkeypatch.delenv(SOCKET_ENV, raising=False)
-    monkeypatch.setenv(WAIT_MS_ENV, "0")
     assert TurnPickupHook.from_env() is None
 
 
@@ -1043,7 +819,9 @@ def test_resume_only_notifies_unrecorded_queued_pickups(tmp_path, endpoint, arch
         first, second = _pickups(reopened)
         assert first.id == prior.id and first.pickup_id == prior.pickup_id
         assert first.message_ids == [consumed.id]
-        if archive != "current":
+        if archive == "current":
+            assert first.wait_ms == 50
+        else:
             assert first.wait_ms is None and first.pickup_realtime_ns is None
             assert first.receipt == {"capture_id": prior.pickup_id, "status": "ready"}
         assert second.message_ids == [queued.id]

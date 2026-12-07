@@ -19,7 +19,7 @@ class TurnPickupEvent(Event):
     pickup_realtime_ns: int | None = None
     wait_ms: int | None = Field(
         default=None,
-        description="Wait budget in milliseconds, or zero when no wait was enabled.",
+        description="Historical wait budget in milliseconds.",
     )
     status: TurnPickupStatus
     reason: str | None = None
@@ -33,7 +33,7 @@ class TurnPickupEvent(Event):
                 ge=0,
                 le=1,
                 description=(
-                    "1 if the SDK observed the acknowledgment before releasing a "
+                    "Historical ordering. 1 if acknowledgment preceded release of a "
                     "potentially mutating operation, 0 if release came first. "
                     "Omitted if unknown."
                 ),

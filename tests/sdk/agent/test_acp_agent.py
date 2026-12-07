@@ -2348,7 +2348,6 @@ class TestACPAgentAstep:
         )
         conversation = MagicMock()
         conversation.state = state
-        conversation._await_turn_pickup = AsyncMock()
         return conversation
 
     def test_astep_overrides_default_agentbase_implementation(self):

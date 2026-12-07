@@ -330,7 +330,6 @@ class LocalConversation(BaseConversation):
         mcp_startup_budget: float | None = None,
         _parent_llm_call_context: LLMCallContext | None = None,
         _mcp_config_from_parent: bool = False,
-        _allow_tools_before_pickup: bool = False,
         **_: object,
     ):
         """Initialize the conversation.
@@ -613,9 +612,6 @@ class LocalConversation(BaseConversation):
         # Compose the base callback chain (visualizer -> default -> user callbacks)
         base_callback = BaseConversation.compose_callbacks(composed_list)
         self._base_callback = base_callback  # Store for _ensure_plugins_loaded
-        self._allow_tools_before_pickup = (
-            _allow_tools_before_pickup and visualizer is None and file_store is None
-        )
 
         # Defer all hook setup to _ensure_plugins_loaded() for consistency
         # This runs on first run()/send_message() call and handles both
@@ -2789,9 +2785,6 @@ class LocalConversation(BaseConversation):
             parent_id = message_ids[-1]
             if parent_id not in events:
                 return
-            previous_pickup = self._turn_pickup
-            if previous_pickup is not None:
-                previous_pickup.retire_gate()
             pickup_seq = events.get_seq(-1)
             timestamp = datetime.now().isoformat()
 
@@ -2818,34 +2811,6 @@ class LocalConversation(BaseConversation):
                     self._abandon_turn_pickup("conversation closed")
         except Exception:
             logger.debug("Could not start turn pickup hook", exc_info=True)
-
-    def _wait_for_turn_pickup(self, *, skip_wait_on_event_loop: bool = False) -> None:
-        pickup = self._turn_pickup
-        if pickup is None or not pickup.pending:
-            return
-        if not pickup.gated:
-            pickup.release_before_mutation()
-            return
-        if skip_wait_on_event_loop:
-            try:
-                asyncio.get_running_loop()
-            except RuntimeError:
-                pass
-            else:
-                pickup.release_before_mutation()
-                return
-        with self._released_state_lock():
-            pickup.wait_before_mutation()
-
-    async def _await_turn_pickup(self) -> None:
-        pickup = self._turn_pickup
-        if pickup is None or not pickup.pending:
-            return
-        if pickup.gated:
-            async with self._released_state_lock_during_io():
-                await pickup.await_before_mutation()
-        else:
-            pickup.release_before_mutation()
 
     def _abandon_turn_pickup(self, reason: str) -> None:
         pickup, self._turn_pickup = self._turn_pickup, None
@@ -2910,7 +2875,6 @@ class LocalConversation(BaseConversation):
                         if find_pending_ask_back(self._state.walk_back()) is not None:
                             break
                         if self._hook_processor is not None:
-                            self._wait_for_turn_pickup()
                             should_stop, feedback = self._hook_processor.run_stop(
                                 reason="agent_finished"
                             )
@@ -3151,7 +3115,6 @@ class LocalConversation(BaseConversation):
                         if find_pending_ask_back(self._state.walk_back()) is not None:
                             break
                         if self._hook_processor is not None:
-                            await self._await_turn_pickup()
                             should_stop, feedback = self._hook_processor.run_stop(
                                 reason="agent_finished"
                             )
@@ -4095,7 +4058,6 @@ class LocalConversation(BaseConversation):
             KeyError: If a tool from the original conversation is not available.
                 This is a configuration error (different from execution failure).
         """
-        self._wait_for_turn_pickup(skip_wait_on_event_loop=True)
         # Ensure agent is initialized (loads plugins and initializes tools)
         self._ensure_agent_ready()
 
@@ -4198,7 +4160,6 @@ class LocalConversation(BaseConversation):
             KeyError: If the tool is not found in the agent's tools
             NotImplementedError: If the tool has no executor
         """
-        self._wait_for_turn_pickup(skip_wait_on_event_loop=True)
         # Ensure agent is initialized (loads plugins and initializes tools)
         self._ensure_agent_ready()
 
