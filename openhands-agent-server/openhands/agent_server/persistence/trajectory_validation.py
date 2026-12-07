@@ -1,6 +1,6 @@
 import hashlib
 import json
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import asdict, dataclass, field
 from heapq import heapify, heappop, heappush
@@ -31,6 +31,7 @@ from openhands.agent_server.persistence.trajectory_archive import (
     read_segments,
     verified_bytes,
 )
+from openhands.agent_server.persistence.trajectory_diagnostics import Diagnostics
 from openhands.agent_server.persistence.trajectory_provider_census import (
     ProviderFingerprintVersion,
     ProviderRequestObservation,
@@ -630,7 +631,9 @@ def compare(
     legacy: Candidate | None,
     *,
     ingress_receipts: Iterable[IngressReceipt] | None = None,
+    _diagnostics: Diagnostics | None = None,
 ) -> dict[str, Any]:
+    diagnostics = _diagnostics or Diagnostics(admission.conversation_id)
     scope = _admission_scope(admission, ingress_receipts)
     verified = {"shadow": shadow.evidence, "legacy": legacy.evidence if legacy else {}}
     stores = {
@@ -665,6 +668,11 @@ def compare(
         if not has_final_hop and not any(provider_gaps)
         else []
     )
+    if not has_final_hop:
+        diagnostics.add(
+            "unverified:provider_request_boundary_unverified",
+            _PROVIDER_BOUNDARY_UNVERIFIED,
+        )
     if len(_identities(shadow.runs)) != len(shadow.runs):
         gaps.append("duplicate_run_identity")
     if admission.witness is None:
@@ -672,8 +680,20 @@ def compare(
     else:
         if admission.witness.native_events != shadow.native_events:
             gaps.append("native_event_inventory_mismatch")
+            diagnostics.inventory_mismatch(
+                "native_event_inventory_mismatch",
+                "event_id",
+                admission.witness.native_events,
+                shadow.native_events,
+            )
         if admission.witness.provider_attempts != shadow.provider_attempts:
             gaps.append("provider_attempt_inventory_mismatch")
+            diagnostics.inventory_mismatch(
+                "provider_attempt_inventory_mismatch",
+                "attempt_id",
+                admission.witness.provider_attempts,
+                shadow.provider_attempts,
+            )
         if admission.witness.operation_order != shadow.operation_order:
             gaps.append("operation_inventory_mismatch")
         if set(admission.witness.child_runs) != shadow.child_runs:
@@ -717,7 +737,7 @@ def compare(
         f"unproven_ingress_dispatch:{ref}"
         for ref in scope.requested_input_dispatches.keys() - ingress_dispatches.keys()
     }
-    return {
+    report = {
         "conversation_id": admission.conversation_id,
         "origin": admission.origin,
         "externally_enumerated": admission.externally_enumerated,
@@ -771,6 +791,12 @@ def compare(
             "utility_actions": sorted(shadow.utility_actions),
         },
     }
+    tags = diagnostics.report(report, {**scope.input_events, **input_events}, shadow)
+    report["shadow_diagnostics"] = tags
+    report["shadow_diagnostic_counts"] = dict(
+        sorted(Counter(tag["code"] for tag in tags).items())
+    )
+    return report
 
 
 def compare_verified_archive(
@@ -789,6 +815,7 @@ def compare_verified_archive(
     checksum = hashlib.sha256(
         encode({"seal": seal.model_dump(), "seal_ref": seal_ref.model_dump()}) + b"\n"
     )
+    diagnostics = Diagnostics(admission.conversation_id)
 
     def decoded_records() -> Iterator[DecodedRecord]:
         for item in read_segments(store, seal):
@@ -796,6 +823,7 @@ def compare_verified_archive(
                 encode({"record": item.record.model_dump(), "payloads": item.payloads})
                 + b"\n"
             )
+            diagnostics.observe(item.record)
             yield item
 
     shadow = coverage(
@@ -804,7 +832,9 @@ def compare_verified_archive(
         provider_fingerprint_version=admission.provider_fingerprint_version,
         witness_evidence=admission.evidence if admission.witness is not None else None,
     )
-    report = compare(admission, shadow, legacy, ingress_receipts=ingress)
+    report = compare(
+        admission, shadow, legacy, ingress_receipts=ingress, _diagnostics=diagnostics
+    )
     report["shadow_archive"] = {
         "watermark": seal.through,
         "segments": len(seal.segments),

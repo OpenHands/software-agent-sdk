@@ -27,6 +27,7 @@ from openhands.agent_server.persistence.trajectory_validation import (
     CandidateSource,
     WitnessFacts,
     _provider_census_gap,
+    compare,
     compare_verified_archive,
     read_witness,
     select,
@@ -131,9 +132,18 @@ def test_provider_inventory_finds_a_call_missing_from_both_spools(enrolled_archi
         assert report["provider_requests_verified"] is (not requests)
         if requests:
             assert "provider_request_count:0/1" in report["shadow_gaps"]
+            assert report["shadow_diagnostics"] == [
+                {
+                    "code": "integrity:provider_request_count",
+                    "scope": "conversation",
+                    "ids": {"conversation_id": manifest.conversation_id},
+                    "detail": "provider_request_count:0/1",
+                }
+            ]
             assert report["shadow_eligible"] is False
             assert report["delivery_authorization"] is None
         else:
+            assert report["shadow_diagnostics"] == []
             assert report["shadow_eligible"] is True
             assert (
                 report["delivery_authorization"]["provider_requests_verified"] is True
@@ -536,6 +546,14 @@ def test_comparison_rejects_reordered_native_events(tmp_path, enrolled_archive):
     )
     assert not any(report["stores"]["shadow"].values())
     assert report["shadow_gaps"] == ["native_event_inventory_mismatch"]
+    assert report["shadow_diagnostics"] == [
+        {
+            "code": "integrity:native_event_inventory_mismatch",
+            "scope": "conversation",
+            "ids": {"conversation_id": admission.conversation_id},
+            "detail": "native_event_inventory_mismatch",
+        }
+    ]
     assert report["delivery_authorization"] is None
 
 
@@ -674,6 +692,127 @@ def test_comparison_verifies_legacy_tool_outcome_projection(
         else:
             assert "reconciled_legacy_tool_outcomes_sha256" not in authorization
     assert report["stores"]["shadow"]["conflicting"] == ([conflict] if conflict else [])
+
+
+@pytest.mark.parametrize("cost_status", ["ambiguous_responses_usage", None])
+def test_comparison_scopes_incomplete_format_and_attempt_usage_evidence(
+    tmp_path, cost_status
+):
+    journal = Journal(tmp_path / "shadow", "conversation")
+    journal.append("run_start", {}, run_id="run")
+    journal.append(
+        "capture_gap",
+        {
+            "gap_id": "error",
+            "kind": "native_tool_outcome",
+            "error_type": "LegacyEventFormat",
+        },
+        run_id="run",
+    )
+    error = AgentErrorEvent(
+        id="error", tool_name="terminal", tool_call_id="tool-call", error="Tool failed"
+    )
+    journal.append(
+        "event",
+        {
+            "event_id": error.id,
+            "event_kind": "AgentErrorEvent",
+            "parent_id": None,
+            "action_id": None,
+        },
+        payloads=(error.model_dump(mode="json"),),
+        run_id="run",
+    )
+    journal.append(
+        "attempt_start",
+        {
+            "attempt_id": "attempt",
+            "request_id": "request",
+            "adapter": "responses",
+            "parameters": {},
+            "input_key": "input",
+            "input_count": 0,
+        },
+        payloads=(None,),
+        run_id="run",
+    )
+    journal.append(
+        "attempt_usage",
+        {
+            "attempt_id": "attempt",
+            "evidence_version": 1,
+            "scope": "conversation",
+            **({"cost_status": cost_status} if cost_status else {}),
+            "cost_source": "provider_usage",
+            "cost_usd": 1.0,
+            "observed_body_cost_usd": 1.0,
+            "estimated_cost_usd": 0.0001,
+            "usage_status": "usage_missing",
+        },
+        run_id="run",
+    )
+    store = DirectoryStore(tmp_path / "archive")
+    ref = seal_journal(journal, store)
+    admission = Admission(
+        conversation_id="conversation",
+        origin="interactive",
+        run_ids={"run"},
+        evidence={},
+    )
+    report = compare_verified_archive(store, ref, admission.model_dump_json().encode())
+
+    assert "native_tool_outcome:LegacyEventFormat" in report["shadow_gaps"]
+    assert "unfinished_run:run" in report["shadow_gaps"]
+    assert not report["shadow_eligible"]
+    assert report["delivery_authorization"] is None
+    by_code = {tag["code"]: tag for tag in report["shadow_diagnostics"]}
+    assert by_code["incomplete:unfinished_run"] == {
+        "code": "incomplete:unfinished_run",
+        "scope": "run",
+        "ids": {"conversation_id": "conversation", "run_id": "run"},
+        "detail": "unfinished_run:run",
+    }
+    assert by_code["format:legacy_tool_outcome"] == {
+        "code": "format:legacy_tool_outcome",
+        "scope": "event",
+        "ids": {
+            "conversation_id": "conversation",
+            "run_id": "run",
+            "event_id": "error",
+            "gap_id": "error",
+        },
+        "detail": "native_tool_outcome:LegacyEventFormat",
+    }
+    for code in ("body_observed", "estimate", "usage_missing"):
+        tag = by_code[f"cost:{code}"]
+        assert tag["scope"] == "attempt"
+        assert tag["ids"] == {
+            "conversation_id": "conversation",
+            "run_id": "run",
+            "attempt_id": "attempt",
+        }
+    assert "cost:provider_usage" not in by_code
+    assert ("cost:ambiguous_responses_usage" in by_code) is bool(cost_status)
+    assert report["shadow_diagnostic_counts"]["cost:usage_missing"] == 1
+
+
+def test_comparison_preserves_unrecognized_gap_and_keeps_code_bounded(enrolled_archive):
+    store, ref, admission, receipts, *_ = enrolled_archive
+    shadow = coverage(
+        read_segments(store, read_seal(store, ref)), collect_provider_requests=True
+    )
+    shadow.observed_gaps.extend(["future_gap:opaque", "future_gap:opaque"])
+    report = compare(
+        admission,
+        shadow,
+        None,
+        ingress_receipts=INGRESS_RECEIPTS.validate_json(encode(receipts)),
+    )
+
+    assert not report["shadow_eligible"]
+    assert report["shadow_gaps"] == ["future_gap:opaque"]
+    assert report["shadow_diagnostic_counts"] == {"unverified:unknown_gap": 1}
+    assert report["shadow_diagnostics"][0]["detail"] == "future_gap:opaque"
 
 
 @pytest.fixture
@@ -1043,6 +1182,14 @@ def test_complete_archive_without_final_hop_is_authorized_with_limitation(
     assert report["shadow_eligible"]
     assert report["shadow_gaps"] == []
     assert report["delivery_limitations"] == ["provider_request_boundary_unverified"]
+    assert report["shadow_diagnostics"] == [
+        {
+            "code": "unverified:provider_request_boundary_unverified",
+            "scope": "conversation",
+            "ids": {"conversation_id": admission.conversation_id},
+            "detail": "provider_request_boundary_unverified",
+        }
+    ]
     proof = report["delivery_authorization"]
     assert proof["schema_version"] == 4
     assert proof["delivery_limitations"] == report["delivery_limitations"]
