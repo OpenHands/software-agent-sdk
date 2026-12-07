@@ -79,6 +79,8 @@ def test_list_directory_recursive(tmp_path):
     (tmp_path / "subdir1" / "file2.txt").write_text("content")
     (tmp_path / "subdir1" / "subdir2").mkdir()
     (tmp_path / "subdir1" / "subdir2" / "file3.txt").write_text("content")
+    (tmp_path / "other").mkdir()
+    (tmp_path / "other" / "file2.txt").touch()
 
     executor = ListDirectoryExecutor(workspace_root=str(tmp_path))
     action = ListDirectoryAction(dir_path=".", recursive=True)
@@ -100,6 +102,7 @@ def test_list_directory_recursive(tmp_path):
 
     text = _tool_message_text(obs)
     assert "subdir1/file2.txt" in text
+    assert "other/file2.txt" in text
     assert "subdir1/subdir2/" in text
     assert "file3.txt" not in text
 
