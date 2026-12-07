@@ -1291,6 +1291,7 @@ def coverage(
     collect_provider_requests: bool = False,
     provider_fingerprint_version: ProviderFingerprintVersion = 1,
     witness_evidence: Mapping[str, str] | None = None,
+    allow_conflicting_evidence: bool = False,
 ) -> Coverage:
     result = Coverage(provider_intervals=[] if collect_provider_requests else None)
     tools = _ToolCoverage(result)
@@ -1313,10 +1314,12 @@ def coverage(
         if evidence is not None:
             key, checksum = evidence
             if key in result.evidence and result.evidence[key] != checksum:
-                raise ArchiveGap(f"Conflicting evidence for {key}")
-            if key in result.evidence:
+                if not allow_conflicting_evidence:
+                    raise ArchiveGap(f"Conflicting evidence for {key}")
+                result.observed_gaps.append(f"conflicting_evidence:{key}")
+            elif key in result.evidence:
                 result.observed_gaps.append(f"duplicate_evidence:{key}")
-            result.evidence[key] = checksum
+            result.evidence.setdefault(key, checksum)
             if record.kind in _OPERATION_KINDS:
                 child = data.get("child_conversation_id", "")
                 result.operation_order.setdefault(child, []).append(key)

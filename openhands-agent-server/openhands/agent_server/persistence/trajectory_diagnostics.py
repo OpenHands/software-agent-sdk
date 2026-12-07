@@ -230,8 +230,8 @@ class Diagnostics:
 
     def _gap(self, detail: str, input_events: dict[str, str]) -> None:
         name, _, ref = detail.partition(":")
-        if name == "duplicate_evidence":
-            self._evidence_gap("integrity:duplicate_evidence", ref, detail)
+        if name in {"duplicate_evidence", "conflicting_evidence"}:
+            self._evidence_gap(f"integrity:{name}", ref, detail)
             return
         if name == "child_operation":
             action, _, child = ref.partition(":")

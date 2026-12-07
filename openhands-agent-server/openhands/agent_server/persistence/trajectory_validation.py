@@ -1,7 +1,7 @@
 import hashlib
 import json
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import asdict, dataclass, field
 from heapq import heapify, heappop, heappush
 from pathlib import PurePosixPath
@@ -31,7 +31,15 @@ from openhands.agent_server.persistence.trajectory_archive import (
     read_segments,
     verified_bytes,
 )
-from openhands.agent_server.persistence.trajectory_diagnostics import Diagnostics
+from openhands.agent_server.persistence.trajectory_diagnostics import (
+    Diagnostic,
+    Diagnostics,
+)
+from openhands.agent_server.persistence.trajectory_lifecycle import (
+    LifecycleSource,
+    LifecycleStatus,
+    read_lifecycle,
+)
 from openhands.agent_server.persistence.trajectory_provider_census import (
     ProviderFingerprintVersion,
     ProviderRequestObservation,
@@ -146,10 +154,9 @@ class IngressReceipt(BaseModel):
 INGRESS_RECEIPTS = TypeAdapter(list[IngressReceipt])
 
 
-class ShadowInspection(BaseModel):
+class _ArchiveBinding(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    schema_version: Literal[1] = 1
     conversation_id: str
     seal_ref: ObjectRef
     through: NonNegativeInt
@@ -158,6 +165,10 @@ class ShadowInspection(BaseModel):
     ingress_receipts_sha256: Hash
     decoded_sha256: Hash
     diagnostics_sha256: Hash
+
+
+class ShadowInspection(_ArchiveBinding):
+    schema_version: Literal[1] = 1
 
 
 class DeliveryAuthorization(BaseModel):
@@ -177,6 +188,17 @@ class DeliveryAuthorization(BaseModel):
     reconciled_legacy_tool_outcomes_sha256: Hash | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+
+
+class ReadableDeliveryAuthorization(_ArchiveBinding):
+    schema_version: Literal[7] = 7
+    verification: Literal["verified", "limited"]
+    provider_requests_verified: bool
+    provider_final_hop_source_sha256: Hash | None
+    delivery_limitations: list[Diagnostic]
+    lifecycle_status: LifecycleStatus
+    lifecycle_sha256: Hash | None
+    lifecycle_revision: str | None
 
 
 def _identity(value: str) -> str:
@@ -453,17 +475,21 @@ def _admission_scope(
         return scope
     conversation_id = _identity(admission.conversation_id)
     groups: dict[str, dict[str, IngressReceipt]] = {}
+    conflicting_refs = set()
     for receipt in ingress_receipts:
         if receipt.conversation_id != conversation_id:
             continue
         ref = receipt.ingress_ref
         phases = groups.setdefault(ref, {})
         if receipt.phase in phases and phases[receipt.phase] != receipt:
-            scope.gaps.append(f"conflicting_ingress:{ref}")
+            conflicting_refs.add(ref)
         phases[receipt.phase] = receipt
 
     inputs = {}
     for ref, phases in groups.items():
+        if ref in conflicting_refs:
+            scope.gaps.append(f"conflicting_ingress:{ref}")
+            continue
         receipts = phases.values()
         run_intents = {receipt.run_requested for receipt in receipts}
         identities = (
@@ -816,16 +842,43 @@ def compare(
 def compare_verified_archive(
     store: ObjectStore,
     seal_ref: ObjectRef,
-    admission_bytes: bytes,
+    admission_bytes: bytes | None = None,
     legacy: Candidate | None = None,
     *,
-    ingress_receipt_bytes: bytes = b"[]",
+    ingress_receipt_bytes: bytes | None = None,
+    lifecycle_source: LifecycleSource | None = None,
+    lifecycle_bytes: bytes | None = None,
+    save_lifecycle: Callable[[bytes | None], None] | None = None,
+    expect_deleted: bool = False,
+    strict: bool = False,
 ) -> dict[str, Any]:
-    admission = Admission.model_validate_json(admission_bytes)
-    ingress = INGRESS_RECEIPTS.validate_json(ingress_receipt_bytes)
     seal = read_seal(store, seal_ref)
+    admission = (
+        Admission.model_validate_json(admission_bytes)
+        if admission_bytes is not None
+        else Admission(
+            conversation_id=seal.conversation_id,
+            origin="unknown",
+            run_ids=set(),
+            evidence={},
+        )
+    )
+    ingress = (
+        INGRESS_RECEIPTS.validate_json(ingress_receipt_bytes)
+        if ingress_receipt_bytes is not None
+        else None
+    )
     if seal.conversation_id != admission.conversation_id:
         raise ArchiveGap("Admission and archive conversation IDs differ")
+    if (observed := admission.provider_request_observation) is not None and _identity(
+        observed.conversation_id
+    ) != _identity(seal.conversation_id):
+        raise ArchiveGap("Provider observation and archive conversation IDs differ")
+    if ingress and not any(
+        receipt.conversation_id == _identity(seal.conversation_id)
+        for receipt in ingress
+    ):
+        raise ArchiveGap("Ingress receipts and archive conversation IDs differ")
     checksum = hashlib.sha256(
         encode({"seal": seal.model_dump(), "seal_ref": seal_ref.model_dump()}) + b"\n"
     )
@@ -845,7 +898,24 @@ def compare_verified_archive(
         collect_provider_requests=admission.expected_provider_requests is not None,
         provider_fingerprint_version=admission.provider_fingerprint_version,
         witness_evidence=admission.evidence if admission.witness is not None else None,
+        allow_conflicting_evidence=True,
     )
+    lifecycle = read_lifecycle(seal.conversation_id, lifecycle_source, lifecycle_bytes)
+    if expect_deleted and lifecycle.status != "present":
+        raise ArchiveGap("Expected a published conversation deletion marker")
+    if admission_bytes is None:
+        diagnostics.add("unverified:missing_admission", "missing_admission")
+    if ingress_receipt_bytes is None:
+        diagnostics.add(
+            "unverified:missing_ingress_receipts", "missing_ingress_receipts"
+        )
+    if lifecycle.status == "unchecked":
+        diagnostics.add(
+            "unverified:conversation_lifecycle_unchecked",
+            "conversation_lifecycle_unchecked",
+        )
+    elif lifecycle.status == "present":
+        diagnostics.add("lifecycle:conversation_deleted", "conversation_deleted")
     report = compare(
         admission, shadow, legacy, ingress_receipts=ingress, _diagnostics=diagnostics
     )
@@ -859,8 +929,8 @@ def compare_verified_archive(
         seal_ref=seal_ref,
         through=seal.through,
         shadow_eligible=report["shadow_eligible"],
-        admission_sha256=digest(admission_bytes),
-        ingress_receipts_sha256=digest(ingress_receipt_bytes),
+        admission_sha256=digest(admission_bytes or b""),
+        ingress_receipts_sha256=digest(ingress_receipt_bytes or b"[]"),
         decoded_sha256=checksum.hexdigest(),
         diagnostics_sha256=digest(encode(report["shadow_diagnostics"])),
     )
@@ -872,7 +942,12 @@ def compare_verified_archive(
         authorization_version = 6
     elif shadow.has_committed_tool_outcomes:
         authorization_version = 5
-    report["delivery_authorization"] = (
+    provider_digest = (
+        observation.source_sha256
+        if observation is not None and report["provider_requests_verified"]
+        else None
+    )
+    strict_authorization = (
         DeliveryAuthorization(
             schema_version=authorization_version,
             conversation_id=seal.conversation_id,
@@ -882,11 +957,7 @@ def compare_verified_archive(
             ingress_receipts_sha256=inspection.ingress_receipts_sha256,
             decoded_sha256=inspection.decoded_sha256,
             provider_requests_verified=report["provider_requests_verified"],
-            provider_final_hop_source_sha256=(
-                observation.source_sha256
-                if observation is not None and report["provider_requests_verified"]
-                else None
-            ),
+            provider_final_hop_source_sha256=provider_digest,
             delivery_limitations=report["delivery_limitations"],
             ingress_input_dispatches_sha256=digest(
                 encode(report["ingress_input_dispatches"])
@@ -895,9 +966,34 @@ def compare_verified_archive(
                 digest(encode(sorted(legacy_outcomes))) if legacy_outcomes else None
             ),
         ).model_dump()
-        if report["shadow_eligible"]
+        if report["shadow_eligible"] and lifecycle.status != "present"
         else None
     )
+    report["strict_delivery_authorization"] = strict_authorization
+    if strict:
+        report["delivery_authorization"] = strict_authorization
+    else:
+        report["delivery_limitations"] = report["shadow_diagnostics"]
+        verified = (
+            report["shadow_eligible"]
+            and report["provider_requests_verified"]
+            and ingress is not None
+            and lifecycle.status == "absent"
+        )
+        report["delivery_authorization"] = ReadableDeliveryAuthorization(
+            **inspection.model_dump(exclude={"schema_version"}),
+            verification="verified" if verified else "limited",
+            provider_requests_verified=report["provider_requests_verified"],
+            provider_final_hop_source_sha256=provider_digest,
+            delivery_limitations=report["delivery_limitations"],
+            lifecycle_status=lifecycle.status,
+            lifecycle_sha256=digest(lifecycle.marker)
+            if lifecycle.marker is not None
+            else None,
+            lifecycle_revision=lifecycle.revision,
+        ).model_dump()
+    if save_lifecycle is not None:
+        save_lifecycle(lifecycle.marker)
     return report
 
 
