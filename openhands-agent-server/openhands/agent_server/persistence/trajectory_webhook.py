@@ -91,12 +91,12 @@ def _parse_response[Model: BaseModel](
 
 def require_receipt_acknowledgment(response: httpx.Response) -> None:
     response.raise_for_status()
+    if not response.content:
+        return
     media_type = response.headers.get("content-type", "").split(";", 1)[0]
+    declared_html = media_type.strip().lower() in {"text/html", "application/xhtml+xml"}
     prefix = response.content[:256].removeprefix(b"\xef\xbb\xbf").lstrip().lower()
-    if prefix and (
-        media_type.strip().lower() in {"text/html", "application/xhtml+xml"}
-        or prefix.startswith((b"<!doctype html", b"<html"))
-    ):
+    if declared_html or prefix.startswith((b"<!doctype html", b"<html")):
         raise _InvalidReceiverResponse(response)
 
 

@@ -419,7 +419,7 @@ async def test_legacy_admission_response_keeps_later_receipts_pending(
                 return httpx.Response(405, headers=headers)
             if fallback == "html":
                 headers["Content-Type"] = "Text/HTML; charset=utf-8"
-                body = b"<title>old receiver</title>"
+                body = b" " * 256 + b"<title>old receiver</title>"
             else:
                 body = b"\xef\xbb\xbf <!doctype html><html>old receiver</html>"
             return httpx.Response(200, content=body, headers=headers)
