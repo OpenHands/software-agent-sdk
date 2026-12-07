@@ -205,12 +205,45 @@ def test_invalid_stream_usage_preserves_capture_and_valid_wire_charge(
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("api", ["responses", "aresponses"])
 @pytest.mark.parametrize(
-    "usage_provider",
-    [{"input_tokens": 100, "output_tokens": 10, "total_tokens": 110, "cost": "1,2"}],
-    indirect=True,
+    ("usage_provider", "reported_cost", "reasoning"),
+    [
+        (
+            {
+                "input_tokens": 100,
+                "output_tokens": 10,
+                "total_tokens": 110,
+                "cost": "1,2",
+            },
+            None,
+            0,
+        ),
+        (
+            {
+                "input_tokens": 100,
+                "output_tokens": 10,
+                "total_tokens": "1,2",
+                "cost": 0.04,
+            },
+            0.04,
+            0,
+        ),
+        (
+            {
+                "input_tokens": 100,
+                "output_tokens": 10,
+                "total_tokens": 110,
+                "input_tokens_details": {"cached_tokens": "n/a"},
+                "output_tokens_details": {"reasoning_tokens": 4},
+                "cost": 0.08,
+            },
+            0.08,
+            4,
+        ),
+    ],
+    indirect=["usage_provider"],
 )
-async def test_responses_malformed_cost_preserves_valid_tokens(
-    usage_provider, tmp_path, monkeypatch, stream, api
+async def test_responses_malformed_usage_preserves_valid_fields(
+    usage_provider, tmp_path, monkeypatch, stream, api, reported_cost, reasoning
 ):
     base_url, calls, _, stream_replies = usage_provider
     stream_replies.append(("0.03", None))
@@ -234,13 +267,20 @@ async def test_responses_malformed_cost_preserves_valid_tokens(
     assert calls == (["0.03"] if stream else [None])
     [metrics] = llm.metrics.token_usages
     assert (metrics.prompt_tokens, metrics.completion_tokens) == (100, 10)
+    assert metrics.reasoning_tokens == reasoning
+    if not stream:
+        assert [cost.cost for cost in llm.metrics.costs] == (
+            [] if reported_cost is None else [reported_cost]
+        )
     with journal.read() as (_, records):
         [evidence] = [row.data for row, _ in records if row.kind == "attempt_usage"]
-    assert evidence["tokens"] == (
-        None if stream else {"prompt_tokens": 100, "completion_tokens": 10}
-    )
-    assert evidence["cost_usd"] == (0.03 if stream else None)
-    assert evidence["cost_source"] == ("provider_header" if stream else None)
+    observed_tokens = {"prompt_tokens": 100, "completion_tokens": 10}
+    if reasoning:
+        observed_tokens["reasoning_tokens"] = reasoning
+    assert evidence["tokens"] == (None if stream else observed_tokens)
+    assert evidence["cost_usd"] == (0.03 if stream else reported_cost)
+    cost_source = "provider_usage" if reported_cost is not None else None
+    assert evidence["cost_source"] == ("provider_header" if stream else cost_source)
 
 
 @pytest.mark.parametrize(
