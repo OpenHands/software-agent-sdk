@@ -66,6 +66,11 @@ class InMemoryAgentProfileStore:
                     "llm_profile_ref": (
                         d.get("llm_profile_ref") if kind == "openhands" else None
                     ),
+                    "available_llm_profile_refs": (
+                        d.get("available_llm_profile_refs")
+                        if kind == "openhands"
+                        else None
+                    ),
                     "mcp_server_refs": d.get("mcp_server_refs"),
                 }
             )
@@ -104,9 +109,12 @@ class InMemoryAgentProfileStore:
         updates = {}
         if p.llm_profile_ref == old_key:
             updates["llm_profile_ref"] = new_ref
-        if p.llm_profile_refs is not None:
-            refs = [new_ref if ref == old_key else ref for ref in p.llm_profile_refs]
-            updates["llm_profile_refs"] = list(dict.fromkeys(refs))
+        if isinstance(p.available_llm_profile_refs, list):
+            refs = [
+                new_ref if ref == old_key else ref
+                for ref in p.available_llm_profile_refs
+            ]
+            updates["available_llm_profile_refs"] = list(dict.fromkeys(refs))
         self._profiles[name] = p.model_copy(update=updates)
 
     def name_for_id(self, profile_id) -> str | None:

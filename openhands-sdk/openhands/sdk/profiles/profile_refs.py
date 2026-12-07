@@ -11,7 +11,7 @@ never the filesystem, so the file store and a cloud DB store reuse them verbatim
 Lock order: agent-profiles before llm-profiles (never the reverse — deadlock).
 A guarded delete/rename holds the re-entrant agent-profiles ``lock()`` across the
 whole scan→mutate window to close the TOCTOU. The FK covers
-``llm_profile_ref`` and ``llm_profile_refs``; ``mcp_server_refs`` are checked
+``llm_profile_ref`` and ``available_llm_profile_refs``; ``mcp_server_refs`` are checked
 at resolve-time (#3717).
 """
 
@@ -58,7 +58,7 @@ def _summary_llm_refs(summary: dict[str, object]) -> list[str]:
     refs: list[str] = []
     if isinstance(ref := summary.get("llm_profile_ref"), str):
         refs.append(ref)
-    extra = summary.get("llm_profile_refs")
+    extra = summary.get("available_llm_profile_refs")
     if isinstance(extra, list):
         refs.extend(ref for ref in extra if isinstance(ref, str))
     return list(dict.fromkeys(refs))

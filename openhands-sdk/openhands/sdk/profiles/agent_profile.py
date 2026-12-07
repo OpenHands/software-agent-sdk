@@ -112,7 +112,7 @@ class AgentProfileInfo(BaseModel):
     agent_kind: str = "openhands"
     revision: int | None = None
     llm_profile_ref: str | None = None
-    llm_profile_refs: list[str] | None = None
+    available_llm_profile_refs: list[str] | Literal["all"] | None = None
     mcp_server_refs: list[str] | None = None
 
 
@@ -244,14 +244,15 @@ class OpenHandsAgentProfile(AgentProfileBase):
             "the referenced LLM profile."
         ),
     )
-    llm_profile_refs: list[str] | None = Field(
+    available_llm_profile_refs: list[str] | Literal["all"] | None = Field(
         default=None,
         min_length=1,
         description=(
-            "Ordered names of saved LLM profiles this agent may use. When more "
-            "than one route is present, launch materializes a RouterLLM with "
-            "`llm_profile_ref` selected as the default route. null preserves "
-            "legacy single-LLM behavior."
+            "LLM profiles this agent may use. A list scopes the agent to those "
+            "saved profiles; 'all' exposes every saved LLM profile at launch; "
+            "null preserves legacy single-LLM behavior. When more than one "
+            "route is available, launch materializes a RouterLLM with "
+            "`llm_profile_ref` selected as the default route."
         ),
     )
     agent: str = Field(
@@ -341,12 +342,15 @@ class OpenHandsAgentProfile(AgentProfileBase):
     )
 
     @model_validator(mode="after")
-    def _normalize_llm_profile_refs(self) -> OpenHandsAgentProfile:
-        if self.llm_profile_refs is None:
+    def _normalize_available_llm_profile_refs(self) -> OpenHandsAgentProfile:
+        if (
+            self.available_llm_profile_refs is None
+            or self.available_llm_profile_refs == "all"
+        ):
             return self
-        refs = [self.llm_profile_ref, *self.llm_profile_refs]
+        refs = [self.llm_profile_ref, *self.available_llm_profile_refs]
         normalized = list(dict.fromkeys(refs))
-        self.llm_profile_refs = normalized
+        self.available_llm_profile_refs = normalized
         return self
 
     @model_validator(mode="before")

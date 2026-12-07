@@ -318,7 +318,7 @@ class AgentProfileStore:
             )
             if rewrote_default:
                 data["llm_profile_ref"] = new_ref
-            refs = data.get("llm_profile_refs")
+            refs = data.get("available_llm_profile_refs")
             if isinstance(refs, list):
                 rewritten = [
                     new_ref
@@ -328,7 +328,7 @@ class AgentProfileStore:
                 ]
                 if rewrote_default and new_ref not in rewritten:
                     rewritten.insert(0, new_ref)
-                data["llm_profile_refs"] = list(dict.fromkeys(rewritten))
+                data["available_llm_profile_refs"] = list(dict.fromkeys(rewritten))
             self._atomic_write(path, json.dumps(data, indent=2))
 
     def list_summaries(self) -> list[dict[str, Any]]:
@@ -336,8 +336,8 @@ class AgentProfileStore:
 
         Reads JSON directly and returns
         ``{id, name, agent_kind, revision, llm_profile_ref,
-        llm_profile_refs, mcp_server_refs}`` per profile (LLM refs are ``None``
-        for ACP profiles). Files
+        available_llm_profile_refs, mcp_server_refs}`` per profile (LLM refs
+        are ``None`` for ACP profiles). Files
         with invalid names, corrupt JSON, or non-dict top-level values are
         skipped with a warning.
         """
@@ -374,8 +374,8 @@ class AgentProfileStore:
                             if agent_kind == "openhands"
                             else None
                         ),
-                        "llm_profile_refs": (
-                            data.get("llm_profile_refs")
+                        "available_llm_profile_refs": (
+                            data.get("available_llm_profile_refs")
                             if agent_kind == "openhands"
                             else None
                         ),

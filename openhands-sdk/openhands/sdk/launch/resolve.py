@@ -93,6 +93,7 @@ def resolve(
     source: AgentProfileSource,
     stores: LaunchStores,
     *,
+    selected_llm_profile_ref: str | None = None,
     llm_profile_ref: str | None = None,
 ) -> ResolvedLaunch:
     """Resolve a stored profile id or a profile into a ``ResolvedLaunch``.
@@ -105,9 +106,10 @@ def resolve(
     profile = (
         _load_stored_profile(source, stores) if isinstance(source, UUID) else source
     )
-    if llm_profile_ref is not None and not isinstance(profile, OpenHandsAgentProfile):
+    selected_ref = _selected_llm_profile_ref(selected_llm_profile_ref, llm_profile_ref)
+    if selected_ref is not None and not isinstance(profile, OpenHandsAgentProfile):
         raise AgentLaunchError(
-            "agent_launch_additions.llm_profile_ref applies only to an "
+            "agent_launch_additions.selected_llm_profile_ref applies only to an "
             "OpenHands Agent Profile"
         )
 
@@ -129,7 +131,7 @@ def resolve(
             profile, catalog, _load_public_skill_names(profile, stores)
         )
         settings = _resolve_openhands(
-            profile, stores, mcp_config, skills, dangling_mcp, llm_profile_ref
+            profile, stores, mcp_config, skills, dangling_mcp, selected_ref
         )
     if not isinstance(settings, OpenHandsAgentSettings | ACPAgentSettings):
         raise AgentLaunchError(f"Unsupported agent kind {settings.agent_kind!r}")
@@ -140,7 +142,7 @@ def resolve(
             revision=profile.revision,
             secret_refs=profile.secret_refs,
             integration_refs=profile.integration_refs,
-            llm_profile_ref=llm_profile_ref,
+            llm_profile_ref=selected_ref,
         ),
     )
 
@@ -151,9 +153,9 @@ def _resolve_openhands(
     mcp_config: dict[str, MCPServer],
     skills: list[Skill],
     dangling_mcp: list[str],
-    llm_profile_ref: str | None,
+    selected_llm_profile_ref: str | None,
 ) -> OpenHandsAgentSettings | ACPAgentSettings:
-    llm_ref = llm_profile_ref or profile.llm_profile_ref
+    llm_ref = selected_llm_profile_ref or profile.llm_profile_ref
     llm, dangling_llm_refs = _load_profile_llm_routes(profile, stores, llm_ref)
     meta_profile, meta_llms, dangling_meta, dangling_meta_llms = _load_meta_profile(
         profile, stores
@@ -225,16 +227,47 @@ def _load_public_skill_names(
         raise LaunchStoreError(f"Skill discovery failed: {exc}") from exc
 
 
-def _profile_llm_refs(profile: OpenHandsAgentProfile, selected_ref: str) -> list[str]:
-    if profile.llm_profile_refs is None:
-        return [selected_ref]
-    return list(dict.fromkeys([selected_ref, *profile.llm_profile_refs]))
+def _selected_llm_profile_ref(
+    selected_llm_profile_ref: str | None, llm_profile_ref: str | None
+) -> str | None:
+    if (
+        selected_llm_profile_ref is not None
+        and llm_profile_ref is not None
+        and selected_llm_profile_ref != llm_profile_ref
+    ):
+        raise AgentLaunchError(
+            "agent_launch_additions.selected_llm_profile_ref and "
+            "agent_launch_additions.llm_profile_ref disagree"
+        )
+    return selected_llm_profile_ref or llm_profile_ref
+
+
+def _profile_llm_refs(
+    profile: OpenHandsAgentProfile, stores: LaunchStores, selected_ref: str
+) -> list[str]:
+    available = profile.available_llm_profile_refs
+    if available == "all":
+        if stores.llm_profile_names is None:
+            raise LaunchStoreError(
+                "Could not list LLM profiles for `available_llm_profile_refs='all'`"
+            )
+        refs = list(dict.fromkeys(stores.llm_profile_names()))
+    elif available is None:
+        refs = [selected_ref]
+    else:
+        refs = list(available)
+        if selected_ref not in refs:
+            raise AgentLaunchError(
+                f"LLM profile {selected_ref!r} is not available to agent profile "
+                f"{profile.name!r}"
+            )
+    return list(dict.fromkeys([selected_ref, *refs]))
 
 
 def _load_profile_llm_routes(
     profile: OpenHandsAgentProfile, stores: LaunchStores, selected_ref: str
 ) -> tuple[LLM | None, list[str]]:
-    refs = _profile_llm_refs(profile, selected_ref)
+    refs = _profile_llm_refs(profile, stores, selected_ref)
     loaded: dict[str, LLM] = {}
     dangling: list[str] = []
     for ref in refs:

@@ -278,13 +278,16 @@ describe('Agent Server generated contract aliases', () => {
     // regenerate the pinned contract from unreleased source or relax checks
     // for other keys.
     assertType<
-      Equal<keyof AgentProfileSummary, keyof GeneratedAgentProfileSummary | 'llm_profile_refs'>
+      Equal<
+        keyof AgentProfileSummary,
+        keyof GeneratedAgentProfileSummary | 'available_llm_profile_refs'
+      >
     >(true);
     assertType<
       Equal<
         keyof OpenHandsAgentProfile,
         | keyof GeneratedOpenHandsAgentProfile
-        | 'llm_profile_refs'
+        | 'available_llm_profile_refs'
         | 'sandbox'
         | 'sandbox_grouping_strategy'
       >
@@ -299,10 +302,12 @@ describe('Agent Server generated contract aliases', () => {
   });
 
   it('keeps multi-LLM routes typed, optional and nullable on OpenHands profiles and save inputs', () => {
-    type ExpectedRoutes = { llm_profile_refs?: string[] | null };
+    type ExpectedRoutes = { available_llm_profile_refs?: string[] | 'all' | null };
     type OpenHandsSaveInput = Extract<AgentProfileSaveInput, { agent_kind: 'openhands' }>;
-    assertType<Equal<Pick<OpenHandsAgentProfile, 'llm_profile_refs'>, ExpectedRoutes>>(true);
-    assertType<Equal<Pick<OpenHandsSaveInput, 'llm_profile_refs'>, ExpectedRoutes>>(true);
+    assertType<Equal<Pick<OpenHandsAgentProfile, 'available_llm_profile_refs'>, ExpectedRoutes>>(
+      true
+    );
+    assertType<Equal<Pick<OpenHandsSaveInput, 'available_llm_profile_refs'>, ExpectedRoutes>>(true);
   });
 
   it('keeps sandbox metadata typed, optional and nullable on profiles and save inputs', () => {

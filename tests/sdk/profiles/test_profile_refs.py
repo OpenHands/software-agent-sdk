@@ -65,7 +65,7 @@ def test_find_referrers_matches_additional_llm_routes(
 ) -> None:
     agent_store.save(
         OpenHandsAgentProfile(
-            name="multi", llm_profile_ref="default", llm_profile_refs=["fast"]
+            name="multi", llm_profile_ref="default", available_llm_profile_refs=["fast"]
         )
     )
 
@@ -77,7 +77,7 @@ def test_cascade_rename_rewrites_multi_llm_routes(
 ) -> None:
     agent_store.save(
         OpenHandsAgentProfile(
-            name="multi", llm_profile_ref="default", llm_profile_refs=["fast"]
+            name="multi", llm_profile_ref="default", available_llm_profile_refs=["fast"]
         )
     )
 
@@ -87,7 +87,7 @@ def test_cascade_rename_rewrites_multi_llm_routes(
     loaded = agent_store.load("multi")
     assert isinstance(loaded, OpenHandsAgentProfile)
     assert loaded.llm_profile_ref == "renamed"
-    assert loaded.llm_profile_refs == ["renamed", "fast"]
+    assert loaded.available_llm_profile_refs == ["renamed", "fast"]
 
 
 # ── cascade_rename ──────────────────────────────────────────────────────────
@@ -98,7 +98,7 @@ def test_cascade_rename_rewrites_additional_route_without_changing_default(
 ) -> None:
     agent_store.save(
         OpenHandsAgentProfile(
-            name="multi", llm_profile_ref="default", llm_profile_refs=["fast"]
+            name="multi", llm_profile_ref="default", available_llm_profile_refs=["fast"]
         )
     )
 
@@ -108,7 +108,7 @@ def test_cascade_rename_rewrites_additional_route_without_changing_default(
     loaded = agent_store.load("multi")
     assert isinstance(loaded, OpenHandsAgentProfile)
     assert loaded.llm_profile_ref == "default"
-    assert loaded.llm_profile_refs == ["default", "renamed-fast"]
+    assert loaded.available_llm_profile_refs == ["default", "renamed-fast"]
 
 
 def test_cascade_rename_rewrites_matching_refs(
