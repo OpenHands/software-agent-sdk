@@ -47,8 +47,8 @@ def test_batch_atomicity_when_observation_forgotten() -> None:
     action2 = create_action_event(llm_response_id, "tool_call_2")
 
     # Create matching observations
-    obs1 = create_observation_event("tool_call_1")
-    obs2 = create_observation_event("tool_call_2")
+    obs1 = create_observation_event(action1)
+    obs2 = create_observation_event(action2)
 
     # Condensation forgets obs1 (but not action1, action2, or obs2)
     # This simulates what might happen if the condenser uses event indices without
@@ -98,9 +98,9 @@ def test_batch_atomicity_when_multiple_observations_forgotten() -> None:
     action2 = create_action_event(llm_response_id, "tool_call_2")
     action3 = create_action_event(llm_response_id, "tool_call_3")
 
-    obs1 = create_observation_event("tool_call_1")
-    obs2 = create_observation_event("tool_call_2")
-    obs3 = create_observation_event("tool_call_3")
+    obs1 = create_observation_event(action1)
+    obs2 = create_observation_event(action2)
+    obs3 = create_observation_event(action3)
 
     # Condensation forgets obs1 and obs2 (but not obs3)
     events = [
@@ -140,14 +140,14 @@ def test_batch_atomicity_different_batches_independent() -> None:
     # First batch
     action1_1 = create_action_event(batch1_id, "tool_call_1")
     action1_2 = create_action_event(batch1_id, "tool_call_2")
-    obs1_1 = create_observation_event("tool_call_1")
-    obs1_2 = create_observation_event("tool_call_2")
+    obs1_1 = create_observation_event(action1_1)
+    obs1_2 = create_observation_event(action1_2)
 
     # Second batch
     action2_1 = create_action_event(batch2_id, "tool_call_3")
     action2_2 = create_action_event(batch2_id, "tool_call_4")
-    obs2_1 = create_observation_event("tool_call_3")
-    obs2_2 = create_observation_event("tool_call_4")
+    obs2_1 = create_observation_event(action2_1)
+    obs2_2 = create_observation_event(action2_2)
 
     # Condensation forgets obs1_1 (from first batch only)
     events = [
@@ -186,7 +186,7 @@ def test_single_action_batch_observation_forgotten() -> None:
     llm_response_id = "response_1"
 
     action = create_action_event(llm_response_id, "tool_call_1")
-    obs = create_observation_event("tool_call_1")
+    obs = create_observation_event(action)
 
     # Condensation forgets the observation
     events = [

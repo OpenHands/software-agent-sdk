@@ -2,16 +2,21 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from openhands.sdk.llm.call_context import (
+    apply_llm_call_context,
+    resolve_llm_call_context,
+)
 from openhands.sdk.llm.options.common import (
-    apply_call_context,
     apply_defaults_if_absent,
     apply_extra_body,
     apply_extra_headers,
+    is_openrouter,
 )
 
 
 if TYPE_CHECKING:
-    from openhands.sdk.llm.llm import LLMCallContext
+    from openhands.sdk.llm.call_context import LLMCallContext
+    from openhands.sdk.llm.utils.litellm_provider import LLMProvider
 
 
 def select_responses_options(
@@ -21,6 +26,7 @@ def select_responses_options(
     include: list[str] | None,
     store: bool | None,
     call_context: LLMCallContext | None = None,
+    gateway_provider: LLMProvider | None = None,
 ) -> dict[str, Any]:
     """Behavior-preserving extraction of _normalize_responses_kwargs."""
     # Apply defaults for keys that are not forced by policy
@@ -82,6 +88,14 @@ def select_responses_options(
         out["prompt_cache_retention"] = llm.prompt_cache_retention
 
     out = apply_extra_body(out, llm)
-    out = apply_call_context(out, llm, call_context)
+    context = resolve_llm_call_context(call_context)
+    apply_llm_call_context(
+        out,
+        context,
+        supports_prompt_cache_key=model_features.supports_prompt_cache_key,
+        openrouter=is_openrouter(llm),
+        gateway_provider=gateway_provider,
+        codex_subscription=llm.is_subscription,
+    )
 
     return out
