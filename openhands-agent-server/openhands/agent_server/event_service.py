@@ -324,6 +324,9 @@ class EventService:
     _closing: bool = field(default=False, init=False)
     _run_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
     _gateway_run_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
+    _model_update_lock: threading.Lock = field(
+        default_factory=threading.Lock, init=False
+    )
     _active_gateway_runs: int = field(default=0, init=False)
     _callback_wrapper: AsyncCallbackWrapper | None = field(default=None, init=False)
     _lease: ConversationLease | None = field(default=None, init=False)
@@ -372,6 +375,15 @@ class EventService:
         """Run ``fn``, which acquires the state lock, off the event loop."""
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self._state_executor, fn, *args)
+
+    async def run_model_update[R](self, fn: Callable[..., R], *args: Any) -> R:
+        """Serialize model changes even when the request is cancelled."""
+
+        def update() -> R:
+            with self._model_update_lock:
+                return fn(*args)
+
+        return await self.run_state_op(update)
 
     async def load_meta(self):
         meta_file = self.conversation_dir / "meta.json"
@@ -2469,9 +2481,7 @@ class EventService:
         """Add a saved LLM profile as a conversation model-router route."""
         if not self._conversation:
             raise ValueError("inactive_service")
-        loop = asyncio.get_running_loop()
-        await loop.run_in_executor(
-            None,
+        await self.run_model_update(
             partial(
                 self._conversation.add_model_router_route,
                 profile_name,
