@@ -180,12 +180,16 @@ def test_provider_inventory_finds_a_call_missing_from_both_spools(enrolled_archi
                 {
                     "code": "integrity:provider_request_count",
                     "scope": "conversation",
-                    "ids": {"conversation_id": manifest.conversation_id},
+                    "ids": {
+                        "conversation_id": manifest.conversation_id,
+                        "expected_positions": "1",
+                    },
                     "detail": "provider_request_count:0/1",
                 }
             ]
             assert report["shadow_eligible"] is False
             assert report["strict_delivery_authorization"] is None
+            assert expected not in encode(delivery).decode()
         else:
             assert report["shadow_diagnostics"] == []
             assert report["shadow_eligible"] is True
@@ -206,6 +210,140 @@ def test_comparison_requires_readable_segments_for_inspection(enrolled_archive):
             ref,
             admission.model_dump_json().encode(),
             ingress_receipt_bytes=encode(receipts),
+        )
+
+
+def test_provider_count_tag_locates_repeated_and_extra_requests(enrolled_archive):
+    store, ref, admission, receipts, *_ = enrolled_archive
+    shadow = coverage(read_segments(store, read_seal(store, ref)))
+    repeated, extra, matched = "1" * 64, "2" * 64, "3" * 64
+    shadow.provider_intervals = [
+        ProviderInterval(extra, 51, 52),
+        ProviderInterval(repeated, 2, 3),
+        ProviderInterval(matched, 5, 6),
+        ProviderInterval(extra, 21, 22),
+    ]
+    report = compare(
+        admission.model_copy(
+            update={"expected_provider_requests": [repeated] * 32 + [matched]}
+        ),
+        shadow,
+        None,
+        ingress_receipts=INGRESS_RECEIPTS.validate_json(encode(receipts)),
+    )
+    assert report["shadow_diagnostics"] == [
+        {
+            "code": "integrity:provider_request_count",
+            "scope": "conversation",
+            "ids": {
+                "conversation_id": admission.conversation_id,
+                "expected_positions": ",".join(str(i) for i in range(1, 17)),
+                "observed_sequences": "21,51",
+            },
+            "detail": "provider_request_count:4/33",
+        }
+    ]
+    assert not report["provider_requests_verified"]
+
+
+@pytest.mark.parametrize("archived", [False, True], ids=["spool", "sealed"])
+def test_corrupt_census_fallback_preserves_independent_witness(
+    tmp_path, monkeypatch, capsys, enrolled_archive, archived
+):
+    store, ref, original, receipts, _, witness = enrolled_archive
+    source = tmp_path / "provider.json"
+    admitted = tmp_path / "admitted.json"
+    inputs = tmp_path / "inputs.json"
+    admitted.write_bytes(encode(sorted(original.run_ids)))
+    inputs.write_bytes(encode(original.expected_inputs))
+    source.write_bytes(b'{"requests": [ malformed private evidence')
+    if archived:
+        witness_store = DirectoryStore(tmp_path / "witness-archive")
+        witness_seal = tmp_path / "witness-seal.json"
+        witness_seal.write_text(seal_journal(witness, witness_store).model_dump_json())
+        journal_seal = tmp_path / "journal-seal.json"
+        journal_seal.write_text(ref.model_dump_json())
+        witness_args = ["witness-archive", str(witness_store.root), str(witness_seal)]
+        journal_args = ["witness-archive", str(store.root), str(journal_seal)]
+    else:
+        witness_args = ["witness", str(witness.path.parent), original.conversation_id]
+        journal_args = ["witness", str(tmp_path / "shadow"), original.conversation_id]
+    args = [
+        "trajectory",
+        *witness_args,
+        "--origin",
+        "interactive",
+        "--admitted-runs",
+        str(admitted),
+        "--expected-inputs",
+        str(inputs),
+        "--expected-through",
+        "4",
+        "--provider-final-hop-requests",
+        str(source),
+    ]
+    monkeypatch.setattr(sys, "argv", args)
+    with pytest.raises(SystemExit) as failure:
+        main()
+    assert failure.value.code == 2
+    assert not capsys.readouterr().out
+
+    fallback = [*args, "--allow-invalid-provider-census"]
+    monkeypatch.setattr(sys, "argv", fallback)
+    main()
+    admission_bytes = capsys.readouterr().out.encode()
+    recovered = Admission.model_validate_json(admission_bytes)
+    assert recovered == original.model_copy(
+        update={
+            "expected_provider_requests": None,
+            "provider_request_observation": None,
+            "provider_census_status": "invalid",
+        }
+    )
+    report = compare_verified_archive(
+        store, ref, admission_bytes, ingress_receipt_bytes=encode(receipts)
+    )
+    assert report["shadow_gaps"] == ["invalid_provider_census"]
+    assert report["strict_delivery_authorization"] is None
+    proof = report["delivery_authorization"]
+    assert proof["schema_version"] == 7
+    assert proof["verification"] == "limited"
+    assert proof["provider_requests_verified"] is False
+    assert proof["provider_final_hop_source_sha256"] is None
+    assert proof["admission_sha256"] == digest(admission_bytes)
+    assert {
+        "code": "unverified:invalid_provider_census",
+        "scope": "conversation",
+        "ids": {"conversation_id": original.conversation_id},
+        "detail": "invalid_provider_census",
+    } in proof["delivery_limitations"]
+    assert b"private evidence" not in encode(report)
+
+    monkeypatch.setattr(sys, "argv", ["trajectory", *journal_args, *fallback[4:]])
+    with pytest.raises(SystemExit) as failure:
+        main()
+    assert failure.value.code == 2
+    assert "Unexpected witness record" in capsys.readouterr().err
+
+    source.write_bytes(encode({"conversation_id": str(uuid4()), "requests": []}))
+    monkeypatch.setattr(sys, "argv", fallback)
+    with pytest.raises(SystemExit) as failure:
+        main()
+    assert failure.value.code == 2
+    assert (
+        "Provider observation and witness conversation IDs differ"
+        in capsys.readouterr().err
+    )
+
+    with pytest.raises(
+        ValueError, match="An invalid census cannot supply provider requests"
+    ):
+        compare_verified_archive(
+            store,
+            ref,
+            original.model_copy(update={"provider_census_status": "invalid"})
+            .model_dump_json()
+            .encode(),
         )
 
 
@@ -263,6 +401,7 @@ def test_compare_cli_authorizes_bare_archive(
     assert {
         "unverified:missing_admission",
         "unverified:missing_ingress_receipts",
+        "unverified:missing_capture_witness_v2",
         "unverified:missing_external_run_inventory",
         "unverified:provider_request_boundary_unverified",
         "unverified:conversation_lifecycle_unchecked",
@@ -968,6 +1107,7 @@ def test_comparison_scopes_incomplete_format_and_attempt_usage_evidence(
             "cost_usd": 1.0,
             "observed_body_cost_usd": 1.0,
             "estimated_cost_usd": 0.0001,
+            "malformed_body_cost": {"type": "string", "source": "wire"},
             "usage_status": "usage_missing",
         },
         run_id="run",
@@ -1013,6 +1153,10 @@ def test_comparison_scopes_incomplete_format_and_attempt_usage_evidence(
             "attempt_id": "attempt",
         }
     assert "cost:provider_usage" not in by_code
+    assert (
+        by_code["cost:malformed_body_cost"]["detail"]
+        == "attempt_usage:malformed_body_cost:wire:string"
+    )
     assert ("cost:ambiguous_responses_usage" in by_code) is bool(cost_status)
     assert report["shadow_diagnostic_counts"]["cost:usage_missing"] == 1
 
