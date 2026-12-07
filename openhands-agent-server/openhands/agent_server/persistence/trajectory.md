@@ -263,6 +263,11 @@ contains a stable `code`, a `scope`, scoped `ids`, and the original `detail`.
 cohort count, select one comparison per seal and evidence basis before summing.
 The report can be produced after the original conversation span has ended.
 
+After reading the verified seal and records, `compare` also emits a private
+`shadow_inspection` descriptor. It binds the pinned seal, watermark, eligibility
+result, input bytes, decoded records, and scoped diagnostics for internal review.
+Only `delivery_authorization` permits strict delivery.
+
 Archive each comparison with the admission inventory. Measure the admitted
 run denominator, explained and unexplained gaps by boundary, sequence
 coverage, readable reasoning, bytes, object writes, append latency and
