@@ -146,6 +146,20 @@ class IngressReceipt(BaseModel):
 INGRESS_RECEIPTS = TypeAdapter(list[IngressReceipt])
 
 
+class ShadowInspection(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    schema_version: Literal[1] = 1
+    conversation_id: str
+    seal_ref: ObjectRef
+    through: NonNegativeInt
+    shadow_eligible: bool
+    admission_sha256: Hash
+    ingress_receipts_sha256: Hash
+    decoded_sha256: Hash
+    diagnostics_sha256: Hash
+
+
 class DeliveryAuthorization(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -840,6 +854,17 @@ def compare_verified_archive(
         "segments": len(seal.segments),
         "bytes": seal_ref.size + sum(segment.object.size for segment in seal.segments),
     }
+    inspection = ShadowInspection(
+        conversation_id=seal.conversation_id,
+        seal_ref=seal_ref,
+        through=seal.through,
+        shadow_eligible=report["shadow_eligible"],
+        admission_sha256=digest(admission_bytes),
+        ingress_receipts_sha256=digest(ingress_receipt_bytes),
+        decoded_sha256=checksum.hexdigest(),
+        diagnostics_sha256=digest(encode(report["shadow_diagnostics"])),
+    )
+    report["shadow_inspection"] = inspection.model_dump()
     observation = admission.provider_request_observation
     legacy_outcomes = shadow.reconciled_legacy_tool_outcome_ids
     authorization_version: Literal[4, 5, 6] = 4
@@ -853,9 +878,9 @@ def compare_verified_archive(
             conversation_id=seal.conversation_id,
             seal_ref=seal_ref,
             through=seal.through,
-            admission_sha256=digest(admission_bytes),
-            ingress_receipts_sha256=digest(ingress_receipt_bytes),
-            decoded_sha256=checksum.hexdigest(),
+            admission_sha256=inspection.admission_sha256,
+            ingress_receipts_sha256=inspection.ingress_receipts_sha256,
+            decoded_sha256=inspection.decoded_sha256,
             provider_requests_verified=report["provider_requests_verified"],
             provider_final_hop_source_sha256=(
                 observation.source_sha256

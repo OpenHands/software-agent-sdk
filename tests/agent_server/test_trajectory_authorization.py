@@ -11,6 +11,7 @@ from pydantic import SecretStr
 
 from openhands.agent_server.persistence.trajectory import main
 from openhands.agent_server.persistence.trajectory_archive import (
+    ArchiveGap,
     DirectoryStore,
     ProviderInterval,
     coverage,
@@ -121,14 +122,32 @@ def enrolled_archive(tmp_path):
 def test_provider_inventory_finds_a_call_missing_from_both_spools(enrolled_archive):
     store, ref, admission, receipts, _, _ = enrolled_archive
     expected = digest(encode(["mock", "input", "generate a title", None]))
+    seal = read_seal(store, ref)
+    decoded = [{"seal": seal.model_dump(), "seal_ref": ref.model_dump()}]
+    decoded.extend(
+        {"record": item.record.model_dump(), "payloads": item.payloads}
+        for item in read_segments(store, seal)
+    )
+    receipt_bytes = json.dumps(receipts).encode()
     for requests in ([], [expected]):
         manifest = admission.model_copy(update={"expected_provider_requests": requests})
+        admission_bytes = manifest.model_dump_json().encode()
         report = compare_verified_archive(
-            store,
-            ref,
-            manifest.model_dump_json().encode(),
-            ingress_receipt_bytes=json.dumps(receipts).encode(),
+            store, ref, admission_bytes, ingress_receipt_bytes=receipt_bytes
         )
+        assert report["shadow_inspection"] == {
+            "schema_version": 1,
+            "conversation_id": manifest.conversation_id,
+            "seal_ref": ref.model_dump(),
+            "through": seal.through,
+            "shadow_eligible": not requests,
+            "admission_sha256": digest(admission_bytes),
+            "ingress_receipts_sha256": digest(receipt_bytes),
+            "decoded_sha256": digest(
+                b"".join(encode(line) + b"\n" for line in decoded)
+            ),
+            "diagnostics_sha256": digest(encode(report["shadow_diagnostics"])),
+        }
         assert report["provider_requests_verified"] is (not requests)
         if requests:
             assert "provider_request_count:0/1" in report["shadow_gaps"]
@@ -148,6 +167,20 @@ def test_provider_inventory_finds_a_call_missing_from_both_spools(enrolled_archi
             assert (
                 report["delivery_authorization"]["provider_requests_verified"] is True
             )
+
+
+def test_comparison_requires_readable_segments_for_inspection(enrolled_archive):
+    store, ref, admission, receipts, *_ = enrolled_archive
+    seal = read_seal(store, ref)
+    (store.root / seal.segments[0].object.key).unlink()
+
+    with pytest.raises(ArchiveGap, match="Unavailable object"):
+        compare_verified_archive(
+            store,
+            ref,
+            admission.model_dump_json().encode(),
+            ingress_receipt_bytes=encode(receipts),
+        )
 
 
 @pytest.mark.parametrize(
