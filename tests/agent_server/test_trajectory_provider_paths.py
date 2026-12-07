@@ -497,7 +497,7 @@ def test_responses_provider_census_verifies_instructions_and_temperature(
         legacy = compare_fingerprints([fingerprint(base)], historical)
         assert legacy["shadow_eligible"] is False
         assert legacy["shadow_gaps"] == ["provider_request_mismatch:1"]
-        assert legacy["delivery_authorization"] is None
+        assert legacy["strict_delivery_authorization"] is None
 
     historical_fields = (
         base
@@ -519,7 +519,7 @@ def test_responses_provider_census_verifies_instructions_and_temperature(
     assert report["shadow_eligible"] is matches
     assert report["shadow"]["responses_stream_tokens_unavailable"] == []
     if matches:
-        assert report["delivery_authorization"] is not None
+        assert report["strict_delivery_authorization"] is not None
     else:
         assert report["shadow_gaps"] == ["provider_request_mismatch:1"]
-        assert report["delivery_authorization"] is None
+        assert report["strict_delivery_authorization"] is None

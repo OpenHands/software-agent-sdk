@@ -1,11 +1,14 @@
 import argparse
 import json
+import re
 import sqlite3
 from pathlib import Path
+from uuid import UUID
 
 from pydantic import TypeAdapter, ValidationError
 
 from openhands.agent_server.persistence.trajectory_archive import (
+    ArchiveGap,
     DirectoryStore,
     Hash,
     ObjectRef,
@@ -15,6 +18,7 @@ from openhands.agent_server.persistence.trajectory_archive import (
     seal_journal,
 )
 from openhands.agent_server.persistence.trajectory_gcs import GCSStore
+from openhands.agent_server.persistence.trajectory_lifecycle import LifecycleSource
 from openhands.agent_server.persistence.trajectory_provider_census import (
     read_final_hop_inventory,
     read_gateway_inventory,
@@ -30,6 +34,7 @@ from openhands.agent_server.persistence.trajectory_validation import (
     verify_candidate,
 )
 from openhands.sdk.observability.trajectory_journal import Journal
+from openhands.sdk.utils.files import atomic_write_text
 
 
 def _store(location: str) -> ObjectStore:
@@ -37,6 +42,23 @@ def _store(location: str) -> ObjectStore:
         return DirectoryStore(Path(location))
 
     return GCSStore(location)
+
+
+_LIFECYCLE_ARCHIVE = re.compile(
+    r"(?P<scope>(?:.*/)?users/[^/]+/trajectory-pilot/(?P<conversation>[^/]+))"
+    r"(?:/(?P<capture>[^/]+))?/journal"
+)
+
+
+def _lifecycle_source(location: str) -> LifecycleSource | None:
+    match = _LIFECYCLE_ARCHIVE.fullmatch(location.rstrip("/"))
+    if match is None:
+        return None
+    if any(part in (".", "..") for part in match[0].split("/")):
+        raise ArchiveGap("Invalid Cloud lifecycle archive scope")
+    if capture := match["capture"]:
+        UUID(capture)
+    return LifecycleSource(_store(match["scope"]), str(UUID(match["conversation"])))
 
 
 def main() -> None:
@@ -83,8 +105,18 @@ def main() -> None:
     verify = commands.add_parser("compare")
     verify.add_argument("store")
     verify.add_argument("seal", type=Path)
-    verify.add_argument("admission", type=Path)
+    verify.add_argument("admission", nargs="?", type=Path)
     verify.add_argument("--ingress-receipts", type=Path)
+    verify.add_argument("--lifecycle", type=Path)
+    verify.add_argument("--lifecycle-out", type=Path)
+    verify.add_argument(
+        "--expect-deleted",
+        action="store_true",
+        help="Require the published marker for a known deletion",
+    )
+    verify.add_argument(
+        "--strict", action="store_true", help="Emit legacy strict proof"
+    )
     # TODO: Remove dual-write comparison after the rollback window and migration.
     # https://github.com/OpenHands/software-agent-sdk/issues/7036
     verify.add_argument("--legacy", type=Path)
@@ -196,24 +228,36 @@ def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
 
     ref = ObjectRef.model_validate_json(args.seal.read_bytes())
     if args.command == "compare":
-        admission_bytes = args.admission.read_bytes()
+        admission_bytes = args.admission.read_bytes() if args.admission else None
         ingress_bytes = (
-            args.ingress_receipts.read_bytes() if args.ingress_receipts else b"[]"
+            args.ingress_receipts.read_bytes() if args.ingress_receipts else None
         )
         legacy = None
         if args.legacy:
             source = CandidateSource.model_validate_json(args.legacy.read_bytes())
             if source.source != "legacy":
                 parser.error("Expected a legacy candidate source")
-            admission = Admission.model_validate_json(admission_bytes)
             legacy = verify_candidate(
-                _store(source.store), source, admission.conversation_id
+                _store(source.store), source, read_seal(store, ref).conversation_id
             )
+
+        def save_lifecycle(marker: bytes | None) -> None:
+            atomic_write_text(args.lifecycle_out, (marker or b"").decode())
+
         report = compare_verified_archive(
-            store, ref, admission_bytes, legacy, ingress_receipt_bytes=ingress_bytes
+            store,
+            ref,
+            admission_bytes,
+            legacy,
+            ingress_receipt_bytes=ingress_bytes,
+            lifecycle_source=_lifecycle_source(args.store),
+            lifecycle_bytes=args.lifecycle.read_bytes() if args.lifecycle else None,
+            save_lifecycle=save_lifecycle if args.lifecycle_out else None,
+            expect_deleted=args.expect_deleted,
+            strict=args.strict,
         )
         print(json.dumps(report, sort_keys=True))
-        if not report["shadow_eligible"]:
+        if args.strict and report["delivery_authorization"] is None:
             raise SystemExit(1)
         return
 

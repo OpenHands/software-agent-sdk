@@ -1,4 +1,5 @@
 import json
+import shutil
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -18,6 +19,10 @@ from openhands.agent_server.persistence.trajectory_archive import (
     read_seal,
     read_segments,
     seal_journal,
+)
+from openhands.agent_server.persistence.trajectory_lifecycle import (
+    LIFECYCLE_OBJECT,
+    LifecycleSource,
 )
 from openhands.agent_server.persistence.trajectory_provider_census import (
     ProviderRequestObservation,
@@ -131,9 +136,15 @@ def test_provider_inventory_finds_a_call_missing_from_both_spools(enrolled_archi
     receipt_bytes = json.dumps(receipts).encode()
     for requests in ([], [expected]):
         manifest = admission.model_copy(update={"expected_provider_requests": requests})
+        observation = manifest.provider_request_observation
+        assert observation is not None
         admission_bytes = manifest.model_dump_json().encode()
         report = compare_verified_archive(
-            store, ref, admission_bytes, ingress_receipt_bytes=receipt_bytes
+            store,
+            ref,
+            admission_bytes,
+            ingress_receipt_bytes=receipt_bytes,
+            lifecycle_source=LifecycleSource(store, manifest.conversation_id),
         )
         assert report["shadow_inspection"] == {
             "schema_version": 1,
@@ -149,6 +160,20 @@ def test_provider_inventory_finds_a_call_missing_from_both_spools(enrolled_archi
             "diagnostics_sha256": digest(encode(report["shadow_diagnostics"])),
         }
         assert report["provider_requests_verified"] is (not requests)
+        delivery = report["delivery_authorization"]
+        assert delivery == {
+            **report["shadow_inspection"],
+            "schema_version": 7,
+            "verification": "limited" if requests else "verified",
+            "provider_requests_verified": not requests,
+            "provider_final_hop_source_sha256": (
+                None if requests else observation.source_sha256
+            ),
+            "delivery_limitations": report["shadow_diagnostics"],
+            "lifecycle_status": "absent",
+            "lifecycle_sha256": None,
+            "lifecycle_revision": None,
+        }
         if requests:
             assert "provider_request_count:0/1" in report["shadow_gaps"]
             assert report["shadow_diagnostics"] == [
@@ -160,12 +185,13 @@ def test_provider_inventory_finds_a_call_missing_from_both_spools(enrolled_archi
                 }
             ]
             assert report["shadow_eligible"] is False
-            assert report["delivery_authorization"] is None
+            assert report["strict_delivery_authorization"] is None
         else:
             assert report["shadow_diagnostics"] == []
             assert report["shadow_eligible"] is True
             assert (
-                report["delivery_authorization"]["provider_requests_verified"] is True
+                report["strict_delivery_authorization"]["provider_requests_verified"]
+                is True
             )
 
 
@@ -181,6 +207,167 @@ def test_comparison_requires_readable_segments_for_inspection(enrolled_archive):
             admission.model_dump_json().encode(),
             ingress_receipt_bytes=encode(receipts),
         )
+
+
+def test_readable_conflicting_records_carry_an_integrity_tag(tmp_path):
+    journal = Journal(tmp_path / "spool", "conversation")
+    journal.append("run_start", {}, run_id="run")
+    journal.append("run_end", {"status": "finished"}, run_id="run", record_id="end-1")
+    journal.append("run_end", {"status": "error"}, run_id="run", record_id="end-2")
+    store = DirectoryStore(tmp_path / "archive")
+    report = compare_verified_archive(store, seal_journal(journal, store))
+    assert report["strict_delivery_authorization"] is None
+    assert {
+        "code": "integrity:conflicting_evidence",
+        "scope": "run",
+        "ids": {"conversation_id": "conversation", "run_id": "run"},
+        "detail": "conflicting_evidence:run_end:run",
+    } in report["delivery_authorization"]["delivery_limitations"]
+
+
+def test_lifecycle_lookup_failure_refuses_comparison(enrolled_archive, monkeypatch):
+    store, ref, admission, receipts, *_ = enrolled_archive
+
+    def failed(key):
+        assert key == LIFECYCLE_OBJECT
+        raise OSError("Lifecycle archive unavailable")
+
+    monkeypatch.setattr(store, "head", failed)
+    with pytest.raises(OSError, match="Lifecycle archive unavailable"):
+        compare_verified_archive(
+            store,
+            ref,
+            admission.model_dump_json().encode(),
+            ingress_receipt_bytes=encode(receipts),
+            lifecycle_source=LifecycleSource(store, admission.conversation_id),
+        )
+
+
+def test_compare_cli_authorizes_bare_archive(
+    tmp_path, monkeypatch, capsys, enrolled_archive
+):
+    store, ref, admission, *_ = enrolled_archive
+    ref_file = tmp_path / "seal.json"
+    ref_file.write_text(ref.model_dump_json())
+    args = ["trajectory", "compare", str(store.root), str(ref_file)]
+    monkeypatch.setattr(sys, "argv", args)
+    main()
+    report = json.loads(capsys.readouterr().out)
+    authorization = report["delivery_authorization"]
+    assert authorization["schema_version"] == 7
+    assert authorization["conversation_id"] == admission.conversation_id
+    assert authorization["verification"] == "limited"
+    assert authorization["admission_sha256"] == digest(b"")
+    assert authorization["ingress_receipts_sha256"] == digest(b"[]")
+    assert report["strict_delivery_authorization"] is None
+    assert {
+        "unverified:missing_admission",
+        "unverified:missing_ingress_receipts",
+        "unverified:missing_external_run_inventory",
+        "unverified:provider_request_boundary_unverified",
+        "unverified:conversation_lifecycle_unchecked",
+    } <= {tag["code"] for tag in authorization["delivery_limitations"]}
+
+    monkeypatch.setattr(sys, "argv", [*args, "--strict"])
+    with pytest.raises(SystemExit) as failure:
+        main()
+    assert failure.value.code == 1
+    assert json.loads(capsys.readouterr().out)["delivery_authorization"] is None
+
+
+@pytest.mark.parametrize("capture_scope", [True, False])
+def test_compare_cli_refreshes_cloud_lifecycle(
+    tmp_path, monkeypatch, capsys, enrolled_archive, capture_scope
+):
+    store, ref, admission, receipts, *_ = enrolled_archive
+    root = (
+        tmp_path
+        / "users"
+        / "owner"
+        / "trajectory-pilot"
+        / UUID(admission.conversation_id).hex
+    )
+    archive = root / uuid4().hex / "journal" if capture_scope else root / "journal"
+    shutil.copytree(store.root, archive)
+    ref_file = tmp_path / "seal.json"
+    admission_file = tmp_path / "admission.json"
+    ingress_file = tmp_path / "ingress.json"
+    lifecycle_file = tmp_path / "lifecycle.json"
+    ref_file.write_text(ref.model_dump_json())
+    admission_file.write_text(admission.model_dump_json())
+    ingress_file.write_bytes(encode(receipts))
+    args = [
+        "trajectory",
+        "compare",
+        str(archive),
+        str(ref_file),
+        str(admission_file),
+        "--ingress-receipts",
+        str(ingress_file),
+        "--lifecycle-out",
+        str(lifecycle_file),
+    ]
+    monkeypatch.setattr(sys, "argv", args)
+    main()
+    before = json.loads(capsys.readouterr().out)["delivery_authorization"]
+    assert before["lifecycle_status"] == "absent"
+    assert before["verification"] == "verified"
+    assert lifecycle_file.read_bytes() == b""
+
+    monkeypatch.setattr(sys, "argv", [*args, "--strict"])
+    main()
+    assert (
+        json.loads(capsys.readouterr().out)["delivery_authorization"]["schema_version"]
+        == 4
+    )
+    monkeypatch.setattr(sys, "argv", [*args, "--expect-deleted"])
+    with pytest.raises(SystemExit) as failure:
+        main()
+    assert failure.value.code == 2
+    assert (
+        "Expected a published conversation deletion marker" in capsys.readouterr().err
+    )
+
+    marker = encode(
+        {
+            "schema": "openhands.trajectory.lifecycle.v1",
+            "conversation_id": str(UUID(admission.conversation_id)),
+            "code": "lifecycle:conversation_deleted",
+            "deleted_at": "2026-12-07T08:30:46.000001Z",
+        }
+    )
+    DirectoryStore(root).put(LIFECYCLE_OBJECT, marker)
+    main()
+    report = json.loads(capsys.readouterr().out)
+    after = report["delivery_authorization"]
+    assert after["lifecycle_status"] == "present"
+    assert after["verification"] == "limited"
+    assert report["strict_delivery_authorization"] is None
+    assert after["decoded_sha256"] == before["decoded_sha256"]
+    assert after["lifecycle_sha256"] == after["lifecycle_revision"] == digest(marker)
+    assert lifecycle_file.read_bytes() == marker
+    assert after["delivery_limitations"] == [
+        {
+            "code": "lifecycle:conversation_deleted",
+            "scope": "conversation",
+            "ids": {"conversation_id": admission.conversation_id},
+            "detail": "conversation_deleted",
+        }
+    ]
+
+    monkeypatch.setattr(sys, "argv", [*args, "--strict"])
+    with pytest.raises(SystemExit) as failure:
+        main()
+    assert failure.value.code == 1
+    assert json.loads(capsys.readouterr().out)["delivery_authorization"] is None
+
+    mismatched = tmp_path / "stale-lifecycle.json"
+    mismatched.write_bytes(marker.replace(b"08:30:46", b"08:30:47"))
+    monkeypatch.setattr(sys, "argv", [*args, "--lifecycle", str(mismatched)])
+    with pytest.raises(SystemExit) as failure:
+        main()
+    assert failure.value.code == 2
+    assert "differs from archive" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -260,7 +447,7 @@ def test_completed_followup_requires_native_dispatch(tmp_path, dispatch):
     unproven = dispatch in {"missing", "off_final_branch"}
     expected_gap = ["unproven_ingress_dispatch:followup"] if unproven else []
     assert report["ingress_gaps"] == expected_gap
-    assert bool(report["delivery_authorization"]) is (not unproven)
+    assert bool(report["strict_delivery_authorization"]) is (not unproven)
     candidate = verify_candidate(
         store,
         CandidateSource(source="shadow", store=str(store.root), archive=seal),
@@ -336,7 +523,7 @@ def test_archived_marker_requires_newly_selected_input(tmp_path, includes_newer_
     expected_gaps = ["unproven_ingress_dispatch:pending"] if includes_newer_user else []
     assert report["shadow_gaps"] == []
     assert report["ingress_gaps"] == expected_gaps
-    assert (report["delivery_authorization"] is None) is includes_newer_user
+    assert (report["strict_delivery_authorization"] is None) is includes_newer_user
     assert report["ingress_input_dispatches"] == {
         "head" if includes_newer_user else "pending": ticket.run_id
     }
@@ -532,7 +719,7 @@ def test_comparison_binds_accepted_ingress_and_decoded_archive(
     assert comparison["shadow_eligible"], comparison
     observation = admission.provider_request_observation
     assert observation is not None
-    assert comparison["delivery_authorization"] == {
+    assert comparison["strict_delivery_authorization"] == {
         "schema_version": 4,
         "provider_requests_verified": True,
         "provider_final_hop_source_sha256": observation.source_sha256,
@@ -576,6 +763,7 @@ def test_comparison_rejects_reordered_native_events(tmp_path, enrolled_archive):
         ref,
         admission.model_dump_json().encode(),
         ingress_receipt_bytes=encode(receipts),
+        lifecycle_source=LifecycleSource(store, admission.conversation_id),
     )
     assert not any(report["stores"]["shadow"].values())
     assert report["shadow_gaps"] == ["native_event_inventory_mismatch"]
@@ -587,7 +775,7 @@ def test_comparison_rejects_reordered_native_events(tmp_path, enrolled_archive):
             "detail": "native_event_inventory_mismatch",
         }
     ]
-    assert report["delivery_authorization"] is None
+    assert report["strict_delivery_authorization"] is None
 
 
 @pytest.mark.parametrize(
@@ -711,7 +899,7 @@ def test_comparison_verifies_legacy_tool_outcome_projection(
         update={"expected_through": read_seal(store, ref).through}
     )
     report = compare_verified_archive(store, ref, admission.model_dump_json().encode())
-    authorization = report["delivery_authorization"]
+    authorization = report["strict_delivery_authorization"]
     if gap:
         assert gap in report["shadow_gaps"]
         assert authorization is None
@@ -797,7 +985,7 @@ def test_comparison_scopes_incomplete_format_and_attempt_usage_evidence(
     assert "native_tool_outcome:LegacyEventFormat" in report["shadow_gaps"]
     assert "unfinished_run:run" in report["shadow_gaps"]
     assert not report["shadow_eligible"]
-    assert report["delivery_authorization"] is None
+    assert report["strict_delivery_authorization"] is None
     by_code = {tag["code"]: tag for tag in report["shadow_diagnostics"]}
     assert by_code["incomplete:unfinished_run"] == {
         "code": "incomplete:unfinished_run",
@@ -1111,7 +1299,7 @@ def test_comparison_rejects_missing_or_reordered_provider_requests(
         if mutation == "remove_capture"
         else "provider_request_mismatch:1",
     ]
-    assert report["delivery_authorization"] is None
+    assert report["strict_delivery_authorization"] is None
 
 
 @pytest.mark.parametrize(
@@ -1167,31 +1355,38 @@ def test_compare_cli_fails_closed(
             str(receipt_file),
         ],
     )
-    with pytest.raises(SystemExit) as failure:
-        main()
-    output = capsys.readouterr()
-    if invalid == "malformed":
-        assert failure.value.code == 2
-        assert "Invalid Admission input" in output.err
-        assert not output.out
-    else:
-        assert failure.value.code == 1
-        report = json.loads(output.out)
-        assert report["shadow_gaps"] == [
-            {
-                "witness": "missing_capture_witness_v2",
-                "omitted_census": "missing_provider_request_inventory",
-                "null_census": "missing_provider_request_inventory",
-                "untyped_census": "missing_provider_request_observation",
-                "foreign_census": "provider_request_observation_conversation_mismatch",
-                "foreign_gateway": "provider_request_observation_conversation_mismatch",
-                "conflicting_gateway": "provider_request_count:0/1",
-            }[invalid]
-        ]
-        assert report["provider_requests_verified"] is (invalid == "witness")
-        assert report["delivery_limitations"] == []
-        assert report["shadow_eligible"] is False
-        assert report["delivery_authorization"] is None
+    if invalid in {"malformed", "foreign_census", "foreign_gateway"}:
+        args = sys.argv
+        for flags in ([], ["--strict"]):
+            monkeypatch.setattr(sys, "argv", [*args, *flags])
+            with pytest.raises(SystemExit) as failure:
+                main()
+            output = capsys.readouterr()
+            assert failure.value.code == 2
+            assert (
+                "Invalid Admission input"
+                if invalid == "malformed"
+                else "Provider observation and archive conversation IDs differ"
+            ) in output.err
+            assert not output.out
+        return
+
+    main()
+    report = json.loads(capsys.readouterr().out)
+    assert report["shadow_gaps"] == [
+        {
+            "witness": "missing_capture_witness_v2",
+            "omitted_census": "missing_provider_request_inventory",
+            "null_census": "missing_provider_request_inventory",
+            "untyped_census": "missing_provider_request_observation",
+            "conflicting_gateway": "provider_request_count:0/1",
+        }[invalid]
+    ]
+    assert report["provider_requests_verified"] is (invalid == "witness")
+    assert report["delivery_limitations"] == report["shadow_diagnostics"]
+    assert report["shadow_eligible"] is False
+    assert report["strict_delivery_authorization"] is None
+    assert report["delivery_authorization"]["verification"] == "limited"
 
 
 @pytest.mark.parametrize("gateway", [False, True])
@@ -1208,13 +1403,17 @@ def test_complete_archive_without_final_hop_is_authorized_with_limitation(
 
     def compare(inventory):
         return compare_verified_archive(
-            store, ref, encode(inventory), ingress_receipt_bytes=encode(receipts)
+            store,
+            ref,
+            encode(inventory),
+            ingress_receipt_bytes=encode(receipts),
+            lifecycle_source=LifecycleSource(store, admission.conversation_id),
         )
 
     report = compare(inventory)
     assert report["shadow_eligible"]
     assert report["shadow_gaps"] == []
-    assert report["delivery_limitations"] == ["provider_request_boundary_unverified"]
+    assert report["delivery_limitations"] == report["shadow_diagnostics"]
     assert report["shadow_diagnostics"] == [
         {
             "code": "unverified:provider_request_boundary_unverified",
@@ -1223,20 +1422,21 @@ def test_complete_archive_without_final_hop_is_authorized_with_limitation(
             "detail": "provider_request_boundary_unverified",
         }
     ]
-    proof = report["delivery_authorization"]
+    proof = report["strict_delivery_authorization"]
     assert proof["schema_version"] == 4
-    assert proof["delivery_limitations"] == report["delivery_limitations"]
+    assert proof["delivery_limitations"] == ["provider_request_boundary_unverified"]
     assert (
         proof["provider_requests_verified"]
         is report["provider_requests_verified"]
         is False
     )
     assert proof["provider_final_hop_source_sha256"] is None
+    assert report["delivery_authorization"]["verification"] == "limited"
 
     del inventory["witness"]
     report = compare(inventory)
     assert report["shadow_gaps"] == ["missing_capture_witness_v2"]
-    assert report["delivery_authorization"] is None
+    assert report["strict_delivery_authorization"] is None
 
 
 @pytest.mark.parametrize(
@@ -1267,7 +1467,7 @@ def test_comparison_rejects_changed_ingress_attribution(
     )
     ingress_ref = UUID(phase["requested"]["ingress_ref"]).hex
     assert f"conflicting_ingress:{ingress_ref}" in report["ingress_gaps"]
-    assert report["delivery_authorization"] is None
+    assert report["strict_delivery_authorization"] is None
 
 
 @pytest.mark.parametrize("changed", [False, True])
@@ -1297,7 +1497,7 @@ def test_comparison_normalizes_uuid_aliases_for_duplicate_phase(
         admission.model_dump_json().encode(),
         ingress_receipt_bytes=receipt_bytes,
     )
-    authorization = report["delivery_authorization"]
+    authorization = report["strict_delivery_authorization"]
     if changed:
         assert f"conflicting_ingress:{alias['ingress_ref']}" in report["ingress_gaps"]
         assert authorization is None
@@ -1382,7 +1582,7 @@ def test_comparison_withholds_authorization(failure, field, enrolled_archive):
     )
     assert report[field]
     assert not report["shadow_eligible"]
-    assert report["delivery_authorization"] is None
+    assert report["strict_delivery_authorization"] is None
 
 
 def test_witness_only_admission_needs_independent_disposition(enrolled_archive):
@@ -1404,7 +1604,7 @@ def test_witness_only_admission_needs_independent_disposition(enrolled_archive):
         store, ref, inventory, ingress_receipt_bytes=encode(receipts)
     )
     assert report["missing_runs"] == report["unenumerated_runs"] == [ticket.run_id]
-    assert report["delivery_authorization"] is None
+    assert report["strict_delivery_authorization"] is None
     run = {
         "kind": "run",
         "conversation_id": admission.conversation_id,
@@ -1419,7 +1619,7 @@ def test_witness_only_admission_needs_independent_disposition(enrolled_archive):
         store, ref, inventory, ingress_receipt_bytes=encode(receipts)
     )
     assert report["cancelled_runs"] == [ticket.run_id]
-    assert report["delivery_authorization"] is not None
+    assert report["strict_delivery_authorization"] is not None
 
 
 def test_migration_requires_inputs_and_final_prefix(enrolled_archive):
@@ -1617,9 +1817,9 @@ def test_coverage_separates_worker_completion_from_native_outcome(tmp_path, outc
         "conversation_error",
     }
     assert report["shadow_eligible"] is eligible
-    assert (report["delivery_authorization"] is not None) is eligible
+    assert (report["strict_delivery_authorization"] is not None) is eligible
     if eligible:
-        assert report["delivery_authorization"]["schema_version"] == 4
+        assert report["strict_delivery_authorization"]["schema_version"] == 4
     assert ("unbound_agent_error:extra-error" in report["shadow_gaps"]) is (
         outcomes == "orphan_tool_error"
     )
@@ -1838,10 +2038,10 @@ def test_committed_event_authorization(tmp_path, case, gap, worker_timing):
     if case == "stripped":
         assert report["stores"]["shadow"]["conflicting"] == ["event:result"]
     if gap is not None or case == "stripped":
-        assert report["delivery_authorization"] is None
+        assert report["strict_delivery_authorization"] is None
     else:
         assert report["shadow_eligible"], report["shadow_gaps"]
-        assert report["delivery_authorization"]["schema_version"] == 5
+        assert report["strict_delivery_authorization"]["schema_version"] == 5
         assert observed.actions["action"] == [status]
 
 
@@ -2021,9 +2221,9 @@ def test_authorizes_only_complete_witnessed_interrupted_workers(tmp_path, case, 
     if case == "unwitnessed":
         assert report["stores"]["shadow"]["unwitnessed"] == ["tool_late_result:late"]
     if gap is not None or case in {"changed_late_bytes", "unwitnessed"}:
-        assert report["delivery_authorization"] is None
+        assert report["strict_delivery_authorization"] is None
     else:
         assert report["shadow_eligible"], report["shadow_gaps"]
-        assert report["delivery_authorization"]["schema_version"] == 5
+        assert report["strict_delivery_authorization"]["schema_version"] == 5
         assert observed.actions == {action_id: ["cancelled"]}
         assert observed.executions == {execution_id: late_status}
