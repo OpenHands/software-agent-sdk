@@ -1,5 +1,6 @@
 from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator, Mapping
 from typing import Literal, Protocol, runtime_checkable
+from weakref import WeakMethod
 
 from litellm.responses.streaming_iterator import (
     MockResponsesAPIStreamingIterator,
@@ -14,6 +15,7 @@ from litellm.types.llms.openai import (
     ResponseCompletedEvent,
     ResponsesAPIResponse,
     ResponsesAPIStreamEvents,
+    ResponsesAPIStreamingResponse,
 )
 from pydantic import BaseModel, ConfigDict, ValidationError
 
@@ -22,7 +24,9 @@ from openhands.sdk.llm.utils.provider_usage import (
     ObservedCostHeader,
     observed_cost_header,
 )
+from openhands.sdk.llm.utils.trajectory_usage import responses_stream_usage
 from openhands.sdk.observability.trajectory_capture import (
+    Attempt,
     active_usage_attempt,
     transport_delivery,
 )
@@ -62,15 +66,47 @@ def record_responses_delivery(response: object) -> None:
     ):
         headers = response.response.headers
         wire_mode = _wire_mode(headers)
-        cost_header = observed_cost_header(headers)
-        attempt.header_cost_observed = cost_header is not None
-        attempt.header_cost = cost_header.cost if cost_header is not None else None
+        if (
+            type(response)
+            in (ResponsesAPIStreamingIterator, SyncResponsesAPIStreamingIterator)
+            and response.call_type in {"responses", "aresponses"}
+            and response.response.is_success
+        ):
+            cost_header = observed_cost_header(headers)
+            attempt.header_cost_observed = cost_header is not None
+            attempt.header_cost = cost_header.cost if cost_header is not None else None
+            if wire_mode == "streaming":
+                _observe_terminal_usage(response, attempt)
     elif isinstance(
         response, MockResponsesAPIStreamingIterator
     ) and response.call_type in {"responses", "aresponses"}:
         # LiteLLM's HTTP handler sets call_type when wrapping a buffered response.
         wire_mode = "non_streaming"
+    attempt.responses_stream = delivery_mode == "streaming"
     transport_delivery(delivery_mode, boundary="litellm_return", wire_mode=wire_mode)
+
+
+def _observe_terminal_usage(
+    stream: ResponsesAPIStreamingIterator | SyncResponsesAPIStreamingIterator,
+    attempt: Attempt,
+) -> None:
+    if "_process_chunk" in vars(stream):
+        return
+    process_chunk = WeakMethod(stream._process_chunk)
+
+    def observe(chunk: str) -> ResponsesAPIStreamingResponse | None:
+        parse = process_chunk()
+        assert parse is not None
+        event = parse(chunk)
+        if isinstance(event, ResponseCompletedEvent) and isinstance(
+            event.response, ResponsesAPIResponse
+        ):
+            with attempt.request.capture._guard("responses_stream_usage"):
+                attempt.responses_usage = responses_stream_usage(chunk, event.response)
+        return event
+
+    # LiteLLM can stamp usage and cost before it yields the terminal response.
+    stream._process_chunk = observe
 
 
 @runtime_checkable

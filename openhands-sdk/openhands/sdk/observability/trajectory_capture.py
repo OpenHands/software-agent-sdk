@@ -914,6 +914,19 @@ class UsageObservation:
     cost: float | None
 
 
+BodyCostSource = Literal["raw_responses_usage", "parsed_responses_usage"]
+
+
+@dataclass(frozen=True)
+class ResponsesUsageObservation:
+    response: object
+    response_id: str
+    tokens: dict[str, int]
+    cost: float | None
+    cost_source: BodyCostSource
+    ambiguous: bool
+
+
 @dataclass
 class Attempt:
     request: Request
@@ -924,7 +937,9 @@ class Attempt:
     transport_model: str | None = None
     openai_adapter: bool = False
     streaming: bool = False
+    responses_stream: bool = False
     usage_observation: UsageObservation | None = None
+    responses_usage: ResponsesUsageObservation | None = None
     header_cost_observed: bool = False
     header_cost: float | None = None
     usage_recorded: bool = False
@@ -1040,6 +1055,9 @@ def capture_attempt() -> Iterator[None]:
                         cost=attempt.header_cost,
                         cost_source="provider_header",
                         cost_origin="stream_response",
+                        observed_header_cost=attempt.header_cost
+                        if attempt.responses_stream
+                        else None,
                     )
                 request.capture.append(
                     "attempt_end",
@@ -1227,6 +1245,10 @@ def record_usage(
     ]
     | None = None,
     cost_status: Literal["ambiguous_responses_usage"] | None = None,
+    usage_status: Literal["usage_missing"] | None = None,
+    observed_body_cost: float | None = None,
+    body_cost_source: BodyCostSource | None = None,
+    observed_header_cost: float | None = None,
     estimated_cost: float | None = None,
     cost_estimate_source: str | None = None,
 ) -> None:
@@ -1249,6 +1271,20 @@ def record_usage(
             "cost_source": cost_source,
             **({"cost_origin": cost_origin} if cost_origin is not None else {}),
             **({"cost_status": cost_status} if cost_status is not None else {}),
+            **({"usage_status": usage_status} if usage_status is not None else {}),
+            **(
+                {
+                    "observed_body_cost_usd": observed_body_cost,
+                    "body_cost_source": body_cost_source,
+                }
+                if observed_body_cost is not None
+                else {}
+            ),
+            **(
+                {"observed_header_cost_usd": observed_header_cost}
+                if observed_header_cost is not None
+                else {}
+            ),
             **(
                 {
                     "estimated_cost_usd": estimated_cost,

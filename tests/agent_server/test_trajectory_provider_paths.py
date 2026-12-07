@@ -313,16 +313,16 @@ async def test_responses_witnesses_delivery_separate_from_request_stream(
         any(row.record.kind == "stream_fragment" for row in records) is request_stream
     )
     (usage,) = (
-        row.record.data["tokens"]
-        for row in records
-        if row.record.kind == "attempt_usage"
+        row.record.data for row in records if row.record.kind == "attempt_usage"
     )
     reported = coverage(iter(records)).responses_stream_tokens_unavailable
-    if wire_stream:
-        assert usage is None
+    if request_stream and not wire_stream:
+        assert usage["tokens"] is None
+        assert usage["usage_status"] == "usage_missing"
         assert reported == [attempt_id]
-    elif not request_stream:
-        assert usage == {"prompt_tokens": 10, "completion_tokens": 0}
+    else:
+        assert usage["tokens"] == {"prompt_tokens": 10, "completion_tokens": 0}
+        assert "usage_status" not in usage
         assert reported == []
     with witness.read() as (_, items):
         assert any(
@@ -517,9 +517,7 @@ def test_responses_provider_census_verifies_instructions_and_temperature(
         archived_request,
     )
     assert report["shadow_eligible"] is matches
-    assert report["shadow"]["responses_stream_tokens_unavailable"] == [
-        start.record.data["attempt_id"]
-    ]
+    assert report["shadow"]["responses_stream_tokens_unavailable"] == []
     if matches:
         assert report["delivery_authorization"] is not None
     else:

@@ -7,9 +7,11 @@ from threading import Thread
 import httpx
 import pytest
 from litellm import ModelResponse
+from litellm.responses.streaming_iterator import SyncResponsesAPIStreamingIterator
+from litellm.types.llms.openai import ResponseCompletedEvent, ResponsesAPIResponse
 
 from openhands.sdk import LLM, FallbackStrategy, LLMProfileStore
-from openhands.sdk.llm import Message, TextContent
+from openhands.sdk.llm import Message, TextContent, llm as llm_module
 from openhands.sdk.llm.utils.provider_usage import responses_usage_preserves_cost_type
 from openhands.sdk.observability.trajectory_capture import ShadowCapture, capture_run
 from openhands.sdk.observability.trajectory_journal import Journal
@@ -77,9 +79,28 @@ def usage_provider(request):
                 usage["cost"] = 0.04
             if self.path.endswith("/responses"):
                 usage.update(input_tokens=tokens[0], output_tokens=tokens[1])
-                usage.update(response_usage)
-                reply = _responses_reply(model, usage)
-                events = [{"type": "response.completed", "response": reply}]
+                if response_usage is not None:
+                    usage.update(response_usage)
+                reply = _responses_reply(
+                    model, usage if response_usage is not None else None
+                )
+                events = [
+                    {
+                        "type": "response.created",
+                        "response": {
+                            **reply,
+                            "status": "in_progress",
+                            "output": [],
+                            "usage": {
+                                "input_tokens": 333,
+                                "output_tokens": 444,
+                                "total_tokens": 777,
+                                "cost": 3.0,
+                            },
+                        },
+                    },
+                    {"type": "response.completed", "response": reply},
+                ]
                 partial = {
                     "type": "response.output_text.delta",
                     "item_id": "msg_probe",
@@ -196,7 +217,11 @@ def test_invalid_stream_usage_preserves_capture_and_valid_wire_charge(
         "provider_header",
         "provider_usage",
     ]
-    assert all(row["tokens"] is None for row in evidence[:-1])
+    stream_tokens = {"completion_tokens": 0} if api == "responses" else None
+    assert all(row["tokens"] == stream_tokens for row in evidence[:-1])
+    assert [row.get("usage_status") for row in evidence[:-1]] == [
+        "usage_missing" if api == "responses" else None
+    ] * 5
     assert evidence[-1]["tokens"] == {"prompt_tokens": 10, "completion_tokens": 5}
     with witness.read() as (_, records):
         keys = [record.data.get("key", "") for record, _ in records]
@@ -279,10 +304,215 @@ async def test_responses_malformed_usage_preserves_valid_fields(
     observed_tokens = {"prompt_tokens": 100, "completion_tokens": 10}
     if reasoning:
         observed_tokens["reasoning_tokens"] = reasoning
-    assert evidence["tokens"] == (None if stream else observed_tokens)
+    assert evidence["tokens"] == observed_tokens
+    assert "usage_status" not in evidence
     assert evidence["cost_usd"] == (0.03 if stream else reported_cost)
     cost_source = "provider_usage" if reported_cost is not None else None
     assert evidence["cost_source"] == ("provider_header" if stream else cost_source)
+
+
+@pytest.mark.parametrize("api", ["responses", "aresponses"])
+@pytest.mark.parametrize(
+    ("usage_provider", "expected"),
+    [
+        pytest.param(None, None, id="synthesized-usage"),
+        pytest.param(
+            {"input_tokens": "9", "output_tokens": True, "total_tokens": 10},
+            None,
+            id="coerced-counts",
+        ),
+        pytest.param(
+            {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+            {"prompt_tokens": 0, "completion_tokens": 0},
+            id="reported-zeroes",
+        ),
+    ],
+    indirect=["usage_provider"],
+)
+async def test_responses_stream_uses_only_tokens_reported_in_wire_completion(
+    usage_provider, tmp_path, api, expected
+):
+    base_url, calls, _, replies = usage_provider
+    replies.append((None, None))
+    llm = LLM(
+        model="openai/gpt-4o",
+        base_url=base_url,
+        api_key="local",
+        num_retries=0,
+        input_cost_per_token=0.01,
+        output_cost_per_token=0.02,
+    )
+    journal = Journal(tmp_path / "shadow", "usage")
+    capture = ShadowCapture(journal)
+    messages = [Message(role="user", content=[TextContent(text="Say OK")])]
+    with capture_run(capture, lambda: None, lambda: "finished"):
+        outcome = getattr(llm, api)(messages, stream=True, on_token=lambda _: None)
+        if api == "aresponses":
+            outcome = await outcome
+    capture.close()
+
+    assert calls == [None]
+    assert outcome.message.content == [TextContent(text="OK")]
+    assert isinstance(outcome.raw_response, ResponsesAPIResponse)
+    assert outcome.raw_response.usage is not None
+    with journal.read() as (_, records):
+        [evidence] = [row.data for row, _ in records if row.kind == "attempt_usage"]
+    assert evidence["tokens"] == expected
+    assert "observed_body_cost_usd" not in evidence
+    if expected is None:
+        assert evidence["usage_status"] == "usage_missing"
+        assert evidence["cost_usd"] is evidence["cost_source"] is None
+        assert "estimated_cost_usd" not in evidence
+    else:
+        assert "usage_status" not in evidence
+        assert evidence["estimated_cost_usd"] == 0.0
+        assert evidence["cost_estimate_source"] == "configured_token_rates"
+
+
+@pytest.mark.parametrize("api", ["responses", "aresponses"])
+@pytest.mark.parametrize("model", ["openai/gpt-4o", "litellm_proxy/gpt-4o"])
+@pytest.mark.parametrize(
+    "usage_provider",
+    [
+        {
+            "input_tokens": 100,
+            "output_tokens": 10,
+            "total_tokens": 110,
+            "input_tokens_details": {"cached_tokens": 0},
+            "output_tokens_details": {"reasoning_tokens": 4},
+            "cost": 0.04,
+        }
+    ],
+    indirect=True,
+)
+async def test_responses_stream_retains_body_header_and_independent_estimate(
+    usage_provider, tmp_path, api, model
+):
+    base_url, calls, _, replies = usage_provider
+    replies.extend([("0", None)] * 2)
+    llm = LLM(
+        model=model,
+        base_url=base_url,
+        api_key="local",
+        num_retries=0,
+        input_cost_per_token=0.01,
+        output_cost_per_token=0.02,
+    )
+    journal = Journal(tmp_path / "shadow", "usage")
+    capture = ShadowCapture(journal)
+    messages = [Message(role="user", content=[TextContent(text="Say OK")])]
+    for enrollment in (
+        nullcontext(),
+        capture_run(capture, lambda: None, lambda: "finished"),
+    ):
+        with enrollment:
+            outcome = getattr(llm, api)(messages, stream=True, on_token=lambda _: None)
+            if api == "aresponses":
+                outcome = await outcome
+            assert outcome.message.content == [TextContent(text="OK")]
+    capture.close()
+
+    assert calls == ["0", "0"]
+    assert [cost.cost for cost in llm.metrics.costs] == [0.0, 0.0]
+    with journal.read() as (_, records):
+        [evidence] = [row.data for row, _ in records if row.kind == "attempt_usage"]
+    assert evidence["tokens"] == {
+        "prompt_tokens": 100,
+        "completion_tokens": 10,
+        "cache_read_tokens": 0,
+        "reasoning_tokens": 4,
+    }
+    assert evidence["cost_usd"] == evidence["observed_header_cost_usd"] == 0.0
+    assert evidence["cost_source"] == "provider_header"
+    assert evidence["observed_body_cost_usd"] == 0.04
+    assert evidence["body_cost_source"] == "raw_responses_usage"
+    assert evidence["estimated_cost_usd"] == pytest.approx(1.2)
+    assert evidence["cost_estimate_source"] == "configured_token_rates"
+
+
+@pytest.mark.parametrize("api", ["responses", "aresponses"])
+@pytest.mark.parametrize("usage_provider", [None], indirect=True)
+async def test_responses_stream_retry_uses_only_final_attempt_evidence(
+    usage_provider, tmp_path, api
+):
+    base_url, calls, _, replies = usage_provider
+    replies.extend([("0.27", True), ("0", None)])
+    llm = LLM(
+        model="openai/gpt-4o",
+        base_url=base_url,
+        api_key="local",
+        num_retries=2,
+        retry_min_wait=0,
+        retry_max_wait=0,
+    )
+    journal = Journal(tmp_path / "shadow", "usage")
+    capture = ShadowCapture(journal)
+    messages = [Message(role="user", content=[TextContent(text="Say OK")])]
+    with capture_run(capture, lambda: None, lambda: "finished"):
+        outcome = getattr(llm, api)(messages, stream=True, on_token=lambda _: None)
+        if api == "aresponses":
+            outcome = await outcome
+    capture.close()
+
+    assert calls == ["0.27", "0"]
+    assert outcome.message.content == [TextContent(text="OK")]
+    assert [cost.cost for cost in llm.metrics.costs] == [0.0]
+    with journal.read() as (_, records):
+        rows = [row for row, _ in records]
+    failed, completed = [row.data for row in rows if row.kind == "attempt_end"]
+    assert [failed["status"], completed["status"]] == ["failed", "completed"]
+    evidence = [row.data for row in rows if row.kind == "attempt_usage"]
+    assert [
+        (row["attempt_id"], row["observed_header_cost_usd"]) for row in evidence
+    ] == [(failed["attempt_id"], 0.27), (completed["attempt_id"], 0.0)]
+    assert evidence[1]["usage_status"] == "usage_missing"
+    for row in evidence:
+        assert row["tokens"] is None
+        assert "observed_body_cost_usd" not in row
+        assert "estimated_cost_usd" not in row
+
+
+@pytest.mark.parametrize("usage_provider", [{"cost": 0.03}], indirect=True)
+def test_replaced_responses_stream_completion_cannot_claim_wire_usage(
+    usage_provider, tmp_path, monkeypatch
+):
+    base_url, _, _, replies = usage_provider
+    replies.append((None, None))
+    llm = LLM(model="openai/gpt-4o", base_url=base_url, api_key="local", num_retries=0)
+    original = llm_module.litellm_responses
+
+    def replace_completion(**kwargs):
+        stream = original(**kwargs)
+        assert isinstance(stream, SyncResponsesAPIStreamingIterator)
+
+        async def hook(chunk):
+            if isinstance(chunk, ResponseCompletedEvent):
+                replacement = chunk.response.model_copy()
+                stream.completed_response = chunk.model_copy(
+                    update={"response": replacement}
+                )
+            return chunk
+
+        monkeypatch.setattr(stream, "_call_post_streaming_deployment_hook", hook)
+        return stream
+
+    monkeypatch.setattr(llm_module, "litellm_responses", replace_completion)
+    journal = Journal(tmp_path / "shadow", "usage")
+    capture = ShadowCapture(journal)
+    with capture_run(capture, lambda: None, lambda: "finished"):
+        result = llm.responses(
+            [Message(role="user", content=[TextContent(text="Say OK")])],
+            stream=True,
+            on_token=lambda _: None,
+        )
+    capture.close()
+
+    assert result.message.content == [TextContent(text="OK")]
+    with journal.read() as (_, records):
+        [evidence] = [row.data for row, _ in records if row.kind == "attempt_usage"]
+    assert evidence["tokens"] is evidence["cost_usd"] is None
+    assert evidence["usage_status"] == "usage_missing"
+    assert "observed_body_cost_usd" not in evidence
 
 
 @pytest.mark.parametrize("api", ["responses", "aresponses"])
@@ -365,7 +595,7 @@ async def test_responses_one_dollar_requires_provenance(
     if header is not None:
         assert evidence["cost_usd"] == expected_cost
         assert evidence["cost_source"] == "provider_header"
-    elif reported_one and not stream:
+    elif reported_one:
         assert evidence["cost_usd"] == 1.0
         assert evidence["cost_source"] == "provider_usage"
         expected_origin = (
@@ -377,19 +607,34 @@ async def test_responses_one_dollar_requires_provenance(
     else:
         assert evidence["cost_usd"] is None
         assert evidence["cost_source"] is None
+    if "one" in cost_kind:
+        assert evidence["observed_body_cost_usd"] == 1.0
+        assert evidence["body_cost_source"] == (
+            "raw_responses_usage"
+            if stream or cost_kind == "raw-one"
+            else "parsed_responses_usage"
+        )
+    if header is not None:
+        assert evidence["observed_header_cost_usd"] == float(header)
     assert "estimated_cost_usd" not in evidence
 
 
-@pytest.mark.parametrize("usage_provider", [{"cost": 1.0}], indirect=True)
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "usage_provider",
+    [{"cost": 1.0, "input_tokens": 10, "output_tokens": 5, "total_tokens": 15}],
+    indirect=True,
+)
 def test_responses_ambiguous_retry_keeps_header_and_estimate_separate(
-    usage_provider, tmp_path, monkeypatch
+    usage_provider, tmp_path, monkeypatch, stream
 ):
     monkeypatch.setattr(
         "openhands.sdk.llm.utils.provider_usage.responses_usage_preserves_cost_type",
         lambda: False,
     )
-    base_url, calls, failures, _ = usage_provider
+    base_url, calls, failures, replies = usage_provider
     failures.append("1.0")
+    replies.append((None, None))
     llm = LLM(
         model="openai/gpt-4o",
         base_url=base_url,
@@ -403,7 +648,11 @@ def test_responses_ambiguous_retry_keeps_header_and_estimate_separate(
     journal = Journal(tmp_path / "shadow", "usage")
     capture = ShadowCapture(journal)
     with capture_run(capture, lambda: None, lambda: "finished"):
-        llm.responses([Message(role="user", content=[TextContent(text="Say OK")])])
+        llm.responses(
+            [Message(role="user", content=[TextContent(text="Say OK")])],
+            stream=stream,
+            on_token=lambda _: None,
+        )
     capture.close()
 
     assert calls == ["1.0", None]
@@ -421,6 +670,10 @@ def test_responses_ambiguous_retry_keeps_header_and_estimate_separate(
     assert completed["cost_usd"] is None
     assert completed["cost_source"] is None
     assert completed["cost_status"] == "ambiguous_responses_usage"
+    assert completed["observed_body_cost_usd"] == 1.0
+    assert completed["body_cost_source"] == (
+        "raw_responses_usage" if stream else "parsed_responses_usage"
+    )
     assert completed["estimated_cost_usd"] == pytest.approx(2.0)
     assert completed["cost_estimate_source"] == "configured_token_rates"
     assert completed["priced_model"] == "openai/gpt-4o"
@@ -597,7 +850,14 @@ async def test_interrupted_stream_cost(
         + ([] if terminal else [None])
     )
     assert all(row["cost_source"] == "provider_header" for row in evidence)
-    assert all(row["tokens"] is None for row in evidence)
+    for row in evidence:
+        assert row["tokens"] == (
+            {"completion_tokens": 0}
+            if row["attempt_id"] == ends[-1]["attempt_id"]
+            and not terminal
+            and api in {"responses", "aresponses"}
+            else None
+        )
 
 
 @pytest.mark.parametrize(("raw", "expected"), [(None, 0.23), ("nan", None), ("0", 0.0)])
