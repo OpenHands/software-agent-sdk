@@ -225,9 +225,9 @@ ENV_ALLOW_SHORT_CONTEXT_WINDOWS: Final[str] = "ALLOW_SHORT_CONTEXT_WINDOWS"
 
 # Default max output tokens when model info only provides 'max_tokens' (ambiguous).
 # Some providers use 'max_tokens' for the total context window, not output limit.
-# This cap prevents requesting output that exceeds the context window.
-# 16384 is a safe default that works for most models (GPT-4o: 16k, Claude: 8k).
-DEFAULT_MAX_OUTPUT_TOKENS_CAP: Final[int] = 16384
+# This cap prevents requesting output that exceeds the context window while giving
+# reasoning-heavy turns sufficient generation headroom.
+DEFAULT_MAX_OUTPUT_TOKENS_CAP: Final[int] = 32768
 DEFAULT_LLM_TIMEOUT_SECONDS: Final[int] = 300
 
 # Some providers (notably AWS Bedrock for Anthropic models) enforce

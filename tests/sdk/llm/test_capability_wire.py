@@ -246,4 +246,4 @@ async def test_anthropic_default_output_budget_is_bounded(endpoint, use_async, m
     else:
         llm.completion(inputs)
     assert len(requests) == 1
-    assert 0 < requests[0]["max_tokens"] <= 16384
+    assert 0 < requests[0]["max_tokens"] <= 32768
