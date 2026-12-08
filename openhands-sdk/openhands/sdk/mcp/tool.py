@@ -461,6 +461,7 @@ class MCPToolDefinition(ToolDefinition[MCPToolAction, MCPToolObservation]):
         self,
         add_security_risk_prediction: bool = False,
         action_type: type[Schema] | None = None,  # noqa: ARG002
+        add_summary: bool = True,
     ) -> dict[str, Any]:
         """Build the LLM-facing schema from the raw MCP inputSchema.
 
@@ -493,8 +494,8 @@ class MCPToolDefinition(ToolDefinition[MCPToolAction, MCPToolObservation]):
                 "enum": [e.value for e in risk.SecurityRisk],
             }
 
-        # Inject summary unless the MCP tool already declares one.
-        if "summary" not in schema["properties"]:
+        # Inject summary unless disabled or the MCP tool already declares one.
+        if add_summary and "summary" not in schema["properties"]:
             schema["properties"]["summary"] = {
                 "type": "string",
                 "description": (
@@ -517,6 +518,7 @@ class MCPToolDefinition(ToolDefinition[MCPToolAction, MCPToolObservation]):
         self,
         add_security_risk_prediction: bool = False,
         action_type: type[Schema] | None = None,
+        add_summary: bool = True,
     ) -> ChatCompletionToolParam:
         """Convert a Tool to an OpenAI tool.
 
@@ -540,12 +542,14 @@ class MCPToolDefinition(ToolDefinition[MCPToolAction, MCPToolObservation]):
         assert self.name == self.mcp_tool.name
         return super().to_openai_tool(
             add_security_risk_prediction=add_security_risk_prediction,
+            add_summary=add_summary,
         )
 
     def to_responses_tool(
         self,
         add_security_risk_prediction: bool = False,
         action_type: type[Schema] | None = None,
+        add_summary: bool = True,
     ) -> FunctionToolParam:
         """Convert a Tool to a Responses API function tool.
 
@@ -567,4 +571,5 @@ class MCPToolDefinition(ToolDefinition[MCPToolAction, MCPToolObservation]):
         assert self.name == self.mcp_tool.name
         return super().to_responses_tool(
             add_security_risk_prediction=add_security_risk_prediction,
+            add_summary=add_summary,
         )
