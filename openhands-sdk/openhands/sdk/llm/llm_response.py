@@ -51,6 +51,53 @@ class LLMResponse(BaseModel):
         return (self.raw_response.model_extra or {}).get("end_turn") is False
 
     @property
+    def finish_reason(self) -> str | None:
+        """Return the provider finish/stop reason for this response, if available."""
+        raw = self.raw_response
+        if isinstance(raw, ModelResponse):
+            try:
+                choices = raw.choices
+            except AttributeError:
+                return None
+            if choices:
+                first = choices[0]
+                if isinstance(first, dict):
+                    reason = first.get("finish_reason")
+                else:
+                    try:
+                        reason = first.finish_reason
+                    except AttributeError:
+                        reason = None
+                if isinstance(reason, str):
+                    return reason
+            return None
+        if isinstance(raw, ResponsesAPIResponse):
+            try:
+                status = raw.status
+                details = raw.incomplete_details
+            except AttributeError:
+                return None
+            if status == "incomplete":
+                if isinstance(details, dict):
+                    reason = details.get("reason")
+                elif details is not None:
+                    try:
+                        reason = details.reason
+                    except AttributeError:
+                        reason = None
+                else:
+                    reason = None
+                if isinstance(reason, str):
+                    return reason
+                return "incomplete"
+        return None
+
+    @property
+    def is_truncated(self) -> bool:
+        """Whether generation was cut off by the output token limit."""
+        return self.finish_reason in ("length", "max_output_tokens")
+
+    @property
     def id(self) -> str:
         """Get the response ID from the underlying LLM response.
 

@@ -37,6 +37,10 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
+# Maximum consecutive output-token-limit continuations before stopping
+# (3rd consecutive truncated response transitions to FINISHED).
+_MAX_OUTPUT_LIMIT_CONTINUATIONS = 2
+
 
 # ---------------------------------------------------------------------------
 # Classification
@@ -94,6 +98,7 @@ class ResponseDispatchMixin:
     # Declared for pyright — the actual implementations live on Agent.
     if TYPE_CHECKING:
         critic: CriticBase | None
+        _consecutive_truncations: int
 
         def _get_action_event(
             self,
@@ -162,6 +167,10 @@ class ResponseDispatchMixin:
         stream: StreamContext | None = None,
     ) -> None:
         """Handle LLM response containing tool calls."""
+        if llm_response.is_truncated:
+            self._consecutive_truncations += 1
+        else:
+            self._consecutive_truncations = 0
         if not all(isinstance(c, TextContent) for c in message.content):
             logger.warning(
                 "LLM returned tool calls but message content is not all "
@@ -216,6 +225,10 @@ class ResponseDispatchMixin:
         tool call runs in its own thread and multiple calls are scheduled
         concurrently via :func:`asyncio.gather`.
         """
+        if llm_response.is_truncated:
+            self._consecutive_truncations += 1
+        else:
+            self._consecutive_truncations = 0
         if not all(isinstance(c, TextContent) for c in message.content):
             logger.warning(
                 "LLM returned tool calls but message content is not all "
@@ -279,7 +292,23 @@ class ResponseDispatchMixin:
         )
         self._maybe_emit_vllm_tokens(llm_response, on_event)
         if llm_response.continues_turn:
+            self._consecutive_truncations = 0
             return
+        if (
+            llm_response.is_truncated
+            and self._consecutive_truncations < _MAX_OUTPUT_LIMIT_CONTINUATIONS
+        ):
+            self._consecutive_truncations += 1
+            logger.warning(
+                "LLM response truncated by output token limit "
+                "(finish_reason=%s, continuation %d/%d) - continuing agent loop",
+                llm_response.finish_reason,
+                self._consecutive_truncations,
+                _MAX_OUTPUT_LIMIT_CONTINUATIONS,
+            )
+            self._send_output_limit_nudge(on_event)
+            return
+        self._consecutive_truncations = 0
         logger.debug("LLM produced a message response - awaits user input")
         state.transition(
             ConversationExecutionStatus.FINISHED, "agent replied with a message"
@@ -290,7 +319,7 @@ class ResponseDispatchMixin:
         message: Message,
         llm_response: LLMResponse,
         conversation: LocalConversation,
-        state: ConversationState,  # noqa: ARG002
+        state: ConversationState,
         on_event: ConversationCallbackType,
         stream: StreamContext | None = None,
         *,
@@ -301,7 +330,8 @@ class ResponseDispatchMixin:
 
         Covers both reasoning-only and empty responses. Emits the message
         event and sends corrective feedback so the model knows it must
-        produce a tool call or user-facing content.
+        produce a tool call or user-facing content. Truncated responses are
+        subject to the same bounded continuation cap as content responses.
         """
         if response_type is LLMResponseType.EMPTY:
             logger.warning("LLM produced empty response - continuing agent loop")
@@ -314,6 +344,30 @@ class ResponseDispatchMixin:
             mask_secrets=mask_secrets,
         )
         self._maybe_emit_vllm_tokens(llm_response, on_event)
+        if llm_response.is_truncated:
+            if self._consecutive_truncations < _MAX_OUTPUT_LIMIT_CONTINUATIONS:
+                self._consecutive_truncations += 1
+                logger.warning(
+                    "LLM no-content response truncated by output token limit "
+                    "(finish_reason=%s, continuation %d/%d) - continuing agent loop",
+                    llm_response.finish_reason,
+                    self._consecutive_truncations,
+                    _MAX_OUTPUT_LIMIT_CONTINUATIONS,
+                )
+                self._send_output_limit_nudge(on_event)
+                return
+            self._consecutive_truncations = 0
+            logger.warning(
+                "LLM no-content response hit output token limit after %d "
+                "consecutive continuations - stopping agent loop",
+                _MAX_OUTPUT_LIMIT_CONTINUATIONS,
+            )
+            state.transition(
+                ConversationExecutionStatus.FINISHED,
+                "agent hit output token limit repeatedly",
+            )
+            return
+        self._consecutive_truncations = 0
         self._send_corrective_nudge(on_event)
 
     def _emit_message_event(
@@ -408,6 +462,27 @@ class ResponseDispatchMixin:
                             "Your last response did not include a "
                             "function call or a message. Please "
                             "use a tool to proceed with the task."
+                        )
+                    )
+                ],
+            ),
+        )
+        on_event(nudge)
+
+    def _send_output_limit_nudge(self, on_event: ConversationCallbackType) -> None:
+        """Inject continuation feedback when the model hit max output tokens."""
+        nudge = MessageEvent(
+            source="environment",
+            llm_message=Message(
+                role="user",
+                content=[
+                    TextContent(
+                        text=(
+                            "Your last response hit the output token limit "
+                            "(finish_reason: length). Do not apologize, recap, "
+                            "or repeat yourself. Continue from where you left "
+                            "off, or break the remaining work into smaller "
+                            "tool calls."
                         )
                     )
                 ],
