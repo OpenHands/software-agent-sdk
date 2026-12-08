@@ -45,7 +45,9 @@ def get_total_token_count(
     return llm.get_token_count(
         messages,
         tools=tools or None,
-        # Security-risk tokens are always included in real tool requests.
+        # Conservative upper-bound estimate: View events do not carry per-agent
+        # schema opt-out flags, so include security_risk/summary tokens to avoid
+        # underestimating context usage.
         add_security_risk_prediction=bool(tools),
     )
 

@@ -1640,6 +1640,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 cc_tools or [],
                 kwargs,
                 include_security_params=add_security_risk_prediction,
+                include_summary_param=add_summary,
             )
 
         # 3) normalize provider params
@@ -1840,6 +1841,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         cc_tools: list[ChatCompletionToolParam],
         add_security_risk_prediction: bool,
         session: LLMSession | None = None,
+        add_summary: bool = True,
     ) -> ModelResponse:
         """Post-process a chat completion response inside the retry boundary.
 
@@ -1860,6 +1862,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 nonfncall_msgs=formatted_messages,
                 tools=cc_tools,
                 include_security_params=add_security_risk_prediction,
+                include_summary_param=add_summary,
             )
 
         # 6) telemetry
@@ -2063,6 +2066,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 formatted_messages=formatted_messages,
                 cc_tools=cc_tools,
                 add_security_risk_prediction=add_security_risk_prediction,
+                add_summary=add_summary,
                 session=session,
             )
             return resp
@@ -2192,6 +2196,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 formatted_messages=formatted_messages,
                 cc_tools=cc_tools,
                 add_security_risk_prediction=add_security_risk_prediction,
+                add_summary=add_summary,
                 session=session,
             )
             return resp
@@ -3501,6 +3506,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 cc_tools,
                 tool_call_state,
                 include_security_params=add_security_risk_prediction,
+                include_summary_param=add_summary,
             )
             cc_tools = []
 
