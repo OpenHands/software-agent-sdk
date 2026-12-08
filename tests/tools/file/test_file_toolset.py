@@ -409,6 +409,28 @@ def test_flat_file_preset_helpers() -> None:
         "task_tracker",
     ]
 
+    lean_agent = get_flat_file_agent(
+        llm=LLM(model="test-model", usage_id="test-lean", max_input_tokens=262144),
+        cli_mode=True,
+        concise_prompt=True,
+        enable_task_tracker=False,
+        include_security_risk_prediction=False,
+        include_action_summary=False,
+        include_default_tools=[],
+        working_dir="/workspace/demo",
+    )
+    assert [t.name for t in lean_agent.tools] == ["terminal", "file_tool_set"]
+    assert lean_agent.include_security_risk_prediction is False
+    assert lean_agent.include_action_summary is False
+    assert lean_agent.include_default_tools == []
+    assert "Working directory: /workspace/demo" in lean_agent.static_system_message
+    assert "Prefer dedicated tools" in lean_agent.static_system_message
+    from openhands.sdk.context.condenser import LLMSummarizingCondenser
+
+    assert isinstance(lean_agent.condenser, LLMSummarizingCondenser)
+    assert lean_agent.condenser.max_tokens == int(262144 * 0.80)
+    assert lean_agent.condenser.max_size == 600
+
 
 def test_file_tool_set_event_round_trip_serialization() -> None:
     from openhands.sdk.tool import Action, Observation
