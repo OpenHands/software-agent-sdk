@@ -275,13 +275,6 @@ def test_api_without_credentials_is_rejected_when_only_public_keys_configured(es
     assert client.get("/api/conversations").status_code == 401
 
 
-def test_workspace_session_cookie_is_not_minted_for_jwt_callers(client, es384):
-    response = client.post("/api/auth/workspace-session", headers=bearer(es384.token()))
-
-    assert response.status_code == 401
-    assert "set-cookie" not in response.headers
-
-
 def test_openapi_documents_bearer_scheme(client):
     schemes = client.get("/openapi.json").json()["components"]["securitySchemes"]
 
@@ -289,15 +282,6 @@ def test_openapi_documents_bearer_scheme(client):
         scheme["type"] == "http" and scheme["scheme"] == "bearer"
         for scheme in schemes.values()
     )
-
-
-def test_bearer_jwt_is_not_accepted_by_the_workspace_cookie_routes(client, es384):
-    response = client.get(
-        "/api/conversations/00000000-0000-0000-0000-000000000000/workspace",
-        headers=bearer(es384.token()),
-    )
-
-    assert response.status_code == 401
 
 
 @pytest.fixture

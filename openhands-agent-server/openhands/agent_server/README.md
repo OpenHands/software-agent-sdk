@@ -103,6 +103,29 @@ Create a JSON configuration file (default: `workspace/openhands_agent_server_con
 
 **Note**: Directory configuration (`working_dir`) will be handled at the conversation level rather than globally. These directories are specified when starting a conversation through the API.
 
+### Authentication
+
+A server accepts a **session API key** (`session_api_keys`) and/or signed **JWTs**
+verified against configured public keys (`auth_public_keys`). A JWT must carry the
+`api` scope to reach the surfaces below; an `init`-scope token only reaches
+`POST /api/init`. Which credential each surface accepts:
+
+| Surface | Session API key | `api`-scope JWT |
+|---|---|---|
+| `/api/*` REST routes | `X-Session-API-Key` header | `Authorization: Bearer <jwt>` |
+| OpenAI gateway (`/v1/*`) | `X-Session-API-Key` header or `Authorization: Bearer <key>` | `Authorization: Bearer <jwt>` |
+| WebSockets (`/sockets/*`) | First frame `{"type":"auth","session_api_key":"..."}`, `X-Session-API-Key` header, or the deprecated `session_api_key` query parameter | First frame `{"type":"auth","token":"<jwt>"}` or `Authorization: Bearer <jwt>` header |
+| Workspace files (`/api/conversations/{id}/workspace/*`) | Header, or the workspace cookie | Bearer header, or the workspace cookie |
+| Canvas App backend sessions (`/app-backends/{name}/session`) | `X-Session-API-Key` header | `Authorization: Bearer <jwt>` |
+| VSCode | `GET /api/vscode/url` takes either credential and returns a URL carrying code-server's own random token; the session key is never the editor's credential | same |
+
+The workspace cookie (`oh_workspace_session_key`) exists because browsers cannot
+attach headers to `<iframe src>` or `<img src>` requests. A caller holding either
+credential calls `POST /api/auth/workspace-session` and receives an HttpOnly cookie
+whose value is a random token valid for one hour. It is not a credential: only the
+workspace routes accept it, and it is kept in memory, so a server restart or its
+expiry makes the workspace routes answer `401` until the client mints a new one.
+
 ### Telemetry
 
 The agent server can emit a small set of **product-analytics** events to PostHog.
