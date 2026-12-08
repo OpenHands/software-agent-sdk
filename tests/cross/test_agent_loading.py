@@ -90,7 +90,9 @@ def test_conversation_restart_with_nested_llms(tmp_path):
     # Verify that the agent configuration is properly reconciled
     assert conversation2.agent.llm.model == "gpt-4o-mini"
     assert conversation2.agent.condenser.llm.model == "gpt-4o-mini"
-    assert conversation2.agent.condenser.max_size == 80
+    # gpt-4o-mini exposes a known context window, so default_condenser uses
+    # token-based sizing with a 600-event backstop.
+    assert conversation2.agent.condenser.max_size == 600
     assert conversation2.agent.condenser.keep_first == 4
 
 

@@ -323,6 +323,15 @@ class LLMSummarizingCondenserSettings(CondenserSettings):
             effective_max_input_tokens = llm.effective_max_input_tokens
             if effective_max_input_tokens is not None:
                 condenser_kwargs["max_tokens"] = effective_max_input_tokens
+        # When token-based condensation is active and the user did not explicitly
+        # pin an event-count cap, raise the event-count backstop so long-horizon
+        # runs condense on actual token pressure rather than prematurely dropping
+        # half the view at 240 events.
+        if (
+            "max_size" not in self.model_fields_set
+            and condenser_kwargs.get("max_tokens") is not None
+        ):
+            condenser_kwargs["max_size"] = 600
         return LLMSummarizingCondenser(llm=condenser_llm, **condenser_kwargs)
 
 

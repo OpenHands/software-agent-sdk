@@ -1181,3 +1181,20 @@ def test_llm_summarizing_condenser_requires_llm() -> None:
     """LLMSummarizingCondenser raises ValidationError when llm is missing."""
     with pytest.raises(ValidationError):
         LLMSummarizingCondenser()  # type: ignore[call-arg]
+
+
+def test_default_condenser_uses_token_budget_when_context_window_known() -> None:
+    """default_condenser uses 80% token threshold and high event backstop when known."""
+    from openhands.sdk.context.condenser import default_condenser
+
+    large_llm = LLM(model="test-model", max_input_tokens=262144)
+    cond = default_condenser(large_llm)
+    assert cond.max_tokens == int(262144 * 0.80)
+    assert cond.max_size == 600
+    assert cond.keep_first == 4
+
+    unknown_llm = LLM(model="unknown-local-model")
+    fallback = default_condenser(unknown_llm)
+    assert fallback.max_tokens is None
+    assert fallback.max_size == 80
+    assert fallback.keep_first == 4
