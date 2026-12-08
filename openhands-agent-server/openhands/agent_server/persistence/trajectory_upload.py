@@ -104,6 +104,8 @@ class TrajectoryUploader:
             await asyncio.wait_for(self._final_attempt(), _SHUTDOWN_SECONDS)
         except TimeoutError:
             logger.warning("Trajectory upload did not finish before shutdown")
+        except Exception:
+            logger.exception("Trajectory upload failed at shutdown")
         finally:
             for step in list(self._steps.values()):
                 step.cancel()

@@ -376,6 +376,19 @@ async def test_shutdown_sends_what_is_left(spool, receiver, monkeypatch):
     assert not path.with_suffix(".lock").exists()
 
 
+async def test_shutdown_survives_a_failing_scan(spool, receiver, monkeypatch):
+    uploader = start(receiver)
+
+    def broken(path):
+        raise PermissionError("spool unreadable")
+
+    monkeypatch.setattr(trajectory_upload, "_journals", broken)
+
+    await uploader.close()
+
+    assert uploader._client.is_closed
+
+
 async def test_session_key_and_protocol_headers_are_sent(spool):
     seen: list[httpx.Request] = []
 
