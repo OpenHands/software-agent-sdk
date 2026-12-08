@@ -14,6 +14,7 @@ from openhands.sdk.git.models import GitChange, GitDiff
 from openhands.sdk.logger import get_logger
 from openhands.sdk.mcp.config import MCPServer
 from openhands.sdk.settings import SecretsListResponse, SettingsResponse
+from openhands.sdk.utils.pydantic_secrets import client_context
 from openhands.sdk.workspace.base import BaseWorkspace
 from openhands.sdk.workspace.models import CommandResult, FileOperationResult
 from openhands.sdk.workspace.remote.remote_workspace_mixin import RemoteWorkspaceMixin
@@ -144,6 +145,14 @@ class RemoteWorkspace(RemoteWorkspaceMixin, BaseWorkspace):
     ) -> dict[str, Any] | None:
         """Read the latest output; a missing exit code means it is still running."""
         return self._execute(self._get_command_output_generator(command_id))
+
+    def stop_command(self, command_id: str) -> None:
+        """Stop a running bash command by id.
+
+        Unknown or already-finished ids are no-ops, matching the server's
+        idempotency contract.
+        """
+        self._execute(self._stop_command_generator(command_id))
 
     def get_runtime_session_key(self) -> str:
         """Get the scoped worker credential for this conversation runtime."""
@@ -444,7 +453,7 @@ class RemoteWorkspace(RemoteWorkspaceMixin, BaseWorkspace):
                 if not llm_kwargs:
                     return agent_settings.llm
                 llm_data = agent_settings.llm.model_dump(
-                    context={"expose_secrets": "plaintext"}
+                    context=client_context("plaintext")
                 )
             else:
                 llm_data = self._fetch_llm_profile_config(resolved_profile_name)
@@ -522,6 +531,8 @@ class RemoteWorkspace(RemoteWorkspaceMixin, BaseWorkspace):
                 url=f"{self.host}/api/settings/secrets/{item.name}",
                 headers=dict(self._headers),
                 description=item.description,
+                scope=item.scope,
+                scope_description=item.scope_description,
             )
 
         return result
@@ -626,8 +637,8 @@ class RemoteWorkspace(RemoteWorkspaceMixin, BaseWorkspace):
 
         Clones specified repositories to meaningful directory names (e.g.,
         'openhands-cli' instead of 'repo_0'). Automatically fetches GitHub,
-        GitLab, and Bitbucket tokens from the agent server's secrets for
-        authentication.
+        GitLab, Bitbucket, Azure DevOps and Bitbucket Data Center tokens from
+        the agent server's secrets for authentication.
 
         Args:
             repos: List of repositories to clone. Can be:

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 from uuid import UUID
+
+from pydantic import SecretStr
 
 from openhands.sdk.launch.errors import (
     AgentLaunchError,
@@ -11,6 +13,9 @@ from openhands.sdk.launch.errors import (
     UnresolvedProfileReferences,
 )
 from openhands.sdk.llm.meta_profile_store import MetaProfile
+from openhands.sdk.llm.router import RouterLLM
+from openhands.sdk.llm.router.state import ModelRouterSelection
+from openhands.sdk.marketplace import MarketplaceRegistration
 from openhands.sdk.mcp.config import MCPServer
 from openhands.sdk.profiles.agent_profile import (
     ACPAgentProfile,
@@ -19,10 +24,11 @@ from openhands.sdk.profiles.agent_profile import (
 )
 from openhands.sdk.profiles.resolver import (
     ProfileNotFound,
-    _apply_disabled_skills,
     _build_acp_settings,
     _build_openhands_settings,
     _compute_mcp_filter,
+    _profile_skills,
+    _select_skills,
 )
 from openhands.sdk.settings.model import ACPAgentSettings, OpenHandsAgentSettings
 from openhands.sdk.skills import Skill
@@ -51,10 +57,19 @@ class LaunchStores:
     llm_profiles: LLMProfileLoader
     mcp_config: Mapping[str, MCPServer]
     skills: Callable[[], Sequence[Skill]]
+    # Names of the public catalog tier that `public_skills` filters; None
+    # counts every catalog skill as public.
+    public_skill_names: Callable[[], Collection[str]] | None = None
+    # Server-wide credential: a profile is secret-free, so every OpenHands
+    # profile launch uses this one.
+    critic_api_key: SecretStr | None = None
     agent_profiles: AgentProfileLoader | None = None
     meta_profiles: MetaProfileLoader | None = None
     llm_profile_names: Callable[[], Sequence[str]] | None = None
     cipher: Cipher | None = None
+    # Marketplaces an OpenHands profile launch loads auto_load plugins and
+    # skills from at conversation start; ACP launches ignore them.
+    registered_marketplaces: Sequence[MarketplaceRegistration] = ()
 
 
 @dataclass(frozen=True)
@@ -74,7 +89,13 @@ class ResolvedLaunch:
 AgentProfileSource = UUID | OpenHandsAgentProfile | ACPAgentProfile
 
 
-def resolve(source: AgentProfileSource, stores: LaunchStores) -> ResolvedLaunch:
+def resolve(
+    source: AgentProfileSource,
+    stores: LaunchStores,
+    *,
+    selected_llm_profile_ref: str | None = None,
+    llm_profile_ref: str | None = None,
+) -> ResolvedLaunch:
     """Resolve a stored profile id or a profile into a ``ResolvedLaunch``.
 
     Every reference is copied into the result, so the runtime that finalizes it
@@ -85,6 +106,13 @@ def resolve(source: AgentProfileSource, stores: LaunchStores) -> ResolvedLaunch:
     profile = (
         _load_stored_profile(source, stores) if isinstance(source, UUID) else source
     )
+    selected_ref = _selected_llm_profile_ref(selected_llm_profile_ref, llm_profile_ref)
+    if selected_ref is not None and not isinstance(profile, OpenHandsAgentProfile):
+        raise AgentLaunchError(
+            "agent_launch_additions.selected_llm_profile_ref applies only to an "
+            "OpenHands Agent Profile"
+        )
+
     mcp_config, _, dangling_mcp = _compute_mcp_filter(
         dict(stores.mcp_config), profile.mcp_server_refs
     )
@@ -94,13 +122,16 @@ def resolve(source: AgentProfileSource, stores: LaunchStores) -> ResolvedLaunch:
             raise UnresolvedProfileReferences(mcp_server_refs=dangling_mcp)
         try:
             settings = _build_acp_settings(
-                profile, mcp_config, _apply_disabled_skills(catalog, [])
+                profile, mcp_config, _select_skills(catalog, [])
             )
         except ValueError as exc:
             raise AgentLaunchError(str(exc)) from exc
     else:
+        skills = _profile_skills(
+            profile, catalog, _load_public_skill_names(profile, stores)
+        )
         settings = _resolve_openhands(
-            profile, stores, mcp_config, catalog, dangling_mcp
+            profile, stores, mcp_config, skills, dangling_mcp, selected_ref
         )
     if not isinstance(settings, OpenHandsAgentSettings | ACPAgentSettings):
         raise AgentLaunchError(f"Unsupported agent kind {settings.agent_kind!r}")
@@ -110,6 +141,8 @@ def resolve(source: AgentProfileSource, stores: LaunchStores) -> ResolvedLaunch:
             agent_profile_id=profile.id,
             revision=profile.revision,
             secret_refs=profile.secret_refs,
+            integration_refs=profile.integration_refs,
+            llm_profile_ref=selected_ref,
         ),
     )
 
@@ -118,20 +151,24 @@ def _resolve_openhands(
     profile: OpenHandsAgentProfile,
     stores: LaunchStores,
     mcp_config: dict[str, MCPServer],
-    catalog: list[Skill],
+    skills: list[Skill],
     dangling_mcp: list[str],
+    selected_llm_profile_ref: str | None,
 ) -> OpenHandsAgentSettings | ACPAgentSettings:
-    llm = _load_llm(stores, profile.llm_profile_ref)
+    llm_ref = selected_llm_profile_ref or profile.llm_profile_ref
+    llm, dangling_llm_refs = _load_profile_llm_routes(profile, stores, llm_ref)
     meta_profile, meta_llms, dangling_meta, dangling_meta_llms = _load_meta_profile(
         profile, stores
     )
-    if llm is None or dangling_mcp or dangling_meta or dangling_meta_llms:
+    if dangling_llm_refs or dangling_mcp or dangling_meta or dangling_meta_llms:
         raise UnresolvedProfileReferences(
-            llm_profile_ref=profile.llm_profile_ref if llm is None else None,
+            llm_profile_refs=dangling_llm_refs,
             mcp_server_refs=dangling_mcp,
             meta_profile_ref=dangling_meta,
             meta_profile_llm_refs=dangling_meta_llms,
         )
+    if llm is None:
+        raise AgentLaunchError("Resolved profile LLM was unexpectedly empty.")
     try:
         return _build_openhands_settings(
             profile,
@@ -139,10 +176,12 @@ def _resolve_openhands(
             # when the runtime wires no token callback.
             llm.model_copy(update={"stream": True}),
             mcp_config,
-            _apply_disabled_skills(catalog, profile.disabled_skills),
+            skills,
             browser_available=None,
             meta_profile=meta_profile,
             meta_profile_llms=meta_llms,
+            critic_api_key=stores.critic_api_key,
+            registered_marketplaces=stores.registered_marketplaces,
         )
     except ValueError as exc:
         raise AgentLaunchError(str(exc)) from exc
@@ -175,6 +214,81 @@ def _load_skills(stores: LaunchStores) -> list[Skill]:
         return list(stores.skills())
     except Exception as exc:
         raise LaunchStoreError(f"Skill discovery failed: {exc}") from exc
+
+
+def _load_public_skill_names(
+    profile: OpenHandsAgentProfile, stores: LaunchStores
+) -> frozenset[str] | None:
+    if profile.public_skills is None or stores.public_skill_names is None:
+        return None
+    try:
+        return frozenset(stores.public_skill_names())
+    except Exception as exc:
+        raise LaunchStoreError(f"Skill discovery failed: {exc}") from exc
+
+
+def _selected_llm_profile_ref(
+    selected_llm_profile_ref: str | None, llm_profile_ref: str | None
+) -> str | None:
+    if (
+        selected_llm_profile_ref is not None
+        and llm_profile_ref is not None
+        and selected_llm_profile_ref != llm_profile_ref
+    ):
+        raise AgentLaunchError(
+            "agent_launch_additions.selected_llm_profile_ref and "
+            "agent_launch_additions.llm_profile_ref disagree"
+        )
+    return selected_llm_profile_ref or llm_profile_ref
+
+
+def _profile_llm_refs(
+    profile: OpenHandsAgentProfile, stores: LaunchStores, selected_ref: str
+) -> list[str]:
+    available = profile.available_llm_profile_refs
+    if available == "all":
+        if stores.llm_profile_names is None:
+            raise LaunchStoreError(
+                "Could not list LLM profiles for `available_llm_profile_refs='all'`"
+            )
+        refs = list(dict.fromkeys(stores.llm_profile_names()))
+    elif available is None:
+        refs = [selected_ref]
+    else:
+        refs = list(available)
+        if selected_ref not in refs:
+            raise AgentLaunchError(
+                f"LLM profile {selected_ref!r} is not available to agent profile "
+                f"{profile.name!r}"
+            )
+    return list(dict.fromkeys([selected_ref, *refs]))
+
+
+def _load_profile_llm_routes(
+    profile: OpenHandsAgentProfile, stores: LaunchStores, selected_ref: str
+) -> tuple[LLM | None, list[str]]:
+    refs = _profile_llm_refs(profile, stores, selected_ref)
+    loaded: dict[str, LLM] = {}
+    dangling: list[str] = []
+    for ref in refs:
+        llm = _load_llm(stores, ref)
+        if llm is None:
+            dangling.append(ref)
+        else:
+            loaded[ref] = llm.model_copy(update={"stream": True})
+    if dangling:
+        return None, dangling
+    if len(loaded) == 1:
+        return next(iter(loaded.values())), []
+    return (
+        RouterLLM(
+            llms_for_routing=loaded,
+            selection=ModelRouterSelection(
+                mode="manual", manual_route_name=selected_ref
+            ),
+        ),
+        [],
+    )
 
 
 def _load_llm(stores: LaunchStores, name: str) -> LLM | None:

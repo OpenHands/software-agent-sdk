@@ -378,6 +378,7 @@ def test_run_safe_skips_cancelled_tool():
     assert len(result) == 1
     assert isinstance(result[0], AgentErrorEvent)
     assert "cancelled" in result[0].error.lower()
+    assert result[0].cancelled is True
 
 
 def test_run_safe_runs_without_token():

@@ -4,19 +4,41 @@ import time
 import traceback
 import uuid
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Self
 
 from litellm.cost_calculator import completion_cost as litellm_completion_cost
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
-from litellm.types.utils import CostPerToken, ModelResponse, Usage
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
+from litellm.types.utils import Choices, CostPerToken, ModelResponse, Usage
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    SecretStr,
+    TypeAdapter,
+    model_validator,
+)
 
 from openhands.sdk.llm.utils.litellm_provider import LLMProvider
 from openhands.sdk.llm.utils.metrics import Metrics
 from openhands.sdk.llm.utils.openhands_provider import litellm_call_kwargs
+from openhands.sdk.llm.utils.provider_usage import (
+    AMBIGUOUS_RESPONSES_USAGE,
+    ObservedCostHeader,
+    ResponsesUsageObservation,
+    is_ambiguous_responses_cost,
+    is_unverified_responses_unit_cost,
+    json_safe_usage,
+    reported_cost,
+    reported_usage_cost,
+    response_cost_header,
+    response_without_usage_cost,
+)
 from openhands.sdk.logger import get_logger
+from openhands.sdk.utils.deprecation import warn_deprecated
+from openhands.sdk.utils.redact import is_secret_key, redact_text_secrets, sanitize_dict
 
 
 logger = get_logger(__name__)
@@ -46,7 +68,13 @@ class UsageSnapshot:
         return self.prompt_tokens > 0 or self.completion_tokens > 0
 
 
-def normalize_usage(usage: Usage | ResponseAPIUsage | None) -> UsageSnapshot | None:
+def _reported_token_count(value: object) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def normalize_usage(
+    usage: Usage | ResponseAPIUsage | Mapping[str, object] | None,
+) -> UsageSnapshot | None:
     """Return a :class:`UsageSnapshot` for either provider usage shape.
 
     ``None`` means "no token accounting": the provider reported no usage, or
@@ -104,12 +132,36 @@ def normalize_usage(usage: Usage | ResponseAPIUsage | None) -> UsageSnapshot | N
             ),
         )
 
+    if isinstance(usage, Mapping):
+        prompt = _reported_token_count(usage.get("input_tokens"))
+        completion = _reported_token_count(usage.get("output_tokens"))
+        if prompt is None or completion is None:
+            return None
+        input_details = usage.get("input_tokens_details")
+        output_details = usage.get("output_tokens_details")
+        cached = (
+            input_details.get("cached_tokens")
+            if isinstance(input_details, Mapping)
+            else None
+        )
+        reasoning = (
+            output_details.get("reasoning_tokens")
+            if isinstance(output_details, Mapping)
+            else None
+        )
+        return UsageSnapshot(
+            prompt_tokens=prompt,
+            completion_tokens=completion,
+            reasoning_tokens=_reported_token_count(reasoning) or 0,
+            cache_read_tokens=_reported_token_count(cached) or 0,
+        )
+
     return None
 
 
 def _response_usage(
     resp: ModelResponse | ResponsesAPIResponse,
-) -> Usage | ResponseAPIUsage | None:
+) -> Usage | ResponseAPIUsage | Mapping[str, object] | None:
     """Return the usage object a response carries, if any.
 
     ``ResponsesAPIResponse`` declares ``usage`` as a field. ``ModelResponse``
@@ -118,6 +170,7 @@ def _response_usage(
     typed equivalent of probing for a possibly-absent attribute.
     """
     if isinstance(resp, ResponsesAPIResponse):
+        # LiteLLM falls back to the raw mapping if usage validation fails.
         return resp.usage
     if isinstance(resp, ModelResponse):
         extra = resp.model_extra
@@ -129,6 +182,28 @@ def _response_usage(
     return None
 
 
+def _ambiguous_responses_cost(
+    response: ModelResponse | ResponsesAPIResponse,
+    wire_usage: ResponsesUsageObservation | None,
+) -> bool:
+    if wire_usage is not None:
+        return wire_usage.ambiguous
+    return isinstance(response, ResponsesAPIResponse) and is_ambiguous_responses_cost(
+        response.usage
+    )
+
+
+def _unverified_responses_unit_cost(
+    response: ModelResponse | ResponsesAPIResponse,
+    wire_usage: ResponsesUsageObservation | None,
+) -> bool:
+    return (
+        wire_usage is None
+        and isinstance(response, ResponsesAPIResponse)
+        and is_unverified_responses_unit_cost(response.usage)
+    )
+
+
 class Telemetry(BaseModel):
     """
     Handles latency, token/cost accounting, and optional logging.
@@ -137,7 +212,19 @@ class Telemetry(BaseModel):
 
     # --- Config fields ---
     model_name: str = Field(default="unknown", description="Name of the LLM model")
-    log_enabled: bool = Field(default=False, description="Whether to log completions")
+    completion_logging_enabled: bool = Field(
+        default=False,
+        description="Enable completion JSON logging to log_dir or the configured "
+        "completion-log callback. OpenTelemetry tracing is configured separately "
+        "and can export LLM message content while completion logging is "
+        "disabled.",
+    )
+    log_enabled: bool = Field(
+        default=False,
+        description="Deprecated alias for completion_logging_enabled. "
+        "Deprecated since v1.63.0 and scheduled for removal in v1.68.0.",
+        deprecated=True,
+    )
     log_dir: str | None = Field(
         default=None, description="Directory to write logs if enabled"
     )
@@ -165,6 +252,75 @@ class Telemetry(BaseModel):
         extra="forbid", arbitrary_types_allowed=True
     )
 
+    @staticmethod
+    def _normalize_log_enabled_alias(data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        normalized = dict(data)
+        if "log_enabled" in normalized:
+            old_value = TypeAdapter(bool).validate_python(normalized["log_enabled"])
+            if "completion_logging_enabled" in normalized:
+                new_value = TypeAdapter(bool).validate_python(
+                    normalized["completion_logging_enabled"]
+                )
+                if old_value != new_value:
+                    raise ValueError(
+                        "Conflicting values for log_enabled (deprecated) and "
+                        "completion_logging_enabled: pass only "
+                        "completion_logging_enabled."
+                    )
+            else:
+                normalized["completion_logging_enabled"] = old_value
+                warn_deprecated(
+                    "Telemetry(log_enabled=...)",
+                    deprecated_in="1.63.0",
+                    removed_in="1.68.0",
+                    details="Use completion_logging_enabled instead.",
+                    stacklevel=4,
+                )
+        if "completion_logging_enabled" in normalized:
+            normalized["log_enabled"] = normalized["completion_logging_enabled"]
+        return normalized
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_log_enabled_alias(cls, data: Any) -> Any:
+        return cls._normalize_log_enabled_alias(data)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in ("log_enabled", "completion_logging_enabled"):
+            if name == "log_enabled":
+                warn_deprecated(
+                    "Telemetry.log_enabled assignment",
+                    deprecated_in="1.63.0",
+                    removed_in="1.68.0",
+                    details="Use completion_logging_enabled instead.",
+                    stacklevel=3,
+                )
+            super().__setattr__("completion_logging_enabled", value)
+            super().__setattr__("log_enabled", value)
+            return
+        super().__setattr__(name, value)
+
+    def model_copy(
+        self,
+        *,
+        update: Mapping[str, Any] | None = None,
+        deep: bool = False,
+    ) -> Self:
+        normalized = (
+            self._normalize_log_enabled_alias(dict(update))
+            if update is not None
+            else None
+        )
+        copied = super().model_copy(update=normalized, deep=deep)
+        # Each copy owns its request span, even while the original is active.
+        copied._span = None
+        copied._span_cm = None
+        copied._req_ctx = {}
+        copied._req_start = 0.0
+        return copied
+
     # ---------- Lifecycle ----------
     def set_log_completions_callback(
         self, callback: Callable[[str, str], None] | None
@@ -186,16 +342,32 @@ class Telemetry(BaseModel):
         """
         self._stats_update_callback = callback
 
+    def notify_stats_update(self) -> None:
+        """Tell the stats-update callback, if any, that the metrics changed."""
+        if self._stats_update_callback is None:
+            return
+        try:
+            self._stats_update_callback()
+        except Exception:
+            logger.exception("Stats update callback failed", exc_info=True)
+
     def on_request(self, telemetry_ctx: dict | None) -> None:
         self._req_start = time.time()
-        self._req_ctx = telemetry_ctx or {}
+        self._req_ctx = _sanitize_request_context(telemetry_ctx or {})
+        # Span lifecycle and content annotation are controlled by whether an OTel
+        # exporter is configured (see openhands.sdk.observability), independently
+        # of completion_logging_enabled.
         self._open_span()
+        self._annotate_span_messages("input", lambda: _request_messages(self._req_ctx))
 
     def on_response(
         self,
         resp: ModelResponse | ResponsesAPIResponse,
         raw_resp: ModelResponse | None = None,
         provider_info: LLMProvider | None = None,
+        *,
+        wire_cost_header: ObservedCostHeader | None = None,
+        wire_usage: ResponsesUsageObservation | None = None,
     ) -> Metrics:
         """
         Side-effects:
@@ -205,14 +377,25 @@ class Telemetry(BaseModel):
         # 1) latency
         self._last_latency = time.time() - (self._req_start or time.time())
         response_id = resp.id
-        self.metrics.add_response_latency(self._last_latency, response_id)
+        self.metrics.add_response_latency(
+            self._last_latency, response_id, model_name=self.model_name
+        )
 
         # 2) cost
-        cost = self._compute_cost(resp, provider_info=provider_info)
-        # Intentionally skip logging zero-cost (0.0) responses; only record
-        # positive cost
-        if cost:
-            self.metrics.add_cost(cost)
+        cost, ambiguous_cost = self._select_cost(
+            resp,
+            provider_info=provider_info,
+            wire_cost_header=wire_cost_header,
+            wire_usage=wire_usage,
+        )
+        cost_estimate = None
+        if ambiguous_cost and isinstance(resp, ResponsesAPIResponse):
+            cost_estimate = self._estimate_cost(
+                response_without_usage_cost(resp), provider_info, self._token_rates()
+            )
+        # A confirmed zero charge is different from unavailable pricing.
+        if cost is not None:
+            self.metrics.add_cost(cost, model_name=self.model_name)
 
         # 3) tokens - normalize the provider's usage shape exactly once
         usage = normalize_usage(_response_usage(resp))
@@ -223,19 +406,22 @@ class Telemetry(BaseModel):
             )
 
         # 4) optional logging
-        if self.log_enabled:
-            self.log_llm_call(resp, cost, raw_resp=raw_resp)
+        if self.completion_logging_enabled:
+            self.log_llm_call(
+                resp,
+                cost,
+                raw_resp=raw_resp,
+                ambiguous_cost=ambiguous_cost,
+                cost_estimate=cost_estimate,
+            )
 
         # 5) authoritative cost + cache buckets onto the span, before it closes
-        self._annotate_span(cost, usage)
+        self._annotate_span_messages("output", lambda: _response_messages(resp))
+        self._annotate_span(cost, usage, cost_estimate=cost_estimate)
         self._close_span()
 
         # 6) notify about stats update
-        if self._stats_update_callback is not None:
-            try:
-                self._stats_update_callback()
-            except Exception:
-                logger.exception("Stats update callback failed", exc_info=True)
+        self.notify_stats_update()
 
         return self.metrics.deep_copy()
 
@@ -245,7 +431,7 @@ class Telemetry(BaseModel):
         self._last_latency = time.time() - (self._req_start or time.time())
         self._close_span(_err)
 
-        if not self.log_enabled:
+        if not self.completion_logging_enabled:
             return
         if not self.log_dir and not self._log_completions_callback:
             return
@@ -260,10 +446,12 @@ class Telemetry(BaseModel):
             data = self._req_ctx.copy()
             data["error"] = {
                 "type": type(_err).__name__,
-                "message": str(_err),
-                "repr": repr(_err),
-                "traceback": "".join(
-                    traceback.format_exception(type(_err), _err, _err.__traceback__)
+                "message": redact_text_secrets(str(_err)),
+                "repr": redact_text_secrets(repr(_err)),
+                "traceback": redact_text_secrets(
+                    "".join(
+                        traceback.format_exception(type(_err), _err, _err.__traceback__)
+                    )
                 ),
             }
             data["timestamp"] = time.time()
@@ -296,6 +484,7 @@ class Telemetry(BaseModel):
             reasoning_tokens=usage.reasoning_tokens,
             context_window=context_window,
             response_id=response_id,
+            model_name=self.model_name,
         )
 
     # ---------- Observability span ----------
@@ -316,16 +505,30 @@ class Telemetry(BaseModel):
             logger.debug("Failed to open LLM span", exc_info=True)
             self._span = self._span_cm = None
 
-    def _annotate_span(self, cost: float | None, usage: UsageSnapshot | None) -> None:
+    def _annotate_span(
+        self,
+        cost: float | None,
+        usage: UsageSnapshot | None,
+        *,
+        cost_estimate: tuple[float, str] | None = None,
+    ) -> None:
         span = self._span
         if span is None:
             return
         try:
-            if cost:
+            if cost is not None:
                 # Authoritative: _compute_cost prefers the proxy's
                 # x-litellm-response-cost header, which is already cache-aware
                 # and priced by the real backend rather than by a name lookup.
                 span.set_attribute("gen_ai.usage.cost", float(cost))
+            if cost_estimate is not None:
+                span.set_attribute("openhands.estimated_cost_usd", cost_estimate[0])
+                span.set_attribute("openhands.cost_estimate_source", cost_estimate[1])
+            if usage is not None and usage.has_tokens:
+                span.set_attribute("gen_ai.usage.input_tokens", usage.prompt_tokens)
+                span.set_attribute(
+                    "gen_ai.usage.output_tokens", usage.completion_tokens
+                )
             if usage is not None:
                 # Emitted unconditionally: lmnr only reports these when
                 # prompt_tokens_details is populated, which not every provider
@@ -339,6 +542,22 @@ class Telemetry(BaseModel):
                 )
         except Exception:
             logger.debug("Failed to annotate LLM span", exc_info=True)
+
+    def _annotate_span_messages(
+        self, direction: str, messages: Callable[[], list[Any]]
+    ) -> None:
+        span = self._span
+        if span is None:
+            return
+        try:
+            serializable = json.loads(json.dumps(messages(), default=_safe_json))
+            payload = redact_text_secrets(
+                json.dumps(_without_reasoning(serializable), ensure_ascii=False)
+            )
+            span.set_attribute(f"gen_ai.{direction}.messages", payload)
+            span.set_attribute(f"lmnr.span.{direction}", payload)
+        except Exception:
+            logger.debug("Failed to annotate LLM span messages", exc_info=True)
 
     def _close_span(self, err: BaseException | None = None) -> None:
         cm, self._span_cm, self._span = self._span_cm, None, None
@@ -356,30 +575,100 @@ class Telemetry(BaseModel):
         self,
         resp: ModelResponse | ResponsesAPIResponse,
         provider_info: LLMProvider | None = None,
+        *,
+        wire_cost_header: ObservedCostHeader | None = None,
+        wire_usage: ResponsesUsageObservation | None = None,
     ) -> float | None:
-        """Try provider header → litellm direct. Return None on failure."""
+        """Try provider header, reported usage, then pricing; None is unavailable."""
+        return self._select_cost(
+            resp,
+            provider_info,
+            wire_cost_header=wire_cost_header,
+            wire_usage=wire_usage,
+        )[0]
+
+    def _select_cost(
+        self,
+        resp: ModelResponse | ResponsesAPIResponse,
+        provider_info: LLMProvider | None = None,
+        *,
+        wire_cost_header: ObservedCostHeader | None = None,
+        wire_usage: ResponsesUsageObservation | None = None,
+    ) -> tuple[float | None, bool]:
+        """Return the cost and whether it rests on an ambiguous Responses charge."""
+        header = wire_cost_header
+        if header is None and wire_usage is None:
+            header = response_cost_header(resp)
+        if header is not None:
+            if header.cost is not None:
+                return header.cost, False
+            logger.debug(
+                "Failed to get cost from LiteLLM headers: invalid response cost value"
+            )
+
+        rates = self._token_rates()
+        if _unverified_responses_unit_cost(resp, wire_usage):
+            if rates is None:
+                return 1.0, True
+        elif _ambiguous_responses_cost(resp, wire_usage):
+            return None, True
+        return self._priced_cost(resp, provider_info, rates, wire_usage), False
+
+    def _priced_cost(
+        self,
+        resp: ModelResponse | ResponsesAPIResponse,
+        provider_info: LLMProvider | None,
+        rates: CostPerToken | None,
+        wire_usage: ResponsesUsageObservation | None,
+    ) -> float | None:
+        # Final usage can contain a charge for an alias absent from the static
+        # price map. Select one total, never add header and usage copies. Explicit
+        # token rates remain an intentional pricing override when no header exists.
+        if rates is None:
+            # Read the typed field directly, without serializing all token details.
+            # LiteLLM deletes absent optional Usage attributes after construction.
+            if wire_usage is not None:
+                cost = wire_usage.cost
+            else:
+                usage = _response_usage(resp)
+                try:
+                    if isinstance(usage, Mapping):
+                        cost = reported_usage_cost(usage)
+                    else:
+                        cost = reported_cost(usage.cost) if usage is not None else None
+                except AttributeError:
+                    cost = None
+            # Zero usage can be a gateway's unavailable-price placeholder. Keep
+            # existing static pricing in that case; explicit zero headers above
+            # remain authoritative. This fallback repairs positive charges only.
+            if cost is not None and cost > 0:
+                return cost
+
+        if wire_usage is not None and isinstance(resp, ResponsesAPIResponse):
+            resp = response_without_usage_cost(resp)
+        estimate = self._estimate_cost(resp, provider_info, rates)
+        return estimate[0] if estimate is not None else None
+
+    def _token_rates(self) -> CostPerToken | None:
+        if self.input_cost_per_token is None or self.output_cost_per_token is None:
+            return None
+        return CostPerToken(
+            input_cost_per_token=self.input_cost_per_token,
+            output_cost_per_token=self.output_cost_per_token,
+        )
+
+    def _estimate_cost(
+        self,
+        resp: ModelResponse | ResponsesAPIResponse,
+        provider_info: LLMProvider | None,
+        rates: CostPerToken | None,
+    ) -> tuple[float, str] | None:
         extra_kwargs = {}
-        if (
-            self.input_cost_per_token is not None
-            and self.output_cost_per_token is not None
-        ):
-            cost_per_token = CostPerToken(
-                input_cost_per_token=self.input_cost_per_token,
-                output_cost_per_token=self.output_cost_per_token,
-            )
-            logger.debug(f"Using custom cost per token: {cost_per_token}")
-            extra_kwargs["custom_cost_per_token"] = cost_per_token
-
-        try:
-            hidden = resp._hidden_params or {}
-            cost = hidden.get("additional_headers", {}).get(
-                "llm_provider-x-litellm-response-cost"
-            )
-            if cost is not None:
-                return float(cost)
-        except Exception as e:
-            logger.debug(f"Failed to get cost from LiteLLM headers: {e}")
-
+        source = "litellm_pricing"
+        if rates is not None:
+            logger.debug(f"Using custom cost per token: {rates}")
+            extra_kwargs["custom_cost_per_token"] = rates
+            source = "configured_token_rates"
         if provider_info is None:
             call_kwargs = litellm_call_kwargs(self.model_name, None)
             provider_info = LLMProvider.from_model(
@@ -388,9 +677,10 @@ class Telemetry(BaseModel):
             )
         extra_kwargs.update(provider_info.as_litellm_call_kwargs())
         try:
-            return float(
+            cost = reported_cost(
                 litellm_completion_cost(completion_response=resp, **extra_kwargs)
             )
+            return (cost, source) if cost is not None else None
         except Exception as e:
             warnings.warn(f"Cost calculation failed: {e}")
             return None
@@ -400,6 +690,9 @@ class Telemetry(BaseModel):
         resp: ModelResponse | ResponsesAPIResponse,
         cost: float | None,
         raw_resp: ModelResponse | ResponsesAPIResponse | None = None,
+        *,
+        ambiguous_cost: bool = False,
+        cost_estimate: tuple[float, str] | None = None,
     ) -> None:
         # Skip if neither file logging nor callback is configured
         if not self.log_dir and not self._log_completions_callback:
@@ -417,7 +710,13 @@ class Telemetry(BaseModel):
                 resp  # ModelResponse | ResponsesAPIResponse;
                 # serialized via _safe_json
             )
-            data["cost"] = float(cost or 0.0)
+            data["cost"] = (
+                None if ambiguous_cost and cost is None else float(cost or 0.0)
+            )
+            if ambiguous_cost:
+                data["cost_status"] = AMBIGUOUS_RESPONSES_USAGE
+            if cost_estimate is not None:
+                data["estimated_cost_usd"], data["cost_estimate_source"] = cost_estimate
             data["timestamp"] = time.time()
             data["latency_sec"] = self._last_latency
 
@@ -466,12 +765,76 @@ class Telemetry(BaseModel):
             warnings.warn(f"Telemetry logging failed: {e}")
 
 
+def _sanitize_request_context(ctx: dict[str, Any]) -> dict[str, Any]:
+    """Snapshot request kwargs before LiteLLM mutates their auth headers."""
+    kwargs = ctx.get("kwargs")
+    if not isinstance(kwargs, dict):
+        return ctx
+    logged_kwargs = {}
+    for key, value in kwargs.items():
+        if key in {"client", "shared_session"}:
+            continue
+        if isinstance(value, (str, SecretStr)) and is_secret_key(key):
+            logged_kwargs[key] = sanitize_dict({key: value})[key]
+        else:
+            logged_kwargs[key] = sanitize_dict(value)
+    return {**ctx, "kwargs": logged_kwargs}
+
+
+_PRIVATE_MESSAGE_FIELDS = frozenset(
+    {"reasoning_content", "thinking_blocks", "reasoning_items"}
+)
+_PRIVATE_ITEM_TYPES = frozenset({"reasoning", "thinking", "redacted_thinking"})
+
+
+def _is_private_item(value: Any) -> bool:
+    return isinstance(value, dict) and value.get("type") in _PRIVATE_ITEM_TYPES
+
+
+def _without_reasoning(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: _without_reasoning(item)
+            for key, item in value.items()
+            if key not in _PRIVATE_MESSAGE_FIELDS
+        }
+    if isinstance(value, list):
+        return [
+            _without_reasoning(item) for item in value if not _is_private_item(item)
+        ]
+    return value
+
+
+def _request_messages(ctx: dict[str, Any]) -> list[Any]:
+    if "messages" in ctx:
+        return list(ctx["messages"])
+    instructions = ctx.get("instructions")
+    system = [{"role": "system", "content": instructions}] if instructions else []
+    return system + list(ctx.get("input") or [])
+
+
+def _response_messages(resp: ModelResponse | ResponsesAPIResponse) -> list[Any]:
+    if isinstance(resp, ResponsesAPIResponse):
+        return list(resp.output)
+    return [
+        choice.message.model_dump(mode="json", exclude_none=True)
+        for choice in resp.choices
+        if isinstance(choice, Choices)
+    ]
+
+
 def _safe_json(obj: Any) -> Any:
     # Centralized serializer for telemetry logs.
     # Prefer robust serialization for Pydantic models first to avoid cycles.
+    if isinstance(obj, SecretStr):
+        return str(obj)
+
     # Typed LiteLLM responses
-    if isinstance(obj, ModelResponse) or isinstance(obj, ResponsesAPIResponse):
-        return obj.model_dump(mode="json", exclude_none=True)
+    if isinstance(obj, (ModelResponse, ResponsesAPIResponse)):
+        body = obj.model_dump(mode="json", exclude_none=True)
+        if "usage" in body:
+            body["usage"] = json_safe_usage(body["usage"])
+        return body
 
     # Any Pydantic BaseModel (e.g., ToolDefinition, ChatCompletionToolParam, etc.)
     if isinstance(obj, BaseModel):

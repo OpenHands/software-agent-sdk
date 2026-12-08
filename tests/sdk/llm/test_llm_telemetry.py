@@ -579,7 +579,11 @@ class TestTelemetryLogging:
                             "content": [{"type": "output_text", "text": "hi"}],
                         },
                     ],
-                    "kwargs": {"foo": "bar"},
+                    "kwargs": {
+                        "temperature": 1,
+                        "client": MagicMock(),
+                        "shared_session": MagicMock(),
+                    },
                 }
             )
 
@@ -596,6 +600,7 @@ class TestTelemetryLogging:
             assert data["context_window"] == 4096
             assert data["instructions"] == "test instructions"
             assert data["input"][0]["type"] == "reasoning"
+            assert data["kwargs"] == {"temperature": 1}
             assert "error" in data
             assert data["error"]["type"] == "ValueError"
             assert data["error"]["message"] == "boom"
@@ -981,19 +986,20 @@ class TestTelemetryEdgeCases:
 
     def test_cost_calculation_with_zero_cost(self, basic_telemetry, mock_response):
         """Test cost calculation when cost is zero or None."""
-        with patch.object(basic_telemetry, "_compute_cost", return_value=None):
+        with patch.object(basic_telemetry, "_select_cost", return_value=(None, False)):
             metrics = basic_telemetry.on_response(mock_response)
 
             assert metrics.accumulated_cost == 0.0
             # Should not add to costs list when cost is None
             assert len(basic_telemetry.metrics.costs) == 0
 
-        with patch.object(basic_telemetry, "_compute_cost", return_value=0.0):
+        with patch.object(basic_telemetry, "_select_cost", return_value=(0.0, False)):
             metrics = basic_telemetry.on_response(mock_response)
 
             assert metrics.accumulated_cost == 0.0
-            # Should NOT add zero cost to costs list (0.0 is falsy)
-            assert len(basic_telemetry.metrics.costs) == 0
+            # Keep confirmed zero separate from unavailable pricing.
+            assert len(basic_telemetry.metrics.costs) == 1
+            assert basic_telemetry.metrics.costs[0].cost == 0.0
 
 
 class TestTelemetryCallbacks:

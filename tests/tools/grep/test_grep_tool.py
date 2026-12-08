@@ -169,8 +169,7 @@ def test_grep_tool_invalid_regex():
         assert "Invalid regex pattern" in observation.text
 
 
-def test_grep_tool_invalid_directory():
-    """Test searching in invalid directory."""
+def test_grep_tool_invalid_path():
     with tempfile.TemporaryDirectory() as temp_dir:
         conv_state = _create_test_conv_state(temp_dir)
         tools = GrepTool.create(conv_state)
@@ -181,7 +180,7 @@ def test_grep_tool_invalid_directory():
         observation = tool.executor(action)
 
         assert observation.is_error is True
-        assert "not a valid directory" in observation.text
+        assert "not a valid file or directory" in observation.text
 
 
 def test_grep_tool_hidden_files_excluded():

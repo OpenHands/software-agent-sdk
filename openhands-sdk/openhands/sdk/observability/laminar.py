@@ -1,3 +1,16 @@
+"""OpenTelemetry tracing integration (optional, OTLP-compatible).
+
+When enabled (via env vars such as ``LMNR_PROJECT_API_KEY``/an OTLP endpoint, or a
+user-side ``Laminar.initialize()`` call), each LLM call is wrapped in a span
+and annotated with request/response message content on
+``gen_ai.input.messages`` and ``gen_ai.output.messages``. Enabling tracing is
+a deliberate choice to export conversation content to the configured OTLP
+backend, and configuring that backend is a separate step from
+``LLM.log_completions_to_file`` / ``Telemetry.completion_logging_enabled``, which
+controls completion JSON logging through a folder or callback. Additional tool
+instrumentation controls its own recorded inputs and outputs.
+"""
+
 from __future__ import annotations
 
 import contextlib
@@ -152,18 +165,6 @@ def _get_int_env(key: str) -> int | None:
     return None
 
 
-def _get_bool_env(key: str) -> bool:
-    """Read an environment variable as a boolean.
-
-    Returns True if the value is 'true', '1', 'yes', 'on' (case-insensitive).
-    Returns False otherwise.
-    """
-    val = get_env(key)
-    if val is None:
-        return False
-    return val.lower() in ("true", "1", "yes", "on")
-
-
 def maybe_init_laminar():
     """Initialize Laminar if the environment variables are set.
 
@@ -205,7 +206,12 @@ def maybe_init_laminar():
         return
 
     base_url = get_env("LMNR_BASE_URL") or None
-    force_http = _get_bool_env("LMNR_FORCE_HTTP")
+    force_http = (get_env("LMNR_FORCE_HTTP") or "").lower() in (
+        "true",
+        "1",
+        "yes",
+        "on",
+    )
     instruments_env = get_env("LMNR_INSTRUMENTS")
     instruments = None
     if instruments_env is not None:

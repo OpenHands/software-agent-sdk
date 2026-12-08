@@ -11,7 +11,7 @@ on:
             llm_model:
                 description: LLM model to use for tests
                 required: false
-                default: anthropic/claude-sonnet-4-5-20250929
+                default: anthropic/claude-sonnet-5-5
 
 env:
     AGENT_SERVER_PORT: 8010
@@ -34,12 +34,12 @@ jobs:
 
         steps:
             - name: Checkout code
-              uses: actions/checkout@v7
+              uses: actions/checkout@v7.0.1
 
-            - name: Use Node.js 22.x
+            - name: Use Node.js 24
               uses: actions/setup-node@v7
               with:
-                  node-version: 22.x
+                  node-version: '24'
                   cache: npm
                   cache-dependency-path: clients/typescript/package-lock.json
 
@@ -103,6 +103,7 @@ jobs:
                     -p 127.0.0.1:${{ env.AGENT_SERVER_PORT }}:8000 \
                     -v ${{ env.HOST_WORKSPACE_DIR }}:${{ env.AGENT_WORKSPACE_DIR }} \
                     -e LOG_JSON=true \
+                    -e OH_AUTH_DISABLED=true \
                     ${{ env.BRANCH_AGENT_SERVER_IMAGE }} --host 0.0.0.0
 
                   # Wait for container to start
@@ -142,7 +143,7 @@ jobs:
                   HOST_WORKSPACE_DIR: ${{ env.HOST_WORKSPACE_DIR }}
                   AGENT_WORKSPACE_DIR: ${{ env.AGENT_WORKSPACE_DIR }}
                   LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
-                  LLM_MODEL: ${{ github.event.inputs.llm_model || secrets.LLM_MODEL || 'anthropic/claude-sonnet-4-5-20250929' }}
+                  LLM_MODEL: ${{ github.event.inputs.llm_model || secrets.LLM_MODEL || 'anthropic/claude-sonnet-5-5' }}
                   LLM_BASE_URL: ${{ secrets.LLM_BASE_URL }}
                   TEST_TIMEOUT: 180000
               run: npm run test:integration:deterministic
@@ -153,7 +154,7 @@ jobs:
                   HOST_WORKSPACE_DIR: ${{ env.HOST_WORKSPACE_DIR }}
                   AGENT_WORKSPACE_DIR: ${{ env.AGENT_WORKSPACE_DIR }}
                   LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
-                  LLM_MODEL: ${{ github.event.inputs.llm_model || secrets.LLM_MODEL || 'anthropic/claude-sonnet-4-5-20250929' }}
+                  LLM_MODEL: ${{ github.event.inputs.llm_model || secrets.LLM_MODEL || 'anthropic/claude-sonnet-5-5' }}
                   LLM_BASE_URL: ${{ secrets.LLM_BASE_URL }}
                   TEST_TIMEOUT: 180000
               run: |
@@ -198,12 +199,12 @@ jobs:
 
         steps:
             - name: Checkout code
-              uses: actions/checkout@v7
+              uses: actions/checkout@v7.0.1
 
-            - name: Use Node.js 22.x
+            - name: Use Node.js 24
               uses: actions/setup-node@v7
               with:
-                  node-version: 22.x
+                  node-version: '24'
                   cache: npm
                   cache-dependency-path: clients/typescript/package-lock.json
 
@@ -214,6 +215,26 @@ jobs:
               run: |
                   echo "AGENT_SERVER_IMAGE=$(node -p 'require("./package.json").config.agentServerImage')" >> "$GITHUB_ENV"
 
+            - name: Resolve pinned Agent Server
+              id: pinned
+              working-directory: .
+              run: python3 .github/scripts/resolve_typescript_client_agent_server.py
+
+            # A release PR pins an image that is pushed only after merge; integration-test
+            # already covers the branch-built server. Any other missing pin still fails.
+            - name: Check pinned image is published
+              id: image
+              run: |
+                  if docker manifest inspect "$AGENT_SERVER_IMAGE" > /dev/null 2>&1; then
+                    echo "published=true" >> "$GITHUB_OUTPUT"
+                  elif [ "${{ steps.pinned.outputs.pinned_is_source }}" = "true" ]; then
+                    echo "::notice::$AGENT_SERVER_IMAGE is not published yet; skipping the release-image smoke test."
+                    echo "published=false" >> "$GITHUB_OUTPUT"
+                  else
+                    echo "::error::$AGENT_SERVER_IMAGE does not exist."
+                    exit 1
+                  fi
+
             - name: Build package
               run: npm run build
 
@@ -223,18 +244,21 @@ jobs:
                   chmod 777 /tmp/agent-workspace
 
             - name: Pull and start agent-server
+              if: steps.image.outputs.published == 'true'
               run: |
                   docker pull ${{ env.AGENT_SERVER_IMAGE }}
                   docker run -d \
                     --name agent-server \
                     -p 127.0.0.1:8010:8000 \
                     -v /tmp/agent-workspace:/workspace \
+                    -e OH_AUTH_DISABLED=true \
                     ${{ env.AGENT_SERVER_IMAGE }} --host 0.0.0.0
 
                   # Wait for server
                   sleep 10
 
             - name: Smoke test - server health
+              if: steps.image.outputs.published == 'true'
               run: |
                   # Test server is responding
                   curl -f http://localhost:8010/alive
@@ -242,6 +266,7 @@ jobs:
                   curl http://localhost:8010/server_info
 
             - name: Smoke test - workspace command execution
+              if: steps.image.outputs.published == 'true'
               env:
                   AGENT_SERVER_URL: http://localhost:8010
                   HOST_WORKSPACE_DIR: /tmp/agent-workspace

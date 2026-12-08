@@ -5,12 +5,16 @@ import {
   ConversationManager,
   HttpClient,
   HttpError,
+  isAskUserAnswerEvent,
+  isMessageEditEvent,
+  isReactionEvent,
   RemoteConversation,
   RemoteEventsList,
   RemoteWorkspace,
   Workspace,
 } from '../index';
 import {
+  ACPClient,
   AgentProfilesClient,
   AgentServerClient,
   AgentServerVersionError,
@@ -26,10 +30,13 @@ import {
   isAgentServerVersionError,
   isOpenHandsCloudHost,
   LLMMetadataClient,
+  MarketplacesClient,
   MCPClient,
   MetaProfilesClient,
   PluginsClient,
   ProfilesClient,
+  ProjectsClient,
+  projectIdKey,
   ServerClient,
   SettingsClient,
   SharedClient,
@@ -282,6 +289,116 @@ describe('Auxiliary API clients', () => {
     });
   });
 
+  describe('MarketplacesClient', () => {
+    const jsonResponse = (payload: unknown, status = 200) =>
+      new Response(JSON.stringify(payload), {
+        status,
+        headers: { 'content-type': 'application/json' },
+      });
+
+    it('listMarketplaces returns the sources the server lists', async () => {
+      const sources = [{ name: 'openhands-extensions', scope: 'instance', trusted: true }];
+      global.fetch = vi.fn().mockResolvedValueOnce(jsonResponse(sources)) as typeof fetch;
+
+      const client = new MarketplacesClient({ host: 'http://example.com/' });
+      const listed = await client.listMarketplaces();
+
+      const calls = (global.fetch as Mock).mock.calls;
+      expect([calls[0][0], calls[0][1].method]).toEqual([
+        'http://example.com/api/marketplaces',
+        'GET',
+      ]);
+      expect(listed).toEqual(sources);
+    });
+
+    it('getCatalog reads every marketplace, or one by name', async () => {
+      const catalog = { marketplaces: [], entries: [], errors: [] };
+      global.fetch = vi
+        .fn()
+        .mockResolvedValueOnce(jsonResponse(catalog))
+        .mockResolvedValueOnce(jsonResponse(catalog)) as typeof fetch;
+
+      const client = new MarketplacesClient({ host: 'http://example.com/' });
+      await client.getCatalog();
+      await client.getCatalog('acme tools');
+
+      const calls = (global.fetch as Mock).mock.calls;
+      expect(calls[0][0]).toBe('http://example.com/api/marketplaces/catalog');
+      expect(calls[1][0]).toBe(
+        'http://example.com/api/marketplaces/catalog?marketplace=acme+tools'
+      );
+    });
+
+    it('adds, trusts, refreshes and removes a marketplace by name', async () => {
+      const source = { name: 'acme', trusted: true };
+      global.fetch = vi
+        .fn()
+        .mockResolvedValueOnce(jsonResponse(source, 201))
+        .mockResolvedValueOnce(jsonResponse(source))
+        .mockResolvedValueOnce(jsonResponse(source))
+        .mockResolvedValueOnce(new Response(null, { status: 204 })) as typeof fetch;
+
+      const client = new MarketplacesClient({ host: 'http://example.com', apiKey: 'k' });
+      await client.addMarketplace({ source: 'github:acme/tools', trusted: false });
+      await client.updateMarketplace('acme', { trusted: true });
+      await client.refreshMarketplace('acme');
+      await client.removeMarketplace('acme');
+
+      const calls = (global.fetch as Mock).mock.calls.map(([url, init]) => [
+        url,
+        init?.method,
+        init?.body,
+      ]);
+      expect(calls).toEqual([
+        [
+          'http://example.com/api/marketplaces',
+          'POST',
+          JSON.stringify({ source: 'github:acme/tools', trusted: false }),
+        ],
+        ['http://example.com/api/marketplaces/acme', 'PATCH', JSON.stringify({ trusted: true })],
+        ['http://example.com/api/marketplaces/acme/refresh', 'POST', undefined],
+        ['http://example.com/api/marketplaces/acme', 'DELETE', undefined],
+      ]);
+    });
+
+    it('installEntry posts the kind and name to the marketplace', async () => {
+      const installed = { kind: 'skill', skill: { name: 'lint' }, plugin: null, app: null };
+      global.fetch = vi.fn().mockResolvedValue(jsonResponse(installed)) as typeof fetch;
+
+      const client = new MarketplacesClient({ host: 'http://example.com' });
+      const result = await client.installEntry('acme', { kind: 'skill', name: 'lint' });
+
+      expect(result.skill?.name).toBe('lint');
+      expect(global.fetch).toHaveBeenCalledWith(
+        'http://example.com/api/marketplaces/acme/install',
+        expect.objectContaining({
+          method: 'POST',
+          body: JSON.stringify({ kind: 'skill', name: 'lint' }),
+        })
+      );
+    });
+
+    it('installEntry sends an MCP server with its settings key', async () => {
+      const installed = { kind: 'mcp', skill: null, plugin: null, app: null, settings_key: 'acme' };
+      global.fetch = vi.fn().mockResolvedValue(jsonResponse(installed)) as typeof fetch;
+      const request = {
+        kind: 'mcp' as const,
+        name: 'acme',
+        settings_key: 'acme',
+        mcp_server: { url: 'https://mcp.acme.test' },
+      };
+
+      const client = new MarketplacesClient({ host: 'http://example.com' });
+      const result = await client.installEntry('acme', request);
+
+      expect(result.settings_key).toBe('acme');
+      expect(global.fetch).toHaveBeenCalledWith(
+        'http://example.com/api/marketplaces/acme/install',
+        expect.objectContaining({ method: 'POST', body: JSON.stringify(request) })
+      );
+    });
+  });
+
   describe('AgentProfilesClient', () => {
     it('listAgentProfiles fetches /api/agent-profiles', async () => {
       const payload = {
@@ -427,7 +544,7 @@ describe('Auxiliary API clients', () => {
         llm_profile_resolved: true,
         llm_api_key_set: true,
         mcp_server_refs: null,
-        resolved_mcp_servers: [],
+        resolved_mcp_config_keys: [],
         dangling_mcp_server_refs: [],
         acp_api_key_secret_name: null,
         acp_base_url_secret_name: null,
@@ -569,6 +686,119 @@ describe('Auxiliary API clients', () => {
         body: JSON.stringify({ llm: { model: 'gpt-4o', api_key: 'encrypted' } }),
       })
     );
+  });
+
+  it('ConversationClient supports model-router endpoints', async () => {
+    global.fetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            enabled: true,
+            selection: { mode: 'manual', manual_route_name: 'primary' },
+            last_route_name: 'primary',
+            routes: [
+              { name: 'primary', model: 'primary-model', label: 'primary' },
+              { name: 'secondary', model: 'secondary-model', label: 'secondary' },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            enabled: true,
+            selection: { mode: 'auto', manual_route_name: null },
+            last_route_name: null,
+            routes: [
+              { name: 'primary', model: 'primary-model', label: 'primary' },
+              { name: 'reviewer', model: 'reviewer-model', label: 'reviewer' },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+      )
+      .mockResolvedValueOnce(new Response(JSON.stringify({ success: true }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ success: true }), { status: 200 }));
+
+    const client = new ConversationClient({ host: 'http://example.com' });
+    const status = await client.getModelRouter('c1');
+    await client.addModelRouterRoute('c1', 'reviewer-profile', 'reviewer');
+    await client.switchModelRouter('c1', 'secondary');
+    await client.resumeAutoModelRouting('c1');
+
+    expect(status.selection?.manual_route_name).toBe('primary');
+    expect(global.fetch).toHaveBeenNthCalledWith(
+      1,
+      'http://example.com/api/conversations/c1/model_router',
+      expect.objectContaining({ method: 'GET' })
+    );
+    expect(global.fetch).toHaveBeenNthCalledWith(
+      2,
+      'http://example.com/api/conversations/c1/model_router/routes',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          profile_name: 'reviewer-profile',
+          route_name: 'reviewer',
+          base_route_name: 'default',
+        }),
+      })
+    );
+    expect(global.fetch).toHaveBeenNthCalledWith(
+      3,
+      'http://example.com/api/conversations/c1/model_router',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: JSON.stringify({
+          selection: { mode: 'manual', manual_route_name: 'secondary' },
+        }),
+      })
+    );
+    expect(global.fetch).toHaveBeenNthCalledWith(
+      4,
+      'http://example.com/api/conversations/c1/model_router',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: JSON.stringify({ selection: { mode: 'auto' } }),
+      })
+    );
+  });
+
+  it('ACPClient.discoverModels posts the agent and secrets and returns the discovery', async () => {
+    const discovery = {
+      agent_name: 'pi-acp',
+      agent_version: '0.0.33',
+      current_model_id: 'anthropic/claude-opus-4-8',
+      available_models: [{ model_id: 'anthropic/claude-opus-4-8', name: 'Opus 4.8' }],
+      supports_runtime_model_switch: true,
+      error: null,
+    };
+    global.fetch = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(discovery), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    ) as typeof fetch;
+    const request = {
+      agent_settings: { agent_kind: 'acp' as const, acp_server: 'pi' },
+      secrets: {
+        ANTHROPIC_API_KEY: {
+          kind: 'LookupSecret' as const,
+          url: '/api/settings/secrets/ANTHROPIC_API_KEY',
+        },
+      },
+    };
+
+    const client = new ACPClient({ host: 'http://example.com/', apiKey: 'secret' });
+    const result = await client.discoverModels(request);
+
+    expect(result).toEqual(discovery);
+    const [url, init] = (global.fetch as Mock).mock.calls[0];
+    expect(url).toBe('http://example.com/api/acp/models');
+    expect(init).toMatchObject({ method: 'POST' });
+    expect(JSON.parse(init.body as string)).toEqual(request);
   });
 
   it('LLMMetadataClient.getOpenAISubscriptionModels returns models array', async () => {
@@ -1257,6 +1487,29 @@ describe('Auxiliary API clients', () => {
     );
   });
 
+  it('BashClient.stopCommand POSTs to the stop endpoint and swallows 404', async () => {
+    global.fetch = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    ) as typeof fetch;
+
+    const client = new BashClient({ host: 'http://example.com' });
+    await client.stopCommand('cmd-1');
+
+    expect(global.fetch).toHaveBeenCalledWith(
+      'http://example.com/api/bash/bash_commands/cmd-1/stop',
+      expect.objectContaining({ method: 'POST' })
+    );
+
+    global.fetch = vi
+      .fn()
+      .mockResolvedValue(new Response('Not Found', { status: 404 })) as typeof fetch;
+
+    await expect(client.stopCommand('missing')).resolves.toBeUndefined();
+  });
+
   it('ProfilesClient.listProfiles GETs the profiles endpoint', async () => {
     global.fetch = vi.fn().mockResolvedValue(
       new Response(
@@ -1678,19 +1931,22 @@ describe('Auxiliary API clients', () => {
   });
 
   it('MetaProfilesClient.activateMetaProfile POSTs to the activate endpoint', async () => {
-    global.fetch = vi
-      .fn()
-      .mockResolvedValue(
-        new Response(
-          JSON.stringify({ name: 'balanced', message: "Meta-profile 'balanced' activated" }),
-          { status: 200, headers: { 'content-type': 'application/json' } }
-        )
-      ) as typeof fetch;
+    global.fetch = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          name: 'balanced',
+          message: "Meta-profile 'balanced' activated",
+          applied: true,
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      )
+    ) as typeof fetch;
 
     const client = new MetaProfilesClient({ host: 'http://example.com' });
     const result = await client.activateMetaProfile('balanced');
 
     expect(result.name).toBe('balanced');
+    expect(result.applied).toBe(true);
     expect(global.fetch).toHaveBeenCalledWith(
       'http://example.com/api/meta-profiles/balanced/activate',
       expect.objectContaining({ method: 'POST', body: '{}' })
@@ -1720,6 +1976,110 @@ describe('Auxiliary API clients', () => {
         method: 'POST',
         body: JSON.stringify({ llm }),
       })
+    );
+  });
+
+  it('RemoteConversation supports model-router endpoints', async () => {
+    global.fetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            enabled: true,
+            selection: { mode: 'auto' },
+            last_route_name: null,
+            routes: [
+              { name: 'primary', model: 'primary-model', label: 'primary' },
+              { name: 'secondary', model: 'secondary-model', label: 'secondary' },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            enabled: true,
+            selection: { mode: 'auto' },
+            last_route_name: null,
+            routes: [
+              { name: 'primary', model: 'primary-model', label: 'primary' },
+              { name: 'reviewer', model: 'reviewer-model', label: 'reviewer' },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+      )
+      .mockResolvedValueOnce(new Response(JSON.stringify({ success: true }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ success: true }), { status: 200 }));
+
+    const agent = new Agent({ llm: { model: 'gpt-4o', api_key: 'k' } });
+    const workspace = new RemoteWorkspace({ host: 'http://example.com', workingDir: '/tmp' });
+    const conversation = new RemoteConversation(agent, workspace, {
+      conversationId: 'conv-123',
+    });
+
+    const status = await conversation.getModelRouter();
+    await conversation.addModelRouterRoute('reviewer-profile', 'reviewer');
+    await conversation.switchModelRouter('secondary');
+    await conversation.resumeAutoModelRouting();
+
+    expect(status.selection?.mode).toBe('auto');
+    expect(global.fetch).toHaveBeenNthCalledWith(
+      1,
+      'http://example.com/api/conversations/conv-123/model_router',
+      expect.objectContaining({ method: 'GET' })
+    );
+    expect(global.fetch).toHaveBeenNthCalledWith(
+      2,
+      'http://example.com/api/conversations/conv-123/model_router/routes',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          profile_name: 'reviewer-profile',
+          route_name: 'reviewer',
+          base_route_name: 'default',
+        }),
+      })
+    );
+    expect(global.fetch).toHaveBeenNthCalledWith(
+      3,
+      'http://example.com/api/conversations/conv-123/model_router',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: JSON.stringify({
+          selection: { mode: 'manual', manual_route_name: 'secondary' },
+        }),
+      })
+    );
+    expect(global.fetch).toHaveBeenNthCalledWith(
+      4,
+      'http://example.com/api/conversations/conv-123/model_router',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: JSON.stringify({ selection: { mode: 'auto' } }),
+      })
+    );
+  });
+
+  it('RemoteConversation.switchAcpEffort POSTs the effort', async () => {
+    global.fetch = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    ) as typeof fetch;
+    const agent = new Agent({ llm: { model: 'gpt-4o', api_key: 'k' } });
+    const workspace = new RemoteWorkspace({ host: 'http://example.com', workingDir: '/tmp' });
+    const conversation = new RemoteConversation(agent, workspace, {
+      conversationId: 'conv-123',
+    });
+
+    await conversation.switchAcpEffort('low');
+
+    expect(global.fetch).toHaveBeenCalledWith(
+      'http://example.com/api/conversations/conv-123/switch_acp_effort',
+      expect.objectContaining({ method: 'POST', body: JSON.stringify({ effort: 'low' }) })
     );
   });
 
@@ -1937,6 +2297,19 @@ describe('Auxiliary API clients', () => {
     expect(response.data).toBeInstanceOf(Blob);
     expect(await response.data.text()).toBe('zip-data');
   });
+
+  it.each([undefined, 'reload'] as const)(
+    'HttpClient forwards cache=%s without changing the default',
+    async (cache) => {
+      global.fetch = vi.fn().mockResolvedValue(new Response('file contents')) as typeof fetch;
+      const client = new HttpClient({ baseUrl: 'http://example.com' });
+
+      const response = await client.get('/download.txt', { cache });
+
+      expect(response.data).toBe('file contents');
+      expect((global.fetch as Mock).mock.calls[0][1].cache).toBe(cache);
+    }
+  );
   it('SettingsClient manages LLM profiles', async () => {
     const responses = [
       { profiles: [{ name: 'fast', model: 'openai/gpt-4o', base_url: null, api_key_set: true }] },
@@ -2022,6 +2395,25 @@ describe('Auxiliary API clients', () => {
         method: 'POST',
         body: JSON.stringify({ profile_name: 'fast' }),
       })
+    );
+  });
+
+  it('ConversationClient.switchAcpEffort posts the effort', async () => {
+    global.fetch = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    ) as typeof fetch;
+
+    await new ConversationClient({ host: 'http://example.com' }).switchAcpEffort(
+      'conversation-1',
+      'high'
+    );
+
+    expect(global.fetch).toHaveBeenCalledWith(
+      'http://example.com/api/conversations/conversation-1/switch_acp_effort',
+      expect.objectContaining({ method: 'POST', body: JSON.stringify({ effort: 'high' }) })
     );
   });
 
@@ -2175,6 +2567,269 @@ describe('Auxiliary API clients', () => {
     );
   });
 
+  it('updateConversation resolves with the updated ConversationInfo, not the PATCH Success body', async () => {
+    const updated = { id: 'c1', title: 'New title', execution_status: 'idle' };
+    const jsonResponse = (body: unknown) =>
+      new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    const mockFetch = () =>
+      vi
+        .fn()
+        .mockResolvedValueOnce(jsonResponse({ success: true }))
+        .mockResolvedValueOnce(jsonResponse(updated)) as typeof fetch;
+
+    for (const client of [
+      new ConversationManager({ host: 'http://example.com' }),
+      new ConversationClient({ host: 'http://example.com' }),
+    ]) {
+      global.fetch = mockFetch();
+      const result = await client.updateConversation('c1', { title: 'New title' });
+
+      expect(result).toEqual(updated);
+      expect(global.fetch).toHaveBeenNthCalledWith(
+        1,
+        'http://example.com/api/conversations/c1',
+        expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ title: 'New title' }) })
+      );
+      expect(global.fetch).toHaveBeenNthCalledWith(
+        2,
+        'http://example.com/api/conversations/c1',
+        expect.objectContaining({ method: 'GET' })
+      );
+    }
+  });
+
+  it('SettingsClient lists and switches experimental features', async () => {
+    const feature = {
+      key: 'qa_feature',
+      label: 'QA feature',
+      description: 'A feature for tests.',
+      enabled: true,
+    };
+    const responses = [[{ ...feature, enabled: false }], feature];
+    global.fetch = vi.fn().mockImplementation(() =>
+      Promise.resolve(
+        new Response(JSON.stringify(responses.shift()), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      )
+    ) as typeof fetch;
+
+    const client = new SettingsClient({ host: 'http://example.com' });
+    await expect(client.listExperimentalFeatures()).resolves.toEqual([
+      { ...feature, enabled: false },
+    ]);
+    await expect(client.updateExperimentalFeature('qa_feature', true)).resolves.toEqual(feature);
+
+    expect(global.fetch).toHaveBeenNthCalledWith(
+      1,
+      'http://example.com/api/settings/experimental',
+      expect.objectContaining({ method: 'GET' })
+    );
+    expect(global.fetch).toHaveBeenNthCalledWith(
+      2,
+      'http://example.com/api/settings/experimental/qa_feature',
+      expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ enabled: true }) })
+    );
+  });
+
+  it('isMessageEditEvent recognizes an edit of an agent message', () => {
+    const edit = {
+      id: 'e1',
+      kind: 'MessageEditEvent',
+      source: 'agent',
+      timestamp: '2026-11-15T00:00:00Z',
+      target_event_id: 'm1',
+      text: '~~Should I run it?~~ [Edit: Running it.]',
+    };
+
+    expect(isMessageEditEvent(edit)).toBe(true);
+    expect(isMessageEditEvent({ ...edit, kind: 'MessageEvent' })).toBe(false);
+  });
+
+  it('ConversationClient.react sends only the fields it is given', async () => {
+    const saved = {
+      id: 'r1',
+      kind: 'ReactionEvent',
+      source: 'user',
+      timestamp: '2026-11-07T00:00:00Z',
+      target_event_id: 'm1',
+      emoji: 'heart',
+      removed: false,
+    };
+    global.fetch = vi.fn().mockImplementation(() =>
+      Promise.resolve(
+        new Response(JSON.stringify(saved), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      )
+    ) as typeof fetch;
+
+    const client = new ConversationClient({ host: 'http://example.com' });
+    const event = await client.react('conv-1', 'heart', { targetEventId: 'm1', removed: true });
+    await client.react('conv-1', '+1');
+
+    expect(isReactionEvent(event)).toBe(true);
+    expect(isReactionEvent({ ...saved, kind: 'MessageEvent' })).toBe(false);
+    const fetchMock = global.fetch as Mock;
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      'http://example.com/api/conversations/conv-1/reactions'
+    );
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({
+      emoji: 'heart',
+      target_event_id: 'm1',
+      removed: true,
+    });
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({ emoji: '+1' });
+  });
+
+  it('ProjectsClient covers projects, membership, artifacts and memory', async () => {
+    const project = {
+      id: 'p-1',
+      name: 'Launch',
+      description: '',
+      coordinator_conversation_id: 'c-1',
+      worker_agent_profile_id: null,
+      created_at: '2026-11-10T00:00:00Z',
+      updated_at: '2026-11-10T00:00:00Z',
+    };
+    const artifact = {
+      name: 'notes.md',
+      size: 5,
+      source: 'user',
+      conversation_id: null,
+      created_at: '2026-11-10T00:00:00Z',
+      updated_at: '2026-11-10T00:00:00Z',
+    };
+    const memory = {
+      name: 'MEMORY.md',
+      size: 4,
+      revision: 'r2',
+      updated_at: '2026-11-10T00:00:00Z',
+      content: '- a\n',
+    };
+    const json = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { 'content-type': 'application/json' },
+      });
+    const responses: Array<() => Response> = [
+      () => json({ projects: [project] }),
+      () => json(project, 201),
+      () => json({ ...project, name: 'Renamed' }),
+      () => json({ project_id: 'p-1', coordinator: null, conversations: [] }),
+      () => json({ conversation_id: 'c-2', messages: [] }),
+      () => new Response(null, { status: 204 }),
+      () => new Response(null, { status: 204 }),
+      () => json({ deleted: true }),
+      () => json({ artifacts: [artifact] }),
+      () => json(artifact, 201),
+      () =>
+        new Response('hello', {
+          status: 200,
+          headers: { 'content-type': 'application/octet-stream' },
+        }),
+      () => json({ files: [memory] }),
+      () => json(memory),
+      () => json({ deleted: true }),
+    ];
+    global.fetch = vi.fn().mockImplementation(() => {
+      const next = responses.shift();
+      if (!next) throw new Error('Unexpected fetch call');
+      return Promise.resolve(next());
+    }) as typeof fetch;
+
+    const client = new ProjectsClient({ host: 'http://example.com/' });
+    await expect(client.listProjects()).resolves.toEqual([project]);
+    await client.createProject({ name: 'Launch', coordinator: { working_dir: '/w' } });
+    await client.updateProject('p-1', { name: 'Renamed' });
+    await expect(client.listConversations('p-1')).resolves.toEqual({
+      project_id: 'p-1',
+      coordinator: null,
+      conversations: [],
+    });
+    await client.readConversation('p-1', 'c-2', { limit: 5 });
+    await expect(client.resolveConversation('p-1', 'c-2')).resolves.toBeUndefined();
+    await expect(client.reopenConversation('p-1', 'c-2')).resolves.toBeUndefined();
+    await client.removeConversation('p-1', 'c-2');
+    await expect(client.listArtifacts('p-1')).resolves.toEqual([artifact]);
+    await client.uploadArtifact('p-1', new File(['hello'], 'notes.md'));
+    await expect(client.readArtifactText('p-1', 'my notes.md')).resolves.toBe('hello');
+    await expect(client.listMemory('p-1')).resolves.toEqual([memory]);
+    await client.writeMemory('p-1', 'MEMORY.md', '- a\n', { baseRevision: 'r1' });
+    await client.deleteMemory('p-1', 'topic.md', { baseRevision: 'r2' });
+
+    const calls = (global.fetch as Mock).mock.calls.map(([url, init]) => [
+      init.method,
+      url,
+      init.body,
+    ]);
+    expect(calls.map(([method, url]) => `${method} ${url}`)).toEqual([
+      'GET http://example.com/api/projects',
+      'POST http://example.com/api/projects',
+      'PATCH http://example.com/api/projects/p-1',
+      'GET http://example.com/api/projects/p-1/conversations',
+      'GET http://example.com/api/projects/p-1/conversations/c-2/messages?limit=5',
+      'POST http://example.com/api/projects/p-1/conversations/c-2/resolve',
+      'POST http://example.com/api/projects/p-1/conversations/c-2/reopen',
+      'DELETE http://example.com/api/projects/p-1/conversations/c-2',
+      'GET http://example.com/api/projects/p-1/artifacts',
+      'POST http://example.com/api/projects/p-1/artifacts',
+      'GET http://example.com/api/projects/p-1/artifacts/my%20notes.md',
+      'GET http://example.com/api/projects/p-1/memory',
+      'PUT http://example.com/api/projects/p-1/memory/MEMORY.md',
+      'DELETE http://example.com/api/projects/p-1/memory/topic.md?base_revision=r2',
+    ]);
+    expect(JSON.parse(calls[1][2])).toEqual({ name: 'Launch', coordinator: { working_dir: '/w' } });
+    expect(calls[9][2]).toBeInstanceOf(FormData);
+    expect((calls[9][2] as FormData).get('file')).toBeInstanceOf(File);
+    expect(JSON.parse(calls[12][2])).toEqual({ content: '- a\n', base_revision: 'r1' });
+    expect(projectIdKey('AB-CD')).toBe('abcd');
+  });
+
+  it('ConversationClient answers an ask_user question', async () => {
+    const saved = {
+      id: 'a1',
+      timestamp: '2026-11-14T00:00:00',
+      source: 'user',
+      kind: 'AskUserAnswerEvent',
+      ask_id: 'q1',
+      option_index: 1,
+      option_label: 'SQLite',
+      text: null,
+    };
+    global.fetch = vi.fn().mockImplementation(() =>
+      Promise.resolve(
+        new Response(JSON.stringify(saved), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      )
+    ) as typeof fetch;
+
+    const client = new ConversationClient({ host: 'http://example.com' });
+    const event = await client.answerAskUser('conv-1', 'q1', { optionIndex: 1 });
+    await client.answerAskUser('conv-1', 'q1', { text: 'Neither' });
+
+    expect(isAskUserAnswerEvent(event)).toBe(true);
+    const fetchMock = global.fetch as Mock;
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      'http://example.com/api/conversations/conv-1/ask_user/answer'
+    );
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({
+      ask_id: 'q1',
+      option_index: 1,
+    });
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({
+      ask_id: 'q1',
+      text: 'Neither',
+    });
+  });
+
   it('SettingsClient fetches and updates settings and secrets', async () => {
     const responses = [
       { agent_settings: { llm_model: 'gpt-4o' }, conversation_settings: {} },
@@ -2293,13 +2948,16 @@ describe('Auxiliary API clients', () => {
     expect(global.fetch).toHaveBeenNthCalledWith(
       4,
       'http://example.com/api/file/download?path=%2Fworkspace%2FREADME.md',
-      expect.objectContaining({ method: 'GET' })
+      expect.objectContaining({ method: 'GET', cache: 'no-store' })
     );
     expect(global.fetch).toHaveBeenNthCalledWith(
       5,
       'http://example.com/api/file/download-trajectory/conv%201',
       expect.objectContaining({ method: 'GET' })
     );
+    for (const index of [0, 1, 2, 4]) {
+      expect((global.fetch as Mock).mock.calls[index][1].cache).toBeUndefined();
+    }
   });
 
   it('FileClient creates directories with an authenticated, encoded query and no body', async () => {
@@ -2518,11 +3176,16 @@ describe('Auxiliary API clients', () => {
     );
     expect(global.fetch).toHaveBeenNthCalledWith(
       9,
-      'http://example.com/api/conversations/c1/runtime',
+      'http://example.com/api/conversations/c1',
       expect.objectContaining({ method: 'GET' })
     );
     expect(global.fetch).toHaveBeenNthCalledWith(
       10,
+      'http://example.com/api/conversations/c1/runtime',
+      expect.objectContaining({ method: 'GET' })
+    );
+    expect(global.fetch).toHaveBeenNthCalledWith(
+      11,
       'http://example.com/api/conversations/c1/runtime/reprovision',
       expect.objectContaining({ method: 'POST', body: JSON.stringify({}) })
     );
