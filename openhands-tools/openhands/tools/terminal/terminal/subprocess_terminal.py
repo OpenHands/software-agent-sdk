@@ -1,5 +1,6 @@
 """PTY-based terminal backend implementation (replaces pipe-based subprocess)."""
 
+import codecs
 import errno
 import os
 import platform
@@ -87,6 +88,7 @@ class SubprocessTerminal(TerminalInterface):
     output_lock: threading.Lock
     reader_thread: threading.Thread | None
     _current_command_running: bool
+    _decoder: codecs.IncrementalDecoder
 
     def __init__(
         self,
@@ -103,6 +105,7 @@ class SubprocessTerminal(TerminalInterface):
         # ~10,001 lines instead of exactly 10,000
         self.output_buffer = deque(maxlen=HISTORY_LIMIT + 50)  # Circular buffer
         self.output_lock = threading.Lock()
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self.reader_thread = None
         self._current_command_running = False
         self._reader_finished = threading.Event()
@@ -298,10 +301,11 @@ class SubprocessTerminal(TerminalInterface):
                     if not chunk:
                         break  # EOF
                     # Normalize newlines; PTY typically uses \n already
-                    text = chunk.decode("utf-8", errors="replace")
-                    with self.output_lock:
-                        # Store one line per buffer item to make deque truncation work
-                        self._add_text_to_buffer(text)
+                    text = self._decoder.decode(chunk, final=False)
+                    if text:
+                        with self.output_lock:
+                            # Store each line separately so deque truncation works.
+                            self._add_text_to_buffer(text)
                 except OSError as error:
                     if error.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
                         continue
@@ -313,6 +317,14 @@ class SubprocessTerminal(TerminalInterface):
         except Exception as e:
             logger.error(f"PTY reader thread error: {e}", exc_info=True)
         finally:
+            try:
+                final = self._decoder.decode(b"", final=True)
+                if final:
+                    with self.output_lock:
+                        self._add_text_to_buffer(final)
+            except Exception as e:
+                logger.debug(f"Error flushing PTY decoder: {e}")
+
             self._reader_finished.set()
 
     def _add_text_to_buffer(self, text: str) -> None:
