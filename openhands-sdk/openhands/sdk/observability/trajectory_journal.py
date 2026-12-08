@@ -1,8 +1,4 @@
-"""The trajectory journal: one SQLite file per capture, written by one thread.
-
-The row format, spool layout and upload protocol are described in
-``openhands/agent_server/persistence/trajectory.md``.
-"""
+"""One SQLite journal per capture, written by one thread (see trajectory.md)."""
 
 import hashlib
 import json
@@ -46,6 +42,7 @@ _BATCH_ROWS = 1000
 _CLOSE_SECONDS = 10.0
 _LOCK_SECONDS = 1.0
 _KEPT_KINDS = frozenset({"capture_start", "capture_gap", "capture_end"})
+_NOT_CAPTURED = ".not_captured"
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS rows (
     seq INTEGER PRIMARY KEY,
@@ -78,9 +75,14 @@ def _dumps(value: Any, **kwargs: Any) -> bytes:
     return text.encode("utf-8", "backslashreplace")
 
 
+def dump(model: BaseModel) -> Any:
+    """Return a model as JSON data, the way events are persisted."""
+    return model.model_dump(mode="json", exclude_none=True, warnings=False)
+
+
 def _fallback(value: object) -> Any:
     if isinstance(value, BaseModel):
-        return value.model_dump(mode="json", warnings=False)
+        return dump(value)
     return f"<{type(value).__name__}>"
 
 
@@ -94,74 +96,59 @@ def _finite(value: Any) -> Any:
     return value
 
 
-def _key_size(key: object) -> int:
-    return (len(key) if type(key) is str else 8) + 3
-
-
-def measure(value: Any) -> int:
-    """Estimate the encoded size of a value."""
-    if isinstance(value, (str, bytes)):
-        return len(value) + 2
-    if isinstance(value, BaseModel):
-        value = vars(value)
-    if isinstance(value, dict):
-        return 2 + sum(_key_size(key) + measure(item) for key, item in value.items())
-    if isinstance(value, (list, tuple)):
-        return 2 + sum(measure(item) + 1 for item in value)
-    return 8
-
-
-def _own(value: Any) -> tuple[Any, int]:
-    """Copy the containers of a borrowed value and estimate its encoded size."""
-    if type(value) is str:
+def _walk(value: Any, copy: bool) -> tuple[Any, int]:
+    """Return ``value``, its containers copied if ``copy``, and its size estimate."""
+    if type(value) is str or isinstance(value, (str, bytes)):
         return value, len(value) + 2
+    if isinstance(value, BaseModel):
+        if copy:
+            return _walk(dump(value), False)
+        return value, _walk(vars(value), False)[1]
     if isinstance(value, dict):
-        copy: dict[Any, Any] = {}
+        items: dict[Any, Any] = {}
         size = 2
         for key, item in value.items():
-            copy[key], item_size = _own(item)
-            size += _key_size(key) + item_size
-        return copy, size
+            item, item_size = _walk(item, copy)
+            if copy:
+                items[key] = item
+            size += item_size + (len(key) if type(key) is str else 8) + 3
+        return items if copy else value, size
     if isinstance(value, (list, tuple)):
-        items: list[Any] = []
+        listed: list[Any] = []
         size = 2
         for item in value:
-            item, item_size = _own(item)
-            items.append(item)
+            item, item_size = _walk(item, copy)
+            if copy:
+                listed.append(item)
             size += item_size + 1
-        return items, size
-    if isinstance(value, BaseModel):
-        return _own(value.model_dump(mode="json", warnings=False))
-    return value, measure(value)
+        return listed if copy else value, size
+    return value, 8
 
 
 class Payload:
-    """A body stored once per capture and referenced as ``{"$payload": sha256}``.
-
-    The writer encodes it. A borrowed value is copied first, so later changes
-    by its owner are not recorded; an ``owned`` value is never changed.
-    """
+    """A body the writer encodes once per capture, referenced by its sha256."""
 
     __slots__ = ("value", "size")
 
-    def __init__(
-        self, value: Any, *, owned: bool = False, size: int | None = None
-    ) -> None:
+    def __init__(self, value: Any, *, owned: bool = False) -> None:
         try:
-            if owned:
-                self.value, self.size = value, measure(value) if size is None else size
-            else:
-                self.value, self.size = _own(value)
+            self.value, self.size = _walk(value, copy=not owned)
         except Exception as error:
             self.value, self.size = error, 0
 
+    @classmethod
+    def collect(cls, parts: Sequence["Payload"]) -> "Payload":
+        """Join payloads into one list payload; a failed part fails it."""
+        joined = cls(None, owned=True)
+        failed = [part.value for part in parts if isinstance(part.value, Exception)]
+        joined.value = failed[0] if failed else [part.value for part in parts]
+        joined.size = 2 + sum(part.size + 1 for part in parts)
+        return joined
+
     def encode(self) -> bytes:
-        value = self.value
-        if isinstance(value, Exception):
-            raise value
-        if isinstance(value, BaseModel):
-            value = value.model_dump(mode="json", exclude_none=True)
-        return canonical(value)
+        if isinstance(self.value, Exception):
+            raise self.value
+        return canonical(self.value)
 
 
 @dataclass(slots=True)
@@ -326,13 +313,7 @@ _CLOSING: set["JournalWriter"] = set()
 
 
 class JournalWriter:
-    """Owns one capture's journal; a thread opens it and drains a bounded queue.
-
-    ``submit`` never blocks: rows wait in the queue while the journal opens.
-    Overflow, a failed write, a full spool or ``fail`` records a gap and stops
-    accepting rows; only ``close`` waits, bounded. ``capture_end`` is written
-    only once every lost row is covered by a recorded gap.
-    """
+    """Owns one capture's journal; its thread opens it and drains a bounded queue."""
 
     def __init__(
         self,
@@ -428,6 +409,8 @@ class JournalWriter:
                 self.enabled = False
                 self._queue.clear()
                 self._bytes = 0
+            with suppress(OSError):
+                (self._folder / f"{uuid.uuid4().hex}{_NOT_CAPTURED}").touch()
             _CLOSING.discard(self)
             return
         try:
@@ -467,11 +450,13 @@ class JournalWriter:
         for path in sorted(self._folder.glob("*.sqlite3")):
             try:
                 seq, kind = last_row(path)
-            except sqlite3.Error:
-                if quarantine(path):
-                    lost = True
-                elif path.exists():
+            except sqlite3.Error as error:
+                if not path.exists():
+                    continue
+                if not corrupt(error) or not set_aside(path, "corrupt"):
                     return None
+                logger.error("Set aside the unreadable trajectory journal %s", path)
+                lost = True
                 continue
             if kind == "capture_end":
                 continue
@@ -479,28 +464,31 @@ class JournalWriter:
             if fd is None:
                 return None
             journal = Journal(path, fd)
-            if seq:
-                sdk_version = start.data.get("sdk_version")
-                first = [gap("unclean_reopen", sdk_version=sdk_version)]
-            else:
-                first = [start]
+            first = [gap("unclean_reopen", sdk_version=start.data.get("sdk_version"))]
+            if not seq:
                 start.data["capture_id"] = path.stem
-            self._queue_first([*first, gap("spool_lost")] if lost else first)
+                first.insert(0, start)
+            self._queue_first(first, lost)
             return journal
         capture_id = uuid.uuid4().hex
         fd = lock(self._folder / f"{capture_id}.lock")
         assert fd is not None
         journal = Journal(self._folder / f"{capture_id}.sqlite3", fd)
         start.data["capture_id"] = capture_id
-        self._queue_first([start, gap("spool_lost")] if lost else [start])
+        self._queue_first([start], lost)
         return journal
 
-    def _queue_first(self, rows: list[Row]) -> None:
+    def _queue_first(self, rows: list[Row], lost: bool) -> None:
+        markers = list(self._folder.glob(f"*{_NOT_CAPTURED}"))
+        rows += [gap("spool_lost")] if lost else []
+        rows += [gap("load_not_captured") for _ in markers]
         for row in rows:
             row.time = self._start.time
         with self._cond:
             self._queue.extendleft(reversed(rows))
             self._bytes += sum(row.size for row in rows)
+        for marker in markers:
+            marker.unlink(missing_ok=True)
 
     def _next_batch(self) -> list[Row] | None:
         with self._cond:
@@ -578,8 +566,13 @@ class JournalWriter:
         return []
 
 
-def quarantine(path: Path) -> bool:
-    """Rename an unreadable journal no writer holds to ``*.corrupt``."""
+def corrupt(error: sqlite3.Error) -> bool:
+    name = getattr(error, "sqlite_errorname", None) or ""
+    return name.startswith(("SQLITE_NOTADB", "SQLITE_CORRUPT"))
+
+
+def set_aside(path: Path, suffix: str) -> bool:
+    """Rename a journal no writer holds to ``*.<suffix>``; return whether it was."""
     try:
         fd = lock(path.with_suffix(".lock"))
     except FileNotFoundError:
@@ -590,13 +583,9 @@ def quarantine(path: Path) -> bool:
         if not path.exists():
             path.with_suffix(".lock").unlink(missing_ok=True)
             return False
-        with suppress(sqlite3.Error):
-            last_row(path)
-            return False
-        logger.error("Setting aside the unreadable trajectory journal %s", path)
         for name in (path.name, f"{path.name}-wal", f"{path.name}-shm"):
             with suppress(FileNotFoundError):
-                path.with_name(name).rename(path.with_name(f"{name}.corrupt"))
+                path.with_name(name).rename(path.with_name(f"{name}.{suffix}"))
         path.with_suffix(".lock").unlink(missing_ok=True)
         return True
     finally:
@@ -613,6 +602,8 @@ def _read(path: Path) -> Iterator[sqlite3.Connection]:
 def last_row(path: Path) -> tuple[int, str | None]:
     """Return the last ``seq`` and its kind; ``(0, None)`` for an empty journal."""
     with _read(path) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name = 'rows'").fetchone():
+            return 0, None
         found = db.execute(
             "SELECT seq, kind FROM rows ORDER BY seq DESC LIMIT 1"
         ).fetchone()

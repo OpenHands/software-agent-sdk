@@ -15,7 +15,8 @@ private.
   exclusive `flock` on `<capture_hex>.lock` for the capture's lifetime. A load
   first waits (up to 10 s) for this process's closing writer of the same
   conversation; if another writer still holds the journal, that load is not
-  captured and a warning names the conversation.
+  captured: a warning names the conversation and a `*.not_captured` marker
+  becomes `capture_gap{kind:"load_not_captured"}` in the next capture.
 - Rows are immutable and numbered `seq` = 1, 2, 3 … without gaps; each has an
   idempotent `id`. One writer thread per capture opens the journal and commits
   the rows; recording never waits for the disk and never raises into the agent.
@@ -25,14 +26,18 @@ private.
   `capture_start.time` and stitch them (events deduplicated by `event_id`).
   A closed journal is never written again. On the next load:
   - a journal without `capture_end` is reopened and gets
-    `capture_gap{kind:"unclean_reopen", sdk_version}`;
+    `capture_gap{kind:"unclean_reopen", sdk_version}` (after a new
+    `capture_start` if it holds no row);
   - otherwise a new capture starts (`capture_start.reason` = `new`, or `resume`
     when the conversation already has events). If the conversation has events
-    but its spool folder is gone, or a journal is unreadable, the new capture's
-    second row is `capture_gap{kind:"spool_lost"}`. An unreadable journal is
-    renamed `*.corrupt` and never read again. The uploader keeps the folder
-    after it deletes delivered journals, so a delivered capture is not
-    reported as lost.
+    but its spool folder is gone, or a journal is corrupt (SQLite `NOTADB` or
+    `CORRUPT`), the new capture's second row is `capture_gap{kind:"spool_lost"}`.
+    The uploader keeps the folder after it deletes delivered journals, so a
+    delivered capture is not reported as lost.
+- The writer renames a corrupt journal `*.corrupt`; the uploader renames one
+  Cloud holds more rows of `*.held`. Neither is read, written or sent again;
+  both are kept for inspection, count against the spool budget and are deleted
+  only with their conversation.
 - A fork records a `fork` row and then only its own new rows: the copied
   history lives in the source conversation's captures.
 - Sub-agent and agent-hook conversations record into their parent's journal:
@@ -64,8 +69,10 @@ stored rows are identical:
 - `payloads` carries each body the first time the capture references it; later
   rows only reference it. Repeated prompts, tools and messages are stored once.
 - A lone surrogate in a string is written as its JSON escape (`\udxxx`).
-- `run_id` is set on the rows of a `run()`'s own work, including a tool that
-  finishes after the run ended.
+- `run_id` is set on the rows of a `run()`'s own work, including its
+  sub-agents and a tool that finishes after the run ended. Rows recorded from
+  other threads during a run (events emitted by the agent-server, a message
+  sent or a pause requested meanwhile) have a null `run_id`.
 - A row is at most 32 MiB; a larger row is replaced by
   `capture_gap{kind:"row_too_large", row_kind}` with the same `id`, and a row
   that cannot be encoded by `capture_gap{kind:"row_unencodable", row_kind}`.
@@ -94,9 +101,9 @@ reported in usage, or LiteLLM pricing), `configured_token_rates`,
 Gap kinds that stop the capture (it records nothing more until
 `capture_end`): `writer_failed` (a write or the journal failed), `spool_full`,
 `queue_overflow` (more than 64 MiB waiting) and `hook_failed` (a recording hook
-raised). Gap kinds that do not: `spool_lost`, `unclean_reopen`, `row_too_large`,
-`row_unencodable` and `acp_unobserved` (an ACP agent turn: its model calls
-happen in a subprocess). `capture_end` is written only after the gap covering
+raised). Gap kinds that do not: `spool_lost`, `unclean_reopen`,
+`load_not_captured`, `row_too_large`, `row_unencodable` and `acp_unobserved`
+(an ACP agent turn: its model calls happen in a subprocess). `capture_end` is written only after the gap covering
 every lost row; if that gap cannot be written, the journal has no
 `capture_end` and the next load records `unclean_reopen`.
 
