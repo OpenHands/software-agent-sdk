@@ -52,6 +52,16 @@ on:
                     - gemini
                     - gpt5
                     - planning
+            llm_backend:
+                description: >-
+                    LLM backend for integration, behavior and condenser tests.
+                    Label-triggered runs use openrouter.
+                required: false
+                default: openrouter
+                type: choice
+                options:
+                    - openrouter
+                    - eval-proxy
 
 env:
     N_PROCESSES: 4 # Global configuration for number of parallel processes for evaluation
@@ -92,6 +102,7 @@ jobs:
                   MODEL_IDS_INPUT: ${{ github.event.inputs.model_ids || '' }}
                   TEST_TYPE_INPUT: ${{ github.event.inputs.test_type || '' }}
                   TRIGGER_LABEL: ${{ github.event.label.name || '' }}
+                  LLM_BACKEND: ${{ github.event.inputs.llm_backend || 'openrouter' }}
                   DEFAULT_MODEL_IDS: ${{ env.DEFAULT_MODEL_IDS }}
                   DEFAULT_CONDENSER_MODEL_IDS: ${{ env.DEFAULT_CONDENSER_MODEL_IDS }}
               run: |
@@ -135,6 +146,16 @@ jobs:
                       "claude-opus-5": {"display_name": "Claude Opus 5",
                           "llm_config": {"model": "litellm_proxy/anthropic/claude-opus-5", "reasoning_effort": "high"}},
                   }
+                  # The same models under their OpenRouter ids (the default backend).
+                  OPENROUTER_MODELS = {
+                      "gpt-5.5": "openrouter/openai/gpt-5.5",
+                      "deepseek-v4.1-flash": "openrouter/deepseek/deepseek-v4.1-flash",
+                      "minimax-m2.7": "openrouter/minimax/minimax-m2.7",
+                      "gemini-3.1-pro": "openrouter/google/gemini-3.1-pro-preview",
+                      "claude-sonnet-4-6": "openrouter/anthropic/claude-sonnet-4.6",
+                      "kimi-k3": "openrouter/moonshotai/kimi-k3",
+                      "claude-opus-5": "openrouter/anthropic/claude-opus-5",
+                  }
 
                   model_ids = os.environ["MODEL_IDS"].split(",")
                   model_ids = [m.strip() for m in model_ids if m.strip()]
@@ -150,11 +171,14 @@ jobs:
                   for model_id, model in zip(model_ids, resolved):
                       # Create run-suffix from model id (replace special chars with underscore)
                       run_suffix = model_id.replace("-", "_").replace(".", "_") + "_run"
+                      llm_config = dict(model["llm_config"])
+                      if os.environ["LLM_BACKEND"] == "openrouter":
+                          llm_config["model"] = OPENROUTER_MODELS[model_id]
                       matrix.append({
                           "id": model_id,
                           "name": model["display_name"],
                           "run-suffix": run_suffix,
-                          "llm-config": model["llm_config"]
+                          "llm-config": llm_config
                       })
 
                   print(json.dumps(matrix))
@@ -373,11 +397,25 @@ jobs:
             - name: Run integration test evaluation for ${{ matrix.job-config['name'] }}
               env:
                   LLM_CONFIG: ${{ toJson(matrix.job-config['llm-config']) }}
-                  LLM_API_KEY: ${{ secrets.LLM_API_KEY_EVAL }}
-                  LLM_BASE_URL: https://llm-proxy.eval.all-hands.dev
+                  LLM_BACKEND: ${{ github.event.inputs.llm_backend || 'openrouter' }}
+                  OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+                  LLM_API_KEY_EVAL: ${{ secrets.LLM_API_KEY_EVAL }}
                   TOOL_PRESET: ${{ github.event.inputs.tool_preset || 'default' }}
               run: |
                   set -eo pipefail
+
+                  if [ "$LLM_BACKEND" = "openrouter" ]; then
+                    export LLM_API_KEY="$OPENROUTER_API_KEY"
+                    export LLM_BASE_URL=https://openrouter.ai/api/v1
+                    export LLM_JUDGE_MODEL=openrouter/anthropic/claude-haiku-4.5
+                  else
+                    export LLM_API_KEY="$LLM_API_KEY_EVAL"
+                    export LLM_BASE_URL=https://llm-proxy.eval.all-hands.dev
+                  fi
+                  if [ -z "$LLM_API_KEY" ]; then
+                    echo "::error::No API key for LLM backend '$LLM_BACKEND' (OPENROUTER_API_KEY or LLM_API_KEY_EVAL secret)."
+                    exit 1
+                  fi
 
                   AGENT_SDK_VERSION=$(git rev-parse --short HEAD)
                   EVAL_NOTE="${AGENT_SDK_VERSION}_${{ matrix.job-config['run-suffix'] }}"
