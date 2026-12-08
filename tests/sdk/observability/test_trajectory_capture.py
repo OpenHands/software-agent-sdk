@@ -654,6 +654,11 @@ def test_unserializable_response_is_a_gap_not_a_stop(spool):
         ("row_unencodable", "stream_fragment"),
     ]
     assert kinds(journal_rows)[-3:] == ["attempt_end", "event", "capture_end"]
+    path = journals(spool, conversation_id)[0]
+    db = sqlite3.connect(path)
+    column = [kind for (kind,) in db.execute("SELECT kind FROM rows ORDER BY seq")]
+    db.close()
+    assert column == [row["kind"] for row in journal_rows]
 
 
 def test_sub_agent_rows_carry_the_parent_run_id(spool):
