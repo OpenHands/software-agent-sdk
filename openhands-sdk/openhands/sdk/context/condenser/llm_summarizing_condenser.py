@@ -556,11 +556,29 @@ class LLMSummarizingCondenser(RollingCondenser):
 # Sizing for the standard summarizing condenser. Kept here so the default agent and
 # spawned sub-agents stay in sync.
 _DEFAULT_MAX_SIZE: Final[int] = 80
+_DEFAULT_TOKEN_BACKSTOP_MAX_SIZE: Final[int] = 600
+_DEFAULT_TOKEN_THRESHOLD_RATIO: Final[float] = 0.80
 _DEFAULT_KEEP_FIRST: Final[int] = 4
 
 
 def default_condenser(llm: LLM) -> LLMSummarizingCondenser:
-    """Standard summarizing condenser used by the default agent and sub-agents."""
+    """Standard summarizing condenser used by the default agent and sub-agents.
+
+    When the LLM exposes an effective input context window, condenses on token
+    pressure (at 80% of ``effective_max_input_tokens``) with a higher event-count
+    backstop rather than truncating prematurely every 80 events. Falls back to
+    event-count condensation when the context window is unknown.
+    """
+    max_input = llm.effective_max_input_tokens
+    if max_input is not None:
+        max_tokens = int(max_input * _DEFAULT_TOKEN_THRESHOLD_RATIO)
+        if max_tokens > 0:
+            return LLMSummarizingCondenser(
+                llm=llm,
+                max_size=_DEFAULT_TOKEN_BACKSTOP_MAX_SIZE,
+                max_tokens=max_tokens,
+                keep_first=_DEFAULT_KEEP_FIRST,
+            )
     return LLMSummarizingCondenser(
         llm=llm, max_size=_DEFAULT_MAX_SIZE, keep_first=_DEFAULT_KEEP_FIRST
     )
