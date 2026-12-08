@@ -574,6 +574,19 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             "template receives it as the `persona` kwarg."
         ),
     )
+    include_security_risk_prediction: bool = Field(
+        default=True,
+        description=(
+            "Whether to inject the `security_risk` field into non-read-only tool "
+            "schemas and include security risk assessment prompt guidance."
+        ),
+    )
+    include_action_summary: bool = Field(
+        default=True,
+        description=(
+            "Whether to inject the SDK `summary` metadata field into tool schemas."
+        ),
+    )
     _parallel_executor: ParallelToolExecutor = PrivateAttr(
         default_factory=ParallelToolExecutor
     )
@@ -594,7 +607,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
     @model_validator(mode="before")
     @classmethod
     def _add_security_prompt_as_default(cls, data):
-        """Ensure llm_security_analyzer=True is always set before initialization."""
+        """Ensure llm_security_analyzer matches include_security_risk_prediction."""
         if not isinstance(data, dict):
             return data
 
@@ -602,7 +615,8 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         if not isinstance(kwargs, dict):
             kwargs = {}
 
-        kwargs.setdefault("llm_security_analyzer", True)
+        default_risk = data.get("include_security_risk_prediction", True)
+        kwargs.setdefault("llm_security_analyzer", bool(default_risk))
         data["system_prompt_kwargs"] = kwargs
         return data
 
@@ -953,7 +967,8 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                 messages=_messages,
                 tools=list(self.tools_map.values()),
                 store=False,
-                add_security_risk_prediction=True,
+                add_security_risk_prediction=self.include_security_risk_prediction,
+                add_summary=self.include_action_summary,
                 on_token=stream.token_callback,
                 call_context=call_context,
             )
@@ -1174,7 +1189,8 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                     messages=_messages,
                     tools=list(self.tools_map.values()),
                     store=False,
-                    add_security_risk_prediction=True,
+                    add_security_risk_prediction=self.include_security_risk_prediction,
+                    add_summary=self.include_action_summary,
                     on_token=stream.token_callback,
                     call_context=call_context,
                 )
