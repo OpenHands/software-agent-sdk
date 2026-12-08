@@ -116,6 +116,7 @@ jobs:
                   # coverage collection. --forked prevents coverage from child processes.
                   CI=true uv run python -m pytest -vvs \
                     -n auto \
+                    -o faulthandler_timeout=180 \
                     --cov=openhands-sdk \
                     --cov-report=term-missing \
                     --cov-fail-under=0 \
