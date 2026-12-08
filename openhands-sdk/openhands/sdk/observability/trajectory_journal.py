@@ -514,7 +514,7 @@ class JournalWriter:
             else:
                 journal.write(rows)
         except Exception as failure:
-            full = getattr(failure, "sqlite_errorname", None) == "SQLITE_FULL"
+            full = _error_name(failure) == "SQLITE_FULL"
             kind, error = "spool_full" if full else "writer_failed", failure
         return [] if kind is None else self._stop(journal, kind, error, rows)
 
@@ -567,8 +567,14 @@ class JournalWriter:
 
 
 def corrupt(error: sqlite3.Error) -> bool:
-    name = getattr(error, "sqlite_errorname", None) or ""
-    return name.startswith(("SQLITE_NOTADB", "SQLITE_CORRUPT"))
+    return _error_name(error).startswith(("SQLITE_NOTADB", "SQLITE_CORRUPT"))
+
+
+def _error_name(error: BaseException) -> str:
+    if isinstance(error, sqlite3.Error):
+        with suppress(AttributeError):
+            return error.sqlite_errorname
+    return ""
 
 
 def set_aside(path: Path, suffix: str) -> bool:
