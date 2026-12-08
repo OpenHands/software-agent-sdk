@@ -369,6 +369,28 @@ def test_second_writer_does_not_capture(spool, caplog):
     assert len(journals(spool, conversation_id)) == 2
 
 
+def test_starting_a_capture_does_not_wait_for_the_disk(spool, monkeypatch):
+    journal_init = trajectory_journal.Journal.__init__
+
+    def slow_disk(self, *args, **kwargs):
+        time.sleep(1.0)
+        journal_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(trajectory_journal.Journal, "__init__", slow_disk)
+    conversation_id = uuid4()
+    capture_event = message_event("queued while opening")
+    started = time.monotonic()
+    capture = TrajectoryCapture.for_conversation(str(conversation_id), resumed=False)
+    assert capture is not None
+    capture.event(capture_event)
+    assert time.monotonic() - started < 0.5
+    capture.close()
+
+    journal_rows = rows(journals(spool, conversation_id)[0])
+    assert kinds(journal_rows) == ["capture_start", "event", "capture_end"]
+    assert journal_rows[1]["data"]["event_id"] == capture_event.id
+
+
 def test_reload_waits_for_the_closing_writer(spool):
     conversation_id = uuid4()
     first = TrajectoryCapture.for_conversation(str(conversation_id), resumed=False)
