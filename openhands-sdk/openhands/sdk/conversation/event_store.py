@@ -2,18 +2,12 @@
 import bisect
 import itertools
 import operator
-import os
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, nullcontext
-from pathlib import Path
 from typing import Final, SupportsIndex, overload
 
 from pydantic import ValidationError
 
-from openhands.sdk.conversation._turn_pickup_compat import (
-    LEGACY_PICKUP_DIR,
-    read_legacy_pickup,
-)
 from openhands.sdk.conversation.events_list_base import EventsListBase
 from openhands.sdk.conversation.persistence_const import (
     EVENT_FILE_PATTERN,
@@ -22,11 +16,9 @@ from openhands.sdk.conversation.persistence_const import (
 )
 from openhands.sdk.event import Event, EventID
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
-from openhands.sdk.event.turn_pickup import TurnPickupEvent
 from openhands.sdk.event.types import ROOT_PARENT_ID
-from openhands.sdk.io import FileStore, LocalFileStore
+from openhands.sdk.io import FileStore
 from openhands.sdk.logger import get_logger
-from openhands.sdk.utils.files import atomic_write_text
 from openhands.sdk.utils.path import posix_path_name
 
 
@@ -44,8 +36,6 @@ LENGTH_MARKER_PATTERN: Final[str] = ".eventlog-len-{length}.marker"
 
 # Holes listed by name in the lost-files warning; the rest are only counted.
 MAX_REPORTED_HOLES: Final[int] = 5
-TURN_PICKUP_DIR: Final[str] = "turn-pickups"
-_PickupFiles = tuple[tuple[str, str, int], ...]
 
 # ROOT_PARENT_ID now lives in event.types (single source of truth); it is used
 # below in _effective_parent_id and re-exported here so existing
@@ -87,9 +77,6 @@ class EventLog(EventsListBase):
         self._event_cache: dict[int, Event] = {}
         self._lock_path = f"{dir_path}/{LOCK_FILE_NAME}"
         self._write_guard = None
-        self._pickup_view_cache: (
-            tuple[tuple[int, _PickupFiles], _PickupIndex | None] | None
-        ) = None
         self._length = self._scan_and_build_index()
 
     def set_write_guard(
@@ -277,10 +264,6 @@ class EventLog(EventsListBase):
                 return Event.model_validate_json(txt)
             except ValidationError as exc:
                 first = exc.errors()[0] if exc.errors() else {}
-                try:
-                    return read_legacy_pickup(txt)
-                except (KeyError, ValueError):
-                    pass
                 reason = f"unreadable ({first.get('msg', 'invalid event')})"
         return self._unreadable_stand_in(i, path, reason)
 
@@ -395,97 +378,6 @@ class EventLog(EventsListBase):
             )
             raise
 
-    def record_turn_pickup(self, pickup_seq: int, event: TurnPickupEvent) -> None:
-        path = f"{self._dir}/{TURN_PICKUP_DIR}/{pickup_seq:05d}-{event.id}.json"
-        payload = event.model_dump_json(exclude_none=True)
-        if isinstance(self._fs, LocalFileStore):
-            target = Path(self._fs.get_absolute_path(path))
-            # A late receipt must not recreate a deleted conversation.
-            target.parent.mkdir(exist_ok=True)
-            atomic_write_text(target, payload)
-        else:
-            self._fs.write(path, payload)
-
-    def _pickup_files(self) -> Iterator[tuple[str, str, int]]:
-        for directory in (TURN_PICKUP_DIR, LEGACY_PICKUP_DIR):
-            folder = f"{self._dir}/{directory}"
-            if isinstance(self._fs, LocalFileStore):
-                try:
-                    with os.scandir(self._fs.get_absolute_path(folder)) as entries:
-                        for entry in entries:
-                            if entry.name.endswith(".json") and entry.is_file(
-                                follow_symlinks=False
-                            ):
-                                yield directory, f"{folder}/{entry.name}", entry.inode()
-                except FileNotFoundError:
-                    continue
-                continue
-            try:
-                paths = self._fs.list(folder)
-            except Exception:
-                continue
-            for path in paths:
-                yield directory, path, 0
-
-    def _read_pickups(
-        self, minimum_seq: int = 0, files: _PickupFiles | None = None
-    ) -> Iterator[tuple[int, TurnPickupEvent]]:
-        if files is None:
-            try:
-                files = tuple(self._pickup_files())
-            except OSError:
-                return
-        for directory, path, _ in files:
-            try:
-                seq_text, _, _ = posix_path_name(path).partition("-")
-                seq = int(seq_text)
-                if seq < minimum_seq:
-                    continue
-                after = self.index_after_seq(seq)
-                if after == 0 or self.get_seq(after - 1) != seq:
-                    continue
-                if isinstance(self._fs, LocalFileStore):
-                    payload = Path(self._fs.get_absolute_path(path)).read_text(
-                        encoding="utf-8"
-                    )
-                else:
-                    payload = self._fs.read(path)
-                event = (
-                    read_legacy_pickup(payload)
-                    if directory == LEGACY_PICKUP_DIR
-                    else TurnPickupEvent.model_validate_json(payload)
-                )
-                if event.parent_id not in self or any(
-                    message_id not in self for message_id in event.message_ids
-                ):
-                    continue
-                yield after, event
-            except Exception:
-                continue
-
-    def with_turn_pickups(self) -> "EventLog | _EventLogWithPickups":
-        length = len(self)
-        try:
-            files = tuple(sorted(self._pickup_files()))
-        except OSError:
-            return self
-        cache_key = (length, files)
-        cacheable = isinstance(self._fs, LocalFileStore)
-        cached = self._pickup_view_cache
-        if cacheable and cached is not None and cached[0] == cache_key:
-            index = cached[1]
-        else:
-            pickups = [
-                (after, event)
-                for after, event in self._read_pickups(files=files)
-                if after <= length
-            ]
-            pickups.sort(key=lambda item: (item[0], item[1].timestamp, item[1].id))
-            index = _PickupIndex(pickups) if pickups else None
-            if cacheable:
-                self._pickup_view_cache = (cache_key, index)
-        return _EventLogWithPickups(self, length, index) if index is not None else self
-
     def _marker_path(self, length: int) -> str:
         return f"{self._dir}/{LENGTH_MARKER_PATTERN.format(length=length)}"
 
@@ -580,7 +472,7 @@ class EventLog(EventsListBase):
             m = EVENT_NAME_RE.match(name)
             if m:
                 found.append((int(m.group("idx")), m.group("event_id")))
-            elif name.startswith(".") or name in {TURN_PICKUP_DIR, LEGACY_PICKUP_DIR}:
+            elif name.startswith("."):
                 # Our own sidecars (lock file, count marker), not event files.
                 continue
             else:
@@ -625,47 +517,3 @@ class EventLog(EventsListBase):
                     len(found),
                 )
         return len(found)
-
-
-class _PickupIndex:
-    def __init__(self, pickups: list[tuple[int, TurnPickupEvent]]) -> None:
-        self.anchors = [after for after, _ in pickups]
-        self.positions = [after + i for i, (after, _) in enumerate(pickups)]
-        self.pickups = dict(
-            zip(self.positions, (event for _, event in pickups), strict=True)
-        )
-        self.ids = {event.id: index for index, event in self.pickups.items()}
-
-
-class _EventLogWithPickups(Sequence[Event]):
-    def __init__(self, events: EventLog, length: int, index: _PickupIndex) -> None:
-        self._events = events
-        self._length = length + len(index.positions)
-        self._index = index
-
-    def __len__(self) -> int:
-        return self._length
-
-    def get_index(self, event_id: EventID) -> int:
-        if event_id in self._index.ids:
-            return self._index.ids[event_id]
-        index = self._events.get_index(event_id)
-        return index + bisect.bisect_right(self._index.anchors, index)
-
-    @overload
-    def __getitem__(self, index: int) -> Event: ...
-
-    @overload
-    def __getitem__(self, index: slice) -> Sequence[Event]: ...
-
-    def __getitem__(self, index: int | slice) -> Event | Sequence[Event]:
-        if isinstance(index, slice):
-            return [self[i] for i in range(*index.indices(len(self)))]
-        if index < 0:
-            index += len(self)
-        if not 0 <= index < len(self):
-            raise IndexError(index)
-        event = self._index.pickups.get(index)
-        if event is not None:
-            return event
-        return self._events[index - bisect.bisect_left(self._index.positions, index)]

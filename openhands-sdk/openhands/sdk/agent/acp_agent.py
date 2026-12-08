@@ -4331,7 +4331,7 @@ class ACPAgent(AgentBase):
             if isinstance(event, MessageEvent) and event.source == "user":
                 prompt_blocks = self._build_acp_prompt(event)
                 if prompt_blocks:
-                    conversation._on_acp_pickup(event)
+                    conversation._signal_pickup([event.id])
                     break
         if prompt_blocks is None:
             logger.warning("No user message found; finishing conversation")
@@ -4508,13 +4508,13 @@ class ACPAgent(AgentBase):
         if prompt_message is not None:
             prompt_blocks = self._build_acp_prompt(prompt_message)
             if prompt_blocks:
-                conversation._on_acp_pickup(prompt_message)
+                conversation._signal_pickup([prompt_message.id])
         else:
             for event in reversed(list(state.events)):
                 if isinstance(event, MessageEvent) and event.source == "user":
                     prompt_blocks = self._build_acp_prompt(event)
                     if prompt_blocks:
-                        conversation._on_acp_pickup(event)
+                        conversation._signal_pickup([event.id])
                         break
         if prompt_blocks is None:
             logger.warning("No user message found; finishing conversation")

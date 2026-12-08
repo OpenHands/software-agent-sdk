@@ -3,7 +3,7 @@ import contextvars
 import threading
 import time
 import traceback
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
@@ -51,6 +51,7 @@ from openhands.sdk.conversation.event_store import (
     UNREADABLE_EVENT_FILE_CODE,
     EventLog,
 )
+from openhands.sdk.conversation.events_list_base import EventsListBase
 from openhands.sdk.conversation.exceptions import ConversationRunError
 from openhands.sdk.conversation.goal import (
     GoalAsked,
@@ -626,11 +627,7 @@ class EventService:
         try:
             index = events.get_index(event_id)
         except KeyError:
-            events_with_pickups = events.with_turn_pickups()
-            try:
-                return events_with_pickups[events_with_pickups.get_index(event_id)]
-            except KeyError:
-                return None
+            return None
         return events[index]
 
     async def get_event(self, event_id: str) -> Event | None:
@@ -665,9 +662,7 @@ class EventService:
             return False
         return True
 
-    def _get_searchable_event(
-        self, events: Sequence[Event], index: int
-    ) -> Event | None:
+    def _get_searchable_event(self, events: EventsListBase, index: int) -> Event | None:
         try:
             event = events[index]
         except (FileNotFoundError, UnicodeDecodeError, ValidationError) as exc:
@@ -714,12 +709,7 @@ class EventService:
             difference between "loads instantly" and "blocks for seconds"
             for long conversations.
         """
-        base_events = self._events_for_read()
-        events = (
-            base_events.with_turn_pickups()
-            if isinstance(base_events, EventLog)
-            else base_events
-        )
+        events = self._events_for_read()
         total = len(events)
 
         # Convert datetime to ISO string for comparison (ISO strings are comparable)
@@ -836,12 +826,7 @@ class EventService:
         EventLog reads are safe without the FIFOLock because events are
         append-only and immutable once written.
         """
-        base_events = self._events_for_read()
-        events = (
-            base_events.with_turn_pickups()
-            if isinstance(base_events, EventLog)
-            else base_events
-        )
+        events = self._events_for_read()
 
         # Fast path: with no filters, the count is just the sequence length
         # and we can avoid reading any event payloads from disk.
