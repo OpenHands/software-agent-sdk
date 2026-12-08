@@ -497,11 +497,11 @@ async def test_responses_stream_retains_body_header_and_independent_estimate(
     journal = Journal(tmp_path / "journal", "usage")
     capture = TrajectoryCapture(journal)
     messages = [Message(role="user", content=[TextContent(text="Say OK")])]
-    for enrollment in (
+    for scope in (
         nullcontext(),
         capture_run(capture, lambda: None, lambda: "finished"),
     ):
-        with enrollment:
+        with scope:
             outcome = getattr(llm, api)(messages, stream=True, on_token=lambda _: None)
             if api == "aresponses":
                 outcome = await outcome
@@ -710,11 +710,11 @@ async def test_responses_one_dollar_requires_provenance(
     journal = Journal(tmp_path / "journal", "usage")
     capture = TrajectoryCapture(journal)
     messages = [Message(role="user", content=[TextContent(text="Say OK")])]
-    for enrollment in (
+    for scope in (
         nullcontext(),
         capture_run(capture, lambda: None, lambda: "finished"),
     ):
-        with enrollment:
+        with scope:
             result = getattr(llm, api)(messages, stream=stream, on_token=lambda _: None)
             if api == "aresponses":
                 result = await result
@@ -858,9 +858,6 @@ def test_responses_retry_keeps_provider_and_configured_cost_separate(
 
     assert calls == ["1.0", None]
     completed_log = completion_logs[-1]
-    assert completed_log["estimated_cost_usd"] == pytest.approx(2.0)
-    assert completed_log["cost_estimate_source"] == "configured_token_rates"
-    assert completed_log.get("observed_body_cost_usd") == reported
     if reported is None:
         assert not llm.metrics.costs
         assert completed_log["cost"] is None

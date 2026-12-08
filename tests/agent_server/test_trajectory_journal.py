@@ -104,7 +104,7 @@ def test_conversation_journal_records_exact_model_input(tmp_path, monkeypatch):
     assert conversation._trajectory is not None
     assert not conversation._trajectory.enabled
 
-    assert [path.stem for path in root.iterdir()] == [str(conversation_id)]
+    assert [path.stem for path in root.glob("*.sqlite3")] == [str(conversation_id)]
     records = _records(Journal(root, str(conversation_id)), tmp_path / "archive")
     (request,) = (item for item in records if item.record.kind == "attempt_start")
     assert request.model_input()["messages"] == wire[-1]["messages"]

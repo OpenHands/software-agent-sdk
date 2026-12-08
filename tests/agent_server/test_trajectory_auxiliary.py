@@ -117,7 +117,7 @@ def test_title_ask_and_manual_condense_record_detached_attempts(
 ):
     conversation_id, root = captured
     if not capture:
-        conversation_id = uuid4()
+        monkeypatch.delenv("OPENHANDS_TRAJECTORY_SPOOL")
     wire = _script_provider(monkeypatch, iter(["Recorded title", "Answer", "Summary"]))
     agent = Agent(
         llm=_llm("agent"),
