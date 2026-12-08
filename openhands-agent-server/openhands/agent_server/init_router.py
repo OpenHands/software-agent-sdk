@@ -27,10 +27,11 @@ from fastapi import (
     WebSocketException,
     status,
 )
-from fastapi.security import APIKeyHeader
+from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from starlette.requests import HTTPConnection
 
+from openhands.agent_server.auth import authenticate
 from openhands.agent_server.bash_service import BashEventService
 from openhands.agent_server.config import (
     V1_SESSION_API_KEY_ENV,
@@ -44,6 +45,7 @@ from openhands.agent_server.conversation_registry import (
 )
 from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.dependencies import get_config
+from openhands.agent_server.jwt_auth import INIT_SCOPE
 from openhands.agent_server.persistence import (
     ServerStores,
     reencrypt_stale_stores,
@@ -81,6 +83,9 @@ logger = get_logger(__name__)
 # dormant server's ``secret_key``, which the orchestrator already holds
 # for encryption purposes and which will be overwritten by the init payload.
 _INIT_API_KEY_HEADER = APIKeyHeader(name="X-Init-API-Key", auto_error=False)
+_INIT_BEARER_TOKEN = HTTPBearer(
+    auto_error=False, description="Signed JWT with the init scope (public-key auth)"
+)
 
 
 InitState = Literal["dormant", "initializing", "ready"]
@@ -362,16 +367,6 @@ class InitService:
             started.push_async_callback(conversation_registry.shutdown)
             await conversation_registry.start()
 
-            # VSCode's token is the first session key, as on a normal boot.
-            # A dormant server that booted without one gave VSCode a random
-            # token, so switch it to the key delivered here. Last, because a
-            # restarted editor cannot be put back if a later step failed.
-            vscode_service = dormant.vscode_service
-            if vscode_service is not None and new_config.session_api_keys:
-                await vscode_service.set_connection_token(
-                    new_config.session_api_keys[0]
-                )
-
             context = replace(
                 dormant,
                 config=new_config,
@@ -404,7 +399,7 @@ class InitService:
         """Replace the telemetry sink with the one ``config`` asks for."""
         await shutdown_telemetry_sink()
         self._app.state.telemetry_sink = await build_telemetry_sink(
-            config, stores.settings
+            config, stores.settings, deferred_init=self._base_config.deferred_init
         )
 
     async def teardown(self) -> None:
@@ -433,17 +428,25 @@ def get_init_service(request: Request) -> InitService:
 def check_init_api_key(
     config: Config = Depends(get_config),
     init_api_key: str | None = Depends(_INIT_API_KEY_HEADER),
+    bearer: HTTPAuthorizationCredentials | None = Depends(_INIT_BEARER_TOKEN),
 ) -> None:
-    """Auth gate for /api/init. Uses the dormant server's ``secret_key`` as the
-    bootstrap credential — the orchestrator already holds it because it is
-    required for encryption. The key is replaced when /api/init delivers the
-    per-user runtime config."""
+    """Auth gate for /api/init: a signed JWT with the ``init`` scope in
+    ``Authorization: Bearer``, or the dormant server's ``secret_key`` in
+    ``X-Init-API-Key``. The orchestrator already holds the ``secret_key``
+    because it is required for encryption; it is replaced when /api/init
+    delivers the per-user runtime config."""
+    if bearer and config.auth_public_keys:
+        principal = authenticate(
+            config, bearer_token=bearer.credentials, scope=INIT_SCOPE
+        )
+        if principal is not None:
+            return
     if config.secret_key is None:
-        if config.secret_key_was_blank:
-            # A blank key was configured but no usable key remains → fail
-            # closed, since no client can present a blank key.
+        if config.secret_key_was_blank or config.auth_public_keys:
+            # No client can present a blank key, and configured public keys mean
+            # the server must not be open to unauthenticated initialisation.
             raise Unauthenticated()
-        # No key configured → endpoint is open. Acceptable for dev.
+        # No credential configured → endpoint is open. Acceptable for dev.
         return
     expected = config.secret_key.get_secret_value()
     if init_api_key != expected:

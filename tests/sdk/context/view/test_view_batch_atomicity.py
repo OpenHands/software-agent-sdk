@@ -47,10 +47,10 @@ def test_batch_atomicity_partial_batch_forgotten() -> None:
     action4 = create_action_event(llm_response_id, "tool_call_4")
 
     # Create matching observations
-    obs1 = create_observation_event("tool_call_1")
-    obs2 = create_observation_event("tool_call_2")
-    obs3 = create_observation_event("tool_call_3")
-    obs4 = create_observation_event("tool_call_4")
+    obs1 = create_observation_event(action1)
+    obs2 = create_observation_event(action2)
+    obs3 = create_observation_event(action3)
+    obs4 = create_observation_event(action4)
 
     # Condensation forgets the first 3 actions (E44-E46), but not the 4th (E47)
     # This simulates what might happen if the condenser uses event indices without
@@ -106,8 +106,8 @@ def test_batch_atomicity_complete_batch_forgotten() -> None:
         llm_response_id, "tool_call_2", thinking_blocks=thinking_blocks
     )
 
-    obs1 = create_observation_event("tool_call_1")
-    obs2 = create_observation_event("tool_call_2")
+    obs1 = create_observation_event(action1)
+    obs2 = create_observation_event(action2)
 
     events = [
         message_event("User message"),
@@ -151,9 +151,9 @@ def test_batch_atomicity_no_forgetting_preserves_batch() -> None:
         llm_response_id, "tool_call_3", thinking_blocks=thinking_blocks
     )
 
-    obs1 = create_observation_event("tool_call_1")
-    obs2 = create_observation_event("tool_call_2")
-    obs3 = create_observation_event("tool_call_3")
+    obs1 = create_observation_event(action1)
+    obs2 = create_observation_event(action2)
+    obs3 = create_observation_event(action3)
 
     events = [
         message_event("User message"),
@@ -193,8 +193,8 @@ def test_batch_atomicity_multiple_batches() -> None:
     action1_2 = create_action_event(
         batch1_id, "tool_call_2", thinking_blocks=thinking_blocks
     )
-    obs1_1 = create_observation_event("tool_call_1")
-    obs1_2 = create_observation_event("tool_call_2")
+    obs1_1 = create_observation_event(action1_1)
+    obs1_2 = create_observation_event(action1_2)
 
     # Second batch
     batch2_id = "response_2"
@@ -204,8 +204,8 @@ def test_batch_atomicity_multiple_batches() -> None:
     action2_2 = create_action_event(
         batch2_id, "tool_call_4", thinking_blocks=thinking_blocks
     )
-    obs2_1 = create_observation_event("tool_call_3")
-    obs2_2 = create_observation_event("tool_call_4")
+    obs2_1 = create_observation_event(action2_1)
+    obs2_2 = create_observation_event(action2_2)
 
     # Forget only the first action of the first batch
     # This should cause the entire first batch to be forgotten, but not the second batch
@@ -252,7 +252,7 @@ def test_batch_atomicity_single_action_batch() -> None:
     action = create_action_event(
         llm_response_id, "tool_call_1", thinking_blocks=thinking_blocks
     )
-    obs = create_observation_event("tool_call_1")
+    obs = create_observation_event(action)
 
     events = [
         message_event("User message"),
@@ -282,9 +282,9 @@ def test_batch_atomicity_no_thinking_blocks() -> None:
     action2 = create_action_event(llm_response_id, "tool_call_2")
     action3 = create_action_event(llm_response_id, "tool_call_3")
 
-    obs1 = create_observation_event("tool_call_1")
-    obs2 = create_observation_event("tool_call_2")
-    obs3 = create_observation_event("tool_call_3")
+    obs1 = create_observation_event(action1)
+    obs2 = create_observation_event(action2)
+    obs3 = create_observation_event(action3)
 
     # Forget first two actions
     events = [
