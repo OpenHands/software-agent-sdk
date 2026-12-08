@@ -27,8 +27,8 @@ from openhands.sdk.llm import (
     TextContent,
 )
 from openhands.sdk.llm.streaming import TokenCallbackType
-from openhands.sdk.observability.trajectory_capture import ShadowCapture
-from openhands.sdk.observability.trajectory_journal import Journal, digest, encode
+from openhands.sdk.observability.trajectory_capture import TrajectoryCapture
+from openhands.sdk.observability.trajectory_journal import Journal
 from openhands.sdk.testing import TestLLM
 from openhands.sdk.tool import ToolExecutor, register_tool
 from openhands.sdk.tool.tool import DeclaredResources
@@ -145,7 +145,7 @@ def completed_pool_calls(monkeypatch):
         "parallel-interrupt-out-of-order",
         "interrupt-before-write",
         "parallel-late-result",
-        "parallel-completed-before-shadow-write",
+        "parallel-completed-before-capture-write",
     ],
 )
 async def test_completed_results_survive_interrupt_and_resume(
@@ -166,13 +166,10 @@ async def test_completed_results_survive_interrupt_and_resume(
     capture_write_entered = threading.Event()
     release_capture = threading.Event()
     if not cooperative:
-        monkeypatch.setenv(
-            "OPENHANDS_TRAJECTORY_SHADOW_SPOOL", str(tmp_path / "shadow")
-        )
-        monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_IDS", str(conversation_id))
+        monkeypatch.setenv("OPENHANDS_TRAJECTORY_SPOOL", str(tmp_path / "journal"))
     if block_capture:
-        append = ShadowCapture.append
-        append_result = ShadowCapture.append_tool_result
+        append = TrajectoryCapture.append
+        append_result = TrajectoryCapture.append_tool_result
 
         def block_write_result(capture, action_id, status, result, **kwargs):
             if result.tool_call_id == "write" and status == "success":
@@ -185,8 +182,8 @@ async def test_completed_results_survive_interrupt_and_resume(
                 release_capture.set()
             append(capture, kind, data, **kwargs)
 
-        monkeypatch.setattr(ShadowCapture, "append_tool_result", block_write_result)
-        monkeypatch.setattr(ShadowCapture, "append", release_after_snapshot)
+        monkeypatch.setattr(TrajectoryCapture, "append_tool_result", block_write_result)
+        monkeypatch.setattr(TrajectoryCapture, "append", release_after_snapshot)
     receipt = tmp_path / "receipt.txt"
     llm = TestLLM.from_messages(
         [
@@ -295,7 +292,7 @@ async def test_completed_results_survive_interrupt_and_resume(
                 for e in resumed.state.events
                 if isinstance(e, ActionEvent) and e.tool_call_id == "wait"
             )
-            with Journal(tmp_path / "shadow", str(conversation_id)).read() as (
+            with Journal(tmp_path / "journal", str(conversation_id)).read() as (
                 _,
                 records,
             ):
@@ -534,10 +531,9 @@ async def test_parallel_error_and_success_keep_their_native_actions(
         (False, None, False, False),
         (True, "{fork_id}", False, True),
         (True, "{conversation_id}", True, False),
-        (True, " * ", True, True),
         (False, "*,{fork_id}", False, True),
     ],
-    ids=["ordinary", "shadow-only", "compatible", "all", "mixed-wildcard"],
+    ids=["ordinary", "fork-only", "compatible", "mixed-wildcard"],
 )
 async def test_native_tool_outcome_projection_from_live_interrupt(
     tmp_path, monkeypatch, capture, rollout, compatible, compatible_fork
@@ -552,14 +548,9 @@ async def test_native_tool_outcome_projection_from_live_interrupt(
         monkeypatch.setenv(
             gate, rollout.format(conversation_id=conversation_id, fork_id=fork_id)
         )
-    shadow = tmp_path / "shadow"
-    witness = tmp_path / "witness"
+    spool = tmp_path / "journal"
     if capture:
-        monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_SPOOL", str(shadow))
-        monkeypatch.setenv("OPENHANDS_TRAJECTORY_WITNESS_SPOOL", str(witness))
-        monkeypatch.setenv(
-            "OPENHANDS_TRAJECTORY_SHADOW_IDS", f"{conversation_id},{fork_id}"
-        )
+        monkeypatch.setenv("OPENHANDS_TRAJECTORY_SPOOL", str(spool))
 
     persistence = tmp_path / "state"
 
@@ -628,7 +619,7 @@ async def test_native_tool_outcome_projection_from_live_interrupt(
 
     if capture:
         for cid in (conversation_id, fork_id):
-            with Journal(shadow, str(cid)).read() as (_, records):
+            with Journal(spool, str(cid)).read() as (_, records):
                 rows = list(records)
             (payload,) = [
                 payloads[record.data["payload_refs"][0]]
@@ -640,14 +631,6 @@ async def test_native_tool_outcome_projection_from_live_interrupt(
             else:
                 assert fields.isdisjoint(payload)
             assert not any(record.kind == "capture_gap" for record, _ in rows)
-            with Journal(witness, str(cid)).read() as (_, records):
-                (observed,) = [
-                    record.data["sha256"]
-                    for record, _ in records
-                    if record.kind == "native_event"
-                    and record.data["event_id"] == error.id
-                ]
-            assert observed == digest(encode(payload))
 
     monkeypatch.delenv(gate, raising=False)
     with closing(

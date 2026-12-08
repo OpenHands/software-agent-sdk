@@ -114,8 +114,7 @@ from openhands.sdk.observability.laminar import (
     record_tool_result,
 )
 from openhands.sdk.observability.trajectory_capture import (
-    Run,
-    ShadowCapture,
+    TrajectoryCapture,
     acapture_run,
     capture_operation,
     capture_run,
@@ -332,7 +331,7 @@ class LocalConversation(BaseConversation):
         mcp_startup_budget: float | None = None,
         _parent_llm_call_context: LLMCallContext | None = None,
         _mcp_config_from_parent: bool = False,
-        _delegated_trajectory: ShadowCapture | None = None,
+        _delegated_trajectory: TrajectoryCapture | None = None,
         **_: object,
     ):
         """Initialize the conversation.
@@ -435,11 +434,12 @@ class LocalConversation(BaseConversation):
 
         # Create-or-resume: factory inspects BASE_STATE to decide
         desired_id = conversation_id or uuid.uuid4()
-        compatible_setting = getenv("OPENHANDS_NATIVE_TOOL_OUTCOME_COMPATIBLE_IDS", "")
-        compatible_ids = {entry.strip() for entry in compatible_setting.split(",")}
-        self._emit_native_tool_outcome_fields = (
-            compatible_setting.strip() == "*" or str(desired_id) in compatible_ids
-        )
+        self._emit_native_tool_outcome_fields = str(desired_id) in {
+            entry.strip()
+            for entry in getenv(
+                "OPENHANDS_NATIVE_TOOL_OUTCOME_COMPATIBLE_IDS", ""
+            ).split(",")
+        }
         # The registry owns this conversation's LLM sessions (usage metrics and
         # telemetry per usage_id); the call context carries them to every LLM
         # call. Agent LLMs are registered later, in _ensure_agent_ready().
@@ -545,7 +545,7 @@ class LocalConversation(BaseConversation):
                 self._state.ambient_plugin_skills = []
                 self._state.ambient_plugin_mcp_servers = []
         self.agent = agent
-        self._trajectory = _delegated_trajectory or ShadowCapture.from_environment(
+        self._trajectory = _delegated_trajectory or TrajectoryCapture.from_environment(
             str(desired_id)
         )
 
@@ -558,7 +558,6 @@ class LocalConversation(BaseConversation):
             # swapped in downstream of _tree_stamping) and advances HEAD.
             if self._trajectory is not None:
                 stamped = self._state._stamp_parent_id(e)
-                self._trajectory.witness_event(stamped)
                 self._state.append_event(stamped)
                 self._trajectory.append_event(
                     stamped, tool_outcome=committed_tool_outcome(stamped)
@@ -1163,8 +1162,6 @@ class LocalConversation(BaseConversation):
                 copied = fork_conv._project_native_tool_outcome(
                     _copy_event_for_fork(event, self._state.events)
                 )
-                if fork_conv._trajectory is not None:
-                    fork_conv._trajectory.witness_event(copied)
                 fork_conv._state.events.append(copied)
                 if fork_conv._trajectory is not None:
                     fork_conv._trajectory.append_event(
@@ -2744,11 +2741,9 @@ class LocalConversation(BaseConversation):
         try:
             yield
         finally:
-            try:
-                await lock.areacquire(depth)
-            finally:
-                state._save_depth = save_depth
-                self._step_holds_state_lock = held_flag
+            lock.reacquire(depth)
+            state._save_depth = save_depth
+            self._step_holds_state_lock = held_flag
 
     @observe(name="conversation.run")
     def run(self) -> None:
@@ -2778,9 +2773,6 @@ class LocalConversation(BaseConversation):
             ),
         ):
             self._run()
-
-    def _admit_trajectory_run(self) -> Run | None:
-        return self._trajectory.admit() if self._trajectory is not None else None
 
     def _trajectory_head(self) -> str | None:
         with self._state:
@@ -3639,11 +3631,11 @@ class LocalConversation(BaseConversation):
                     "Tool call interrupted before completion. "
                     "The conversation was paused."
                 ),
-                action_id=ae.id,
                 cancelled=True,
                 tool_name=ae.tool_name,
                 tool_call_id=ae.tool_call_id,
                 classification=AGENT_OUTCOME,
+                action_id=ae.id,
             )
             if self._trajectory is not None:
                 self._trajectory.append_tool_result(ae.id, "cancelled", error)

@@ -75,7 +75,7 @@ from openhands.sdk.errors import Conflict, Unprocessable
 from openhands.sdk.event.ask_user import ASK_USER_TOOL_NAME
 from openhands.sdk.launch.finalize import ProjectRole
 from openhands.sdk.logger import get_logger
-from openhands.sdk.observability.trajectory_capture import ShadowCapture
+from openhands.sdk.observability.trajectory_capture import TrajectoryCapture
 from openhands.sdk.tool import Tool
 from openhands.sdk.workspace import LocalWorkspace
 
@@ -162,7 +162,7 @@ def _agent_llm(event_service: EventService) -> LLM | None:
     return getattr(conversation.agent, "llm", None)
 
 
-def _trajectory(event_service: EventService) -> ShadowCapture | None:
+def _trajectory(event_service: EventService) -> TrajectoryCapture | None:
     conversation = event_service._conversation
     return conversation._trajectory if conversation is not None else None
 

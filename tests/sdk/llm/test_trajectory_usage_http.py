@@ -13,8 +13,11 @@ from litellm.types.llms.openai import ResponseCompletedEvent, ResponsesAPIRespon
 
 from openhands.sdk import LLM, FallbackStrategy, LLMProfileStore
 from openhands.sdk.llm import Message, TextContent, llm as llm_module
-from openhands.sdk.observability.trajectory_capture import ShadowCapture, capture_run
-from openhands.sdk.observability.trajectory_journal import Journal, boundary_evidence
+from openhands.sdk.observability.trajectory_capture import (
+    TrajectoryCapture,
+    capture_run,
+)
+from openhands.sdk.observability.trajectory_journal import Journal
 
 
 _COST_HEADERS = ("nan", "-0.031", "unparseable", None, "0.031")
@@ -187,8 +190,7 @@ def test_invalid_stream_usage_preserves_capture_and_valid_wire_charge(
         Message(role="user", content=[TextContent(text="Say OK")]),
     ]
     invoke = llm.completion if api == "chat" else llm.responses
-    journal = Journal(tmp_path / "shadow", "usage")
-    witness = Journal(tmp_path / "witness", "usage")
+    journal = Journal(tmp_path / "journal", "usage")
 
     def stream():
         return [
@@ -197,7 +199,7 @@ def test_invalid_stream_usage_preserves_capture_and_valid_wire_charge(
         ]
 
     control = stream()
-    capture = ShadowCapture(journal, witness)
+    capture = TrajectoryCapture(journal)
     with capture_run(capture, lambda: None, lambda: "finished"):
         assert stream() == control
         invoke(messages)
@@ -223,9 +225,7 @@ def test_invalid_stream_usage_preserves_capture_and_valid_wire_charge(
     assert all(row["tokens"] == stream_tokens for row in evidence[:-1])
     assert [row.get("usage_status") for row in evidence[:-1]] == ["usage_missing"] * 5
     assert evidence[-1]["tokens"] == {"prompt_tokens": 10, "completion_tokens": 5}
-    with witness.read() as (_, records):
-        keys = [record.data.get("key", "") for record, _ in records]
-    assert sum(key.startswith("attempt_response:") for key in keys) == 6
+    assert sum(row.kind == "attempt_response" for row in rows) == 6
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -278,8 +278,8 @@ async def test_responses_malformed_usage_preserves_valid_fields(
         "openhands.sdk.llm.utils.telemetry.litellm_completion_cost", lambda **_: "n/a"
     )
     llm = LLM(model="openai/gpt-4o", base_url=base_url, api_key="local", num_retries=0)
-    journal = Journal(tmp_path / "shadow", "usage")
-    capture = ShadowCapture(journal)
+    journal = Journal(tmp_path / "journal", "usage")
+    capture = TrajectoryCapture(journal)
     messages = [
         Message(role="system", content=[TextContent(text="Reply briefly")]),
         Message(role="user", content=[TextContent(text="Say OK")]),
@@ -335,8 +335,8 @@ async def test_malformed_body_cost_records_only_type_and_source(
     base_url, calls, _, replies = usage_provider
     replies.append(("0", None))
     llm = LLM(model="openai/gpt-4o", base_url=base_url, api_key="local", num_retries=0)
-    journal = Journal(tmp_path / "shadow", "usage")
-    capture = ShadowCapture(journal)
+    journal = Journal(tmp_path / "journal", "usage")
+    capture = TrajectoryCapture(journal)
     messages = [Message(role="user", content=[TextContent(text="Say OK")])]
     with capture_run(capture, lambda: None, lambda: "finished"):
         outcome = getattr(llm, api)(messages, stream=stream, on_token=lambda _: None)
@@ -387,8 +387,8 @@ async def test_malformed_body_cost_preserves_independent_estimate(
         input_cost_per_token=0.1,
         output_cost_per_token=0.2,
     )
-    journal = Journal(tmp_path / "shadow", "usage")
-    capture = ShadowCapture(journal)
+    journal = Journal(tmp_path / "journal", "usage")
+    capture = TrajectoryCapture(journal)
     messages = [Message(role="user", content=[TextContent(text="Say OK")])]
     with capture_run(capture, lambda: None, lambda: "finished"):
         outcome = getattr(llm, api)(messages, stream=stream, on_token=lambda _: None)
@@ -438,8 +438,8 @@ async def test_responses_stream_uses_only_tokens_reported_in_wire_completion(
         input_cost_per_token=0.01,
         output_cost_per_token=0.02,
     )
-    journal = Journal(tmp_path / "shadow", "usage")
-    capture = ShadowCapture(journal)
+    journal = Journal(tmp_path / "journal", "usage")
+    capture = TrajectoryCapture(journal)
     messages = [Message(role="user", content=[TextContent(text="Say OK")])]
     with capture_run(capture, lambda: None, lambda: "finished"):
         outcome = getattr(llm, api)(messages, stream=True, on_token=lambda _: None)
@@ -494,8 +494,8 @@ async def test_responses_stream_retains_body_header_and_independent_estimate(
         input_cost_per_token=0.01,
         output_cost_per_token=0.02,
     )
-    journal = Journal(tmp_path / "shadow", "usage")
-    capture = ShadowCapture(journal)
+    journal = Journal(tmp_path / "journal", "usage")
+    capture = TrajectoryCapture(journal)
     messages = [Message(role="user", content=[TextContent(text="Say OK")])]
     for enrollment in (
         nullcontext(),
@@ -541,8 +541,8 @@ async def test_responses_stream_retry_uses_only_final_attempt_evidence(
         retry_min_wait=0,
         retry_max_wait=0,
     )
-    journal = Journal(tmp_path / "shadow", "usage")
-    capture = ShadowCapture(journal)
+    journal = Journal(tmp_path / "journal", "usage")
+    capture = TrajectoryCapture(journal)
     messages = [Message(role="user", content=[TextContent(text="Say OK")])]
     with capture_run(capture, lambda: None, lambda: "finished"):
         outcome = getattr(llm, api)(messages, stream=True, on_token=lambda _: None)
@@ -616,8 +616,8 @@ def test_mismatched_responses_stream_completion_cannot_claim_wire_usage(
         )
     else:
         monkeypatch.setattr(llm_module, "litellm_responses", replace_completion)
-    journal = Journal(tmp_path / "shadow", "usage")
-    capture = ShadowCapture(journal)
+    journal = Journal(tmp_path / "journal", "usage")
+    capture = TrajectoryCapture(journal)
     with capture_run(capture, lambda: None, lambda: "finished"):
         result = llm.responses(
             [Message(role="user", content=[TextContent(text="Say OK")])],
@@ -707,8 +707,8 @@ async def test_responses_one_dollar_requires_provenance(
     llm.telemetry.set_log_completions_callback(
         lambda _, body: logs.append(json.loads(body))
     )
-    journal = Journal(tmp_path / "shadow", "usage")
-    capture = ShadowCapture(journal)
+    journal = Journal(tmp_path / "journal", "usage")
+    capture = TrajectoryCapture(journal)
     messages = [Message(role="user", content=[TextContent(text="Say OK")])]
     for enrollment in (
         nullcontext(),
@@ -768,7 +768,7 @@ async def test_responses_one_dollar_requires_provenance(
 
 
 @pytest.mark.parametrize("usage_provider", [{"cost": 1.0}], indirect=True)
-async def test_responses_wire_price_witness_binds_transformed_proxy_id(
+async def test_responses_wire_price_binds_transformed_proxy_id(
     usage_provider, tmp_path
 ):
     base_url, calls, _, replies = usage_provider
@@ -776,9 +776,8 @@ async def test_responses_wire_price_witness_binds_transformed_proxy_id(
     llm = LLM(
         model="litellm_proxy/gpt-4o", base_url=base_url, api_key="local", num_retries=0
     )
-    journal = Journal(tmp_path / "shadow", "usage")
-    witness = Journal(tmp_path / "witness", "usage")
-    capture = ShadowCapture(journal, witness)
+    journal = Journal(tmp_path / "journal", "usage")
+    capture = TrajectoryCapture(journal)
     with capture_run(capture, lambda: None, lambda: "finished"):
         outcome = await llm.aresponses(
             [Message(role="user", content=[TextContent(text="Say OK")])],
@@ -805,24 +804,6 @@ async def test_responses_wire_price_witness_binds_transformed_proxy_id(
     assert evidence["attempt_id"] == response.data["attempt_id"]
     assert evidence["cost_usd"] == 1.0
     assert evidence["cost_origin"] == "raw_responses_stream_usage"
-
-    with witness.read() as (_, records):
-        [receipt] = [
-            row.data
-            for row, _ in records
-            if row.data.get("key") == f"attempt_response:{evidence['attempt_id']}"
-        ]
-    assert boundary_evidence(
-        response.kind, response.run_id, response.data, (body,)
-    ) == (receipt["key"], receipt["sha256"])
-    changed = {
-        **response.data,
-        "raw_terminal_cost": {**response.data["raw_terminal_cost"], "value": True},
-    }
-    assert boundary_evidence(response.kind, response.run_id, changed, (body,)) != (
-        receipt["key"],
-        receipt["sha256"],
-    )
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -861,8 +842,8 @@ def test_responses_retry_keeps_provider_and_configured_cost_separate(
         retry_min_wait=0,
         retry_max_wait=0,
     )
-    journal = Journal(tmp_path / "shadow", "usage")
-    capture = ShadowCapture(journal)
+    journal = Journal(tmp_path / "journal", "usage")
+    capture = TrajectoryCapture(journal)
     completion_logs = []
     llm.telemetry.set_log_completions_callback(
         lambda _, body: completion_logs.append(json.loads(body))
@@ -935,8 +916,8 @@ async def test_failed_attempt_records_its_http_cost(
         retry_min_wait=0,
         retry_max_wait=0,
     )
-    journal = Journal(tmp_path / "shadow", "usage")
-    capture = ShadowCapture(journal)
+    journal = Journal(tmp_path / "journal", "usage")
+    capture = TrajectoryCapture(journal)
     messages = [Message(role="user", content=[TextContent(text="Say OK")])]
     with capture_run(capture, lambda: None, lambda: "finished"):
         outcome = getattr(llm, api)(messages, stream=stream, on_token=lambda _: None)
@@ -979,8 +960,8 @@ def test_fallback_does_not_inherit_the_primary_attempt_cost(usage_provider, tmp_
             )
         }
     )
-    journal = Journal(tmp_path / "shadow", "usage")
-    capture = ShadowCapture(journal)
+    journal = Journal(tmp_path / "journal", "usage")
+    capture = TrajectoryCapture(journal)
     with capture_run(capture, lambda: None, lambda: "finished"):
         llm.completion([Message(role="user", content=[TextContent(text="Say OK")])])
     capture.close()
@@ -1014,8 +995,8 @@ def test_unrelated_http_errors_do_not_supply_a_charge(
                 raise ValueError("Fixture error") from previous
 
     monkeypatch.setattr("openhands.sdk.llm.llm.litellm_completion", fail)
-    journal = Journal(tmp_path / "shadow", "usage")
-    capture = ShadowCapture(journal)
+    journal = Journal(tmp_path / "journal", "usage")
+    capture = TrajectoryCapture(journal)
     with capture_run(capture, lambda: None, lambda: "finished"):
         with pytest.raises(httpx.HTTPStatusError if conflicting else ValueError):
             LLM(
@@ -1052,8 +1033,8 @@ async def test_interrupted_stream_cost(
         retry_min_wait=0,
         retry_max_wait=0,
     )
-    journal = Journal(tmp_path / "shadow", "usage")
-    capture = ShadowCapture(journal)
+    journal = Journal(tmp_path / "journal", "usage")
+    capture = TrajectoryCapture(journal)
     messages = [Message(role="user", content=[TextContent(text="Say OK")])]
     terminal = api in {"responses", "aresponses"} and not empty
     error = pytest.raises(httpx.TransportError) if terminal else nullcontext()
@@ -1111,8 +1092,8 @@ def test_cost_header_uses_first_present_source(tmp_path, monkeypatch, raw, expec
     monkeypatch.setattr(
         "openhands.sdk.llm.llm.litellm_completion", lambda **_: response
     )
-    journal = Journal(tmp_path / "shadow", "usage")
-    capture = ShadowCapture(journal)
+    journal = Journal(tmp_path / "journal", "usage")
+    capture = TrajectoryCapture(journal)
     with capture_run(capture, lambda: None, lambda: "finished"):
         LLM(model="openai/gpt-4o", api_key="local").completion(
             [Message(role="system", content=[TextContent(text="Reply briefly")])]

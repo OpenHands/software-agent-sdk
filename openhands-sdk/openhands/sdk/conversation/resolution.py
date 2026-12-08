@@ -202,7 +202,6 @@ _NEEDS_USER: Final[frozenset[str]] = frozenset(
 class ResolutionState(BaseModel):
     """What the judge sees of one turn."""
 
-    _reply_event_id: str | None = PrivateAttr(default=None)
     request: str | None = Field(
         default=None, description="The user's message that started the turn."
     )
@@ -316,23 +315,22 @@ class LLMDecisionModel(DecisionModel):
     llm: LLM = Field(description="The chat LLM that answers.")
     model: str = Field(default="llm", description="Name used for metrics and spans.")
     _trajectory: OperationOwner = PrivateAttr(default="active")
-    _reply_event_id: str | None = PrivateAttr(default=None)
 
     def send(self, state: Any, questions: Mapping[str, Question]) -> DecisionReply:
-        messages = [
-            Message(role="system", content=[TextContent(text=_LLM_SYSTEM)]),
-            Message(
-                role="user",
-                content=[TextContent(text=_llm_prompt(state, questions))],
-            ),
-        ]
         with capture_operation(
             "resolution_judge",
             "Answer decision questions about the outcome of a conversation",
             capture=self._trajectory,
-            event_id=self._reply_event_id,
         ):
-            response = self.llm.completion(messages=messages)
+            response = self.llm.completion(
+                messages=[
+                    Message(role="system", content=[TextContent(text=_LLM_SYSTEM)]),
+                    Message(
+                        role="user",
+                        content=[TextContent(text=_llm_prompt(state, questions))],
+                    ),
+                ],
+            )
         text = "".join(
             c.text for c in response.message.content if isinstance(c, TextContent)
         )

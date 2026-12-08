@@ -653,7 +653,7 @@ async def switch_conversation_profile(
         raise NotFound()
     conversation = event_service.get_conversation()
     try:
-        await event_service.run_model_update(conversation.switch_profile, profile_name)
+        conversation.switch_profile(profile_name)
     except FileNotFoundError:
         raise NotFound(f"Profile '{profile_name}' not found")
     except ValueError as e:
@@ -701,7 +701,7 @@ async def switch_conversation_llm(
         llm_profile_store.resolve_provider_connection, llm, cipher=cipher
     )
     try:
-        await event_service.run_model_update(conversation.switch_llm, llm)
+        conversation.switch_llm(llm)
     except ValueError as e:
         raise Invalid(str(e))
     return Success()
@@ -785,9 +785,7 @@ async def update_conversation_model_router(
         raise NotFound()
     conversation = event_service.get_conversation()
     try:
-        await event_service.run_model_update(
-            conversation.update_model_router_selection, request.selection
-        )
+        conversation.update_model_router_selection(request.selection)
     except ValueError as e:
         raise Invalid(str(e))
     return _model_router_status(conversation.agent.llm)

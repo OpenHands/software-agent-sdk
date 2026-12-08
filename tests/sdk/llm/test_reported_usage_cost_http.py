@@ -11,7 +11,10 @@ from pydantic import SecretStr
 from openhands.sdk import LLM, Agent, Conversation
 from openhands.sdk.conversation.types import ConversationID
 from openhands.sdk.llm import Message, TextContent
-from openhands.sdk.observability.trajectory_capture import ShadowCapture, capture_run
+from openhands.sdk.observability.trajectory_capture import (
+    TrajectoryCapture,
+    capture_run,
+)
 from openhands.sdk.observability.trajectory_journal import Journal
 
 
@@ -163,7 +166,7 @@ async def test_reported_cost_through_http(
     tokens = []
     callback = tokens.append if streaming else None
     journal = Journal(tmp_path / "spool", "conversation")
-    with capture_run(ShadowCapture(journal), lambda: None, lambda: "finished"):
+    with capture_run(TrajectoryCapture(journal), lambda: None, lambda: "finished"):
         if use_async:
             await llm.acompletion(messages, on_token=callback)
         else:
@@ -375,12 +378,7 @@ async def test_responses_ambiguous_usage_cost_through_http(
         else:
             assert log["cost"] == pytest.approx(expected or 0.0)
             assert "cost_status" not in log
-            if rates and expected == body_cost:
-                assert log["observed_body_cost_usd"] == 1.0
-                assert log["estimated_cost_usd"] == pytest.approx(expected)
-                assert log["cost_estimate_source"] == estimate_source
-            else:
-                assert "estimated_cost_usd" not in log
+            assert "estimated_cost_usd" not in log
     assert [row.cost for row in llm.metrics.costs] == pytest.approx(expected_costs)
     assert llm.metrics.accumulated_cost == pytest.approx(sum(expected_costs))
     assert len(llm.metrics.token_usages) == len(requests) == len(cases)

@@ -115,7 +115,6 @@ from openhands.sdk.io import LocalFileStore
 from openhands.sdk.llm.streaming import LLMStreamChunk
 from openhands.sdk.mcp.config import MCPServer
 from openhands.sdk.mcp.utils import MCPToolProvider
-from openhands.sdk.observability.trajectory_capture import use_admission
 from openhands.sdk.security.analyzer import SecurityAnalyzerBase
 from openhands.sdk.security.confirmation_policy import ConfirmationPolicyBase
 from openhands.sdk.tool.registry import is_tool_available
@@ -137,7 +136,6 @@ _TITLE_CLOSE_GRACE_SECONDS = 1.0
 
 
 logger = get_logger(__name__)
-_TITLE_CLOSE_GRACE_SECONDS = 1.0
 
 _T = TypeVar("_T")
 _GIT_INIT_LOCK = threading.Lock()
@@ -327,9 +325,6 @@ class EventService:
     _closing: bool = field(default=False, init=False)
     _run_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
     _gateway_run_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
-    _model_update_lock: threading.Lock = field(
-        default_factory=threading.Lock, init=False
-    )
     _active_gateway_runs: int = field(default=0, init=False)
     _callback_wrapper: AsyncCallbackWrapper | None = field(default=None, init=False)
     _lease: ConversationLease | None = field(default=None, init=False)
@@ -347,9 +342,6 @@ class EventService:
     # waiters starve lock-free work server-wide (other conversations' event
     # reads); here they only queue behind their own conversation.
     _state_executor: ThreadPoolExecutor | None = field(default=None, init=False)
-    _title_jobs: dict[asyncio.Future[Any], Future[Any]] = field(
-        default_factory=dict, init=False
-    )
     _run_semaphore: asyncio.Semaphore | None = field(default=None, init=False)
     # Permit for this conversation's current admission session. Held for the
     # whole chain of runs (initial run, any re-arm for stranded input, ACP
@@ -383,15 +375,6 @@ class EventService:
         """Run ``fn``, which acquires the state lock, off the event loop."""
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self._state_executor, fn, *args)
-
-    async def run_model_update[R](self, fn: Callable[..., R], *args: Any) -> R:
-        """Serialize model changes even when the request is cancelled."""
-
-        def update() -> R:
-            with self._model_update_lock:
-                return fn(*args)
-
-        return await self.run_state_op(update)
 
     async def load_meta(self):
         meta_file = self.conversation_dir / "meta.json"
@@ -1865,15 +1848,6 @@ class EventService:
                 self._maybe_end_run_session()
 
             run_generation = self._explicit_interrupt_generation
-            admission = (
-                conversation._admit_trajectory_run()
-                if isinstance(conversation, LocalConversation)
-                else None
-            )
-
-            def run_sync() -> None:
-                with use_admission(admission):
-                    conversation.run()
 
             async def _run_and_publish():
                 nonlocal worker, heartbeat_stop
@@ -1914,8 +1888,7 @@ class EventService:
                     )
                     if has_native_arun:
                         try:
-                            with use_admission(admission):
-                                await conversation.arun()
+                            await conversation.arun()
                         finally:
                             # CAVEAT: on interrupt(), the CancelledError that
                             # stops arun() stops the heartbeat here too, but
@@ -1927,7 +1900,9 @@ class EventService:
                             # dispatched tool call has already finished.
                             heartbeat_stop.set()
                     else:
-                        worker = loop.run_in_executor(self._run_executor, run_sync)
+                        worker = loop.run_in_executor(
+                            self._run_executor, conversation.run
+                        )
                         worker.add_done_callback(settle)
                         # Tied to the worker future itself (not the shielded
                         # await below) so a cancellation of this coroutine
@@ -2522,7 +2497,9 @@ class EventService:
         """Add a saved LLM profile as a conversation model-router route."""
         if not self._conversation:
             raise ValueError("inactive_service")
-        await self.run_model_update(
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(
+            None,
             partial(
                 self._conversation.add_model_router_route,
                 profile_name,
@@ -2722,9 +2699,7 @@ class EventService:
         self._lease = None
 
     async def generate_title(
-        self,
-        llm: "LLM | None" = None,
-        max_length: int = 50,
+        self, llm: "LLM | None" = None, max_length: int = 50
     ) -> str:
         """Generate a title for the conversation.
 
@@ -3001,7 +2976,10 @@ class EventService:
         return bool(self._pub_sub.subscriber_ids() - self._internal_subscriber_ids)
 
     def is_idle_evictable(self) -> bool:
-        """Check for active work and external subscribers before idle eviction."""
+        """Safe to evict only with no in-flight work and no external subscriber.
+
+        In-flight work includes running conversation-scoped bash commands.
+        """
         run_active = self._run_task is not None and not self._run_task.done()
         goal_active = (
             self._goal_loop_task is not None and not self._goal_loop_task.done()

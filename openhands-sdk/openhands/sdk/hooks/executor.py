@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from openhands.sdk.llm import LLM
     from openhands.sdk.llm.call_context import LLMCallContext
     from openhands.sdk.llm.utils.metrics import Metrics
-    from openhands.sdk.observability.trajectory_capture import ShadowCapture
+    from openhands.sdk.observability.trajectory_capture import TrajectoryCapture
 
 
 class HookResult(BaseModel):
@@ -179,7 +179,7 @@ class HookExecutor:
         | ConversationVisualizerBase
         | None = None,
         conversation_stats: "ConversationStats | None" = None,
-        trajectory: "ShadowCapture | None" = None,
+        trajectory: "TrajectoryCapture | None" = None,
     ):
         self.working_dir = working_dir or os.getcwd()
         self.async_process_manager = async_process_manager or AsyncProcessManager()

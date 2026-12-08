@@ -195,17 +195,6 @@ def _ambiguous_responses_cost(
     )
 
 
-def _header_cost(
-    wire_cost_header: ObservedCostHeader | None,
-    response: ModelResponse | ResponsesAPIResponse,
-    wire_usage: ResponsesUsageObservation | None,
-) -> float | None:
-    header = wire_cost_header
-    if header is None and wire_usage is None:
-        header = response_cost_header(response)
-    return header.cost if header is not None else None
-
-
 def _unverified_responses_unit_cost(
     response: ModelResponse | ResponsesAPIResponse,
     wire_usage: ResponsesUsageObservation | None,
@@ -395,55 +384,27 @@ class Telemetry(BaseModel):
         )
 
         # 2) cost
-        capture = active_capture()
-        if capture is not None or wire_usage is not None:
-            cost, cost_source = self._price_response(
-                resp,
-                provider_info,
-                wire_cost_header=wire_cost_header,
-                wire_usage=wire_usage,
-            )
-        else:
-            cost = self._compute_cost(
-                resp,
-                provider_info=provider_info,
-                wire_cost_header=wire_cost_header,
-                wire_usage=wire_usage,
-            )
-            cost_source = None
-        ambiguous_cost = _ambiguous_responses_cost(resp, wire_usage) and (
-            cost is None
-            or (
-                cost_source in (None, "provider_usage")
-                and cost == 1.0
-                and _unverified_responses_unit_cost(resp, wire_usage)
-                and self._token_rates() is None
-                and _header_cost(wire_cost_header, resp, wire_usage) is None
-            )
+        cost, ambiguous_cost, cost_source = self._select_cost(
+            resp,
+            provider_info=provider_info,
+            wire_cost_header=wire_cost_header,
+            wire_usage=wire_usage,
         )
         cost_estimate = None
         if ambiguous_cost and isinstance(resp, ResponsesAPIResponse):
             cost_estimate = self._estimate_cost(
                 response_without_usage_cost(resp), provider_info, self._token_rates()
             )
-        elif (
-            wire_usage is not None
-            and wire_usage.cost is not None
-            and cost is not None
-            and cost_source == "configured_token_rates"
-        ):
-            cost_estimate = (cost, cost_source)
         # A confirmed zero charge is different from unavailable pricing.
         if cost is not None:
             self.metrics.add_cost(cost, model_name=self.model_name)
 
         # 3) tokens - normalize the provider's usage shape exactly once
         usage = normalize_usage(_response_usage(resp))
-        if capture is not None:
-            reported_or_estimated = cost_estimate or (cost, cost_source)
+        if active_capture() is not None:
             record_response_usage(
                 raw_resp if raw_resp is not None else resp,
-                *reported_or_estimated,
+                *(cost_estimate or (cost, cost_source)),
                 estimate_responses=lambda response: self._estimate_cost(
                     response, provider_info, self._token_rates(), warn_on_error=False
                 ),
@@ -462,7 +423,6 @@ class Telemetry(BaseModel):
                 raw_resp=raw_resp,
                 ambiguous_cost=ambiguous_cost,
                 cost_estimate=cost_estimate,
-                wire_usage=wire_usage,
             )
 
         # 5) authoritative cost + cache buckets onto the span, before it closes
@@ -629,27 +589,29 @@ class Telemetry(BaseModel):
         wire_cost_header: ObservedCostHeader | None = None,
         wire_usage: ResponsesUsageObservation | None = None,
     ) -> float | None:
-        return self._price_response(
+        """Try provider header, reported usage, then pricing; None is unavailable."""
+        return self._select_cost(
             resp,
             provider_info,
             wire_cost_header=wire_cost_header,
             wire_usage=wire_usage,
         )[0]
 
-    def _price_response(
+    def _select_cost(
         self,
         resp: ModelResponse | ResponsesAPIResponse,
-        provider_info: LLMProvider | None,
+        provider_info: LLMProvider | None = None,
         *,
         wire_cost_header: ObservedCostHeader | None = None,
         wire_usage: ResponsesUsageObservation | None = None,
-    ) -> tuple[float | None, str | None]:
+    ) -> tuple[float | None, bool, str | None]:
+        """Return the cost, whether it rests on an ambiguous charge, and its source."""
         header = wire_cost_header
         if header is None and wire_usage is None:
             header = response_cost_header(resp)
         if header is not None:
             if header.cost is not None:
-                return header.cost, "provider_header"
+                return header.cost, False, "provider_header"
             logger.debug(
                 "Failed to get cost from LiteLLM headers: invalid response cost value"
             )
@@ -657,14 +619,25 @@ class Telemetry(BaseModel):
         rates = self._token_rates()
         if _unverified_responses_unit_cost(resp, wire_usage):
             if rates is None:
-                return 1.0, "provider_usage"
+                return 1.0, True, "provider_usage"
         elif _ambiguous_responses_cost(resp, wire_usage):
-            return None, None
+            return None, True, None
+        cost, source = self._priced_cost(resp, provider_info, rates, wire_usage)
+        return cost, False, source
 
+    def _priced_cost(
+        self,
+        resp: ModelResponse | ResponsesAPIResponse,
+        provider_info: LLMProvider | None,
+        rates: CostPerToken | None,
+        wire_usage: ResponsesUsageObservation | None,
+    ) -> tuple[float | None, str | None]:
         # Final usage can contain a charge for an alias absent from the static
         # price map. Select one total, never add header and usage copies. Explicit
         # token rates remain an intentional pricing override when no header exists.
         if rates is None:
+            # Read the typed field directly, without serializing all token details.
+            # LiteLLM deletes absent optional Usage attributes after construction.
             if wire_usage is not None:
                 cost = wire_usage.cost
             else:
@@ -733,7 +706,6 @@ class Telemetry(BaseModel):
         *,
         ambiguous_cost: bool = False,
         cost_estimate: tuple[float, str] | None = None,
-        wire_usage: ResponsesUsageObservation | None = None,
     ) -> None:
         # Skip if neither file logging nor callback is configured
         if not self.log_dir and not self._log_completions_callback:
@@ -758,9 +730,6 @@ class Telemetry(BaseModel):
                 data["cost_status"] = AMBIGUOUS_RESPONSES_USAGE
             if cost_estimate is not None:
                 data["estimated_cost_usd"], data["cost_estimate_source"] = cost_estimate
-            if wire_usage is not None and wire_usage.cost is not None:
-                data["observed_body_cost_usd"] = wire_usage.cost
-                data["body_cost_source"] = wire_usage.cost_source
             data["timestamp"] = time.time()
             data["latency_sec"] = self._last_latency
 
@@ -874,7 +843,7 @@ def _safe_json(obj: Any) -> Any:
         return str(obj)
 
     # Typed LiteLLM responses
-    if isinstance(obj, ModelResponse) or isinstance(obj, ResponsesAPIResponse):
+    if isinstance(obj, (ModelResponse, ResponsesAPIResponse)):
         body = obj.model_dump(mode="json", exclude_none=True)
         if "usage" in body:
             body["usage"] = json_safe_usage(body["usage"])

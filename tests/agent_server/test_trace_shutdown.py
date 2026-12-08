@@ -47,7 +47,7 @@ def test_sigterm_bounds_writer_flush_while_main_thread_waits(tmp_path, embedded)
 
         def write(sessions, writes):
             sleep(0.08)
-            sessions.write(journal, [entry.shadow for entry in writes])
+            sessions.write(journal, writes)
 
         state = FIFOLock()
         locked = Event()
@@ -69,9 +69,7 @@ def test_sigterm_bounds_writer_flush_while_main_thread_waits(tmp_path, embedded)
         with server.capture_signals():
             capture = writer.TrajectoryWriter(write)
             for _ in range(24):
-                capture.submit(
-                    writer.CaptureWrite(JournalEntry.prepare("event", {}), None)
-                )
+                capture.submit(JournalEntry.prepare("event", {}))
             Thread(target=flush, daemon=True).start()
             assert locked.wait(2)
             Timer(0.1, os.kill, args=(os.getpid(), signal.SIGTERM)).start()
@@ -103,8 +101,7 @@ async def test_lifespan_bounds_owned_trajectory_writes_before_registry_shutdown(
     monkeypatch, tmp_path, deferred
 ):
     first_id, other_id = uuid4(), uuid4()
-    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_IDS", f"{first_id},{other_id}")
-    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_SPOOL", str(tmp_path / "shadow"))
+    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SPOOL", str(tmp_path / "journal"))
     monkeypatch.setenv("OH_PERSISTENCE_DIR", str(tmp_path / "settings"))
     monkeypatch.setattr(trajectory_writer, "_BATCH_RECORDS", 1)
     monkeypatch.setattr(trajectory_writer, "_CLOSE_WAIT_SECONDS", 0.3)
@@ -179,11 +176,7 @@ async def test_lifespan_bounds_owned_trajectory_writes_before_registry_shutdown(
             monkeypatch.setattr(trajectory_writer.JournalSessions, "write", slow_write)
             for writer in (first_writer, other_writer):
                 for _ in range(16):
-                    writer.submit(
-                        trajectory_writer.CaptureWrite(
-                            JournalEntry.prepare("event", {}), None
-                        )
-                    )
+                    writer.submit(JournalEntry.prepare("event", {}))
 
     assert results == [False, True]
 

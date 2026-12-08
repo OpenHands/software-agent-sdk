@@ -53,12 +53,9 @@ logger = get_logger(__name__)
 
 #: Unexpected internal failure - should surface as a diagnostic, not an outcome.
 _INTERNAL = ErrorClassification(kind=FailureKind.INTERNAL, retryable=False)
-_TOOL_CANCELLED = "Tool call cancelled by interrupt."
 
 
 class _ToolBatchCancelled(asyncio.CancelledError):
-    """Cancellation carrying only results completed before batch teardown."""
-
     def __init__(self, results_by_id: dict[str, list[Event]]) -> None:
         super().__init__()
         self.results_by_id = results_by_id
@@ -251,12 +248,12 @@ class ParallelToolExecutor:
     ) -> list[Event]:
         """Return a synthetic error for a tool call skipped due to cancellation."""
         error = AgentErrorEvent(
-            error=_TOOL_CANCELLED,
-            action_id=action.id,
+            error="Tool call cancelled by interrupt.",
             cancelled=True,
             tool_name=action.tool_name,
             tool_call_id=action.tool_call_id,
             classification=AGENT_OUTCOME,
+            action_id=action.id,
         )
         record_tool_result(
             span_owner if span_owner is not None else action,
@@ -294,6 +291,10 @@ class ParallelToolExecutor:
         execution_id: str | None = None
         cancelled = cancel_token is not None and cancel_token.is_cancelled
         if cancelled:
+            logger.info(
+                "Skipping tool '%s' -- cancelled before execution",
+                action.tool_name,
+            )
             results = self._cancelled_error(action, span_owner)
         else:
             execute = tool_runner

@@ -11,7 +11,6 @@ from pydantic import SecretStr
 from openhands.sdk import Agent, LocalConversation, Tool
 from openhands.sdk.event import ObservationEvent
 from openhands.sdk.llm import LLM
-from openhands.sdk.observability.trajectory_capture import use_admission, use_ingress
 from openhands.sdk.observability.trajectory_journal import Journal, encode, model_input
 from openhands.sdk.subagent.registry import _reset_registry_for_tests, register_agent
 from openhands.tools.task import TaskObservation, TaskToolSet
@@ -64,7 +63,7 @@ def _conversation(tmp_path, conversation_id):
 
 
 @pytest.fixture
-def enrollment(tmp_path, monkeypatch):
+def captured_id(tmp_path, monkeypatch):
     _reset_registry_for_tests()
     register_agent(
         name="trajectory-child",
@@ -72,9 +71,7 @@ def enrollment(tmp_path, monkeypatch):
         description="Test child",
     )
     conversation_id = uuid4()
-    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_IDS", str(conversation_id))
-    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_SPOOL", str(tmp_path / "shadow"))
-    monkeypatch.setenv("OPENHANDS_TRAJECTORY_WITNESS_SPOOL", str(tmp_path / "witness"))
+    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SPOOL", str(tmp_path / "journal"))
     yield conversation_id
     _reset_registry_for_tests()
 
@@ -94,7 +91,7 @@ def _journal_records(root, conversation_id):
 
 
 @pytest.mark.asyncio
-async def test_parallel_delegation_retry_and_resume(tmp_path, monkeypatch, enrollment):
+async def test_parallel_delegation_retry_and_resume(tmp_path, monkeypatch, captured_id):
     child_inputs = []
     child_turns = Barrier(2)
     counted_prompts = Counter()
@@ -125,21 +122,15 @@ async def test_parallel_delegation_retry_and_resume(tmp_path, monkeypatch, enrol
             return _reply(tasks=[_task("alpha work"), _task("beta work")])
         if "resume alpha" in prompt:
             return _reply(tasks=[_task("continue alpha", resume=resume_task_id)])
-        return _reply(tasks=[_task("private control")])
 
     monkeypatch.setattr("openhands.sdk.llm.llm.litellm_completion", child_provider)
     monkeypatch.setattr("openhands.sdk.llm.llm.litellm_acompletion", parent_provider)
 
-    parent = _conversation(tmp_path, enrollment)
-    admitted_run_ids = []
+    parent = _conversation(tmp_path, captured_id)
     try:
         for prompt in ("start parallel", "resume alpha"):
-            ticket = parent._admit_trajectory_run()
-            assert ticket is not None
-            admitted_run_ids.append(ticket.run_id)
-            with use_admission(ticket), use_ingress(prompt):
-                parent.send_message(prompt)
-                await parent.arun()
+            parent.send_message(prompt)
+            await parent.arun()
             observations = {
                 event.action_id: event.observation
                 for event in parent.state.events
@@ -150,23 +141,9 @@ async def test_parallel_delegation_retry_and_resume(tmp_path, monkeypatch, enrol
     finally:
         parent.close()
 
-    control = _conversation(tmp_path, uuid4())
-    try:
-        control.send_message("run unenrolled control")
-        await control.arun()
-        (control_observation,) = (
-            event.observation
-            for event in control.state.events
-            if isinstance(event, ObservationEvent)
-            and isinstance(event.observation, TaskObservation)
-        )
-        assert control_observation.child_conversation_id is None
-    finally:
-        control.close()
-
-    spool = tmp_path / "shadow"
-    assert {path.name for path in spool.iterdir()} == {f"{enrollment}.sqlite3"}
-    records = _journal_records(spool, enrollment)
+    spool = tmp_path / "journal"
+    assert {path.name for path in spool.iterdir()} == {f"{captured_id}.sqlite3"}
+    records = _journal_records(spool, captured_id)
     operations = {
         row.data["operation_id"]: row.data
         for row, _ in records
@@ -174,9 +151,6 @@ async def test_parallel_delegation_retry_and_resume(tmp_path, monkeypatch, enrol
     }
     assert len(operations) == len(observations) == 3
     assert {row["action_id"] for row in operations.values()} == observations.keys()
-    assert {row["child_id"] for row in operations.values()} == {
-        observation.child_conversation_id for observation in observations.values()
-    }
     assert len({row["child_id"] for row in operations.values()}) == 2
     assert all(not observation.is_error for observation in observations.values())
     tool_starts = {
@@ -197,7 +171,6 @@ async def test_parallel_delegation_retry_and_resume(tmp_path, monkeypatch, enrol
         assert {row.data["child_conversation_id"] for row in child} == {
             operation["child_id"]
         }
-        assert all("ingress_ref" not in row.data for row in child)
         assert child[-1].kind == "child_operation_end"
         assert child[-1].data["status"] == "completed"
         (run_start,) = (row for row in child if row.kind == "run_start")
@@ -207,24 +180,26 @@ async def test_parallel_delegation_retry_and_resume(tmp_path, monkeypatch, enrol
         )
         child_runs.add(run_start.run_id)
     assert len(child_runs) == 3
-    assert child_runs.isdisjoint(admitted_run_ids)
+    parent_runs = {
+        row.run_id
+        for row, _ in records
+        if row.kind == "run_start" and not row.data.get("child_operation_id")
+    }
+    assert len(parent_runs) == 2
+    assert child_runs.isdisjoint(parent_runs)
 
     recorded_inputs = Counter(
         encode(model_input(row.data, payloads)["messages"])
         for row, payloads in records
         if row.kind == "attempt_start" and row.data.get("child_operation_id")
     )
-    assert len(child_inputs) == 5
-    assert recorded_inputs == Counter(
-        encode(messages) for messages in child_inputs[:-1]
-    )
-    assert "private control" in repr(child_inputs[-1])
-    assert "private control" not in repr(records)
+    assert len(child_inputs) == 4
+    assert recorded_inputs == Counter(encode(messages) for messages in child_inputs)
 
 
 @pytest.mark.asyncio
 async def test_owned_resume_does_not_promote_uncaptured_child_history(
-    tmp_path, monkeypatch, enrollment
+    tmp_path, monkeypatch, captured_id
 ):
     def child_provider(**kwargs):
         assert "private history canary" in repr(kwargs["messages"])
@@ -237,7 +212,7 @@ async def test_owned_resume_does_not_promote_uncaptured_child_history(
 
     monkeypatch.setattr("openhands.sdk.llm.llm.litellm_completion", child_provider)
     monkeypatch.setattr("openhands.sdk.llm.llm.litellm_acompletion", parent_provider)
-    parent = _conversation(tmp_path, enrollment)
+    parent = _conversation(tmp_path, captured_id)
     try:
         parent._ensure_agent_ready()
         executor = parent.agent.tools_map["task"].executor
@@ -255,11 +230,10 @@ async def test_owned_resume_does_not_promote_uncaptured_child_history(
             and isinstance(event.observation, TaskObservation)
         )
         assert not observation.is_error
-        assert observation.child_conversation_id == str(prior.conversation_id)
     finally:
         parent.close()
 
-    records = _journal_records(tmp_path / "shadow", enrollment)
+    records = _journal_records(tmp_path / "journal", captured_id)
     assert "private history canary" not in repr(records)
     (operation,) = (row.data for row, _ in records if row.kind == "child_operation")
     (gap,) = (row.data for row, _ in records if row.kind == "capture_gap")

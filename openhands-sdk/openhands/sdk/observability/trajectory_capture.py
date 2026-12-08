@@ -20,17 +20,13 @@ from litellm.llms.base_llm.base_utils import type_to_response_format_param
 from pydantic import BaseModel
 
 from openhands.sdk.logger import get_logger
-from openhands.sdk.observability.trajectory_enrollment import enrolled_ids
 from openhands.sdk.observability.trajectory_journal import (
     Journal,
     JournalEntry,
     Origin,
-    boundary_evidence,
-    digest,
     encode,
 )
 from openhands.sdk.observability.trajectory_writer import (
-    CaptureWrite,
     JournalSessions,
     TrajectoryWriter,
 )
@@ -118,19 +114,9 @@ _EXTRA_BODY_FIELDS = {
     "thinking",
     "reasoning",
 }
-_INGRESS: ContextVar[str | None] = ContextVar("trajectory_ingress", default=None)
 _TOOL_ACTION: ContextVar[str | None] = ContextVar(
     "trajectory_tool_action", default=None
 )
-
-
-@contextmanager
-def use_ingress(reference: str | None) -> Iterator[None]:
-    token = _INGRESS.set(reference)
-    try:
-        yield
-    finally:
-        _INGRESS.reset(token)
 
 
 @contextmanager
@@ -156,79 +142,39 @@ def _event_body(event: BaseModel) -> dict[str, Any]:
     )
 
 
-class ShadowCapture:
+class TrajectoryCapture:
     def __init__(
         self,
         journal: Journal | None,
-        witness: Journal | None = None,
         origin: Origin = "unknown",
         *,
-        _sink: ShadowCapture | None = None,
+        _sink: TrajectoryCapture | None = None,
     ) -> None:
         self.journal = journal
-        self.witness = witness
         self.origin: Origin = origin
-        self.shadow_failed = journal is None
+        self.failed = journal is None
         self.last_run: tuple[str, str] | None = None
         self._sink = _sink if _sink is not None else self
         self.child_scope_data: dict[str, str] = {}
         self._closed = False
         self._write_lock = Lock()
-        spool = journal or witness
-        self.conversation_id = spool.conversation_id if spool is not None else None
+        self.conversation_id = journal.conversation_id if journal is not None else None
         if _sink is None:
             self._writer = TrajectoryWriter(
-                self._persist_writes,
-                lambda error_type: self._checkpoint_writer_failure(
-                    journal, witness, error_type
-                ),
-            )
-            self._append_witness(
-                "capture_contract", {"version": 2}, "capture_contract:v2"
+                self._persist_writes, self._checkpoint_writer_failure
             )
 
     @property
     def enabled(self) -> bool:
         sink = self._sink
-        return not sink._closed and (not sink.shadow_failed or sink.witness is not None)
+        return not sink._closed and not sink.failed
 
     @classmethod
-    def from_environment(cls, conversation_id: str) -> ShadowCapture | None:
-        # TODO: Remove the pilot allowlist once permanent enrollment is in place.
-        # https://github.com/OpenHands/software-agent-sdk/issues/7036
-        root = os.environ.get("OPENHANDS_TRAJECTORY_SHADOW_SPOOL")
+    def from_environment(cls, conversation_id: str) -> TrajectoryCapture | None:
+        root = os.environ.get("OPENHANDS_TRAJECTORY_SPOOL")
         if not root:
             return None
-        cohort = os.environ.get("OPENHANDS_TRAJECTORY_SHADOW_IDS")
-        if not cohort or conversation_id not in enrolled_ids(cohort):
-            return None
-        origin = os.environ.get("OPENHANDS_TRAJECTORY_SHADOW_ORIGIN")
-        witness_root = os.environ.get("OPENHANDS_TRAJECTORY_WITNESS_SPOOL")
-        witness = None
-        if witness_root:
-            if Path(witness_root).resolve() == Path(root).resolve():
-                logger.error("Trajectory witness and shadow require distinct spools")
-            else:
-                witness = _open_spool(witness_root, conversation_id, "witness")
-        return cls(
-            _open_spool(root, conversation_id, "shadow"),
-            witness,
-            origin
-            if origin in ("interactive", "automation", "evaluation")
-            else "unknown",
-        )
-
-    def witness_event(self, event: BaseModel) -> None:
-        if self._sink.witness is None:
-            return
-        with self._guard("native_event"):
-            body = _event_body(event)
-            event_id = body["id"]
-            self._append_witness(
-                "native_event",
-                {"event_id": event_id, "sha256": digest(encode(body))},
-                f"native_event:{event_id}",
-            )
+        return cls(_open_spool(root, conversation_id))
 
     def append_event(
         self, event: BaseModel, *, tool_outcome: CommittedToolOutcome | None = None
@@ -255,8 +201,6 @@ class ShadowCapture:
                 data["input_author"] = (
                     "system" if body["source"] == "environment" else "unknown"
                 )
-                if body["source"] == "user" and (reference := _INGRESS.get()):
-                    data["ingress_ref"] = reference
             self.append(
                 "event",
                 data,
@@ -264,8 +208,8 @@ class ShadowCapture:
                 payloads=(body,),
             )
 
-    def for_child(self, conversation_id: str, operation_id: str) -> ShadowCapture:
-        child = ShadowCapture(None, origin=self.origin, _sink=self._sink)
+    def for_child(self, conversation_id: str, operation_id: str) -> TrajectoryCapture:
+        child = TrajectoryCapture(None, origin=self.origin, _sink=self._sink)
         child.child_scope_data = {
             "child_conversation_id": conversation_id,
             "child_operation_id": operation_id,
@@ -297,28 +241,6 @@ class ShadowCapture:
                 record_id=f"{kind}:{body['id']}",
                 payloads=(body,),
             )
-
-    def admit(self) -> Run | None:
-        if self.conversation_id is None:
-            return None
-        with self._lock_for_write() as acquired:
-            if not acquired or self._closed:
-                return None
-            run = Run(self, uuid4().hex)
-            through = None
-            if self.witness is not None:
-                through = self._submit(
-                    "admitted",
-                    CaptureWrite(
-                        None,
-                        JournalEntry.prepare(
-                            "admitted", {"origin": self.origin}, run_id=run.run_id
-                        ),
-                    ),
-                )
-        if through is not None:
-            self.flush(through)
-        return run
 
     def begin_shutdown(self) -> None:
         if self._sink is self:
@@ -359,40 +281,23 @@ class ShadowCapture:
             sink._fail_writer()
 
     def _fail_writer(self) -> None:
-        self.shadow_failed = True
-        self.witness = None
+        self.failed = True
 
-    def _checkpoint_writer_failure(
-        self, journal: Journal | None, witness: Journal | None, error_type: str
-    ) -> None:
+    def _checkpoint_writer_failure(self, error_type: str) -> None:
         self._fail_writer()
-        data = {
-            "gap_id": uuid4().hex,
-            "kind": "checkpoint",
-            "error_type": error_type,
-        }
-        evidence = boundary_evidence("capture_gap", None, data, ())
-        if witness is not None and evidence is not None:
-            key, checksum = evidence
-            try:
-                witness.append(
-                    "receipt", {"key": key, "sha256": checksum}, record_id=key
-                )
-            except Exception as error:
-                logger.error(
-                    "Trajectory witness checkpoint failed for %s (%s)",
-                    self.conversation_id,
-                    type(error).__name__,
-                )
-        if journal is not None:
-            try:
-                journal.append("capture_gap", data)
-            except Exception as error:
-                logger.error(
-                    "Trajectory shadow checkpoint failed for %s (%s)",
-                    self.conversation_id,
-                    type(error).__name__,
-                )
+        if self.journal is None:
+            return
+        try:
+            self.journal.append(
+                "capture_gap",
+                {"gap_id": uuid4().hex, "kind": "checkpoint", "error_type": error_type},
+            )
+        except Exception as error:
+            logger.error(
+                "Trajectory journal checkpoint failed for %s (%s)",
+                self.conversation_id,
+                type(error).__name__,
+            )
 
     @contextmanager
     def _guard(self, kind: str) -> Iterator[None]:
@@ -413,34 +318,6 @@ class ShadowCapture:
             return run.run_id, True
         operation = _OPERATION.get()
         return None, operation is not None and operation.capture is self
-
-    def _append_witness(self, kind: str, data: dict[str, Any], record_id: str) -> None:
-        sink = self._sink
-        run_id, scoped = self._scope()
-        with sink._lock_for_write() as acquired:
-            witness = sink.witness
-            if not acquired or witness is None or sink._closed:
-                return
-            try:
-                entry = JournalEntry.prepare(
-                    kind,
-                    {**data, **self.child_scope_data},
-                    run_id=run_id,
-                    record_id=record_id,
-                )
-            except Exception as exc:
-                sink.flush()
-                sink.witness = None
-                logger.error(
-                    "Trajectory witness failed for %s at %s (%s)",
-                    witness.conversation_id,
-                    kind,
-                    type(exc).__name__,
-                )
-                return
-            through = sink._submit(kind, CaptureWrite(None, entry))
-        if through is not None and (not scoped or kind == "capture_contract"):
-            sink.flush(through)
 
     def append(
         self,
@@ -486,49 +363,26 @@ class ShadowCapture:
         if self.child_scope_data:
             data = {**data, **self.child_scope_data}
         sink = self._sink
-        receipt = None
-        witness = sink.witness
-        if witness is not None:
-            try:
-                evidence = boundary_evidence(kind, run_id, data, payloads)
-                if evidence is not None:
-                    key, checksum = evidence
-                    receipt = JournalEntry.prepare(
-                        "receipt",
-                        {"key": key, "sha256": checksum, **self.child_scope_data},
-                        run_id=run_id,
-                        record_id=key,
-                    )
-            except Exception as exc:
-                sink.flush()
-                sink.witness = None
-                logger.error(
-                    "Trajectory witness failed for %s at %s (%s)",
-                    witness.conversation_id,
-                    kind,
-                    type(exc).__name__,
-                )
         journal = sink.journal
-        shadow = None
-        if journal is not None and not sink.shadow_failed:
-            try:
-                shadow = JournalEntry.prepare(
-                    kind, data, run_id=run_id, record_id=record_id, payloads=payloads
-                )
-            except Exception as exc:
-                sink.flush()
-                sink.shadow_failed = True
-                logger.error(
-                    "Trajectory shadow failed for %s at %s (%s)",
-                    journal.conversation_id,
-                    kind,
-                    type(exc).__name__,
-                )
-        if shadow is None and receipt is None:
+        if journal is None or sink.failed:
             return None
-        return sink._submit(kind, CaptureWrite(shadow, receipt))
+        try:
+            entry = JournalEntry.prepare(
+                kind, data, run_id=run_id, record_id=record_id, payloads=payloads
+            )
+        except Exception as exc:
+            sink.flush()
+            sink.failed = True
+            logger.error(
+                "Trajectory journal failed for %s at %s (%s)",
+                journal.conversation_id,
+                kind,
+                type(exc).__name__,
+            )
+            return None
+        return sink._submit(kind, entry)
 
-    def _submit(self, kind: str, entry: CaptureWrite) -> int | None:
+    def _submit(self, kind: str, entry: JournalEntry) -> int | None:
         try:
             return self._writer.submit(entry)
         except Exception as error:
@@ -542,52 +396,28 @@ class ShadowCapture:
             return None
 
     def _persist_writes(
-        self, sessions: JournalSessions, writes: list[CaptureWrite]
+        self, sessions: JournalSessions, writes: list[JournalEntry]
     ) -> None:
-        witness = self.witness
-        journal = self.journal if not self.shadow_failed else None
-        receipts = [item.witness for item in writes if item.witness is not None]
-        records = [item.shadow for item in writes if item.shadow is not None]
-        if witness is not None and receipts:
-            try:
-                sessions.write(witness, receipts)
-            except Exception as error:
-                self.witness = None
-                records.append(
-                    JournalEntry.prepare(
-                        "capture_gap",
-                        {
-                            "gap_id": uuid4().hex,
-                            "kind": "witness",
-                            "error_type": type(error).__name__,
-                        },
-                        run_id=receipts[0].run_id,
-                    )
-                )
-                logger.error(
-                    "Trajectory witness write failed for %s (%s)",
-                    self.conversation_id,
-                    type(error).__name__,
-                )
-        if journal is not None and records:
-            try:
-                sessions.write(journal, records)
-            except Exception as error:
-                self.shadow_failed = True
-                logger.error(
-                    "Trajectory shadow write failed for %s (%s)",
-                    self.conversation_id,
-                    type(error).__name__,
-                )
+        journal = self.journal
+        if journal is None or self.failed or not writes:
+            return
+        try:
+            sessions.write(journal, writes)
+        except Exception as error:
+            self.failed = True
+            logger.error(
+                "Trajectory journal write failed for %s (%s)",
+                self.conversation_id,
+                type(error).__name__,
+            )
 
 
-def _open_spool(root: str, conversation_id: str, name: str) -> Journal | None:
+def _open_spool(root: str, conversation_id: str) -> Journal | None:
     try:
         return Journal(Path(root), conversation_id)
     except Exception as exc:
         logger.error(
-            "Could not open trajectory %s for %s (%s)",
-            name,
+            "Could not open trajectory journal for %s (%s)",
             conversation_id,
             type(exc).__name__,
         )
@@ -600,20 +430,8 @@ OPENAI_WIRE_PROVIDERS = frozenset({"openai", "litellm_proxy"})
 
 @dataclass(frozen=True)
 class Run:
-    capture: ShadowCapture
+    capture: TrajectoryCapture
     run_id: str
-
-
-_ADMISSION: ContextVar[Run | None] = ContextVar("trajectory_admission", default=None)
-
-
-@contextmanager
-def use_admission(ticket: Run | None) -> Iterator[None]:
-    token = _ADMISSION.set(ticket)
-    try:
-        yield
-    finally:
-        _ADMISSION.reset(token)
 
 
 _RUN: ContextVar[Run | None] = ContextVar("trajectory_run", default=None)
@@ -621,7 +439,7 @@ _RUN: ContextVar[Run | None] = ContextVar("trajectory_run", default=None)
 
 @dataclass
 class Operation:
-    capture: ShadowCapture
+    capture: TrajectoryCapture
     id: str
     kind: str
     purpose: str
@@ -661,7 +479,7 @@ def bind_tool_execution(
         _TOOL_EXECUTION.reset(token)
 
 
-def active_capture() -> ShadowCapture | None:
+def active_capture() -> TrajectoryCapture | None:
     operation = _OPERATION.get()
     if operation is not None:
         return operation.capture if operation.capture.enabled else None
@@ -685,7 +503,7 @@ def record_capture_gap(
         )
 
 
-type OperationOwner = ShadowCapture | Literal["active"] | None
+type OperationOwner = TrajectoryCapture | Literal["active"] | None
 
 
 @contextmanager
@@ -766,8 +584,6 @@ def capture_operation(
 def _suspend_capture() -> Iterator[None]:
     variables: list[ContextVar[Any]] = [
         _RUN,
-        _ADMISSION,
-        _INGRESS,
         _REQUEST,
         _ATTEMPT,
         _TOOL_EXECUTION,
@@ -784,13 +600,13 @@ def _suspend_capture() -> Iterator[None]:
 
 @contextmanager
 def capture_child(
-    parent: ShadowCapture | None,
+    parent: TrajectoryCapture | None,
     action: object | None,
     task_id: str,
     conversation_id: str,
     *,
     capture_history: bool,
-) -> Iterator[ShadowCapture | None]:
+) -> Iterator[TrajectoryCapture | None]:
     child = None
     execution = _TOOL_EXECUTION.get()
     run = _RUN.get()
@@ -832,7 +648,7 @@ def capture_child(
 @contextmanager
 def capture_operation_child(
     operation: Operation | None, conversation_id: str
-) -> Iterator[ShadowCapture | None]:
+) -> Iterator[TrajectoryCapture | None]:
     child = None
     if operation is not None:
         parent = operation.capture
@@ -846,7 +662,7 @@ def capture_operation_child(
 
 
 @contextmanager
-def _child_capture_scope(child: ShadowCapture | None) -> Iterator[None]:
+def _child_capture_scope(child: TrajectoryCapture | None) -> Iterator[None]:
     with _suspend_capture():
         status = "completed"
         try:
@@ -862,15 +678,8 @@ def _child_capture_scope(child: ShadowCapture | None) -> Iterator[None]:
 
 
 @contextmanager
-def _run_scope(capture: ShadowCapture | None) -> Iterator[Run | None]:
-    run = None
-    if capture is not None:
-        admitted = _ADMISSION.get()
-        run = (
-            admitted
-            if admitted is not None and admitted.capture is capture
-            else Run(capture, uuid4().hex)
-        )
+def _run_scope(capture: TrajectoryCapture | None) -> Iterator[Run | None]:
+    run = Run(capture, uuid4().hex) if capture is not None else None
     run_token = _RUN.set(run)
     operation_token = _OPERATION.set(None)
     action_token = _TOOL_ACTION.set(None)
@@ -887,7 +696,7 @@ def _run_scope(capture: ShadowCapture | None) -> Iterator[Run | None]:
 
 
 def _run_start(
-    capture: ShadowCapture, branch_head: Callable[[], str | None]
+    capture: TrajectoryCapture, branch_head: Callable[[], str | None]
 ) -> dict[str, Any]:
     return {
         "branch_head": branch_head(),
@@ -902,7 +711,7 @@ def _failed_status(error: BaseException) -> str:
 
 @contextmanager
 def capture_run(
-    capture: ShadowCapture | None,
+    capture: TrajectoryCapture | None,
     branch_head: Callable[[], str | None],
     outcome: Callable[[], str],
 ) -> Iterator[None]:
@@ -927,7 +736,7 @@ def capture_run(
             finish(outcome())
 
 
-async def _flush_off_loop(capture: ShadowCapture, through: int | None) -> None:
+async def _flush_off_loop(capture: TrajectoryCapture, through: int | None) -> None:
     if through is None:
         return
     task = asyncio.current_task()
@@ -949,7 +758,7 @@ async def _flush_off_loop(capture: ShadowCapture, through: int | None) -> None:
 
 @asynccontextmanager
 async def acapture_run(
-    capture: ShadowCapture | None,
+    capture: TrajectoryCapture | None,
     branch_head: Callable[[], str | None],
     outcome: Callable[[], str],
 ) -> AsyncIterator[None]:
@@ -984,7 +793,7 @@ async def acapture_run(
 
 @dataclass
 class Request:
-    capture: ShadowCapture
+    capture: TrajectoryCapture
     id: str
     operation: Operation | None = None
     attempts: int = 0
@@ -1216,17 +1025,6 @@ def transport_request(
             **({"operation_id": operation.id} if operation else {}),
         },
         payloads=payloads,
-    )
-
-
-def witness_transport_attempt() -> None:
-    attempt = _ATTEMPT.get()
-    if attempt is None or active_capture() is not attempt.request.capture:
-        return
-    attempt.request.capture._append_witness(
-        "provider_attempt",
-        {"request_id": attempt.request.id, "attempt_id": attempt.id},
-        f"provider_attempt:{attempt.id}",
     )
 
 

@@ -20,22 +20,9 @@ from pydantic import SecretStr
 from openhands.agent_server.persistence.trajectory_archive import (
     ArchiveGap,
     DirectoryStore,
-    ObjectRef,
-    coverage,
     read_seal,
     read_segments,
     seal_journal,
-)
-from openhands.agent_server.persistence.trajectory_gcs import GCSStore, _MissingObject
-from openhands.agent_server.persistence.trajectory_validation import (
-    Admission,
-    Candidate,
-    CandidateSource,
-    LegacyInventory,
-    compare,
-    read_witness,
-    select,
-    verify_candidate,
 )
 from openhands.sdk import Agent, LocalConversation
 from openhands.sdk.agent.parallel_executor import ParallelToolExecutor
@@ -54,11 +41,9 @@ from openhands.sdk.event.tool_outcomes import (
 from openhands.sdk.llm import LLM, Message, MessageToolCall, TextContent
 from openhands.sdk.observability import trajectory_writer
 from openhands.sdk.observability.trajectory_capture import (
-    ShadowCapture,
+    TrajectoryCapture,
     capture_operation,
     capture_run,
-    use_admission,
-    use_ingress,
 )
 from openhands.sdk.observability.trajectory_journal import Journal, encode
 from openhands.sdk.tool.builtins.think import ThinkObservation, ThinkTool
@@ -70,20 +55,18 @@ def _records(journal: Journal, root: Path):
     return list(read_segments(store, read_seal(store, ref)))
 
 
-@pytest.mark.parametrize("spelling", ["canonical", "upper", "hex", "padded"])
-def test_conversation_shadow_preserves_legacy_and_model_input(
-    tmp_path, monkeypatch, spelling
-):
-    ids = [uuid4(), uuid4()]
+def _attempts(records):
+    return {
+        item.record.data["attempt_id"]: item.record.data["status"]
+        for item in records
+        if item.record.kind == "attempt_end"
+    }
+
+
+def test_conversation_journal_records_exact_model_input(tmp_path, monkeypatch):
+    conversation_id = uuid4()
     root = tmp_path / "spool"
-    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_SPOOL", str(root))
-    enrolled = {
-        "canonical": str(ids[1]),
-        "upper": str(ids[1]).upper(),
-        "hex": ids[1].hex,
-        "padded": f" {ids[1]} ",
-    }[spelling]
-    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_IDS", f"invalid,,{enrolled}")
+    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SPOOL", str(root))
     wire = []
 
     def provider(**kwargs):
@@ -105,41 +88,45 @@ def test_conversation_shadow_preserves_legacy_and_model_input(
 
     monkeypatch.setattr("openhands.sdk.llm.llm.litellm_completion", provider)
     agent = Agent(llm=LLM(model="gpt-4o", api_key=SecretStr("never-archive-this-key")))
-    for cid in ids:
-        conversation = LocalConversation(
-            agent,
-            workspace=str(tmp_path),
-            conversation_id=cid,
-            visualizer=None,
-        )
-        with use_ingress("input-1"):
-            conversation.send_message("same question")
-        conversation.run()
-        assert any(
-            isinstance(event, MessageEvent) and event.source == "agent"
-            for event in conversation.state.events
-        )
-        conversation.close()
-        if cid == ids[1]:
-            assert conversation._trajectory is not None
-            assert not conversation._trajectory.enabled
+    conversation = LocalConversation(
+        agent,
+        workspace=str(tmp_path),
+        conversation_id=conversation_id,
+        visualizer=None,
+    )
+    conversation.send_message("same question")
+    conversation.run()
+    assert any(
+        isinstance(event, MessageEvent) and event.source == "agent"
+        for event in conversation.state.events
+    )
+    conversation.close()
+    assert conversation._trajectory is not None
+    assert not conversation._trajectory.enabled
 
-    assert sorted(path.stem for path in root.iterdir()) == [str(ids[1])]
-    records = _records(Journal(root, str(ids[1])), tmp_path / "archive")
+    assert [path.stem for path in root.iterdir()] == [str(conversation_id)]
+    records = _records(Journal(root, str(conversation_id)), tmp_path / "archive")
     (request,) = (item for item in records if item.record.kind == "attempt_start")
     assert request.model_input()["messages"] == wire[-1]["messages"]
     assert request.model_input()["tools"] == wire[-1]["tools"]
     assert "never-archive-this-key" not in str(records)
-    report = coverage(iter(records))
     (usage,) = (
         item.record.data for item in records if item.record.kind == "attempt_usage"
     )
     assert usage["tokens"]["prompt_tokens"] == 5
     assert usage["requested_model"] == usage["served_model"] == "gpt-4o"
-    assert list(report.inputs) == ["input-1"]
-    assert list(report.runs.values()) == ["finished"]
-    assert set(report.model_responses.values()) == {"unavailable"}
-    assert not report.missing_links
+    (response,) = (
+        item.record.data for item in records if item.record.kind == "attempt_response"
+    )
+    assert response["readable_reasoning"] == "unavailable"
+    (run_end,) = (item.record for item in records if item.record.kind == "run_end")
+    assert run_end.data["status"] == "finished"
+    (message,) = (
+        item.record.data
+        for item in records
+        if item.record.kind == "event" and item.record.data.get("input_role")
+    )
+    assert message["input_role"] == "user"
 
 
 @pytest.mark.parametrize(
@@ -183,7 +170,7 @@ def test_chat_usage_retains_only_observed_counters(
 
     monkeypatch.setattr("openhands.sdk.llm.llm.litellm_completion", provider)
     llm = LLM(model="openai/gpt-4o", api_key=SecretStr("local"))
-    with capture_run(ShadowCapture(journal), lambda: None, lambda: "finished"):
+    with capture_run(TrajectoryCapture(journal), lambda: None, lambda: "finished"):
         llm.completion(
             [Message(role="user", content=[TextContent(text="test")])],
             logger_fn=logged.append,
@@ -238,7 +225,7 @@ def test_chat_usage_does_not_promote_unsupported_adapter_values(
 
     monkeypatch.setattr("openhands.sdk.llm.llm.litellm_completion", provider)
     llm = LLM(model="gpt-4o", api_key=SecretStr("local"), stream=stream)
-    with capture_run(ShadowCapture(journal), lambda: None, lambda: "finished"):
+    with capture_run(TrajectoryCapture(journal), lambda: None, lambda: "finished"):
         llm.completion(
             [Message(role="user", content=[TextContent(text="test")])],
             on_token=lambda _: None,
@@ -286,7 +273,7 @@ def test_retry_preserves_attempts_and_repeated_input(tmp_path, monkeypatch):
         retry_min_wait=0,
         retry_max_wait=0,
     )
-    with capture_run(ShadowCapture(journal), lambda: None, lambda: "finished"):
+    with capture_run(TrajectoryCapture(journal), lambda: None, lambda: "finished"):
         llm.completion(
             [question, question], extra_headers={"Authorization": "private-header"}
         )
@@ -303,17 +290,19 @@ def test_retry_preserves_attempts_and_repeated_input(tmp_path, monkeypatch):
     assert first.record.data["payload_refs"][1] == first.record.data["payload_refs"][2]
     assert "private-header" not in str(records)
     assert "private-key" not in str(records)
-    report = coverage(iter(records))
-    assert list(report.attempts.values()) == ["failed", "completed"]
-    assert list(report.model_responses.values()) == ["available"]
+    assert list(_attempts(records).values()) == ["failed", "completed"]
+    assert [
+        item.record.data["readable_reasoning"]
+        for item in records
+        if item.record.kind == "attempt_response"
+    ] == ["available"]
 
 
 @pytest.mark.asyncio
 async def test_detached_async_capture_batches_without_waiting_for_sqlite(
     tmp_path, monkeypatch
 ):
-    journal = Journal(tmp_path / "shadow", "conversation")
-    witness = Journal(tmp_path / "witness", "conversation")
+    journal = Journal(tmp_path / "journal", "conversation")
     loop = asyncio.get_running_loop()
     writing = asyncio.Event()
     release = threading.Event()
@@ -321,7 +310,7 @@ async def test_detached_async_capture_batches_without_waiting_for_sqlite(
     original = journal._insert_batch
     batches = []
 
-    def pause_shadow(db, entries):
+    def pause_writes(db, entries):
         assert db.execute("PRAGMA synchronous").fetchone()[0] == 2
         sequences = original(db, entries)
         kinds = [entry.kind for entry in entries]
@@ -348,12 +337,12 @@ async def test_detached_async_capture_batches_without_waiting_for_sqlite(
     async def provider(**_kwargs):
         return stream()
 
-    monkeypatch.setattr(journal, "_insert_batch", pause_shadow)
+    monkeypatch.setattr(journal, "_insert_batch", pause_writes)
     monkeypatch.setattr("openhands.sdk.llm.llm.litellm_acompletion", provider)
     llm = LLM(model="gpt-4o", api_key=SecretStr("test"))
     question = Message(role="user", content=[TextContent(text="stream")])
     with (
-        closing(ShadowCapture(journal, witness)) as capture,
+        closing(TrajectoryCapture(journal)) as capture,
         capture_operation("test", "Capture a detached stream", capture=capture) as op,
     ):
         assert op is not None
@@ -374,11 +363,7 @@ async def test_detached_async_capture_batches_without_waiting_for_sqlite(
     fragments = [item for item in records if item.record.kind == "stream_fragment"]
     assert [item.record.data["index"] for item in fragments] == list(range(24))
     assert max(batch.count("stream_fragment") for batch in batches) > 1
-    with witness.read() as (_, rows):
-        (attempt,) = [record for record, _ in rows if record.kind == "provider_attempt"]
-    assert {attempt.data["attempt_id"]} == {
-        item.record.data["attempt_id"] for item in fragments
-    }
+    assert len({item.record.data["attempt_id"] for item in fragments}) == 1
 
 
 @pytest.mark.asyncio
@@ -419,7 +404,7 @@ async def test_async_interruption_persists_stream_prefix(
     request = llm.acompletion if adapter == "completion" else llm.aresponses
     question = Message(role="user", content=[TextContent(text="stream")])
 
-    with capture_run(ShadowCapture(journal), lambda: None, lambda: "paused"):
+    with capture_run(TrajectoryCapture(journal), lambda: None, lambda: "paused"):
         task = asyncio.create_task(
             request([question], on_token=lambda _chunk: None, stream=True)
         )
@@ -434,16 +419,13 @@ async def test_async_interruption_persists_stream_prefix(
         assert fragment.payloads[0]["choices"][0]["delta"]["content"] == "prefix"
     else:
         assert fragment.payloads[0]["arguments"] == arguments
-    assert coverage(iter(records)).attempts == {
-        fragment.record.data["attempt_id"]: "aborted"
-    }
+    assert _attempts(records) == {fragment.record.data["attempt_id"]: "aborted"}
 
 
-def test_unenrolled_run_does_not_inherit_active_attempt(tmp_path, monkeypatch):
-    monkeypatch.delenv("OPENHANDS_TRAJECTORY_SHADOW_IDS", raising=False)
-    journal = Journal(tmp_path / "shadow", "parent")
-    witness = Journal(tmp_path / "witness", "parent")
-    capture = ShadowCapture(journal, witness)
+def test_uncaptured_run_does_not_inherit_active_attempt(tmp_path, monkeypatch):
+    monkeypatch.delenv("OPENHANDS_TRAJECTORY_SPOOL", raising=False)
+    journal = Journal(tmp_path / "journal", "parent")
+    capture = TrajectoryCapture(journal)
 
     def provider(**kwargs):
         if not kwargs.get("stream"):
@@ -480,13 +462,8 @@ def test_unenrolled_run_does_not_inherit_active_attempt(tmp_path, monkeypatch):
             invoked = True
             child.run()
 
-    ticket = capture.admit()
-    assert ticket is not None
     try:
-        with (
-            use_admission(ticket),
-            capture_run(capture, lambda: None, lambda: "finished"),
-        ):
+        with capture_run(capture, lambda: None, lambda: "finished"):
             llm.completion(
                 [Message(role="user", content=[TextContent(text="Ask the parent")])],
                 stream=True,
@@ -506,17 +483,13 @@ def test_unenrolled_run_does_not_inherit_active_attempt(tmp_path, monkeypatch):
         if item.record.kind == "attempt_response"
     ]
     assert response_ids == ["parent"]
-    assert (
-        read_witness(witness, "unknown", None).evidence
-        == coverage(iter(records)).evidence
-    )
 
 
 def test_parallel_tool_results_match_native_ids_and_keep_recorded_order(
     tmp_path, monkeypatch
 ):
     journal = Journal(tmp_path / "spool", "conversation")
-    capture = ShadowCapture(journal)
+    capture = TrajectoryCapture(journal)
     provider_call_id = "reused-id"
     actions = [
         ActionEvent(
@@ -585,19 +558,18 @@ def test_parallel_tool_results_match_native_ids_and_keep_recorded_order(
         for item in records
         if item.record.data.get("event_kind") == "ActionEvent"
     ] == ["custom-0", "custom-1", "custom-2"]
-    report = coverage(iter(records))
-    assert not report.observed_gaps
-    assert report.actions == {
-        "custom-0": ["success"],
-        "custom-1": ["success"],
-        "custom-2": ["rejected"],
-    }
+    assert not any(item.record.kind == "capture_gap" for item in records)
+    assert {
+        item.record.data["action_id"]: item.record.data["tool_outcome"]["status"]
+        for item in records
+        if "tool_outcome" in item.record.data
+    } == {"custom-0": "success", "custom-1": "success", "custom-2": "rejected"}
 
 
 @pytest.mark.asyncio
 async def test_tool_lock_timeout_records_error_without_execution(tmp_path):
     journal = Journal(tmp_path / "spool", "conversation")
-    capture = ShadowCapture(journal)
+    capture = TrajectoryCapture(journal)
     (tool,) = ThinkTool.create()
     tool_call = MessageToolCall(
         id="tool-call", name=tool.name, arguments="{}", origin="completion"
@@ -622,9 +594,12 @@ async def test_tool_lock_timeout_records_error_without_execution(tmp_path):
             await executor.aexecute_batch([action], run, {tool.name: tool})
 
     records = _records(journal, tmp_path / "archive")
-    report = coverage(iter(records))
-    assert report.actions == {action.id: ["error"]}
-    assert report.executions == {}
+    assert [
+        (item.record.data["action_id"], item.record.data["status"])
+        for item in records
+        if item.record.kind == "tool_result"
+    ] == [(action.id, "error")]
+    assert not any(item.record.kind == "tool_start" for item in records)
 
 
 def test_sigkill_recovers_acknowledged_prefix(tmp_path):
@@ -641,14 +616,17 @@ from threading import Event
 from openhands.sdk.agent.parallel_executor import ParallelToolExecutor
 from openhands.sdk.event import ActionEvent, ObservationEvent
 from openhands.sdk.llm import MessageToolCall
-from openhands.sdk.observability.trajectory_capture import ShadowCapture, capture_run
+from openhands.sdk.observability.trajectory_capture import (
+    TrajectoryCapture,
+    capture_run,
+)
 from openhands.sdk.observability.trajectory_journal import Journal
 from openhands.sdk.tool.builtins.think import ThinkObservation
 
-class SignalCapture(ShadowCapture):
+class SignalCapture(TrajectoryCapture):
     def append_tool_result(self, action_id, status, result, **kwargs):
         super().append_tool_result(action_id, status, result, **kwargs)
-        assert not self.shadow_failed
+        assert not self.failed
         print("durable tool result", flush=True)
 
 journal = Journal(Path(sys.argv[1]), "conversation")
@@ -700,11 +678,20 @@ with capture_run(capture, lambda: None, lambda: "finished"):
         child.kill()
         assert child.wait(timeout=5) == -signal.SIGKILL
     output = _records(Journal(spool, "conversation"), tmp_path / "archive")
-    report = coverage(iter(output))
-    assert list(report.runs.values()) == ["unfinished"]
-    assert report.attempts == {"attempt": "unfinished"}
-    assert report.actions == {"pending-action": [], "completed-action": ["success"]}
-    assert sorted(report.executions.values()) == ["success", "unfinished"]
+    kinds = [item.record.kind for item in output]
+    assert "run_start" in kinds
+    assert "run_end" not in kinds
+    assert "attempt_end" not in kinds
+    assert {
+        item.record.data["action_id"]: item.record.data["status"]
+        for item in output
+        if item.record.kind == "tool_result"
+    } == {"completed-action": "success"}
+    assert {
+        item.record.data["action_id"]
+        for item in output
+        if item.record.kind == "tool_start"
+    } == {"pending-action", "completed-action"}
 
 
 def test_archive_retries_and_missing_objects(tmp_path):
@@ -730,146 +717,9 @@ def test_archive_retries_and_missing_objects(tmp_path):
         list(read_segments(store, snapshot))
 
 
-def test_gcs_reuses_identical_object_after_lost_ack(tmp_path, monkeypatch):
-    writes = {}
-    generation = 0
-    missing = False
-
-    def gcloud(command, *args, data=None):
-        nonlocal generation
-        if command == "cp":
-            name = args[-1]
-            match = int(args[0].removeprefix("--if-generation-match="))
-            assert match == writes.get(name, (0, b""))[0]
-            generation += 1
-            writes[name] = (generation, data)
-            raise OSError("lost acknowledgement")
-        if command == "objects":
-            if args[1] not in writes:
-                raise _MissingObject("404")
-            return str(writes[args[1]][0]).encode()
-        assert command == "cat"
-        url, _, pinned = args[0].rpartition("#")
-        assert int(pinned) == writes[url][0]
-        if missing:
-            raise OSError("404")
-        return writes[url][1]
-
-    monkeypatch.setattr(GCSStore, "_gcloud", staticmethod(gcloud))
-    store = GCSStore("gs://private/test")
-    journal = Journal(tmp_path, "conversation")
-    journal.append("run_start", {}, run_id="one")
-    ref = seal_journal(journal, store)
-    snapshot = read_seal(store, ref)
-    assert snapshot.segments[0].object.generation == "1"
-    journal.append("run_end", {"status": "finished"}, run_id="one")
-    current = read_seal(store, seal_journal(journal, store))
-    assert current.segments[0] == snapshot.segments[0]
-    assert current.runs == {"one": "finished"}
-    missing = True
-    with pytest.raises(ArchiveGap, match="generation 1"):
-        list(read_segments(store, snapshot))
-
-
-def test_selection_keeps_verified_superset_and_exposes_conflicts(tmp_path):
-    journal = Journal(tmp_path / "spool", "conversation")
-    journal.append("run_start", {}, run_id="one")
-    journal.append("run_end", {"status": "finished"}, run_id="one")
-    records = _records(journal, tmp_path / "archive")
-    shadow = coverage(iter(records))
-    admission = Admission(
-        conversation_id="conversation",
-        origin="interactive",
-        run_ids={"one", "lost"},
-        evidence=shadow.evidence,
-    )
-    legacy = Candidate(
-        conversation_id="conversation",
-        source="legacy",
-        archive=ObjectRef(key="legacy", generation="2", sha256="c" * 64, size=7),
-        evidence={**shadow.evidence, "event:legacy": "a" * 64},
-        runs={"one": "finished"},
-    )
-    current = legacy.model_copy(
-        update={"source": "shadow", "evidence": shadow.evidence}
-    )
-    assert compare(admission, shadow, legacy)["missing_runs"] == ["lost"]
-    assert select(admission, [current, legacy]) == (None, "missing_admitted_runs")
-    admission = admission.model_copy(update={"run_ids": {"one"}})
-    assert select(admission, [current, legacy]) == (legacy, "recoverable_prefix")
-    conflict = current.model_copy(
-        update={"evidence": {**shadow.evidence, "event:legacy": "b" * 64}}
-    )
-    assert select(admission, [legacy, conflict]) == (
-        None,
-        "conflicting_or_incomparable_evidence",
-    )
-
-
-def test_witness_reports_admission_and_survives_shadow_failure(tmp_path, monkeypatch):
-    journal = Journal(tmp_path / "shadow", "conversation")
-    witness = Journal(tmp_path / "witness", "conversation")
-    capture = ShadowCapture(journal, witness, origin="interactive")
-
-    abandoned = capture.admit()
-    ticket = capture.admit()
-    assert abandoned is not None and ticket is not None
-
-    def failed_write(db, entries):
-        raise OSError("shadow disk unavailable")
-
-    monkeypatch.setattr(journal, "_insert_batch", failed_write)
-    with use_admission(ticket), capture_run(capture, lambda: None, lambda: "finished"):
-        pass
-
-    expected = read_witness(witness, "interactive", None)
-    records = _records(journal, tmp_path / "archive")
-    result = compare(expected, coverage(iter(records)), None)
-    assert result["missing_runs"] == sorted([abandoned.run_id, ticket.run_id])
-    assert f"run_start:{ticket.run_id}" in result["stores"]["shadow"]["missing"]
-    assert f"run_end:{ticket.run_id}" in result["stores"]["shadow"]["missing"]
-    assert f"run_start:{abandoned.run_id}" not in expected.evidence
-
-
-def test_failed_witness_batch_records_gap_and_keeps_captured_payload(
-    tmp_path, monkeypatch
-):
-    journal = Journal(tmp_path / "shadow", "conversation")
-    witness = Journal(tmp_path / "witness", "conversation")
-
-    def failed_write(db, entries):
-        raise OSError("witness disk unavailable")
-
-    with (
-        closing(ShadowCapture(journal, witness)) as capture,
-        capture_run(capture, lambda: None, lambda: "finished"),
-    ):
-        monkeypatch.setattr(witness, "_insert_batch", failed_write)
-        payload = {"delta": ["original"]}
-        capture.append(
-            "stream_fragment", {"attempt_id": "id", "index": 0}, payloads=(payload,)
-        )
-        payload["delta"].append("mutated")
-        capture.flush()
-        assert capture.witness is None
-
-    with journal.read() as (_, rows):
-        records = list(rows)
-    assert [record.kind for record, _ in records] == [
-        "run_start",
-        "stream_fragment",
-        "capture_gap",
-        "run_end",
-    ]
-    assert list(records[1][1].values()) == [{"delta": ["original"]}]
-    assert records[2][0].data["kind"] == "witness"
-    assert records[2][0].data["error_type"] == "OSError"
-
-
 def test_stalled_writer_checkpoints_committed_prefix(tmp_path, monkeypatch):
     monkeypatch.setattr(trajectory_writer, "_STALL_SECONDS", 0.1)
-    journal = Journal(tmp_path / "shadow", "conversation")
-    witness = Journal(tmp_path / "witness", "conversation")
+    journal = Journal(tmp_path / "journal", "conversation")
     writing = threading.Event()
     release = threading.Event()
     insert = journal._insert_batch
@@ -881,14 +731,9 @@ def test_stalled_writer_checkpoints_committed_prefix(tmp_path, monkeypatch):
             assert release.wait(5)
         return sequences
 
-    with closing(ShadowCapture(journal, witness, origin="evaluation")) as capture:
-        ticket = capture.admit()
-        assert ticket is not None
+    with closing(TrajectoryCapture(journal)) as capture:
         try:
-            with (
-                use_admission(ticket),
-                capture_run(capture, lambda: None, lambda: "finished"),
-            ):
+            with capture_run(capture, lambda: None, lambda: "finished"):
                 monkeypatch.setattr(journal, "_insert_batch", stall)
                 capture.append("fork", {"marker": "in-flight"}, record_id="in-flight")
                 assert writing.wait(2)
@@ -911,11 +756,8 @@ def test_stalled_writer_checkpoints_committed_prefix(tmp_path, monkeypatch):
     ]
     assert records[1].record.data == {"marker": "in-flight"}
     checkpoint = records[2].record.data
-    admission = read_witness(witness, "evaluation", {ticket.run_id})
-    report = compare(admission, coverage(iter(records)), None)
-    assert f"capture_gap:{checkpoint['gap_id']}" in admission.evidence
-    assert "checkpoint:TimeoutError" in report["shadow_gaps"]
-    assert not report["shadow_eligible"]
+    assert checkpoint["kind"] == "checkpoint"
+    assert checkpoint["error_type"] == "TimeoutError"
 
 
 def test_seal_rejects_divergent_prefix_and_appends_only_tail(tmp_path):
@@ -936,38 +778,6 @@ def test_seal_rejects_divergent_prefix_and_appends_only_tail(tmp_path):
     assert read_seal(store, old_ref) == old
 
 
-def test_candidate_requires_verified_native_bytes(tmp_path):
-    store = DirectoryStore(tmp_path)
-    location = str(tmp_path)
-    body = {"id": "custom-id", "kind": "SystemPromptEvent", "system_prompt": "example"}
-    wrapper = {
-        "id": "custom-id",
-        "kind": "UnparsedEvent",
-        "original_kind": "SystemPromptEvent",
-        "raw_payload": body,
-    }
-    event = store.put(
-        "users/person/conversations/conversation/customid.json", encode(wrapper)
-    )
-    inventory = LegacyInventory(conversation_id="conversation", events=[event])
-    ref = store.put("inventory.json", encode(inventory.model_dump()))
-    source = CandidateSource(source="legacy", store=location, archive=ref)
-    candidate = verify_candidate(store, source, "conversation")
-    assert set(candidate.evidence) == {"event:custom-id"}
-    assert not candidate.gaps
-    admission = Admission(
-        conversation_id="conversation",
-        origin="unknown",
-        run_ids=set(),
-        evidence=candidate.evidence,
-    )
-    assert select(admission, [candidate]) == (candidate, "recoverable_prefix")
-    (tmp_path / event.key).unlink()
-    missing = verify_candidate(store, source, "conversation")
-    assert missing.gaps and not missing.evidence
-    assert select(admission, [missing]) == (None, "missing_verified_evidence")
-
-
 def test_publish_recovers_interrupted_initialization_and_rejects_deleted_head(tmp_path):
     journal = Journal(tmp_path / "spool", "conversation")
     journal.append("run_start", {}, run_id="run")
@@ -983,7 +793,7 @@ def test_publish_recovers_interrupted_initialization_and_rejects_deleted_head(tm
         seal_journal(journal, InterruptedPublish(root))
     store = DirectoryStore(root)
     ref = seal_journal(journal, store)
-    (root / "shadow/v1/conversation/head.json").unlink()
+    (root / "journal/v1/conversation/head.json").unlink()
     with pytest.raises(ArchiveGap, match="acknowledged archive head is missing"):
         seal_journal(journal, store)
     assert read_seal(store, ref).through == 1

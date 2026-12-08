@@ -34,7 +34,10 @@ from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.hooks.config import HookConfig
 from openhands.sdk.logger import get_logger
 from openhands.sdk.observability.laminar import detached_delegate_context
-from openhands.sdk.observability.trajectory_capture import ShadowCapture, capture_child
+from openhands.sdk.observability.trajectory_capture import (
+    TrajectoryCapture,
+    capture_child,
+)
 from openhands.sdk.security import ConfirmationPolicyBase
 from openhands.sdk.subagent.registry import AgentFactory, get_agent_factory
 from openhands.sdk.subagent.scope import (
@@ -49,7 +52,7 @@ if TYPE_CHECKING:
     from openhands.tools.task.definition import TaskAction
 
 ConfirmationHandler = Callable[[str, list["ActionEvent"]], bool]
-ChildCaptureFactory = Callable[[str, uuid.UUID, bool], ShadowCapture | None]
+ChildCaptureFactory = Callable[[str, uuid.UUID, bool], TrajectoryCapture | None]
 
 
 logger = get_logger(__name__)
@@ -139,19 +142,16 @@ class TaskManager:
         self._ensure_parent(conversation)
 
     def _ensure_parent(self, conversation: LocalConversation) -> None:
-        with self._tasks_lock:
-            if self._parent_conversation is None:
-                parent_persistence_dir = conversation.state.persistence_dir
-                if parent_persistence_dir is not None:
-                    self._persistence_dir = (
-                        Path(parent_persistence_dir) / _SUBAGENTS_DIR
-                    )
-                    self._persistence_dir.mkdir(parents=True, exist_ok=True)
-                else:
-                    self._persistence_dir = Path(
-                        tempfile.mkdtemp(prefix="openhands_tasks_")
-                    )
-                self._parent_conversation = conversation
+        if self._parent_conversation is None:
+            self._parent_conversation = conversation
+            parent_persistence_dir = conversation.state.persistence_dir
+            if parent_persistence_dir is not None:
+                self._persistence_dir = Path(parent_persistence_dir) / _SUBAGENTS_DIR
+                self._persistence_dir.mkdir(parents=True, exist_ok=True)
+            else:
+                self._persistence_dir = Path(
+                    tempfile.mkdtemp(prefix="openhands_tasks_")
+                )
 
     @property
     def parent_conversation(self) -> LocalConversation:
@@ -206,7 +206,7 @@ class TaskManager:
 
             def capture_for_child(
                 task_id: str, conversation_id: uuid.UUID, capture_history: bool
-            ) -> ShadowCapture | None:
+            ) -> TrajectoryCapture | None:
                 return capture_scope.enter_context(
                     capture_child(
                         parent_capture,
@@ -225,7 +225,7 @@ class TaskManager:
 
     def _capture_for_parent(
         self, conversation: LocalConversation | None
-    ) -> ShadowCapture | None:
+    ) -> TrajectoryCapture | None:
         if conversation is not None and conversation is self._parent_conversation:
             return conversation._trajectory
         return None
@@ -247,8 +247,6 @@ class TaskManager:
             factory = get_agent_factory(subagent_type)
             existing = self._tasks[resume]
             conversation_id = existing.conversation_id
-            if capture_for_child and existing.conversation is not None:
-                raise ValueError(f"Task '{resume}' has an active conversation.")
             trajectory = (
                 capture_for_child(resume, conversation_id, existing._trajectory_owned)
                 if capture_for_child
@@ -305,6 +303,7 @@ class TaskManager:
         2. The parent conversation's ``max_iteration_per_run``
         """
         factory = get_agent_factory(subagent_type)
+        worker_agent = self._get_sub_agent_from_factory(factory)
 
         effective_max_iter = (
             factory.definition.max_iteration_per_run
@@ -324,7 +323,6 @@ class TaskManager:
                 if capture_for_child
                 else None
             )
-            worker_agent = self._get_sub_agent_from_factory(factory)
 
             sub_conversation = self._get_conversation(
                 description=description,
@@ -363,7 +361,7 @@ class TaskManager:
         worker_agent: Agent,
         hook_config: HookConfig | None = None,
         max_budget_per_run: float | None = None,
-        delegated_trajectory: ShadowCapture | None = None,
+        delegated_trajectory: TrajectoryCapture | None = None,
     ) -> LocalConversation:
         parent = self.parent_conversation
         parent_visualizer = parent._visualizer

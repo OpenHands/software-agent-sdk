@@ -35,14 +35,6 @@ from openhands.sdk.observability.trajectory_capture import (
 )
 
 
-def responses_stream_cost_header(stream: object) -> ObservedCostHeader | None:
-    if isinstance(
-        stream, (ResponsesAPIStreamingIterator, SyncResponsesAPIStreamingIterator)
-    ) and "response" in vars(stream):
-        return observed_cost_header(stream.response.headers)
-    return None
-
-
 def _provider_response(stream: object) -> httpx.Response | None:
     if isinstance(
         stream, (ResponsesAPIStreamingIterator, SyncResponsesAPIStreamingIterator)
@@ -146,6 +138,14 @@ ResponseStreamEvent = (
     | ReasoningSummaryTextDeltaEvent
     | OutputItemEvent
 )
+
+
+def responses_stream_cost_header(stream: object) -> ObservedCostHeader | None:
+    if isinstance(
+        stream, (ResponsesAPIStreamingIterator, SyncResponsesAPIStreamingIterator)
+    ):
+        return observed_cost_header(stream.response.headers)
+    return None
 
 
 def completed_response(

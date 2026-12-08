@@ -2,7 +2,6 @@
 
 import json
 from pathlib import Path
-from uuid import uuid4
 
 import pytest
 from pydantic import ValidationError
@@ -150,33 +149,6 @@ def test_agent_error_event_serialization() -> None:
     assert {"action_id", "cancelled"}.isdisjoint(json.loads(json_data))
     deserialized = AgentErrorEvent.model_validate_json(json_data)
     assert deserialized == event
-    assert "cancelled" not in event.model_dump()
-    with pytest.raises(ValidationError, match="valid boolean"):
-        AgentErrorEvent.model_validate({**event.model_dump(), "cancelled": 1})
-
-
-def test_agent_error_cancellation_survives_reload_without_changing_llm_text(
-    tmp_path: Path,
-) -> None:
-    event = AgentErrorEvent(
-        error="Tool call cancelled by interrupt.",
-        tool_call_id="call_001",
-        tool_name="test_tool",
-        action_id="native_action",
-    )
-    cancelled = event.model_copy(update={"id": str(uuid4()), "cancelled": True})
-    store = LocalFileStore(str(tmp_path))
-    log = EventLog(store)
-    log.append(event)
-    log.append(cancelled)
-
-    ordinary, interrupted = EventLog(store)
-    assert isinstance(ordinary, AgentErrorEvent)
-    assert isinstance(interrupted, AgentErrorEvent)
-    assert not ordinary.cancelled
-    assert interrupted.cancelled
-    assert interrupted.model_dump()["cancelled"] is True
-    assert ordinary.to_llm_message() == interrupted.to_llm_message()
 
 
 @pytest.mark.parametrize("recovery_reason", [None, "server_restart"])
