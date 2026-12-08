@@ -1637,6 +1637,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 cc_tools or [],
                 kwargs,
                 include_security_params=add_security_risk_prediction,
+                include_summary_param=add_summary,
             )
 
         # 3) normalize provider params
@@ -1839,6 +1840,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         session: LLMSession | None = None,
         attempt_id: str | None = None,
         provider_usage: ProviderUsage | None = None,
+        add_summary: bool = True,
     ) -> ModelResponse:
         """Post-process a chat completion response inside the retry boundary.
 
@@ -1859,6 +1861,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 nonfncall_msgs=formatted_messages,
                 tools=cc_tools,
                 include_security_params=add_security_risk_prediction,
+                include_summary_param=add_summary,
             )
 
         # 6) telemetry
@@ -2071,6 +2074,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 formatted_messages=formatted_messages,
                 cc_tools=cc_tools,
                 add_security_risk_prediction=add_security_risk_prediction,
+                add_summary=add_summary,
                 session=session,
                 attempt_id=attempt_id,
                 provider_usage=provider_usage,
@@ -2213,6 +2217,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 formatted_messages=formatted_messages,
                 cc_tools=cc_tools,
                 add_security_risk_prediction=add_security_risk_prediction,
+                add_summary=add_summary,
                 session=session,
                 attempt_id=attempt_id,
                 provider_usage=provider_usage,
@@ -3627,6 +3632,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 cc_tools,
                 tool_call_state,
                 include_security_params=add_security_risk_prediction,
+                include_summary_param=add_summary,
             )
             cc_tools = []
 

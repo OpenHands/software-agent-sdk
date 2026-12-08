@@ -149,3 +149,42 @@ def test_llm_finalize_params_respects_add_summary_false() -> None:
     )
     assert resp_tools is not None
     assert list(_responses_props(resp_tools[0]).keys()) == ["target"]
+
+
+def test_non_native_fc_omits_summary_example_when_add_summary_false() -> None:
+    llm = LLM(
+        model="gpt-4o",
+        api_key="test-key",
+        usage_id="test-non-native",
+        native_tool_calling=False,
+    )
+    tool = _SampleTool.create()[0]
+
+    msgs_without_summary, _, use_mock, _, _ = llm._finalize_completion_params(
+        formatted_messages=[
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "hi"},
+        ],
+        tools=[tool],
+        add_security_risk_prediction=True,
+        kwargs={},
+        add_summary=False,
+    )
+    assert use_mock is True
+    sys_content = str(msgs_without_summary[0]["content"])
+    assert "<parameter=security_risk>" in sys_content
+    assert "<parameter=summary>" not in sys_content
+
+    msgs_with_summary, _, _, _, _ = llm._finalize_completion_params(
+        formatted_messages=[
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "hi"},
+        ],
+        tools=[tool],
+        add_security_risk_prediction=True,
+        kwargs={},
+        add_summary=True,
+    )
+    sys_with_summary = str(msgs_with_summary[0]["content"])
+    assert "<parameter=security_risk>" in sys_with_summary
+    assert "<parameter=summary>" in sys_with_summary
