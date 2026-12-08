@@ -1,6 +1,7 @@
 from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator
 from typing import Literal, Protocol, runtime_checkable
 
+import httpx
 from litellm.exceptions import APIConnectionError
 from litellm.responses.streaming_iterator import (
     MockResponsesAPIStreamingIterator,
@@ -40,6 +41,37 @@ def responses_stream_cost_header(stream: object) -> ObservedCostHeader | None:
     ) and "response" in vars(stream):
         return observed_cost_header(stream.response.headers)
     return None
+
+
+def _provider_response(stream: object) -> httpx.Response | None:
+    if isinstance(
+        stream, (ResponsesAPIStreamingIterator, SyncResponsesAPIStreamingIterator)
+    ) and isinstance(vars(stream).get("response"), httpx.Response):
+        return stream.response
+    return None
+
+
+def close_responses_stream(stream: object) -> None:
+    """Release the provider connection; never leave it to the garbage collector.
+
+    LiteLLM stops reading at ``[DONE]``, and httpcore's pool lock is not
+    reentrant: a stream finalized by the GC during a later request on the same
+    pool deadlocks that request.
+    """
+    response = _provider_response(stream)
+    if response is not None and not response.is_closed:
+        if isinstance(response.stream, httpx.SyncByteStream):
+            response.close()
+
+
+async def aclose_responses_stream(stream: object) -> None:
+    response = _provider_response(stream)
+    if response is None or response.is_closed:
+        return
+    if isinstance(response.stream, httpx.AsyncByteStream):
+        await response.aclose()
+    else:
+        response.close()
 
 
 def record_responses_delivery(response: object, transport: ResponsesTransport) -> None:

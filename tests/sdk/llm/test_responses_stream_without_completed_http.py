@@ -12,6 +12,10 @@ from threading import Thread
 from typing import Any
 
 import pytest
+from litellm.responses.streaming_iterator import (
+    ResponsesAPIStreamingIterator,
+    SyncResponsesAPIStreamingIterator,
+)
 from pydantic import SecretStr
 
 from openhands.sdk.llm import LLM, Message, TextContent
@@ -147,3 +151,26 @@ def test_exhausted_retries_raise_no_response(provider, use_async):
         else:
             llm.responses(MESSAGES, on_token=lambda _chunk: None)
     assert len(requests) == 2
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+def test_each_attempt_closes_its_provider_stream(provider, use_async, monkeypatch):
+    base_url, replies, _ = provider
+    replies.extend([_events("lost", completed=False), _events("hi", completed=True)])
+    streams: list[Any] = []
+    for cls in (SyncResponsesAPIStreamingIterator, ResponsesAPIStreamingIterator):
+
+        def init(self, *args, _init=cls.__init__, **kwargs):
+            _init(self, *args, **kwargs)
+            streams.append(self)
+
+        monkeypatch.setattr(cls, "__init__", init)
+    llm = _llm(base_url, num_retries=2)
+
+    if use_async:
+        asyncio.run(llm.aresponses(MESSAGES, on_token=_noop))
+    else:
+        llm.responses(MESSAGES, on_token=lambda _chunk: None)
+
+    assert len(streams) == 2
+    assert all(stream.response.is_closed for stream in streams)
