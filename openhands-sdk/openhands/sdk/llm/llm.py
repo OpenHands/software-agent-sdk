@@ -43,7 +43,9 @@ from pydantic.json_schema import SkipJsonSchema
 from openhands.sdk.llm._response_stream import (
     OutputItemEvent,
     ResponseStreamEvent,
+    aclose_responses_stream,
     async_response_events,
+    close_responses_stream,
     completed_response as get_completed_response,
     response_events,
     responses_stream_cost_header,
@@ -2349,16 +2351,19 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 if not isinstance(ret, Iterable):
                     raise TypeError(f"Expected a response stream, got {type(ret)}")
                 transport.observe_stream(ret)
-                for event in response_events(ret):
-                    if isinstance(event, ResponseCompletedEvent):
-                        completed_response = event
-                    output_item, delta_chunk = self._process_stream_event(
-                        event, emit_deltas=stream_callback is not None
-                    )
-                    if output_item is not None:
-                        collected_output_items.append(output_item)
-                    if stream_callback is not None and delta_chunk is not None:
-                        stream_callback(delta_chunk)
+                try:
+                    for event in response_events(ret):
+                        if isinstance(event, ResponseCompletedEvent):
+                            completed_response = event
+                        output_item, delta_chunk = self._process_stream_event(
+                            event, emit_deltas=stream_callback is not None
+                        )
+                        if output_item is not None:
+                            collected_output_items.append(output_item)
+                        if stream_callback is not None and delta_chunk is not None:
+                            stream_callback(delta_chunk)
+                finally:
+                    close_responses_stream(ret)
 
                 completed_response = get_completed_response(ret, completed_response)
                 return self._finalize_stream_response(
@@ -2535,25 +2540,31 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 completed_response = get_completed_response(ret)
                 transport.observe_stream(ret)
                 if isinstance(ret, AsyncIterable):
-                    async for event in async_response_events(
-                        self._aiter_with_idle_timeout(ret)
-                    ):
-                        if isinstance(event, ResponseCompletedEvent):
-                            completed_response = event
-                        output_item, delta_chunk = self._process_stream_event(
-                            event, emit_deltas=stream_cb is not None
-                        )
-                        if output_item is not None:
-                            collected_output_items.append(output_item)
-                        if stream_cb is not None and delta_chunk is not None:
-                            await _invoke_token_callback(stream_cb, delta_chunk)
+                    try:
+                        async for event in async_response_events(
+                            self._aiter_with_idle_timeout(ret)
+                        ):
+                            if isinstance(event, ResponseCompletedEvent):
+                                completed_response = event
+                            output_item, delta_chunk = self._process_stream_event(
+                                event, emit_deltas=stream_cb is not None
+                            )
+                            if output_item is not None:
+                                collected_output_items.append(output_item)
+                            if stream_cb is not None and delta_chunk is not None:
+                                await _invoke_token_callback(stream_cb, delta_chunk)
+                    finally:
+                        await aclose_responses_stream(ret)
                 else:
                     if not isinstance(ret, Iterable):
                         raise TypeError(f"Expected a response stream, got {type(ret)}")
                     loop = asyncio.get_running_loop()
-                    events = await loop.run_in_executor(
-                        None, list, response_events(ret)
-                    )
+                    try:
+                        events = await loop.run_in_executor(
+                            None, list, response_events(ret)
+                        )
+                    finally:
+                        close_responses_stream(ret)
                     for event in events:
                         if isinstance(event, ResponseCompletedEvent):
                             completed_response = event
