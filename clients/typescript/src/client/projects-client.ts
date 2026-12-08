@@ -92,6 +92,12 @@ export interface NewProjectCoordinator {
   confirmation_policy?: StartConversationRequest['confirmation_policy'];
   security_analyzer?: StartConversationRequest['security_analyzer'];
   max_iterations?: number;
+  /**
+   * A conversation outside any project that the user starts this project from.
+   * The coordinator runs at once on a note from the server (a user message with
+   * sender `system`) naming it. Unset, the coordinator waits for the user.
+   */
+  source_conversation_id?: string;
 }
 
 export interface CreateProjectRequest {

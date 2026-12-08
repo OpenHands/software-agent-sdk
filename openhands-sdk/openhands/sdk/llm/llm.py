@@ -46,7 +46,9 @@ from openhands.sdk.llm._response_stream import (
     async_response_events,
     completed_response as get_completed_response,
     response_events,
+    responses_stream_cost_header,
 )
+from openhands.sdk.llm._responses_transport import ResponsesTransport
 from openhands.sdk.llm._tokenizer import (
     ChatTemplateTokenizer,
     chat_template_tokenizer,
@@ -203,6 +205,7 @@ ENV_ALLOW_SHORT_CONTEXT_WINDOWS: Final[str] = "ALLOW_SHORT_CONTEXT_WINDOWS"
 # This cap prevents requesting output that exceeds the context window.
 # 16384 is a safe default that works for most models (GPT-4o: 16k, Claude: 8k).
 DEFAULT_MAX_OUTPUT_TOKENS_CAP: Final[int] = 16384
+DEFAULT_LLM_TIMEOUT_SECONDS: Final[int] = 300
 
 # Some providers (notably AWS Bedrock for Anthropic models) enforce
 # ``input_tokens + max_tokens <= context_window`` on a single shared window.
@@ -397,7 +400,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
     )
 
     timeout: int | None = Field(
-        default=300,
+        default=DEFAULT_LLM_TIMEOUT_SECONDS,
         ge=0,
         description=(
             "HTTP and hard per-attempt timeout in seconds. Default is 300s "
@@ -1496,6 +1499,9 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         completed_response: ResponseCompletedEvent | None,
         collected_output_items: list[Any],
         session: LLMSession | None = None,
+        *,
+        stream: object = None,
+        transport: ResponsesTransport | None = None,
     ) -> ResponsesAPIResponse:
         """Validate and patch the completed response from a Responses stream.
 
@@ -1519,9 +1525,15 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
 
         if session is None:
             session = self.session
+        wire_usage = transport.bind(completed_resp) if transport is not None else None
+        header = responses_stream_cost_header(stream)
+        if header is None and wire_usage is not None and transport is not None:
+            header = transport.buffered_header
         session.telemetry.on_response(
             completed_resp,
             provider_info=self._provider_info,
+            wire_cost_header=header,
+            wire_usage=wire_usage,
         )
         return completed_resp
 
@@ -1642,7 +1654,11 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         has_tools_flag = bool(cc_tools) and use_native_fc
         # Behavior-preserving: delegate to select_chat_options
         call_kwargs = select_chat_options(
-            self, kwargs, has_tools=has_tools_flag, call_context=call_context
+            self,
+            kwargs,
+            has_tools=has_tools_flag,
+            call_context=call_context,
+            gateway_provider=None if self.is_subscription else self._provider_info,
         )
 
         # 3a) joint input/output budget clamp (e.g. Bedrock-Anthropic)
@@ -1787,7 +1803,12 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
 
         # Normalize/override Responses kwargs consistently
         call_kwargs = select_responses_options(
-            self, kwargs, include=include, store=store, call_context=call_context
+            self,
+            kwargs,
+            include=include,
+            store=store,
+            call_context=call_context,
+            gateway_provider=None if self.is_subscription else self._provider_info,
         )
 
         # Request context for telemetry (always include context_window for metrics)
@@ -2290,9 +2311,13 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             litellm_kwargs = self._build_responses_call_kwargs(
                 input_items, instructions, resp_tools, final_kwargs
             )
-            ret = litellm_responses(**litellm_kwargs)
+            transport = ResponsesTransport(collect_tokens=False)
+            ret = litellm_responses(
+                **transport.with_observed_client(litellm_kwargs, use_async=False)
+            )
 
             if isinstance(ret, ResponsesAPIResponse):
+                wire_usage = transport.bind(ret)
                 if user_enable_streaming:
                     logger.warning(
                         "Responses streaming was requested, but the "
@@ -2302,6 +2327,8 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 session.telemetry.on_response(
                     ret,
                     provider_info=self._provider_info,
+                    wire_cost_header=transport.buffered_header if wire_usage else None,
+                    wire_usage=wire_usage,
                 )
                 return ret
 
@@ -2321,6 +2348,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 completed_response = get_completed_response(ret)
                 if not isinstance(ret, Iterable):
                     raise TypeError(f"Expected a response stream, got {type(ret)}")
+                transport.observe_stream(ret)
                 for event in response_events(ret):
                     if isinstance(event, ResponseCompletedEvent):
                         completed_response = event
@@ -2334,7 +2362,11 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
 
                 completed_response = get_completed_response(ret, completed_response)
                 return self._finalize_stream_response(
-                    completed_response, collected_output_items, session
+                    completed_response,
+                    collected_output_items,
+                    session,
+                    stream=ret,
+                    transport=transport,
                 )
 
             raise AssertionError(f"Expected ResponsesAPIResponse, got {type(ret)}")
@@ -2465,9 +2497,13 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 final_kwargs,
                 auth_values=auth_values,
             )
-            ret = await litellm_aresponses(**litellm_kwargs)
+            transport = ResponsesTransport(collect_tokens=False)
+            ret = await litellm_aresponses(
+                **transport.with_observed_client(litellm_kwargs, use_async=True)
+            )
 
             if isinstance(ret, ResponsesAPIResponse):
+                wire_usage = transport.bind(ret)
                 if user_enable_streaming:
                     logger.warning(
                         "Responses streaming was requested, but the "
@@ -2477,6 +2513,8 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 session.telemetry.on_response(
                     ret,
                     provider_info=self._provider_info,
+                    wire_cost_header=transport.buffered_header if wire_usage else None,
+                    wire_usage=wire_usage,
                 )
                 return ret
 
@@ -2495,6 +2533,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 # response if needed.
                 collected_output_items: list[object] = []
                 completed_response = get_completed_response(ret)
+                transport.observe_stream(ret)
                 if isinstance(ret, AsyncIterable):
                     async for event in async_response_events(
                         self._aiter_with_idle_timeout(ret)
@@ -2528,7 +2567,11 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
 
                 completed_response = get_completed_response(ret, completed_response)
                 return self._finalize_stream_response(
-                    completed_response, collected_output_items, session
+                    completed_response,
+                    collected_output_items,
+                    session,
+                    stream=ret,
+                    transport=transport,
                 )
 
             raise AssertionError(f"Expected ResponsesAPIResponse, got {type(ret)}")

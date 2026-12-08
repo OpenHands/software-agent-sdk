@@ -614,7 +614,9 @@ async def materialize_agent_profile(
     return await asyncio.to_thread(
         lambda: preview_launch(
             profile,
-            server_launch_stores(settings, stores, cipher),
+            server_launch_stores(
+                settings, stores, cipher, config.registered_marketplaces
+            ),
             target_launch_runtime(config),
             load_memory=context is not None and context.load_memory,
             check_usable=can_probe_tools(config),

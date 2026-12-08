@@ -42,6 +42,7 @@ from openhands.agent_server.models import (
     StoredConversation,
 )
 from openhands.agent_server.pub_sub import Subscriber
+from openhands.agent_server.title_executor import TitleExecutor
 from openhands.sdk import LLM, Agent, AgentBase, Conversation, Message
 from openhands.sdk.agent import ACPAgent
 from openhands.sdk.context import AgentContext
@@ -2590,7 +2591,7 @@ class TestEventServiceStartWithRunningStatus:
         When a conversation is loaded from disk with RUNNING status, it indicates
         the process crashed or was terminated unexpectedly. The EventService should:
         1. Set execution_status to ERROR
-        2. Add an AgentErrorEvent for the first unmatched action to inform the agent
+        2. Add an AgentErrorEvent for each interrupted action
         """
         from openhands.sdk.event import AgentErrorEvent
         from openhands.sdk.event.llm_convertible import ActionEvent
@@ -2630,7 +2631,8 @@ class TestEventServiceStartWithRunningStatus:
 
             # Set up mock state with RUNNING status and the unmatched action
             mock_state.execution_status = ConversationExecutionStatus.RUNNING
-            mock_state.events = [unmatched_action]
+            mock_state.events = EventLog(InMemoryFileStore())
+            mock_state.events.append(unmatched_action)
             mock_state.stats = MagicMock()
 
             # Setup mock agent
@@ -2817,7 +2819,9 @@ class TestEventServiceStartWithRunningStatus:
             )
 
             mock_state.execution_status = ConversationExecutionStatus.RUNNING
-            mock_state.events = [unmatched_action, stale_observation]
+            mock_state.events = EventLog(InMemoryFileStore())
+            mock_state.events.append(unmatched_action)
+            mock_state.events.append(stale_observation)
             mock_state.stats = MagicMock()
 
             mock_agent.get_all_llms.return_value = []
@@ -3384,6 +3388,42 @@ class _SyncOnlyAgent(AgentBase):
 
     def step(self, conversation, on_event, on_token=None):
         pass
+
+
+@pytest.mark.asyncio
+async def test_close_drains_running_title_without_saving(event_service):
+    conversation = MagicMock()
+    event_service._conversation = conversation
+    event_service.save_meta = AsyncMock()
+    loop = asyncio.get_running_loop()
+    title_started = asyncio.Event()
+    release_title = threading.Event()
+
+    def generate_title():
+        loop.call_soon_threadsafe(title_started.set)
+        assert release_title.wait(5)
+        return "Generated Title"
+
+    with TitleExecutor(max_workers=1) as executor:
+        event_service._title_executor = executor
+        event_service.schedule_auto_title(
+            lambda: event_service._run_title(generate_title)
+        )
+        try:
+            await asyncio.wait_for(title_started.wait(), timeout=2)
+            close = asyncio.create_task(event_service.close())
+            try:
+                with pytest.raises(TimeoutError):
+                    await asyncio.wait_for(asyncio.shield(close), timeout=0.05)
+                conversation.close.assert_not_called()
+            finally:
+                release_title.set()
+                await close
+        finally:
+            release_title.set()
+
+    conversation.close.assert_called_once()
+    event_service.save_meta.assert_not_called()
 
 
 class TestEventServiceClose:

@@ -42,6 +42,7 @@ Routes: `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/responses`, `PO
 - `F30.chat-reuse-paused`: a chat completion that continues a conversation resting in `paused` (after an interrupt) answers 200 with its own turn's answer and the conversation header, and the turn's user message is stored once.
 - `F30.chat-agent-tools`: the agent runs its own tools in the server workspace (a file appears there), the answer carries no `tool_calls`, and the client's `tools`/`tool_choice` are ignored.
 - `F30.chat-input-errors`: bad chat input fails before any conversation exists: 400 without a user message or with a bad content part, 404 for a model without the `openhands_` prefix or an unknown profile, 400 for an invalid profile name, 422 for schema errors.
+- `F30.corrupt-settings-409`: with an unparsable `settings.json`, a new chat completion and a responses call answer 409 `Settings file is corrupted or encrypted with a different key` instead of building a conversation from default settings, and no conversation is created; `GET /v1/models` still lists the profiles, and the same call succeeds once the file is restored.
 - `F30.observability-headers`: `X-OpenHands-Observability-*` headers are stored on the new conversation (chat and responses); invalid values are 422 before anything runs.
 - `F30.chat-run-error-500`: a run that ends in `error` answers 500 with the rewritten body (`exception` `500: Agent run ended with status: error`), without the conversation header, and leaves the conversation in `error`.
 - `F30.chat-confirmation-409`: with confirmation mode saved in the settings, a new conversation that stops `waiting_for_confirmation` answers 409 at once.
@@ -728,6 +729,36 @@ control-agent-server api GET /api/settings --check conversation_settings.confirm
   400, not 404), content parts are checked in system messages too, a model
   without the prefix or with an unknown profile is 404, a name the profile
   store refuses is 400, and schema errors are 422. The count is unchanged.
+- **Unreadable settings (`F30.corrupt-settings-409`).** Replace
+  `settings.json` with text that is not JSON, call both routes with a real
+  model, then put the file back and repeat the chat call. An `EXIT` trap
+  restores the file if a step breaks.
+  ```sh
+  S="$AGENT_SERVER_VERIFY_RUN/home/.openhands/settings.json"
+  cp -p "$S" "$F30/settings.json.bak"
+  trap 'cp -p "$F30/settings.json.bak" "$S"' EXIT
+  N0=$(control-agent-server api GET /api/conversations/count --field .)
+  printf '{not json' > "$S"
+  control-agent-server api GET /v1/models --auth bearer --expect 200 --check data.0.id eq openhands_deepseek-flash --quiet
+  control-agent-server api POST /v1/chat/completions --auth bearer \
+    --json '{"model": "openhands_deepseek-flash", "messages": [{"role": "user", "content": "Reply with the single word ok and use no tools."}]}' \
+    --expect 409 --check detail eq 'Settings file is corrupted or encrypted with a different key' --save F30.corrupt-settings-409/chat
+  control-agent-server api POST /v1/responses --auth bearer \
+    --json '{"model": "openhands_deepseek-flash", "input": "Reply with the single word ok and use no tools."}' \
+    --expect 409 --check detail eq 'Settings file is corrupted or encrypted with a different key' --save F30.corrupt-settings-409/responses
+  control-agent-server api GET /api/conversations/count --check . eq "$N0" --quiet
+  test "$(cat "$S")" = '{not json'
+  cp -p "$F30/settings.json.bak" "$S"
+  control-agent-server api POST /v1/chat/completions --auth bearer --timeout 180 \
+    --json '{"model": "openhands_deepseek-flash", "messages": [{"role": "user", "content": "Reply with the single word ok and use no tools."}]}' \
+    --expect 200 --check object eq chat.completion --check choices.0.finish_reason eq stop --save F30.corrupt-settings-409/restored
+  control-agent-server api GET /api/conversations/count --check . eq "$((N0 + 1))" --quiet
+  ```
+  Both routes refuse with 409 before any conversation exists (the count
+  is unchanged), so a broken settings file never yields a conversation
+  without the saved confirmation and security settings. The model list
+  reads only the LLM profiles and still answers. With the file restored
+  the same chat call runs a real turn and adds one conversation.
 - **Observability headers (`F30.observability-headers`).** Valid headers on
   a chat and a responses call, then invalid ones.
   ```sh

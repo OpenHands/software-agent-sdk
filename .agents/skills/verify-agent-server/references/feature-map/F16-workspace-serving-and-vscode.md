@@ -10,14 +10,14 @@ These two routes sit in their own auth group: they accept the
 `X-Session-API-Key` header or the `oh_workspace_session_key` cookie, so Agent
 Canvas can embed agent-made HTML, images and PDFs in `<iframe>` and `<img>`.
 The VS Code routes report whether the bundled editor (code-server) is enabled
-and running, and build its URL (`tkn` is the first session key, `folder` the
+and running, and build its URL (`tkn` is the editor's own random token, `folder` the
 workspace; the conversation-scoped variant defaults the folder to the
 conversation's workspace and refuses folders outside it). They are header-only.
 The URL opens the editor's own port, where a proxy in front of code-server
 exchanges the `tkn` for an editor cookie and serves every other request only
 with that cookie.
 
-Source: `openhands-agent-server/openhands/agent_server/workspace_router.py`, `openhands-agent-server/openhands/agent_server/vscode_router.py`, `openhands-agent-server/openhands/agent_server/vscode_service.py`, `openhands-agent-server/openhands/agent_server/code_server_proxy.cjs`, `openhands-agent-server/openhands/agent_server/runtime_router.py`, `openhands-agent-server/openhands/agent_server/dependencies.py`, `openhands-agent-server/openhands/agent_server/docker_runtime/routers.py`, `clients/typescript/src/client/vscode-client.ts`, `clients/typescript/src/workspace/remote-workspace.ts`
+Source: `openhands-agent-server/openhands/agent_server/workspace_router.py`, `openhands-agent-server/openhands/agent_server/vscode_router.py`, `openhands-agent-server/openhands/agent_server/vscode_service.py`, `openhands-agent-server/openhands/agent_server/code_server_proxy.cjs`, `openhands-agent-server/openhands/agent_server/vscode_extensions/`, `openhands-agent-server/openhands/agent_server/runtime_router.py`, `openhands-agent-server/openhands/agent_server/dependencies.py`, `openhands-agent-server/openhands/agent_server/docker_runtime/routers.py`, `clients/typescript/src/client/vscode-client.ts`, `clients/typescript/src/workspace/remote-workspace.ts`
 
 Needs: `llm`, `git`
 
@@ -48,13 +48,14 @@ Routes: `GET /api/conversations/{conversation_id}/workspace`,
 - `F16.vscode-scoped-guards`: the conversation-scoped VS Code routes answer 404 for an unknown conversation, 422 for a non-UUID id, and 422 `workspace_dir must be inside the conversation workspace` for a relative or outside folder, before looking at VS Code.
 - `F16.vscode-auth`: all four VS Code routes need the header (401 otherwise), and the workspace cookie, whose path covers the scoped routes, does not open them.
 - `F16.vscode-enabled-status`: with `enable_vscode` on and VS Code unable to start (its port taken, or no binary), both status routes answer `{"running": false, "enabled": true}` and the server keeps serving.
-- `F16.vscode-url-shape`: while VS Code runs, the URL is `http://localhost:<vscode_port>/?tkn=<first session key>&folder=workspace`; `base_url` replaces the origin, `workspace_dir` sets the folder, the scoped route defaults the folder to the conversation's `workspace.working_dir`, and `vscode_base_path` is inserted after the origin.
+- `F16.vscode-url-shape`: while VS Code runs, the URL is `http://localhost:<vscode_port>/?tkn=<editor token>&folder=workspace`; `base_url` replaces the origin, `workspace_dir` sets the folder, the scoped route defaults the folder to the conversation's `workspace.working_dir`, and `vscode_base_path` is inserted after the origin.
 - `F16.vscode-url-not-running`: a VS Code that is not running must not be advertised: `url` is null while `running` is false, also on a server booted with a session key.
 - `F16.vscode-url-no-key`: a server without session keys, with VS Code enabled but not running (no binary), answers `{"url": null}` on both URL routes.
 - `F16.vscode-url-after-init`: a deferred-init server that receives its session key through `POST /api/init`, with VS Code enabled but not running (no binary), answers `{"url": null}`.
 - `F16.vscode-folder-encoding`: the URL's `folder` parameter decodes back to the workspace path even when the path contains `&` or `#`.
 - `F16.docker-root-cookie`: in Docker runtime mode the slashless workspace root accepts the workspace cookie like the slashed form does (known bug: it falls into the header-only proxy and answers 401).
 - `F16.vscode-running`: with code-server installed and its port free, status reports `running: true` and the URL opens the editor.
+- `F16.vscode-ai-chat-off`: the editor opens with its AI chat features off (`chat.disableAIFeatures` defaults to `true` through the bundled `openhands-settings` extension): no Chat view in the secondary side bar, no chat buttons and no Copilot status item.
 - `F16.vscode-resource-empty-tkn`: after the `tkn` exchange, an editor resource request that carries an empty `tkn` is authenticated by the editor cookie and proxied; without the cookie, or with a wrong `tkn`, it is 401 (known bug #6803: 401 even with the cookie).
 
 ## How to get to it (agent POV)
@@ -74,7 +75,7 @@ Routes: `GET /api/conversations/{conversation_id}/workspace`,
   inside it). Header only.
 - The editor port (`vscode_port`), which the URL points at: a proxy
   (`code_server_proxy.cjs`) in front of code-server, which itself listens only
-  on a private Unix socket. `GET /?tkn=<first session key>&folder=...` answers
+  on a private Unix socket. `GET /?tkn=<editor token>&folder=...` answers
   303 to the same URL without `tkn` and sets an `openhands_editor_<hash>`
   cookie (`HttpOnly`); every other request, the editor's own resource requests
   included, needs that cookie and is 401 without it. No agent-server route
@@ -91,9 +92,10 @@ Routes: `GET /api/conversations/{conversation_id}/workspace`,
 - Configuration: `enable_vscode` (`OH_ENABLE_VSCODE`, default true in the
   server, off in `launch` unless `--vscode`), `vscode_port`
   (`OH_VSCODE_PORT`, default 8001; `launch` picks a free one),
-  `vscode_base_path` (`OH_VSCODE_BASE_PATH`), and the session keys (the first
-  is the VS Code token; on a deferred-init server they arrive with
-  `POST /api/init`, F03). `OH_CONVERSATION_RUNTIME=docker` swaps the workspace
+  `vscode_base_path` (`OH_VSCODE_BASE_PATH`), and the session keys (on a
+  deferred-init server they arrive with `POST /api/init`, F03). The VS Code
+  token is random per process and not derived from a session key.
+  `OH_CONVERSATION_RUNTIME=docker` swaps the workspace
   file route for a proxy into the conversation's container. A conversation
   started with `worktree: true` (F04) is served from its worktree.
 - Agent Canvas embeds workspace files in iframes after minting the cookie, and
@@ -416,21 +418,21 @@ Preconditions:
   control-agent-server restart --config-json '{"vscode_port": '"$URL_PORT"'}'
   control-agent-server doctor
   control-agent-server api GET /api/vscode/status --expect 200 --check running eq true
-  KEY=$(cat "$AGENT_SERVER_VERIFY_RUN/private/session_api_key")
-  control-agent-server api GET /api/vscode/url --expect 200 --check url eq "http://localhost:$URL_PORT/?tkn=$KEY&folder=workspace" --save F16.vscode-url-shape/global
+  TKN='[0-9a-f]{64}'
+  control-agent-server api GET /api/vscode/url --expect 200 --check url matches "^http://localhost:$URL_PORT/\?tkn=$TKN&folder=workspace$" --save F16.vscode-url-shape/global
   control-agent-server api GET /api/vscode/url --query base_url=https://qa-f16.example:9443/ --query workspace_dir=/qa/f16 --expect 200 \
-    --check url eq "https://qa-f16.example:9443/?tkn=$KEY&folder=/qa/f16"
-  control-agent-server api GET "/api/conversations/$CID/vscode/url" --expect 200 --check url eq "http://localhost:$URL_PORT/?tkn=$KEY&folder=$WS" --save F16.vscode-url-shape/scoped
-  control-agent-server api GET "/api/conversations/$CID/vscode/url" --query "workspace_dir=$WS/sub" --expect 200 --check url eq "http://localhost:$URL_PORT/?tkn=$KEY&folder=$WS/sub"
+    --check url matches "^https://qa-f16.example:9443/\?tkn=$TKN&folder=/qa/f16$"
+  control-agent-server api GET "/api/conversations/$CID/vscode/url" --expect 200 --check url matches "^http://localhost:$URL_PORT/\?tkn=$TKN&folder=$WS$" --save F16.vscode-url-shape/scoped
+  control-agent-server api GET "/api/conversations/$CID/vscode/url" --query "workspace_dir=$WS/sub" --expect 200 --check url matches "^http://localhost:$URL_PORT/\?tkn=$TKN&folder=$WS/sub$"
   control-agent-server restart --config-json '{"vscode_base_path": "/qa-f16/vscode/"}'
   control-agent-server doctor
-  control-agent-server api GET /api/vscode/url --expect 200 --check url eq "http://localhost:$URL_PORT/qa-f16/vscode/?tkn=$KEY&folder=workspace" --save F16.vscode-url-shape/base-path
+  control-agent-server api GET /api/vscode/url --expect 200 --check url matches "^http://localhost:$URL_PORT/qa-f16/vscode/\?tkn=$TKN&folder=workspace$" --save F16.vscode-url-shape/base-path
   control-agent-server api GET "/api/conversations/$CID/vscode/url" --query base_url=https://qa-f16.example --expect 200 \
-    --check url eq "https://qa-f16.example/qa-f16/vscode/?tkn=$KEY&folder=$WS"
-  unset KEY
+    --check url matches "^https://qa-f16.example/qa-f16/vscode/\?tkn=$TKN&folder=$WS$"
+  unset TKN
   control-agent-server restart --reset-config --config-json '{"enable_vscode": true, "vscode_port": '"$VPORT"'}'
   ```
-  The token is the run's session key (redacted in output and evidence), the
+  The token is a random 64-hex-character string, the
   port is `vscode_port`, `base_url` loses its trailing slash, the scoped
   default folder is the conversation's working directory, and the base path
   sits between the origin and `/?tkn=`.
@@ -513,9 +515,8 @@ Preconditions:
   control-agent-server stop --run "$DI"
   ```
   The delivered key is enforced (401 without it) and status is
-  `{"running": false, "enabled": true}`. The URL is null: `/api/init` hands
-  the key to VS Code only when it is running (`set_connection_token`), and a
-  server that is not running advertises no URL, like the keyed boot of
+  `{"running": false, "enabled": true}`. The URL is null: a
+  server whose VS Code is not running advertises no URL, like the keyed boot of
   `F16.vscode-url-not-running`.
 - **Docker-mode root and the cookie (`F16.docker-root-cookie`), known bug.**
   A second server with `OH_CONVERSATION_RUNTIME=docker`. Translated: no
@@ -565,6 +566,65 @@ Preconditions:
   ```
   With the binary and a free `vscode_port`, status reports `running: true`
   and the advertised URL answers 200 with the editor.
+- **AI chat off in the editor (`F16.vscode-ai-chat-off`).**
+  Needs: `vscode`, `chromium`
+
+  A second server whose `CODE_SERVER_ROOT` is a copy of the installed
+  code-server (hard links where possible) with this checkout's
+  `vscode_extensions/` copied in, as the image build does. A Node program
+  run through `exec` reads the editor URL for an existing folder with the
+  run's key, opens it in
+  headless Chromium with Playwright (the `playwright` npm package must
+  resolve from `node`), and reports what the workbench shows. Its screenshot
+  lands under the second run's evidence directory.
+  ```sh
+  AIROOT="$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f16-ai-chat-root"
+  AISRC="${CODE_SERVER_ROOT:-/openhands/.code-server}"
+  cp -al "$AISRC" "$AIROOT" 2>/dev/null || { rm -rf "$AIROOT"; cp -a "$AISRC" "$AIROOT"; }
+  rm -rf "$AIROOT/lib/vscode/extensions/openhands-settings"
+  cp -r openhands-agent-server/openhands/agent_server/vscode_extensions/. "$AIROOT/lib/vscode/extensions/"
+  AICHROME=$(control-agent-server capabilities | jq -r .machine.chromium.detail)
+  cat > "$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f16-workbench.cjs" <<'EOF'
+  const { chromium } = require("playwright");
+  (async () => {
+    const headers = { "X-Session-API-Key": process.env.SESSION_API_KEY };
+    const folder = encodeURIComponent(process.env.QA_F16_FOLDER);
+    const r = await fetch(`${process.env.AGENT_SERVER_URL}/api/vscode/url?workspace_dir=${folder}`, { headers });
+    const { url } = await r.json();
+    const browser = await chromium.launch({ executablePath: process.argv[2], args: ["--no-sandbox"] });
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    await page.goto(url, { waitUntil: "domcontentloaded", timeout: 60000 });
+    await page.waitForSelector(".monaco-workbench .part.statusbar", { timeout: 90000 });
+    await page.waitForTimeout(15000);
+    await page.screenshot({ path: process.argv[3] });
+    const seen = await page.evaluate(() => {
+      const shown = [...document.querySelectorAll("[aria-label]")].filter((e) => e.offsetParent !== null);
+      const labels = [...new Set(shown.map((e) => e.getAttribute("aria-label")))];
+      return {
+        workbench: true,
+        chat_view: shown.some((e) => e.closest(".part.auxiliarybar")),
+        chat_labels: labels.filter((l) => /^(Chat|Toggle Chat|Copilot status|New Chat)\b/.test(l)),
+      };
+    });
+    console.log(JSON.stringify(seen));
+    await browser.close();
+  })().catch((e) => { console.error(e); process.exit(1); });
+  EOF
+  AIED=$(control-agent-server launch --new --vscode --name f16-ai-chat --env "CODE_SERVER_ROOT=$AIROOT" --print-run)
+  trap 'control-agent-server stop --run "$AIED" >/dev/null' EXIT
+  control-agent-server api GET /api/vscode/status --run "$AIED" --expect 200 --check . eq '{"running": true, "enabled": true}'
+  mkdir -p "$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f16-ai-chat-ws"
+  control-agent-server exec --run "$AIED" --timeout 180 --save F16.vscode-ai-chat-off/workbench \
+    --env "QA_F16_FOLDER=$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f16-ai-chat-ws" \
+    --expect-output '"workbench":true' --expect-output '"chat_view":false' --expect-output '"chat_labels":[]' \
+    -- node "$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f16-workbench.cjs" "$AICHROME" "$AIED/evidence/qa-f16-workbench.png"
+  control-agent-server stop --run "$AIED"
+  ```
+  The workbench loads, the secondary side bar holds no Chat view, and no
+  element labelled `Chat`, `Toggle Chat`, `New Chat` or `Copilot status`
+  is visible. Without the extension's default (the image before #7262) the
+  same program reports the Chat view open with "Build with Agent" and a
+  Copilot status item, and the bullet fails.
 - **Editor resource with an empty `tkn` (`F16.vscode-resource-empty-tkn`), known bug #6803.**
   A second server whose `CODE_SERVER_ROOT` is a stand-in editor: a link to
   `node` as `lib/node` and a `bin/code-server` that answers every request on
@@ -599,12 +659,14 @@ Preconditions:
   ED=$(control-agent-server launch --new --vscode --name f16-editor --env "CODE_SERVER_ROOT=$ROOT" --print-run)
   trap stop_editor EXIT
   control-agent-server api GET /api/vscode/status --run "$ED" --expect 200 --check . eq '{"running": true, "enabled": true}'
-  EPORT=$(control-agent-server api GET /api/vscode/url --run "$ED" --expect 200 --check url matches '^http://localhost:[0-9]+/\?tkn=' --field url)
-  EPORT=${EPORT#http://localhost:}
+  EURL=$(control-agent-server api GET /api/vscode/url --run "$ED" --expect 200 --check url matches '^http://localhost:[0-9]+/\?tkn=' --field url)
+  ETKN=${EURL#*tkn=}
+  ETKN=${ETKN%%&*}
+  EPORT=${EURL#http://localhost:}
   EPORT=${EPORT%%/*}
-  PX=$(QA_F16_TKN=$(cat "$ED/private/session_api_key") control-agent-server attach --url "http://127.0.0.1:$EPORT" --key-env QA_F16_TKN --name f16-editor-port --print-run)
+  PX=$(QA_F16_TKN=$ETKN control-agent-server attach --url "http://127.0.0.1:$EPORT" --key-env QA_F16_TKN --name f16-editor-port --print-run)
   control-agent-server api --run "$PX" --auth none GET /stable-qa-f16/vscode-remote-resource --query path=/qa-f16/theme.json --expect 401
-  control-agent-server api --run "$PX" --auth none --jar qa-f16-editor GET / --query "tkn=$(cat "$PX/private/session_api_key")" --query folder=workspace \
+  control-agent-server api --run "$PX" --auth none --jar qa-f16-editor GET / --query "tkn=$ETKN" --query folder=workspace \
     --expect 303 --check-header location eq '/?folder=workspace' --check-header set-cookie contains openhands_editor_ \
     --check-header set-cookie contains HttpOnly --save F16.vscode-resource-empty-tkn/exchange
   control-agent-server api --run "$PX" --auth none --jar qa-f16-editor GET / --query folder=workspace --expect 200 \
