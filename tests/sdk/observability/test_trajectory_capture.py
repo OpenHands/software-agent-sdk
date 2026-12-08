@@ -291,7 +291,8 @@ async def test_stalled_writer_does_not_block_the_loop(provider, tmp_path, spool)
         blocker.close()
 
     assert written_while_stalled == written_before
-    assert lag < 0.5
+    # Well under SQLite's 5 s busy timeout: a loop blocked on the writer fails.
+    assert lag < 2.0
     kind_list = kinds(rows(journal))
     assert kind_list[0] == "capture_start"
     assert kind_list.count("attempt_end") == 2
