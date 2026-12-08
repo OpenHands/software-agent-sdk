@@ -7,7 +7,6 @@ from rich.text import Text
 from openhands.sdk.llm import ImageContent, Message, TextContent
 from openhands.sdk.llm.llm import LLM
 from openhands.sdk.llm.llm_profile_store import LLMProfileStore
-from openhands.sdk.observability.trajectory_capture import capture_operation
 from openhands.sdk.tool.tool import (
     Action,
     Observation,
@@ -261,11 +260,7 @@ class VisionInspectExecutor(ToolExecutor):
                 ],
             ),
         ]
-        with capture_operation(
-            "vision_inspection",
-            "Answer the question about a conversation image",
-        ):
-            response = vision_llm.generate(messages=messages, store=False)
+        response = vision_llm.generate(messages=messages, store=False)
         answer = next(
             (
                 content.text

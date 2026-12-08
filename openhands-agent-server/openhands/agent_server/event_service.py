@@ -115,6 +115,7 @@ from openhands.sdk.io import LocalFileStore
 from openhands.sdk.llm.streaming import LLMStreamChunk
 from openhands.sdk.mcp.config import MCPServer
 from openhands.sdk.mcp.utils import MCPToolProvider
+from openhands.sdk.observability.trajectory_capture import bind_capture
 from openhands.sdk.security.analyzer import SecurityAnalyzerBase
 from openhands.sdk.security.confirmation_policy import ConfirmationPolicyBase
 from openhands.sdk.tool.registry import is_tool_available
@@ -2141,10 +2142,8 @@ class EventService:
             # call) with the lock released -- both on this worker thread.
             with conversation._state:
                 events = list(conversation._state.events)
-                head = conversation._state.leaf_event_id
-            return controller.on_run_finished(
-                events, trajectory=conversation._trajectory, event_id=head
-            )
+            with bind_capture(conversation):
+                return controller.on_run_finished(events)
 
         def _user(text: str) -> Message:
             return Message(role="user", content=[TextContent(text=text)])
@@ -2617,13 +2616,8 @@ class EventService:
         """Close the client sockets subscribed to this conversation."""
         await self._pub_sub.close_connections(code, reason)
 
-    def begin_trajectory_shutdown(self) -> None:
-        if isinstance(self._conversation, LocalConversation):
-            self._conversation._begin_trajectory_shutdown()
-
     async def close(self):
         self._closing = True
-        self.begin_trajectory_shutdown()
         if self._auto_title_task is not None:
             self._auto_title_task.cancel()
             with suppress(asyncio.CancelledError):
@@ -2806,20 +2800,6 @@ class EventService:
             _, pending = await asyncio.wait(running, timeout=_TITLE_CLOSE_GRACE_SECONDS)
             for future in pending:
                 future.cancel()
-            if (
-                pending
-                and self._conversation is not None
-                and (capture := self._conversation._trajectory) is not None
-            ):
-                await asyncio.to_thread(
-                    capture.append,
-                    "capture_gap",
-                    {
-                        "gap_id": uuid4().hex,
-                        "kind": "title_generation",
-                        "error_type": "TimeoutError",
-                    },
-                )
 
     async def ask_agent(self, question: str) -> str:
         """Ask the agent a simple question without affecting conversation state.

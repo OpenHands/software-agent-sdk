@@ -15,12 +15,11 @@ import tempfile
 import threading
 import uuid
 from collections.abc import Callable
-from contextlib import ExitStack
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
+from pydantic import BaseModel, ConfigDict, Field
 
 from openhands.sdk import Agent
 from openhands.sdk.conversation.impl.local_conversation import LocalConversation
@@ -34,10 +33,6 @@ from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.hooks.config import HookConfig
 from openhands.sdk.logger import get_logger
 from openhands.sdk.observability.laminar import detached_delegate_context
-from openhands.sdk.observability.trajectory_capture import (
-    TrajectoryCapture,
-    capture_child,
-)
 from openhands.sdk.security import ConfirmationPolicyBase
 from openhands.sdk.subagent.registry import AgentFactory, get_agent_factory
 from openhands.sdk.subagent.scope import (
@@ -49,10 +44,8 @@ from openhands.sdk.subagent.scope import (
 
 if TYPE_CHECKING:
     from openhands.sdk.event import ActionEvent
-    from openhands.tools.task.definition import TaskAction
 
 ConfirmationHandler = Callable[[str, list["ActionEvent"]], bool]
-ChildCaptureFactory = Callable[[str, uuid.UUID, bool], TrajectoryCapture | None]
 
 
 logger = get_logger(__name__)
@@ -77,7 +70,6 @@ class Task(BaseModel):
     """Represents a task."""
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
-    _trajectory_owned: bool = PrivateAttr(default=False)
 
     id: str = Field(description="Unique identifier of the task.")
     status: TaskStatus = Field(description="Task status.")
@@ -183,8 +175,6 @@ class TaskManager:
         resume: str | None = None,
         description: str | None = None,
         conversation: LocalConversation | None = None,
-        *,
-        _action: "TaskAction | None" = None,
     ) -> Task:
         """Start a blocking sub-agent task.
 
@@ -201,41 +191,23 @@ class TaskManager:
         if conversation:
             self._ensure_parent(conversation)
 
-        parent_capture = self._capture_for_parent(conversation)
-        with ExitStack() as capture_scope:
+        if resume:
+            task = self._resume_task(
+                resume=resume,
+                subagent_type=subagent_type,
+            )
+        else:
+            task = self._create_task(
+                subagent_type=subagent_type,
+                description=description,
+            )
 
-            def capture_for_child(
-                task_id: str, conversation_id: uuid.UUID, capture_history: bool
-            ) -> TrajectoryCapture | None:
-                return capture_scope.enter_context(
-                    capture_child(
-                        parent_capture,
-                        _action,
-                        task_id,
-                        str(conversation_id),
-                        capture_history=capture_history,
-                    )
-                )
+        return self._run_task(
+            task=task,
+            prompt=prompt,
+        )
 
-            if resume:
-                task = self._resume_task(resume, subagent_type, capture_for_child)
-            else:
-                task = self._create_task(subagent_type, description, capture_for_child)
-            return self._run_task(task, prompt)
-
-    def _capture_for_parent(
-        self, conversation: LocalConversation | None
-    ) -> TrajectoryCapture | None:
-        if conversation is not None and conversation is self._parent_conversation:
-            return conversation._trajectory
-        return None
-
-    def _resume_task(
-        self,
-        resume: str,
-        subagent_type: str,
-        capture_for_child: ChildCaptureFactory | None = None,
-    ) -> Task:
+    def _resume_task(self, resume: str, subagent_type: str) -> Task:
         """Resume a sub-agent task."""
         with self._tasks_lock:
             if resume not in self._tasks:
@@ -245,14 +217,8 @@ class TaskManager:
                 )
 
             factory = get_agent_factory(subagent_type)
-            existing = self._tasks[resume]
-            conversation_id = existing.conversation_id
-            trajectory = (
-                capture_for_child(resume, conversation_id, existing._trajectory_owned)
-                if capture_for_child
-                else None
-            )
             worker_agent = self._get_sub_agent_from_factory(factory)
+            conversation_id = self._tasks[resume].conversation_id
             with detached_delegate_context() as link:
                 conversation = LocalConversation(
                     agent=worker_agent,
@@ -266,7 +232,6 @@ class TaskManager:
                     ),
                     mcp_tool_provider=self.parent_conversation._mcp_tool_provider,
                     _mcp_config_from_parent=True,
-                    _delegated_trajectory=trajectory,
                     delete_on_close=True,
                     prompt_cache_key=str(self.parent_conversation.state.id),
                     observability_metadata=self._delegate_observability_metadata(
@@ -280,21 +245,19 @@ class TaskManager:
                 factory.definition.get_confirmation_policy(),
             )
 
-            task = existing.model_copy(
+            self._tasks[resume] = self._tasks[resume].model_copy(
                 update={
                     "conversation": conversation,
                     "status": TaskStatus.RUNNING,
                 }
             )
-            task._trajectory_owned = trajectory is not None
-            self._tasks[resume] = task
-            return task
+
+            return self._tasks[resume]
 
     def _create_task(
         self,
         subagent_type: str,
         description: str | None,
-        capture_for_child: ChildCaptureFactory | None = None,
     ) -> Task:
         """Create a fresh task.
 
@@ -318,11 +281,6 @@ class TaskManager:
 
         with self._tasks_lock:
             task_id, conversation_id = self._generate_ids()
-            trajectory = (
-                capture_for_child(task_id, conversation_id, True)
-                if capture_for_child
-                else None
-            )
 
             sub_conversation = self._get_conversation(
                 description=description,
@@ -333,7 +291,6 @@ class TaskManager:
                 worker_agent=worker_agent,
                 conversation_id=conversation_id,
                 hook_config=factory.definition.hooks,
-                delegated_trajectory=trajectory,
             )
 
             self._set_confirmation_policy(
@@ -341,15 +298,13 @@ class TaskManager:
                 factory.definition.get_confirmation_policy(),
             )
 
-            task = Task(
+            self._tasks[task_id] = Task(
                 id=task_id,
                 conversation_id=conversation_id,
                 conversation=sub_conversation,
                 status=TaskStatus.RUNNING,
             )
-            task._trajectory_owned = trajectory is not None
-            self._tasks[task_id] = task
-            return task
+            return self._tasks[task_id]
 
     def _get_conversation(
         self,
@@ -361,7 +316,6 @@ class TaskManager:
         worker_agent: Agent,
         hook_config: HookConfig | None = None,
         max_budget_per_run: float | None = None,
-        delegated_trajectory: TrajectoryCapture | None = None,
     ) -> LocalConversation:
         parent = self.parent_conversation
         parent_visualizer = parent._visualizer
@@ -385,7 +339,6 @@ class TaskManager:
                 _parent_llm_call_context=parent.get_llm_call_context(),
                 mcp_tool_provider=parent._mcp_tool_provider,
                 _mcp_config_from_parent=True,
-                _delegated_trajectory=delegated_trajectory,
                 delete_on_close=True,
                 prompt_cache_key=str(parent.state.id),
                 observability_metadata=self._delegate_observability_metadata(

@@ -4,7 +4,6 @@ import asyncio
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from uuid import uuid4
 
 import pytest
 from pydantic import BaseModel
@@ -12,11 +11,6 @@ from pydantic import BaseModel
 from openhands.sdk.io import LocalFileStore
 from openhands.sdk.llm.utils import openhands_provider
 from openhands.sdk.llm.utils.openhands_provider import OPENHANDS_SYSTEM_IDENTITY
-from openhands.sdk.observability.trajectory_capture import (
-    TrajectoryCapture,
-    capture_run,
-)
-from openhands.sdk.observability.trajectory_journal import Journal
 from openhands.sdk.tool import DeclaredResources
 from openhands.tools.tom_consult.definition import (
     ConsultTomAction,
@@ -64,7 +58,6 @@ def test_tom_uses_sdk_provider_routing(
         answer: str
 
     requests = []
-    journal = Journal(tmp_path / "journal", str(uuid4()))
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -130,40 +123,23 @@ def test_tom_uses_sdk_provider_routing(
             )
             agent = executor._get_tom_agent()
             assert agent.tom_analyzer.llm_client is agent.llm_client
-            with capture_run(
-                TrajectoryCapture(journal), lambda: None, lambda: "finished"
-            ):
-                if asynchronous:
-                    result = asyncio.run(
-                        agent.llm_client.call_structured_async("Question", Answer)
-                    )
-                else:
-                    result = agent.llm_client.call_structured_messages(
-                        [
-                            {
-                                "role": "assistant",
-                                "content": [{"type": "text", "text": "Use pytest."}],
-                            },
-                            {"role": "user", "content": "Question"},
-                        ],
-                        Answer,
-                    )
+            if asynchronous:
+                result = asyncio.run(
+                    agent.llm_client.call_structured_async("Question", Answer)
+                )
+            else:
+                result = agent.llm_client.call_structured_messages(
+                    [
+                        {
+                            "role": "assistant",
+                            "content": [{"type": "text", "text": "Use pytest."}],
+                        },
+                        {"role": "user", "content": "Question"},
+                    ],
+                    Answer,
+                )
             assert result == Answer(answer="routed")
             assert len(requests) == (2 if repair else 1)
-            with journal.read() as (_, records):
-                attempts = [
-                    record.data
-                    for record, _ in records
-                    if record.kind == "attempt_start"
-                ]
-            assert [data["operation"] for data in attempts] == [
-                "tom_consult",
-                *(["tom_repair"] if repair else []),
-            ]
-            for data, request in zip(attempts, requests, strict=True):
-                assert (
-                    data["parameters"]["response_format"] == request["response_format"]
-                )
             for request in requests:
                 identity = request["messages"][0]
                 assert identity["role"] == "system"

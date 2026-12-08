@@ -17,7 +17,6 @@ from openhands.sdk.hooks.manager import HookManager
 from openhands.sdk.hooks.types import HookEventType
 from openhands.sdk.llm import Message, TextContent
 from openhands.sdk.logger import get_logger
-from openhands.sdk.observability.trajectory_capture import bind_tool_action
 
 
 if TYPE_CHECKING:
@@ -25,7 +24,6 @@ if TYPE_CHECKING:
     from openhands.sdk.conversation.state import ConversationState
     from openhands.sdk.llm import LLM
     from openhands.sdk.llm.call_context import LLMCallContext
-    from openhands.sdk.observability.trajectory_capture import TrajectoryCapture
 
 logger = get_logger(__name__)
 
@@ -115,13 +113,11 @@ class HookEventProcessor:
 
         # Run PreToolUse hooks for action events
         if isinstance(event, ActionEvent) and event.action is not None:
-            with bind_tool_action(event.id):
-                self._handle_pre_tool_use(event)
+            self._handle_pre_tool_use(event)
 
         # Run PostToolUse hooks for observation events
         if isinstance(event, ObservationEvent):
-            with bind_tool_action(event.action_id):
-                self._handle_post_tool_use(event)
+            self._handle_post_tool_use(event)
 
         # Run UserPromptSubmit hooks for user messages
         if isinstance(event, MessageEvent) and event.source == "user":
@@ -447,7 +443,6 @@ def create_hook_callback(
     | ConversationVisualizerBase
     | None = None,
     conversation_stats: "ConversationStats | None" = None,
-    trajectory: "TrajectoryCapture | None" = None,
 ) -> tuple[HookEventProcessor, Any]:
     """Create a hook-enabled event callback. Returns (processor, callback).
 
@@ -479,7 +474,6 @@ def create_hook_callback(
         persistence_dir=persistence_dir,
         visualizer=visualizer,
         conversation_stats=conversation_stats,
-        trajectory=trajectory,
     )
 
     processor = HookEventProcessor(

@@ -11,11 +11,6 @@ from pydantic import SecretStr
 from openhands.sdk import LLM, Agent, Conversation
 from openhands.sdk.conversation.types import ConversationID
 from openhands.sdk.llm import Message, TextContent
-from openhands.sdk.observability.trajectory_capture import (
-    TrajectoryCapture,
-    capture_run,
-)
-from openhands.sdk.observability.trajectory_journal import Journal
 
 
 @pytest.fixture
@@ -148,7 +143,7 @@ def reported_cost_provider():
 @pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize("use_async", [False, True])
 async def test_reported_cost_through_http(
-    reported_cost_provider, alias, streaming, use_async, tmp_path
+    reported_cost_provider, alias, streaming, use_async
 ):
     base_url, requests, _ = reported_cost_provider
     llm = LLM(
@@ -165,19 +160,10 @@ async def test_reported_cost_through_http(
     ]
     tokens = []
     callback = tokens.append if streaming else None
-    journal = Journal(tmp_path / "spool", "conversation")
-    with capture_run(TrajectoryCapture(journal), lambda: None, lambda: "finished"):
-        if use_async:
-            await llm.acompletion(messages, on_token=callback)
-        else:
-            llm.completion(messages, on_token=callback)
-    with journal.read() as (_, records):
-        (usage,) = (
-            record.data for record, _ in records if record.kind == "attempt_usage"
-        )
-    assert usage["tokens"] == {"prompt_tokens": 100, "completion_tokens": 10}
-    assert usage["cost_source"] == "provider_usage"
-    assert usage["cost_usd"] == 0.04
+    if use_async:
+        await llm.acompletion(messages, on_token=callback)
+    else:
+        llm.completion(messages, on_token=callback)
     assert llm.metrics.accumulated_cost == 0.04
     assert len(llm.metrics.costs) == 1
     assert llm.metrics.token_usages[0].prompt_tokens == 100

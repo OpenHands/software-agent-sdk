@@ -3,7 +3,6 @@
 from typing import TYPE_CHECKING
 
 from openhands.sdk.llm import Message, TextContent
-from openhands.sdk.observability.trajectory_capture import capture_operation
 from openhands.sdk.tool.tool import ToolExecutor
 from openhands.tools.ask_oracle.definition import (
     ORACLE_PROFILE_NAME,
@@ -96,11 +95,7 @@ class AskOracleExecutor(ToolExecutor[AskOracleAction, AskOracleObservation]):
         ]
 
         try:
-            with capture_operation(
-                "oracle_consult",
-                "Ask the oracle model for an independent answer",
-            ):
-                llm_response = oracle_llm.generate(messages=messages, store=False)
+            llm_response = oracle_llm.generate(messages=messages, store=False)
         except Exception as exc:
             return AskOracleObservation.from_text(
                 text=(

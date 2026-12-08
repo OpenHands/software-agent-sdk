@@ -18,10 +18,6 @@ from openhands.sdk.event import Event
 from openhands.sdk.event.ask_user import find_pending_ask
 from openhands.sdk.llm import LLM
 from openhands.sdk.logger import get_logger
-from openhands.sdk.observability.trajectory_capture import (
-    OperationOwner,
-    capture_operation,
-)
 
 
 logger = get_logger(__name__)
@@ -118,13 +114,7 @@ class GoalController:
         """Return the first message a driver should send (the objective)."""
         return self.objective
 
-    def on_run_finished(
-        self,
-        events: Sequence[Event],
-        *,
-        trajectory: OperationOwner = "active",
-        event_id: str | None = None,
-    ) -> GoalStep:
+    def on_run_finished(self, events: Sequence[Event]) -> GoalStep:
         """Judge the objective after a run and decide whether to continue.
 
         Audits ``events`` with the judge LLM, counts the round once the judge
@@ -137,13 +127,7 @@ class GoalController:
         pending = find_pending_ask(events)
         if pending is not None:
             return GoalAsked(ask_id=pending.ask_id, question=pending.question)
-        with capture_operation(
-            "goal_judge",
-            "Assess whether the conversation met its goal",
-            capture=trajectory,
-            event_id=event_id,
-        ):
-            verdict = judge_goal(self.judge_llm, self.objective, events)
+        verdict = judge_goal(self.judge_llm, self.objective, events)
         self.iteration += 1
         logger.info(
             "Goal audit %d/%d: score=%.2f complete=%s",

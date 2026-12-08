@@ -29,7 +29,6 @@ from openhands.sdk.event.ask_user import (
 )
 from openhands.sdk.hooks import HookConfig, HookDefinition, HookMatcher
 from openhands.sdk.llm import LLM, Message, MessageToolCall, TextContent
-from openhands.sdk.observability.trajectory_journal import Journal
 from openhands.sdk.security.confirmation_policy import AlwaysConfirm
 from openhands.sdk.tool import Tool
 from openhands.tools.ask_user import (
@@ -538,11 +537,8 @@ def test_the_walk_back_stops_at_the_user_s_message():
 # One question per response, and no confirmation for it
 
 
-def test_only_the_first_question_in_a_response_is_asked(tmp_path, monkeypatch):
-    conversation_id = uuid.uuid4()
-    spool = tmp_path / "journal"
-    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SPOOL", str(spool))
-    conversation = _conversation(tmp_path, conversation_id=conversation_id)
+def test_only_the_first_question_in_a_response_is_asked(tmp_path):
+    conversation = _conversation(tmp_path)
     conversation.send_message("Fix the login bug")
     second = {**QUESTION, "question": "Which region?"}
     _run(
@@ -550,36 +546,15 @@ def test_only_the_first_question_in_a_response_is_asked(tmp_path, monkeypatch):
         _Model(_tool_calls(("ask_user", QUESTION), ("ask_user", second))),
     )
 
-    observations = [
-        e for e in conversation.state.events if isinstance(e, ObservationEvent)
+    results = [
+        e.observation.is_error
+        for e in conversation.state.events
+        if isinstance(e, ObservationEvent)
     ]
-    assert [event.observation.is_error for event in observations] == [False, True]
+    assert results == [False, True]
     pending = find_pending_ask(conversation.state.events)
     assert pending is not None and pending.question == QUESTION["question"]
     assert conversation.state.execution_status == ConversationExecutionStatus.FINISHED
-
-    rejected = observations[1]
-    with Journal(spool, str(conversation_id)).read() as (_, records):
-        captured = {
-            record.kind: (record, payloads)
-            for record, payloads in records
-            if record.data.get("event_id") == rejected.id
-        }
-    raw, raw_payloads = captured["tool_result"]
-    native, native_payloads = captured["event"]
-    assert "tool_outcome" not in captured
-    assert raw.data["status"] == "success"
-    assert not raw_payloads[raw.data["payload_refs"][0]]["observation"]["is_error"]
-    assert native_payloads[native.data["payload_refs"][0]] == rejected.model_dump(
-        mode="json"
-    )
-    assert raw.sequence < native.sequence
-    assert native.data["action_id"] == rejected.action_id
-    assert raw.data["execution_id"] is not None
-    assert native.data["tool_outcome"] == {
-        "status": "error",
-        "execution_id": raw.data["execution_id"],
-    }
 
 
 def test_asking_needs_no_confirmation_even_when_every_action_does(tmp_path):

@@ -35,7 +35,6 @@ class TaskExecutor(ToolExecutor):
                 description=action.description,
                 resume=action.resume,
                 conversation=conversation,
-                _action=action,
             )
             match task.status:
                 case TaskStatus.COMPLETED:

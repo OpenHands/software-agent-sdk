@@ -10,7 +10,6 @@ from tom_swe.generation.output_parsers import PydanticOutputParser
 from openhands.sdk import LLM, Message, TextContent
 from openhands.sdk.llm import LLMResponse
 from openhands.sdk.llm.utils.openhands_provider import litellm_call_kwargs
-from openhands.sdk.observability.trajectory_capture import capture_operation
 
 
 T = TypeVar("T", bound=BaseModel)
@@ -85,55 +84,45 @@ class TomLLMClient(LLMClient):
         kwargs: dict[str, Any] = {}
         if max_tokens is not None:
             kwargs["max_tokens"] = max_tokens
-        with capture_operation(
-            "tom_consult",
-            "Analyze the user's context, intent, or preferences",
-        ):
-            response = await self._llm().acompletion(
-                messages=[
-                    self._system_message(),
-                    Message(
-                        role="user",
-                        content=[TextContent(text=f"{prompt}\n\n{instructions}")],
-                    ),
-                ],
-                response_format=output_type,
-                **kwargs,
-            )
-            content = self._text(response)
-            try:
-                return parser.parse(content)
-            except ValueError:
-                repaired = await self.format_bad_output(
-                    content, instructions, output_type
-                )
-                return parser.parse(repaired)
+        response = await self._llm().acompletion(
+            messages=[
+                self._system_message(),
+                Message(
+                    role="user",
+                    content=[TextContent(text=f"{prompt}\n\n{instructions}")],
+                ),
+            ],
+            response_format=output_type,
+            **kwargs,
+        )
+        content = self._text(response)
+        try:
+            return parser.parse(content)
+        except ValueError:
+            repaired = await self.format_bad_output(content, instructions, output_type)
+            return parser.parse(repaired)
 
     async def format_bad_output(
         self, ill_formed_output: str, format_instructions: str, output_type: type[T]
     ) -> str:
         """Keep ToM's repair fallback on the same SDK transport boundary."""
-        with capture_operation(
-            "tom_repair",
-            "Repair malformed JSON from the user-context analysis",
-        ):
-            response = await self._llm(fallback=True).acompletion(
-                messages=[
-                    self._system_message(),
-                    Message(
-                        role="user",
-                        content=[
-                            TextContent(
-                                text=self._repair_prompt(
-                                    ill_formed_output, format_instructions
-                                )
+        response = await self._llm(fallback=True).acompletion(
+            messages=[
+                self._system_message(),
+                Message(
+                    role="user",
+                    content=[
+                        TextContent(
+                            text=self._repair_prompt(
+                                ill_formed_output, format_instructions
                             )
-                        ],
-                    ),
-                ],
-                response_format=output_type,
-            )
-            return self._text(response)
+                        )
+                    ],
+                ),
+            ],
+            response_format=output_type,
+        )
+        return self._text(response)
 
     def call_structured_messages(
         self,
@@ -153,35 +142,25 @@ class TomLLMClient(LLMClient):
         kwargs: dict[str, Any] = {}
         if max_tokens is not None:
             kwargs["max_tokens"] = max_tokens
-        with capture_operation(
-            "tom_consult",
-            "Analyze the user's context, intent, or preferences",
-        ):
-            response = self._llm().completion(
-                messages=sdk_messages,
-                response_format=output_type,
-                **kwargs,
-            )
-            content = self._text(response)
-            try:
-                return parser.parse(content)
-            except ValueError:
-                with capture_operation(
-                    "tom_repair",
-                    "Repair malformed JSON from the user-context analysis",
-                ):
-                    response = self._llm(fallback=True).completion(
-                        messages=[
-                            self._system_message(),
-                            Message(
-                                role="user",
-                                content=[
-                                    TextContent(
-                                        text=self._repair_prompt(content, instructions)
-                                    )
-                                ],
-                            ),
+        response = self._llm().completion(
+            messages=sdk_messages,
+            response_format=output_type,
+            **kwargs,
+        )
+        content = self._text(response)
+        try:
+            return parser.parse(content)
+        except ValueError:
+            response = self._llm(fallback=True).completion(
+                messages=[
+                    self._system_message(),
+                    Message(
+                        role="user",
+                        content=[
+                            TextContent(text=self._repair_prompt(content, instructions))
                         ],
-                        response_format=output_type,
-                    )
-                    return parser.parse(self._text(response))
+                    ),
+                ],
+                response_format=output_type,
+            )
+            return parser.parse(self._text(response))

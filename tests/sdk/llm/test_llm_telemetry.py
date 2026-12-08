@@ -986,18 +986,14 @@ class TestTelemetryEdgeCases:
 
     def test_cost_calculation_with_zero_cost(self, basic_telemetry, mock_response):
         """Test cost calculation when cost is zero or None."""
-        with patch.object(
-            basic_telemetry, "_select_cost", return_value=(None, False, None)
-        ):
+        with patch.object(basic_telemetry, "_select_cost", return_value=(None, False)):
             metrics = basic_telemetry.on_response(mock_response)
 
             assert metrics.accumulated_cost == 0.0
             # Should not add to costs list when cost is None
             assert len(basic_telemetry.metrics.costs) == 0
 
-        with patch.object(
-            basic_telemetry, "_select_cost", return_value=(0.0, False, None)
-        ):
+        with patch.object(basic_telemetry, "_select_cost", return_value=(0.0, False)):
             metrics = basic_telemetry.on_response(mock_response)
 
             assert metrics.accumulated_cost == 0.0

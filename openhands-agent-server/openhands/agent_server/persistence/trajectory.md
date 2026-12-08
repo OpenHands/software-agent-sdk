@@ -1,74 +1,141 @@
-# Trajectory journal
+# Trajectory journal protocol v1
 
-Agent Server and local SDK conversations can record an exact, ordered journal
-of everything the agent sends to and receives from its models and tools.
-Capture is off unless `OPENHANDS_TRAJECTORY_SPOOL` names a directory. With
-capture off, no hook writes anything. With capture on, a capture failure is
-logged and recorded as a gap; it never fails the conversation.
+The SDK records what an agent sends to and receives from its models and tools
+into a local journal; the agent-server uploads it to OpenHands Cloud. This file
+is the contract for the SDK capture, the sandbox uploader, the Cloud receiver
+and the exporter. Model and tool content can hold private data: keep the spool
+private.
 
-Model and tool content can contain private data. Keep the spool and archives
-private. Transport credentials, headers and proxy metadata are not recorded.
+## Local journal
 
-## What is recorded
+- Capture is on iff `OPENHANDS_TRAJECTORY_SPOOL` names a directory. Off means no
+  threads, files, locks or work.
+- One SQLite (WAL) journal per capture:
+  `<spool>/<conversation_hex>/<capture_hex>.sqlite3`. The writer holds an
+  exclusive `flock` on `<capture_hex>.lock` for the capture's lifetime; if
+  another process holds it, this process does not capture the conversation.
+- Rows are immutable and numbered `seq` = 1, 2, 3 … without gaps; each has an
+  idempotent `id`. One writer thread per capture commits them; recording never
+  blocks the agent and never raises into it.
+- A capture lasts from the conversation's load to its close, which writes
+  `capture_end`. A closed journal is never written again. On the next load:
+  - a journal without `capture_end` is reopened and gets
+    `capture_gap{kind:"unclean_reopen"}`;
+  - otherwise a new capture starts (`capture_start.reason` = `new`, or `resume`
+    when the conversation already has events). If the conversation has events
+    but its spool folder is gone, or a journal is unreadable, the new capture's
+    second row is `capture_gap{kind:"spool_lost"}`. The uploader keeps the
+    folder after it deletes delivered journals, so a delivered capture is not
+    reported as lost.
+- Sub-agent and agent-hook conversations record into their parent's journal:
+  a `child_operation` row names the child, and every row recorded for it
+  carries `data.conversation_id`.
+- Spool size is capped by `OPENHANDS_TRAJECTORY_SPOOL_MAX_BYTES` (default
+  10 GiB, checked when a capture opens). Deleting a conversation deletes its
+  journals.
+- Use local POSIX storage: network filesystems do not give SQLite WAL its
+  guarantees. Cloud sandboxes set the spool to `/var/openhands/trajectories`
+  (the persistent state volume, outside the conversations directory and the
+  workspace) and `OPENHANDS_TRAJECTORY_CLOUD_URL` to `<web_url>/api/v1/webhooks`.
 
-Each conversation gets one SQLite database, `<conversation_id>.sqlite3`, in the
-spool directory. Every record has a `sequence` (1, 2, 3, … without gaps), the
-`conversation_id`, an optional `run_id`, a `kind`, `recorded_at` and `data`.
-Large bodies are stored once as content-addressed payloads and referenced from
-`data.payload_refs` by SHA-256.
+## Row format
 
-| Kind | Meaning |
-| --- | --- |
-| `run_start`, `run_end` | A `run()`/`arun()` boundary, with branch head, SDK version and final status. |
-| `event` | A native conversation event as persisted, including user messages and tool outcomes (`data.tool_outcome`). |
-| `fork` | The conversation was forked from another conversation. |
-| `attempt_start` | One provider attempt at the LiteLLM boundary: ordered inputs, tools and supported parameters. Retries share a `request_id`. |
-| `attempt_transport`, `stream_fragment`, `stream_limit` | How the response arrived; streamed chunks up to 256 KiB per attempt. |
-| `attempt_response`, `attempt_usage`, `attempt_end` | The response body, token usage and cost with its source, and the attempt outcome. |
-| `request_end` | The request outcome and the selected attempt. |
-| `model_event` | Links an action or message event to the attempt that produced it. |
-| `tool_start`, `tool_result`, `tool_late_result`, `tool_batch_interrupted` | Tool execution as the worker saw it, before transcript policy. |
-| `operation_start`, `operation_end` | An auxiliary model call outside the agent turn: title, `ask_agent`, condensation, critic, hooks, judges, ToolShield and others. `purpose` describes it. |
-| `child_operation`, `child_operation_end` | A task sub-agent or agent hook conversation, recorded into the parent journal under `child_operation_id`. |
-| `capture_gap` | Something could not be recorded, with its kind and error type. |
+One JSON object per line (UTF-8, `\n`-terminated); the uploaded bytes and the
+stored rows are identical:
 
-A Responses response that repeats `instructions` or `tools` unchanged within an
-attempt stores them once; later copies are replaced by `echo_omitted` with the
-digest and the locator of the stored copy.
-
-## Durability
-
-A background writer commits records in batches of up to 32 with SQLite
-`synchronous=FULL` and WAL. Run boundaries, tool results and standalone
-operation boundaries wait until their records are on disk. The queue holds at
-most 128 records or 16 MiB. Waits give up after two seconds without progress;
-conversation and server shutdown share a ten-second deadline. A timeout or
-write error disables capture for that conversation and records a gap when
-possible. Use local POSIX storage: network filesystems and Cloud Storage FUSE
-do not provide the guarantees SQLite WAL needs.
-
-## Seal
-
-`seal` copies a journal into an archive store as gzip segments and publishes a
-seal, a JSON object with the conversation ID, `through` (the last sequence),
-the segment references and each run's final status. Each segment reference
-carries the object key, generation, SHA-256 and size of the compressed bytes,
-and the SHA-256 of the uncompressed records. Objects live under
-`journal/v1/<conversation_id>/`, and `head.json` points to the latest seal.
-A reader verifies every checksum, the contiguous sequence `1..through` and the
-run outcomes before trusting the records. Sealing again extends the archive and
-rejects a spool that disagrees with the acknowledged prefix.
-
-```bash
-python -m openhands.agent_server.persistence.trajectory seal "$SPOOL" "$CONVERSATION" "$STORE" > seal.json
-python -m openhands.agent_server.persistence.trajectory read "$STORE" seal.json > journal.jsonl
+```
+{"v":1,"seq":N,"id":"...","kind":"...","time":"<RFC3339 UTC>","run_id":<str|null>,
+ "data":{...},"payloads":{"<sha256>":<JSON value>, ...}}
 ```
 
-`read` prints the seal on the first line and then one verified record with its
-payloads per line. It exits non-zero on any missing or corrupt record.
+- `data` references bodies as `{"$payload":"<sha256>"}`, the SHA-256 of the
+  body's canonical JSON (sorted keys, `(",",":")` separators, UTF-8).
+- `payloads` carries each body the first time the capture references it; later
+  rows only reference it. Repeated prompts, tools and messages are stored once.
+- `run_id` is set on rows recorded while a `run()` is active.
+- A row is at most 32 MiB; a larger row is replaced by
+  `capture_gap{kind:"row_too_large", row_kind}` with the same `id`.
 
-## Configuration
-
-| Variable | Effect |
+| Kind | `data` |
 | --- | --- |
-| `OPENHANDS_TRAJECTORY_SPOOL` | Directory for the journal databases. Unset disables capture. |
+| `capture_start` | `conversation_id`, `capture_id`, `sdk_version`, `reason` (`new`, `resume`) |
+| `capture_end` | — |
+| `run_start` / `run_end` | `run_end.status`: the conversation's execution status, `error` or `cancelled` |
+| `event` | `event_id`, `event_kind`, `body` (the event as persisted). Row id `event:<event_id>` |
+| `fork` | `source_conversation_id`, `from_event_id`; the copied events follow as `event` rows |
+| `attempt_start` | `attempt_id`, `request_id` (shared by retries), `attempt` (1, 2 …), `usage_id` (the calling LLM's role), `adapter` (`chat`, `responses`, `decision`), `params`, `omitted_params` (names of transport fields not recorded, e.g. credentials), `instructions`, `tools`, `input` (one payload per message or item) |
+| `attempt_response` | `attempt_id`, `body`: the response the SDK received |
+| `stream_fragment` | `attempt_id`, `count`, `truncated`, `fragments`: the streamed chunks (up to 4096) |
+| `attempt_end` | `attempt_id`, `status` (`completed`, `failed`, `cancelled`), `error_type`, `usage` (SDK-normalized tokens), `cost`, `cost_source`, `raw_response` (provider body as received, chat only), `cost_header` (raw `x-litellm-response-cost`) |
+| `tool_start` / `tool_result` | `action_id`, `tool_name` / `status` (`completed`, `failed`), `error_type`, `results` (the events the tool returned) |
+| `tool_batch_interrupted` | `pending_action_ids`: actions without a result when the batch was interrupted |
+| `tool_late_result` | `action_id`: its completion arrived after the interrupt and was discarded |
+| `child_operation` | `child_conversation_id`, `action_id` (the tool call that started it, if any) |
+| `capture_gap` | `kind`, `error_type`, and for replaced rows `row_kind` |
+
+`cost_source` is `provider_header`, `usage_or_pricing` (a cost the provider
+reported in usage, or LiteLLM pricing), `configured_token_rates`,
+`ambiguous_responses_usage`, or null when there is no cost.
+
+Gap kinds: `spool_lost`, `unclean_reopen`, `writer_failed` (a SQLite write
+failed), `spool_full`, `queue_overflow` (more than 64 MiB waiting),
+`hook_failed` (a recording hook raised), `row_too_large`, `row_unencodable`,
+`acp_unobserved` (an ACP agent turn: its model calls happen in a subprocess).
+After any gap except the last three, the capture records nothing more until
+`capture_end`.
+
+## Upload (sandbox → Cloud)
+
+Base URL `OPENHANDS_TRAJECTORY_CLOUD_URL` (`<web_url>/api/v1/webhooks`), header
+`X-Session-API-Key`.
+
+- `GET {base}/trajectories/{conversation_id}/{capture_id}` →
+  `200 {"acked_through": M}` (0 if nothing is stored).
+- `POST {base}/trajectories/{conversation_id}/{capture_id}?first=N`,
+  `Content-Type: application/x-ndjson`, body = rows N..L. At most 4 MiB and
+  1000 rows, except that one row alone may be up to 32 MiB.
+- Both ids are 32 lowercase hex digits (UUIDs without dashes).
+
+| Response | Meaning | Sender does |
+|---|---|---|
+| `200 {"acked_through": M}` | stored (M ≥ L) | continue from M+1 |
+| `409 {"acked_through": M}` | N ≠ M+1 (lost ack, re-batching) | continue from M+1 |
+| `410` | stop: capture off in Cloud, unsupported storage, conversation without owner | stop this capture for the process lifetime |
+| `413`, `422` | malformed or oversized batch, or different bytes for an already stored range (sender bug or local corruption) | log an error, back off 1 h |
+| `401`, `403`, `429`, `5xx`, network | transient (a busy receiver answers `503` with `Retry-After: 5`) | exponential backoff with jitter, cap 5 min, honor `Retry-After` |
+
+The receiver rejects blank lines (422) and a body that takes longer than 60 s
+to arrive (503), and answers 410 for capture-off or unsupported storage before
+any lookup.
+
+One uploader per agent-server scans the spool, independent of which
+conversations are loaded. It keeps one request in flight per capture and a
+small global limit, and sends when there are new rows and 15 s passed, a run
+ended, or the capture closed. A write never triggers a request. After
+`capture_end` is acknowledged it deletes the journal and its lock. Shutdown
+makes one bounded attempt (≤ 3 s in total).
+
+## Storage (Cloud)
+
+In the event-store bucket, never touching event objects:
+
+- `users/<owner>/trajectories/<conversation_hex>/<capture_hex>/segments/<first:012d>-<last:012d>.ndjson`:
+  the request body unchanged, create-only (GCS `ifGenerationMatch=0`, S3
+  `If-None-Match: *`). An existing object with identical bytes is a success;
+  different bytes answer 422.
+- `users/<owner>/trajectories/<conversation_hex>/<capture_hex>/head.json`:
+  `{"acked_through": M}`, advanced by compare-and-swap only when N == M+1.
+  Missing means 0.
+- Write the segment, then swap the head. An orphan segment from a crash in
+  between is harmless: rows are immutable per `seq`, readers deduplicate by
+  `seq`. The receiver treats rows as opaque bytes (size, line count, trailing
+  newline only) and imports nothing from the SDK.
+
+## Export
+
+- Cloud: list `segments/`, read them, deduplicate rows by `seq`, check `seq`
+  is contiguous from 1, resolve payload references.
+- Local: `python -m openhands.agent_server.persistence.trajectory export
+  <journal.sqlite3> [-o rows.ndjson]` writes the same rows.
+- Problems are tags, never errors: no `capture_end` (open capture), `seq` gaps,
+  missing payloads, `capture_gap` rows, several captures of one conversation.

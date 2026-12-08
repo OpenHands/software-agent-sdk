@@ -21,9 +21,9 @@ from openhands.sdk.conversation.goal.controller import (
     GoalDone,
     GoalOutcome,
 )
-from openhands.sdk.conversation.impl.local_conversation import LocalConversation
 from openhands.sdk.conversation.types import GOAL_LOOP_SENDER
 from openhands.sdk.event.ask_user import find_pending_ask
+from openhands.sdk.observability.trajectory_capture import bind_capture
 
 
 if TYPE_CHECKING:
@@ -59,16 +59,8 @@ def run_goal(
     conversation.send_message(controller.start(), sender=GOAL_LOOP_SENDER)
     while True:
         conversation.run()
-        if isinstance(conversation, LocalConversation):
-            step = controller.on_run_finished(
-                conversation.state.events,
-                trajectory=conversation._trajectory,
-                event_id=conversation._trajectory_head(),
-            )
-        else:
-            step = controller.on_run_finished(
-                conversation.state.events, trajectory=None
-            )
+        with bind_capture(conversation):
+            step = controller.on_run_finished(conversation.state.events)
         if isinstance(step, GoalDone):
             return step.outcome
         if isinstance(step, GoalAsked):

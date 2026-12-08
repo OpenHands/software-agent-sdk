@@ -124,6 +124,10 @@ from openhands.sdk.llm.llm_profile_store import LLMProfileStore
 from openhands.sdk.marketplace import MarketplaceRegistration
 from openhands.sdk.mcp.utils import MCPToolProvider
 from openhands.sdk.observability import OPERATION_METADATA_KEY, observe
+from openhands.sdk.observability.trajectory_capture import (
+    bind_capture,
+    delete_journals,
+)
 from openhands.sdk.tool.client_tool import register_client_tools
 from openhands.sdk.tool.registry import get_tool_module_qualnames, is_tool_available
 from openhands.sdk.utils.cipher import Cipher
@@ -2113,6 +2117,7 @@ class ConversationService:
                 event_service.conversation_dir,
                 f"conversation directory for {conversation_id}",
             )
+            await asyncio.to_thread(delete_journals, str(conversation_id))
             worktree_dir = self._worktree_dir(event_service.stored)
             # Forks share their source's worktree; the last one deleted removes it.
             if worktree_dir is not None and not any(
@@ -2638,11 +2643,6 @@ class ConversationService:
                     for secret_name, binding in bindings.items():
                         pending.setdefault(secret_name, binding)
 
-    def begin_trajectory_shutdown(self) -> None:
-        if self._event_services is not None:
-            for event_service in self._event_services.values():
-                event_service.begin_trajectory_shutdown()
-
     async def __aexit__(self, exc_type, exc_value, traceback):
         await self.projects.close()
         if self._eviction_task is not None:
@@ -2987,23 +2987,19 @@ def _generate_title_traced(
     max_length: int,
     on_error: Callable[[Exception], None] | None = None,
     prompt: str | None = None,
-    event_id: str | None = None,
 ) -> str:
     call_context = (
         conversation.get_llm_call_context() if conversation else LLMCallContext()
     )
-    return generate_title_from_message(
-        message,
-        llm,
-        max_length,
-        call_context=call_context,
-        on_error=on_error,
-        prompt=prompt,
-        trajectory=conversation._trajectory
-        if isinstance(conversation, LocalConversation)
-        else None,
-        event_id=event_id,
-    )
+    with bind_capture(conversation):
+        return generate_title_from_message(
+            message,
+            llm,
+            max_length,
+            call_context=call_context,
+            on_error=on_error,
+            prompt=prompt,
+        )
 
 
 @dataclass
@@ -3040,7 +3036,6 @@ class AutoTitleSubscriber(Subscriber):
                 50,
                 _on_title_error,
                 self.service.stored.prompt,
-                event.id,
             )
 
         async def _generate_with_profile() -> str | None:

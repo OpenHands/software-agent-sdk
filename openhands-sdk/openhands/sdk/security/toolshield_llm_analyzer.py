@@ -46,7 +46,6 @@ from pydantic import Field, PrivateAttr, field_validator
 from openhands.sdk.event import ActionEvent
 from openhands.sdk.llm import LLM, Message, TextContent
 from openhands.sdk.logger import get_logger
-from openhands.sdk.observability.trajectory_capture import capture_operation
 from openhands.sdk.security.analyzer import SecurityAnalyzerBase
 from openhands.sdk.security.risk import SecurityRisk
 
@@ -477,12 +476,7 @@ class ToolShieldLLMSecurityAnalyzer(SecurityAnalyzerBase):
         ]
 
         try:
-            with capture_operation(
-                "toolshield",
-                "Assess the security risk of a proposed tool action",
-                action_id=action.id,
-            ):
-                response = self.llm.completion(messages=messages)
+            response = self.llm.completion(messages=messages)
             text_parts = [
                 c.text for c in response.message.content if isinstance(c, TextContent)
             ]
