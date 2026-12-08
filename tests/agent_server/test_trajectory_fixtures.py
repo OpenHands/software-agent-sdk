@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -72,9 +73,11 @@ def _shape(rows: list[dict[str, Any]]) -> list[tuple]:
     ]
 
 
-@pytest.fixture
-def captured(tmp_path, monkeypatch) -> dict[str, list[bytes]]:
+@pytest.fixture(scope="module")
+def captured(tmp_path_factory) -> Iterator[dict[str, list[bytes]]]:
+    tmp_path = tmp_path_factory.mktemp("trajectory")
     spool = tmp_path / "spool"
+    monkeypatch = pytest.MonkeyPatch()
     monkeypatch.setenv(SPOOL_ENV, str(spool))
     provider = Provider()
     conversation_id = uuid4()
@@ -84,8 +87,12 @@ def captured(tmp_path, monkeypatch) -> dict[str, list[bytes]]:
         with opened(provider, tmp_path, conversation_id) as conversation:
             conversation.send_message("Say hello with the echo tool.")
             conversation.run()
+            fork = conversation.fork()
+            fork.close()
         (first,) = folder.glob("*.sqlite3")
         captures = {"capture": [row + b"\n" for row in iter_rows(first)]}
+        (forked,) = (spool / fork.id.hex).glob("*.sqlite3")
+        captures["fork"] = [row + b"\n" for row in iter_rows(forked)]
 
         shutil.rmtree(folder)
         provider.script(streamed_reply("all done"))
@@ -96,10 +103,11 @@ def captured(tmp_path, monkeypatch) -> dict[str, list[bytes]]:
         captures["resumed"] = [row + b"\n" for row in iter_rows(second)]
     finally:
         provider.close()
-    return captures
+        monkeypatch.undo()
+    yield captures
 
 
-@pytest.mark.parametrize("name", ["capture", "resumed"])
+@pytest.mark.parametrize("name", ["capture", "resumed", "fork"])
 def test_golden_journal(captured, name):
     fixture = FIXTURES / f"{name}.ndjson"
     if os.environ.get("OPENHANDS_UPDATE_TRAJECTORY_FIXTURES"):
@@ -115,7 +123,7 @@ def test_golden_journal(captured, name):
 def test_golden_journals_cover_the_protocol():
     rows = [
         row
-        for name in ("capture", "resumed")
+        for name in ("capture", "resumed", "fork")
         for row in check_protocol(
             (FIXTURES / f"{name}.ndjson").read_bytes().splitlines(keepends=True)
         )
@@ -134,6 +142,7 @@ def test_golden_journals_cover_the_protocol():
         "stream_fragment",
         "tool_start",
         "tool_result",
+        "fork",
     } <= kinds
     statuses = [row["data"]["status"] for row in rows if row["kind"] == "attempt_end"]
     assert "failed" in statuses

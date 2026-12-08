@@ -114,7 +114,7 @@ Base URL `OPENHANDS_TRAJECTORY_CLOUD_URL` (`<web_url>/api/v1/webhooks`), header
 |---|---|---|
 | `200 {"acked_through": M}` | stored (M ≥ L) | continue from M+1 |
 | `409 {"acked_through": M}` | N ≠ M+1 (lost ack, re-batching) | continue from M+1 |
-| `410` | stop: capture off in Cloud, unsupported storage, conversation without owner | stop this capture for the process lifetime |
+| `410` | stop: capture off in Cloud, unsupported storage, conversation without owner | stop this capture for the process lifetime; delete the journal once it has `capture_end` |
 | `413`, `422` | malformed or oversized batch, or different bytes for an already stored range (sender bug or local corruption) | log an error, back off 1 h |
 | `401`, `403`, `429`, `5xx`, network | transient (a busy receiver answers `503` with `Retry-After: 5`) | exponential backoff with jitter, cap 5 min, honor `Retry-After` |
 
@@ -126,8 +126,11 @@ One uploader per agent-server scans the spool, independent of which
 conversations are loaded. It keeps one request in flight per capture and a
 small global limit, and sends when there are new rows and 15 s passed, a run
 ended, or the capture closed. A write never triggers a request. After
-`capture_end` is acknowledged it deletes the journal and its lock. Shutdown
-makes one bounded attempt (≤ 3 s in total).
+`capture_end` is acknowledged it deletes the journal and its lock. If Cloud
+acknowledges more rows than the journal holds (a journal restored from an
+older copy), it logs an error and stops that capture, keeping the file. A
+journal it cannot read while no writer holds it is renamed `*.corrupt`.
+Shutdown makes one bounded attempt (≤ 3 s in total).
 
 ## Storage (Cloud)
 

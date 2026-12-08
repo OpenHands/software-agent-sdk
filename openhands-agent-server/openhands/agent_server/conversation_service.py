@@ -127,7 +127,9 @@ from openhands.sdk.mcp.utils import MCPToolProvider
 from openhands.sdk.observability import OPERATION_METADATA_KEY, observe
 from openhands.sdk.observability.trajectory_capture import (
     bind_capture,
+    capture_enabled,
     delete_journals,
+    suppress_capture,
 )
 from openhands.sdk.tool.client_tool import register_client_tools
 from openhands.sdk.tool.registry import get_tool_module_qualnames, is_tool_available
@@ -2061,6 +2063,7 @@ class ConversationService:
                         self._delete_broken_conversation_dir, conversation_id
                     ):
                         return False
+                    await _delete_journals(conversation_id)
                     event_services.pop(conversation_id, None)
                     self._broken_metadata.pop(conversation_id, None)
                     self._conversation_records.pop(conversation_id, None)
@@ -2069,10 +2072,11 @@ class ConversationService:
                 if event_service is None and record is None:
                     return False
 
-            event_service = await self._get_or_load_event_service_locked(
-                conversation_id,
-                require_runtime_bindings=False,
-            )
+            with suppress_capture():
+                event_service = await self._get_or_load_event_service_locked(
+                    conversation_id,
+                    require_runtime_bindings=False,
+                )
             if event_service is None:
                 return False
 
@@ -2119,7 +2123,7 @@ class ConversationService:
                 event_service.conversation_dir,
                 f"conversation directory for {conversation_id}",
             )
-            await asyncio.to_thread(delete_journals, str(conversation_id))
+            await _delete_journals(conversation_id)
             worktree_dir = self._worktree_dir(event_service.stored)
             # Forks share their source's worktree; the last one deleted removes it.
             if worktree_dir is not None and not any(
@@ -2329,7 +2333,10 @@ class ConversationService:
             fork_agent = cast(AgentBase, fork_conv.agent)
             fork_workspace = fork_conv.workspace
             fork_conv.delete_on_close = False
-            fork_conv.close()
+            if capture_enabled():
+                await asyncio.to_thread(fork_conv.close)
+            else:
+                fork_conv.close()
 
             # _start_event_service will resume from the persisted fork directory.
             # Copy the source's stored metadata so request-level configuration
@@ -2977,6 +2984,11 @@ class _EventSubscriber(Subscriber):
             return
         self.service.stored.updated_at = utc_now()
         update_last_execution_time()
+
+
+async def _delete_journals(conversation_id: UUID) -> None:
+    if capture_enabled():
+        await asyncio.to_thread(delete_journals, str(conversation_id))
 
 
 @observe(

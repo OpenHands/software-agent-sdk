@@ -11,11 +11,10 @@ from openhands.agent_server.persistence.trajectory_upload import (
     CLOUD_URL_ENV,
     TrajectoryUploader,
 )
-from openhands.sdk.event import MessageEvent
-from openhands.sdk.llm import Message, TextContent
 from openhands.sdk.observability.trajectory_capture import TrajectoryCapture
 from openhands.sdk.observability.trajectory_journal import SPOOL_ENV, iter_rows
 from tests.agent_server.trajectory_receiver import Receiver
+from tests.sdk.observability.trajectory_support import message_event, started_journal
 
 
 @pytest.fixture
@@ -36,22 +35,14 @@ def capture(conversation_id: UUID, messages: int, *, close: bool = True):
     opened = TrajectoryCapture.for_conversation(str(conversation_id), resumed=False)
     assert opened is not None
     for index in range(messages):
-        opened.event(
-            MessageEvent(
-                source="user",
-                llm_message=Message(
-                    role="user", content=[TextContent(text=f"message {index}")]
-                ),
-            )
-        )
+        opened.event(message_event(f"message {index}"))
     if close:
         opened.close()
     return opened
 
 
 def journal(spool: Path, conversation_id: UUID) -> Path:
-    (path,) = (spool / conversation_id.hex).glob("*.sqlite3")
-    return path
+    return started_journal(spool, conversation_id)
 
 
 async def until(condition, timeout: float = 10.0) -> None:
@@ -164,7 +155,7 @@ async def test_conflict_resyncs_to_the_receivers_head(spool, receiver):
     assert posts == [1, 3]
 
 
-async def test_gone_stops_the_capture_for_the_process(spool, receiver):
+async def test_gone_deletes_an_ended_journal_without_sending_it(spool, receiver):
     conversation_id = uuid4()
     capture(conversation_id, 1)
     path = journal(spool, conversation_id)
@@ -172,7 +163,7 @@ async def test_gone_stops_the_capture_for_the_process(spool, receiver):
 
     uploader = start(receiver)
     try:
-        await until(lambda: len(receiver.requests) == 1)
+        await until(lambda: not path.exists())
         capture_again = uuid4()
         capture(capture_again, 1)
         delivered = journal(spool, capture_again)
@@ -180,10 +171,89 @@ async def test_gone_stops_the_capture_for_the_process(spool, receiver):
     finally:
         await uploader.close()
 
-    assert path.exists()
     assert [key for _, key, _ in receiver.requests].count(
         f"{conversation_id.hex}/{path.stem}"
     ) == 1
+    assert not path.with_suffix(".lock").exists()
+
+
+async def test_gone_keeps_an_open_journal_until_it_ends(spool, receiver):
+    conversation_id = uuid4()
+    open_capture = capture(conversation_id, 2, close=False)
+    path = journal(spool, conversation_id)
+    receiver.faults.append(httpx.Response(410))
+
+    uploader = start(receiver)
+    try:
+        await until(lambda: len(receiver.requests) == 1)
+        await asyncio.sleep(0.3)
+        assert path.exists()
+        open_capture.close()
+        await until(lambda: not path.exists())
+    finally:
+        await uploader.close()
+
+    assert [method for method, _, _ in receiver.requests] == ["GET"]
+
+
+async def test_cloud_ahead_of_the_journal_stops_and_keeps_it(spool, receiver, caplog):
+    conversation_id = uuid4()
+    capture(conversation_id, 1)
+    path = journal(spool, conversation_id)
+    receiver.captures[f"{conversation_id.hex}/{path.stem}"].acked_through = 9
+
+    uploader = start(receiver)
+    try:
+        await until(lambda: len(receiver.requests) == 1)
+        await asyncio.sleep(0.3)
+    finally:
+        await uploader.close()
+
+    assert [method for method, _, _ in receiver.requests] == ["GET"]
+    assert path.exists()
+    assert "Cloud holds rows 1..9" in caplog.text
+
+
+async def test_unreadable_journal_is_set_aside(spool, receiver):
+    folder = spool / uuid4().hex
+    folder.mkdir(parents=True)
+    broken = folder / f"{uuid4().hex}.sqlite3"
+    broken.write_bytes(b"not a database" * 100)
+
+    uploader = start(receiver)
+    try:
+        await until(lambda: not broken.exists())
+        await asyncio.sleep(0.3)
+    finally:
+        await uploader.close()
+
+    assert broken.with_name(f"{broken.name}.corrupt").exists()
+    assert len(receiver.requests) <= 1
+
+
+async def test_failed_scan_does_not_stop_uploads(spool, receiver, monkeypatch):
+    monkeypatch.setattr(trajectory_upload, "_CADENCE_SECONDS", 0.05)
+    journals = trajectory_upload._journals
+    calls = []
+
+    def flaky(path):
+        calls.append(path)
+        if len(calls) == 1:
+            raise PermissionError("spool unreadable")
+        return journals(path)
+
+    monkeypatch.setattr(trajectory_upload, "_journals", flaky)
+    conversation_id = uuid4()
+    capture(conversation_id, 1)
+    path = journal(spool, conversation_id)
+
+    uploader = start(receiver)
+    try:
+        await until(lambda: not path.exists())
+    finally:
+        await uploader.close()
+
+    assert len(calls) > 1
 
 
 @pytest.mark.parametrize("status", [413, 422])
