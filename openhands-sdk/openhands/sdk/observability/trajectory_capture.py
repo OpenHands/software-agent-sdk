@@ -11,7 +11,7 @@ import shutil
 import sys
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import asdict, is_dataclass
 from functools import cache, wraps
@@ -19,8 +19,15 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Concatenate, cast
 
-import httpx
+from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.base_llm.base_utils import type_to_response_format_param
+from litellm.responses.streaming_iterator import (
+    ResponsesAPIStreamingIterator,
+    SyncResponsesAPIStreamingIterator,
+)
+from litellm.types.decisions import DecisionsResponse
+from litellm.types.llms.openai import ResponsesAPIResponse
+from litellm.types.utils import ModelResponse
 from pydantic import BaseModel
 
 from openhands.sdk.logger import get_logger
@@ -33,9 +40,6 @@ from openhands.sdk.observability.trajectory_journal import (
 
 
 if TYPE_CHECKING:
-    from litellm.types.llms.openai import ResponsesAPIResponse
-    from litellm.types.utils import ModelResponse
-
     from openhands.sdk.event.base import Event
     from openhands.sdk.event.llm_convertible import ActionEvent
     from openhands.sdk.llm.utils.provider_usage import (
@@ -255,15 +259,17 @@ def suppress_capture() -> Iterator[None]:
 @contextmanager
 def bind_capture(owner: object) -> Iterator[None]:
     """Record model calls in this scope into the capture of ``owner`` (or none)."""
-    capture = (
-        owner
-        if isinstance(owner, TrajectoryCapture)
-        else getattr(owner, "_trajectory", None)
-    )
+    # Imported here: the conversation module imports this one.
+    from openhands.sdk.conversation.impl.local_conversation import LocalConversation
+
+    if isinstance(owner, LocalConversation):
+        capture = owner._trajectory
+    else:
+        capture = owner if isinstance(owner, TrajectoryCapture) else None
     if capture is None and _CAPTURE.get() is None:
         yield
         return
-    token = _CAPTURE.set(capture if isinstance(capture, TrajectoryCapture) else None)
+    token = _CAPTURE.set(capture)
     try:
         yield
     finally:
@@ -354,15 +360,27 @@ def record_batch_interrupted(
 
 
 def _cost_header(source: object) -> str | None:
-    hidden = getattr(source, "_hidden_params", None)
-    hidden = hidden if isinstance(hidden, Mapping) else {}
-    response = getattr(source, "response", None)
-    for headers in (
-        getattr(source, "_response_headers", None),
-        hidden.get("headers"),
-        hidden.get("additional_headers"),
-        response.headers if isinstance(response, httpx.Response) else None,
-    ):
+    found: list[object] = []
+    with suppress(AttributeError):
+        if isinstance(
+            source, (ResponsesAPIStreamingIterator, SyncResponsesAPIStreamingIterator)
+        ):
+            found.append(source.response.headers)
+        if isinstance(source, (ModelResponse, CustomStreamWrapper)):
+            found.append(source._response_headers)
+        if isinstance(
+            source,
+            (
+                ModelResponse,
+                ResponsesAPIResponse,
+                DecisionsResponse,
+                CustomStreamWrapper,
+            ),
+        ):
+            hidden = source._hidden_params
+            if isinstance(hidden, Mapping):
+                found += [hidden.get("headers"), hidden.get("additional_headers")]
+    for headers in found:
         if isinstance(headers, Mapping):
             for key, value in headers.items():
                 if isinstance(key, str) and key.lower() in _COST_HEADERS:
