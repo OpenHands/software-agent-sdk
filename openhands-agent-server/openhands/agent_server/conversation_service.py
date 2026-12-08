@@ -72,6 +72,7 @@ from openhands.agent_server.persistence import (
     ServerStores,
     run_store,
 )
+from openhands.agent_server.persistence.trajectory_upload import TrajectoryUploader
 from openhands.agent_server.project_service import ProjectService
 from openhands.agent_server.project_wake import project_sender_line
 from openhands.agent_server.pub_sub import Subscriber
@@ -650,6 +651,7 @@ class ConversationService:
     )
     _lease_renewal_task: asyncio.Task | None = field(default=None, init=False)
     _eviction_task: asyncio.Task | None = field(default=None, init=False)
+    _trajectory_uploader: TrajectoryUploader | None = field(default=None, init=False)
     # Set by get_instance(), once the projects store has its config: catch up
     # on coordinator updates a restart left undelivered.
     reconcile_projects_on_start: bool = False
@@ -2556,6 +2558,7 @@ class ConversationService:
         if self.reconcile_projects_on_start:
             self.projects.catch_up()
 
+        self._trajectory_uploader = TrajectoryUploader.start(self.session_api_key)
         return self
 
     async def _renew_all_leases_loop(self) -> None:
@@ -2705,6 +2708,9 @@ class ConversationService:
                 self._event_services = None
                 self._conversation_records = {}
                 self._credential_bindings = {}
+        if self._trajectory_uploader is not None:
+            await self._trajectory_uploader.close()
+            self._trajectory_uploader = None
         if self._run_executor is not None:
             self._run_executor.shutdown(wait=False)
             self._run_executor = None

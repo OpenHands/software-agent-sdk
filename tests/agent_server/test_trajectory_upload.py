@@ -1,0 +1,293 @@
+import asyncio
+import time
+from pathlib import Path
+from uuid import UUID, uuid4
+
+import httpx
+import pytest
+
+from openhands.agent_server.persistence import trajectory_upload
+from openhands.agent_server.persistence.trajectory_upload import (
+    CLOUD_URL_ENV,
+    TrajectoryUploader,
+)
+from openhands.sdk.event import MessageEvent
+from openhands.sdk.llm import Message, TextContent
+from openhands.sdk.observability.trajectory_capture import TrajectoryCapture
+from openhands.sdk.observability.trajectory_journal import SPOOL_ENV, iter_rows
+from tests.agent_server.trajectory_receiver import Receiver
+
+
+@pytest.fixture
+def spool(tmp_path, monkeypatch):
+    path = tmp_path / "spool"
+    monkeypatch.setenv(SPOOL_ENV, str(path))
+    monkeypatch.setenv(CLOUD_URL_ENV, "http://cloud.test/api/v1/webhooks")
+    monkeypatch.setattr(trajectory_upload, "_SCAN_SECONDS", 0.02)
+    return path
+
+
+@pytest.fixture
+def receiver():
+    return Receiver()
+
+
+def capture(conversation_id: UUID, messages: int, *, close: bool = True):
+    opened = TrajectoryCapture.for_conversation(str(conversation_id), resumed=False)
+    assert opened is not None
+    for index in range(messages):
+        opened.event(
+            MessageEvent(
+                source="user",
+                llm_message=Message(
+                    role="user", content=[TextContent(text=f"message {index}")]
+                ),
+            )
+        )
+    if close:
+        opened.close()
+    return opened
+
+
+def journal(spool: Path, conversation_id: UUID) -> Path:
+    (path,) = (spool / conversation_id.hex).glob("*.sqlite3")
+    return path
+
+
+async def until(condition, timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "condition not reached"
+        await asyncio.sleep(0.02)
+
+
+def start(receiver: Receiver) -> TrajectoryUploader:
+    uploader = TrajectoryUploader.start("session-key", transport=receiver.transport)
+    assert uploader is not None
+    return uploader
+
+
+async def test_delivers_a_capture_and_deletes_it_after_capture_end(spool, receiver):
+    conversation_id = uuid4()
+    capture(conversation_id, 3)
+    path = journal(spool, conversation_id)
+    expected = [row + b"\n" for row in iter_rows(path)]
+    key = f"{conversation_id.hex}/{path.stem}"
+
+    uploader = start(receiver)
+    try:
+        await until(lambda: not path.exists())
+    finally:
+        await uploader.close()
+
+    assert receiver.captures[key].rows() == expected
+    assert receiver.requests[0] == ("GET", key, None)
+    assert [method for method, _, _ in receiver.requests[1:]] == ["POST"]
+    assert not path.with_suffix(".lock").exists()
+    assert path.parent.is_dir()
+
+
+async def test_open_capture_waits_for_a_boundary_and_is_kept(spool, receiver):
+    conversation_id = uuid4()
+    open_capture = capture(conversation_id, 2, close=False)
+    path = journal(spool, conversation_id)
+    uploader = start(receiver)
+    try:
+        await asyncio.sleep(0.5)
+        assert [method for method, _, _ in receiver.requests] == ["GET"]
+        open_capture.close()
+        key = f"{conversation_id.hex}/{path.stem}"
+        await until(lambda: receiver.captures[key].acked_through == 4)
+    finally:
+        await uploader.close()
+
+
+async def test_lost_ack_is_resent_and_matched(spool, receiver):
+    conversation_id = uuid4()
+    capture(conversation_id, 2)
+    path = journal(spool, conversation_id)
+    key = f"{conversation_id.hex}/{path.stem}"
+    receiver.faults.extend([httpx.Response(200, json={"acked_through": 0}), "lose_ack"])
+
+    uploader = start(receiver)
+    try:
+        await until(lambda: not path.exists())
+    finally:
+        await uploader.close()
+
+    posts = [first for method, _, first in receiver.requests if method == "POST"]
+    assert posts == [1, 1]
+    assert receiver.captures[key].acked_through == 4
+    assert len(receiver.captures[key].segments) == 1
+
+
+async def test_restart_resumes_from_the_acknowledged_row(spool, receiver, monkeypatch):
+    monkeypatch.setattr(trajectory_upload, "_MAX_ROWS", 2)
+    conversation_id = uuid4()
+    capture(conversation_id, 4)
+    path = journal(spool, conversation_id)
+    key = f"{conversation_id.hex}/{path.stem}"
+    receiver.captures[key].segments[(1, 2)] = b"".join(
+        row + b"\n" for row in list(iter_rows(path))[:2]
+    )
+    receiver.captures[key].acked_through = 2
+
+    uploader = start(receiver)
+    try:
+        await until(lambda: not path.exists())
+    finally:
+        await uploader.close()
+
+    posts = [first for method, _, first in receiver.requests if method == "POST"]
+    assert posts == [3, 5]
+    assert receiver.captures[key].acked_through == 6
+
+
+async def test_conflict_resyncs_to_the_receivers_head(spool, receiver):
+    conversation_id = uuid4()
+    capture(conversation_id, 1)
+    path = journal(spool, conversation_id)
+    key = f"{conversation_id.hex}/{path.stem}"
+    receiver.faults.append(httpx.Response(200, json={"acked_through": 0}))
+    receiver.captures[key].segments[(1, 2)] = b"".join(
+        row + b"\n" for row in list(iter_rows(path))[:2]
+    )
+    receiver.captures[key].acked_through = 2
+
+    uploader = start(receiver)
+    try:
+        await until(lambda: not path.exists())
+    finally:
+        await uploader.close()
+
+    posts = [first for method, _, first in receiver.requests if method == "POST"]
+    assert posts == [1, 3]
+
+
+async def test_gone_stops_the_capture_for_the_process(spool, receiver):
+    conversation_id = uuid4()
+    capture(conversation_id, 1)
+    path = journal(spool, conversation_id)
+    receiver.faults.append(httpx.Response(410))
+
+    uploader = start(receiver)
+    try:
+        await until(lambda: len(receiver.requests) == 1)
+        capture_again = uuid4()
+        capture(capture_again, 1)
+        delivered = journal(spool, capture_again)
+        await until(lambda: not delivered.exists())
+    finally:
+        await uploader.close()
+
+    assert path.exists()
+    assert [key for _, key, _ in receiver.requests].count(
+        f"{conversation_id.hex}/{path.stem}"
+    ) == 1
+
+
+@pytest.mark.parametrize("status", [413, 422])
+async def test_rejected_batch_backs_off(spool, receiver, status):
+    conversation_id = uuid4()
+    capture(conversation_id, 1)
+    path = journal(spool, conversation_id)
+    receiver.faults.extend(
+        [httpx.Response(200, json={"acked_through": 0}), httpx.Response(status)]
+    )
+
+    uploader = start(receiver)
+    try:
+        await until(lambda: len(receiver.requests) == 2)
+        await asyncio.sleep(0.5)
+    finally:
+        await uploader.close()
+
+    assert len(receiver.requests) == 2
+    assert path.exists()
+
+
+async def test_transient_errors_retry_and_honor_retry_after(spool, receiver):
+    conversation_id = uuid4()
+    capture(conversation_id, 1)
+    path = journal(spool, conversation_id)
+    receiver.faults.extend(
+        [
+            httpx.Response(503, headers={"Retry-After": "0"}),
+            httpx.Response(429, headers={"Retry-After": "0"}),
+        ]
+    )
+
+    uploader = start(receiver)
+    try:
+        await until(lambda: not path.exists())
+    finally:
+        await uploader.close()
+
+    assert [method for method, _, _ in receiver.requests] == [
+        "GET",
+        "GET",
+        "GET",
+        "POST",
+    ]
+
+
+async def test_shutdown_is_bounded(spool, receiver):
+    capture(uuid4(), 1)
+    receiver.hang = True
+    uploader = start(receiver)
+    await until(lambda: len(receiver.requests) == 1)
+
+    started = time.monotonic()
+    await uploader.close()
+
+    assert time.monotonic() - started < 4
+
+
+async def test_shutdown_sends_what_is_left(spool, receiver, monkeypatch):
+    monkeypatch.setattr(trajectory_upload, "_SCAN_SECONDS", 3600)
+    uploader = start(receiver)
+    await asyncio.sleep(0.1)
+    conversation_id = uuid4()
+    capture(conversation_id, 2)
+    path = journal(spool, conversation_id)
+
+    await uploader.close()
+
+    assert receiver.captures[f"{conversation_id.hex}/{path.stem}"].acked_through == 4
+
+
+async def test_session_key_and_protocol_headers_are_sent(spool):
+    seen: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.method == "GET":
+            return httpx.Response(200, json={"acked_through": 0})
+        return httpx.Response(200, json={"acked_through": 3})
+
+    conversation_id = uuid4()
+    capture(conversation_id, 1)
+    path = journal(spool, conversation_id)
+    uploader = TrajectoryUploader.start(
+        "session-key", transport=httpx.MockTransport(handler)
+    )
+    assert uploader is not None
+    try:
+        await until(lambda: not path.exists())
+    finally:
+        await uploader.close()
+
+    get, post = seen
+    assert str(get.url) == (
+        f"http://cloud.test/api/v1/webhooks/trajectories/"
+        f"{conversation_id.hex}/{path.stem}"
+    )
+    assert post.url.params["first"] == "1"
+    assert post.headers["X-Session-API-Key"] == "session-key"
+    assert post.headers["Content-Type"] == "application/x-ndjson"
+    assert post.content.count(b"\n") == 3
+
+
+def test_not_started_without_configuration(monkeypatch):
+    monkeypatch.delenv(CLOUD_URL_ENV, raising=False)
+    assert TrajectoryUploader.start("session-key") is None

@@ -139,3 +139,5 @@ In the event-store bucket, never touching event objects:
   <journal.sqlite3> [-o rows.ndjson]` writes the same rows.
 - Problems are tags, never errors: no `capture_end` (open capture), `seq` gaps,
   missing payloads, `capture_gap` rows, several captures of one conversation.
+- `tests/agent_server/fixtures/trajectory/*.ndjson` are golden journals made by a
+  real capture (tool call, retry, streamed call, `spool_lost`).
