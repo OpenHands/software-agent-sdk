@@ -20,6 +20,7 @@ from openhands.sdk.tool.spec import Tool
 
 
 if TYPE_CHECKING:
+    from openhands.sdk.agent.model_defaults import ModelAgentDefaults
     from openhands.sdk.tool.tool import ToolDefinition
 
 
@@ -44,21 +45,27 @@ def resolve_tool_specs(
     tools: Sequence[Tool] | None,
     *,
     enable_browser: bool = False,
+    model_defaults: "ModelAgentDefaults | None" = None,
 ) -> list[Tool]:
     """Resolve ``tools`` to specs: ``None`` is the standard set, a list is kept."""
     if tools is not None:
         return list(tools)
     return [
-        *_preset_specs(enable_browser=enable_browser),
+        *_preset_specs(enable_browser=enable_browser, model_defaults=model_defaults),
         Tool(name=SWITCH_LLM_TOOL_NAME),
     ]
 
 
 def launch_tool_specs(
-    tools: Sequence[Tool] | None, *, browser_available: bool
+    tools: Sequence[Tool] | None,
+    *,
+    browser_available: bool,
+    model_defaults: "ModelAgentDefaults | None" = None,
 ) -> list[Tool]:
     """Resolve ``tools`` for a runtime, leaving out a browser it cannot run."""
-    resolved = resolve_tool_specs(tools, enable_browser=browser_available)
+    resolved = resolve_tool_specs(
+        tools, enable_browser=browser_available, model_defaults=model_defaults
+    )
     if browser_available:
         return resolved
     return [tool for tool in resolved if tool.name != BROWSER_TOOL_NAME]
@@ -112,8 +119,20 @@ def reject_builtin_params(tools: Sequence[Tool]) -> None:
             raise ValueError(f"Tool {tool.name!r} does not accept parameters")
 
 
-def _preset_specs(*, enable_browser: bool) -> list[Tool]:
-    specs = [Tool(name=name) for name in DEFAULT_EXEC_TOOL_NAMES]
+def _preset_specs(
+    *,
+    enable_browser: bool,
+    model_defaults: "ModelAgentDefaults | None" = None,
+) -> list[Tool]:
+    if model_defaults is None:
+        specs = [Tool(name=name) for name in DEFAULT_EXEC_TOOL_NAMES]
+    else:
+        specs = [
+            Tool(name="terminal"),
+            *(Tool(name=name) for name in model_defaults.file_tools),
+        ]
+        if model_defaults.include_task_tracker:
+            specs.append(Tool(name="task_tracker"))
     if enable_browser:
         specs.append(Tool(name=BROWSER_TOOL_NAME))
     return specs
@@ -123,6 +142,7 @@ def default_tool_specs(
     *,
     enable_sub_agents: bool = False,
     enable_browser: bool = False,
+    model_defaults: "ModelAgentDefaults | None" = None,
 ) -> list[Tool]:
     """Default tool specs for an OpenHands agent whose settings carry no tools.
 
@@ -130,7 +150,7 @@ def default_tool_specs(
     Browser is off by default (see :data:`BROWSER_TOOL_NAME` — the serving
     layer enables it where it can actually run).
     """
-    specs = _preset_specs(enable_browser=enable_browser)
+    specs = _preset_specs(enable_browser=enable_browser, model_defaults=model_defaults)
     if enable_sub_agents:
         specs.append(Tool(name=SUB_AGENT_TOOL_NAME))
     return specs

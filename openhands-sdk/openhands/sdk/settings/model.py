@@ -1685,10 +1685,24 @@ class OpenHandsAgentSettings(AgentSettingsBase):
             )
             agent = settings.create_agent()
         """
-        from openhands.sdk.agent import Agent
+        from openhands.sdk.agent import (
+            CONCISE_FLAT_FILE_PROMPT,
+            Agent,
+            get_agent_defaults_for_llm,
+        )
         from openhands.sdk.llm.auth.openai import create_subscription_llm_from_config
+        from openhands.sdk.tool.defaults import selects_tool
 
-        specs = merge_duplicate_tools(resolve_tool_specs(self.tools))
+        llm = create_subscription_llm_from_config(self.llm)
+        model_defaults = get_agent_defaults_for_llm(llm)
+        specs = merge_duplicate_tools(
+            resolve_tool_specs(self.tools, model_defaults=model_defaults)
+        )
+        system_prompt_filename = model_defaults.system_prompt_filename
+        if system_prompt_filename == CONCISE_FLAT_FILE_PROMPT and not selects_tool(
+            specs, "file_tool_set"
+        ):
+            system_prompt_filename = "system_prompt.j2"
         include_default_tools = [tool.__name__ for tool in BUILT_IN_TOOLS]
         tools: list[Tool] = []
         for spec in specs:
@@ -1721,13 +1735,17 @@ class OpenHandsAgentSettings(AgentSettingsBase):
             ]
             tools.append(Tool(name=ClassifyAndSwitchLLMTool.__name__, params=params))
 
-        llm = create_subscription_llm_from_config(self.llm)
         condenser = self.build_condenser(llm)
         return Agent(
             llm=llm,
             tools=tools,
             mcp_config=self.mcp_config,
             include_default_tools=include_default_tools,
+            system_prompt_filename=system_prompt_filename,
+            include_action_summary=model_defaults.include_action_summary,
+            include_security_risk_prediction=(
+                model_defaults.include_security_risk_prediction
+            ),
             agent_context=self.agent_context,
             persona=self.persona,
             condenser=condenser,

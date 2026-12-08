@@ -21,6 +21,7 @@ from pydantic import (
     model_validator,
 )
 
+from openhands.sdk.agent.model_defaults import CONCISE_FLAT_FILE_PROMPT
 from openhands.sdk.context.agent_context import AgentContext
 from openhands.sdk.context.condenser import CondenserBase
 from openhands.sdk.context.prompts.presets import PromptPreset, create_registry
@@ -88,6 +89,7 @@ _PRESET_BY_FILENAME: dict[str, PromptPreset] = {
     "system_prompt_planning.j2": PromptPreset.PLANNING,
     PROJECT_COORDINATOR_PROMPT: PromptPreset.PROJECT_COORDINATOR,
     PROJECT_WORKER_PROMPT: PromptPreset.PROJECT_WORKER,
+    CONCISE_FLAT_FILE_PROMPT: PromptPreset.CONCISE_FLAT_FILE,
 }
 
 
