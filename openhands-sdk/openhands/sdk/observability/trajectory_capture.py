@@ -1,16 +1,10 @@
-"""Record a conversation's trajectory: events, runs, model attempts and tools.
-
-Capture is on only when ``OPENHANDS_TRAJECTORY_SPOOL`` is set. Every hook is a
-no-op without an active capture, never blocks, and never raises: a capture
-problem records a gap and stops the capture, never the agent.
-"""
+"""Record conversations' events, runs, model attempts and tools into journals."""
 
 from __future__ import annotations
 
 import asyncio
 import inspect
 import itertools
-import json
 import math
 import os
 import shutil
@@ -35,8 +29,6 @@ from openhands.sdk.observability.trajectory_journal import (
     JournalWriter,
     Payload,
     Row,
-    canonical,
-    measure,
 )
 
 
@@ -154,7 +146,7 @@ class TrajectoryCapture:
         if self._conversation_id is not None:
             data["conversation_id"] = self._conversation_id
         run = _RUN.get()
-        row = Row(kind, data, run[1] if run is not None and run[0] is self else None)
+        row = Row(kind, data, run[1] if run and run[0] is self._writer else None)
         if row_id is not None:
             row.id = row_id
         self._writer.submit(row)
@@ -242,7 +234,7 @@ class TrajectoryCapture:
 _CAPTURE: ContextVar[TrajectoryCapture | None] = ContextVar(
     "trajectory_capture", default=None
 )
-_RUN: ContextVar[tuple[TrajectoryCapture, str] | None] = ContextVar(
+_RUN: ContextVar[tuple[JournalWriter, str] | None] = ContextVar(
     "trajectory_run", default=None
 )
 _ATTEMPT: ContextVar[_Attempt | None] = ContextVar("trajectory_attempt", default=None)
@@ -262,10 +254,7 @@ def suppress_capture() -> Iterator[None]:
 
 @contextmanager
 def bind_capture(owner: object) -> Iterator[None]:
-    """Record model calls made in this scope into ``owner``'s capture.
-
-    ``owner`` is a capture, a conversation or None.
-    """
+    """Record model calls in this scope into the capture of ``owner`` (or none)."""
     capture = (
         owner
         if isinstance(owner, TrajectoryCapture)
@@ -304,7 +293,7 @@ def capture_run(
             yield
         return
     capture_token = _CAPTURE.set(capture)
-    run_token = _RUN.set((capture, uuid.uuid4().hex))
+    run_token = _RUN.set((capture._writer, uuid.uuid4().hex))
     capture._run_start()
     try:
         yield
@@ -364,12 +353,6 @@ def record_batch_interrupted(
         capture._tool_batch_interrupted(actions, completed)
 
 
-def _plain(item: object) -> Any:
-    if isinstance(item, BaseModel):
-        return item.model_dump(mode="json", warnings=False)
-    return json.loads(canonical(item))
-
-
 def _cost_header(source: object) -> str | None:
     hidden = getattr(source, "_hidden_params", None)
     hidden = hidden if isinstance(hidden, Mapping) else {}
@@ -400,8 +383,7 @@ class _Attempt:
         self._request_id = request_id
         self._number = number
         self._started = False
-        self._fragments: list[Any] = []
-        self._fragment_bytes = 2
+        self._fragments: list[Payload] = []
         self._truncated = False
         self._raw_response: str | None = None
         self._cost_header: str | None = None
@@ -482,15 +464,13 @@ class _Attempt:
         self._cost_header = _cost_header(response) or self._cost_header
         self._capture._record(
             "attempt_response",
-            {"attempt_id": self.id, "body": Payload(_plain(response), owned=True)},
+            {"attempt_id": self.id, "body": Payload(response)},
         )
 
     @_guarded
     def fragment(self, item: object) -> None:
         if len(self._fragments) < _MAX_FRAGMENTS:
-            fragment = _plain(item)
-            self._fragments.append(fragment)
-            self._fragment_bytes += measure(fragment)
+            self._fragments.append(Payload(item))
         else:
             self._truncated = True
 
@@ -539,9 +519,7 @@ class _Attempt:
                     "attempt_id": self.id,
                     "count": len(self._fragments),
                     "truncated": self._truncated,
-                    "fragments": Payload(
-                        self._fragments, owned=True, size=self._fragment_bytes
-                    ),
+                    "fragments": Payload.collect(self._fragments),
                 },
             )
         if error is None:

@@ -14,16 +14,26 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
+from pydantic import BaseModel
 
 from openhands.sdk import Agent, Tool
 from openhands.sdk.conversation import LocalConversation
 from openhands.sdk.event import ObservationEvent
 from openhands.sdk.llm import Message, MessageToolCall
 from openhands.sdk.observability import trajectory_capture, trajectory_journal
-from openhands.sdk.observability.trajectory_capture import TrajectoryCapture
+from openhands.sdk.observability.trajectory_capture import (
+    TrajectoryCapture,
+    bind_capture,
+    capture_attempt,
+    capture_run,
+    record_fragment,
+    record_request,
+    record_response,
+)
 from openhands.sdk.observability.trajectory_journal import (
     SPOOL_ENV,
     SPOOL_MAX_BYTES_ENV,
+    Payload,
     last_row,
     spool_bytes,
 )
@@ -366,7 +376,17 @@ def test_second_writer_does_not_capture(spool, caplog):
     reopened = TrajectoryCapture.for_conversation(str(conversation_id), resumed=True)
     assert reopened is not None
     reopened.close()
-    assert len(journals(spool, conversation_id)) == 2
+    (new,) = [path for path in journals(spool, conversation_id) if path != journal]
+    assert kinds(rows(new)) == [
+        "capture_start",
+        "capture_gap:load_not_captured",
+        "capture_end",
+    ]
+    again = TrajectoryCapture.for_conversation(str(conversation_id), resumed=True)
+    assert again is not None
+    again.close()
+    (last,) = set(journals(spool, conversation_id)) - {journal, new}
+    assert kinds(rows(last)) == ["capture_start", "capture_end"]
 
 
 def test_starting_a_capture_does_not_wait_for_the_disk(spool, monkeypatch):
@@ -573,6 +593,92 @@ def test_persistent_write_fault_withholds_the_end(spool, monkeypatch):
         "capture_gap:unclean_reopen",
         "capture_end",
     ]
+
+
+def test_reopening_an_empty_journal_marks_the_lost_load(spool, monkeypatch):
+    def failing(self, rows):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    write = trajectory_journal.Journal.write
+    monkeypatch.setattr(trajectory_journal.Journal, "write", failing)
+    conversation_id = uuid4()
+    open_capture(conversation_id).close()
+    (journal,) = journals(spool, conversation_id)
+    assert rows(journal) == []
+
+    monkeypatch.setattr(trajectory_journal.Journal, "write", write)
+    reopened = TrajectoryCapture.for_conversation(str(conversation_id), resumed=True)
+    assert reopened is not None
+    reopened.close()
+    journal_rows = rows(journal)
+    assert kinds(journal_rows) == [
+        "capture_start",
+        "capture_gap:unclean_reopen",
+        "capture_end",
+    ]
+    assert journal_rows[0]["data"]["capture_id"] == journal.stem
+    assert (
+        journal_rows[1]["data"]["sdk_version"]
+        == (journal_rows[0]["data"]["sdk_version"])
+    )
+
+
+def test_unserializable_response_is_a_gap_not_a_stop(spool):
+    class Broken(BaseModel):
+        def model_dump(self, *args, **kwargs):
+            raise RuntimeError("cannot dump")
+
+    conversation_id = uuid4()
+    capture = open_capture(conversation_id)
+    with bind_capture(capture):
+
+        @capture_attempt("agent")
+        def call() -> None:
+            record_request({"messages": [], "stream": True}, "chat")
+            record_fragment(Broken())
+            record_response(Broken())
+
+        call()
+    assert capture.enabled
+    capture.event(message_event("after"))
+    capture.close()
+
+    journal_rows = rows(journals(spool, conversation_id)[0])
+    replaced = [
+        (row["data"]["kind"], row["data"]["row_kind"])
+        for row in journal_rows
+        if row["kind"] == "capture_gap"
+    ]
+    assert replaced == [
+        ("row_unencodable", "attempt_response"),
+        ("row_unencodable", "stream_fragment"),
+    ]
+    assert kinds(journal_rows)[-3:] == ["attempt_end", "event", "capture_end"]
+
+
+def test_sub_agent_rows_carry_the_parent_run_id(spool):
+    parent_id, child_id = uuid4(), uuid4()
+    parent = open_capture(parent_id)
+    with capture_run(parent, lambda: "finished"):
+        child = TrajectoryCapture.for_conversation(
+            str(child_id), resumed=False, delegated=True
+        )
+        assert child is not None
+        child.event(message_event("task"))
+    parent.close()
+
+    journal_rows = rows(journals(spool, parent_id)[0])
+    (run_id,) = [row["run_id"] for row in journal_rows if row["kind"] == "run_start"]
+    (event,) = [row for row in journal_rows if row["kind"] == "event"]
+    assert event["data"]["conversation_id"] == child_id.hex
+    assert event["run_id"] == run_id
+
+
+def test_a_model_encodes_the_same_borrowed_or_owned():
+    event = message_event("same")
+    borrowed = Payload(event).encode()
+    assert borrowed == Payload(event, owned=True).encode()
+    assert "null" not in borrowed.decode()
 
 
 def test_spool_budget_is_shared_by_concurrent_journals(spool, monkeypatch):
