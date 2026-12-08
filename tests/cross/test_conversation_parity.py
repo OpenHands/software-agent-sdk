@@ -25,11 +25,19 @@ import pytest
 from litellm.types.utils import Choices, Message as LiteLLMMessage, ModelResponse
 from pydantic import SecretStr
 
-from openhands.sdk import LLM, Agent, Conversation, Message, TextContent
+from openhands.sdk import (
+    LLM,
+    Agent,
+    Conversation,
+    LocalConversation,
+    Message,
+    TextContent,
+)
 from openhands.sdk.conversation.base import BaseConversation
 from openhands.sdk.event import (
     ActionEvent,
     AgentErrorEvent,
+    ConfirmationDecisionEvent,
     ConversationStateUpdateEvent,
     Event,
     MessageEvent,
@@ -226,7 +234,12 @@ def _confirm_then_reject(conversation: BaseConversation) -> dict[str, Any]:
     conversation.send_message("Plan, then answer.")
     conversation.run()
     waiting = conversation.state.execution_status.value
-    conversation.reject_pending_actions("Not now")
+    if isinstance(conversation, LocalConversation):
+        # The remote rejection is the user's explicit decision on the server;
+        # bare ``reject_pending_actions`` also serves automatic rejections.
+        conversation.decide_pending_actions(False, "Not now")
+    else:
+        conversation.reject_pending_actions("Not now")
     return {"confirmation_active": active, "status_while_waiting": waiting}
 
 
@@ -578,6 +591,8 @@ def _normalize(events: Sequence[Event]) -> list[tuple[Any, ...]]:
             detail = (event.tool_name, event.tool_call_id, event.rejection_reason)
         elif isinstance(event, ConversationErrorEvent):
             detail = (event.code, event.detail)
+        elif isinstance(event, ConfirmationDecisionEvent):
+            detail = (event.decision, [position.get(i) for i in event.action_ids])
         else:
             detail = None
         parent = position.get(event.parent_id) if event.parent_id else None
