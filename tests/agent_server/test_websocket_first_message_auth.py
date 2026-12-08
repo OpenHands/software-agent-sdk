@@ -9,6 +9,7 @@ from uuid import uuid4
 import pytest
 from fastapi import WebSocketDisconnect
 
+from openhands.agent_server.config import Config
 from openhands.agent_server.sockets import (
     _accept_authenticated_websocket,
     _is_auth_control_message,
@@ -523,3 +524,95 @@ async def test_bash_socket_error_send_failure_log_omits_exceptions(caplog):
 )
 def test_auth_control_message_has_only_protocol_fields(data, expected):
     assert _is_auth_control_message(data) is expected
+
+
+# -- JWT (public-key) auth --
+
+
+@pytest.fixture
+def jwt_config(es384) -> Config:
+    return Config(
+        session_api_keys=["sk-oh-valid"],
+        auth_public_keys=[es384.public_key_config(scopes=["api", "init"])],
+    )
+
+
+@pytest.mark.asyncio
+async def test_first_message_valid_jwt_is_accepted(jwt_config, es384):
+    ws = _make_mock_websocket()
+    ws.receive_text.return_value = json.dumps({"type": "auth", "token": es384.token()})
+
+    assert await _accept_authenticated_websocket(ws, None, jwt_config) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "token",
+    [
+        "not-a-jwt",
+        pytest.param(None, id="init-scope"),
+    ],
+)
+async def test_first_message_bad_jwt_is_rejected(jwt_config, es384, token):
+    ws = _make_mock_websocket()
+    token = token or es384.token(scope="init")
+    ws.receive_text.return_value = json.dumps({"type": "auth", "token": token})
+
+    assert await _accept_authenticated_websocket(ws, None, jwt_config) is False
+    ws.close.assert_called_once_with(code=4001, reason="Authentication failed")
+
+
+@pytest.mark.asyncio
+async def test_first_message_session_key_still_accepted_next_to_public_keys(
+    jwt_config,
+):
+    ws = _make_mock_websocket()
+    ws.receive_text.return_value = json.dumps(
+        {"type": "auth", "session_api_key": "sk-oh-valid"}
+    )
+
+    assert await _accept_authenticated_websocket(ws, None, jwt_config) is True
+
+
+@pytest.mark.asyncio
+async def test_first_message_jwt_in_session_key_field_is_rejected(jwt_config, es384):
+    ws = _make_mock_websocket()
+    ws.receive_text.return_value = json.dumps(
+        {"type": "auth", "session_api_key": es384.token()}
+    )
+
+    assert await _accept_authenticated_websocket(ws, None, jwt_config) is False
+
+
+@pytest.mark.asyncio
+async def test_bearer_header_valid_jwt_is_accepted(jwt_config, es384):
+    ws = _make_mock_websocket(headers={"authorization": f"Bearer {es384.token()}"})
+
+    assert await _accept_authenticated_websocket(ws, None, jwt_config) is True
+    ws.accept.assert_called_once()
+    ws.receive_text.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_bearer_header_invalid_jwt_is_rejected_before_accept(jwt_config, es384):
+    ws = _make_mock_websocket(headers={"authorization": f"Bearer {es384.token(exp=1)}"})
+
+    assert await _accept_authenticated_websocket(ws, None, jwt_config) is False
+    ws.close.assert_called_once_with(code=4001, reason="Authentication failed")
+    ws.accept.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_bearer_header_init_scope_jwt_is_rejected(jwt_config, es384):
+    ws = _make_mock_websocket(
+        headers={"authorization": f"Bearer {es384.token(scope='init')}"}
+    )
+
+    assert await _accept_authenticated_websocket(ws, None, jwt_config) is False
+
+
+@pytest.mark.asyncio
+async def test_query_param_jwt_is_rejected(jwt_config, es384):
+    ws = _make_mock_websocket()
+
+    assert await _accept_authenticated_websocket(ws, es384.token(), jwt_config) is False

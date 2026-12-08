@@ -1,10 +1,14 @@
 import asyncio
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 from starlette.websockets import WebSocket
 
-from openhands.agent_server.docker_runtime.proxy import _bridge_websocket_loop
+from openhands.agent_server.docker_runtime.proxy import (
+    _bridge_websocket_loop,
+    bridge_websocket,
+)
 from openhands.agent_server.persistence import ServerStores
 
 
@@ -278,3 +282,50 @@ async def test_http_request_keeps_the_client_body_framing(
     )
     assert [chunk async for chunk in response.body_iterator] == [b"ok"]
     assert seen == {"headers": expected_headers, "body": expected_body}
+
+
+@pytest.mark.asyncio
+async def test_bridge_authenticates_upstream_with_the_inner_key_only(monkeypatch):
+    connections = []
+
+    class Connect:
+        def __init__(self, url, *, additional_headers, subprotocols):
+            connections.append((url, additional_headers))
+
+        async def __aenter__(self):
+            return Upstream()
+
+        async def __aexit__(self, *_exc):
+            return None
+
+    monkeypatch.setattr(
+        "openhands.agent_server.docker_runtime.proxy.websockets.connect", Connect
+    )
+    incoming = asyncio.Queue()
+    await incoming.put({"type": "websocket.connect"})
+    await incoming.put({"type": "websocket.disconnect"})
+
+    async def send(_message):
+        return None
+
+    client = WebSocket(
+        {
+            "type": "websocket",
+            "headers": [(b"authorization", b"Bearer outer-jwt")],
+            "query_string": b"session_api_key=outer-key",
+        },
+        incoming.get,
+        send,
+    )
+    await client.accept()
+    target = SimpleNamespace(host="http://inner", api_key="inner-key")
+
+    await bridge_websocket(
+        client,
+        target,
+        upstream_path="/sockets/events/1?session_api_key=outer-key&after_seq=3",
+    )
+
+    [(url, headers)] = connections
+    assert headers == {"X-Session-API-Key": "inner-key"}
+    assert "outer-key" not in url

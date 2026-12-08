@@ -5,11 +5,13 @@ These endpoints are separate from the main API routes to handle WebSocket-specif
 authentication.  Three auth methods are supported (highest to lowest precedence):
 
 1. **First-message auth** (recommended): The client sends
+   ``{"type": "auth", "token": "<jwt>"}`` (a signed JWT with the ``api`` scope) or
    ``{"type": "auth", "session_api_key": "..."}`` as the very first WebSocket
    frame after the connection opens.  This keeps tokens out of URLs and
    therefore out of reverse-proxy / load-balancer access logs.
 2. Query parameter ``session_api_key`` — deprecated, kept for backwards compat.
-3. ``X-Session-API-Key`` header — for non-browser clients.
+3. ``X-Session-API-Key`` header or ``Authorization: Bearer <jwt>`` header — for
+   non-browser clients.
 """
 
 import asyncio
@@ -62,6 +64,13 @@ bash_sockets_router = APIRouter(prefix="/sockets", tags=["WebSockets"])
 logger = logging.getLogger(__name__)
 
 
+def _websocket_bearer_token(websocket: WebSocket) -> str | None:
+    scheme, _, credentials = websocket.headers.get("authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not credentials.strip():
+        return None
+    return credentials.strip()
+
+
 def _resolve_websocket_session_api_key(
     websocket: WebSocket,
     session_api_key: str | None,
@@ -99,30 +108,33 @@ async def _accept_authenticated_websocket(
 
     Authentication is attempted in the following order:
 
-    1. Query parameter / header (legacy, deprecated).
-    2. First-message auth — the client sends
-       ``{"type": "auth", "session_api_key": "..."}`` as the first frame.
+    1. Query parameter / ``X-Session-API-Key`` / ``Authorization: Bearer``.
+       The query parameter is deprecated.
+    2. First-message auth — the client sends ``{"type": "auth", "token": "<jwt>"}``
+       or ``{"type": "auth", "session_api_key": "..."}`` as the first frame.
 
     The WebSocket is always *accepted* before first-message auth is attempted
     because raw WebSocket requires ``accept()`` before any frames can be read.
     """
-    resolved_key = _resolve_websocket_session_api_key(websocket, session_api_key)
-
     # Nothing presented: only a server that requires no credential passes.
     if authenticate(config) is not None:
         await websocket.accept()
         return True
 
-    # Legacy path: key supplied via query param or header.
-    if resolved_key is not None:
-        if authenticate(config, resolved_key) is not None:
-            logger.warning(
-                "session_api_key passed via query param or header is deprecated. "
-                "Use first-message auth instead."
-            )
+    resolved_key = _resolve_websocket_session_api_key(websocket, session_api_key)
+    bearer_token = _websocket_bearer_token(websocket)
+
+    # Credential supplied on the upgrade request (query param or headers).
+    if resolved_key is not None or bearer_token is not None:
+        if authenticate(config, resolved_key, bearer_token=bearer_token) is not None:
+            if resolved_key is not None:
+                logger.warning(
+                    "session_api_key passed via query param or header is "
+                    "deprecated. Use first-message auth instead."
+                )
             await websocket.accept()
             return True
-        logger.warning("WebSocket authentication failed: invalid API key")
+        logger.warning("WebSocket authentication failed: invalid credential")
         await websocket.close(code=4001, reason="Authentication failed")
         return False
 
@@ -173,11 +185,16 @@ async def _accept_authenticated_websocket(
         )
         return False
     presented_key = data.get("session_api_key")
+    presented_token = data.get("token")
     if (
-        not isinstance(presented_key, str)
-        or authenticate(config, presented_key) is None
+        authenticate(
+            config,
+            presented_key if isinstance(presented_key, str) else None,
+            bearer_token=presented_token if isinstance(presented_token, str) else None,
+        )
+        is None
     ):
-        logger.warning("WebSocket first-message auth failed: invalid API key")
+        logger.warning("WebSocket first-message auth failed: invalid credential")
         await _safe_close_websocket(
             websocket, code=4001, reason="Authentication failed"
         )

@@ -16,74 +16,18 @@ from openhands.agent_server.api import create_app
 from openhands.agent_server.auth import CredentialKind, auth_enabled, authenticate
 from openhands.agent_server.config import Config
 from openhands.agent_server.jwt_auth import AuthPublicKey
-
-
-ISSUER = "https://issuer.example"
-AUDIENCE = "agent-server"
-
-
-class Issuer:
-    """A token issuer holding the private key; the server only gets the public."""
-
-    def __init__(self, key: jwk.ECKey | jwk.OKPKey, alg: str, kid: str):
-        self.key = key
-        self.alg = alg
-        self.kid = kid
-
-    def public_key_config(self, **overrides) -> AuthPublicKey:
-        fields = {
-            "kid": self.kid,
-            "public_key": self.key.as_pem(private=False).decode(),
-            "issuer": ISSUER,
-            "audience": AUDIENCE,
-        }
-        return AuthPublicKey(**{**fields, **overrides})
-
-    def token(self, *, header: dict | None = None, **claims) -> str:
-        now = int(time.time())
-        payload = {
-            "iss": ISSUER,
-            "aud": AUDIENCE,
-            "sub": "orchestrator",
-            "scope": "api",
-            "nbf": now - 5,
-            "exp": now + 300,
-            **claims,
-        }
-        payload = {name: value for name, value in payload.items() if value is not None}
-        return jwt.encode(
-            {"alg": self.alg, "kid": self.kid, **(header or {})},
-            payload,
-            self.key,
-            algorithms=[self.alg],
-        )
-
-
-@pytest.fixture
-def es384() -> Issuer:
-    return Issuer(jwk.ECKey.generate_key("P-384"), "ES384", "ec-1")
-
-
-@pytest.fixture
-def eddsa() -> Issuer:
-    return Issuer(jwk.OKPKey.generate_key("Ed25519"), "EdDSA", "ed-1")
+from tests.agent_server.conftest import (
+    AUDIENCE,
+    ISSUER,
+    Issuer,
+    bearer,
+    config_for,
+)
 
 
 def _segment(value: dict) -> str:
     raw = json.dumps(value).encode()
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
-
-
-def config_for(*issuers: Issuer, **overrides) -> Config:
-    return Config(
-        session_api_keys=[],
-        auth_public_keys=[issuer.public_key_config() for issuer in issuers],
-        **overrides,
-    )
-
-
-def bearer(token: str) -> dict[str, str]:
-    return {"Authorization": f"Bearer {token}"}
 
 
 def test_valid_token_authenticates_as_jwt_principal(es384):
