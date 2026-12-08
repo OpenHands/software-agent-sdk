@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import shutil
 import tempfile
 from dataclasses import dataclass
@@ -190,16 +189,17 @@ class InstallationManager[T: ExtensionProtocol]:
                     info.enabled = self.new_extensions_enabled
                 # POSIX rename() can't replace a non-empty directory, so the
                 # installed version moves aside first; roll back if the second
-                # rename fails.
+                # rename fails. On Windows the renames wait for lock-free
+                # readers holding a file inside the directory open.
                 replacing = install_path.exists()
                 if replacing:
-                    os.replace(install_path, backup_path)
+                    replace_retrying(install_path, backup_path)
                 try:
-                    os.replace(staged_path, install_path)
+                    replace_retrying(staged_path, install_path)
                 except OSError:
                     if replacing:
                         try:
-                            os.replace(backup_path, install_path)
+                            replace_retrying(backup_path, install_path)
                         except OSError:
                             previous_kept = True
                             raise

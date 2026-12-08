@@ -16,7 +16,6 @@ in via two atomic renames (POSIX can't atomically replace a non-empty
 directory in one rename), rolling back if the second fails.
 """
 
-import os
 import shutil
 import tempfile
 from contextlib import suppress
@@ -38,6 +37,7 @@ from openhands.sdk.extensions.installation import (
 )
 from openhands.sdk.extensions.installation.manager import DEFAULT_CACHE_DIR
 from openhands.sdk.logger import get_logger
+from openhands.sdk.utils.files import replace_retrying
 from openhands.sdk.utils.path import get_user_persistence_dir
 
 
@@ -423,13 +423,14 @@ def apply_canvas_extension_update(
 
             # POSIX rename() can't atomically replace a non-empty directory, so
             # the active bundle moves aside first; roll back if the second
-            # rename fails.
-            os.replace(install_path, backup_path)
+            # rename fails. On Windows the renames wait for readers outside the
+            # lock holding a file inside the bundle open.
+            replace_retrying(install_path, backup_path)
             try:
-                os.replace(staged_path, install_path)
+                replace_retrying(staged_path, install_path)
             except OSError:
                 try:
-                    os.replace(backup_path, install_path)
+                    replace_retrying(backup_path, install_path)
                 except OSError:
                     previous_kept = True
                     raise

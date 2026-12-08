@@ -1,5 +1,6 @@
 """Concurrency regression tests for installation metadata"""
 
+import errno
 import json
 import os
 import shutil
@@ -418,7 +419,7 @@ def test_list_cannot_run_between_the_swap_renames(
                 "list_installed loaded metadata between the swap renames"
             )
 
-    monkeypatch.setattr(manager_module.os, "replace", replace)
+    monkeypatch.setattr(os, "replace", replace)
 
     manager.update("magic-test")
 
@@ -466,7 +467,7 @@ def test_load_between_the_swap_renames_does_not_load_a_disabled_extension(
         elif Path(dst) == install_path:
             swapped.set()
 
-    monkeypatch.setattr(manager_module.os, "replace", replace)
+    monkeypatch.setattr(os, "replace", replace)
 
     manager.update("magic-test")
 
@@ -486,10 +487,9 @@ def test_failed_swap_keeps_the_installed_version(
     monkeypatch: pytest.MonkeyPatch,
     failing_renames: set[int],
 ):
-    """A rename that fails during the swap (on Windows: a file in the
-    directory is open) must leave the previous version installed and its
-    metadata unchanged. If even the rollback fails, the previous version is
-    kept in the staging directory rather than deleted.
+    """A rename that fails during the swap must leave the previous version
+    installed and its metadata unchanged. If even the rollback fails, the
+    previous version is kept in the staging directory rather than deleted.
     """
     install_path = _install_disabled_with_new_version(manager, source_dir)
     real_replace = os.replace
@@ -499,15 +499,16 @@ def test_failed_swap_keeps_the_installed_version(
         if install_path in (Path(src), Path(dst)):
             renames.append((Path(src), Path(dst)))
             if len(renames) in failing_renames:
-                raise PermissionError(13, "simulated rename failure")
+                # Not a PermissionError, which Windows retries.
+                raise OSError(errno.EIO, "simulated rename failure")
         real_replace(src, dst)
 
-    monkeypatch.setattr(manager_module.os, "replace", replace)
+    monkeypatch.setattr(os, "replace", replace)
 
-    with pytest.raises(PermissionError, match="simulated rename failure"):
+    with pytest.raises(OSError, match="simulated rename failure"):
         manager.update("magic-test")
 
-    monkeypatch.setattr(manager_module.os, "replace", real_replace)
+    monkeypatch.setattr(os, "replace", real_replace)
     info = InstallationMetadata.load_from_dir(manager.installation_dir).extensions[
         "magic-test"
     ]
@@ -610,7 +611,7 @@ def test_uninstall_keeps_the_extension_when_its_directory_cannot_be_moved(
             raise OSError(16, "simulated busy directory")
         real_replace(src, dst)
 
-    monkeypatch.setattr(manager_module.os, "replace", replace)
+    monkeypatch.setattr(os, "replace", replace)
 
     with pytest.raises(OSError, match="simulated busy directory"):
         manager.uninstall("magic-test")
@@ -641,6 +642,39 @@ def test_uninstall_keeps_a_directory_with_an_open_file_intact(
         "extension.json",
     ]
     assert manager.get("magic-test") is not None
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Only Windows blocks moving open files")
+def test_update_waits_for_a_reader_to_close_a_file_in_the_installed_directory(
+    manager: InstallationManager[MockExtension],
+    source_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A lock-free reader (``load_installed()``) may hold a file inside the
+    installed directory open while the swap moves the directory aside."""
+    install_path = _install_disabled_with_new_version(manager, source_dir)
+    reader = (install_path / "extension.json").open()
+    closer = threading.Timer(0.05, reader.close)
+    real_replace = os.replace
+
+    def replace(src, dst) -> None:
+        if Path(src) == install_path and closer.ident is None:
+            closer.start()
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace)
+    try:
+        info = manager.update("magic-test")
+    finally:
+        if closer.ident is not None:
+            closer.join()
+        reader.close()
+
+    assert info is not None
+    assert (install_path / "new-version").exists()
+    recorded = manager.get("magic-test")
+    assert recorded is not None and recorded.enabled is False
+    assert _staging_dirs(manager) == []
 
 
 def test_uninstall_right_after_a_swap_does_not_look_like_a_failed_rollback(

@@ -680,6 +680,43 @@ def test_apply_leaves_no_backup_when_first_rename_fails(
     assert staged.is_dir()
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Only Windows blocks moving open files")
+def test_apply_waits_for_a_reader_to_close_a_file_in_the_active_bundle(
+    extension_dir: Path, installed: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A reader outside the lock (a listing's manifest read, a bundle download)
+    may hold a file inside the active bundle open while apply moves it aside."""
+    _write_extension(extension_dir, version="2.0.0")
+    check = check_canvas_extension_update("my-extension", installed_dir=installed)
+    assert check is not None
+    install_path = installed / "my-extension"
+    reader = (install_path / MANIFEST_FILENAME).open()
+    closer = threading.Timer(0.05, reader.close)
+    real_replace = os.replace
+
+    def replace(src, dst) -> None:
+        if Path(src) == install_path and closer.ident is None:
+            closer.start()
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace)
+    try:
+        result = apply_canvas_extension_update(
+            "my-extension",
+            resolved_ref=check.resolved_ref,
+            enabled=True,
+            installed_dir=installed,
+        )
+    finally:
+        if closer.ident is not None:
+            closer.join()
+        reader.close()
+
+    assert result is not None
+    assert _active_version(installed) == "2.0.0"
+    assert list((installed / ".staging").glob("my-extension.previous-*")) == []
+
+
 def test_apply_keeps_the_previous_bundle_when_the_rollback_fails(
     extension_dir: Path, installed: Path
 ):

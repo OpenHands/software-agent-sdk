@@ -581,7 +581,7 @@ def test_list_during_a_reinstall_keeps_an_enabled_extension_enabled(
             thread.start()
             assert list_waiting.wait(5)
 
-    monkeypatch.setattr(installation_manager.os, "replace", replace)
+    monkeypatch.setattr(os, "replace", replace)
 
     install_canvas_extension(
         source=str(source), installed_dir=installed_dir, force=True
