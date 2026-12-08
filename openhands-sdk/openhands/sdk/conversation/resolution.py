@@ -28,7 +28,7 @@ import re
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final, Literal
 
-from pydantic import BaseModel, Field, PrivateAttr
+from pydantic import BaseModel, Field
 
 from openhands.sdk.llm.decision import (
     Answer,
@@ -45,10 +45,6 @@ from openhands.sdk.llm.llm import LLM
 from openhands.sdk.llm.llm_profile_store import LLMProfileStore
 from openhands.sdk.llm.message import Message, TextContent
 from openhands.sdk.logger import get_logger
-from openhands.sdk.observability.trajectory_capture import (
-    OperationOwner,
-    capture_operation,
-)
 
 
 if TYPE_CHECKING:
@@ -314,23 +310,17 @@ class LLMDecisionModel(DecisionModel):
 
     llm: LLM = Field(description="The chat LLM that answers.")
     model: str = Field(default="llm", description="Name used for metrics and spans.")
-    _trajectory: OperationOwner = PrivateAttr(default="active")
 
     def send(self, state: Any, questions: Mapping[str, Question]) -> DecisionReply:
-        with capture_operation(
-            "resolution_judge",
-            "Answer decision questions about the outcome of a conversation",
-            capture=self._trajectory,
-        ):
-            response = self.llm.completion(
-                messages=[
-                    Message(role="system", content=[TextContent(text=_LLM_SYSTEM)]),
-                    Message(
-                        role="user",
-                        content=[TextContent(text=_llm_prompt(state, questions))],
-                    ),
-                ],
-            )
+        response = self.llm.completion(
+            messages=[
+                Message(role="system", content=[TextContent(text=_LLM_SYSTEM)]),
+                Message(
+                    role="user",
+                    content=[TextContent(text=_llm_prompt(state, questions))],
+                ),
+            ],
+        )
         text = "".join(
             c.text for c in response.message.content if isinstance(c, TextContent)
         )

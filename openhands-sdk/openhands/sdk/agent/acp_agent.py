@@ -132,10 +132,7 @@ from openhands.sdk.llm import LLM, ImageContent, Message, MessageToolCall, TextC
 from openhands.sdk.logger import get_logger
 from openhands.sdk.mcp.config import MCPOAuthAuthCredential, MCPServer
 from openhands.sdk.observability.laminar import maybe_init_laminar, observe
-from openhands.sdk.observability.trajectory_capture import (
-    capture_operation,
-    record_capture_gap,
-)
+from openhands.sdk.observability.trajectory_capture import record_gap
 from openhands.sdk.settings.acp_providers import (
     ACP_PROVIDERS,
     ACPEnvConflictSpec,
@@ -3966,25 +3963,6 @@ class ACPAgent(AgentBase):
                 "acp_suffix_installed": True,
             }
 
-    @staticmethod
-    async def _prompt_acp_session(
-        conn: ClientSideConnection,
-        session_id: str,
-        prompt_blocks: list[Any],
-        *,
-        purpose: str,
-    ) -> PromptResponse | None:
-        with capture_operation(
-            "acp_prompt", purpose, expected_provider=False
-        ) as operation:
-            if operation is not None:
-                record_capture_gap(
-                    "acp_internal_model_calls",
-                    "UnobservableProvider",
-                    operation_id=operation.id,
-                )
-            return await conn.prompt(session_id=session_id, prompt=prompt_blocks)
-
     async def _do_acp_prompt(self, prompt_blocks: list[Any]) -> PromptResponse | None:
         """One ACP ``conn.prompt`` round-trip + UsageUpdate sync.
 
@@ -4003,12 +3981,8 @@ class ACPAgent(AgentBase):
         conn = self._conn
         session_id = self._session_id
         usage_sync = self._client.prepare_usage_sync(session_id)
-        response = await self._prompt_acp_session(
-            conn,
-            session_id,
-            prompt_blocks,
-            purpose="Run the next turn in the ACP agent",
-        )
+        record_gap("acp_unobserved")
+        response = await conn.prompt(session_id=session_id, prompt=prompt_blocks)
         if self._client.get_turn_usage_update(session_id) is None:
             try:
                 await asyncio.wait_for(usage_sync.wait(), timeout=_USAGE_UPDATE_TIMEOUT)
@@ -4751,11 +4725,9 @@ class ACPAgent(AgentBase):
             try:
                 fork_t0 = time.monotonic()
                 usage_sync = client.prepare_usage_sync(fork_session_id)
-                response = await self._prompt_acp_session(
-                    conn,
-                    fork_session_id,
-                    [TextContentBlock(text=question)],
-                    purpose="Answer a follow-up question using the ACP session",
+                response = await conn.prompt(
+                    session_id=fork_session_id,
+                    prompt=[TextContentBlock(text=question)],
                 )
                 if client.get_turn_usage_update(fork_session_id) is None:
                     try:

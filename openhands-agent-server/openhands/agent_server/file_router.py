@@ -164,9 +164,6 @@ def _download_file(path: str) -> FileResponse:
 
 
 _TRAJECTORY_EXCLUDED_TOP_DIRS = frozenset({"acp"})
-_TRAJECTORY_CHECKPOINT = re.compile(
-    r"\.trajectory-[a-f0-9-]{36}\.zip(?:\.writer\.lock)?"
-)
 _TRAJECTORY_TEMP_ZIP_NAME = re.compile(r"\.[0-9a-f]{32}-\w+\.zip")
 _TRAJECTORY_TEMP_ZIP_MAX_AGE_SECONDS = 60 * 60
 _TRAJECTORY_ZIP_EXECUTOR = ThreadPoolExecutor(
@@ -212,7 +209,7 @@ def _create_zip_from_directory(source_dir: Path, output_path: Path) -> None:
                     _TRAJECTORY_EXCLUDED_TOP_DIRS
                 ):
                     continue
-                if is_temp_file(path) or _TRAJECTORY_CHECKPOINT.fullmatch(path.name):
+                if is_temp_file(path):
                     # A save in progress (or left by a crash), from
                     # atomic_write_text or the lease's owner_lease.tmp; the
                     # file it replaces is archived.

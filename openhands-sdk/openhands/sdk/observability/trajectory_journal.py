@@ -1,420 +1,494 @@
+"""The trajectory journal: one SQLite file per capture, written by one thread.
+
+The row format, spool layout and upload protocol are described in
+``openhands/agent_server/persistence/trajectory.md``.
+"""
+
 import hashlib
 import json
+import math
 import os
 import sqlite3
-from collections.abc import Callable, Iterator, Sequence
-from contextlib import ExitStack, closing, contextmanager
-from dataclasses import dataclass
+import sys
+import threading
+import time
+import uuid
+from collections import deque
+from collections.abc import Iterator, Sequence
+from contextlib import closing, contextmanager, suppress
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from itertools import zip_longest
 from pathlib import Path
-from threading import RLock
-from time import monotonic
-from typing import Any, Literal
-from uuid import uuid4
+from typing import Any
 
-from filelock import FileLock
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel
+
+from openhands.sdk.logger import get_logger
 
 
-SCHEMA_VERSION = 1
-Origin = Literal["interactive", "automation", "evaluation", "unknown"]
+if sys.platform != "win32":
+    import fcntl
 
 
-def encode(value: Any) -> bytes:
+logger = get_logger(__name__)
+
+SPOOL_ENV = "OPENHANDS_TRAJECTORY_SPOOL"
+SPOOL_MAX_BYTES_ENV = "OPENHANDS_TRAJECTORY_SPOOL_MAX_BYTES"
+MAX_ROW_BYTES = 32 * 1024 * 1024
+_DEFAULT_SPOOL_MAX_BYTES = 10 * 1024**3
+_MIN_JOURNAL_BYTES = 1024 * 1024
+_QUEUE_BYTES = 64 * 1024 * 1024
+_BATCH_BYTES = 8 * 1024 * 1024
+_BATCH_ROWS = 1000
+_LAZY_PAYLOAD_BYTES = 4096
+_CLOSE_SECONDS = 10.0
+_OPEN_SECONDS = 1.0
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS rows (
+    seq INTEGER PRIMARY KEY,
+    id TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL,
+    body BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS payloads (hash TEXT PRIMARY KEY);
+"""
+
+
+def canonical(value: Any) -> bytes:
+    try:
+        return _dumps(value)
+    except ValueError:
+        return _dumps(_finite(value))
+
+
+def _dumps(value: Any, **kwargs: Any) -> bytes:
     return json.dumps(
         value,
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
         allow_nan=False,
+        **kwargs,
     ).encode()
 
 
-def digest(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
+def _finite(value: Any) -> Any:
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {key: _finite(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite(item) for item in value]
+    return value
 
 
-class Record(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+class Payload:
+    """A body stored once per capture and referenced as ``{"$payload": sha256}``.
 
-    schema_version: int
-    sequence: int
-    conversation_id: str
-    run_id: str | None
-    kind: str
-    recorded_at: str
-    data: dict[str, Any]
+    Mutable values are encoded on construction; ``fresh`` values (immutable or
+    owned by the row) are encoded by the writer.
+    """
 
+    __slots__ = ("value", "encoded")
 
-@dataclass(frozen=True)
-class JournalEntry:
-    record_id: str
-    run_id: str | None
-    kind: str
-    recorded_at: str
-    data: bytes
-    blobs: tuple[tuple[str, bytes], ...]
+    def __init__(self, value: Any, *, fresh: bool = False) -> None:
+        self.value = value
+        self.encoded = None if fresh else canonical(value)
 
-    @classmethod
-    def prepare(
-        cls,
-        kind: str,
-        data: dict[str, Any],
-        *,
-        run_id: str | None = None,
-        record_id: str | None = None,
-        payloads: tuple[Any, ...] = (),
-    ) -> "JournalEntry":
-        blobs = tuple((digest(body), body) for body in map(encode, payloads))
-        if blobs:
-            data = {**data, "payload_refs": [key for key, _ in blobs]}
-        return cls(
-            record_id if record_id is not None else uuid4().hex,
-            run_id,
-            kind,
-            datetime.now(UTC).isoformat(),
-            encode(data),
-            blobs,
-        )
+    def resolve(self) -> bytes:
+        if self.encoded is None:
+            value = self.value
+            if isinstance(value, BaseModel):
+                value = value.model_dump(mode="json", exclude_none=True)
+            self.encoded = canonical(value)
+        return self.encoded
 
     @property
     def size(self) -> int:
-        return len(self.data) + sum(len(body) for _, body in self.blobs)
+        return _LAZY_PAYLOAD_BYTES if self.encoded is None else len(self.encoded)
+
+
+@dataclass(slots=True)
+class Row:
+    kind: str
+    data: dict[str, Any]
+    run_id: str | None = None
+    id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    time: float = field(default_factory=time.time)
+    size: int = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.size = 512 + sum(payload.size for payload in _payloads(self.data))
+
+
+def gap(kind: str, error: BaseException | None = None) -> Row:
+    error_type = type(error).__name__ if error is not None else None
+    return Row("capture_gap", {"kind": kind, "error_type": error_type})
+
+
+def _payloads(value: Any) -> Iterator[Payload]:
+    if isinstance(value, Payload):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _payloads(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _payloads(item)
+
+
+def _timestamp(seconds: float) -> str:
+    stamp = datetime.fromtimestamp(seconds, UTC).isoformat(timespec="microseconds")
+    return stamp.removesuffix("+00:00") + "Z"
+
+
+def lock(path: Path, *, directory: bool = False) -> int | None:
+    """Take an exclusive lock on ``path``; return its descriptor, or None if held."""
+    if sys.platform == "win32":
+        return None
+    fd = os.open(path, os.O_RDONLY if directory else os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 class Journal:
-    def __init__(
-        self,
-        root: Path,
-        conversation_id: str,
-        *,
-        writer: FileLock | None = None,
-        require_existing: bool = False,
-    ) -> None:
-        if writer is not None and not writer.is_locked:
-            raise RuntimeError("Trajectory journal requires writer ownership")
-        self.conversation_id = conversation_id
-        self.path = self.spool_path(root, conversation_id)
-        root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self._writer = writer
-        self._write_lock = RLock()
-        self._fenced = False
-        self._pid = os.getpid()
-        if require_existing:
-            with closing(_read_database(self.path)) as existing:
-                _inventory(existing)
-        os.close(os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600))
-        self._identity = self._file_identity()
-        self._uri = f"{self.path.absolute().as_uri()}?mode=rw"
-        with self._connect() as db:
-            db.execute("PRAGMA journal_mode = WAL")
-            db.executescript("""
-                CREATE TABLE IF NOT EXISTS records (
-                    sequence INTEGER PRIMARY KEY,
-                    record_id TEXT UNIQUE NOT NULL,
-                    body BLOB NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS payloads (
-                    hash TEXT PRIMARY KEY,
-                    body BLOB NOT NULL,
-                    first_sequence INTEGER NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS payloads_sequence_hash
-                    ON payloads (first_sequence, hash);
-                CREATE TABLE IF NOT EXISTS metadata (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL
-                );
-            """)
-            db.execute(
-                "INSERT OR IGNORE INTO metadata VALUES ('instance', ?)", (uuid4().hex,)
-            )
-            if writer is not None:
-                db.execute("DELETE FROM metadata WHERE key = 'fenced'")
-            self.instance_id: str = db.execute(
-                "SELECT value FROM metadata WHERE key = 'instance'"
+    """The writable journal of one capture; the caller holds its lock."""
+
+    def __init__(self, path: Path, *, max_bytes: int) -> None:
+        self.path = path
+        self._db = sqlite3.connect(
+            path, isolation_level=None, check_same_thread=False, timeout=5.0
+        )
+        try:
+            self._db.execute("PRAGMA journal_mode = WAL")
+            self._db.execute("PRAGMA synchronous = FULL")
+            self._db.executescript(_SCHEMA)
+            page_size = self._db.execute("PRAGMA page_size").fetchone()[0]
+            self._max_pages = max(max_bytes // page_size, 64)
+            self._db.execute(f"PRAGMA max_page_count = {self._max_pages}")
+            self.last_seq: int = self._db.execute(
+                "SELECT COALESCE(MAX(seq), 0) FROM rows"
             ).fetchone()[0]
+        except BaseException:
+            self._db.close()
+            raise
 
-    @staticmethod
-    def spool_path(root: Path, conversation_id: str) -> Path:
-        if (
-            not conversation_id
-            or Path(conversation_id).name != conversation_id
-            or conversation_id == ".."
-        ):
-            raise ValueError("Invalid journal conversation ID")
-        return root / f"{conversation_id}.sqlite3"
+    def allow_overrun(self) -> None:
+        """Leave room for the rows that record a full journal."""
+        self._max_pages += 64
+        self._db.execute(f"PRAGMA max_page_count = {self._max_pages}")
 
-    @staticmethod
-    def writer_lock(path: Path) -> FileLock:
-        return FileLock(
-            f"{path.resolve()}.writer.lock",
-            timeout=0,
-            mode=0o600,
-            thread_local=False,
-            preserve_lock_file=True,
-        )
-
-    def fence(self) -> None:
-        self._check_process()
-        with self._write_lock:
-            if self._fenced:
-                return
-            self._fenced = True
-            if self._writer is not None and self._writer.is_locked:
-                with self._connect() as db:
-                    db.execute("INSERT OR IGNORE INTO metadata VALUES ('fenced', '1')")
-
-    def backup(self, path: Path, *, deadline: Callable[[], float] | None = None) -> int:
-        def check_deadline(*_: int) -> None:
-            if deadline is not None and monotonic() >= deadline():
-                raise TimeoutError("Trajectory checkpoint backup deadline expired")
-
-        check_deadline()
-        timeout = 0.05 if deadline is not None else 5.0
-        with (
-            self._connect() as source,
-            closing(sqlite3.connect(path, timeout=timeout)) as target,
-        ):
-            if deadline is None:
-                source.backup(target)
-            else:
-                source.backup(target, pages=256, progress=check_deadline, sleep=0.05)
-            target.execute("PRAGMA journal_mode = DELETE")
-            return int(
-                target.execute(
-                    "SELECT COALESCE(MAX(sequence), 0) FROM records"
-                ).fetchone()[0]
-            )
-
-    @contextmanager
-    def _connect(self, *, timeout: float = 1.0) -> Iterator[sqlite3.Connection]:
-        self._check_file()
-        with closing(sqlite3.connect(self._uri, uri=True, timeout=timeout)) as db, db:
-            db.execute("PRAGMA synchronous = FULL")
-            yield db
-
-    def _file_identity(self) -> tuple[int, int]:
-        stat = self.path.stat()
-        return stat.st_dev, stat.st_ino
-
-    def _check_file(self) -> None:
-        if self._file_identity() != self._identity:
-            raise ValueError("Trajectory journal file was replaced")
-
-    def _check_process(self) -> None:
-        if self._pid != os.getpid():
-            raise RuntimeError("Trajectory journal writer belongs to another process")
-
-    def append(
-        self,
-        kind: str,
-        data: dict[str, Any],
-        *,
-        run_id: str | None = None,
-        record_id: str | None = None,
-        payloads: tuple[Any, ...] = (),
-    ) -> int:
-        entry = JournalEntry.prepare(
-            kind, data, run_id=run_id, record_id=record_id, payloads=payloads
-        )
-        with self.batch_writer() as write:
-            return write((entry,))[0]
-
-    @contextmanager
-    def batch_writer(
-        self, *, timeout: float = 1.0
-    ) -> Iterator[Callable[[Sequence[JournalEntry]], list[int]]]:
-        self._check_process()
-        with ExitStack() as stack:
-            owner = self._writer
-            if owner is None:
-                owner = stack.enter_context(self.writer_lock(self.path))
-            db = stack.enter_context(self._connect(timeout=timeout))
-            yield lambda entries: self._write_batch(db, owner, entries)
-
-    def _write_batch(
-        self, db: sqlite3.Connection, owner: FileLock, entries: Sequence[JournalEntry]
-    ) -> list[int]:
-        self._check_process()
-        with self._write_lock:
-            if self._fenced:
-                raise RuntimeError("Trajectory journal writer is fenced")
-            if not owner.is_locked:
-                raise RuntimeError("Trajectory journal writer ownership was released")
-            self._check_file()
-            with db:
-                sequences = self._insert_batch(db, entries)
-            self._check_file()
-            return sequences
-
-    def _insert_batch(
-        self, db: sqlite3.Connection, entries: Sequence[JournalEntry]
-    ) -> list[int]:
+    def write(self, rows: Sequence[Row]) -> None:
+        db = self._db
+        seq = self.last_seq
         db.execute("BEGIN IMMEDIATE")
-        if (
-            self._writer is None
-            and db.execute("SELECT 1 FROM metadata WHERE key = 'fenced'").fetchone()
-        ):
-            raise RuntimeError("Trajectory journal writer is fenced")
-        sequence = db.execute(
-            "SELECT COALESCE(MAX(sequence), 0) FROM records"
-        ).fetchone()[0]
-        sequences = []
-        for entry in entries:
-            existing = self._existing_sequence(db, entry)
-            if existing is not None:
-                sequences.append(existing)
-                continue
-            sequence += 1
-            self._insert_record(db, sequence, entry)
-            sequences.append(sequence)
-        return sequences
-
-    @staticmethod
-    def _existing_sequence(db: sqlite3.Connection, entry: JournalEntry) -> int | None:
-        existing = db.execute(
-            "SELECT body FROM records WHERE record_id = ?", (entry.record_id,)
-        ).fetchone()
-        if existing:
-            record = Record.model_validate_json(existing[0])
-            if (record.kind, record.data) != (entry.kind, json.loads(entry.data)):
-                raise ValueError("Conflicting journal record")
-            return record.sequence
-        return None
-
-    def _insert_record(
-        self, db: sqlite3.Connection, sequence: int, entry: JournalEntry
-    ) -> None:
-        record = Record(
-            schema_version=SCHEMA_VERSION,
-            sequence=sequence,
-            conversation_id=self.conversation_id,
-            run_id=entry.run_id,
-            kind=entry.kind,
-            recorded_at=entry.recorded_at,
-            data=json.loads(entry.data),
-        )
-        db.execute(
-            "INSERT INTO records VALUES (?, ?, ?)",
-            (sequence, entry.record_id, encode(record.model_dump())),
-        )
-        db.executemany(
-            "INSERT OR IGNORE INTO payloads VALUES (?, ?, ?)",
-            ((key, blob, sequence) for key, blob in entry.blobs),
-        )
-
-    @contextmanager
-    def read(
-        self, *, after: int = 0
-    ) -> Iterator[tuple[int, Iterator[tuple[Record, dict[str, Any]]]]]:
-        with self._connect() as db:
-            db.execute("BEGIN")
-            head = db.execute(
-                "SELECT COALESCE(MAX(sequence), 0) FROM records"
-            ).fetchone()[0]
-
-            def items() -> Iterator[tuple[Record, dict[str, Any]]]:
-                rows = db.execute(
-                    "SELECT body FROM records WHERE sequence > ? ORDER BY sequence",
-                    (after,),
+        try:
+            for row in rows:
+                if db.execute("SELECT 1 FROM rows WHERE id = ?", (row.id,)).fetchone():
+                    continue
+                seq += 1
+                body, hashes = self._encode(seq, row)
+                db.execute(
+                    "INSERT INTO rows VALUES (?, ?, ?, ?)",
+                    (seq, row.id, row.kind, body),
                 )
-                blobs = iter(
-                    db.execute(
-                        "SELECT hash, body, first_sequence FROM payloads"
-                        " WHERE first_sequence > ? ORDER BY first_sequence, hash",
-                        (after,),
-                    )
-                )
-                blob = next(blobs, None)
-                for (body,) in rows:
-                    record = Record.model_validate_json(body)
-                    payloads = {}
-                    while blob and blob[2] == record.sequence:
-                        key, raw, _ = blob
-                        if digest(raw) != key:
-                            raise ValueError("Corrupt journal payload")
-                        payloads[key] = json.loads(raw)
-                        blob = next(blobs, None)
-                    yield record, payloads
+                db.executemany("INSERT INTO payloads VALUES (?)", hashes)
+            db.execute("COMMIT")
+        except BaseException:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            raise
+        self.last_seq = seq
 
-            yield head, items()
+    def _encode(self, seq: int, row: Row) -> tuple[bytes, list[tuple[str]]]:
+        emitted: dict[str, bytes] = {}
 
-
-def checkpoint_extends(
-    spool: Path, checkpoint: Path, capture_id: str | None, through: int
-) -> bool:
-    with closing(_read_database(checkpoint)) as backup:
-        identity, backup_head = _inventory(backup)
-        if (
-            capture_id is not None and identity != capture_id
-        ) or backup_head != through:
-            raise ValueError("Trajectory checkpoint does not match the manifest")
-        if not spool.exists():
-            return True
-        with closing(_read_database(spool)) as local:
-            local_identity, local_head = _inventory(local)
-            if local_identity != identity:
-                raise ValueError("Local trajectory spool has a different identity")
-            prefix = min(local_head, backup_head)
-            for query in (
-                "SELECT sequence, record_id, body FROM records"
-                " WHERE sequence <= ? ORDER BY sequence",
-                "SELECT first_sequence, hash, body FROM payloads"
-                " WHERE first_sequence <= ? ORDER BY first_sequence, hash",
+        def reference(value: object) -> dict[str, str]:
+            if not isinstance(value, Payload):
+                raise TypeError(f"Cannot encode {type(value).__name__}")
+            encoded = value.resolve()
+            key = hashlib.sha256(encoded).hexdigest()
+            if (
+                key not in emitted
+                and not self._db.execute(
+                    "SELECT 1 FROM payloads WHERE hash = ?", (key,)
+                ).fetchone()
             ):
-                if any(
-                    a != b
-                    for a, b in zip_longest(
-                        local.execute(query, (prefix,)),
-                        backup.execute(query, (prefix,)),
-                    )
-                ):
-                    raise ValueError("Local trajectory spool diverges from checkpoint")
-    return backup_head > local_head
+                emitted[key] = encoded
+            return {"$payload": key}
+
+        try:
+            data = _dumps(row.data, default=reference)
+        except (TypeError, ValueError, RecursionError) as error:
+            return self._replace(seq, row, "row_unencodable", type(error).__name__)
+        payloads = b",".join(
+            b'"%s":%s' % (key.encode(), body) for key, body in emitted.items()
+        )
+        body = (
+            b'{"v":1,"seq":%d,"id":%s,"kind":%s,"time":%s,"run_id":%s,"data":%s,'
+            b'"payloads":{%s}}'
+            % (
+                seq,
+                _dumps(row.id),
+                _dumps(row.kind),
+                _dumps(_timestamp(row.time)),
+                _dumps(row.run_id),
+                data,
+                payloads,
+            )
+        )
+        if len(body) > MAX_ROW_BYTES:
+            return self._replace(seq, row, "row_too_large", None)
+        return body, [(key,) for key in emitted]
+
+    def _replace(
+        self, seq: int, row: Row, kind: str, error_type: str | None
+    ) -> tuple[bytes, list[tuple[str]]]:
+        data = {"kind": kind, "error_type": error_type, "row_kind": row.kind}
+        return self._encode(seq, Row("capture_gap", data, row.run_id, row.id, row.time))
+
+    def close(self) -> None:
+        self._db.close()
 
 
-def restore_checkpoint(spool: Path, checkpoint: Path) -> None:
-    if spool.exists():
-        with (
-            closing(_read_database(checkpoint)) as source,
-            closing(sqlite3.connect(spool, timeout=1)) as target,
+class JournalWriter:
+    """Owns one journal and its lock; a long-lived thread drains a bounded queue.
+
+    ``submit`` never blocks. Overflow, a write error or ``fail`` records a gap
+    when possible and stops accepting rows; only ``close`` waits, bounded.
+    """
+
+    def __init__(self, journal: Journal, lock_fd: int, capture_id: str) -> None:
+        self.path = journal.path
+        self.capture_id = capture_id
+        self.enabled = True
+        self._journal = journal
+        self._lock_fd = lock_fd
+        self._pid = os.getpid()
+        self._closing = False
+        self._cond = threading.Condition()
+        self._queue: deque[Row] = deque()
+        self._bytes = 0
+        self._thread = threading.Thread(
+            target=self._run, name="trajectory-writer", daemon=True
+        )
+        self._thread.start()
+
+    def submit(self, row: Row) -> None:
+        with self._cond:
+            if not self.enabled or self._closing or os.getpid() != self._pid:
+                return
+            if self._bytes + row.size > _QUEUE_BYTES:
+                self._disable("queue_overflow", None)
+            else:
+                self._push(row)
+
+    def fail(self, kind: str, error: BaseException | None) -> None:
+        with self._cond:
+            if self.enabled and not self._closing:
+                self._disable(kind, error)
+
+    def close(self) -> None:
+        with self._cond:
+            if self._closing:
+                return
+            self._closing = True
+            if os.getpid() == self._pid:
+                self._push(Row("capture_end", {}))
+        self._thread.join(_CLOSE_SECONDS)
+        if self._thread.is_alive():
+            logger.error(
+                "Trajectory journal %s was not written within %.0f s of closing",
+                self.path,
+                _CLOSE_SECONDS,
+            )
+
+    def _disable(self, kind: str, error: BaseException | None) -> None:
+        self.enabled = False
+        logger.error(
+            "Trajectory capture stopped for %s: %s (%s)",
+            self.path,
+            kind,
+            type(error).__name__ if error is not None else "no error",
+        )
+        self._push(gap(kind, error))
+
+    def _push(self, row: Row) -> None:
+        self._queue.append(row)
+        self._bytes += row.size
+        self._cond.notify()
+
+    def _run(self) -> None:
+        try:
+            while (batch := self._next_batch()) is not None:
+                try:
+                    self._journal.write(batch)
+                except Exception as error:
+                    self._write_failed(error)
+                with self._cond:
+                    self._bytes -= sum(row.size for row in batch)
+        finally:
+            self._journal.close()
+            os.close(self._lock_fd)
+
+    def _next_batch(self) -> list[Row] | None:
+        with self._cond:
+            while not self._queue:
+                if self._closing:
+                    return None
+                self._cond.wait()
+            batch: list[Row] = []
+            size = 0
+            while self._queue and len(batch) < _BATCH_ROWS:
+                if batch and size + self._queue[0].size > _BATCH_BYTES:
+                    break
+                batch.append(row := self._queue.popleft())
+                size += row.size
+            return batch
+
+    def _write_failed(self, error: Exception) -> None:
+        full = getattr(error, "sqlite_errorname", None) == "SQLITE_FULL"
+        kind = "spool_full" if full else "writer_failed"
+        logger.error(
+            "Trajectory journal %s write failed: %s (%s)",
+            self.path,
+            kind,
+            type(error).__name__,
+        )
+        with self._cond:
+            self.enabled = False
+            dropped = [row for row in self._queue if row.kind != "capture_end"]
+            self._bytes -= sum(row.size for row in dropped)
+            self._queue = deque(row for row in self._queue if row.kind == "capture_end")
+        try:
+            if full:
+                self._journal.allow_overrun()
+            self._journal.write([gap(kind, error)])
+        except Exception as gap_error:
+            logger.error(
+                "Could not record the gap in %s (%s)",
+                self.path,
+                type(gap_error).__name__,
+            )
+
+
+def open_writer(
+    spool: Path, conversation_hex: str, start: dict[str, Any], *, resumed: bool
+) -> JournalWriter | None:
+    """Open the conversation's capture: reopen an unfinished one, or start one.
+
+    Returns None when another writer holds it. ``start`` is the data of a new
+    capture's ``capture_start`` row.
+    """
+    folder = spool / conversation_hex
+    existed = folder.is_dir()
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    deadline = time.monotonic() + _OPEN_SECONDS
+    while (folder_fd := lock(folder, directory=True)) is None:
+        if time.monotonic() > deadline:
+            return None
+        time.sleep(0.01)
+    try:
+        lost = False
+        for path in sorted(folder.glob("*.sqlite3")):
+            try:
+                seq, kind = last_row(path)
+            except sqlite3.Error:
+                lost = lost or path.exists()
+                continue
+            if kind == "capture_end":
+                continue
+            fd = lock(path.with_suffix(".lock"))
+            if fd is None:
+                return None
+            first = [gap("unclean_reopen")] if seq else [_start_row(start, path.stem)]
+            return _start(spool, path, fd, first)
+        capture_id = uuid.uuid4().hex
+        fd = lock(folder / f"{capture_id}.lock")
+        assert fd is not None
+        first = [_start_row(start, capture_id)]
+        if lost or (resumed and not existed):
+            first.append(gap("spool_lost"))
+        return _start(spool, folder / f"{capture_id}.sqlite3", fd, first)
+    finally:
+        os.close(folder_fd)
+
+
+def _start_row(start: dict[str, Any], capture_id: str) -> Row:
+    return Row("capture_start", {**start, "capture_id": capture_id})
+
+
+def _start(spool: Path, path: Path, fd: int, first: list[Row]) -> JournalWriter:
+    try:
+        try:
+            budget = int(os.environ.get(SPOOL_MAX_BYTES_ENV, _DEFAULT_SPOOL_MAX_BYTES))
+        except ValueError:
+            budget = _DEFAULT_SPOOL_MAX_BYTES
+        remaining = budget - spool_bytes(spool)
+        size = path.stat().st_size if path.exists() else 0
+        journal = Journal(path, max_bytes=size + max(remaining, _MIN_JOURNAL_BYTES))
+    except BaseException:
+        os.close(fd)
+        raise
+    writer = JournalWriter(journal, fd, path.stem)
+    for row in first:
+        writer.submit(row)
+    if remaining < _MIN_JOURNAL_BYTES:
+        writer.fail("spool_full", None)
+    return writer
+
+
+@contextmanager
+def _read(path: Path) -> Iterator[sqlite3.Connection]:
+    uri = f"{path.absolute().as_uri()}?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as db:
+        yield db
+
+
+def last_row(path: Path) -> tuple[int, str | None]:
+    """Return the last ``seq`` and its kind; ``(0, None)`` for an empty journal."""
+    with _read(path) as db:
+        found = db.execute(
+            "SELECT seq, kind FROM rows ORDER BY seq DESC LIMIT 1"
+        ).fetchone()
+    return (found[0], found[1]) if found else (0, None)
+
+
+def iter_rows(path: Path, first: int = 1) -> Iterator[bytes]:
+    """Yield encoded rows from ``first`` on, without the trailing newline."""
+    with _read(path) as db:
+        for (body,) in db.execute(
+            "SELECT body FROM rows WHERE seq >= ? ORDER BY seq", (first,)
         ):
-            target.execute("PRAGMA synchronous = FULL")
-            source.backup(target)
-    else:
-        checkpoint.chmod(0o600)
-        os.replace(checkpoint, spool)
+            yield body
 
 
-def _read_database(path: Path) -> sqlite3.Connection:
-    return sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=1)
+def read_rows(path: Path, first: int, *, max_rows: int, max_bytes: int) -> list[bytes]:
+    """Return the rows of one upload: at most ``max_rows`` and ``max_bytes``."""
+    rows: list[bytes] = []
+    total = 0
+    with _read(path) as db:
+        for (body,) in db.execute(
+            "SELECT body FROM rows WHERE seq >= ? ORDER BY seq LIMIT ?",
+            (first, max_rows),
+        ):
+            if rows and total + len(body) + 1 > max_bytes:
+                break
+            rows.append(body)
+            total += len(body) + 1
+    return rows
 
 
-def _inventory(db: sqlite3.Connection) -> tuple[str, int]:
-    identity = db.execute(
-        "SELECT value FROM metadata WHERE key = 'instance'"
-    ).fetchone()
-    start, head, size = db.execute(
-        "SELECT COALESCE(MIN(sequence), 1), COALESCE(MAX(sequence), 0), COUNT(*)"
-        " FROM records"
-    ).fetchone()
-    if not identity or not identity[0] or start != 1 or head != size:
-        raise ValueError("Invalid trajectory spool metadata or sequence")
-    return identity[0], head
-
-
-def model_input(data: dict[str, Any], payloads: tuple[Any, ...]) -> dict[str, Any]:
-    if data["adapter"] == "critic":
-        (input_value,) = payloads
-        return {**data["parameters"], "input": input_value}
-    tools, *inputs = payloads
-    count = data["input_count"]
-    if count is not None and len(inputs) != count:
-        raise ValueError("Missing ordered model input")
-    return {
-        **data["parameters"],
-        "tools": tools,
-        data["input_key"]: data["input_value"] if count is None else inputs,
-    }
+def spool_bytes(spool: Path) -> int:
+    total = 0
+    for path in spool.glob("*/*"):
+        with suppress(OSError):
+            total += path.stat().st_size
+    return total

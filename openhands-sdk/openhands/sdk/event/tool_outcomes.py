@@ -1,7 +1,4 @@
 from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
-from contextvars import ContextVar
-from typing import Literal, TypedDict
 
 from openhands.sdk.event.base import Event
 from openhands.sdk.event.llm_convertible import (
@@ -14,52 +11,6 @@ from openhands.sdk.event.types import EventID, ToolCallID
 
 
 type ToolOutcome = AgentErrorEvent | ObservationEvent | UserRejectObservation
-type ToolStatus = Literal["success", "error", "cancelled", "rejected"]
-
-
-_TOOL_RESULT_EXECUTION: ContextVar[tuple[EventID, str] | None] = ContextVar(
-    "tool_result_execution", default=None
-)
-
-
-@contextmanager
-def bind_tool_result_execution(event_id: EventID, execution_id: str) -> Iterator[None]:
-    token = _TOOL_RESULT_EXECUTION.set((event_id, execution_id))
-    try:
-        yield
-    finally:
-        _TOOL_RESULT_EXECUTION.reset(token)
-
-
-class CommittedToolOutcome(TypedDict):
-    status: ToolStatus
-    execution_id: str | None
-
-
-def tool_outcome_status(event: ToolOutcome) -> ToolStatus:
-    if isinstance(event, ObservationEvent):
-        return "error" if event.observation.is_error else "success"
-    if isinstance(event, AgentErrorEvent):
-        return "cancelled" if event.cancelled else "error"
-    return "rejected"
-
-
-def committed_tool_outcome(
-    event: Event, *, copied: bool = False
-) -> CommittedToolOutcome | None:
-    if not isinstance(
-        event, (ObservationEvent, AgentErrorEvent, UserRejectObservation)
-    ):
-        return None
-    if isinstance(event, AgentErrorEvent) and (
-        event.action_id is None or (copied and not event.cancelled)
-    ):
-        return None
-    binding = _TOOL_RESULT_EXECUTION.get() if not copied else None
-    execution_id = (
-        binding[1] if binding is not None and binding[0] == event.id else None
-    )
-    return {"status": tool_outcome_status(event), "execution_id": execution_id}
 
 
 def iter_tool_outcome_candidates(

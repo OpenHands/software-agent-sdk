@@ -14,7 +14,6 @@ if TYPE_CHECKING:
     from openhands.sdk.conversation.conversation_stats import ConversationStats
     from openhands.sdk.llm import LLM
     from openhands.sdk.llm.call_context import LLMCallContext
-    from openhands.sdk.observability.trajectory_capture import TrajectoryCapture
 
 
 logger = logging.getLogger(__name__)
@@ -36,7 +35,6 @@ class HookManager:
         | ConversationVisualizerBase
         | None = None,
         conversation_stats: "ConversationStats | None" = None,
-        trajectory: "TrajectoryCapture | None" = None,
     ):
         self.config = config or HookConfig.load(working_dir=working_dir)
         self.executor = HookExecutor(
@@ -47,7 +45,6 @@ class HookManager:
             persistence_dir=persistence_dir,
             visualizer=visualizer,
             conversation_stats=conversation_stats,
-            trajectory=trajectory,
         )
         self.session_id = session_id
         self.working_dir = working_dir

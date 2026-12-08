@@ -70,7 +70,6 @@ from openhands.sdk.event.reaction import (
     find_reaction_target,
     reaction_target_text,
 )
-from openhands.sdk.event.tool_outcomes import committed_tool_outcome
 from openhands.sdk.hooks import (
     HookConfig,
     HookEventProcessor,
@@ -115,9 +114,8 @@ from openhands.sdk.observability.laminar import (
 )
 from openhands.sdk.observability.trajectory_capture import (
     TrajectoryCapture,
-    acapture_run,
-    capture_operation,
     capture_run,
+    captured,
 )
 from openhands.sdk.observability.utils import extract_action_name
 from openhands.sdk.plugin import (
@@ -331,7 +329,6 @@ class LocalConversation(BaseConversation):
         mcp_startup_budget: float | None = None,
         _parent_llm_call_context: LLMCallContext | None = None,
         _mcp_config_from_parent: bool = False,
-        _delegated_trajectory: TrajectoryCapture | None = None,
         **_: object,
     ):
         """Initialize the conversation.
@@ -414,6 +411,7 @@ class LocalConversation(BaseConversation):
         self._late_mcp_lock = threading.Lock()
         self._late_mcp_ready = []
         self._cleanup_complete = False
+        self._trajectory: TrajectoryCapture | None = None
         self._arun_task = None
         self._cancel_token = None
         # Counts pause() calls; run()/arun() compare it with the value they saw
@@ -545,11 +543,6 @@ class LocalConversation(BaseConversation):
                 self._state.ambient_plugin_skills = []
                 self._state.ambient_plugin_mcp_servers = []
         self.agent = agent
-        self._trajectory = _delegated_trajectory or TrajectoryCapture.from_environment(
-            str(desired_id),
-            self._state.persistence_dir,
-            resume=self._state._restored,
-        )
 
         # Default callback: persist every event to state
         def _default_callback(e):
@@ -558,14 +551,12 @@ class LocalConversation(BaseConversation):
             # regions), so updating state here is thread-safe.
             # Single chokepoint: stamps parent_id (catching any event a hook
             # swapped in downstream of _tree_stamping) and advances HEAD.
-            if self._trajectory is not None:
-                stamped = self._state._stamp_parent_id(e)
-                self._state.append_event(stamped)
-                self._trajectory.append_event(
-                    stamped, tool_outcome=committed_tool_outcome(stamped)
-                )
-            else:
+            if self._trajectory is None:
                 self._state.append_event(e)
+            else:
+                e = self._state._stamp_parent_id(e)
+                self._state.append_event(e)
+                self._trajectory.event(e)
 
         def _track_last_user_message(e):
             # Track user MessageEvent IDs here so hook callbacks (which may
@@ -708,6 +699,11 @@ class LocalConversation(BaseConversation):
             secret_values: dict[str, SecretValue] = {k: v for k, v in secrets.items()}
             self.update_secrets(secret_values)
 
+        self._trajectory = TrajectoryCapture.for_conversation(
+            str(self._state.id),
+            resumed=len(self._state.events) > 0,
+            delegated=_parent_llm_call_context is not None,
+        )
         atexit.register(self.close)
         self._start_observability_span(
             str(desired_id),
@@ -1140,15 +1136,6 @@ class LocalConversation(BaseConversation):
                 cipher=self._cipher,
             )
 
-            if fork_conv._trajectory is not None:
-                fork_conv._trajectory.append(
-                    "fork",
-                    {
-                        "parent_conversation_id": str(self._state.id),
-                        "from_event_id": from_event_id,
-                    },
-                )
-
             # Branch slice copies path_to_root(event) (root-first, re-rootable);
             # a full fork copies the whole log and inherits the source's HEAD.
             if from_event_id is not None:
@@ -1165,10 +1152,10 @@ class LocalConversation(BaseConversation):
                     _copy_event_for_fork(event, self._state.events)
                 )
                 fork_conv._state.events.append(copied)
-                if fork_conv._trajectory is not None:
-                    fork_conv._trajectory.append_event(
-                        copied, tool_outcome=committed_tool_outcome(copied, copied=True)
-                    )
+            if fork_conv._trajectory is not None:
+                fork_conv._trajectory.fork(
+                    str(self._state.id), from_event_id, list(fork_conv._state.events)
+                )
             fork_conv._state.leaf_event_id = fork_leaf
             # A full fork inherits the source's empty-HEAD state; a branch slice
             # roots HEAD at a real event (from_event_id), so it is never empty.
@@ -1662,7 +1649,6 @@ class LocalConversation(BaseConversation):
                 persistence_dir=hook_persistence_dir,
                 visualizer=self._visualizer,
                 conversation_stats=self._state.stats,
-                trajectory=self._trajectory,
             )
             self._on_event = self._tree_stamping(self._rules_injecting(raw_on_event))
             self._hook_processor.set_conversation_state(self._state)
@@ -1757,7 +1743,6 @@ class LocalConversation(BaseConversation):
             persistence_dir=hook_persistence_dir,
             visualizer=self._visualizer,
             conversation_stats=self._state.stats,
-            trajectory=self._trajectory,
         )
         self._on_event = self._tree_stamping(self._rules_injecting(raw_on_event))
         self._hook_processor.set_conversation_state(self._state)
@@ -2538,6 +2523,7 @@ class LocalConversation(BaseConversation):
         return new_agent
 
     @observe(name="conversation.send_message")
+    @captured
     def send_message(self, message: str | Message, sender: str | None = None) -> None:
         """Send a message to the agent.
 
@@ -2770,19 +2756,12 @@ class LocalConversation(BaseConversation):
         """
         with (
             llm_call_context_scope(self._llm_call_context),
-            capture_run(
-                self._trajectory, self._trajectory_head, self._trajectory_status
-            ),
+            capture_run(self._trajectory, self._execution_status),
         ):
             self._run()
 
-    def _trajectory_head(self) -> str | None:
-        with self._state:
-            return self._state.leaf_event_id
-
-    def _trajectory_status(self) -> str:
-        with self._state:
-            return self._state.execution_status.value
+    def _execution_status(self) -> str:
+        return self._state.execution_status.value
 
     def _run(self) -> None:
         """Implement :meth:`run` inside the active LLM context scope."""
@@ -2996,11 +2975,11 @@ class LocalConversation(BaseConversation):
         observation is patched with a synthetic ``AgentErrorEvent`` so
         the LLM conversation history stays consistent.
         """
-        with llm_call_context_scope(self._llm_call_context):
-            async with acapture_run(
-                self._trajectory, self._trajectory_head, self._trajectory_status
-            ):
-                await self._arun()
+        with (
+            llm_call_context_scope(self._llm_call_context),
+            capture_run(self._trajectory, self._execution_status),
+        ):
+            await self._arun()
 
     async def _arun(self) -> None:
         """Implement :meth:`arun` inside the active LLM context scope."""
@@ -3628,20 +3607,19 @@ class LocalConversation(BaseConversation):
                 ae.id,
                 ae.tool_name,
             )
-            error = AgentErrorEvent(
-                error=(
-                    "Tool call interrupted before completion. "
-                    "The conversation was paused."
-                ),
-                cancelled=True,
-                tool_name=ae.tool_name,
-                tool_call_id=ae.tool_call_id,
-                classification=AGENT_OUTCOME,
-                action_id=ae.id,
+            self._on_event(
+                AgentErrorEvent(
+                    error=(
+                        "Tool call interrupted before completion. "
+                        "The conversation was paused."
+                    ),
+                    cancelled=True,
+                    tool_name=ae.tool_name,
+                    tool_call_id=ae.tool_call_id,
+                    classification=AGENT_OUTCOME,
+                    action_id=ae.id,
+                )
             )
-            if self._trajectory is not None:
-                self._trajectory.append_tool_result(ae.id, "cancelled", error)
-            self._on_event(error)
 
     def pause(self) -> None:
         """Pause agent execution.
@@ -3733,29 +3711,17 @@ class LocalConversation(BaseConversation):
         with self._state:
             self._state.security_analyzer = analyzer
 
-    def _begin_trajectory_shutdown(self) -> None:
-        if self._trajectory is not None:
-            self._trajectory.begin_shutdown()
-
     def close(self) -> None:
         """Close the conversation and clean up all tool executors."""
         if self._cleanup_complete:
             return
-        self._begin_trajectory_shutdown()
-        capture = self._trajectory
         try:
             self._close()
-        except BaseException as error:
-            if capture is not None:
-                capture.mark_incomplete(error)
-            raise
         finally:
-            if capture is not None:
-                try:
-                    capture.checkpoint(self._state._write_guard, fence=True)
-                finally:
-                    capture.close()
+            if self._trajectory is not None:
+                self._trajectory.close()
 
+    @captured
     def _close(self) -> None:
         first_attempt = not self._cleanup_initiated
         if first_attempt:
@@ -3810,6 +3776,7 @@ class LocalConversation(BaseConversation):
         name="conversation.ask_agent",
         metadata={OPERATION_METADATA_KEY: "ask_agent"},
     )
+    @captured
     def ask_agent(self, question: str) -> str:
         """Ask the agent a simple, stateless question and get a direct LLM response.
 
@@ -3831,16 +3798,7 @@ class LocalConversation(BaseConversation):
         self._ensure_agent_ready()
 
         # Try agent-specific override first (e.g. ACPAgent uses fork_session)
-        if isinstance(self.agent, ACPAgent):
-            with capture_operation(
-                "ask_agent",
-                "Answer a follow-up question using the conversation history",
-                capture=self._trajectory,
-                expected_provider=False,
-            ):
-                agent_response = self.agent.ask_agent(question)
-        else:
-            agent_response = self.agent.ask_agent(question)
+        agent_response = self.agent.ask_agent(question)
         if agent_response is not None:
             return agent_response
 
@@ -3880,18 +3838,13 @@ class LocalConversation(BaseConversation):
             self.llm_registry.add(question_llm)
 
         # Tool schemas are part of the cached prefix even for a text-only question.
-        with capture_operation(
-            "ask_agent",
-            "Answer a follow-up question using the conversation history",
-            capture=self._trajectory,
-        ):
-            response = question_llm.generate(
-                messages=messages,
-                tools=list(self.agent.tools_map.values()),
-                add_security_risk_prediction=True,
-                store=False,
-                call_context=self._llm_call_context,
-            )
+        response = question_llm.generate(
+            messages=messages,
+            tools=list(self.agent.tools_map.values()),
+            add_security_risk_prediction=True,
+            store=False,
+            call_context=self._llm_call_context,
+        )
         # The call recorded its usage inside ``state.stats``; nothing else
         # changes here that would save it.
         self._state.save_soon()
@@ -3912,6 +3865,7 @@ class LocalConversation(BaseConversation):
         ignore_inputs=["llm"],
         metadata={OPERATION_METADATA_KEY: "title_generation"},
     )
+    @captured
     def generate_title(self, llm: LLM | None = None, max_length: int = 50) -> str:
         """Generate a title for the conversation based on the first user message.
 
@@ -3936,9 +3890,9 @@ class LocalConversation(BaseConversation):
             llm=effective_llm,
             max_length=max_length,
             call_context=self._llm_call_context,
-            trajectory=self._trajectory,
         )
 
+    @captured
     def condense(self) -> None:
         """Synchronously force condense the conversation history.
 
@@ -3984,8 +3938,7 @@ class LocalConversation(BaseConversation):
         # Call the condenser directly: an agent step would first run any actions
         # still awaiting confirmation.
         with self._state:
-            request = CondensationRequest()
-            self._on_event(request)
+            self._on_event(CondensationRequest())
             view = self._state.view
             # Only condense history before the actions awaiting confirmation, cut at
             # a safe boundary, so their eventual results still follow their calls.
@@ -4006,23 +3959,13 @@ class LocalConversation(BaseConversation):
             # Match Agent._step: resolve the routed context window before the
             # condenser picks a token target.
             self.agent.llm.resolve_runtime_metadata()
-            with capture_operation(
-                "manual_condensation",
-                "Condense the conversation history at the user's request",
-                capture=self._trajectory,
-                event_id=request.id,
-                expected_provider=False,
-            ) as operation:
-                condensation = self.agent.condenser.condense(
-                    view, agent_llm=self.agent.llm
-                )
-                if isinstance(condensation, Condensation):
-                    self._on_event(condensation)
-                    if operation is not None:
-                        operation.result_event_id = condensation.id
+            condensation = self.agent.condenser.condense(view, agent_llm=self.agent.llm)
+            if isinstance(condensation, Condensation):
+                self._on_event(condensation)
 
         logger.info("Condensation request processed")
 
+    @captured
     def rerun_actions(
         self,
         rerun_log_path: str | Path | None = None,
@@ -4103,14 +4046,7 @@ class LocalConversation(BaseConversation):
             # Execute the tool with the original action
             try:
                 logger.info(f"Rerunning action {action_count}: {tool_name}")
-                with capture_operation(
-                    "rerun_tool_action",
-                    "Replay a tool action from the conversation history",
-                    capture=self._trajectory,
-                    action_id=event.id,
-                    expected_provider=False,
-                ):
-                    observation = tool(event.action, self)
+                observation = tool(event.action, self)
 
                 # Log the action and observation incrementally
                 if rerun_log is not None:
@@ -4137,6 +4073,7 @@ class LocalConversation(BaseConversation):
         logger.info(f"Rerun complete: {action_count} actions processed successfully")
         return True
 
+    @captured
     def execute_tool(self, tool_name: str, action: Action) -> Observation:
         """Execute a tool directly without going through the agent loop.
 
@@ -4178,13 +4115,7 @@ class LocalConversation(BaseConversation):
         # Execute the tool
         if not tool.executor:
             raise NotImplementedError(f"Tool '{tool_name}' has no executor")
-        with capture_operation(
-            "direct_tool_execution",
-            f"Execute the {tool_name} tool on request",
-            capture=self._trajectory,
-            expected_provider=False,
-        ):
-            return tool(action, self)
+        return tool(action, self)
 
     def __del__(self) -> None:
         """Ensure cleanup happens when conversation is destroyed."""

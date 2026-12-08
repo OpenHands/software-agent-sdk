@@ -9,7 +9,6 @@ import subprocess
 import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING
-from uuid import uuid4
 
 from pydantic import BaseModel
 
@@ -18,10 +17,6 @@ from openhands.sdk.hooks.config import HookDefinition, HookType
 from openhands.sdk.hooks.types import HookDecision, HookEvent
 from openhands.sdk.llm import Message, TextContent, content_to_str
 from openhands.sdk.observability.laminar import observe
-from openhands.sdk.observability.trajectory_capture import (
-    capture_operation,
-    capture_operation_child,
-)
 from openhands.sdk.utils import sanitized_env
 
 
@@ -31,7 +26,6 @@ if TYPE_CHECKING:
     from openhands.sdk.llm import LLM
     from openhands.sdk.llm.call_context import LLMCallContext
     from openhands.sdk.llm.utils.metrics import Metrics
-    from openhands.sdk.observability.trajectory_capture import TrajectoryCapture
 
 
 class HookResult(BaseModel):
@@ -179,7 +173,6 @@ class HookExecutor:
         | ConversationVisualizerBase
         | None = None,
         conversation_stats: "ConversationStats | None" = None,
-        trajectory: "TrajectoryCapture | None" = None,
     ):
         self.working_dir = working_dir or os.getcwd()
         self.async_process_manager = async_process_manager or AsyncProcessManager()
@@ -192,7 +185,6 @@ class HookExecutor:
         self.persistence_dir = persistence_dir
         self.visualizer = visualizer
         self.conversation_stats = conversation_stats
-        self._trajectory = trajectory
 
     @property
     def llm(self) -> "LLM | None":
@@ -266,47 +258,31 @@ class HookExecutor:
                 f"agent-hook:{hook.name or 'default'}"
             )
 
-        conversation_id = uuid4()
+        conversation = None
         try:
-            with (
-                capture_operation(
-                    "agent_hook",
-                    f"Evaluate the {event_type} hook event against its policy",
-                    capture=self._trajectory,
-                    expected_provider=False,
-                ) as operation,
-                capture_operation_child(operation, str(conversation_id)) as trajectory,
-            ):
-                agent = Agent(
-                    llm=hook_llm,
-                    tools=[Tool(name=t) for t in hook.tools],
-                    include_default_tools=["FinishTool"],
-                    system_prompt=hook.system_prompt,
-                )
-                conversation = LocalConversation(
-                    agent=agent,
-                    workspace=self.working_dir,
-                    plugins=None,
-                    hook_config=None,
-                    persistence_dir=self.persistence_dir,
-                    conversation_id=conversation_id,
-                    visualizer=hook_visualizer,
-                    max_iteration_per_run=hook.max_iterations,
-                    _parent_llm_call_context=self.llm_call_context,
-                    _delegated_trajectory=trajectory,
-                )
-                try:
-                    conversation.send_message(
-                        f"Evaluate this {event_type} hook event and make your "
-                        "decision.\n\n"
-                        f"## Hook Event\n```json\n{event.model_dump_json(indent=2)}"
-                        "\n```"
-                    )
-                    conversation.run()
-                    raw = get_agent_final_response(conversation.state.events)
-                finally:
-                    self._merge_hook_conversation_stats(conversation)
-                    conversation.close()
+            agent = Agent(
+                llm=hook_llm,
+                tools=[Tool(name=t) for t in hook.tools],
+                include_default_tools=["FinishTool"],
+                system_prompt=hook.system_prompt,
+            )
+            # hook_config=None disables hooks in the sub-conversation (no recursion)
+            conversation = LocalConversation(
+                agent=agent,
+                workspace=self.working_dir,
+                plugins=None,
+                hook_config=None,
+                persistence_dir=self.persistence_dir,
+                visualizer=hook_visualizer,
+                max_iteration_per_run=hook.max_iterations,
+                _parent_llm_call_context=self.llm_call_context,
+            )
+            conversation.send_message(
+                f"Evaluate this {event_type} hook event and make your decision.\n\n"
+                f"## Hook Event\n```json\n{event.model_dump_json(indent=2)}\n```"
+            )
+            conversation.run()
+            raw = get_agent_final_response(conversation.state.events)
         except Exception as e:
             logger.warning(
                 f"Agent hook sub-conversation failed for event '{event_type}'"
@@ -316,6 +292,11 @@ class HookExecutor:
                 "Agent hook execution failed — defaulting to allow",
                 error=str(e),
             )
+        finally:
+            if conversation is not None:
+                self._merge_hook_conversation_stats(conversation)
+                conversation.close()
+
         return self._parse_decision(raw, event_type, HookType.AGENT)
 
     @observe(
@@ -380,16 +361,11 @@ class HookExecutor:
         ]
 
         try:
-            with capture_operation(
-                "prompt_hook",
-                f"Evaluate the {event_type} hook event against its policy",
-                capture=self._trajectory,
-            ):
-                response = hook_llm.generate(
-                    messages=messages,
-                    store=False,
-                    call_context=self.llm_call_context,
-                )
+            response = hook_llm.generate(
+                messages=messages,
+                store=False,
+                call_context=self.llm_call_context,
+            )
             raw = "\n".join(content_to_str(response.message.content))
         except Exception as e:
             logger.warning(

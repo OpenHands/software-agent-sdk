@@ -1,10 +1,9 @@
 from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator
-from typing import Literal, Protocol, runtime_checkable
+from typing import Protocol, runtime_checkable
 
 import httpx
 from litellm.exceptions import APIConnectionError
 from litellm.responses.streaming_iterator import (
-    MockResponsesAPIStreamingIterator,
     ResponsesAPIStreamingIterator,
     SyncResponsesAPIStreamingIterator,
 )
@@ -14,97 +13,15 @@ from litellm.types.llms.openai import (
     ReasoningSummaryTextDeltaEvent,
     RefusalDeltaEvent,
     ResponseCompletedEvent,
-    ResponsesAPIResponse,
     ResponsesAPIStreamEvents,
 )
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from openhands.sdk.llm._responses_transport import (
-    ResponsesTransport,
-    responses_wire_mode,
-)
 from openhands.sdk.llm.exceptions import LLMNoResponseError
 from openhands.sdk.llm.utils.provider_usage import (
     ObservedCostHeader,
-    ResponsesUsageObservation,
     observed_cost_header,
 )
-from openhands.sdk.observability.trajectory_capture import (
-    active_usage_attempt,
-    transport_delivery,
-)
-
-
-def _provider_response(stream: object) -> httpx.Response | None:
-    if isinstance(
-        stream, (ResponsesAPIStreamingIterator, SyncResponsesAPIStreamingIterator)
-    ) and isinstance(vars(stream).get("response"), httpx.Response):
-        return stream.response
-    return None
-
-
-def close_responses_stream(stream: object) -> None:
-    """Release the provider connection; never leave it to the garbage collector.
-
-    LiteLLM stops reading at ``[DONE]``, and httpcore's pool lock is not
-    reentrant: a stream finalized by the GC during a later request on the same
-    pool deadlocks that request.
-    """
-    response = _provider_response(stream)
-    if response is not None and not response.is_closed:
-        if isinstance(response.stream, httpx.SyncByteStream):
-            response.close()
-
-
-async def aclose_responses_stream(stream: object) -> None:
-    response = _provider_response(stream)
-    if response is None or response.is_closed:
-        return
-    if isinstance(response.stream, httpx.AsyncByteStream):
-        await response.aclose()
-    else:
-        response.close()
-
-
-def record_responses_delivery(response: object, transport: ResponsesTransport) -> None:
-    attempt = active_usage_attempt()
-    if attempt is None:
-        transport.observe_stream(response)
-        return
-    wire_mode: Literal["streaming", "non_streaming", "unknown"] = "unknown"
-    delivery_mode: Literal["streaming", "non_streaming"] = "streaming"
-    if isinstance(response, ResponsesAPIResponse):
-        delivery_mode = "non_streaming"
-        wire_mode = responses_wire_mode(response._hidden_params.get("headers"))
-    elif isinstance(
-        response, (ResponsesAPIStreamingIterator, SyncResponsesAPIStreamingIterator)
-    ):
-        header = transport.observe_stream(response)
-        if "response" in vars(response):
-            wire_mode = responses_wire_mode(response.response.headers)
-        if header is not None:
-            attempt.header_cost_observed = True
-            attempt.header_cost = header.cost
-    elif isinstance(
-        response, MockResponsesAPIStreamingIterator
-    ) and response.call_type in {"responses", "aresponses"}:
-        # LiteLLM's HTTP handler sets call_type when wrapping a buffered response.
-        wire_mode = "non_streaming"
-    attempt.responses_stream = delivery_mode == "streaming"
-    transport_delivery(delivery_mode, boundary="litellm_return", wire_mode=wire_mode)
-
-
-def bind_responses_usage(
-    transport: ResponsesTransport, response: ResponsesAPIResponse
-) -> ResponsesUsageObservation | None:
-    usage = transport.bind(response)
-    if usage is not None and (attempt := active_usage_attempt()) is not None:
-        attempt.responses_usage = usage
-        attempt.responses_buffered_wire = transport.buffered
-        if (header := transport.buffered_header) is not None and transport.buffered:
-            attempt.header_cost_observed = True
-            attempt.header_cost = header.cost
-    return usage
 
 
 @runtime_checkable
@@ -146,6 +63,37 @@ def responses_stream_cost_header(stream: object) -> ObservedCostHeader | None:
     ):
         return observed_cost_header(stream.response.headers)
     return None
+
+
+def _provider_response(stream: object) -> httpx.Response | None:
+    if isinstance(
+        stream, (ResponsesAPIStreamingIterator, SyncResponsesAPIStreamingIterator)
+    ) and isinstance(vars(stream).get("response"), httpx.Response):
+        return stream.response
+    return None
+
+
+def close_responses_stream(stream: object) -> None:
+    """Release the provider connection; never leave it to the garbage collector.
+
+    LiteLLM stops reading at ``[DONE]``, and httpcore's pool lock is not
+    reentrant: a stream finalized by the GC during a later request on the same
+    pool deadlocks that request.
+    """
+    response = _provider_response(stream)
+    if response is not None and not response.is_closed:
+        if isinstance(response.stream, httpx.SyncByteStream):
+            response.close()
+
+
+async def aclose_responses_stream(stream: object) -> None:
+    response = _provider_response(stream)
+    if response is None or response.is_closed:
+        return
+    if isinstance(response.stream, httpx.AsyncByteStream):
+        await response.aclose()
+    else:
+        response.close()
 
 
 def completed_response(

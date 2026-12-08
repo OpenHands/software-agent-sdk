@@ -1,5 +1,4 @@
 import copy
-import json
 from collections.abc import Sequence
 from typing import Annotated, Any, cast
 
@@ -15,18 +14,6 @@ from pydantic import (
 from pydantic.json_schema import SkipJsonSchema
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
-from openhands.sdk.llm.utils.provider_usage import reported_cost
-from openhands.sdk.observability.trajectory_capture import (
-    active_capture,
-    active_usage_attempt,
-    record_attempt,
-    record_capture_gap,
-    record_request,
-    record_usage,
-    transport_delivery,
-    transport_request,
-    transport_response,
-)
 from openhands.sdk.utils.pydantic_secrets import SecretField, is_redacted_secret
 
 from .chat_template import ChatTemplateRenderer
@@ -80,38 +67,6 @@ class LabelProbMap(BaseModel):
 
 DEFAULT_CRITIC_SERVER_URL = "https://llm-proxy.app.all-hands.dev/vllm"
 DEFAULT_CRITIC_MODEL_NAME = "critic"
-_MAX_CAPTURE_REQUEST_BYTES = 2 * 1024 * 1024
-_MAX_CAPTURE_RESPONSE_BYTES = 256 * 1024
-
-
-def _capture_classification_response(
-    response: httpx.Response, body: dict[str, Any], api_key: str
-) -> None:
-    if len(response.content) > _MAX_CAPTURE_RESPONSE_BYTES:
-        record_capture_gap("critic_response", "PayloadLimitExceeded")
-        return
-    if json.dumps(api_key)[1:-1] in json.dumps(body):
-        record_capture_gap("critic_response", "CredentialInPayload")
-        return
-    transport_response(body)
-    usage = body.get("usage")
-    tokens = (
-        {
-            key: value
-            for key in ("prompt_tokens", "completion_tokens")
-            if type(value := usage.get(key)) is int and value >= 0
-        }
-        if isinstance(usage, dict)
-        else None
-    )
-    cost = reported_cost(response.headers.get("x-litellm-response-cost"))
-    model = body.get("model")
-    record_usage(
-        served_model=model if isinstance(model, str) else None,
-        tokens=tokens or None,
-        cost=cost,
-        cost_source="provider_header" if cost is not None else None,
-    )
 
 
 class CriticClient(BaseModel):
@@ -282,7 +237,6 @@ class CriticClient(BaseModel):
             raise ValueError("api_key must be non-empty")
         return api_key_value
 
-    @record_request
     def classify_trace(
         self,
         messages: Sequence[dict],
@@ -305,46 +259,22 @@ class CriticClient(BaseModel):
             ),  # exponential backoff: 1s, 2s, 4s, 8s
             reraise=True,  # re-raise the last exception if all retries fail
         )
-        @record_attempt
-        def _post_with_retry() -> ClassificationResponse:
+        def _post_with_retry():
             api_key_value = self._get_api_key_value()
-            payload = {"model": self.model_name, "input": formatted}
-            if active_capture() is not None:
-                if sum(len(value.encode("utf-8")) for value in payload.values()) > (
-                    _MAX_CAPTURE_REQUEST_BYTES
-                ):
-                    record_capture_gap("critic_request", "PayloadLimitExceeded")
-                elif any(api_key_value in value for value in payload.values()):
-                    record_capture_gap("critic_request", "CredentialInPayload")
-                else:
-                    transport_request(
-                        "critic",
-                        payload,
-                        usage_scope="critic",
-                        requested_model=self.model_name,
-                    )
             resp = self._client.post(
                 f"{self.server_url}/classify",
                 headers={
                     "Content-Type": "application/json",
                     "Authorization": f"Bearer {api_key_value}",
                 },
-                json=payload,
+                json={"model": self.model_name, "input": formatted},
                 timeout=self.timeout_seconds,
             )
-            transport_delivery(
-                "non_streaming",
-                boundary="http_response",
-                wire_mode="non_streaming",
-                http_status=resp.status_code,
-            )
             resp.raise_for_status()
-            body = resp.json()
-            if active_usage_attempt() is not None and isinstance(body, dict):
-                _capture_classification_response(resp, body, api_key_value)
-            return ClassificationResponse.model_validate(body)
+            return resp
 
-        return _post_with_retry()
+        resp = _post_with_retry()
+        return ClassificationResponse.model_validate(resp.json())
 
     # ---------------------
     # Post-processing helpers

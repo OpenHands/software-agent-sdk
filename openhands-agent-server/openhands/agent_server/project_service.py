@@ -75,7 +75,6 @@ from openhands.sdk.errors import Conflict, Unprocessable
 from openhands.sdk.event.ask_user import ASK_USER_TOOL_NAME
 from openhands.sdk.launch.finalize import ProjectRole
 from openhands.sdk.logger import get_logger
-from openhands.sdk.observability.trajectory_capture import TrajectoryCapture
 from openhands.sdk.tool import Tool
 from openhands.sdk.workspace import LocalWorkspace
 
@@ -160,11 +159,6 @@ def _agent_llm(event_service: EventService) -> LLM | None:
     except ServiceInactive:
         return None
     return getattr(conversation.agent, "llm", None)
-
-
-def _trajectory(event_service: EventService) -> TrajectoryCapture | None:
-    conversation = event_service._conversation
-    return conversation._trajectory if conversation is not None else None
 
 
 def _coordinator_profile_id(stores: ServerStores) -> UUID | None:
@@ -345,7 +339,7 @@ class ProjectService:
                 functools.partial(_agent_llm, event_service),
                 lambda: self.stores,
                 functools.partial(conversation_context, event_service),
-                trajectory=functools.partial(_trajectory, event_service),
+                lambda: event_service._conversation,
             ),
         )
         try:

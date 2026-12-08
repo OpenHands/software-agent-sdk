@@ -75,7 +75,6 @@ from openhands.sdk.io.memory import InMemoryFileStore
 from openhands.sdk.llm import MessageToolCall, TextContent
 from openhands.sdk.llm.llm_registry import LLMRegistry
 from openhands.sdk.mcp.config import coerce_mcp_config
-from openhands.sdk.observability.trajectory_capture import TrajectoryCapture
 from openhands.sdk.secret import StaticSecret
 from openhands.sdk.security.confirmation_policy import NeverConfirm
 from openhands.sdk.skills import Skill
@@ -3497,17 +3496,8 @@ class TestEventServiceClose:
         """close() must pause an in-flight run before calling conversation.close().
         If close() ran first, the still-active run loop would race with executor
         teardown — closing MCP clients while a tool call is in flight."""
-        conversation = MagicMock(spec=LocalConversation)
-        capture = MagicMock(spec=TrajectoryCapture, writer_failed=False)
-        conversation._trajectory = capture
-        conversation._begin_trajectory_shutdown.side_effect = lambda: (
-            LocalConversation._begin_trajectory_shutdown(conversation)
-        )
+        conversation = MagicMock(spec=Conversation)
         call_order: list[str] = []
-        capture.begin_shutdown.side_effect = lambda: call_order.append(
-            "trajectory_shutdown"
-        )
-        capture.checkpoint.side_effect = lambda guard: call_order.append("checkpoint")
 
         def record_pause():
             call_order.append("pause")
@@ -3527,7 +3517,9 @@ class TestEventServiceClose:
 
         await event_service.close()
 
-        assert call_order == ["trajectory_shutdown", "checkpoint", "pause", "close"]
+        assert call_order == ["pause", "close"], (
+            f"Expected pause before close, got {call_order}"
+        )
         assert event_service._run_task is None
 
     @pytest.mark.asyncio

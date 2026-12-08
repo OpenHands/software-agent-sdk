@@ -36,8 +36,6 @@ from openhands.agent_server.models import (
     EventSortOrder,
     StoredConversation,
 )
-from openhands.agent_server.persistence import trajectory_webhook
-from openhands.agent_server.persistence.trajectory_webhook import DELIVERY_GRACE_SECONDS
 from openhands.agent_server.pub_sub import PubSub, Subscriber
 from openhands.agent_server.server_details_router import update_last_execution_time
 from openhands.agent_server.title_executor import TitleExecutor
@@ -117,7 +115,7 @@ from openhands.sdk.io import LocalFileStore
 from openhands.sdk.llm.streaming import LLMStreamChunk
 from openhands.sdk.mcp.config import MCPServer
 from openhands.sdk.mcp.utils import MCPToolProvider
-from openhands.sdk.observability.trajectory_capture import TrajectoryCapture
+from openhands.sdk.observability.trajectory_capture import bind_capture
 from openhands.sdk.security.analyzer import SecurityAnalyzerBase
 from openhands.sdk.security.confirmation_policy import ConfirmationPolicyBase
 from openhands.sdk.tool.registry import is_tool_available
@@ -136,7 +134,6 @@ INITIAL_STATE_PUSH_TIMEOUT_SECONDS = 0.5
 # join the agent once they are ready.
 MCP_STARTUP_BUDGET_SECONDS = 1.0
 _TITLE_CLOSE_GRACE_SECONDS = 1.0
-_FINAL_UPLOAD_SECONDS = 5.0
 
 
 logger = get_logger(__name__)
@@ -304,13 +301,6 @@ class EventService:
     bash_event_service: BashEventService | None = field(default=None, init=False)
     owner_instance_id: str = field(default_factory=lambda: uuid4().hex)
     lease_ttl_seconds: float = DEFAULT_LEASE_TTL_SECONDS
-    trajectory_webhook: tuple[str, dict[str, str]] | None = field(
-        default=None, kw_only=True
-    )
-    _trajectory_upload: asyncio.Task | None = field(default=None, init=False)
-    _trajectory_idle: asyncio.Event = field(default_factory=asyncio.Event, init=False)
-    _trajectory_dirty: asyncio.Event = field(default_factory=asyncio.Event, init=False)
-    _trajectory_keepalive_until: float = field(default=0, init=False)
     _conversation: LocalConversation | None = field(default=None, init=False)
     _persisted_events: EventLog | None = field(default=None, init=False)
     _pub_sub: PubSub[Event] = field(
@@ -322,7 +312,6 @@ class EventService:
         default_factory=lambda: PubSub[StreamProgress](max_subscribers=50), init=False
     )
     _run_task: asyncio.Task | None = field(default=None, init=False)
-    _run_worker: asyncio.Future[None] | None = field(default=None, init=False)
     # Set when a send_message(run=True) is rejected because a run is still
     # wrapping up; consumed by _run_and_publish to re-run the stranded message.
     _rerun_requested: bool = field(default=False, init=False)
@@ -1603,18 +1592,6 @@ class EventService:
             if not streaming_enabled:
                 conversation.set_token_callbacks(None)
         self._conversation = conversation
-        if (capture := conversation._trajectory) is not None:
-            self._trajectory_idle.set()
-            if self.trajectory_webhook is not None:
-                loop = asyncio.get_running_loop()
-
-                def wake_publisher() -> None:
-                    with suppress(RuntimeError):
-                        loop.call_soon_threadsafe(self._wake_trajectory_upload, capture)
-
-                capture.on_write = wake_publisher
-            if base_state_exists:
-                self._start_trajectory_upload(capture)
         if isinstance(conversation.agent, ACPAgent):
             for secret_name, binding in self.credential_bindings.items():
                 conversation.agent.activate_file_credential_binding(
@@ -1765,44 +1742,6 @@ class EventService:
         self._run_session_slot = None
         owner.release()
 
-    def _wake_trajectory_upload(self, capture: TrajectoryCapture) -> None:
-        if not self._closing:
-            self._start_trajectory_upload(capture)
-
-    def _start_trajectory_upload(self, capture: TrajectoryCapture) -> None:
-        self._trajectory_dirty.set()
-        if (
-            capture.writer_failed
-            or self.trajectory_webhook is None
-            or (
-                self._trajectory_upload is not None
-                and not self._trajectory_upload.done()
-            )
-        ):
-            return
-        base_url, headers = self.trajectory_webhook
-        self._trajectory_keepalive_until = time.monotonic() + DELIVERY_GRACE_SECONDS
-        self._trajectory_upload = asyncio.create_task(
-            self._publish_trajectory(capture, base_url, headers)
-        )
-
-    async def _publish_trajectory(
-        self, capture: TrajectoryCapture, base_url: str, headers: dict[str, str]
-    ) -> bool:
-        try:
-            return await trajectory_webhook.publish(
-                capture,
-                base_url,
-                headers,
-                self._trajectory_idle,
-                self._trajectory_dirty,
-            )
-        except Exception as error:
-            logger.warning(
-                "Cloud trajectory uploader stopped (%s)", type(error).__name__
-            )
-            return False
-
     async def run(
         self,
         acp_internal_rerun_generation: int | None = None,
@@ -1902,8 +1841,6 @@ class EventService:
                 if done is worker and worker is not None and not worker.cancelled():
                     # Retrieve errors even if the waiter was cancelled.
                     worker.exception()
-                if done is not None and done is self._run_worker:
-                    self._run_worker = None
                 if worker is not None and not worker.done():
                     # A sync worker is still executing; its own done callback
                     # releases this handle once the thread actually exits.
@@ -1940,14 +1877,6 @@ class EventService:
                     )
                     if self._explicit_interrupt_generation != run_generation:
                         return
-                    trajectory = (
-                        conversation._trajectory
-                        if isinstance(conversation, LocalConversation)
-                        else None
-                    )
-                    if trajectory is not None and self.trajectory_webhook is not None:
-                        self._trajectory_idle.clear()
-                        self._start_trajectory_upload(trajectory)
 
                     # A Task/Delegate dispatch blocks on a child conversation
                     # without emitting a durable event or touching this
@@ -1975,7 +1904,6 @@ class EventService:
                         worker = loop.run_in_executor(
                             self._run_executor, conversation.run
                         )
-                        self._run_worker = worker
                         worker.add_done_callback(settle)
                         # Tied to the worker future itself (not the shielded
                         # await below) so a cancellation of this coroutine
@@ -2016,7 +1944,6 @@ class EventService:
                     if heartbeat_stop is not None and (worker is None or worker.done()):
                         heartbeat_stop.set()
                     settle()
-                    self._trajectory_idle.set()
                     # Wait for all pending events to be published via
                     # AsyncCallbackWrapper before publishing the final state update.
                     # This prevents a race condition where the conversation status
@@ -2215,10 +2142,8 @@ class EventService:
             # call) with the lock released -- both on this worker thread.
             with conversation._state:
                 events = list(conversation._state.events)
-                head = conversation._state.leaf_event_id
-            return controller.on_run_finished(
-                events, trajectory=conversation._trajectory, event_id=head
-            )
+            with bind_capture(conversation):
+                return controller.on_run_finished(events)
 
         def _user(text: str) -> Message:
             return Message(role="user", content=[TextContent(text=text)])
@@ -2691,20 +2616,8 @@ class EventService:
         """Close the client sockets subscribed to this conversation."""
         await self._pub_sub.close_connections(code, reason)
 
-    def begin_trajectory_shutdown(self) -> None:
-        if isinstance(self._conversation, LocalConversation):
-            self._conversation._begin_trajectory_shutdown()
-
     async def close(self):
         self._closing = True
-        self.begin_trajectory_shutdown()
-        capture = (
-            self._conversation._trajectory
-            if isinstance(self._conversation, LocalConversation)
-            else None
-        )
-        if capture is not None:
-            await asyncio.to_thread(capture.checkpoint, self._write_guard)
         if self._auto_title_task is not None:
             self._auto_title_task.cancel()
             with suppress(asyncio.CancelledError):
@@ -2741,15 +2654,8 @@ class EventService:
         if run_task is not None and not run_task.done():
             if self._conversation is not None:
                 try:
-                    if capture is None:
-                        await self.run_state_op(self._conversation.pause)
-                    else:
-                        await asyncio.wait_for(
-                            self.run_state_op(self._conversation.pause), timeout=2
-                        )
-                except Exception as exc:
-                    if capture is not None:
-                        await asyncio.to_thread(capture.mark_incomplete, exc)
+                    await self.run_state_op(self._conversation.pause)
+                except Exception:
                     logger.warning(
                         "Failed to pause conversation during close", exc_info=True
                     )
@@ -2759,70 +2665,32 @@ class EventService:
             # task still settles, unblocking the wait below.
             run_task.cancel()
             try:
-                if capture is None:
-                    await asyncio.wait_for(run_task, timeout=10.0)
-                else:
-                    done, _ = await asyncio.wait({run_task}, timeout=10.0)
-                    if not done:
-                        raise TimeoutError("trajectory shutdown budget expired")
-                    run_task.result()
+                await asyncio.wait_for(run_task, timeout=10.0)
             except asyncio.CancelledError:
                 pass  # Expected after cancel()
             except Exception as exc:
-                if capture is not None:
-                    await asyncio.to_thread(capture.mark_incomplete, exc)
                 logger.warning("Run task did not exit cleanly during close: %s", exc)
             self._run_task = None
-
-        worker = self._run_worker
-        if capture is not None and worker is not None and not worker.done():
-            done, _ = await asyncio.wait({worker}, timeout=2)
-            if not done:
-                await asyncio.to_thread(
-                    capture.mark_incomplete,
-                    TimeoutError("Conversation worker is still running"),
-                )
 
         # The run(s) above have yielded their chain handles; return the session
         # permit now that teardown has dropped any pin.
         self._maybe_end_run_session()
 
-        try:
-            await self._pub_sub.close()
-            await self._stream_pub_sub.close()
-            await self._drain_title_jobs()
-            if self._conversation:
-                await self.run_state_op(self._conversation.close)
-                self._conversation = None
-        finally:
-            await self._finish_trajectory_upload(capture)
-            if self._state_executor is not None:
-                self._state_executor.shutdown(wait=False)
-                self._state_executor = None
-            self.credential_bindings = {}
+        await self._pub_sub.close()
+        await self._stream_pub_sub.close()
+        await self._drain_title_jobs()
+        if self._conversation:
+            await self.run_state_op(self._conversation.close)
+            self._conversation = None
+        if self._state_executor is not None:
+            self._state_executor.shutdown(wait=False)
+            self._state_executor = None
+        self.credential_bindings = {}
 
-            if self._lease is not None and self._lease_generation is not None:
-                self._lease.release(self._lease_generation)
-            self._lease_generation = None
-            self._lease = None
-
-    async def _finish_trajectory_upload(
-        self, capture: TrajectoryCapture | None
-    ) -> None:
-        if capture is not None and not capture.writer_failed:
-            self._trajectory_idle.set()
-            self._start_trajectory_upload(capture)
-        upload, self._trajectory_upload = self._trajectory_upload, None
-        if upload is None:
-            return
-        if capture is not None and capture.writer_failed:
-            upload.cancel()
-            await asyncio.gather(upload, return_exceptions=True)
-            return
-        try:
-            await asyncio.wait_for(upload, _FINAL_UPLOAD_SECONDS)
-        except TimeoutError:
-            logger.warning("Cloud trajectory upload did not finish before close")
+        if self._lease is not None and self._lease_generation is not None:
+            self._lease.release(self._lease_generation)
+        self._lease_generation = None
+        self._lease = None
 
     async def generate_title(
         self, llm: "LLM | None" = None, max_length: int = 50
@@ -2932,20 +2800,6 @@ class EventService:
             _, pending = await asyncio.wait(running, timeout=_TITLE_CLOSE_GRACE_SECONDS)
             for future in pending:
                 future.cancel()
-            if (
-                pending
-                and self._conversation is not None
-                and (capture := self._conversation._trajectory) is not None
-            ):
-                await asyncio.to_thread(
-                    capture.append,
-                    "capture_gap",
-                    {
-                        "gap_id": uuid4().hex,
-                        "kind": "title_generation",
-                        "error_type": "TimeoutError",
-                    },
-                )
 
     async def ask_agent(self, question: str) -> str:
         """Ask the agent a simple question without affecting conversation state.
@@ -3110,16 +2964,10 @@ class EventService:
         goal_active = (
             self._goal_loop_task is not None and not self._goal_loop_task.done()
         )
-        delivery_active = (
-            time.monotonic() < self._trajectory_keepalive_until
-            and self._trajectory_upload is not None
-            and not self._trajectory_upload.done()
-        )
         if (
             self._closing
             or run_active
             or goal_active
-            or delivery_active
             or self._rerun_requested
             or self._acp_internal_rerun_requested
             or self.has_external_subscribers()

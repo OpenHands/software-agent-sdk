@@ -623,10 +623,7 @@ def test_generate_title_reads_active_branch(monkeypatch):
 
         captured: dict = {}
 
-        def _fake_generate(
-            events, llm, max_length=50, *, call_context=None, trajectory
-        ):
-            assert trajectory is None
+        def _fake_generate(events, llm, max_length=50, *, call_context=None):
             captured["events"] = list(events)
             captured["call_context"] = call_context
             return "title"

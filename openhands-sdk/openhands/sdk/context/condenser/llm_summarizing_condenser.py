@@ -19,10 +19,9 @@ from openhands.sdk.context.view import View
 from openhands.sdk.event.base import LLMConvertibleEvent
 from openhands.sdk.event.condenser import Condensation
 from openhands.sdk.event.llm_convertible import SystemPromptEvent
-from openhands.sdk.llm import LLM, LLMResponse, Message, TextContent
+from openhands.sdk.llm import LLM, Message, TextContent
 from openhands.sdk.logger import get_logger
 from openhands.sdk.observability.laminar import observe
-from openhands.sdk.observability.trajectory_capture import capture_operation
 from openhands.sdk.utils import maybe_truncate
 
 
@@ -259,29 +258,14 @@ class LLMSummarizingCondenser(RollingCondenser):
 
         # Do not pass extra_body explicitly. The LLM handles forwarding
         # litellm_extra_body only when it is non-empty.
-        with capture_operation(
-            "condensation_summary",
-            "Summarize earlier conversation events to reduce context size",
-        ) as operation:
-            try:
-                llm_response = self.llm.generate(messages=messages, store=False)
-            except Exception as e:
-                raise NoCondensationAvailableException(
-                    f"Summarization LLM call failed: {e}"
-                ) from e
-            result = self._build_condensation(
-                forgotten_events, summary_offset, llm_response
-            )
-            if operation is not None:
-                operation.result_event_id = result.id
-            return result
+        try:
+            llm_response = self.llm.generate(messages=messages, store=False)
+        except Exception as e:
+            raise NoCondensationAvailableException(
+                f"Summarization LLM call failed: {e}"
+            ) from e
 
-    @staticmethod
-    def _build_condensation(
-        forgotten_events: Sequence[LLMConvertibleEvent],
-        summary_offset: int,
-        llm_response: LLMResponse,
-    ) -> Condensation:
+        # Extract summary from the LLMResponse message
         summary = None
         if llm_response.message.content:
             first_content = llm_response.message.content[0]
@@ -478,22 +462,25 @@ class LLMSummarizingCondenser(RollingCondenser):
 
         messages = self._build_summary_messages(event_strings)
 
-        with capture_operation(
-            "condensation_summary",
-            "Summarize earlier conversation events to reduce context size",
-        ) as operation:
-            try:
-                llm_response = await self.llm.agenerate(messages=messages, store=False)
-            except Exception as e:
-                raise NoCondensationAvailableException(
-                    f"Summarization LLM call failed: {e}"
-                ) from e
-            result = self._build_condensation(
-                forgotten_events, summary_offset, llm_response
-            )
-            if operation is not None:
-                operation.result_event_id = result.id
-            return result
+        try:
+            llm_response = await self.llm.agenerate(messages=messages, store=False)
+        except Exception as e:
+            raise NoCondensationAvailableException(
+                f"Summarization LLM call failed: {e}"
+            ) from e
+
+        summary = None
+        if llm_response.message.content:
+            first_content = llm_response.message.content[0]
+            if isinstance(first_content, TextContent):
+                summary = first_content.text
+
+        return Condensation(
+            forgotten_event_ids={event.id for event in forgotten_events},
+            summary=summary,
+            summary_offset=summary_offset,
+            llm_response_id=llm_response.id,
+        )
 
     async def aget_condensation(
         self, view: View, agent_llm: LLM | None = None
