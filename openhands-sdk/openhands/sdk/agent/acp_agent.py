@@ -35,6 +35,7 @@ from collections.abc import (
     Callable,
     Collection,
     Generator,
+    Mapping,
     Sequence,
 )
 from concurrent.futures import Future
@@ -181,6 +182,7 @@ _ACP_CANCEL_DRAIN_TIMEOUT: float = float(
     os.environ.get("ACP_CANCEL_DRAIN_TIMEOUT", "2.0")
 )
 _ACP_POSIX_PROCESS_GROUPS = os.name == "posix"
+_WINDOWS = os.name == "nt"
 _ACP_PROCESS_GROUP_GRACE = 0.5
 
 _ACP_AUTH_TIMEOUT: float = float(os.environ.get("ACP_AUTH_TIMEOUT", "30.0"))
@@ -522,6 +524,13 @@ def _npx_packages(command: list[str]) -> list[str]:
         if not arg.startswith("-"):
             return [arg]
     return []
+
+
+def _spawnable(program: str, env: Mapping[str, str]) -> str:
+    """Resolve a bare program name through PATHEXT, which Windows exec ignores."""
+    if not _WINDOWS or os.path.dirname(program):
+        return program
+    return shutil.which(program, path=env.get("PATH")) or program
 
 
 def _with_codex_base_url(
@@ -2806,7 +2815,7 @@ class ACPAgent(AgentBase):
         )
         package_args = [arg for package in packages for arg in ("--package", package)]
         process = await asyncio.create_subprocess_exec(
-            "npx",
+            _spawnable("npx", env),
             "--yes",
             "--prefer-offline",
             *package_args,
@@ -3310,7 +3319,7 @@ class ACPAgent(AgentBase):
                 {"start_new_session": True} if start_new_session else {}
             )
             process = await asyncio.create_subprocess_exec(
-                command,
+                _spawnable(command, env),
                 *args,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,

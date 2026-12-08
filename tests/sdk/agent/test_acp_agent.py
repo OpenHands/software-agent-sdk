@@ -52,6 +52,7 @@ from openhands.sdk.agent.acp_agent import (
     _reapply_session_model_on_resume,
     _select_auth_method,
     _serialize_tool_content,
+    _spawnable,
     _split_effort_suffix,
     _stringify_acp_error_data,
     _strip_inherited_npm_env,
@@ -10558,6 +10559,106 @@ class TestUnperformableAuthMethodLogging:
 
         assert "session creation may fail" in caplog.text
         assert "GEMINI_API_KEY is unset" in caplog.text
+
+
+class TestACPWindowsLaunch:
+    NPX = r"C:\nodejs\npx.CMD"
+    CODEX_ACP = r"C:\npm\codex-acp.CMD"
+
+    @staticmethod
+    def _which(found: dict[str, str]):
+        calls: list[tuple[str, str | None]] = []
+
+        def which(cmd, mode=os.F_OK | os.X_OK, path=None):
+            calls.append((cmd, path))
+            return found.get(cmd)
+
+        return which, calls
+
+    def test_resolves_bare_name_on_child_path(self):
+        which, calls = self._which({"npx": self.NPX})
+        with (
+            patch.object(acp_agent_module, "_WINDOWS", True),
+            patch("shutil.which", which),
+        ):
+            assert _spawnable("npx", {"PATH": r"C:\nodejs"}) == self.NPX
+        assert calls == [("npx", r"C:\nodejs")]
+
+    def test_keeps_directory_and_unresolvable_names(self):
+        which, calls = self._which({})
+        with (
+            patch.object(acp_agent_module, "_WINDOWS", True),
+            patch("shutil.which", which),
+        ):
+            assert _spawnable("bin/codex-acp", {}) == "bin/codex-acp"
+            assert _spawnable("missing-acp", {}) == "missing-acp"
+        assert calls == [("missing-acp", None)]
+
+    def test_no_op_off_windows(self):
+        which, calls = self._which({"npx": self.NPX})
+        with (
+            patch.object(acp_agent_module, "_WINDOWS", False),
+            patch("shutil.which", which),
+        ):
+            assert _spawnable("npx", {"PATH": r"C:\nodejs"}) == "npx"
+        assert calls == []
+
+    @pytest.mark.parametrize("pinned_binary", [False, True])
+    def test_codex_preset_spawns_resolved_shim(self, tmp_path, pinned_binary):
+        from openhands.sdk.settings.acp_providers import (
+            detect_acp_provider_by_command,
+        )
+        from openhands.sdk.settings.model import ACPAgentSettings
+
+        found = {"npx": self.NPX}
+        if pinned_binary:
+            found["codex-acp"] = self.CODEX_ACP
+        which, _ = self._which(found)
+        process = MagicMock()
+        process.pid = 54321
+        process.returncode = 0
+        process.wait = AsyncMock(return_value=0)
+        spawn = AsyncMock(return_value=process)
+        drain = AsyncMock()
+        settings = ACPAgentSettings(acp_server="codex")
+
+        with (
+            patch.object(acp_agent_module, "_WINDOWS", True),
+            patch("shutil.which", which),
+        ):
+            agent = settings.create_agent()
+            agent._executor = AsyncExecutor()
+            try:
+                with (
+                    patch.object(asyncio, "create_subprocess_exec", spawn),
+                    patch.object(
+                        acp_agent_module,
+                        "_ACPClientConnection",
+                        return_value=TestACPSessionIdPersistence._make_conn(),
+                    ),
+                    patch.object(acp_agent_module, "_filter_jsonrpc_lines", drain),
+                    patch.object(acp_agent_module, "_log_acp_subprocess_stderr", drain),
+                ):
+                    agent._start_acp_server(_make_state(tmp_path))
+            finally:
+                with patch.object(
+                    ACPAgent, "_signal_process_group", return_value=False
+                ):
+                    agent.close()
+
+        assert settings.acp_server == "codex"
+        assert settings.acp_command == []
+        assert agent.acp_command[0] == ("codex-acp" if pinned_binary else "npx")
+        provider = detect_acp_provider_by_command(agent.acp_command)
+        assert provider is not None and provider.key == "codex"
+        launched = spawn.await_args_list[-1].args
+        assert launched == (
+            self.CODEX_ACP if pinned_binary else self.NPX,
+            *agent.acp_command[1:],
+        )
+        if not pinned_binary:
+            warm = spawn.await_args_list[0].args
+            assert warm[:3] == (self.NPX, "--yes", "--prefer-offline")
 
 
 class TestACPProcessGroupShutdown:
