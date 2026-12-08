@@ -580,7 +580,10 @@ class JournalWriter:
 
 def quarantine(path: Path) -> bool:
     """Rename an unreadable journal no writer holds to ``*.corrupt``."""
-    fd = lock(path.with_suffix(".lock"))
+    try:
+        fd = lock(path.with_suffix(".lock"))
+    except FileNotFoundError:
+        return False
     if fd is None:
         return False
     try:
