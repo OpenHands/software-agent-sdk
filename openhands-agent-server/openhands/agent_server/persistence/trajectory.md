@@ -15,28 +15,37 @@ private.
   exclusive `flock` on `<capture_hex>.lock` for the capture's lifetime; if
   another process holds it, this process does not capture the conversation.
 - Rows are immutable and numbered `seq` = 1, 2, 3 … without gaps; each has an
-  idempotent `id`. One writer thread per capture commits them; recording never
-  blocks the agent and never raises into it.
-- A capture lasts from the conversation's load to its close, which writes
-  `capture_end`. A closed journal is never written again. On the next load:
+  idempotent `id`. One writer thread per capture opens the journal and commits
+  the rows; recording never waits for the disk and never raises into the agent.
+- A conversation has one capture per load: it lasts from the load to the close,
+  which writes `capture_end`, and records only what happens during that load.
+  Several captures per conversation are normal; consumers order them by
+  `capture_start.time` and stitch them (events deduplicated by `event_id`).
+  A closed journal is never written again. On the next load:
   - a journal without `capture_end` is reopened and gets
-    `capture_gap{kind:"unclean_reopen"}`;
+    `capture_gap{kind:"unclean_reopen", sdk_version}`;
   - otherwise a new capture starts (`capture_start.reason` = `new`, or `resume`
     when the conversation already has events). If the conversation has events
     but its spool folder is gone, or a journal is unreadable, the new capture's
-    second row is `capture_gap{kind:"spool_lost"}`. The uploader keeps the
-    folder after it deletes delivered journals, so a delivered capture is not
+    second row is `capture_gap{kind:"spool_lost"}`. An unreadable journal is
+    renamed `*.corrupt` and never read again. The uploader keeps the folder
+    after it deletes delivered journals, so a delivered capture is not
     reported as lost.
+- A fork records a `fork` row and then only its own new rows: the copied
+  history lives in the source conversation's captures.
 - Sub-agent and agent-hook conversations record into their parent's journal:
   a `child_operation` row names the child, and every row recorded for it
   carries `data.conversation_id`.
-- Spool size is capped by `OPENHANDS_TRAJECTORY_SPOOL_MAX_BYTES` (default
-  10 GiB, checked when a capture opens). Deleting a conversation deletes its
-  journals.
-- Use local POSIX storage: network filesystems do not give SQLite WAL its
-  guarantees. Cloud sandboxes set the spool to `/var/openhands/trajectories`
-  (the persistent state volume, outside the conversations directory and the
-  workspace) and `OPENHANDS_TRAJECTORY_CLOUD_URL` to `<web_url>/api/v1/webhooks`.
+- All journals of a spool share one budget, `OPENHANDS_TRAJECTORY_SPOOL_MAX_BYTES`
+  (default 1 GiB), and keep at least 5 % of the filesystem or 1 GiB free,
+  whichever is smaller. Each writer checks both after every 4 MiB it writes;
+  the capture that finds them exceeded records `spool_full` and stops.
+  Deleting a conversation deletes its journals.
+- Use local POSIX storage, never FUSE or network filesystems: they do not give
+  SQLite WAL its guarantees, and their slow `fsync` stalls the process. Cloud
+  sandboxes set the spool to `/var/openhands/trajectories` (the persistent
+  state volume, outside the conversations directory and the workspace) and
+  `OPENHANDS_TRAJECTORY_CLOUD_URL` to `<web_url>/api/v1/webhooks`.
 
 ## Row format
 
@@ -52,9 +61,12 @@ stored rows are identical:
   body's canonical JSON (sorted keys, `(",",":")` separators, UTF-8).
 - `payloads` carries each body the first time the capture references it; later
   rows only reference it. Repeated prompts, tools and messages are stored once.
-- `run_id` is set on rows recorded while a `run()` is active.
+- A lone surrogate in a string is written as its JSON escape (`\udxxx`).
+- `run_id` is set on the rows of a `run()`'s own work, including a tool that
+  finishes after the run ended.
 - A row is at most 32 MiB; a larger row is replaced by
-  `capture_gap{kind:"row_too_large", row_kind}` with the same `id`.
+  `capture_gap{kind:"row_too_large", row_kind}` with the same `id`, and a row
+  that cannot be encoded by `capture_gap{kind:"row_unencodable", row_kind}`.
 
 | Kind | `data` |
 | --- | --- |
@@ -62,7 +74,7 @@ stored rows are identical:
 | `capture_end` | — |
 | `run_start` / `run_end` | `run_end.status`: the conversation's execution status, `error` or `cancelled` |
 | `event` | `event_id`, `event_kind`, `body` (the event as persisted). Row id `event:<event_id>` |
-| `fork` | `source_conversation_id`, `from_event_id`; the copied events follow as `event` rows |
+| `fork` | `source_conversation_id` (hex), `from_event_id` (null for a whole-conversation fork) |
 | `attempt_start` | `attempt_id`, `request_id` (shared by retries), `attempt` (1, 2 …), `usage_id` (the calling LLM's role), `adapter` (`chat`, `responses`, `decision`), `params`, `omitted_params` (names of transport fields not recorded, e.g. credentials), `instructions`, `tools`, `input` (one payload per message or item) |
 | `attempt_response` | `attempt_id`, `body`: the response the SDK received |
 | `stream_fragment` | `attempt_id`, `count`, `truncated`, `fragments`: the streamed chunks (up to 4096) |
@@ -77,12 +89,14 @@ stored rows are identical:
 reported in usage, or LiteLLM pricing), `configured_token_rates`,
 `ambiguous_responses_usage`, or null when there is no cost.
 
-Gap kinds: `spool_lost`, `unclean_reopen`, `writer_failed` (a SQLite write
-failed), `spool_full`, `queue_overflow` (more than 64 MiB waiting),
-`hook_failed` (a recording hook raised), `row_too_large`, `row_unencodable`,
-`acp_unobserved` (an ACP agent turn: its model calls happen in a subprocess).
-After any gap except the last three, the capture records nothing more until
-`capture_end`.
+Gap kinds that stop the capture (it records nothing more until
+`capture_end`): `writer_failed` (a write or the journal failed), `spool_full`,
+`queue_overflow` (more than 64 MiB waiting) and `hook_failed` (a recording hook
+raised). Gap kinds that do not: `spool_lost`, `unclean_reopen`, `row_too_large`,
+`row_unencodable` and `acp_unobserved` (an ACP agent turn: its model calls
+happen in a subprocess). `capture_end` is written only after the gap covering
+every lost row; if that gap cannot be written, the journal has no
+`capture_end` and the next load records `unclean_reopen`.
 
 ## Upload (sandbox → Cloud)
 
@@ -137,5 +151,7 @@ In the event-store bucket, never touching event objects:
   is contiguous from 1, resolve payload references.
 - Local: `python -m openhands.agent_server.persistence.trajectory export
   <journal.sqlite3> [-o rows.ndjson]` writes the same rows.
+- A conversation's captures are stitched in `capture_start` order (events
+  deduplicated by `event_id`); a fork links to its source conversation.
 - Problems are tags, never errors: no `capture_end` (open capture), `seq` gaps,
-  missing payloads, `capture_gap` rows, several captures of one conversation.
+  missing payloads, `capture_gap` rows. Several captures are not a problem.

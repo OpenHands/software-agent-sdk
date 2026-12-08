@@ -404,13 +404,12 @@ class Telemetry(BaseModel):
         # 3) tokens - normalize the provider's usage shape exactly once
         usage = normalize_usage(_response_usage(resp))
         if capturing_attempt():
-            header = wire_cost_header or (
-                response_cost_header(resp) if wire_usage is None else None
-            )
             record_usage(
+                resp,
                 usage,
                 cost,
-                header_cost=header.cost if header is not None else None,
+                wire_cost_header=wire_cost_header,
+                wire_usage=wire_usage,
                 ambiguous=ambiguous_cost,
                 token_rates=self._token_rates() is not None,
             )

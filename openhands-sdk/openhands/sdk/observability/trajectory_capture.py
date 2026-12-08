@@ -36,13 +36,20 @@ from openhands.sdk.observability.trajectory_journal import (
     Payload,
     Row,
     canonical,
-    open_writer,
+    measure,
 )
 
 
 if TYPE_CHECKING:
+    from litellm.types.llms.openai import ResponsesAPIResponse
+    from litellm.types.utils import ModelResponse
+
     from openhands.sdk.event.base import Event
     from openhands.sdk.event.llm_convertible import ActionEvent
+    from openhands.sdk.llm.utils.provider_usage import (
+        ObservedCostHeader,
+        ResponsesUsageObservation,
+    )
 
 
 logger = get_logger(__name__)
@@ -72,11 +79,11 @@ def _sdk_version() -> str | None:
         return None
 
 
-class _Recorder:
-    _writer: JournalWriter
+def capture_enabled() -> bool:
+    return bool(os.environ.get(SPOOL_ENV)) and sys.platform != "win32"
 
 
-def _guarded[S: _Recorder, **P, R](
+def _guarded[S: TrajectoryCapture | _Attempt, **P, R](
     method: Callable[Concatenate[S, P], R],
 ) -> Callable[Concatenate[S, P], R | None]:
     """Never let a capture problem reach the caller: record a gap and stop."""
@@ -95,7 +102,7 @@ def _guarded[S: _Recorder, **P, R](
     return wrapper
 
 
-class TrajectoryCapture(_Recorder):
+class TrajectoryCapture:
     """Records one conversation, or a conversation it delegated to, into a journal."""
 
     def __init__(
@@ -103,7 +110,6 @@ class TrajectoryCapture(_Recorder):
     ) -> None:
         self._writer = writer
         self._conversation_id = conversation_id
-        self.run_id: str | None = None
 
     @property
     def enabled(self) -> bool:
@@ -113,31 +119,27 @@ class TrajectoryCapture(_Recorder):
     def for_conversation(
         cls, conversation_id: str, *, resumed: bool, delegated: bool = False
     ) -> TrajectoryCapture | None:
-        """Open the capture; a delegated conversation records into its parent's."""
-        spool = os.environ.get(SPOOL_ENV)
-        if not spool or sys.platform == "win32":
+        """Start the capture; a delegated conversation records into its parent's."""
+        if not capture_enabled() or _SUPPRESSED.get():
             return None
         parent = _CAPTURE.get()
         if delegated and parent is not None:
             return parent._delegate(conversation_id)
-        conversation_hex = uuid.UUID(conversation_id).hex
-        start = {
-            "conversation_id": conversation_hex,
-            "sdk_version": _sdk_version(),
-            "reason": "resume" if resumed else "new",
-        }
         try:
-            writer = open_writer(Path(spool), conversation_hex, start, resumed=resumed)
+            conversation_hex = uuid.UUID(conversation_id).hex
+            start = {
+                "conversation_id": conversation_hex,
+                "sdk_version": _sdk_version(),
+                "reason": "resume" if resumed else "new",
+            }
+            writer = JournalWriter(
+                Path(os.environ[SPOOL_ENV]), conversation_hex, start, resumed=resumed
+            )
         except Exception as error:
             logger.error(
-                "Could not open the trajectory journal for %s (%s)",
+                "Could not start the trajectory capture of %s (%s)",
                 conversation_id,
                 type(error).__name__,
-            )
-            return None
-        if writer is None:
-            logger.warning(
-                "Another writer holds the trajectory journal of %s", conversation_id
             )
             return None
         return cls(writer)
@@ -151,7 +153,8 @@ class TrajectoryCapture(_Recorder):
     ) -> None:
         if self._conversation_id is not None:
             data["conversation_id"] = self._conversation_id
-        row = Row(kind, data, self.run_id)
+        run = _RUN.get()
+        row = Row(kind, data, run[1] if run is not None and run[0] is self else None)
         if row_id is not None:
             row.id = row_id
         self._writer.submit(row)
@@ -172,38 +175,34 @@ class TrajectoryCapture(_Recorder):
             {
                 "event_id": event.id,
                 "event_kind": type(event).__name__,
-                "body": Payload(event, fresh=True),
+                "body": Payload(event, owned=True),
             },
             f"event:{event.id}",
         )
 
     @_guarded
-    def fork(
-        self, source_id: str, from_event_id: str | None, events: Sequence[Event]
-    ) -> None:
+    def fork(self, source_id: str, from_event_id: str | None) -> None:
         self._record(
             "fork",
-            {"source_conversation_id": source_id, "from_event_id": from_event_id},
+            {
+                "source_conversation_id": uuid.UUID(source_id).hex,
+                "from_event_id": from_event_id,
+            },
         )
-        for event in events:
-            self.event(event)
 
     @_guarded
     def gap(self, kind: str) -> None:
         self._record("capture_gap", {"kind": kind, "error_type": None})
 
     @_guarded
-    def _start_run(self) -> None:
-        self.run_id = uuid.uuid4().hex
+    def _run_start(self) -> None:
         self._record("run_start", {})
 
     @_guarded
-    def _end_run(self, status: str | Callable[[], str]) -> None:
-        try:
-            ended = status if isinstance(status, str) else status()
-            self._record("run_end", {"status": ended})
-        finally:
-            self.run_id = None
+    def _run_end(self, status: str | Callable[[], str]) -> None:
+        self._record(
+            "run_end", {"status": status if isinstance(status, str) else status()}
+        )
 
     @_guarded
     def _tool_start(self, action: ActionEvent) -> None:
@@ -224,7 +223,7 @@ class TrajectoryCapture(_Recorder):
                 "action_id": action.id,
                 "status": "completed" if error is None else "failed",
                 "error_type": type(error).__name__ if error is not None else None,
-                "results": [Payload(event, fresh=True) for event in events or ()],
+                "results": [Payload(event, owned=True) for event in events or ()],
             },
         )
 
@@ -243,8 +242,22 @@ class TrajectoryCapture(_Recorder):
 _CAPTURE: ContextVar[TrajectoryCapture | None] = ContextVar(
     "trajectory_capture", default=None
 )
+_RUN: ContextVar[tuple[TrajectoryCapture, str] | None] = ContextVar(
+    "trajectory_run", default=None
+)
 _ATTEMPT: ContextVar[_Attempt | None] = ContextVar("trajectory_attempt", default=None)
 _ACTION: ContextVar[str | None] = ContextVar("trajectory_action", default=None)
+_SUPPRESSED: ContextVar[bool] = ContextVar("trajectory_suppressed", default=False)
+
+
+@contextmanager
+def suppress_capture() -> Iterator[None]:
+    """Start no capture for conversations loaded in this scope."""
+    token = _SUPPRESSED.set(True)
+    try:
+        yield
+    finally:
+        _SUPPRESSED.reset(token)
 
 
 @contextmanager
@@ -285,22 +298,25 @@ def captured[S, **P, R](
 def capture_run(
     capture: TrajectoryCapture | None, status: Callable[[], str]
 ) -> Iterator[None]:
+    """Record a run; rows of its work, even tools finishing late, carry its id."""
     if capture is None:
         with bind_capture(None):
             yield
         return
-    token = _CAPTURE.set(capture)
-    capture._start_run()
+    capture_token = _CAPTURE.set(capture)
+    run_token = _RUN.set((capture, uuid.uuid4().hex))
+    capture._run_start()
     try:
         yield
     except BaseException as error:
         cancelled = isinstance(error, asyncio.CancelledError)
-        capture._end_run("cancelled" if cancelled else "error")
+        capture._run_end("cancelled" if cancelled else "error")
         raise
     else:
-        capture._end_run(status)
+        capture._run_end(status)
     finally:
-        _CAPTURE.reset(token)
+        _RUN.reset(run_token)
+        _CAPTURE.reset(capture_token)
 
 
 def record_gap(kind: str) -> None:
@@ -371,19 +387,7 @@ def _cost_header(source: object) -> str | None:
     return None
 
 
-def _cost_source(
-    cost: float | None, header_cost: float | None, ambiguous: bool, token_rates: bool
-) -> str | None:
-    if header_cost is not None:
-        return "provider_header"
-    if ambiguous:
-        return "ambiguous_responses_usage"
-    if cost is None:
-        return None
-    return "configured_token_rates" if token_rates else "usage_or_pricing"
-
-
-class _Attempt(_Recorder):
+class _Attempt:
     """One provider request attempt; retries of one call share ``request_id``."""
 
     def __init__(
@@ -397,6 +401,7 @@ class _Attempt(_Recorder):
         self._number = number
         self._started = False
         self._fragments: list[Any] = []
+        self._fragment_bytes = 2
         self._truncated = False
         self._raw_response: str | None = None
         self._cost_header: str | None = None
@@ -477,22 +482,49 @@ class _Attempt(_Recorder):
         self._cost_header = _cost_header(response) or self._cost_header
         self._capture._record(
             "attempt_response",
-            {"attempt_id": self.id, "body": Payload(_plain(response), fresh=True)},
+            {"attempt_id": self.id, "body": Payload(_plain(response), owned=True)},
         )
 
     @_guarded
     def fragment(self, item: object) -> None:
         if len(self._fragments) < _MAX_FRAGMENTS:
-            self._fragments.append(_plain(item))
+            fragment = _plain(item)
+            self._fragments.append(fragment)
+            self._fragment_bytes += measure(fragment)
         else:
             self._truncated = True
 
     @_guarded
-    def usage(self, usage: object, cost: float | None, cost_source: str | None) -> None:
+    def usage(
+        self,
+        response: ModelResponse | ResponsesAPIResponse,
+        usage: object,
+        cost: float | None,
+        *,
+        wire_cost_header: ObservedCostHeader | None,
+        wire_usage: ResponsesUsageObservation | None,
+        ambiguous: bool,
+        token_rates: bool,
+    ) -> None:
+        # Imported here: the LLM package imports this module.
+        from openhands.sdk.llm.utils.provider_usage import response_cost_header
+
+        header = wire_cost_header
+        if header is None and wire_usage is None:
+            header = response_cost_header(response)
         if is_dataclass(usage) and not isinstance(usage, type):
             self._usage = asdict(usage)
         self._cost = cost if cost is None or math.isfinite(cost) else None
-        self._cost_source = cost_source
+        if header is not None and header.cost is not None:
+            self._cost_source = "provider_header"
+        elif ambiguous:
+            self._cost_source = "ambiguous_responses_usage"
+        elif cost is None:
+            self._cost_source = None
+        else:
+            self._cost_source = (
+                "configured_token_rates" if token_rates else "usage_or_pricing"
+            )
 
     def end(self, error: BaseException | None) -> None:
         if self._started:
@@ -507,7 +539,9 @@ class _Attempt(_Recorder):
                     "attempt_id": self.id,
                     "count": len(self._fragments),
                     "truncated": self._truncated,
-                    "fragments": Payload(self._fragments, fresh=True),
+                    "fragments": Payload(
+                        self._fragments, owned=True, size=self._fragment_bytes
+                    ),
                 },
             )
         if error is None:
@@ -526,8 +560,8 @@ class _Attempt(_Recorder):
                 "usage": self._usage,
                 "cost": self._cost,
                 "cost_source": self._cost_source,
-                "raw_response": None if raw is None else Payload(raw, fresh=True),
-                "cost_header": None if header is None else Payload(header, fresh=True),
+                "raw_response": None if raw is None else Payload(raw, owned=True),
+                "cost_header": None if header is None else Payload(header, owned=True),
             },
         )
 
@@ -608,14 +642,22 @@ def capturing_attempt() -> bool:
 
 
 def record_usage(
+    response: ModelResponse | ResponsesAPIResponse,
     usage: object,
     cost: float | None,
     *,
-    header_cost: float | None,
+    wire_cost_header: ObservedCostHeader | None,
+    wire_usage: ResponsesUsageObservation | None,
     ambiguous: bool,
     token_rates: bool,
 ) -> None:
     if (attempt := _ATTEMPT.get()) is not None:
         attempt.usage(
-            usage, cost, _cost_source(cost, header_cost, ambiguous, token_rates)
+            response,
+            usage,
+            cost,
+            wire_cost_header=wire_cost_header,
+            wire_usage=wire_usage,
+            ambiguous=ambiguous,
+            token_rates=token_rates,
         )

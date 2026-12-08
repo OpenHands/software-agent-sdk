@@ -1,10 +1,12 @@
 """A scripted OpenAI-compatible provider and a small agent for capture tests."""
 
 import json
+import sqlite3
 import threading
+import time
 from collections import deque
-from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -16,8 +18,9 @@ from pydantic import SecretStr
 
 from openhands.sdk import Action, Agent, Observation, Tool, ToolDefinition
 from openhands.sdk.conversation import LocalConversation
-from openhands.sdk.llm import LLM
-from openhands.sdk.observability.trajectory_journal import iter_rows
+from openhands.sdk.event import MessageEvent
+from openhands.sdk.llm import LLM, Message, TextContent
+from openhands.sdk.observability.trajectory_journal import iter_rows, last_row
 from openhands.sdk.tool import ToolExecutor, register_tool
 
 
@@ -199,6 +202,33 @@ def opened(*args: Any, **kwargs: Any) -> Iterator[LocalConversation]:
 
 def journals(spool: Path, conversation_id: UUID) -> list[Path]:
     return sorted((spool / conversation_id.hex).glob("*.sqlite3"))
+
+
+def wait_for(condition: Callable[[], object], timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "condition not reached"
+        time.sleep(0.01)
+
+
+def started_journal(spool: Path, conversation_id: UUID) -> Path:
+    """Wait until the capture's journal holds its first row; return it."""
+
+    def started() -> bool:
+        with suppress(sqlite3.Error):
+            return any(last_row(path)[0] for path in journals(spool, conversation_id))
+        return False
+
+    wait_for(started)
+    (journal,) = journals(spool, conversation_id)
+    return journal
+
+
+def message_event(text: str) -> MessageEvent:
+    return MessageEvent(
+        source="user",
+        llm_message=Message(role="user", content=[TextContent(text=text)]),
+    )
 
 
 def rows(journal: Path) -> list[dict[str, Any]]:
