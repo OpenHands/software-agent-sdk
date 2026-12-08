@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tool confirmation during a goal</title>
+<style>
+  :root { color-scheme:light; font:16px/1.55 system-ui,sans-serif; color:#262d32; background:#faf9f5 }
+  body { max-width:860px; margin:auto; padding:clamp(18px,5vw,62px) }
+  h1,h2 { line-height:1.15; color:#19242c }
+  h1 { font:600 clamp(2rem,5vw,3.8rem)/1.07 Georgia,serif; margin:.6em 0 }
+  h2 { font-size:1.25rem; margin-top:1.7em }
+  a { color:#175b73; text-underline-offset:.18em }
+  code { font-size:.94em; overflow-wrap:anywhere }
+  table { width:100%; border-collapse:collapse; text-align:left }
+  td,th { vertical-align:top; padding:.7em .5em; border-bottom:1px solid #d5dad7 }
+  figure { margin:2em 0; overflow-x:auto } svg { display:block; min-width:540px; width:100% }
+  svg text { fill:#26353b; font:16px system-ui,sans-serif } svg .panel { fill:#fff; stroke:#a0afa9 }
+  svg .wait { fill:#e7f2eb; stroke:#387553 } svg .line { stroke:#596862; stroke-width:2 }
+  nav a { margin-right:1em } details { margin-top:2em }
+</style>
+<main>
+<h1>Tool confirmation during a goal</h1>
+<p>When a goal proposes tool calls that require approval, the user decides whether the calls can run. Both goal drivers hand control back with the batch still pending.</p>
+<nav><a href="#sdk">Python SDK</a><a href="#server">Agent Server</a><a href="#evidence">Regression coverage</a></nav>
+<figure aria-label="Goal driver before and after the waiting-status check">
+<svg viewBox="0 0 760 145" role="img"><title>Control flow when a conversation waits for confirmation</title>
+<g transform="translate(0 10)"><text x="0" y="29">Before</text><rect class="panel" x="85" y="1" width="270" height="43" rx="4"/><text x="98" y="28">Agent requests tool confirmation</text><path class="line" d="M355 22h45m-8 -5 8 5-8 5" fill="none"/><rect class="panel" x="410" y="1" width="344" height="43" rx="4"/><text x="423" y="28">Judge can grade the pending work</text></g>
+<g transform="translate(0 84)"><text x="0" y="29">After</text><rect class="panel" x="85" y="1" width="270" height="43" rx="4"/><text x="98" y="28">Agent requests tool confirmation</text><path class="line" d="M355 22h45m-8 -5 8 5-8 5" fill="none"/><rect class="wait" x="410" y="1" width="344" height="43" rx="4"/><text x="423" y="28">Goal yields until the user decides</text></g>
+</svg></figure>
+<section id="sdk"><h2>Python SDK</h2>
+<p><code>run_goal()</code> returns <code>GoalWaitingForConfirmation(iterations=n)</code> when it encounters a pending batch. The count includes completed audits in this invocation. Calling it while confirmation is already outstanding returns zero before sending the objective. Callers handle the result, resolve the batch, then start a new invocation. <a href="https://github.com/smolpaws/software-agent-sdk/blob/909ddd155db09293f7ae749514200115231cb3de/openhands-sdk/openhands/sdk/conversation/goal/runner.py#L36-L88">Runner and result</a> · <a href="https://github.com/OpenHands/software-agent-sdk/blob/3a05225db612d1aea55c20c119a5786e2c11eb25/openhands-sdk/openhands/sdk/conversation/goal/runner.py#L54-L66">Previous loop</a></p></section>
+<section id="server"><h2>Agent Server</h2>
+<table><thead><tr><th>When</th><th>What the caller sees</th></tr></thead><tbody>
+<tr><td>Run reaches confirmation</td><td>The goal publishes its existing <code>interrupted</code> status at the current iteration and releases its run permit. <a href="https://github.com/smolpaws/software-agent-sdk/blob/909ddd155db09293f7ae749514200115231cb3de/openhands-agent-server/openhands/agent_server/event_service.py#L2190-L2201">Status check</a></td></tr>
+<tr><td>Start or resume is requested with a batch pending</td><td>HTTP 400 with <code>pending_confirmation</code>. After the batch is resolved, the existing resume endpoint continues from the stored iteration. <a href="https://github.com/smolpaws/software-agent-sdk/blob/909ddd155db09293f7ae749514200115231cb3de/openhands-agent-server/openhands/agent_server/event_service.py#L2093-L2110">Admission check</a></td></tr>
+</tbody></table></section>
+<section id="evidence"><h2>Regression coverage</h2>
+<p>Both tests use <code>AlwaysConfirm</code> with two proposed tool calls. The SDK test first completes one audit and checks the yield count. The HTTP test reads the terminal goal update over WebSocket, checks both admission endpoints, rejects the batch and resumes. The LLMs use scripted responses. <a href="https://github.com/smolpaws/software-agent-sdk/blob/909ddd155db09293f7ae749514200115231cb3de/tests/sdk/conversation/goal/test_runner.py#L38-L75">SDK test</a> · <a href="https://github.com/smolpaws/software-agent-sdk/blob/909ddd155db09293f7ae749514200115231cb3de/tests/cross/test_remote_conversation_live_server.py#L435-L518">HTTP test</a></p></section>
+</main></html>
