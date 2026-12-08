@@ -116,6 +116,7 @@ from openhands.sdk.observability.trajectory_capture import (
     TrajectoryCapture,
     capture_run,
     captured,
+    suppress_capture,
 )
 from openhands.sdk.observability.utils import extract_action_name
 from openhands.sdk.plugin import (
@@ -1102,7 +1103,7 @@ class LocalConversation(BaseConversation):
 
         # Hold the state lock while reading mutable state from the source
         # conversation to avoid torn reads if run() is executing concurrently.
-        with self._state:
+        with self._state, suppress_capture():
             # Validate before constructing the fork so an unknown branch point
             # does not leave an orphaned persistence directory behind.
             if from_event_id is not None and from_event_id not in self._state.events:
@@ -1152,10 +1153,6 @@ class LocalConversation(BaseConversation):
                     _copy_event_for_fork(event, self._state.events)
                 )
                 fork_conv._state.events.append(copied)
-            if fork_conv._trajectory is not None:
-                fork_conv._trajectory.fork(
-                    str(self._state.id), from_event_id, list(fork_conv._state.events)
-                )
             fork_conv._state.leaf_event_id = fork_leaf
             # A full fork inherits the source's empty-HEAD state; a branch slice
             # roots HEAD at a real event (from_event_id), so it is never empty.
@@ -1207,6 +1204,11 @@ class LocalConversation(BaseConversation):
 
             event_count = len(source_events)
 
+        fork_conv._trajectory = TrajectoryCapture.for_conversation(
+            str(fork_id), resumed=False
+        )
+        if fork_conv._trajectory is not None:
+            fork_conv._trajectory.fork(str(self.id), from_event_id)
         logger.info(
             f"Forked conversation {self.id} → {fork_id} "
             f"({event_count} events copied, "

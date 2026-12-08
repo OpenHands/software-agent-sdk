@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import os
+import shutil
 import sqlite3
 import sys
 import threading
@@ -35,14 +36,16 @@ logger = get_logger(__name__)
 SPOOL_ENV = "OPENHANDS_TRAJECTORY_SPOOL"
 SPOOL_MAX_BYTES_ENV = "OPENHANDS_TRAJECTORY_SPOOL_MAX_BYTES"
 MAX_ROW_BYTES = 32 * 1024 * 1024
-_DEFAULT_SPOOL_MAX_BYTES = 10 * 1024**3
-_MIN_JOURNAL_BYTES = 1024 * 1024
+_DEFAULT_SPOOL_MAX_BYTES = 1024**3
+_MIN_FREE_FRACTION = 0.05
+_MIN_FREE_BYTES = 1024**3
+_CHECK_BYTES = 4 * 1024 * 1024
 _QUEUE_BYTES = 64 * 1024 * 1024
 _BATCH_BYTES = 8 * 1024 * 1024
 _BATCH_ROWS = 1000
-_LAZY_PAYLOAD_BYTES = 4096
 _CLOSE_SECONDS = 10.0
-_OPEN_SECONDS = 1.0
+_LOCK_SECONDS = 1.0
+_KEPT_KINDS = frozenset({"capture_start", "capture_gap", "capture_end"})
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS rows (
     seq INTEGER PRIMARY KEY,
@@ -55,21 +58,30 @@ CREATE TABLE IF NOT EXISTS payloads (hash TEXT PRIMARY KEY);
 
 
 def canonical(value: Any) -> bytes:
+    """Encode ``value`` as canonical JSON; non-finite floats become null."""
     try:
-        return _dumps(value)
+        return _dumps(value, default=_fallback)
     except ValueError:
-        return _dumps(_finite(value))
+        return _dumps(_finite(value), default=_fallback)
 
 
 def _dumps(value: Any, **kwargs: Any) -> bytes:
-    return json.dumps(
+    text = json.dumps(
         value,
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
         allow_nan=False,
         **kwargs,
-    ).encode()
+    )
+    # A lone surrogate becomes its JSON escape instead of failing.
+    return text.encode("utf-8", "backslashreplace")
+
+
+def _fallback(value: object) -> Any:
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode="json", warnings=False)
+    return f"<{type(value).__name__}>"
 
 
 def _finite(value: Any) -> Any:
@@ -82,30 +94,74 @@ def _finite(value: Any) -> Any:
     return value
 
 
+def _key_size(key: object) -> int:
+    return (len(key) if type(key) is str else 8) + 3
+
+
+def measure(value: Any) -> int:
+    """Estimate the encoded size of a value."""
+    if isinstance(value, (str, bytes)):
+        return len(value) + 2
+    if isinstance(value, BaseModel):
+        value = vars(value)
+    if isinstance(value, dict):
+        return 2 + sum(_key_size(key) + measure(item) for key, item in value.items())
+    if isinstance(value, (list, tuple)):
+        return 2 + sum(measure(item) + 1 for item in value)
+    return 8
+
+
+def _own(value: Any) -> tuple[Any, int]:
+    """Copy the containers of a borrowed value and estimate its encoded size."""
+    if type(value) is str:
+        return value, len(value) + 2
+    if isinstance(value, dict):
+        copy: dict[Any, Any] = {}
+        size = 2
+        for key, item in value.items():
+            copy[key], item_size = _own(item)
+            size += _key_size(key) + item_size
+        return copy, size
+    if isinstance(value, (list, tuple)):
+        items: list[Any] = []
+        size = 2
+        for item in value:
+            item, item_size = _own(item)
+            items.append(item)
+            size += item_size + 1
+        return items, size
+    if isinstance(value, BaseModel):
+        return _own(value.model_dump(mode="json", warnings=False))
+    return value, measure(value)
+
+
 class Payload:
     """A body stored once per capture and referenced as ``{"$payload": sha256}``.
 
-    Mutable values are encoded on construction; ``fresh`` values (immutable or
-    owned by the row) are encoded by the writer.
+    The writer encodes it. A borrowed value is copied first, so later changes
+    by its owner are not recorded; an ``owned`` value is never changed.
     """
 
-    __slots__ = ("value", "encoded")
+    __slots__ = ("value", "size")
 
-    def __init__(self, value: Any, *, fresh: bool = False) -> None:
-        self.value = value
-        self.encoded = None if fresh else canonical(value)
+    def __init__(
+        self, value: Any, *, owned: bool = False, size: int | None = None
+    ) -> None:
+        try:
+            if owned:
+                self.value, self.size = value, measure(value) if size is None else size
+            else:
+                self.value, self.size = _own(value)
+        except Exception as error:
+            self.value, self.size = error, 0
 
-    def resolve(self) -> bytes:
-        if self.encoded is None:
-            value = self.value
-            if isinstance(value, BaseModel):
-                value = value.model_dump(mode="json", exclude_none=True)
-            self.encoded = canonical(value)
-        return self.encoded
-
-    @property
-    def size(self) -> int:
-        return _LAZY_PAYLOAD_BYTES if self.encoded is None else len(self.encoded)
+    def encode(self) -> bytes:
+        value = self.value
+        if isinstance(value, Exception):
+            raise value
+        if isinstance(value, BaseModel):
+            value = value.model_dump(mode="json", exclude_none=True)
+        return canonical(value)
 
 
 @dataclass(slots=True)
@@ -121,9 +177,9 @@ class Row:
         self.size = 512 + sum(payload.size for payload in _payloads(self.data))
 
 
-def gap(kind: str, error: BaseException | None = None) -> Row:
+def gap(kind: str, error: BaseException | None = None, **data: Any) -> Row:
     error_type = type(error).__name__ if error is not None else None
-    return Row("capture_gap", {"kind": kind, "error_type": error_type})
+    return Row("capture_gap", {"kind": kind, "error_type": error_type, **data})
 
 
 def _payloads(value: Any) -> Iterator[Payload]:
@@ -158,32 +214,36 @@ def lock(path: Path, *, directory: bool = False) -> int | None:
     return fd
 
 
-class Journal:
-    """The writable journal of one capture; the caller holds its lock."""
+def _lock_folder(folder: Path) -> int | None:
+    deadline = time.monotonic() + _LOCK_SECONDS
+    while (fd := lock(folder, directory=True)) is None:
+        if time.monotonic() > deadline:
+            return None
+        time.sleep(0.01)
+    return fd
 
-    def __init__(self, path: Path, *, max_bytes: int) -> None:
+
+class Journal:
+    """The writable journal of one capture; holds its lock until closed."""
+
+    def __init__(self, path: Path, lock_fd: int) -> None:
         self.path = path
-        self._db = sqlite3.connect(
-            path, isolation_level=None, check_same_thread=False, timeout=5.0
-        )
+        self._lock_fd = lock_fd
+        try:
+            self._db = sqlite3.connect(path, isolation_level=None, timeout=5.0)
+        except BaseException:
+            os.close(lock_fd)
+            raise
         try:
             self._db.execute("PRAGMA journal_mode = WAL")
             self._db.execute("PRAGMA synchronous = FULL")
             self._db.executescript(_SCHEMA)
-            page_size = self._db.execute("PRAGMA page_size").fetchone()[0]
-            self._max_pages = max(max_bytes // page_size, 64)
-            self._db.execute(f"PRAGMA max_page_count = {self._max_pages}")
             self.last_seq: int = self._db.execute(
                 "SELECT COALESCE(MAX(seq), 0) FROM rows"
             ).fetchone()[0]
         except BaseException:
-            self._db.close()
+            self.close()
             raise
-
-    def allow_overrun(self) -> None:
-        """Leave room for the rows that record a full journal."""
-        self._max_pages += 64
-        self._db.execute(f"PRAGMA max_page_count = {self._max_pages}")
 
     def write(self, rows: Sequence[Row]) -> None:
         db = self._db
@@ -199,7 +259,9 @@ class Journal:
                     "INSERT INTO rows VALUES (?, ?, ?, ?)",
                     (seq, row.id, row.kind, body),
                 )
-                db.executemany("INSERT INTO payloads VALUES (?)", hashes)
+                db.executemany(
+                    "INSERT INTO payloads VALUES (?)", [(key,) for key in hashes]
+                )
             db.execute("COMMIT")
         except BaseException:
             if db.in_transaction:
@@ -207,29 +269,24 @@ class Journal:
             raise
         self.last_seq = seq
 
-    def _encode(self, seq: int, row: Row) -> tuple[bytes, list[tuple[str]]]:
-        emitted: dict[str, bytes] = {}
+    def _encode(self, seq: int, row: Row) -> tuple[bytes, list[str]]:
+        bodies: dict[str, bytes] = {}
 
         def reference(value: object) -> dict[str, str]:
             if not isinstance(value, Payload):
                 raise TypeError(f"Cannot encode {type(value).__name__}")
-            encoded = value.resolve()
-            key = hashlib.sha256(encoded).hexdigest()
-            if (
-                key not in emitted
-                and not self._db.execute(
-                    "SELECT 1 FROM payloads WHERE hash = ?", (key,)
-                ).fetchone()
-            ):
-                emitted[key] = encoded
+            body = value.encode()
+            key = hashlib.sha256(body).hexdigest()
+            bodies[key] = body
             return {"$payload": key}
 
         try:
             data = _dumps(row.data, default=reference)
-        except (TypeError, ValueError, RecursionError) as error:
+        except Exception as error:
             return self._replace(seq, row, "row_unencodable", type(error).__name__)
+        new = {key: body for key, body in bodies.items() if not self._stored(key)}
         payloads = b",".join(
-            b'"%s":%s' % (key.encode(), body) for key, body in emitted.items()
+            b'"%s":%s' % (key.encode(), body) for key, body in new.items()
         )
         body = (
             b'{"v":1,"seq":%d,"id":%s,"kind":%s,"time":%s,"run_id":%s,"data":%s,'
@@ -246,31 +303,55 @@ class Journal:
         )
         if len(body) > MAX_ROW_BYTES:
             return self._replace(seq, row, "row_too_large", None)
-        return body, [(key,) for key in emitted]
+        return body, list(new)
+
+    def _stored(self, key: str) -> bool:
+        found = self._db.execute("SELECT 1 FROM payloads WHERE hash = ?", (key,))
+        return found.fetchone() is not None
 
     def _replace(
         self, seq: int, row: Row, kind: str, error_type: str | None
-    ) -> tuple[bytes, list[tuple[str]]]:
+    ) -> tuple[bytes, list[str]]:
         data = {"kind": kind, "error_type": error_type, "row_kind": row.kind}
         return self._encode(seq, Row("capture_gap", data, row.run_id, row.id, row.time))
 
     def close(self) -> None:
-        self._db.close()
+        try:
+            self._db.close()
+        finally:
+            os.close(self._lock_fd)
+
+
+_CLOSING: set["JournalWriter"] = set()
 
 
 class JournalWriter:
-    """Owns one journal and its lock; a long-lived thread drains a bounded queue.
+    """Owns one capture's journal; a thread opens it and drains a bounded queue.
 
-    ``submit`` never blocks. Overflow, a write error or ``fail`` records a gap
-    when possible and stops accepting rows; only ``close`` waits, bounded.
+    ``submit`` never blocks: rows wait in the queue while the journal opens.
+    Overflow, a failed write, a full spool or ``fail`` records a gap and stops
+    accepting rows; only ``close`` waits, bounded. ``capture_end`` is written
+    only once every lost row is covered by a recorded gap.
     """
 
-    def __init__(self, journal: Journal, lock_fd: int, capture_id: str) -> None:
-        self.path = journal.path
-        self.capture_id = capture_id
+    def __init__(
+        self,
+        spool: Path,
+        conversation_hex: str,
+        start: dict[str, Any],
+        *,
+        resumed: bool,
+    ) -> None:
         self.enabled = True
-        self._journal = journal
-        self._lock_fd = lock_fd
+        self._spool = spool
+        self._folder = spool / conversation_hex
+        self._start = Row("capture_start", start)
+        self._resumed = resumed
+        try:
+            self._max_bytes = int(os.environ[SPOOL_MAX_BYTES_ENV])
+        except (KeyError, ValueError):
+            self._max_bytes = _DEFAULT_SPOOL_MAX_BYTES
+        self._unchecked = _CHECK_BYTES
         self._pid = os.getpid()
         self._closing = False
         self._cond = threading.Condition()
@@ -285,40 +366,47 @@ class JournalWriter:
         with self._cond:
             if not self.enabled or self._closing or os.getpid() != self._pid:
                 return
-            if self._bytes + row.size > _QUEUE_BYTES:
-                self._disable("queue_overflow", None)
-            else:
-                self._push(row)
+            overflow = self._bytes + row.size > _QUEUE_BYTES
+            if overflow:
+                self.enabled = False
+                row = gap("queue_overflow")
+            self._push(row)
+        if overflow:
+            self._log_stop("queue_overflow", None)
 
     def fail(self, kind: str, error: BaseException | None) -> None:
         with self._cond:
-            if self.enabled and not self._closing:
-                self._disable(kind, error)
+            if not self.enabled or self._closing:
+                return
+            self.enabled = False
+            self._push(gap(kind, error))
+        self._log_stop(kind, error)
 
     def close(self) -> None:
         with self._cond:
             if self._closing:
                 return
             self._closing = True
+            _CLOSING.add(self)
             if os.getpid() == self._pid:
                 self._push(Row("capture_end", {}))
         self._thread.join(_CLOSE_SECONDS)
         if self._thread.is_alive():
             logger.error(
-                "Trajectory journal %s was not written within %.0f s of closing",
-                self.path,
+                "Trajectory journal of %s was not written within %.0f s of closing",
+                self._folder.name,
                 _CLOSE_SECONDS,
             )
+        else:
+            _CLOSING.discard(self)
 
-    def _disable(self, kind: str, error: BaseException | None) -> None:
-        self.enabled = False
+    def _log_stop(self, kind: str, error: BaseException | None) -> None:
         logger.error(
-            "Trajectory capture stopped for %s: %s (%s)",
-            self.path,
+            "Trajectory capture of %s stopped: %s (%s)",
+            self._folder.name,
             kind,
             type(error).__name__ if error is not None else "no error",
         )
-        self._push(gap(kind, error))
 
     def _push(self, row: Row) -> None:
         self._queue.append(row)
@@ -326,17 +414,93 @@ class JournalWriter:
         self._cond.notify()
 
     def _run(self) -> None:
+        journal = None
         try:
+            journal = self._open()
+        except Exception as error:
+            logger.error(
+                "Could not open the trajectory journal of %s (%s)",
+                self._folder.name,
+                type(error).__name__,
+            )
+        if journal is None:
+            with self._cond:
+                self.enabled = False
+                self._queue.clear()
+                self._bytes = 0
+            _CLOSING.discard(self)
+            return
+        try:
+            owed: list[Row] = []
             while (batch := self._next_batch()) is not None:
-                try:
-                    self._journal.write(batch)
-                except Exception as error:
-                    self._write_failed(error)
+                owed = self._write(journal, [*owed, *batch])
                 with self._cond:
                     self._bytes -= sum(row.size for row in batch)
         finally:
-            self._journal.close()
-            os.close(self._lock_fd)
+            journal.close()
+            _CLOSING.discard(self)
+
+    def _open(self) -> Journal | None:
+        """Wait for this process's closing writers, then lock and open a journal."""
+        for writer in list(_CLOSING):
+            if writer is not self and writer._folder == self._folder:
+                writer._thread.join(_CLOSE_SECONDS)
+        existed = self._folder.is_dir()
+        self._folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        folder_fd = _lock_folder(self._folder)
+        if folder_fd is not None:
+            try:
+                journal = self._open_locked(lost=self._resumed and not existed)
+            finally:
+                os.close(folder_fd)
+            if journal is not None:
+                return journal
+        logger.warning(
+            "Trajectory of conversation %s is not captured for this load: "
+            "another writer holds its journal",
+            self._folder.name,
+        )
+        return None
+
+    def _open_locked(self, *, lost: bool) -> Journal | None:
+        start = self._start
+        for path in sorted(self._folder.glob("*.sqlite3")):
+            try:
+                seq, kind = last_row(path)
+            except sqlite3.Error:
+                if quarantine(path):
+                    lost = True
+                elif path.exists():
+                    return None
+                continue
+            if kind == "capture_end":
+                continue
+            fd = lock(path.with_suffix(".lock"))
+            if fd is None:
+                return None
+            journal = Journal(path, fd)
+            if seq:
+                sdk_version = start.data.get("sdk_version")
+                first = [gap("unclean_reopen", sdk_version=sdk_version)]
+            else:
+                first = [start]
+                start.data["capture_id"] = path.stem
+            self._queue_first([*first, gap("spool_lost")] if lost else first)
+            return journal
+        capture_id = uuid.uuid4().hex
+        fd = lock(self._folder / f"{capture_id}.lock")
+        assert fd is not None
+        journal = Journal(self._folder / f"{capture_id}.sqlite3", fd)
+        start.data["capture_id"] = capture_id
+        self._queue_first([start, gap("spool_lost")] if lost else [start])
+        return journal
+
+    def _queue_first(self, rows: list[Row]) -> None:
+        for row in rows:
+            row.time = self._start.time
+        with self._cond:
+            self._queue.extendleft(reversed(rows))
+            self._bytes += sum(row.size for row in rows)
 
     def _next_batch(self) -> list[Row] | None:
         with self._cond:
@@ -353,96 +517,87 @@ class JournalWriter:
                 size += row.size
             return batch
 
-    def _write_failed(self, error: Exception) -> None:
-        full = getattr(error, "sqlite_errorname", None) == "SQLITE_FULL"
-        kind = "spool_full" if full else "writer_failed"
-        logger.error(
-            "Trajectory journal %s write failed: %s (%s)",
-            self.path,
-            kind,
-            type(error).__name__,
+    def _write(self, journal: Journal, rows: list[Row]) -> list[Row]:
+        """Write ``rows``; return the rows still owed before ``capture_end``."""
+        kind, error = None, None
+        try:
+            if self.enabled and self._over_budget(rows):
+                kind = "spool_full"
+            else:
+                journal.write(rows)
+        except Exception as failure:
+            full = getattr(failure, "sqlite_errorname", None) == "SQLITE_FULL"
+            kind, error = "spool_full" if full else "writer_failed", failure
+        return [] if kind is None else self._stop(journal, kind, error, rows)
+
+    def _over_budget(self, rows: list[Row]) -> bool:
+        incoming = sum(row.size for row in rows)
+        self._unchecked += incoming
+        if self._unchecked < _CHECK_BYTES:
+            return False
+        self._unchecked = 0
+        disk = shutil.disk_usage(self._spool)
+        floor = min(disk.total * _MIN_FREE_FRACTION, _MIN_FREE_BYTES)
+        return (
+            disk.free - incoming < floor
+            or spool_bytes(self._spool) + incoming > self._max_bytes
         )
+
+    def _stop(
+        self,
+        journal: Journal,
+        kind: str,
+        error: BaseException | None,
+        rows: list[Row],
+    ) -> list[Row]:
+        """Record why ``rows`` were lost; return the rows owed before capture_end."""
         with self._cond:
-            self.enabled = False
-            dropped = [row for row in self._queue if row.kind != "capture_end"]
-            self._bytes -= sum(row.size for row in dropped)
-            self._queue = deque(row for row in self._queue if row.kind == "capture_end")
+            stopping, self.enabled = self.enabled, False
+            if stopping:
+                dropped = [row for row in self._queue if row.kind not in _KEPT_KINDS]
+                self._bytes -= sum(row.size for row in dropped)
+                self._queue = deque(
+                    row for row in self._queue if row.kind in _KEPT_KINDS
+                )
+        if stopping:
+            self._log_stop(kind, error)
+        owed = [row for row in rows if row.kind in ("capture_start", "capture_gap")]
+        end = [row for row in rows if row.kind == "capture_end"]
+        if stopping or len(owed) + len(end) < len(rows):
+            owed.append(gap(kind, error))
         try:
-            if full:
-                self._journal.allow_overrun()
-            self._journal.write([gap(kind, error)])
-        except Exception as gap_error:
+            journal.write([*owed, *end])
+        except Exception as retry_error:
             logger.error(
-                "Could not record the gap in %s (%s)",
-                self.path,
-                type(gap_error).__name__,
+                "Could not record the gap in %s (%s)%s",
+                journal.path,
+                type(retry_error).__name__,
+                "; capture_end withheld" if end else "",
             )
+            return [] if end else owed
+        return []
 
 
-def open_writer(
-    spool: Path, conversation_hex: str, start: dict[str, Any], *, resumed: bool
-) -> JournalWriter | None:
-    """Open the conversation's capture: reopen an unfinished one, or start one.
-
-    Returns None when another writer holds it. ``start`` is the data of a new
-    capture's ``capture_start`` row.
-    """
-    folder = spool / conversation_hex
-    existed = folder.is_dir()
-    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    deadline = time.monotonic() + _OPEN_SECONDS
-    while (folder_fd := lock(folder, directory=True)) is None:
-        if time.monotonic() > deadline:
-            return None
-        time.sleep(0.01)
+def quarantine(path: Path) -> bool:
+    """Rename an unreadable journal no writer holds to ``*.corrupt``."""
+    fd = lock(path.with_suffix(".lock"))
+    if fd is None:
+        return False
     try:
-        lost = False
-        for path in sorted(folder.glob("*.sqlite3")):
-            try:
-                seq, kind = last_row(path)
-            except sqlite3.Error:
-                lost = lost or path.exists()
-                continue
-            if kind == "capture_end":
-                continue
-            fd = lock(path.with_suffix(".lock"))
-            if fd is None:
-                return None
-            first = [gap("unclean_reopen")] if seq else [_start_row(start, path.stem)]
-            return _start(spool, path, fd, first)
-        capture_id = uuid.uuid4().hex
-        fd = lock(folder / f"{capture_id}.lock")
-        assert fd is not None
-        first = [_start_row(start, capture_id)]
-        if lost or (resumed and not existed):
-            first.append(gap("spool_lost"))
-        return _start(spool, folder / f"{capture_id}.sqlite3", fd, first)
+        if not path.exists():
+            path.with_suffix(".lock").unlink(missing_ok=True)
+            return False
+        with suppress(sqlite3.Error):
+            last_row(path)
+            return False
+        logger.error("Setting aside the unreadable trajectory journal %s", path)
+        for name in (path.name, f"{path.name}-wal", f"{path.name}-shm"):
+            with suppress(FileNotFoundError):
+                path.with_name(name).rename(path.with_name(f"{name}.corrupt"))
+        path.with_suffix(".lock").unlink(missing_ok=True)
+        return True
     finally:
-        os.close(folder_fd)
-
-
-def _start_row(start: dict[str, Any], capture_id: str) -> Row:
-    return Row("capture_start", {**start, "capture_id": capture_id})
-
-
-def _start(spool: Path, path: Path, fd: int, first: list[Row]) -> JournalWriter:
-    try:
-        try:
-            budget = int(os.environ.get(SPOOL_MAX_BYTES_ENV, _DEFAULT_SPOOL_MAX_BYTES))
-        except ValueError:
-            budget = _DEFAULT_SPOOL_MAX_BYTES
-        remaining = budget - spool_bytes(spool)
-        size = path.stat().st_size if path.exists() else 0
-        journal = Journal(path, max_bytes=size + max(remaining, _MIN_JOURNAL_BYTES))
-    except BaseException:
         os.close(fd)
-        raise
-    writer = JournalWriter(journal, fd, path.stem)
-    for row in first:
-        writer.submit(row)
-    if remaining < _MIN_JOURNAL_BYTES:
-        writer.fail("spool_full", None)
-    return writer
 
 
 @contextmanager
@@ -477,12 +632,10 @@ def progress(path: Path, after: int) -> tuple[int, bool, bool]:
     return last[0], boundary is not None, last[1] == "capture_end"
 
 
-def iter_rows(path: Path, first: int = 1) -> Iterator[bytes]:
-    """Yield encoded rows from ``first`` on, without the trailing newline."""
+def iter_rows(path: Path) -> Iterator[bytes]:
+    """Yield every encoded row, without the trailing newline."""
     with _read(path) as db:
-        for (body,) in db.execute(
-            "SELECT body FROM rows WHERE seq >= ? ORDER BY seq", (first,)
-        ):
+        for (body,) in db.execute("SELECT body FROM rows ORDER BY seq"):
             yield body
 
 
