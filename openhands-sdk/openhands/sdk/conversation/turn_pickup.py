@@ -288,6 +288,33 @@ class TurnPickupHook:
             )
             return None
 
+    def turn_finished(self, conversation_id: str) -> None:
+        """Tell the provider the agent stopped and is waiting for input."""
+        if not _WORKERS.acquire(blocking=False):
+            return
+        try:
+            threading.Thread(
+                target=self._send_turn_finished,
+                args=(conversation_id,),
+                name="turn-finished",
+                daemon=True,
+            ).start()
+        except Exception:
+            _WORKERS.release()
+
+    def _send_turn_finished(self, conversation_id: str) -> None:
+        request = {"op": "turn_finished", "conversation_id": conversation_id}
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+                connection.settimeout(self.timeout)
+                connection.connect(self.socket_path)
+                connection.sendall(json.dumps(request).encode() + b"\n")
+                connection.recv(MAX_REPLY_SIZE)
+        except Exception:
+            logger.debug("Turn finished notification failed", exc_info=True)
+        finally:
+            _WORKERS.release()
+
     def _run(self, pickup: TurnPickup, request: _PickupRequest) -> None:
         try:
             try:

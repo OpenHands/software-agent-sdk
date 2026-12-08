@@ -2831,6 +2831,11 @@ class LocalConversation(BaseConversation):
         except Exception:
             logger.warning("Could not start turn pickup hook", exc_info=True)
 
+    def _notify_turn_finished(self) -> None:
+        hook = self._turn_pickup_hook
+        if hook is not None and not isinstance(self.agent, ACPAgent):
+            hook.turn_finished(str(self._state.id))
+
     def _abandon_turn_pickup(self, reason: str) -> None:
         pickup, self._turn_pickup = self._turn_pickup, None
         if pickup is not None:
@@ -2858,7 +2863,10 @@ class LocalConversation(BaseConversation):
                 as an LLM error.
         """
         with llm_call_context_scope(self._llm_call_context):
-            self._run()
+            try:
+                self._run()
+            finally:
+                self._notify_turn_finished()
 
     def _run(self) -> None:
         """Implement :meth:`run` inside the active LLM context scope."""
@@ -3063,7 +3071,10 @@ class LocalConversation(BaseConversation):
         the LLM conversation history stays consistent.
         """
         with llm_call_context_scope(self._llm_call_context):
-            await self._arun()
+            try:
+                await self._arun()
+            finally:
+                self._notify_turn_finished()
 
     async def _arun(self) -> None:
         """Implement :meth:`arun` inside the active LLM context scope."""

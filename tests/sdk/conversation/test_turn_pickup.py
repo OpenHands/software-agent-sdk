@@ -22,6 +22,7 @@ from openhands.sdk.conversation.event_store import EventLog
 from openhands.sdk.conversation.impl.local_conversation import LocalConversation
 from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.conversation.turn_pickup import (
+    MAX_HOOK_SECONDS,
     SOCKET_ENV,
     TIMEOUT_ENV,
     TurnPickupHook,
@@ -85,6 +86,7 @@ class FakeEndpoint:
         self.dir = tempfile.mkdtemp(prefix="rv-pickup-")
         self.path = f"{self.dir}/d.sock"
         self.requests: list[dict] = []
+        self.finished: list[dict] = []
         self.release = threading.Event()
         self.release.set()
         self.mode = "acknowledged"
@@ -108,6 +110,11 @@ class FakeEndpoint:
                 if not line:
                     continue
                 request = json.loads(line)
+                if request.get("op") == "turn_finished":
+                    self.finished.append(request)
+                    with contextlib.suppress(OSError):
+                        connection.sendall(b'{"status":"acknowledged"}\n')
+                    continue
                 self.requests.append(request)
                 self.release.wait(5)
                 if self.before_ack is not None:
@@ -688,6 +695,33 @@ def test_nested_conversation_does_not_notify_pickup_hook(tmp_path, endpoint):
         conversation.run()
         assert conversation._turn_pickup_hook is None
         assert not endpoint.requests and not _pickups(conversation)
+        assert not endpoint.finished
+    finally:
+        conversation.close()
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_each_run_reports_turn_finished(tmp_path, endpoint, mode):
+    conversation = _conversation(tmp_path, _reply("first"), _reply("second"))
+    try:
+        expected = {"op": "turn_finished", "conversation_id": str(conversation.id)}
+        for count in (1, 2):
+            conversation.send_message(f"turn {count}")
+            _run(conversation, mode)
+            _wait_until(lambda: len(endpoint.finished) == count)
+        assert endpoint.finished == [expected, expected]
+    finally:
+        conversation.close()
+
+
+def test_unreachable_provider_does_not_delay_finished_run(tmp_path, monkeypatch):
+    monkeypatch.setenv(SOCKET_ENV, str(tmp_path / "missing.sock"))
+    conversation = _conversation(tmp_path, _reply("done"))
+    try:
+        conversation.send_message("go")
+        started = time.monotonic()
+        conversation.run()
+        assert time.monotonic() - started < MAX_HOOK_SECONDS
     finally:
         conversation.close()
 
