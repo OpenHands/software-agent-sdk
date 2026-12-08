@@ -1,12 +1,20 @@
 """Tests for the /goal driver loop and command parsing."""
 
+from pathlib import Path
+
 import pytest
 
 from openhands.sdk.agent import Agent
 from openhands.sdk.conversation import Conversation
 from openhands.sdk.conversation.base import BaseConversation
-from openhands.sdk.conversation.goal import GoalOutcome, run_goal
-from openhands.sdk.llm import Message, TextContent
+from openhands.sdk.conversation.goal import (
+    GoalOutcome,
+    GoalWaitingForConfirmation,
+    run_goal,
+)
+from openhands.sdk.conversation.state import ConversationExecutionStatus
+from openhands.sdk.llm import Message, MessageToolCall, TextContent
+from openhands.sdk.security.confirmation_policy import AlwaysConfirm
 from openhands.sdk.testing import TestLLM
 
 
@@ -25,6 +33,46 @@ def _conversation(*agent_turns: str) -> BaseConversation:
 
 _DONE = '{"score": 1.0, "complete": true, "missing": ""}'
 _NOT_DONE = '{"score": 0.2, "complete": false, "missing": "tests"}'
+
+
+def test_run_goal_yields_before_judging_pending_confirmation(tmp_path: Path):
+    agent_llm = TestLLM.from_messages(
+        [
+            Message(role="assistant", content=[TextContent(text="Round one")]),
+            Message(
+                role="assistant",
+                tool_calls=[
+                    MessageToolCall(
+                        id=call_id,
+                        name="think",
+                        arguments='{"thought":"checking"}',
+                        origin="completion",
+                    )
+                    for call_id in ("call_a", "call_b")
+                ],
+            ),
+        ]
+    )
+    agent = Agent(llm=agent_llm, tools=[], include_default_tools=["ThinkTool"])
+    judge = _text_llm(_NOT_DONE, _DONE)
+    conversation = Conversation(agent=agent, workspace=tmp_path)
+    try:
+        conversation.set_confirmation_policy(AlwaysConfirm())
+        outcome = run_goal(conversation, "Check the plan", judge)
+        assert judge.call_count == 1
+        assert conversation.state.execution_status == (
+            ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+        )
+        assert outcome == GoalWaitingForConfirmation(iterations=1)
+
+        before = list(conversation.state.events)
+        assert run_goal(conversation, "Check the plan", judge) == (
+            GoalWaitingForConfirmation(iterations=0)
+        )
+        assert list(conversation.state.events) == before
+        assert judge.call_count == 1
+    finally:
+        conversation.close()
 
 
 @pytest.mark.parametrize(

@@ -16,7 +16,7 @@ import time
 import zipfile
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import closing, suppress
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -65,6 +65,7 @@ from openhands.sdk.hooks import HookConfig, HookDefinition, HookMatcher
 from openhands.sdk.io.local import LocalFileStore
 from openhands.sdk.llm import MessageToolCall
 from openhands.sdk.llm.utils.metrics import Metrics
+from openhands.sdk.security.confirmation_policy import AlwaysConfirm
 from openhands.sdk.security.llm_analyzer import LLMSecurityAnalyzer
 from openhands.sdk.skills import Skill
 from openhands.sdk.subagent import AgentDefinition
@@ -429,6 +430,89 @@ def test_pending_question_blocks_goal_resume_over_http(
             assert marker.exists()
     finally:
         conversation.close()
+
+
+def test_goal_waits_for_confirmation_over_http(server_env):
+    stopped = Queue()
+
+    def on_event(event):
+        if (
+            isinstance(event, ConversationStateUpdateEvent)
+            and event.key == "goal"
+            and not event.value["active"]
+        ):
+            stopped.put(event.value)
+
+    workspace = RemoteWorkspace(
+        host=server_env["host"], working_dir=str(server_env["workspace_path"])
+    )
+    conversation = Conversation(
+        agent=Agent(
+            llm=LLM(model="gpt-4o-mini", api_key=SecretStr("test")),
+            tools=[],
+            include_default_tools=["ThinkTool"],
+        ),
+        workspace=workspace,
+        callbacks=[on_event],
+        visualizer=None,
+    )
+    with (
+        closing(conversation),
+        httpx.Client(base_url=server_env["host"], timeout=15) as client,
+    ):
+        conversation.set_title("Goal confirmation test")
+        conversation.set_confirmation_policy(AlwaysConfirm())
+        service = server_env["conversation_service"]._event_services[conversation.id]
+        verdict = Message(
+            role="assistant",
+            content=[TextContent(text='{"score":1,"complete":true,"missing":""}')],
+        )
+        llm = TestLLM.from_messages(
+            [
+                Message(
+                    role="assistant",
+                    tool_calls=[
+                        MessageToolCall(
+                            id=call_id,
+                            name="think",
+                            arguments='{"thought":"check"}',
+                            origin="completion",
+                        )
+                        for call_id in ("call1", "call2")
+                    ],
+                ),
+                verdict,
+                verdict,
+            ]
+        )
+        service.get_conversation().switch_llm(llm)
+        path = f"/api/conversations/{conversation.id}/goal"
+        request = {"objective": "Check the change"}
+        client.post(path, json=request).raise_for_status()
+        status = stopped.get(timeout=15)
+        assert (status["status"], status["iteration"]) == ("interrupted", 0)
+        assert llm.call_count == 1
+
+        for route, body in [(path, request), (f"{path}/resume", None)]:
+            response = client.post(route, json=body)
+            assert response.status_code == 400
+            assert "pending_confirmation" in response.text
+        assert service._run_session_slot is None
+        events = list(conversation.state.events)
+        assert [e.tool_call_id for e in events if isinstance(e, ActionEvent)] == [
+            "call1",
+            "call2",
+        ]
+        assert not any(isinstance(e, ObservationEvent) for e in events)
+        user_messages = [
+            e for e in events if isinstance(e, MessageEvent) and e.source == "user"
+        ]
+        assert len(user_messages) == 1
+
+        conversation.reject_pending_actions("Skip these checks")
+        client.post(f"{path}/resume").raise_for_status()
+        status = stopped.get(timeout=15)
+        assert (status["status"], status["iteration"]) == ("complete", 1)
 
 
 def test_recovery_provenance_served_over_http_and_websocket(server_env):
