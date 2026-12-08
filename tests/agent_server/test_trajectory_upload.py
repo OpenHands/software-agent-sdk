@@ -1,4 +1,6 @@
 import asyncio
+import json
+import sqlite3
 import time
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -11,10 +13,22 @@ from openhands.agent_server.persistence.trajectory_upload import (
     CLOUD_URL_ENV,
     TrajectoryUploader,
 )
+from openhands.sdk.observability import trajectory_journal
 from openhands.sdk.observability.trajectory_capture import TrajectoryCapture
-from openhands.sdk.observability.trajectory_journal import SPOOL_ENV, iter_rows
+from openhands.sdk.observability.trajectory_journal import (
+    SPOOL_ENV,
+    iter_rows,
+    last_row,
+)
 from tests.agent_server.trajectory_receiver import Receiver
-from tests.sdk.observability.trajectory_support import message_event, started_journal
+from tests.sdk.observability.trajectory_support import (
+    journals,
+    kinds,
+    message_event,
+    rows,
+    started_journal,
+    wait_for,
+)
 
 
 @pytest.fixture
@@ -196,11 +210,53 @@ async def test_gone_keeps_an_open_journal_until_it_ends(spool, receiver):
     assert [method for method, _, _ in receiver.requests] == ["GET"]
 
 
-async def test_cloud_ahead_of_the_journal_stops_and_keeps_it(spool, receiver, caplog):
+async def test_cloud_ahead_sets_the_journal_aside_for_good(
+    spool, receiver, monkeypatch, caplog
+):
     conversation_id = uuid4()
-    capture(conversation_id, 1)
+    unfinished = capture(conversation_id, 2, close=False)
     path = journal(spool, conversation_id)
-    receiver.captures[f"{conversation_id.hex}/{path.stem}"].acked_through = 9
+    wait_for(lambda: last_row(path)[0] == 3)
+    write = trajectory_journal.Journal.write
+
+    def no_end(self, rows):
+        if any(row.kind == "capture_end" for row in rows):
+            raise sqlite3.OperationalError("disk I/O error")
+        write(self, rows)
+
+    monkeypatch.setattr(trajectory_journal.Journal, "write", no_end)
+    unfinished.close()
+    monkeypatch.setattr(trajectory_journal.Journal, "write", write)
+    key = f"{conversation_id.hex}/{path.stem}"
+    receiver.captures[key].acked_through = 9
+
+    uploader = start(receiver)
+    try:
+        await until(lambda: not path.exists())
+    finally:
+        await uploader.close()
+    restarted = start(receiver)
+    await asyncio.sleep(0.3)
+    await restarted.close()
+    resumed = TrajectoryCapture.for_conversation(str(conversation_id), resumed=True)
+    assert resumed is not None
+    resumed.close()
+
+    assert [request[1] for request in receiver.requests].count(key) == 1
+    assert "Cloud holds rows 1..9" in caplog.text
+    held = path.with_name(f"{path.name}.held")
+    assert [json.loads(row)["seq"] for row in iter_rows(held)] == [1, 2, 3]
+    (new,) = journals(spool, conversation_id)
+    assert new != path
+    assert kinds(rows(new)) == ["capture_start", "capture_end"]
+
+
+async def test_uploader_leaves_corrupt_journals_to_the_writer(spool, receiver):
+    conversation_id = uuid4()
+    folder = spool / conversation_id.hex
+    folder.mkdir(parents=True)
+    broken = folder / f"{uuid4().hex}.sqlite3"
+    broken.write_bytes(b"not a database" * 100)
 
     uploader = start(receiver)
     try:
@@ -208,39 +264,31 @@ async def test_cloud_ahead_of_the_journal_stops_and_keeps_it(spool, receiver, ca
         await asyncio.sleep(0.3)
     finally:
         await uploader.close()
+    assert broken.exists()
+    assert len(receiver.requests) == 1
 
-    assert [method for method, _, _ in receiver.requests] == ["GET"]
-    assert path.exists()
-    assert "Cloud holds rows 1..9" in caplog.text
-
-
-async def test_unreadable_journal_is_set_aside(spool, receiver):
-    folder = spool / uuid4().hex
-    folder.mkdir(parents=True)
-    broken = folder / f"{uuid4().hex}.sqlite3"
-    broken.write_bytes(b"not a database" * 100)
-
-    uploader = start(receiver)
-    try:
-        await until(lambda: not broken.exists())
-        await asyncio.sleep(0.3)
-    finally:
-        await uploader.close()
-
+    resumed = TrajectoryCapture.for_conversation(str(conversation_id), resumed=True)
+    assert resumed is not None
+    resumed.close()
+    (new,) = journals(spool, conversation_id)
+    assert kinds(rows(new)) == [
+        "capture_start",
+        "capture_gap:spool_lost",
+        "capture_end",
+    ]
     assert broken.with_name(f"{broken.name}.corrupt").exists()
-    assert len(receiver.requests) <= 1
 
 
 async def test_failed_scan_does_not_stop_uploads(spool, receiver, monkeypatch):
     monkeypatch.setattr(trajectory_upload, "_CADENCE_SECONDS", 0.05)
-    journals = trajectory_upload._journals
+    scan = trajectory_upload._journals
     calls = []
 
     def flaky(path):
         calls.append(path)
         if len(calls) == 1:
             raise PermissionError("spool unreadable")
-        return journals(path)
+        return scan(path)
 
     monkeypatch.setattr(trajectory_upload, "_journals", flaky)
     conversation_id = uuid4()
@@ -324,6 +372,8 @@ async def test_shutdown_sends_what_is_left(spool, receiver, monkeypatch):
     await uploader.close()
 
     assert receiver.captures[f"{conversation_id.hex}/{path.stem}"].acked_through == 4
+    assert not path.exists()
+    assert not path.with_suffix(".lock").exists()
 
 
 async def test_session_key_and_protocol_headers_are_sent(spool):

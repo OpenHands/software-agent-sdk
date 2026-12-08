@@ -1,5 +1,6 @@
 """Trajectory capture and upload as the agent-server runs them."""
 
+import json
 from pathlib import Path
 from uuid import UUID
 
@@ -79,10 +80,12 @@ async def test_service_runs_the_uploader_and_delivers_on_close(
         conversation_id = await start(svc, workspace, "hello")
         journal = started_journal(spool, conversation_id)
 
-    journal_rows = rows(journal)
-    assert journal_rows[-1]["kind"] == "capture_end"
     stored = receiver.captures[f"{conversation_id.hex}/{journal.stem}"]
-    assert stored.acked_through == journal_rows[-1]["seq"]
+    delivered = [json.loads(row) for row in stored.rows()]
+    assert [row["seq"] for row in delivered] == list(range(1, len(delivered) + 1))
+    assert delivered[-1]["kind"] == "capture_end"
+    assert stored.acked_through == delivered[-1]["seq"]
+    assert not journal.exists()
 
 
 async def test_fork_records_a_fork_row_not_the_copied_history(

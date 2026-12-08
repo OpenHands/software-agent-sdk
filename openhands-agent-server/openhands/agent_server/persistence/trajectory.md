@@ -137,9 +137,11 @@ small global limit, and sends when there are new rows and 15 s passed, a run
 ended, or the capture closed. A write never triggers a request. After
 `capture_end` is acknowledged it deletes the journal and its lock. If Cloud
 acknowledges more rows than the journal holds (a journal restored from an
-older copy), it logs an error and stops that capture, keeping the file. A
-journal it cannot read while no writer holds it is renamed `*.corrupt`.
-Shutdown makes one bounded attempt (≤ 3 s in total).
+older copy), it logs an error and renames the journal `*.held` once no writer
+holds it; the next load starts a new capture. A journal it cannot read is
+retried later (after 1 h if SQLite reports it corrupt); only the writer sets
+corrupt journals aside. Shutdown makes one bounded attempt (≤ 3 s in total),
+deleting journals whose `capture_end` it gets acknowledged.
 
 ## Storage (Cloud)
 
