@@ -1,4 +1,7 @@
+import sys
 from uuid import uuid4
+
+import pytest
 
 from openhands.sdk import Agent
 from openhands.sdk.conversation import LocalConversation
@@ -12,6 +15,11 @@ from tests.sdk.observability.trajectory_support import (
     llm,
     rows,
     text_reply,
+)
+
+
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32", reason="Trajectory capture is off on Windows"
 )
 
 
