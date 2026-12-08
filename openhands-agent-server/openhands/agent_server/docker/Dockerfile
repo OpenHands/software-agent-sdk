@@ -316,7 +316,7 @@ RUN set -eux; \
       *) echo "Unsupported architecture for ACP providers: '$ARCH'" >&2; exit 1;; \
     esac; \
     NODE_TARBALL="/tmp/node-v24.22.3-linux-${NARCH}.tar.xz"; \
-    curl -fsSL --retry 5 --retry-delay 2 --retry-connrefused \
+    curl -fsSL --retry 5 --retry-delay 2 --retry-connrefused --retry-all-errors \
         "https://nodejs.org/dist/v24.22.3/node-v24.22.3-linux-${NARCH}.tar.xz" -o "$NODE_TARBALL"; \
     echo "$NODE_SHA256  $NODE_TARBALL" | sha256sum -c -; \
     tar -xJ --strip-components=1 -C "$ACP_NODE_DIR" -f "$NODE_TARBALL"; \
@@ -401,7 +401,7 @@ RUN set -eux; \
           aarch64|arm64) TARCH=arm64; TINI_SHA256=eae1d3aa50c48fb23b8cbdf4e369d0910dfc538566bfd09df89a774aa84a48b9;; \
           *) echo "Unsupported architecture for tini: '$ARCH'" >&2; exit 1;; \
         esac; \
-        curl -fsSL --retry 5 --retry-delay 2 --retry-connrefused \
+        curl -fsSL --retry 5 --retry-delay 2 --retry-connrefused --retry-all-errors \
             "https://github.com/krallin/tini/releases/download/v0.19.0/tini-static-${TARCH}" \
             -o /usr/local/bin/tini; \
         echo "$TINI_SHA256  /usr/local/bin/tini" | sha256sum -c -; \
@@ -575,7 +575,7 @@ RUN set -eux; \
                node_arch=arm64; node_sha256="${CODE_SERVER_NODE_ARM64_SHA256}";; \
       *) echo "Unsupported code-server architecture" >&2; exit 1;; \
     esac; \
-    curl -fsSL --retry 5 --retry-delay 2 --retry-connrefused \
+    curl -fsSL --retry 5 --retry-delay 2 --retry-connrefused --retry-all-errors \
         -o /tmp/code-server.tar.gz "https://github.com/coder/code-server/releases/download/v${CODE_SERVER_VERSION}/code-server-${CODE_SERVER_VERSION}-linux-${arch}.tar.gz"; \
     echo "${sha256}  /tmp/code-server.tar.gz" | sha256sum -c -; \
     mkdir -p "${CODE_SERVER_ROOT}"; \
@@ -589,7 +589,7 @@ RUN set -eux; \
     # the floor, the download is skipped and only the check remains.
     if [ "$(printf '%s\n%s\n' "${CODE_SERVER_NODE_MIN_VERSION}" "${BUNDLED_NODE_VERSION}" | sort -V | head -n1)" != "${CODE_SERVER_NODE_MIN_VERSION}" ]; then \
         NODE_TMP=$(mktemp -d); \
-        curl -fsSL --retry 5 --retry-delay 2 --retry-connrefused \
+        curl -fsSL --retry 5 --retry-delay 2 --retry-connrefused --retry-all-errors \
             -o "${NODE_TMP}/node.tar.gz" "https://nodejs.org/dist/v${CODE_SERVER_NODE_MIN_VERSION}/node-v${CODE_SERVER_NODE_MIN_VERSION}-linux-${node_arch}.tar.gz"; \
         echo "${node_sha256}  ${NODE_TMP}/node.tar.gz" | sha256sum -c -; \
         tar -xzf "${NODE_TMP}/node.tar.gz" -C "${NODE_TMP}" --strip-components=2 \
@@ -696,7 +696,7 @@ RUN set -eux; \
       arm64) buildx_arch=arm64; buildx_sha256="$BUILDX_ARM64_SHA256" ;; \
       *) echo "Unsupported Buildx architecture" >&2; exit 1 ;; \
     esac; \
-    curl -fsSL --retry 5 "https://github.com/docker/buildx/releases/download/v${BUILDX_VERSION}/buildx-v${BUILDX_VERSION}.linux-${buildx_arch}" -o /tmp/docker-buildx; \
+    curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "https://github.com/docker/buildx/releases/download/v${BUILDX_VERSION}/buildx-v${BUILDX_VERSION}.linux-${buildx_arch}" -o /tmp/docker-buildx; \
     echo "$buildx_sha256  /tmp/docker-buildx" | sha256sum -c -; \
     install -m 0755 /tmp/docker-buildx /usr/libexec/docker/cli-plugins/docker-buildx; \
     rm /tmp/docker-buildx

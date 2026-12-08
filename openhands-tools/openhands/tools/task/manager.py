@@ -270,6 +270,7 @@ class TaskManager:
                     _mcp_config_from_parent=True,
                     _delegated_trajectory=trajectory,
                     delete_on_close=True,
+                    prompt_cache_key=str(self.parent_conversation.state.id),
                     observability_metadata=self._delegate_observability_metadata(
                         task_id=resume, subagent_type=subagent_type, link=link
                     ),
