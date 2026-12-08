@@ -233,6 +233,22 @@ export interface AskUserAnswerEvent extends BaseEvent {
 }
 
 /**
+ * Confirmation decision event - a user's approval or rejection of the tool
+ * calls that were waiting for confirmation.
+ *
+ * Informational history: it names exactly the calls the decision covered.
+ * Approved calls run and rejected calls get a `UserRejectObservation`, which
+ * carries the reason, as without this event. The LLM does not see it.
+ */
+export interface ConfirmationDecisionEvent extends BaseEvent {
+  kind: 'ConfirmationDecisionEvent';
+  source: 'user';
+  decision: 'approved' | 'rejected';
+  /** The ActionEvent ids the decision covered, in order */
+  action_ids: EventID[];
+}
+
+/**
  * Message edit event - the agent's edit of one of its earlier messages.
  *
  * The event log is append-only: the message itself never changes. Show the
@@ -255,6 +271,7 @@ export type ConversationEvent =
   | AgentServerEvent
   | ReactionEvent
   | AskUserAnswerEvent
+  | ConfirmationDecisionEvent
   | MessageEditEvent
   | ConfirmationRequestEvent
   | ConfirmationResponseEvent
@@ -281,6 +298,13 @@ export function isReactionEvent(event: BaseEvent): event is ReactionEvent {
  */
 export function isAskUserAnswerEvent(event: BaseEvent): event is AskUserAnswerEvent {
   return event.kind === 'AskUserAnswerEvent';
+}
+
+/**
+ * Type guard to check if an event is a ConfirmationDecisionEvent
+ */
+export function isConfirmationDecisionEvent(event: BaseEvent): event is ConfirmationDecisionEvent {
+  return event.kind === 'ConfirmationDecisionEvent';
 }
 
 /**

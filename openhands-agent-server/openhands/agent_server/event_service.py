@@ -1747,6 +1747,7 @@ class EventService:
         *,
         run_slot: RunSlot | None = None,
         wait_for_capacity: bool = False,
+        approve_pending_actions: bool = False,
     ):
         """Run the conversation asynchronously in the background.
 
@@ -1757,6 +1758,13 @@ class EventService:
         subclasses) or whose agent only implements sync ``step()`` (no
         ``astep()`` override), the synchronous ``run()`` is executed
         in the thread pool as before.
+
+        With ``approve_pending_actions``, a user's approval of the tool calls
+        waiting for confirmation is recorded once the run has a slot, so a run
+        refused as already running, for capacity, or by a pause, interrupt or
+        close that landed first records nothing. A stop that lands while the
+        approval is being recorded still wins: nothing runs, though the
+        approval, decided before that stop, stays in the history.
 
         Raises:
             ServiceInactive: If the service is inactive.
@@ -1821,13 +1829,28 @@ class EventService:
                 # A reservation offered on top of an already-held session is
                 # redundant; return it so it is not leaked.
                 run_slot.release()
-            if (
-                self._closing
-                or self._explicit_interrupt_generation != request_generation
-            ):
+
+            def stopped() -> bool:
+                return (
+                    self._closing
+                    or self._explicit_interrupt_generation != request_generation
+                )
+
+            if stopped():
                 if new_owner:
                     owner.release()
                 return
+            if approve_pending_actions:
+                try:
+                    await self.run_state_op(conversation.decide_pending_actions, True)
+                except BaseException:
+                    if new_owner:
+                        owner.release()
+                    raise
+                if stopped():
+                    if new_owner:
+                        owner.release()
+                    return
             if new_owner:
                 self._run_session_slot = owner
             slot = owner.share()
@@ -2364,7 +2387,7 @@ class EventService:
     async def respond_to_confirmation(self, request: ConfirmationResponseRequest):
         if request.accept:
             try:
-                await self.run()
+                await self.run(approve_pending_actions=True)
             except ConversationAlreadyRunning:
                 # A no-op success.
                 logger.debug("Confirmation accepted but conversation already running")
@@ -2442,10 +2465,12 @@ class EventService:
         return find_pending_ask_back(events)
 
     async def reject_pending_actions(self, reason: str):
-        """Reject all pending actions and publish updated state."""
+        """Record the user's rejection and reject all pending actions."""
         if not self._conversation:
             raise ServiceInactive()
-        await self.run_state_op(self._conversation.reject_pending_actions, reason)
+        await self.run_state_op(
+            self._conversation.decide_pending_actions, False, reason
+        )
 
     async def pause(self):
         if self._conversation:

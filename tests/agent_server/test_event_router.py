@@ -20,14 +20,23 @@ from openhands.agent_server.event_router import (
     normalize_datetime_to_server_timezone,
 )
 from openhands.agent_server.event_service import EventService
-from openhands.agent_server.models import SendMessageRequest
+from openhands.agent_server.models import SendMessageRequest, StoredConversation
 from openhands.sdk import Message
+from openhands.sdk.conversation import LocalConversation
 from openhands.sdk.conversation.event_store import EventLog
 from openhands.sdk.conversation.types import CONVERSATION_SENDER_PREFIX
+from openhands.sdk.event import UserRejectObservation
 from openhands.sdk.event.llm_convertible.message import MessageEvent
 from openhands.sdk.io.memory import InMemoryFileStore
 from openhands.sdk.llm.message import ImageContent, TextContent
+from openhands.sdk.workspace import LocalWorkspace
 from tests.agent_server.conftest import install_test_context, update_test_context
+from tests.sdk.conversation.confirmation_batch import (
+    decisions,
+    make_agent,
+    park_batch,
+    think_call,
+)
 
 
 def test_normalize_datetime_naive_passthrough():
@@ -1007,3 +1016,37 @@ def test_unknown_event_id_is_404_and_null_in_batch(client, sample_conversation_i
         assert client.post(f"{url}/batch", json=[]).json() == []
     finally:
         client.app.dependency_overrides.clear()
+
+
+def test_respond_to_confirmation_keeps_its_request_and_response(client, tmp_path):
+    conversation = LocalConversation(
+        agent=make_agent(), workspace=str(tmp_path), visualizer=None
+    )
+    [call] = park_batch(conversation, think_call("call_a"))
+    service = EventService(
+        stored=StoredConversation(
+            id=conversation.id, workspace=LocalWorkspace(working_dir=str(tmp_path))
+        ),
+        agent=make_agent(),
+        conversations_dir=tmp_path,
+    )
+    service._conversation = conversation
+    client.app.dependency_overrides[get_event_service] = lambda: service
+    url = f"/api/conversations/{conversation.id}/events/respond_to_confirmation"
+
+    first = client.post(url, json={"accept": False, "reason": "Not safe"})
+    again = client.post(url, json={"accept": False})
+
+    assert [(r.status_code, r.json()) for r in (first, again)] == [
+        (200, {"success": True}),
+        (200, {"success": True}),
+    ]
+    assert client.post(url, json={}).status_code == 422
+    assert [(d.decision, d.action_ids) for d in decisions(conversation)] == [
+        ("rejected", [call.id])
+    ]
+    assert [
+        (e.action_id, e.rejection_reason)
+        for e in conversation.state.events
+        if isinstance(e, UserRejectObservation)
+    ] == [(call.id, "Not safe")]

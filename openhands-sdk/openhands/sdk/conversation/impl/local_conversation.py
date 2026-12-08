@@ -47,6 +47,7 @@ from openhands.sdk.event import (
     AgentErrorEvent,
     Condensation,
     CondensationRequest,
+    ConfirmationDecisionEvent,
     Event,
     EventID,
     InterruptEvent,
@@ -3516,6 +3517,57 @@ class LocalConversation(BaseConversation):
             if token_callbacks
             else None
         )
+
+    def decide_pending_actions(
+        self, approve: bool, reason: str = "User rejected the action"
+    ) -> ConfirmationDecisionEvent | None:
+        """Record a user's decision on the tool calls waiting for confirmation.
+
+        Saves a :class:`ConfirmationDecisionEvent` naming exactly the waiting
+        calls, then rejects them as :meth:`reject_pending_actions` does when
+        ``approve`` is false. An approval only records the decision; the next
+        ``run()`` executes the calls, as without it. Returns the saved event,
+        or ``None`` when no call is waiting for confirmation or this exact
+        batch's approval is already recorded.
+        """
+        with self._state:
+            pending: list[ActionEvent] = []
+            if (
+                self._state.execution_status
+                == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+            ):
+                pending = ConversationState.get_unmatched_actions(
+                    self._state.active_branch()
+                )
+            event: ConfirmationDecisionEvent | None = None
+            if pending and not (approve and self._approval_recorded(pending)):
+                event = ConfirmationDecisionEvent(
+                    decision="approved" if approve else "rejected",
+                    action_ids=[action.id for action in pending],
+                )
+                event = cast(
+                    ConfirmationDecisionEvent, self._state._stamp_parent_id(event)
+                )
+                self._on_event(event)
+            if not approve:
+                self.reject_pending_actions(reason)
+            return event
+
+    def _approval_recorded(self, pending: list[ActionEvent]) -> bool:
+        """Whether an approval of exactly ``pending`` follows those calls."""
+        action_ids = [action.id for action in pending]
+        unseen = set(action_ids)
+        for event in self._state.walk_back():
+            if (
+                isinstance(event, ConfirmationDecisionEvent)
+                and event.decision == "approved"
+                and event.action_ids == action_ids
+            ):
+                return True
+            unseen.discard(event.id)
+            if not unseen:
+                return False
+        return False
 
     def reject_pending_actions(self, reason: str = "User rejected the action") -> None:
         """Reject all pending actions from the agent.
