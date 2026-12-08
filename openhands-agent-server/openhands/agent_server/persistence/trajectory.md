@@ -12,8 +12,10 @@ private.
   threads, files, locks or work.
 - One SQLite (WAL) journal per capture:
   `<spool>/<conversation_hex>/<capture_hex>.sqlite3`. The writer holds an
-  exclusive `flock` on `<capture_hex>.lock` for the capture's lifetime; if
-  another process holds it, this process does not capture the conversation.
+  exclusive `flock` on `<capture_hex>.lock` for the capture's lifetime. A load
+  first waits (up to 10 s) for this process's closing writer of the same
+  conversation; if another writer still holds the journal, that load is not
+  captured and a warning names the conversation.
 - Rows are immutable and numbered `seq` = 1, 2, 3 … without gaps; each has an
   idempotent `id`. One writer thread per capture opens the journal and commits
   the rows; recording never waits for the disk and never raises into the agent.
