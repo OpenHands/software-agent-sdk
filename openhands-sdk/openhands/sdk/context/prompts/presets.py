@@ -20,6 +20,7 @@ from openhands.sdk.context.prompts.section import (
     PromptContext,
     PromptSection,
 )
+from openhands.sdk.context.prompts.sections.concise import ConciseFlatFileSection
 from openhands.sdk.context.prompts.sections.dynamic import (
     AvailableSkillsSection,
     CustomSecretsSection,
@@ -82,6 +83,7 @@ class PromptPreset(StrEnum):
     PLANNING = "planning"
     PROJECT_COORDINATOR = "project_coordinator"
     PROJECT_WORKER = "project_worker"
+    CONCISE_FLAT_FILE = "concise_flat_file"
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,6 +129,13 @@ _DEFAULT_STATIC_SECTIONS: Final[tuple[PromptSection, ...]] = (
 _PLANNING_STATIC_SECTIONS: Final[tuple[PromptSection, ...]] = (
     PersonaSection(),
     PlanningSection(),
+)
+_CONCISE_FLAT_FILE_STATIC_SECTIONS: Final[tuple[PromptSection, ...]] = (
+    PersonaSection(),
+    _ReplacedByPersona(ConciseFlatFileSection()),
+    SecuritySection(),
+    SecurityRiskAssessmentSection(),
+    ToolGuidanceSection(),
 )
 
 # A project's coordinator routes work rather than doing it, so it keeps no
@@ -208,6 +217,8 @@ def create_registry(preset: PromptPreset = PromptPreset.DEFAULT) -> PromptRegist
             static_sections = _PROJECT_COORDINATOR_STATIC_SECTIONS
         case PromptPreset.PROJECT_WORKER:
             static_sections = _PROJECT_WORKER_STATIC_SECTIONS
+        case PromptPreset.CONCISE_FLAT_FILE:
+            static_sections = _CONCISE_FLAT_FILE_STATIC_SECTIONS
         case _:
             raise ValueError(f"Unknown prompt preset: {preset!r}")
 
