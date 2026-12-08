@@ -241,10 +241,10 @@ class Journal:
                 if db.execute("SELECT 1 FROM rows WHERE id = ?", (row.id,)).fetchone():
                     continue
                 seq += 1
-                body, hashes = self._encode(seq, row)
+                kind, body, hashes = self._encode(seq, row)
                 db.execute(
                     "INSERT INTO rows VALUES (?, ?, ?, ?)",
-                    (seq, row.id, row.kind, body),
+                    (seq, row.id, kind, body),
                 )
                 db.executemany(
                     "INSERT INTO payloads VALUES (?)", [(key,) for key in hashes]
@@ -256,7 +256,7 @@ class Journal:
             raise
         self.last_seq = seq
 
-    def _encode(self, seq: int, row: Row) -> tuple[bytes, list[str]]:
+    def _encode(self, seq: int, row: Row) -> tuple[str, bytes, list[str]]:
         bodies: dict[str, bytes] = {}
 
         def reference(value: object) -> dict[str, str]:
@@ -290,7 +290,7 @@ class Journal:
         )
         if len(body) > MAX_ROW_BYTES:
             return self._replace(seq, row, "row_too_large", None)
-        return body, list(new)
+        return row.kind, body, list(new)
 
     def _stored(self, key: str) -> bool:
         found = self._db.execute("SELECT 1 FROM payloads WHERE hash = ?", (key,))
@@ -298,7 +298,7 @@ class Journal:
 
     def _replace(
         self, seq: int, row: Row, kind: str, error_type: str | None
-    ) -> tuple[bytes, list[str]]:
+    ) -> tuple[str, bytes, list[str]]:
         data = {"kind": kind, "error_type": error_type, "row_kind": row.kind}
         return self._encode(seq, Row("capture_gap", data, row.run_id, row.id, row.time))
 
