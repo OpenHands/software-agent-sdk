@@ -46,6 +46,7 @@ from openhands.sdk.conversation.state import (
     ConversationExecutionStatus,
     ConversationState,
 )
+from openhands.sdk.conversation.types import SYSTEM_SENDER
 from openhands.sdk.errors import Conflict
 from openhands.sdk.event import MessageEvent
 from openhands.sdk.git.exceptions import GitCommandError
@@ -970,6 +971,45 @@ async def test_a_new_projects_coordinator_runs_a_profile_with_coordinator_tools(
     assert "<ROUTING>" in agent.static_system_message
     # Idle: it waits for the user, with no first message.
     services[info.id].send_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_new_coordinator_runs_on_the_servers_first_note(
+    tmp_path, workspace_dir, monkeypatch
+):
+    from openhands.agent_server import conversation_service as module
+
+    monkeypatch.setattr(
+        module,
+        "launch_source",
+        lambda request, stores, cipher: Agent(
+            llm=LLM(model="gpt-4o", usage_id="cat-profile"), tools=[]
+        ),
+    )
+    services: dict[UUID, Any] = {}
+    with patch(
+        "openhands.agent_server.conversation_service.EventService",
+        side_effect=_event_service_factory(services),
+    ):
+        async with ConversationService(
+            conversations_dir=tmp_path / "conversations",
+            conversation_worktree_root=tmp_path / "worktrees",
+            stores=ServerStores.from_config(Config()),
+        ) as service:
+            info = await service.projects.start_coordinator(
+                uuid4().hex,
+                str(workspace_dir),
+                agent_profile_id=uuid4(),
+                first_note="[System: the user started this project from ...]",
+            )
+
+    event_service = services[info.id]
+    ((message, run), kwargs) = event_service.send_message.await_args
+    assert message.role == "user"
+    assert message.content == [
+        TextContent(text="[System: the user started this project from ...]")
+    ]
+    assert run is True and kwargs == {"sender": SYSTEM_SENDER}
 
 
 @pytest.mark.asyncio

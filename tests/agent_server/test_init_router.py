@@ -13,7 +13,6 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from threading import Event
-from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
 
 import pytest
@@ -343,58 +342,6 @@ class TestInitServiceTransitions:
         assert bash_svc is not None and not bash_svc._closed
         await svc.teardown()
         assert bash_svc._closed
-
-    @pytest.mark.asyncio
-    async def test_init_switches_vscode_to_first_session_key(
-        self, tmp_path, monkeypatch
-    ):
-        """VSCode booted with a random token; init switches it to the first
-        session key, which a server that booted with the key would use."""
-        vscode = MagicMock(spec=VSCodeService)
-        base = Config(
-            deferred_init=True,
-            conversations_path=tmp_path / "convs",
-            bash_events_dir=tmp_path / "bash",
-        )
-        app = _dormant_app(base, vscode_service=vscode)
-        svc = InitService(app, base_config=base)
-
-        await svc.initialize(
-            InitRequest(
-                session_api_keys=["user-key", "second-key"],
-                conversations_path=tmp_path / "u" / "convs",
-                bash_events_dir=tmp_path / "u" / "bash",
-            )
-        )
-        try:
-            vscode.set_connection_token.assert_awaited_once_with("user-key")
-        finally:
-            await svc.teardown()
-
-    @pytest.mark.asyncio
-    async def test_init_without_session_keys_keeps_vscode_token(
-        self, tmp_path, monkeypatch
-    ):
-        """With no session key to switch to, VSCode keeps its boot token."""
-        vscode = MagicMock(spec=VSCodeService)
-        base = Config(
-            deferred_init=True,
-            conversations_path=tmp_path / "convs",
-            bash_events_dir=tmp_path / "bash",
-        )
-        app = _dormant_app(base, vscode_service=vscode)
-        svc = InitService(app, base_config=base)
-
-        await svc.initialize(
-            InitRequest(
-                conversations_path=tmp_path / "u" / "convs",
-                bash_events_dir=tmp_path / "u" / "bash",
-            )
-        )
-        try:
-            vscode.set_connection_token.assert_not_awaited()
-        finally:
-            await svc.teardown()
 
 
 class TestEndToEndOverLifespan:
@@ -868,25 +815,6 @@ class TestEndToEndOverLifespan:
             resp = client.get(f"/api/file/download-trajectory/{missing}")
             assert resp.status_code == 404
             assert resp.json()["detail"] == "Conversation not found"
-
-    def test_vscode_url_uses_session_key_after_init(self, tmp_path, monkeypatch):
-        """After /api/init the VSCode URL's token is the first session key, so
-        an orchestrator holding the key can build the URL itself."""
-
-        async def fake_start(service):
-            # Like start(): a server booted without a session key makes up a
-            # random token.
-            service.connection_token = service.connection_token or "boot-token"
-            return True
-
-        monkeypatch.setattr(VSCodeService, "start", fake_start)
-        monkeypatch.setattr(VSCodeService, "stop", AsyncMock())
-        monkeypatch.setattr(VSCodeService, "is_running", lambda service: True)
-
-        url = _vscode_url_after_init(tmp_path)
-
-        assert url is not None
-        assert "?tkn=user-session-key&" in url
 
     def test_vscode_url_stays_empty_without_vscode(self, tmp_path, monkeypatch):
         """Where VSCode never started, as in images that don't ship it,

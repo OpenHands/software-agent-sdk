@@ -8,6 +8,7 @@ import uuid
 from collections.abc import Collection, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from datetime import UTC, datetime
+from os import getenv
 from pathlib import Path, PurePath
 from typing import Any, Final, TypeGuard, cast
 
@@ -457,6 +458,12 @@ class LocalConversation(BaseConversation):
 
         # Create-or-resume: factory inspects BASE_STATE to decide
         desired_id = conversation_id or uuid.uuid4()
+        self._emit_native_tool_outcome_fields = str(desired_id) in {
+            entry.strip()
+            for entry in getenv(
+                "OPENHANDS_NATIVE_TOOL_OUTCOME_COMPATIBLE_IDS", ""
+            ).split(",")
+        }
         # The registry owns this conversation's LLM sessions (usage metrics and
         # telemetry per usage_id); the call context carries them to every LLM
         # call. Agent LLMs are registered later, in _ensure_agent_ready().
@@ -727,6 +734,14 @@ class LocalConversation(BaseConversation):
         )
         self.delete_on_close = delete_on_close
 
+    def _project_native_tool_outcome(self, event: Event) -> Event:
+        if (
+            isinstance(event, AgentErrorEvent)
+            and not self._emit_native_tool_outcome_fields
+        ):
+            return event._with_legacy_tool_outcome_shape()
+        return event
+
     def _tree_stamping(
         self, inner: ConversationCallbackType
     ) -> ConversationCallbackType:
@@ -738,7 +753,9 @@ class LocalConversation(BaseConversation):
         """
 
         def wrapped(event: Event) -> None:
-            inner(self._state._stamp_parent_id(event))
+            inner(
+                self._state._stamp_parent_id(self._project_native_tool_outcome(event))
+            )
 
         return cast(ConversationCallbackType, wrapped)
 
@@ -1159,9 +1176,10 @@ class LocalConversation(BaseConversation):
                 fork_leaf = self._state.leaf_event_id
 
             for event in source_events:
-                fork_conv._state.events.append(
+                copied = fork_conv._project_native_tool_outcome(
                     _copy_event_for_fork(event, self._state.events)
                 )
+                fork_conv._state.events.append(copied)
             fork_conv._state.leaf_event_id = fork_leaf
             # A full fork inherits the source's empty-HEAD state; a branch slice
             # roots HEAD at a real event (from_event_id), so it is never empty.
@@ -2875,6 +2893,16 @@ class LocalConversation(BaseConversation):
                         self._step_holds_state_lock = False
                     iteration += 1
 
+                    # A step that ends in ERROR without raising (an ACP prompt
+                    # that went idle past acp_prompt_timeout) ends the run, as
+                    # in arun(). Looping would send the same prompt again until
+                    # stuck detection or max_iteration_per_run (#6645).
+                    if (
+                        self._state.execution_status
+                        == ConversationExecutionStatus.ERROR
+                    ):
+                        break
+
                     # Check for non-finished terminal conditions
                     # Note: We intentionally do NOT check for FINISHED status here.
                     # This allows concurrent user messages to be processed:
@@ -4239,9 +4267,11 @@ class LocalConversation(BaseConversation):
                         "Tool call interrupted before completion. "
                         "The conversation was paused."
                     ),
+                    cancelled=True,
                     tool_name=ae.tool_name,
                     tool_call_id=ae.tool_call_id,
                     classification=AGENT_OUTCOME,
+                    action_id=ae.id,
                 )
             )
 

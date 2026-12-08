@@ -19,6 +19,7 @@ def _probe_auto_title_spans() -> dict[str, Any]:
     os.environ["LMNR_PROJECT_API_KEY"] = "test-key"
 
     import asyncio
+    from functools import partial
     from unittest.mock import AsyncMock, patch
     from uuid import uuid4
 
@@ -81,6 +82,13 @@ def _probe_auto_title_spans() -> dict[str, Any]:
     service = AsyncMock(spec=EventService)
     service.stored = stored
     service._conversation = conversation
+    service._closing = False
+    service._auto_title_task = None
+    service._title_executor = None
+    service.schedule_auto_title.side_effect = partial(
+        EventService.schedule_auto_title, service
+    )
+    service._run_title.side_effect = partial(EventService._run_title, service)
 
     async def save_meta(new_stored: StoredConversation | None = None) -> None:
         # Like EventService.save_meta: adopt the metadata once it is written.

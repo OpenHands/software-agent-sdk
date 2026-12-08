@@ -13,7 +13,10 @@ import openhands.sdk.security.analyzer as analyzer
 import openhands.sdk.security.risk as risk
 from openhands.sdk.agent.base import AgentBase
 from openhands.sdk.agent.critic_mixin import CriticMixin
-from openhands.sdk.agent.parallel_executor import ParallelToolExecutor
+from openhands.sdk.agent.parallel_executor import (
+    ParallelToolExecutor,
+    _ToolBatchCancelled,
+)
 from openhands.sdk.agent.response_dispatch import (
     LLMResponseType,
     ResponseDispatchMixin,
@@ -419,6 +422,8 @@ class _ActionBatch:
         tools: dict[str, ToolDefinition] | None = None,
         cancel_token: CancellationToken | None = None,
         span_owner: object | None = None,
+        *,
+        on_cancel: Callable[[_ActionBatch], None],
     ) -> _ActionBatch:
         """Async variant of :meth:`prepare`.
 
@@ -437,23 +442,32 @@ class _ActionBatch:
             else:
                 executable.append(ae)
 
-        executed_results = await executor.aexecute_batch(
-            executable,
-            tool_runner,
-            tools,
-            cancel_token,
-            span_owner=span_owner,
-        )
-        results_by_id = dict(zip([ae.id for ae in executable], executed_results))
+        interrupted: _ToolBatchCancelled | None = None
+        try:
+            executed_results = await executor.aexecute_batch(
+                executable,
+                tool_runner,
+                tools,
+                cancel_token,
+                span_owner=span_owner,
+            )
+            results_by_id = dict(zip([ae.id for ae in executable], executed_results))
+        except _ToolBatchCancelled as exc:
+            interrupted = exc
+            results_by_id = exc.results_by_id
         cls._one_edit_per_message(executable, results_by_id, tools)
 
-        return cls(
+        batch = cls(
             action_events=action_events,
             has_finish=has_finish,
             ends_turn=cls._ends_turn(executable, results_by_id, tools),
             blocked_reasons=blocked_reasons,
             results_by_id=results_by_id,
         )
+        if interrupted is not None:
+            on_cancel(batch)
+            raise interrupted
+        return batch
 
     def emit(
         self,
@@ -481,7 +495,7 @@ class _ActionBatch:
                 )
                 on_event(rejection)
             else:
-                for event in self.results_by_id[ae.id]:
+                for event in self.results_by_id.get(ae.id, []):
                     on_event(event)
 
     def finalize(
@@ -843,6 +857,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             tools=self.tools_map,
             cancel_token=conversation.cancel_token,
             span_owner=conversation,
+            on_cancel=lambda partial: partial.emit(conversation, on_event),
         )
         batch.emit(conversation, on_event)
         batch.finalize(
@@ -1524,6 +1539,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             stream.commit()
         error_event = AgentErrorEvent(
             error=error,
+            action_id=tc_event.id,
             tool_name=tool_name,
             tool_call_id=tool_call.id,
             classification=AGENT_OUTCOME,
@@ -1757,6 +1773,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             logger.warning(err)
             error_event = AgentErrorEvent(
                 error=err,
+                action_id=action_event.id,
                 tool_name=tool.name,
                 tool_call_id=action_event.tool_call.id,
                 classification=AGENT_OUTCOME,
