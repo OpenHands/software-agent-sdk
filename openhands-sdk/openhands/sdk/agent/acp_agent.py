@@ -2074,6 +2074,16 @@ class ACPAgent(AgentBase):
         ),
     )
 
+    acp_extra_env: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Environment variables added to the ACP subprocess, such as a "
+            "launch's git identity (``AgentLaunchAdditions.git_identity``). "
+            "They override the agent server's own environment; conversation "
+            "secrets of the same name override them."
+        ),
+    )
+
     @field_validator("agent_context")
     @classmethod
     def _drop_project_skills(cls, value: AgentContext | None) -> AgentContext | None:
@@ -3180,7 +3190,7 @@ class ACPAgent(AgentBase):
         self._bind_file_credential_masking()
 
         # Build the subprocess environment. Precedence, highest first:
-        #   state.secret_registry > os.environ > default_environment
+        #   state.secret_registry > acp_extra_env > os.environ > default_environment
         #
         # Conversation credentials intentionally OVERRIDE ambient os.environ: an
         # explicit per-conversation / provider secret must win over a same-named
@@ -3193,6 +3203,7 @@ class ACPAgent(AgentBase):
         env = default_environment()
         env.update(os.environ)
         _strip_inherited_npm_env(env)
+        env.update(self.acp_extra_env)
         # Reserved file-content credential secrets (Codex auth.json, Gemini
         # Vertex SA — see _materialise_file_secrets) are written to disk, not
         # injected as env vars, so exclude their (large blob) names from the

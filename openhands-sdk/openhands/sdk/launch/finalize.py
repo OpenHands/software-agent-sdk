@@ -11,13 +11,13 @@ from openhands.sdk.agent.acp_agent import ACPAgent
 from openhands.sdk.agent.agent import Agent
 from openhands.sdk.agent.base import AgentBase
 from openhands.sdk.context.agent_context import AgentContext
-from openhands.sdk.conversation.request import AgentLaunchAdditions
+from openhands.sdk.conversation.request import AgentLaunchAdditions, GitIdentity
 from openhands.sdk.launch.errors import AgentLaunchError
 from openhands.sdk.launch.resolve import ResolvedLaunch
 from openhands.sdk.profiles.agent_profile import LaunchedAgentProfile
 from openhands.sdk.settings.model import ACPAgentSettings, OpenHandsAgentSettings
 from openhands.sdk.skills import Skill
-from openhands.sdk.tool.defaults import launch_tool_specs
+from openhands.sdk.tool.defaults import canonical_tool_name, launch_tool_specs
 from openhands.sdk.tool.spec import Tool
 
 
@@ -112,6 +112,8 @@ def finalize(
     agent = _apply_acp_skill_sourcing(agent, runtime.acp_skill_sourcing)
     if additions and additions.skills:
         agent = _with_launch_skills(agent, additions.skills)
+    if additions and additions.git_identity:
+        agent = _with_git_identity(agent, additions.git_identity)
     if managed_secrets:
         agent = _without_context_secrets(agent, managed_secrets)
     if client_tools:
@@ -267,6 +269,36 @@ def _with_launch_skills(agent: AgentBase, skills: Sequence[Skill]) -> AgentBase:
             )
         }
     )
+
+
+_TERMINAL_TOOL_NAME = "terminal"
+
+
+def _with_git_identity(agent: AgentBase, identity: GitIdentity) -> AgentBase:
+    """Give the agent's shell processes ``identity`` as git env variables.
+
+    An OpenHands agent gets them in each terminal tool's ``env`` param, under
+    any variable the tool already sets; an ACP agent in its subprocess env.
+    """
+    env = identity.to_env()
+    if isinstance(agent, ACPAgent):
+        return agent.model_copy(
+            update={"acp_extra_env": {**env, **agent.acp_extra_env}}
+        )
+    tools = [
+        tool.model_copy(
+            update={
+                "params": {
+                    **tool.params,
+                    "env": {**env, **(tool.params.get("env") or {})},
+                }
+            }
+        )
+        if canonical_tool_name(tool.name) == _TERMINAL_TOOL_NAME
+        else tool
+        for tool in agent.tools
+    ]
+    return agent.model_copy(update={"tools": tools})
 
 
 def _without_context_secrets(agent: AgentBase, names: Collection[str]) -> AgentBase:

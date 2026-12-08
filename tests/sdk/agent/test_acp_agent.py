@@ -7938,6 +7938,26 @@ class TestACPSecretRegistryEnvInjection:
         assert env.get("GITHUB_TOKEN") == "from-request"
         assert env.get("CONTEXT_ONLY") == "ctx-value"
 
+    def test_extra_env_sits_between_ambient_env_and_secrets(self, tmp_path):
+        """``acp_extra_env`` (e.g. a launch's git identity) overrides the
+        server's own environment, and a same-named secret overrides it."""
+        agent = _make_agent().model_copy(
+            update={
+                "acp_extra_env": {
+                    "GIT_AUTHOR_NAME": "QA Tester",
+                    "GIT_AUTHOR_EMAIL": "qa@example.com",
+                }
+            }
+        )
+        env = self._run_start_capturing_env(
+            agent,
+            tmp_path,
+            registry_secrets={"GIT_AUTHOR_EMAIL": "secret@example.com"},
+            extra_os_env={"GIT_AUTHOR_NAME": "Server Bot"},
+        )
+        assert env.get("GIT_AUTHOR_NAME") == "QA Tester"
+        assert env.get("GIT_AUTHOR_EMAIL") == "secret@example.com"
+
     def test_empty_registry_does_not_change_behaviour(self, tmp_path):
         """An empty secret_registry must not raise or alter the spawn env."""
         agent = _make_agent()

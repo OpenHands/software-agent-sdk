@@ -7,7 +7,7 @@ from pydantic import SecretStr
 from openhands.sdk import LLM, Agent, AgentContext
 from openhands.sdk.agent import ACPAgent
 from openhands.sdk.agent.base import PROJECT_WORKER_PROMPT
-from openhands.sdk.conversation.request import AgentLaunchAdditions
+from openhands.sdk.conversation.request import AgentLaunchAdditions, GitIdentity
 from openhands.sdk.launch import (
     AgentLaunchError,
     LaunchedAgent,
@@ -281,3 +281,90 @@ def test_an_acp_agent_takes_no_project_role():
 
     context = launched.agent.agent_context
     assert context is None or not context.system_message_suffix
+
+
+IDENTITY_ENV = {
+    "GIT_AUTHOR_NAME": "QA Tester",
+    "GIT_COMMITTER_NAME": "QA Tester",
+    "GIT_AUTHOR_EMAIL": "qa@example.com",
+    "GIT_COMMITTER_EMAIL": "qa@example.com",
+}
+
+
+def _with_identity(**kwargs) -> AgentLaunchAdditions:
+    return AgentLaunchAdditions(git_identity=GitIdentity(**kwargs))
+
+
+def test_a_git_identity_reaches_the_default_terminal_env():
+    launched = finalize(
+        _settings(),
+        LaunchRuntime(),
+        additions=_with_identity(name="QA Tester", email="qa@example.com"),
+    )
+
+    by_name = {tool.name: tool.params for tool in launched.agent.tools}
+    assert by_name["terminal"] == {"env": IDENTITY_ENV}
+    assert by_name["file_editor"] == {}
+
+
+def test_a_terminal_env_the_profile_sets_wins_over_the_git_identity():
+    terminal = Tool(
+        name="terminal",
+        params={
+            "terminal_type": "subprocess",
+            "env": {"FOO": "bar", "GIT_AUTHOR_NAME": "Profile Bot"},
+        },
+    )
+
+    launched = finalize(
+        _settings(tools=[terminal]),
+        LaunchRuntime(),
+        additions=_with_identity(name="QA Tester", email="qa@example.com"),
+    )
+
+    assert launched.agent.tools[0].params == {
+        "terminal_type": "subprocess",
+        "env": {**IDENTITY_ENV, "FOO": "bar", "GIT_AUTHOR_NAME": "Profile Bot"},
+    }
+
+
+def test_a_git_identity_without_a_terminal_changes_no_tools():
+    launched = finalize(
+        _settings(tools=[Tool(name="file_editor")]),
+        LaunchRuntime(),
+        additions=_with_identity(email="qa@example.com"),
+    )
+
+    assert [(t.name, t.params) for t in launched.agent.tools] == [("file_editor", {})]
+
+
+def test_an_acp_agent_gets_the_git_identity_in_its_subprocess_env():
+    source = ResolvedLaunch(settings=ACPAgentSettings(acp_command=["echo"]))
+
+    launched = finalize(
+        source, LaunchRuntime(), additions=_with_identity(name="QA Tester")
+    )
+
+    assert isinstance(launched.agent, ACPAgent)
+    assert launched.agent.acp_extra_env == {
+        "GIT_AUTHOR_NAME": "QA Tester",
+        "GIT_COMMITTER_NAME": "QA Tester",
+    }
+
+
+def test_a_git_identity_needs_a_name_or_an_email():
+    with pytest.raises(ValueError, match="name, an email, or both"):
+        GitIdentity()
+    with pytest.raises(ValueError):
+        GitIdentity(name="   ")
+
+    assert GitIdentity(name=" QA Tester ").to_env() == {
+        "GIT_AUTHOR_NAME": "QA Tester",
+        "GIT_COMMITTER_NAME": "QA Tester",
+    }
+
+
+def test_no_git_identity_leaves_the_terminal_alone():
+    launched = finalize(_settings(), LaunchRuntime(), additions=AgentLaunchAdditions())
+
+    assert all("env" not in tool.params for tool in launched.agent.tools)

@@ -13,6 +13,7 @@ from openhands.sdk import LLM, Agent, AgentContext
 from openhands.sdk.agent.acp_agent import ACPAgent
 from openhands.sdk.conversation.request import (
     AgentLaunchAdditions,
+    GitIdentity,
     StartConversationRequest,
 )
 from openhands.sdk.conversation.state import (
@@ -175,6 +176,72 @@ async def test_launch_additions_apply_after_agent_resolution(
     assert [tool.name for tool in restored_agent.tools] == ["canvas_ui_client"]
     restored = StoredConversation.model_validate(stored.model_dump(mode="json"))
     assert restored.client_tools == [_CANVAS_UI]
+
+
+@pytest.mark.asyncio
+async def test_a_profile_launch_gives_the_git_identity_to_its_terminal(
+    tmp_path, server_stores
+):
+    """A profile with the default tools still gets the launch's git identity."""
+    profile = OpenHandsAgentProfile(name="p", llm_profile_ref="default")
+    request = StartConversationRequest.model_validate(
+        {
+            "agent_profile_id": str(profile.id),
+            "workspace": {"kind": "LocalWorkspace", "working_dir": str(tmp_path)},
+            "agent_launch_additions": {
+                "git_identity": {"name": "QA Tester", "email": "qa@example.com"}
+            },
+        }
+    )
+    state = ConversationState(
+        id=uuid4(),
+        agent=_agent(),
+        workspace=request.workspace,
+        execution_status=ConversationExecutionStatus.IDLE,
+    )
+    captured: dict[str, Any] = {}
+    service = ConversationService(conversations_dir=tmp_path, stores=server_stores)
+    service._event_services = {}
+
+    async def capture_start(stored, **kwargs):
+        captured["agent"] = kwargs["launched"].agent
+        return _mock_event_service(state)
+
+    with (
+        patch(
+            "openhands.agent_server.conversation_service.server_launch_stores",
+            return_value=fakes.stores(profile),
+        ),
+        patch.object(
+            service,
+            "_start_event_service",
+            new_callable=AsyncMock,
+            side_effect=capture_start,
+        ),
+    ):
+        await service.start_conversation(request)
+
+    agent = captured["agent"]
+    restored = type(agent).model_validate(agent.model_dump(mode="json"))
+    terminal = next(tool for tool in restored.tools if tool.name == "terminal")
+    assert terminal.params["env"] == {
+        "GIT_AUTHOR_NAME": "QA Tester",
+        "GIT_COMMITTER_NAME": "QA Tester",
+        "GIT_AUTHOR_EMAIL": "qa@example.com",
+        "GIT_COMMITTER_EMAIL": "qa@example.com",
+    }
+
+
+def test_git_identity_is_omitted_from_existing_launch_payloads():
+    additions = AgentLaunchAdditions(system_message_suffix_append=_RUNTIME_SERVICES)
+
+    assert "git_identity" not in additions.model_dump(mode="json")
+    assert AgentLaunchAdditions(
+        git_identity=GitIdentity(email="qa@example.com")
+    ).model_dump(mode="json")["git_identity"] == {
+        "name": None,
+        "email": "qa@example.com",
+    }
 
 
 def _skill(name: str, content: str | None = None) -> Skill:

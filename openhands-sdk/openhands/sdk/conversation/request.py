@@ -122,6 +122,47 @@ class StartChildConversationResponse(BaseModel):
     )
 
 
+class GitIdentity(BaseModel):
+    """The name and email an agent's git commits are authored and committed as.
+
+    Delivered as git's own environment variables (``GIT_AUTHOR_NAME``,
+    ``GIT_COMMITTER_NAME``, ``GIT_AUTHOR_EMAIL``, ``GIT_COMMITTER_EMAIL``), so it
+    applies to this conversation's processes only and never writes a repository's
+    or the user's git config. A field left unset keeps whatever git would
+    otherwise use for it.
+    """
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    name: str | None = Field(
+        default=None,
+        min_length=1,
+        description="Author and committer name for the agent's commits.",
+    )
+    email: str | None = Field(
+        default=None,
+        min_length=1,
+        description="Author and committer email for the agent's commits.",
+    )
+
+    @model_validator(mode="after")
+    def _has_name_or_email(self) -> GitIdentity:
+        if self.name is None and self.email is None:
+            raise ValueError("git_identity needs a name, an email, or both")
+        return self
+
+    def to_env(self) -> dict[str, str]:
+        """The identity as git environment variables."""
+        env: dict[str, str] = {}
+        if self.name is not None:
+            env["GIT_AUTHOR_NAME"] = self.name
+            env["GIT_COMMITTER_NAME"] = self.name
+        if self.email is not None:
+            env["GIT_AUTHOR_EMAIL"] = self.email
+            env["GIT_COMMITTER_EMAIL"] = self.email
+        return env
+
+
 class AgentLaunchAdditions(BaseModel):
     """Add deployment context after agent resolution."""
 
@@ -147,6 +188,18 @@ class AgentLaunchAdditions(BaseModel):
             "and the profile's ``disabled_skills`` deny-list still applies, so "
             "this cannot reintroduce something the profile turned off. None "
             "(the default) adds nothing."
+        ),
+    )
+    git_identity: GitIdentity | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Git identity for the agent's commits, such as the one a user "
+            "entered in the client's settings. An OpenHands agent gets it in "
+            "its terminal's environment and an ACP agent in its subprocess "
+            "environment; an environment variable a profile already sets on "
+            "the terminal tool wins over it. None (the default) leaves git to "
+            "its own configuration."
         ),
     )
     selected_llm_profile_ref: str | None = Field(
