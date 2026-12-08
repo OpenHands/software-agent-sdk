@@ -28,7 +28,6 @@ from openhands.agent_server.persistence.trajectory_archive import (
     ArchiveGap,
     DirectoryStore,
     ObjectRef,
-    coverage,
     read_seal,
     read_segments,
 )
@@ -42,14 +41,10 @@ from openhands.agent_server.persistence.trajectory_batches import (
     commit_fragmented,
     store_fragment,
 )
-from openhands.agent_server.persistence.trajectory_validation import Admission, compare
 from openhands.sdk import LLM, Agent, LocalWorkspace, Message, TextContent
 from openhands.sdk.event import HookExecutionEvent
 from openhands.sdk.hooks.config import HookConfig
-from openhands.sdk.observability.trajectory_capture import (
-    Run,
-    ShadowCapture,
-)
+from openhands.sdk.observability.trajectory_capture import TrajectoryCapture
 from openhands.sdk.observability.trajectory_journal import Journal, digest
 from openhands.sdk.security.confirmation_policy import NeverConfirm
 
@@ -95,17 +90,6 @@ def test_acknowledged_batches_replay_through_the_existing_seal_reader(tmp_path):
     assert seal.runs == {run: "finished"}
     records = list(read_segments(store, seal))
     assert [record.payloads for record in records] == [("shared",), ("shared",)]
-    evidence = coverage(iter(records))
-    admission = Admission(
-        conversation_id=conversation,
-        origin="evaluation",
-        run_ids={run, lost_run},
-        externally_enumerated=True,
-        evidence=evidence.evidence,
-    )
-    comparison = compare(admission, evidence, None)
-    assert comparison["missing_runs"] == [lost_run]
-    assert not comparison["shadow_eligible"]
 
 
 @pytest.mark.parametrize(
@@ -249,30 +233,25 @@ def test_fragment_checksum_mismatch_is_a_hard_failure(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_deferred_inputs_publish_and_checkpoint_without_a_run(
+async def test_deferred_inputs_publish_without_a_run_and_checkpoint_on_close(
     tmp_path, monkeypatch
 ):
     conversation = uuid4()
     spool = tmp_path / "spool"
     persistent = tmp_path / "conversations"
-    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_IDS", str(conversation))
-    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_SPOOL", str(spool))
-    monkeypatch.setenv(
-        "OPENHANDS_TRAJECTORY_WITNESS_SPOOL", str(tmp_path / "witness-spool")
-    )
-    stores = {name: DirectoryStore(tmp_path / name) for name in ("journal", "witness")}
-    store = stores["journal"]
+    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SPOOL", str(spool))
+    store = DirectoryStore(tmp_path / "journal")
     client_type = httpx.AsyncClient
 
     def handle(request):
-        stream_store = stores[request.url.path.rsplit("/", 1)[-1]]
+        assert request.url.path.endswith("/journal")
         if request.method == "GET":
-            through, checksum = archive_checkpoint(stream_store, str(conversation))
+            through, checksum = archive_checkpoint(store, str(conversation))
             return httpx.Response(
                 200, json={"acked_through": through, "prefix_sha256": checksum}
             )
         through = commit_batch(
-            stream_store,
+            store,
             str(conversation),
             int(request.url.params["first"]),
             request.content,
@@ -327,27 +306,17 @@ async def test_deferred_inputs_publish_and_checkpoint_without_a_run(
 
         checkpoint = service.conversation_dir / f".trajectory-{conversation}.zip"
         acknowledged = archive_through(store, str(conversation))
-        with ZipFile(checkpoint) as snapshot, snapshot.open("shadow") as database:
-            assert (
-                json.loads(snapshot.read("watermarks.json"))["shadow"] == acknowledged
-            )
-            recovered = Journal(
-                tmp_path / "after-kill", str(conversation), checkpoint=database
-            )
-            with recovered.read() as (through, rows):
-                assert through == acknowledged
-                assert (
-                    sum(row.data.get("event_kind") == "MessageEvent" for row, _ in rows)
-                    == 2
-                )
 
+    recovered = tmp_path / "after-sandbox-loss"
+    recovered.mkdir()
     with ZipFile(checkpoint) as snapshot:
         final = json.loads(snapshot.read("watermarks.json"))
+        (recovered / f"{conversation}.sqlite3").write_bytes(snapshot.read("journal"))
     assert final["final"]
-    assert (
-        final["shadow"] == archive_through(store, str(conversation)) == acknowledged + 1
-    )
-    assert final["witness"] == archive_through(stores["witness"], str(conversation))
+    assert final["journal"] == archive_through(store, str(conversation)) > acknowledged
+    with Journal(recovered, str(conversation)).read() as (through, rows):
+        assert through == final["journal"]
+        assert sum(row.data.get("event_kind") == "MessageEvent" for row, _ in rows) == 2
     (hook,) = (
         event for event in native_events if isinstance(event, HookExecutionEvent)
     )
@@ -368,11 +337,7 @@ async def test_replacement_sandbox_uploads_unacknowledged_tail_from_checkpoint(
     workspace = tmp_path / "workspace"
     ephemeral = tmp_path / "local"
     cloud_url = "https://cloud.test"
-    monkeypatch.setenv(
-        "OPENHANDS_TRAJECTORY_SHADOW_IDS", f"invalid, {conversation_id.hex.upper()} "
-    )
-    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_SPOOL", str(ephemeral / "journal"))
-    monkeypatch.setenv("OPENHANDS_TRAJECTORY_WITNESS_SPOOL", str(ephemeral / "witness"))
+    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SPOOL", str(ephemeral / "journal"))
     monkeypatch.setenv("OPENHANDS_TRAJECTORY_CLOUD_URL", cloud_url)
     monkeypatch.setenv("OH_WEBHOOKS_0_BASE_URL", cloud_url)
     monkeypatch.setenv("OH_PERSISTENCE_DIR", str(workspace / ".openhands"))
@@ -391,35 +356,25 @@ async def test_replacement_sandbox_uploads_unacknowledged_tail_from_checkpoint(
         conversations_dir=conversation_dir,
         agent=Agent(llm=LLM(model="gpt-4o")),
     )
-    stores = {name: DirectoryStore(tmp_path / name) for name in ("journal", "witness")}
-    starts = {"journal": [], "witness": []}
-    expected_prefix = {"journal": 1, "witness": 2}
-    expected_through = {
-        name: through + 179 for name, through in expected_prefix.items()
-    }
+    store = DirectoryStore(tmp_path / "journal")
+    starts = []
+    expected_through = 180
     async with service:
         await service.save_meta()
         assert service._conversation is not None
         capture = service._conversation._trajectory
         assert capture is not None
-        assert capture.journal is not None and capture.witness is not None
-        instance = capture.journal.instance_id
-        for name, journal in (
-            ("journal", capture.journal),
-            ("witness", capture.witness),
-        ):
-            journal.append("test_record", {}, payloads=("shared",))
-            data, _ = batch_after(journal, 0)
-            assert (
-                commit_batch(stores[name], str(conversation_id), 1, data)
-                == expected_prefix[name]
-            )
-            for index in range(179):
-                journal.append("test_record", {"index": index}, payloads=("shared",))
+        journal = capture.journal
+        assert journal is not None
+        instance = journal.instance_id
+        journal.append("test_record", {}, payloads=("shared",))
+        data, _ = batch_after(journal, 0)
+        assert commit_batch(store, str(conversation_id), 1, data) == 1
+        for index in range(179):
+            journal.append("test_record", {"index": index}, payloads=("shared",))
 
     rmtree(ephemeral)
     real_client = httpx.AsyncClient
-    caught_up = set()
     uploaded = asyncio.Event()
 
     def handle(request):
@@ -427,17 +382,13 @@ async def test_replacement_sandbox_uploads_unacknowledged_tail_from_checkpoint(
             return httpx.Response(401)
         if not request.url.path.startswith("/trajectories/"):
             return httpx.Response(200)
-        assert request.url.path.split("/")[-2] == instance
-        stream = request.url.path.split("/")[-1]
-        store = stores[stream]
+        assert request.url.path.split("/")[-2:] == [instance, "journal"]
         if request.method == "POST":
             first = int(request.url.params["first"])
-            starts[stream].append(first)
+            starts.append(first)
             result = commit_batch(store, str(conversation_id), first, request.content)
-            if result == expected_through[stream]:
-                caught_up.add(stream)
-                if caught_up == stores.keys():
-                    uploaded.set()
+            if result == expected_through:
+                uploaded.set()
         else:
             result, checksum = archive_checkpoint(store, str(conversation_id))
             return httpx.Response(
@@ -477,19 +428,15 @@ async def test_replacement_sandbox_uploads_unacknowledged_tail_from_checkpoint(
     async with replacement:
         await asyncio.wait_for(uploaded.wait(), 10)
         assert bool(held_attempts) == lease_held
-        assert starts == {"journal": [2, 130], "witness": [3, 131]}
-        for name, store in stores.items():
-            head = store.head(f"{archive_prefix(str(conversation_id))}/head.json")
-            assert head is not None
-            seal = read_seal(store, ObjectRef.model_validate_json(head.data))
-            records = list(read_segments(store, seal))
-            assert [item.record.sequence for item in records] == list(
-                range(1, expected_through[name] + 1)
-            )
-            if name == "witness":
-                contract, *records = records
-                assert contract.record.kind == "capture_contract"
-            assert all(item.payloads == ("shared",) for item in records)
+        assert starts == [2, 130]
+        head = store.head(f"{archive_prefix(str(conversation_id))}/head.json")
+        assert head is not None
+        seal = read_seal(store, ObjectRef.model_validate_json(head.data))
+        records = list(read_segments(store, seal))
+        assert [item.record.sequence for item in records] == list(
+            range(1, expected_through + 1)
+        )
+        assert all(item.payloads == ("shared",) for item in records)
 
 
 @pytest.mark.asyncio
@@ -498,8 +445,7 @@ async def test_resume_without_spool_or_checkpoint_disables_capture(
 ):
     conversation_id = uuid4()
     spool = tmp_path / "spool"
-    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_IDS", str(conversation_id))
-    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_SPOOL", str(spool))
+    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SPOOL", str(spool))
     stored = StoredConversation(
         id=conversation_id,
         workspace=LocalWorkspace(working_dir=str(tmp_path / "workspace")),
@@ -534,8 +480,8 @@ async def test_resume_without_spool_or_checkpoint_disables_capture(
 @pytest.mark.asyncio
 async def test_retries_after_the_run_finishes(tmp_path, monkeypatch):
     journal = Journal(tmp_path / "spool", str(uuid4()))
-    ticket = Run(ShadowCapture(journal), uuid4().hex)
-    journal.append("run_end", {"status": "finished"}, run_id=ticket.run_id)
+    capture = TrajectoryCapture(journal)
+    journal.append("run_end", {"status": "finished"}, run_id=uuid4().hex)
     done = asyncio.Event()
     done.set()
     replies = iter([429, 503, 200])
@@ -567,7 +513,7 @@ async def test_retries_after_the_run_finishes(tmp_path, monkeypatch):
     monkeypatch.setattr(trajectory_webhook, "_INTERVAL", 0)
 
     await asyncio.wait_for(
-        trajectory_webhook.publish(ticket.capture, "https://cloud.test", {}, done), 2
+        trajectory_webhook.publish(capture, "https://cloud.test", {}, done), 2
     )
     assert delays[0] == 3
     assert delays[1] >= 3
@@ -584,19 +530,16 @@ async def test_idle_upload_retries_an_incompatible_receiver(
 ):
     identifier = str(uuid4())
     journal = Journal(tmp_path / "spool", identifier)
-    witness = Journal(tmp_path / "witness", identifier)
     journal.append("run_end", {"status": "finished"}, run_id=uuid4().hex)
-    witness.append("run_end", {"status": "finished"}, run_id=uuid4().hex)
-    capture = ShadowCapture(journal, witness=witness)
+    capture = TrajectoryCapture(journal)
     idle = asyncio.Event()
     idle.set()
     denied = []
-    accepted = {"journal": [], "witness": []}
-    stores = {name: DirectoryStore(tmp_path / name / "archive") for name in accepted}
+    accepted = []
+    store = DirectoryStore(tmp_path / "archive")
 
     def handle(request):
-        stream = request.url.path.rsplit("/", 1)[-1]
-        if stream == "witness" and request.method == method and len(denied) < 4:
+        if request.method == method and len(denied) < 4:
             denied.append(request)
             headers = {"Retry-After": "75"} if len(denied) == 1 else {}
             if fallback == "html":
@@ -608,15 +551,15 @@ async def test_idle_upload_retries_an_incompatible_receiver(
             return httpx.Response(int(fallback), headers=headers)
         if request.method == "POST":
             commit_batch(
-                stores[stream],
+                store,
                 identifier,
                 int(request.url.params["first"]),
                 request.content,
                 expected_prefix=request.url.params["prefix_sha256"],
                 require_prefix=True,
             )
-            accepted[stream].append(request.content)
-        through, prefix = archive_checkpoint(stores[stream], identifier)
+            accepted.append(request.content)
+        through, prefix = archive_checkpoint(store, identifier)
         return httpx.Response(
             200, json={"acked_through": through, "prefix_sha256": prefix}
         )
@@ -643,12 +586,11 @@ async def test_idle_upload_retries_an_incompatible_receiver(
     assert delays[0] == 75
     assert 30 <= delays[1] <= 60
     assert all(60 <= delay <= 120 for delay in delays[2:])
-    assert [len(sent) for sent in accepted.values()] == [1, 1]
-    for source, store in ((journal, stores["journal"]), (witness, stores["witness"])):
-        with source.read() as (head, _):
-            assert archive_through(store, identifier) == head
+    assert len(accepted) == 1
+    with journal.read() as (head, _):
+        assert archive_through(store, identifier) == head
     if method == "POST":
-        assert all(request.content == accepted["witness"][0] for request in denied)
+        assert all(request.content == accepted[0] for request in denied)
     failures = [
         message
         for message in caplog.messages
@@ -761,7 +703,6 @@ async def test_auth_failure_retries_a_backlog_after_writes_stop(
 ):
     identifier = str(uuid4())
     journal = Journal(tmp_path / "spool", identifier)
-    witness = Journal(tmp_path / "witness", identifier)
     journal.append("run_end", {"status": "finished"}, run_id=uuid4().hex)
     idle = asyncio.Event()
     idle.set()
@@ -769,17 +710,9 @@ async def test_auth_failure_retries_a_backlog_after_writes_stop(
     requests = []
     delays = []
     store = DirectoryStore(tmp_path / "archive")
-    witness_store = DirectoryStore(tmp_path / "witness-archive")
 
     def handle(request):
         assert request.headers.get("X-Session-API-Key") == "session-key"
-        if request.url.path.endswith("/witness"):
-            through = (
-                commit_batch(witness_store, identifier, 1, request.content)
-                if request.method == "POST"
-                else archive_through(witness_store, identifier)
-            )
-            return httpx.Response(200, json={"acked_through": through})
         assert request.url.path.endswith("/journal")
         requests.append(request.method)
         if request.method == denied_method and requests.count(denied_method) <= 3:
@@ -807,7 +740,7 @@ async def test_auth_failure_retries_a_backlog_after_writes_stop(
     monkeypatch.setattr(trajectory_webhook, "_INTERVAL", 0)
     await asyncio.wait_for(
         trajectory_webhook.publish(
-            ShadowCapture(journal, witness),
+            TrajectoryCapture(journal),
             "https://cloud.test",
             {"X-Session-API-Key": "session-key"},
             idle,
@@ -816,48 +749,12 @@ async def test_auth_failure_retries_a_backlog_after_writes_stop(
         2,
     )
     assert archive_through(store, identifier) == 1
-    assert archive_through(witness_store, identifier) == 1
     assert requests == ["GET"] * (4 if denied_method == "GET" else 1) + ["POST"] * (
         4 if denied_method == "POST" else 1
     )
     assert len(delays) == 3
     assert 15 <= delays[0] <= 30
     assert all(30 <= delay <= 60 for delay in delays[1:])
-
-
-@pytest.mark.asyncio
-async def test_marked_capture_disabled_stops_upload_with_spool_retained(
-    tmp_path, monkeypatch
-):
-    journal = Journal(tmp_path / "spool", str(uuid4()))
-    journal.append("run_start", {}, run_id=uuid4().hex)
-    requests = []
-
-    def handle(request):
-        requests.append(request.method)
-        return httpx.Response(
-            404, headers={"X-OpenHands-Trajectory-Error": "capture-disabled"}
-        )
-
-    client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
-    monkeypatch.setattr(trajectory_webhook.httpx, "AsyncClient", lambda **_: client)
-    disabled = asyncio.Event()
-    idle = asyncio.Event()
-    idle.set()
-    await asyncio.wait_for(
-        trajectory_webhook.publish(
-            ShadowCapture(journal),
-            "https://cloud.test",
-            {},
-            idle,
-            cloud_disabled=disabled,
-        ),
-        2,
-    )
-    assert disabled.is_set()
-    assert requests == ["GET"]
-    with journal.read() as (head, _):
-        assert head == 1
 
 
 @pytest.mark.asyncio
@@ -888,14 +785,10 @@ async def test_publish_reuses_stream_prefixes_across_tasks(
 ):
     identifier = str(uuid4())
     journal = Journal(tmp_path / "spool", identifier)
-    witness = Journal(tmp_path / "witness", identifier)
-    capture = ShadowCapture(journal, witness)
+    capture = TrajectoryCapture(journal)
     request.addfinalizer(capture.close)
-    stores = {
-        "journal": DirectoryStore(tmp_path / "archive"),
-        "witness": DirectoryStore(tmp_path / "witness-archive"),
-    }
-    consumed = {journal: [], witness: []}
+    journal_store = DirectoryStore(tmp_path / "archive")
+    consumed = {journal: []}
     uploads = []
     bad_ack = asyncio.Event()
     bad_ack_at = None
@@ -917,10 +810,11 @@ async def test_publish_reuses_stream_prefixes_across_tasks(
 
     def handler(request):
         stream = request.url.path.rsplit("/", 1)[-1]
-        store = stores[stream]
+        assert stream == "journal"
+        store = journal_store
         if request.method == "GET":
             through, checksum = archive_checkpoint(store, identifier)
-            if stream == "journal" and corrupt_watermark:
+            if corrupt_watermark:
                 checksum = digest(b"wrong prefix")
             return httpx.Response(
                 200, json={"acked_through": through, "prefix_sha256": checksum}
@@ -935,7 +829,7 @@ async def test_publish_reuses_stream_prefixes_across_tasks(
             require_prefix=True,
         )
         uploads.append((stream, first, through))
-        if stream == "journal" and through == bad_ack_at:
+        if through == bad_ack_at:
             bad_ack.set()
             if ack == "dropped":
                 raise httpx.ReadError("Dropped acknowledgment", request=request)
@@ -962,23 +856,17 @@ async def test_publish_reuses_stream_prefixes_across_tasks(
 
     for sequence in range(1, 6):
         journal.append("probe", {"index": sequence}, payloads=(str(sequence),))
-    for sequence in range(2, 4):
-        capture._append_witness("probe", {"index": sequence}, uuid4().hex)
     await publish()
-    assert consumed == {journal: list(range(1, 6)), witness: [1, 2, 3]}
+    assert consumed == {journal: list(range(1, 6))}
     head_key = f"{archive_prefix(identifier)}/head.json"
-    original_head = stores["journal"].head(head_key)
+    original_head = journal_store.head(head_key)
     assert original_head is not None
     consumed[journal].clear()
-    consumed[witness].clear()
 
     journal.append("probe", {})
-    capture._append_witness("probe", {}, uuid4().hex)
-    capture._append_witness("probe", {}, uuid4().hex)
     await publish()
-    assert consumed == {journal: [6], witness: [4, 5]}
+    assert consumed == {journal: [6]}
     consumed[journal].clear()
-    consumed[witness].clear()
 
     bad_ack_at = journal.append("probe", {})
     interrupted = start_publish()
@@ -990,27 +878,25 @@ async def test_publish_reuses_stream_prefixes_across_tasks(
     else:
         await asyncio.wait_for(interrupted, 2)
     bad_ack_at = None
-    assert consumed == {journal: [7], witness: []}
+    assert consumed == {journal: [7]}
     consumed[journal].clear()
     journal.append("probe", {})
     await publish()
-    assert consumed == {journal: [7, 8], witness: []}
+    assert consumed == {journal: [7, 8]}
 
     consumed[journal].clear()
     uploads.clear()
-    journal_store = stores["journal"]
     journal_store.advance(head_key, journal_store.head(head_key), original_head.data)
     monkeypatch.setattr(trajectory_batches, "MAX_BATCH_RECORDS", 2)
     await publish()
-    assert consumed == {journal: list(range(1, 9)), witness: []}
+    assert consumed == {journal: list(range(1, 9))}
     assert uploads == [("journal", 6, 7), ("journal", 8, 8)]
 
     uploads.clear()
     corrupt_watermark = True
     journal.append("probe", {})
-    capture._append_witness("probe", {}, uuid4().hex)
     await publish()
-    assert uploads == [("witness", 6, 6)]
+    assert uploads == []
     assert archive_through(journal_store, identifier) == 8
     corrupt_watermark = False
 
@@ -1024,15 +910,14 @@ async def test_publish_reuses_stream_prefixes_across_tasks(
         )
     capture.close()
     consumed[journal].clear()
-    consumed[witness].clear()
     uploads.clear()
     await publish()
-    assert consumed == {journal: list(range(1, 9)), witness: list(range(1, 7))}
+    assert consumed == {journal: list(range(1, 9))}
     assert uploads == []
 
     reopened = Journal(tmp_path / "spool", identifier)
     consumed[reopened] = []
-    capture = ShadowCapture(reopened)
+    capture = TrajectoryCapture(reopened)
     request.addfinalizer(capture.close)
     await publish()
     assert consumed[reopened] == list(range(1, 9))
@@ -1070,7 +955,7 @@ async def test_fence_wakes_the_retry_backoff_for_one_bounded_attempt(
     identifier = str(uuid4())
     journal = Journal(tmp_path / "spool", identifier)
     journal.append("run_end", {"status": "finished"}, run_id=uuid4().hex)
-    capture = ShadowCapture(journal)
+    capture = TrajectoryCapture(journal)
     store, posts, first_failure, handle = _fenced_backoff_receiver(
         tmp_path, identifier, healthy_after_fence
     )
@@ -1102,18 +987,14 @@ async def test_fence_wakes_the_retry_backoff_for_one_bounded_attempt(
 @pytest.mark.parametrize("recovers", [True, False])
 async def test_close_during_upload_backoff_is_bounded(tmp_path, monkeypatch, recovers):
     conversation = uuid4()
-    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_IDS", str(conversation))
-    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_SPOOL", str(tmp_path / "spool"))
-    monkeypatch.setenv(
-        "OPENHANDS_TRAJECTORY_WITNESS_SPOOL", str(tmp_path / "witness-spool")
-    )
-    stores = {name: DirectoryStore(tmp_path / name) for name in ("journal", "witness")}
+    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SPOOL", str(tmp_path / "spool"))
+    store = DirectoryStore(tmp_path / "journal")
     failing = False
     failed = asyncio.Event()
     client_type = httpx.AsyncClient
 
     def handle(request):
-        stream_store = stores[request.url.path.rsplit("/", 1)[-1]]
+        stream_store = store
         if request.method == "POST" and failing:
             failed.set()
             return httpx.Response(503, headers={"Retry-After": "60"})
@@ -1153,7 +1034,7 @@ async def test_close_during_upload_backoff_is_bounded(tmp_path, monkeypatch, rec
         )
         assert service._trajectory_upload is not None
         await asyncio.wait_for(service._trajectory_upload, 5)
-        first_acked = archive_through(stores["journal"], str(conversation))
+        first_acked = archive_through(store, str(conversation))
         failing = True
         await service.send_message(
             Message(role="user", content=[TextContent(text="second")]), run=False
@@ -1167,8 +1048,7 @@ async def test_close_during_upload_backoff_is_bounded(tmp_path, monkeypatch, rec
     spool = Journal(tmp_path / "spool", str(conversation))
     with spool.read() as (head, _):
         pass
-    acked = archive_through(stores["journal"], str(conversation))
+    acked = archive_through(store, str(conversation))
     assert head > first_acked > 0
     assert closed_in < 4
-    assert service.trajectory_delivery_interrupted is not recovers
     assert (acked == head) is recovers

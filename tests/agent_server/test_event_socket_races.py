@@ -189,10 +189,7 @@ async def _held_legacy_replay(svc, monkeypatch, ws):
 
     monkeypatch.setattr(svc, "search_events", held_search)
     task = asyncio.create_task(_legacy(ws, svc, resend_mode="all"))
-    await _wait_until(lambda: in_replay.is_set() or task.done())
-    if task.done():
-        await task
-        pytest.fail("Legacy socket exited before replay")
+    await in_replay.wait()
     return gate, task
 
 

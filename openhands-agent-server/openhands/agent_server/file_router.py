@@ -53,9 +53,6 @@ from openhands.sdk.git.utils import (
     validate_git_repository,
 )
 from openhands.sdk.logger import get_logger
-from openhands.sdk.observability.trajectory_capture import (
-    SHADOW_CHECKPOINT_STAGING_PREFIX,
-)
 from openhands.sdk.utils.files import is_temp_file
 
 
@@ -168,12 +165,7 @@ def _download_file(path: str) -> FileResponse:
 
 _TRAJECTORY_EXCLUDED_TOP_DIRS = frozenset({"acp"})
 _TRAJECTORY_CHECKPOINT = re.compile(
-    r"\.trajectory-(?:[a-f0-9-]{36}\.zip(?:\.writer\.lock)?|input-run-[a-f0-9-]{36}"
-    r"|ingress-[a-f0-9]{32}-(?:requested|accepted|completed|cancelled|admitted)\.json)"
-)
-_TRAJECTORY_SPOOL = re.compile(
-    r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.sqlite3"
-    r"(?:-wal|-shm|-journal|\.writer\.lock)?"
+    r"\.trajectory-[a-f0-9-]{36}\.zip(?:\.writer\.lock)?"
 )
 _TRAJECTORY_TEMP_ZIP_NAME = re.compile(r"\.[0-9a-f]{32}-\w+\.zip")
 _TRAJECTORY_TEMP_ZIP_MAX_AGE_SECONDS = 60 * 60
@@ -216,18 +208,11 @@ def _create_zip_from_directory(source_dir: Path, output_path: Path) -> None:
         with zipfile.ZipFile(output_path, "w", zipfile.ZIP_DEFLATED) as archive:
             archive.write(source_dir, source_dir.name)
             for path in sorted(source_dir.rglob("*")):
-                parts = path.relative_to(source_dir).parts
-                if (
-                    parts[0] in _TRAJECTORY_EXCLUDED_TOP_DIRS
-                    or _TRAJECTORY_CHECKPOINT.fullmatch(parts[0])
-                    or _TRAJECTORY_SPOOL.fullmatch(path.name)
-                    or any(
-                        part.startswith(SHADOW_CHECKPOINT_STAGING_PREFIX)
-                        for part in parts
-                    )
+                if path.relative_to(source_dir).parts[0] in (
+                    _TRAJECTORY_EXCLUDED_TOP_DIRS
                 ):
                     continue
-                if is_temp_file(path):
+                if is_temp_file(path) or _TRAJECTORY_CHECKPOINT.fullmatch(path.name):
                     # A save in progress (or left by a crash), from
                     # atomic_write_text or the lease's owner_lease.tmp; the
                     # file it replaces is archived.

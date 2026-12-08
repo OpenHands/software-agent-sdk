@@ -13,7 +13,6 @@ from fastapi import (
     APIRouter,
     Depends,
     Query,
-    Request,
 )
 from starlette.responses import JSONResponse
 
@@ -27,7 +26,7 @@ from openhands.agent_server.dependencies import (
 )
 from openhands.agent_server.errors import GatewayTimeout, error_responses
 from openhands.agent_server.event_service import EventService
-from openhands.agent_server.exceptions import ServiceInactive, TrajectoryCaptureDisabled
+from openhands.agent_server.exceptions import ServiceInactive
 from openhands.agent_server.experimental_features import (
     host_experimental_features,
     is_enabled,
@@ -47,7 +46,6 @@ from openhands.agent_server.persistence import (
     SettingsStore,
     run_store,
 )
-from openhands.agent_server.persistence.trajectory_webhook import ingress_reference
 from openhands.agent_server.project_wake import project_sender_line
 from openhands.agent_server.server_context import ServerContext, get_server_context
 from openhands.sdk import Message, TextContent
@@ -57,14 +55,12 @@ from openhands.sdk.errors import (
     Conflict,
     Invalid,
     NotFound,
-    PreconditionFailed,
     RateLimited,
     Unavailable,
     Unprocessable,
 )
 from openhands.sdk.event import Event, ReactionEvent
 from openhands.sdk.event.ask_user import AskUserAnswerEvent
-from openhands.sdk.observability.trajectory_capture import shadow_spool_for, use_ingress
 
 
 event_read_router = APIRouter(
@@ -269,10 +265,9 @@ async def batch_get_conversation_events_via_post(
 
 @event_write_router.post(
     "",
-    response_model=Success,
     responses=error_responses(
         {
-            Conflict: "Gateway run in progress or trajectory input conflict",
+            Conflict: "Gateway run in progress; message not saved",
             RateLimited: "Message saved but server run capacity is full",
         }
     ),
@@ -282,15 +277,10 @@ async def send_message(
     request: SendMessageRequest,
     event_service: EventService = Depends(get_event_service),
     context: ServerContext = Depends(get_server_context),
-    *,
-    http_request: Request,
-) -> Success | JSONResponse:
+) -> Success:
     """Send a message to a conversation.
 
-    A gateway run in progress rejects the message with 409 before saving it.
-    For trajectory inputs, a 409 with ``trajectory_run_unresolved`` means the
-    message is saved but the previous run's outcome is unknown. Review the
-    conversation before resuming with POST /run.
+    A 409 response means a gateway run is active and the message was not saved.
     If starting the run returns 429, the message is already saved. Retry the
     conversation's /run endpoint instead of resending the message.
 
@@ -330,41 +320,7 @@ async def send_message(
     _refuse_during_gateway_run(event_service)
     async with event_service._gateway_run_lock:
         _refuse_during_gateway_run(event_service)
-        forwarded = http_request.headers.get("X-OpenHands-Trajectory-Ingress")
-        forwarded_ref = ingress_reference(forwarded)
-        ingress_enabled = (
-            isinstance(event_service, EventService)
-            and event_service.trajectory_ingress_enabled is True
-        )
-        if forwarded is not None:
-            if forwarded_ref is None:
-                raise PreconditionFailed(
-                    "Conversation trajectory ingress is unavailable"
-                )
-            if not ingress_enabled:
-                if shadow_spool_for(str(conversation_id)) is None:
-                    raise TrajectoryCaptureDisabled()
-                raise PreconditionFailed(
-                    "Conversation trajectory ingress is unavailable"
-                )
-        if not ingress_enabled:
-            await event_service.send_message(message, request.run, sender=sender)
-            return Success()
-        with use_ingress(forwarded_ref):
-            event_id = await event_service.send_message(
-                message,
-                request.run,
-                sender=sender,
-                ingress_channel="agent_server_api",
-                request_id=ingress_reference(
-                    http_request.headers.get("Idempotency-Key")
-                ),
-            )
-        if event_id is not None:
-            return JSONResponse(
-                Success().model_dump(mode="json"),
-                headers={"X-OpenHands-Trajectory-Event-ID": event_id},
-            )
+        await event_service.send_message(message, request.run, sender=sender)
     return Success()
 
 

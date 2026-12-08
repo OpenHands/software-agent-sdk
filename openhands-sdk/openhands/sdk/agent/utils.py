@@ -579,22 +579,12 @@ def _ensure_trailing_user_message(messages: list[Message]) -> None:
     )
 
 
-def _project_llm_messages(
-    events: list[LLMConvertibleEvent], user_event_ids: list[str] | None
-) -> list[Message]:
-    if user_event_ids is None:
-        return LLMConvertibleEvent.events_to_messages(events)
-    return LLMConvertibleEvent.events_to_messages(events, user_event_ids=user_event_ids)
-
-
 @overload
 def prepare_llm_messages(
     view: View,
     condenser: None = None,
     additional_messages: list[Message] | None = None,
     llm: LLM | None = None,
-    *,
-    user_event_ids: list[str] | None = None,
 ) -> list[Message]: ...
 
 
@@ -604,8 +594,6 @@ def prepare_llm_messages(
     condenser: CondenserBase,
     additional_messages: list[Message] | None = None,
     llm: LLM | None = None,
-    *,
-    user_event_ids: list[str] | None = None,
 ) -> list[Message] | Condensation: ...
 
 
@@ -614,8 +602,6 @@ def prepare_llm_messages(
     condenser: CondenserBase | None = None,
     additional_messages: list[Message] | None = None,
     llm: LLM | None = None,
-    *,
-    user_event_ids: list[str] | None = None,
 ) -> list[Message] | Condensation:
     """Prepare LLM messages from a conversation view.
 
@@ -657,7 +643,7 @@ def prepare_llm_messages(
                 return condensation_result
 
     # Convert events to messages
-    messages = _project_llm_messages(llm_convertible_events, user_event_ids)
+    messages = LLMConvertibleEvent.events_to_messages(llm_convertible_events)
 
     # Add any additional messages (e.g., user question for ask_agent)
     if additional_messages:
@@ -677,8 +663,6 @@ async def aprepare_llm_messages(
     condenser: CondenserBase | None = None,
     additional_messages: list[Message] | None = None,
     llm: LLM | None = None,
-    *,
-    user_event_ids: list[str] | None = None,
 ) -> list[Message] | Condensation:
     """Async variant of :func:`prepare_llm_messages`.
 
@@ -696,7 +680,7 @@ async def aprepare_llm_messages(
             case Condensation():
                 return condensation_result
 
-    messages = _project_llm_messages(llm_convertible_events, user_event_ids)
+    messages = LLMConvertibleEvent.events_to_messages(llm_convertible_events)
 
     if additional_messages:
         messages.extend(additional_messages)

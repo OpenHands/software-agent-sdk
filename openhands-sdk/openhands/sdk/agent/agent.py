@@ -98,7 +98,6 @@ if TYPE_CHECKING:
 from openhands.sdk.mcp.tool import MCPToolDefinition
 from openhands.sdk.observability.trajectory_capture import (
     active_capture,
-    run_input_observer,
 )
 from openhands.sdk.tool.builtins import (
     FinishAction,
@@ -951,10 +950,8 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
 
         # Prepare LLM messages from the cached, incrementally-maintained view.
         # See https://github.com/OpenHands/software-agent-sdk/issues/3053.
-        observe_input = run_input_observer()
-        input_ids = [] if observe_input is not None else None
         _messages_or_condensation = prepare_llm_messages(
-            state.view, condenser=self.condenser, llm=self.llm, user_event_ids=input_ids
+            state.view, condenser=self.condenser, llm=self.llm
         )
 
         # Process condensation event before agent sampels another action
@@ -999,9 +996,6 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             f"{json.dumps([m.model_dump() for m in _messages[1:]], indent=2)}"
         )
 
-        if observe_input is not None and input_ids is not None:
-            for event_id in input_ids:
-                observe_input(event_id)
         try:
             llm_response = self.llm.generate(
                 messages=_messages,
@@ -1175,10 +1169,8 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
 
         # Prepare LLM messages from the cached, incrementally-maintained view.
         # See https://github.com/OpenHands/software-agent-sdk/issues/3053.
-        observe_input = run_input_observer()
-        input_ids = [] if observe_input is not None else None
         _messages_or_condensation = await aprepare_llm_messages(
-            state.view, condenser=self.condenser, llm=self.llm, user_event_ids=input_ids
+            state.view, condenser=self.condenser, llm=self.llm
         )
 
         if isinstance(_messages_or_condensation, Condensation):
@@ -1222,9 +1214,6 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             f"{json.dumps([m.model_dump() for m in _messages[1:]], indent=2)}"
         )
 
-        if observe_input is not None and input_ids is not None:
-            for event_id in input_ids:
-                observe_input(event_id)
         try:
             # Release the state lock for just the network wait so send_message()
             # and state snapshots aren't blocked for the whole response. No-op

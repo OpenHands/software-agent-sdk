@@ -46,7 +46,6 @@ from openhands.agent_server.models import (
     StoredConversation,
     UpdateConversationRequest,
 )
-from openhands.agent_server.title_executor import TitleExecutor
 from openhands.agent_server.utils import safe_rmtree as _safe_rmtree
 from openhands.sdk import LLM, Agent, AgentBase, Message, Tool
 from openhands.sdk.agent.acp_agent import ACPAgent
@@ -4727,77 +4726,6 @@ class TestAutoTitle:
         assert seen_keys == ["plaintext-title-key"], (
             f"Expected title LLM to receive decrypted key, got: {seen_keys}"
         )
-
-    @pytest.mark.asyncio
-    async def test_autotitle_does_not_block_another_conversation_create(self, tmp_path):
-        loop = asyncio.get_running_loop()
-        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
-        title_started = asyncio.Event()
-        release_title = threading.Event()
-
-        def generate_title(*_args, **_kwargs):
-            loop.call_soon_threadsafe(title_started.set)
-            if not release_title.wait(5):
-                raise TimeoutError("Test did not release title generation")
-            return "Generated Title"
-
-        request = StartConversationRequest(
-            agent=Agent(llm=LLM(model="gpt-4o")),
-            workspace=LocalWorkspace(working_dir=tmp_path / "workspace"),
-        )
-        async with ConversationService(
-            conversations_dir=tmp_path / "conversations"
-        ) as service:
-            with patch(self._GENERATE_TITLE_PATH, side_effect=generate_title):
-                first, _ = await service.start_conversation(request)
-                events = await service.get_event_service(first.id)
-                assert events is not None
-                await events.send_message(
-                    Message(role="user", content=[TextContent(text="Start title")]),
-                    run=False,
-                )
-                try:
-                    await asyncio.wait_for(title_started.wait(), timeout=2)
-                    second, _ = await asyncio.wait_for(
-                        service.start_conversation(request), timeout=2
-                    )
-                    assert first.id != second.id
-                finally:
-                    release_title.set()
-
-    @pytest.mark.asyncio
-    async def test_close_cancels_title_worker_entering_at_cutoff(self):
-        service = self._make_service()
-        loop = asyncio.get_running_loop()
-        entering = asyncio.Event()
-        release_entry = threading.Event()
-        provider_called = threading.Event()
-
-        class PausedExecutor(TitleExecutor):
-            def submit(self, fn, /, *args, **kwargs):
-                def enter():
-                    loop.call_soon_threadsafe(entering.set)
-                    assert release_entry.wait(5)
-                    return fn(*args, **kwargs)
-
-                return super().submit(enter)
-
-        with PausedExecutor(max_workers=1) as executor:
-            service._title_executor = executor
-            service._title_jobs = {}
-            task = asyncio.create_task(service._run_title(provider_called.set))
-            try:
-                await asyncio.wait_for(entering.wait(), timeout=2)
-                service._closing = True
-                close = asyncio.create_task(EventService._drain_title_jobs(service))
-                await asyncio.sleep(0)
-                release_entry.set()
-                await close
-            finally:
-                release_entry.set()
-                with pytest.raises(ServiceInactive):
-                    await task
-        assert not provider_called.is_set()
 
 
 class TestACPActivityHeartbeatWiring:

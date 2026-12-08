@@ -540,9 +540,8 @@ def test_the_walk_back_stops_at_the_user_s_message():
 
 def test_only_the_first_question_in_a_response_is_asked(tmp_path, monkeypatch):
     conversation_id = uuid.uuid4()
-    spool = tmp_path / "shadow"
-    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_SPOOL", str(spool))
-    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_IDS", str(conversation_id))
+    spool = tmp_path / "journal"
+    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SPOOL", str(spool))
     conversation = _conversation(tmp_path, conversation_id=conversation_id)
     conversation.send_message("Fix the login bug")
     second = {**QUESTION, "question": "Which region?"}

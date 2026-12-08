@@ -88,7 +88,6 @@ from openhands.sdk.observability.trajectory_capture import (
     transport_fragment,
     transport_request,
     transport_response,
-    witness_transport_attempt,
 )
 from openhands.sdk.settings.metadata import SettingProminence, field_meta
 from openhands.sdk.utils.deprecation import warn_deprecated
@@ -1552,7 +1551,9 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         if session is None:
             session = self.session
         wire_usage = (
-            bind_responses_usage(transport, completed_resp) if transport else None
+            bind_responses_usage(transport, completed_resp)
+            if transport is not None
+            else None
         )
         header = responses_stream_cost_header(stream)
         if header is None and wire_usage is not None and transport is not None:
@@ -2351,7 +2352,6 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 usage_scope=self.usage_id,
                 requested_model=self.model,
             )
-            witness_transport_attempt()
             transport = ResponsesTransport(
                 collect_tokens=active_usage_attempt() is not None
             )
@@ -2557,7 +2557,6 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 usage_scope=self.usage_id,
                 requested_model=self.model,
             )
-            witness_transport_attempt()
             transport = ResponsesTransport(
                 collect_tokens=active_usage_attempt() is not None
             )
@@ -2900,7 +2899,6 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 usage_scope=self.usage_id,
                 requested_model=self.model,
             )
-            witness_transport_attempt()
             with observe_transport_error():
                 ret = litellm_completion(**observe_chat_usage(transport_kwargs))
             if enable_streaming and on_token is not None:
@@ -2949,7 +2947,6 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                     usage_scope=self.usage_id,
                     requested_model=self.model,
                 )
-                witness_transport_attempt()
                 with observe_transport_error():
                     ret = await litellm_acompletion(
                         **observe_chat_usage(transport_kwargs)

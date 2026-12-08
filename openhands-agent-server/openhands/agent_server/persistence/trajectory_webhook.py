@@ -1,11 +1,10 @@
 import asyncio
 import logging
 import sqlite3
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from random import uniform
 from threading import Lock
-from typing import Annotated, Literal
-from uuid import UUID
+from typing import Annotated
 from weakref import WeakKeyDictionary
 
 import httpx
@@ -20,9 +19,7 @@ from openhands.agent_server.persistence.trajectory_batches import (
     batch_prefix,
     journal_prefix,
 )
-from openhands.sdk.observability.trajectory_capture import (
-    ShadowCapture,
-)
+from openhands.sdk.observability.trajectory_capture import TrajectoryCapture
 from openhands.sdk.observability.trajectory_journal import Journal, digest
 
 
@@ -30,43 +27,7 @@ logger = logging.getLogger(__name__)
 _INTERVAL = 2
 _FINAL_GRACE = 3
 _MISSING_ROUTE_STATUSES = frozenset({404, 405})
-TRAJECTORY_ERROR_HEADER = "X-OpenHands-Trajectory-Error"
-CAPTURE_DISABLED = "capture-disabled"
-IngressChannel = Literal["websocket", "agent_server_api"]
-
-
-def ingress_reference(value: str | None) -> str | None:
-    if value is None:
-        return None
-    try:
-        return UUID(value).hex
-    except ValueError:
-        return None
-
-
-def capture_disabled(response: httpx.Response) -> bool:
-    return (
-        response.status_code == 404
-        and response.headers.get(TRAJECTORY_ERROR_HEADER) == CAPTURE_DISABLED
-    )
-
-
-def disable_cloud_capture(conversation_id: str, disabled: asyncio.Event) -> None:
-    if not disabled.is_set():
-        disabled.set()
-        logger.warning(
-            "Trajectory capture is disabled in Cloud for %s", conversation_id
-        )
-
-
-@dataclass(frozen=True)
-class IngressReceipt:
-    reference: str
-    channel: IngressChannel
-    kind: Literal["input", "run"]
-    run_requested: bool
-    input_sha256: str | None = None
-    forwarded: bool = False
+DELIVERY_GRACE_SECONDS = 300
 
 
 class _Acknowledgment(BaseModel):
@@ -88,17 +49,6 @@ def _parse_response[Model: BaseModel](
         return model.model_validate_json(response.content)
     except ValidationError:
         raise _InvalidReceiverResponse(response) from None
-
-
-def require_receipt_acknowledgment(response: httpx.Response) -> None:
-    response.raise_for_status()
-    if not response.content:
-        return
-    media_type = response.headers.get("content-type", "").split(";", 1)[0]
-    declared_html = media_type.strip().lower() in {"text/html", "application/xhtml+xml"}
-    prefix = response.content[:256].removeprefix(b"\xef\xbb\xbf").lstrip().lower()
-    if declared_html or prefix.startswith((b"<!doctype html", b"<html")):
-        raise _InvalidReceiverResponse(response)
 
 
 @dataclass(frozen=True)
@@ -148,12 +98,6 @@ async def _watermark(client: httpx.AsyncClient, url: str, journal: Journal) -> _
         raise ValueError("Cloud trajectory prefix conflicts with the spool")
     _remember_prefix(journal, expected)
     return expected
-
-
-async def _drain(
-    client: httpx.AsyncClient, url: str, journal: Journal, *, after: int | None = None
-) -> tuple[int, bool]:
-    return await _Stream(url, journal, after=after).drain(client)
 
 
 async def _post_batch(
@@ -234,7 +178,6 @@ class _Stream:
     retry_at: float = 0
     caught_up: bool = False
     stopped: bool = False
-    cloud_disabled: asyncio.Event = field(default_factory=asyncio.Event)
 
     def recheck_prefix(self) -> None:
         with _prefix_lock:
@@ -277,12 +220,6 @@ class _Stream:
                 return
             _, self.caught_up = await self.drain(client)
         except (httpx.HTTPError, sqlite3.Error, ValueError, OSError) as error:
-            if isinstance(error, httpx.HTTPStatusError) and capture_disabled(
-                error.response
-            ):
-                disable_cloud_capture(self.journal.conversation_id, self.cloud_disabled)
-                self.stopped = True
-                return
             self.caught_up = False
             self.failures += 1
             self.stopped = not (_auth_failure(error) or _retryable(error))
@@ -305,66 +242,48 @@ class _Stream:
 
 
 async def publish(
-    capture: ShadowCapture,
+    capture: TrajectoryCapture,
     base_url: str,
     headers: dict[str, str],
     idle: asyncio.Event,
     dirty: asyncio.Event | None = None,
-    cloud_disabled: asyncio.Event | None = None,
 ) -> bool:
     """Upload the capture; return True if the final grace left records unsent."""
     if capture.journal is None or capture.writer_failed:
         return False
     journal = capture.journal
-    url = f"{base_url}/trajectories/{journal.conversation_id}/{journal.instance_id}"
-    if cloud_disabled is None:
-        cloud_disabled = asyncio.Event()
-    streams = [
-        _Stream(f"{url}/{name}", source, cloud_disabled=cloud_disabled)
-        for name, source in (("journal", journal), ("witness", capture.witness))
-        if source is not None
-    ]
-
+    stream = _Stream(
+        f"{base_url}/trajectories/{journal.conversation_id}/{journal.instance_id}"
+        "/journal",
+        journal,
+    )
     loop = asyncio.get_running_loop()
-    final_check = False
     final_until: float | None = None
     async with httpx.AsyncClient(headers=headers, timeout=12) as client:
-        while not capture.writer_failed and not cloud_disabled.is_set():
-            if not final_check and capture.fenced:
-                final_check = True
+        while not capture.writer_failed:
+            if final_until is None and capture.fenced:
                 final_until = loop.time() + _FINAL_GRACE
-                for stream in streams:
-                    stream.recheck_prefix()
-                    stream.retry_at = 0
+                stream.recheck_prefix()
+                stream.retry_at = 0
             changed = dirty is None or dirty.is_set()
             if dirty is not None:
                 dirty.clear()
             was_idle = idle.is_set()
-            now = loop.time()
-            await asyncio.gather(
-                *(
-                    stream.flush(client, now)
-                    for stream in streams
-                    if changed or not was_idle or not stream.caught_up
-                )
-            )
-            if cloud_disabled.is_set() or all(stream.stopped for stream in streams):
+            if changed or not was_idle or not stream.caught_up:
+                await stream.flush(client, loop.time())
+            if stream.stopped:
                 return False
-            if not final_check and capture.fenced:
+            if final_until is None and capture.fenced:
                 continue
             is_idle = idle.is_set()
             if is_idle:
                 if not was_idle or (dirty is not None and dirty.is_set()):
                     continue
-                if all(stream.caught_up or stream.stopped for stream in streams):
+                if stream.caught_up:
                     return False
-            delay = min(
-                max(_INTERVAL, stream.retry_at - loop.time())
-                for stream in streams
-                if not stream.stopped and (not is_idle or not stream.caught_up)
-            )
+            delay = max(_INTERVAL, stream.retry_at - loop.time())
             if final_until is not None and loop.time() + delay > final_until:
-                return any(not (s.caught_up or s.stopped) for s in streams)
+                return not stream.caught_up
             signal = dirty if is_idle else idle
             if signal is None:
                 await asyncio.sleep(delay)

@@ -63,7 +63,6 @@ from openhands.sdk.event.ask_user import (
     find_pending_ask_back,
 )
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
-from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.event.error_classification import AGENT_OUTCOME
 from openhands.sdk.event.message_edit import message_text
 from openhands.sdk.event.reaction import (
@@ -115,12 +114,10 @@ from openhands.sdk.observability.laminar import (
     record_tool_result,
 )
 from openhands.sdk.observability.trajectory_capture import (
-    Run,
-    ShadowCapture,
+    TrajectoryCapture,
     acapture_run,
     capture_operation,
     capture_run,
-    observe_run_input,
 )
 from openhands.sdk.observability.utils import extract_action_name
 from openhands.sdk.plugin import (
@@ -334,7 +331,7 @@ class LocalConversation(BaseConversation):
         mcp_startup_budget: float | None = None,
         _parent_llm_call_context: LLMCallContext | None = None,
         _mcp_config_from_parent: bool = False,
-        _delegated_trajectory: ShadowCapture | None = None,
+        _delegated_trajectory: TrajectoryCapture | None = None,
         **_: object,
     ):
         """Initialize the conversation.
@@ -414,7 +411,6 @@ class LocalConversation(BaseConversation):
         # Mark cleanup as initiated as early as possible to avoid races or partially
         # initialized instances during interpreter shutdown.
         self._cleanup_initiated = False
-        self._close_lock = threading.Lock()
         self._late_mcp_lock = threading.Lock()
         self._late_mcp_ready = []
         self._cleanup_complete = False
@@ -438,11 +434,12 @@ class LocalConversation(BaseConversation):
 
         # Create-or-resume: factory inspects BASE_STATE to decide
         desired_id = conversation_id or uuid.uuid4()
-        compatible_setting = getenv("OPENHANDS_NATIVE_TOOL_OUTCOME_COMPATIBLE_IDS", "")
-        compatible_ids = {entry.strip() for entry in compatible_setting.split(",")}
-        self._emit_native_tool_outcome_fields = (
-            compatible_setting.strip() == "*" or str(desired_id) in compatible_ids
-        )
+        self._emit_native_tool_outcome_fields = str(desired_id) in {
+            entry.strip()
+            for entry in getenv(
+                "OPENHANDS_NATIVE_TOOL_OUTCOME_COMPATIBLE_IDS", ""
+            ).split(",")
+        }
         # The registry owns this conversation's LLM sessions (usage metrics and
         # telemetry per usage_id); the call context carries them to every LLM
         # call. Agent LLMs are registered later, in _ensure_agent_ready().
@@ -548,7 +545,7 @@ class LocalConversation(BaseConversation):
                 self._state.ambient_plugin_skills = []
                 self._state.ambient_plugin_mcp_servers = []
         self.agent = agent
-        self._trajectory = _delegated_trajectory or ShadowCapture.from_environment(
+        self._trajectory = _delegated_trajectory or TrajectoryCapture.from_environment(
             str(desired_id),
             self._state.persistence_dir,
             resume=self._state._restored,
@@ -563,7 +560,6 @@ class LocalConversation(BaseConversation):
             # swapped in downstream of _tree_stamping) and advances HEAD.
             if self._trajectory is not None:
                 stamped = self._state._stamp_parent_id(e)
-                self._trajectory.witness_event(stamped)
                 self._state.append_event(stamped)
                 self._trajectory.append_event(
                     stamped, tool_outcome=committed_tool_outcome(stamped)
@@ -1168,8 +1164,6 @@ class LocalConversation(BaseConversation):
                 copied = fork_conv._project_native_tool_outcome(
                     _copy_event_for_fork(event, self._state.events)
                 )
-                if fork_conv._trajectory is not None:
-                    fork_conv._trajectory.witness_event(copied)
                 fork_conv._state.events.append(copied)
                 if fork_conv._trajectory is not None:
                     fork_conv._trajectory.append_event(
@@ -2544,13 +2538,7 @@ class LocalConversation(BaseConversation):
         return new_agent
 
     @observe(name="conversation.send_message")
-    def send_message(
-        self,
-        message: str | Message,
-        sender: str | None = None,
-        *,
-        message_event_id: str | None = None,
-    ) -> None:
+    def send_message(self, message: str | Message, sender: str | None = None) -> None:
         """Send a message to the agent.
 
         Args:
@@ -2575,7 +2563,14 @@ class LocalConversation(BaseConversation):
             "Only user messages are allowed to be sent to the agent."
         )
         with self._state:
-            self._reset_status_for_user_message()
+            if self._state.execution_status in (
+                ConversationExecutionStatus.FINISHED,
+                ConversationExecutionStatus.STUCK,
+            ):
+                self._state.transition(
+                    ConversationExecutionStatus.IDLE,
+                    "new user message after the run ended",
+                )  # new message resets terminal states
 
             activated_skill_names: list[str] = []
             extended_content: list[TextContent] = []
@@ -2600,7 +2595,6 @@ class LocalConversation(BaseConversation):
                     self._state.activated_knowledge_skills.extend(activated_skill_names)
 
             user_msg_event = MessageEvent(
-                id=message_event_id or str(uuid.uuid4()),
                 source="user",
                 llm_message=message,
                 activated_skills=activated_skill_names,
@@ -2608,36 +2602,6 @@ class LocalConversation(BaseConversation):
                 sender=sender,
             )
             self._on_event(user_msg_event)
-
-    def _reset_status_for_user_message(self) -> None:
-        if self._state.execution_status in (
-            ConversationExecutionStatus.FINISHED,
-            ConversationExecutionStatus.STUCK,
-        ):
-            self._state.transition(
-                ConversationExecutionStatus.IDLE, "new user message after the run ended"
-            )
-
-    def _restore_saved_user_message(self, message: MessageEvent) -> None:
-        state = self._state
-        leaf = state._resolve_active_leaf()
-        parent = None if message.parent_id == ROOT_PARENT_ID else message.parent_id
-        if (
-            state.last_user_message_id == message.id
-            or leaf not in (parent, message.id)
-            or any(
-                not isinstance(event, ConversationStateUpdateEvent)
-                for event in state.events[state.events.get_index(message.id) + 1 :]
-            )
-        ):
-            return
-        self._reset_status_for_user_message()
-        state.leaf_event_id = message.id
-        state.head_is_empty = False
-        state.last_user_message_id = message.id
-        state.activated_knowledge_skills = list(
-            dict.fromkeys(state.activated_knowledge_skills + message.activated_skills)
-        )
 
     def react(
         self,
@@ -2779,11 +2743,9 @@ class LocalConversation(BaseConversation):
         try:
             yield
         finally:
-            try:
-                await lock.areacquire(depth)
-            finally:
-                state._save_depth = save_depth
-                self._step_holds_state_lock = held_flag
+            lock.reacquire(depth)
+            state._save_depth = save_depth
+            self._step_holds_state_lock = held_flag
 
     @observe(name="conversation.run")
     def run(self) -> None:
@@ -2813,9 +2775,6 @@ class LocalConversation(BaseConversation):
             ),
         ):
             self._run()
-
-    def _admit_trajectory_run(self) -> Run | None:
-        return self._trajectory.admit() if self._trajectory is not None else None
 
     def _trajectory_head(self) -> str | None:
         with self._state:
@@ -3371,7 +3330,6 @@ class LocalConversation(BaseConversation):
                             ),
                         }
 
-                observe_run_input(acp_step_user_message_id)
                 await self.agent.astep(
                     self,
                     on_event=self._on_event_with_state_lock,
@@ -3675,11 +3633,11 @@ class LocalConversation(BaseConversation):
                     "Tool call interrupted before completion. "
                     "The conversation was paused."
                 ),
-                action_id=ae.id,
                 cancelled=True,
                 tool_name=ae.tool_name,
                 tool_call_id=ae.tool_call_id,
                 classification=AGENT_OUTCOME,
+                action_id=ae.id,
             )
             if self._trajectory is not None:
                 self._trajectory.append_tool_result(ae.id, "cancelled", error)
@@ -3781,23 +3739,22 @@ class LocalConversation(BaseConversation):
 
     def close(self) -> None:
         """Close the conversation and clean up all tool executors."""
-        with self._close_lock:
-            if self._cleanup_complete:
-                return
-            self._begin_trajectory_shutdown()
-            capture = self._trajectory
-            try:
-                self._close()
-            except BaseException as error:
-                if capture is not None:
-                    capture.mark_incomplete(error)
-                raise
-            finally:
-                if capture is not None:
-                    try:
-                        capture.checkpoint(self._state._write_guard, fence=True)
-                    finally:
-                        capture.close()
+        if self._cleanup_complete:
+            return
+        self._begin_trajectory_shutdown()
+        capture = self._trajectory
+        try:
+            self._close()
+        except BaseException as error:
+            if capture is not None:
+                capture.mark_incomplete(error)
+            raise
+        finally:
+            if capture is not None:
+                try:
+                    capture.checkpoint(self._state._write_guard, fence=True)
+                finally:
+                    capture.close()
 
     def _close(self) -> None:
         first_attempt = not self._cleanup_initiated

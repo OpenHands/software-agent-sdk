@@ -75,7 +75,7 @@ from openhands.sdk.io.memory import InMemoryFileStore
 from openhands.sdk.llm import MessageToolCall, TextContent
 from openhands.sdk.llm.llm_registry import LLMRegistry
 from openhands.sdk.mcp.config import coerce_mcp_config
-from openhands.sdk.observability.trajectory_capture import ShadowCapture
+from openhands.sdk.observability.trajectory_capture import TrajectoryCapture
 from openhands.sdk.secret import StaticSecret
 from openhands.sdk.security.confirmation_policy import NeverConfirm
 from openhands.sdk.skills import Skill
@@ -2930,85 +2930,6 @@ class TestEventServiceStartWithRunningStatus:
         assert marker.exists()
         assert marker.read_text() == "preexisting"
 
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "has_completed_sibling",
-        [pytest.param(False, id="same_action"), pytest.param(True, id="sibling")],
-    )
-    async def test_start_recovers_only_actions_without_their_own_observation(
-        self, event_service, tmp_path, has_completed_sibling
-    ):
-        event_service.conversations_dir = tmp_path
-        conv_dir = tmp_path / event_service.stored.id.hex
-        conv_dir.mkdir(parents=True, exist_ok=True)
-        event_service.stored.workspace = LocalWorkspace(working_dir=str(tmp_path))
-
-        with patch(
-            "openhands.agent_server.event_service.LocalConversation"
-        ) as MockConversation:
-            mock_conv = MagicMock()
-            mock_state = _status_tracking_mock()
-            mock_agent = MagicMock()
-
-            action = ActionEvent(
-                source="agent",
-                thought=[TextContent(text="run ls")],
-                action=TerminalAction(command="ls"),
-                tool_name="terminal",
-                tool_call_id="call_1",
-                tool_call=MessageToolCall(
-                    id="call_1",
-                    name="terminal",
-                    arguments='{"command": "ls"}',
-                    origin="completion",
-                ),
-                llm_response_id="response_1",
-            )
-            events = EventLog(InMemoryFileStore())
-            events.append(action)
-            completed_action = action
-            if has_completed_sibling:
-                completed_action = action.model_copy(
-                    update={"id": "sibling", "parent_id": action.id}
-                )
-                events.append(completed_action)
-            observation = ObservationEvent(
-                parent_id=completed_action.id,
-                observation=TerminalObservation.from_text(
-                    "done", command="ls", exit_code=0
-                ),
-                action_id=completed_action.id,
-                tool_name="terminal",
-                tool_call_id="call_1",
-            )
-            events.append(observation)
-
-            mock_state.execution_status = ConversationExecutionStatus.RUNNING
-            mock_state.events = events
-            mock_state.stats = MagicMock()
-
-            mock_agent.get_all_llms.return_value = []
-            mock_conv._state = mock_state
-            mock_conv.state = mock_state
-            mock_conv.agent = mock_agent
-            mock_conv._on_event = MagicMock()
-            MockConversation.return_value = mock_conv
-
-            await event_service.start()
-
-            assert mock_state.execution_status == ConversationExecutionStatus.ERROR
-            errors = [
-                call[0][0]
-                for call in mock_conv._on_event.call_args_list
-                if isinstance(call[0][0], AgentErrorEvent)
-            ]
-            if has_completed_sibling:
-                (error,) = errors
-                assert error.action_id == action.id
-                assert error.parent_id == observation.id
-            else:
-                assert errors == []
-
 
 class TestEventServiceConcurrentSubscriptions:
     """Test cases for concurrent subscription handling without deadlocks.
@@ -3577,7 +3498,7 @@ class TestEventServiceClose:
         If close() ran first, the still-active run loop would race with executor
         teardown — closing MCP clients while a tool call is in flight."""
         conversation = MagicMock(spec=LocalConversation)
-        capture = MagicMock(spec=ShadowCapture, writer_failed=False)
+        capture = MagicMock(spec=TrajectoryCapture, writer_failed=False)
         conversation._trajectory = capture
         conversation._begin_trajectory_shutdown.side_effect = lambda: (
             LocalConversation._begin_trajectory_shutdown(conversation)

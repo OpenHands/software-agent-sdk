@@ -2,13 +2,11 @@ import json
 import os
 import socket
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from functools import partial
 from pathlib import Path
 from typing import NotRequired, TypedDict
-from uuid import uuid4
 
 from filelock import FileLock
 
@@ -264,28 +262,16 @@ class ConversationLease:
                 return
             self._lease_path.unlink(missing_ok=True)
 
-    def hold_for_cleanup(self, generation: int) -> Callable[[], None] | None:
-        """Keep the lease held under a distinct owner until cleanup finishes."""
-        with self._locked():
-            try:
-                payload = self._assert_owner_locked(generation)
-            except ConversationOwnershipLostError:
-                return None
-            cleanup = ConversationLease(
-                conversation_dir=self._conversation_dir,
-                owner_instance_id=uuid4().hex,
-                ttl_seconds=self._ttl_seconds,
-            )
-            cleanup._write_payload(
-                generation=generation + 1, expires_at=payload["expires_at"]
-            )
-        return partial(cleanup.release, generation + 1)
-
-    def _assert_owner_locked(self, generation: int) -> LeasePayload:
+    def _assert_owner_locked(self, generation: int) -> None:
         payload = self._read_payload()
+        if payload is None:
+            raise ConversationOwnershipLostError(
+                conversation_dir=self._conversation_dir,
+                owner_instance_id=self._owner_instance_id,
+                generation=generation,
+            )
         if (
-            payload is None
-            or payload["owner_instance_id"] != self._owner_instance_id
+            payload["owner_instance_id"] != self._owner_instance_id
             or payload["generation"] != generation
         ):
             raise ConversationOwnershipLostError(
@@ -293,7 +279,6 @@ class ConversationLease:
                 owner_instance_id=self._owner_instance_id,
                 generation=generation,
             )
-        return payload
 
     def _read_payload(self) -> LeasePayload | None:
         if not self._lease_path.exists():

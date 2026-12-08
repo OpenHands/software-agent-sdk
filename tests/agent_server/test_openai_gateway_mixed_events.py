@@ -8,7 +8,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from fastapi import FastAPI, Request
+from fastapi import FastAPI
 
 from openhands.agent_server.api import add_domain_error_handler
 from openhands.agent_server.config import Config
@@ -40,7 +40,6 @@ async def _send_direct(request: SendMessageRequest, event_service: EventService)
         request,
         event_service,
         cast(ServerContext, None),
-        http_request=Request({"type": "http", "headers": []}),
     )
 
 

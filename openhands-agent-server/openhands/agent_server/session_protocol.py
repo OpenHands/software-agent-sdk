@@ -155,16 +155,6 @@ class ErrorFrame(SessionFrameBase):
     detail: str
 
 
-class InputAcceptedFrame(SessionFrameBase):
-    type: Literal["input_accepted"] = "input_accepted"
-    request_id: str
-    event_id: str
-
-
-class InputReceiptsFrame(SessionFrameBase):
-    type: Literal["input_receipts"] = "input_receipts"
-
-
 SessionFrame = Annotated[
     SyncFrame
     | DurableFrame
@@ -172,8 +162,6 @@ SessionFrame = Annotated[
     | ItemStartedFrame
     | DeltaFrame
     | ItemAbortedFrame
-    | ErrorFrame
-    | InputAcceptedFrame
-    | InputReceiptsFrame,
+    | ErrorFrame,
     Field(discriminator="type"),
 ]

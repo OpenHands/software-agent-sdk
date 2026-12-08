@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from openhands.sdk.conversation.state import ConversationState
     from openhands.sdk.llm import LLM
     from openhands.sdk.llm.call_context import LLMCallContext
-    from openhands.sdk.observability.trajectory_capture import ShadowCapture
+    from openhands.sdk.observability.trajectory_capture import TrajectoryCapture
 
 logger = get_logger(__name__)
 
@@ -447,7 +447,7 @@ def create_hook_callback(
     | ConversationVisualizerBase
     | None = None,
     conversation_stats: "ConversationStats | None" = None,
-    trajectory: "ShadowCapture | None" = None,
+    trajectory: "TrajectoryCapture | None" = None,
 ) -> tuple[HookEventProcessor, Any]:
     """Create a hook-enabled event callback. Returns (processor, callback).
 

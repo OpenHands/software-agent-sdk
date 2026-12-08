@@ -23,7 +23,7 @@ from openhands.sdk.event.condenser import Condensation, CondensationRequest
 from openhands.sdk.llm import LLM, Message, TextContent
 from openhands.sdk.llm.meta_profile_store import MetaProfileStore
 from openhands.sdk.observability.trajectory_capture import (
-    ShadowCapture,
+    TrajectoryCapture,
     capture_operation,
     capture_run,
 )
@@ -38,11 +38,10 @@ from openhands.sdk.workspace import LocalWorkspace
 
 
 @pytest.fixture
-def enrolled(tmp_path, monkeypatch):
+def captured(tmp_path, monkeypatch):
     conversation_id = uuid4()
-    root = tmp_path / "shadow"
-    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_SPOOL", str(root))
-    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_IDS", str(conversation_id))
+    root = tmp_path / "journal"
+    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SPOOL", str(root))
     return conversation_id, root
 
 
@@ -79,12 +78,10 @@ def _records(root, conversation_id):
         return [record for record, _ in items]
 
 
-def test_unowned_title_does_not_inherit_the_enrolled_run(
-    tmp_path, monkeypatch, enrolled
-):
-    conversation_id, root = enrolled
+def test_title_is_recorded_in_its_own_conversation(tmp_path, monkeypatch, captured):
+    conversation_id, root = captured
     wire = _script_provider(monkeypatch, iter(["Private title", "Recorded reply"]))
-    capture = ShadowCapture.from_environment(str(conversation_id))
+    capture = TrajectoryCapture.from_environment(str(conversation_id))
     assert capture is not None
     other_conversation_id = uuid4()
     with closing(
@@ -95,7 +92,7 @@ def test_unowned_title_does_not_inherit_the_enrolled_run(
             visualizer=None,
         )
     ) as conversation:
-        conversation.send_message("An unenrolled conversation's message")
+        conversation.send_message("Another conversation's message")
         with capture_run(capture, lambda: None, lambda: "finished"):
             assert conversation.generate_title() == "Private title"
             with capture_operation("test_operation", "Capture an inherited call"):
@@ -104,7 +101,11 @@ def test_unowned_title_does_not_inherit_the_enrolled_run(
                 )
 
     assert len(wire) == 2
-    assert not (root / f"{other_conversation_id}.sqlite3").exists()
+    assert [
+        record.data["operation"]
+        for record in _records(root, other_conversation_id)
+        if record.kind == "attempt_start"
+    ] == ["title_generation"]
     records = _records(root, conversation_id)
     (attempt,) = [record for record in records if record.kind == "attempt_start"]
     assert attempt.data["operation"] == "test_operation"
@@ -112,11 +113,11 @@ def test_unowned_title_does_not_inherit_the_enrolled_run(
 
 @pytest.mark.parametrize("capture", [False, True])
 def test_title_ask_and_manual_condense_record_detached_attempts(
-    tmp_path, monkeypatch, enrolled, capture
+    tmp_path, monkeypatch, captured, capture
 ):
-    conversation_id, root = enrolled
+    conversation_id, root = captured
     if not capture:
-        conversation_id = uuid4()
+        monkeypatch.delenv("OPENHANDS_TRAJECTORY_SPOOL")
     wire = _script_provider(monkeypatch, iter(["Recorded title", "Answer", "Summary"]))
     agent = Agent(
         llm=_llm("agent"),
@@ -190,8 +191,8 @@ def test_title_ask_and_manual_condense_record_detached_attempts(
         assert record.data["purpose"] == operation["purpose"]
 
 
-def test_goal_judge_links_to_the_finished_run(tmp_path, monkeypatch, enrolled):
-    conversation_id, root = enrolled
+def test_goal_judge_links_to_the_finished_run(tmp_path, monkeypatch, captured):
+    conversation_id, root = captured
     verdict = json.dumps({"score": 1, "complete": True, "missing": ""})
     wire = _script_provider(monkeypatch, iter(["Done", verdict]))
     with closing(
@@ -220,8 +221,8 @@ def test_goal_judge_links_to_the_finished_run(tmp_path, monkeypatch, enrolled):
     assert attempts[1].data["operation_id"] == operation.data["operation_id"]
 
 
-def test_direct_tool_call_keeps_classifier_provenance(tmp_path, monkeypatch, enrolled):
-    conversation_id, root = enrolled
+def test_direct_tool_call_keeps_classifier_provenance(tmp_path, monkeypatch, captured):
+    conversation_id, root = captured
     wire = _script_provider(monkeypatch, iter(["1"]))
     (tool,) = ClassifyAndSwitchLLMTool.create(
         active_meta_profile="fixture",
@@ -261,9 +262,9 @@ def test_direct_tool_call_keeps_classifier_provenance(tmp_path, monkeypatch, enr
 
 
 async def test_agent_server_auto_title_and_goal_capture(
-    tmp_path, monkeypatch, enrolled
+    tmp_path, monkeypatch, captured
 ):
-    conversation_id, root = enrolled
+    conversation_id, root = captured
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     service = EventService(
@@ -318,9 +319,9 @@ async def test_agent_server_auto_title_and_goal_capture(
 
 
 async def test_server_resolution_judge_captures_provider_request(
-    tmp_path, monkeypatch, enrolled
+    tmp_path, monkeypatch, captured
 ):
-    conversation_id, root = enrolled
+    conversation_id, root = captured
     verdict = json.dumps(
         {
             key: {"probability": int(key in {"handled", "task_done"})}
@@ -341,13 +342,7 @@ async def test_server_resolution_judge_captures_provider_request(
     ) as conversation:
         conversation.send_message("Do the work")
         await conversation.arun()
-        reply = next(
-            event
-            for event in conversation.state.events
-            if isinstance(event, MessageEvent) and event.source == "agent"
-        )
         state = ResolutionState(request="Do the work", reply="Done")
-        state._reply_event_id = reply.id
         judge = make_resolution_judge(
             lambda: conversation.agent.llm,
             lambda: stores,
@@ -359,7 +354,7 @@ async def test_server_resolution_judge_captures_provider_request(
     assert len(wire) == 2
     records = _records(root, conversation_id)
     (start,) = [record for record in records if record.kind == "operation_start"]
-    assert start.data["event_id"] == reply.id
+    assert start.data["event_id"] is None
     assert start.data["operation"] == "resolution_judge"
     (attempt,) = [
         record
@@ -370,9 +365,9 @@ async def test_server_resolution_judge_captures_provider_request(
 
 
 async def test_async_run_waits_for_durable_run_records_off_the_loop(
-    tmp_path, monkeypatch, enrolled
+    tmp_path, monkeypatch, captured
 ):
-    conversation_id, root = enrolled
+    conversation_id, root = captured
     _script_provider(monkeypatch, iter(["Done"]))
     flush = TrajectoryWriter.flush
 
@@ -416,9 +411,9 @@ async def test_async_run_waits_for_durable_run_records_off_the_loop(
 
 
 async def test_interrupt_during_run_start_flush_reaches_the_run(
-    tmp_path, monkeypatch, enrolled
+    tmp_path, monkeypatch, captured
 ):
-    conversation_id, root = enrolled
+    conversation_id, root = captured
     _script_provider(monkeypatch, iter(["Done"]))
     flush = TrajectoryWriter.flush
     flushing = threading.Event()

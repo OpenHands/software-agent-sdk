@@ -6,15 +6,16 @@ import pytest
 
 from openhands.agent_server.persistence.trajectory_archive import (
     DirectoryStore,
+    read_seal,
+    read_segments,
     seal_journal,
-)
-from openhands.agent_server.persistence.trajectory_validation import (
-    Admission,
-    compare_verified_archive,
 )
 from openhands.sdk import LLM
 from openhands.sdk.llm import Message, TextContent
-from openhands.sdk.observability.trajectory_capture import ShadowCapture, capture_run
+from openhands.sdk.observability.trajectory_capture import (
+    TrajectoryCapture,
+    capture_run,
+)
 from openhands.sdk.observability.trajectory_journal import Journal
 
 
@@ -154,8 +155,8 @@ def proxy_provider():
 
 
 def _capture(tmp_path, call):
-    journal = Journal(tmp_path / "shadow", "proxy")
-    capture = ShadowCapture(journal, Journal(tmp_path / "witness", "proxy"))
+    journal = Journal(tmp_path / "journal", "proxy")
+    capture = TrajectoryCapture(journal)
     with capture_run(capture, lambda: None, lambda: "finished"):
         call()
     capture.close()
@@ -163,18 +164,10 @@ def _capture(tmp_path, call):
         return list(records)
 
 
-def _compare(tmp_path, records):
-    journal = Journal(tmp_path / "shadow", "proxy")
+def _sealed(tmp_path):
+    journal = Journal(tmp_path / "journal", "proxy")
     store = DirectoryStore(tmp_path / "archive")
-    admission = Admission(
-        conversation_id="proxy",
-        origin="interactive",
-        run_ids={record.run_id for record, _ in records if record.kind == "run_start"},
-        evidence={},
-    )
-    return compare_verified_archive(
-        store, seal_journal(journal, store), admission.model_dump_json().encode()
-    )
+    return list(read_segments(store, read_seal(store, seal_journal(journal, store))))
 
 
 def _payload(payloads):
@@ -245,8 +238,9 @@ def test_repeated_responses_echo_is_stored_once(proxy_provider, tmp_path):
     ]
     assert set(data["echo_omitted"]) == {"instructions", "tools"}
     assert body["output"][0]["content"][0]["text"] == "OK"
-    report = _compare(tmp_path, records)
-    assert not any(gap.startswith("echo_reference") for gap in report["shadow_gaps"])
+    assert [row.record for row in _sealed(tmp_path)] == [
+        record for record, _ in records
+    ]
 
 
 @pytest.mark.parametrize("stream", [False, True])

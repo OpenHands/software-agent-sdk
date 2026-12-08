@@ -6,12 +6,12 @@ from time import monotonic, sleep
 import pytest
 
 from openhands.sdk.observability import trajectory_writer
-from openhands.sdk.observability.trajectory_capture import ShadowCapture, capture_run
-from openhands.sdk.observability.trajectory_journal import Journal, JournalEntry
-from openhands.sdk.observability.trajectory_writer import (
-    CaptureWrite,
-    TrajectoryWriter,
+from openhands.sdk.observability.trajectory_capture import (
+    TrajectoryCapture,
+    capture_run,
 )
+from openhands.sdk.observability.trajectory_journal import Journal, JournalEntry
+from openhands.sdk.observability.trajectory_writer import TrajectoryWriter
 
 
 @pytest.mark.parametrize("wait", ["submit", "flush", "close"])
@@ -30,16 +30,16 @@ def test_stalled_sqlite_write_disables_writer(tmp_path, monkeypatch, wait):
         return sequences
 
     def write(sessions, writes):
-        sessions.write(journal, [entry.shadow for entry in writes if entry.shadow])
+        sessions.write(journal, writes)
 
     monkeypatch.setattr(journal, "_insert_batch", stall)
     writer = TrajectoryWriter(write)
-    writer.submit(CaptureWrite(JournalEntry.prepare("in_flight", {}), None))
+    writer.submit(JournalEntry.prepare("in_flight", {}))
     thread = writer._thread
     assert thread is not None
     try:
         assert writing.wait(2)
-        queued = CaptureWrite(JournalEntry.prepare("queued", {}), None)
+        queued = JournalEntry.prepare("queued", {})
         ticket = writer.submit(queued)
         if wait == "submit":
             with pytest.raises(RuntimeError, match="Trajectory writer is unavailable"):
@@ -81,7 +81,7 @@ def test_capture_close_times_out_during_session_teardown(tmp_path, monkeypatch):
             assert release.wait(5)
 
     monkeypatch.setattr(journal, "batch_writer", stall)
-    capture = ShadowCapture(journal)
+    capture = TrajectoryCapture(journal)
     capture.append("record", {})
     thread = capture._writer._thread
     assert thread is not None
@@ -90,7 +90,7 @@ def test_capture_close_times_out_during_session_teardown(tmp_path, monkeypatch):
         assert capture.enabled
         capture.close()
         assert not capture.enabled
-        assert capture.shadow_failed
+        assert capture.failed
         assert thread.is_alive()
     finally:
         release.set()
@@ -116,14 +116,12 @@ def test_close_deadline_limits_a_flush_already_in_progress(tmp_path, monkeypatch
     def write(sessions, writes):
         writing.set()
         sleep(0.1)
-        sessions.write(journal, [entry.shadow for entry in writes if entry.shadow])
+        sessions.write(journal, writes)
         commits.append(monotonic())
 
     writer = TrajectoryWriter(write)
     for index in range(12):
-        writer.submit(
-            CaptureWrite(JournalEntry.prepare("record", {"index": index}), None)
-        )
+        writer.submit(JournalEntry.prepare("record", {"index": index}))
     results = []
     flushing = Thread(target=lambda: results.append(writer.flush()), daemon=True)
     flushing.start()
@@ -151,7 +149,7 @@ def test_close_deadline_limits_a_flush_already_in_progress(tmp_path, monkeypatch
 def test_close_times_out_acquiring_capture_lock_and_records_gap(tmp_path, monkeypatch):
     monkeypatch.setattr(trajectory_writer, "_CLOSE_WAIT_SECONDS", 0.1)
     journal = Journal(tmp_path, "conversation")
-    capture = ShadowCapture(journal)
+    capture = TrajectoryCapture(journal)
     closer = Thread(target=capture.close, daemon=True)
     with capture._write_lock:
         capture.begin_shutdown()
@@ -187,23 +185,18 @@ def test_slow_batches_progress_within_wait_budget(
 
     def write(sessions, writes):
         sleep(delay)
-        sessions.write(journal, [entry.shadow for entry in writes if entry.shadow])
+        sessions.write(journal, writes)
 
     writer = TrajectoryWriter(write)
     ticket = 128
     for index in range(ticket):
-        assert (
-            writer.submit(
-                CaptureWrite(JournalEntry.prepare("entry", {"i": index}), None)
-            )
-            == index + 1
-        )
+        assert writer.submit(JournalEntry.prepare("entry", {"i": index})) == index + 1
     thread = writer._thread
     assert thread is not None
     try:
         if wait == "submit":
             oversized = JournalEntry.prepare("oversized", {"blob": "x" * 4096})
-            assert writer.submit(CaptureWrite(oversized, None)) == ticket + 1
+            assert writer.submit(oversized) == ticket + 1
             with journal.read() as (head, _):
                 assert head >= ticket
             assert writer.flush()
@@ -230,11 +223,12 @@ def test_slow_batches_progress_within_wait_budget(
 
 
 @pytest.mark.parametrize("release_after", [1.2, None], ids=["transient", "persistent"])
-def test_shadow_sqlite_lock_preserves_witness(tmp_path, monkeypatch, release_after):
-    journal = Journal(tmp_path / "shadow", "conversation")
-    witness = Journal(tmp_path / "witness", "conversation")
+def test_sqlite_lock_contention_waits_then_fails_open(
+    tmp_path, monkeypatch, release_after
+):
+    journal = Journal(tmp_path / "journal", "conversation")
     with (
-        closing(ShadowCapture(journal, witness)) as capture,
+        closing(TrajectoryCapture(journal)) as capture,
         closing(sqlite3.connect(journal.path, check_same_thread=False)) as lock,
     ):
         lock.execute("BEGIN IMMEDIATE")
@@ -251,7 +245,7 @@ def test_shadow_sqlite_lock_preserves_witness(tmp_path, monkeypatch, release_aft
         monkeypatch.setattr(journal, "_insert_batch", write)
         try:
             with capture_run(capture, lambda: None, lambda: "finished"):
-                assert capture.enabled
+                assert capture.enabled is (release_after is not None)
         finally:
             if unlock is not None and unlock.ident is not None:
                 unlock.cancel()
@@ -259,34 +253,28 @@ def test_shadow_sqlite_lock_preserves_witness(tmp_path, monkeypatch, release_aft
         lock.rollback()
 
         with capture_run(capture, lambda: None, lambda: "finished"):
-            assert capture.witness is witness
-            assert capture.shadow_failed is (release_after is None)
+            assert capture.failed is (release_after is None)
 
     with journal.read() as (head, rows):
         assert [row.kind for row, _ in rows] == (
             ["run_start", "run_end"] * 2 if release_after is not None else []
         )
         assert head == (4 if release_after is not None else 0)
-    with witness.read() as (_, rows):
-        assert [row.kind for row, _ in rows] == ["capture_contract", *(["receipt"] * 4)]
 
 
-def test_each_store_write_makes_progress_before_batch_finishes(tmp_path, monkeypatch):
+def test_each_write_makes_progress_before_batch_finishes(tmp_path, monkeypatch):
     monkeypatch.setattr(trajectory_writer, "_STALL_SECONDS", 0.4)
-    journal = Journal(tmp_path / "shadow", "conversation")
-    witness = Journal(tmp_path / "witness", "conversation")
+    journal = Journal(tmp_path / "journal", "conversation")
     insert = Journal._insert_batch
 
     def write(self, db, entries):
         sleep(0.25)
         return insert(self, db, entries)
 
-    with closing(ShadowCapture(journal, witness)) as capture:
+    with closing(TrajectoryCapture(journal)) as capture:
         monkeypatch.setattr(Journal, "_insert_batch", write)
         with capture_run(capture, lambda: None, lambda: "finished"):
             pass
 
     with journal.read() as (head, _):
         assert head == 2
-    with witness.read() as (head, _):
-        assert head == 3

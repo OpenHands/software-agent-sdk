@@ -26,7 +26,6 @@ from openhands.sdk.observability.trajectory_capture import (
     transport_delivery,
     transport_request,
     transport_response,
-    witness_transport_attempt,
 )
 from openhands.sdk.utils.pydantic_secrets import SecretField, is_redacted_secret
 
@@ -324,7 +323,6 @@ class CriticClient(BaseModel):
                         usage_scope="critic",
                         requested_model=self.model_name,
                     )
-            witness_transport_attempt()
             resp = self._client.post(
                 f"{self.server_url}/classify",
                 headers={

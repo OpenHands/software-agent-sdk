@@ -115,7 +115,7 @@ def journal_prefix(
 
 
 def archive_prefix(conversation_id: str) -> str:
-    return f"shadow/v1/{conversation_id}"
+    return f"journal/v1/{conversation_id}"
 
 
 def fragment_key(conversation_id: str, checksum: str) -> str:

@@ -882,7 +882,6 @@ class ConversationState(OpenHandsModel):
     @staticmethod
     def get_unmatched_actions(events: Sequence[Event]) -> list[ActionEvent]:
         """Find executable actions with no known or possible recorded outcome."""
-        # A legacy error can represent an already executed action.
         completed_or_uncertain = {
             action_id
             for _, candidates in iter_tool_outcome_candidates(events)

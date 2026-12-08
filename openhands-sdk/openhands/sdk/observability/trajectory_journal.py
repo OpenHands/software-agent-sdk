@@ -1,9 +1,7 @@
 import hashlib
 import json
 import os
-import shutil
 import sqlite3
-import tempfile
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
@@ -12,7 +10,7 @@ from itertools import zip_longest
 from pathlib import Path
 from threading import RLock
 from time import monotonic
-from typing import IO, Any, Literal
+from typing import Any, Literal
 from uuid import uuid4
 
 from filelock import FileLock
@@ -91,7 +89,6 @@ class Journal:
         root: Path,
         conversation_id: str,
         *,
-        checkpoint: IO[bytes] | None = None,
         writer: FileLock | None = None,
         require_existing: bool = False,
     ) -> None:
@@ -104,13 +101,6 @@ class Journal:
         self._write_lock = RLock()
         self._fenced = False
         self._pid = os.getpid()
-        if checkpoint is not None and not self.path.exists():
-            with tempfile.TemporaryDirectory(dir=root) as directory:
-                restored = Path(directory) / self.path.name
-                with restored.open("wb") as file:
-                    shutil.copyfileobj(checkpoint, file)
-                restored.chmod(0o600)
-                os.replace(restored, self.path)
         if require_existing:
             with closing(_read_database(self.path)) as existing:
                 _inventory(existing)
@@ -197,22 +187,6 @@ class Journal:
                     "SELECT COALESCE(MAX(sequence), 0) FROM records"
                 ).fetchone()[0]
             )
-
-    def contains(self, record_id: str) -> bool:
-        with self._connect() as db:
-            return (
-                db.execute(
-                    "SELECT 1 FROM records WHERE record_id = ?", (record_id,)
-                ).fetchone()
-                is not None
-            )
-
-    def get_record(self, record_id: str) -> Record | None:
-        with self._connect() as db:
-            row = db.execute(
-                "SELECT body FROM records WHERE record_id = ?", (record_id,)
-            ).fetchone()
-        return Record.model_validate_json(row[0]) if row is not None else None
 
     @contextmanager
     def _connect(self, *, timeout: float = 1.0) -> Iterator[sqlite3.Connection]:
@@ -444,91 +418,3 @@ def model_input(data: dict[str, Any], payloads: tuple[Any, ...]) -> dict[str, An
         "tools": tools,
         data["input_key"]: data["input_value"] if count is None else inputs,
     }
-
-
-def boundary_evidence(
-    kind: str, run_id: str | None, data: dict[str, Any], payloads: tuple[Any, ...]
-) -> tuple[str, str] | None:
-    values = {key: value for key, value in data.items() if key != "payload_refs"}
-    match kind:
-        case "run_start" | "run_end":
-            key = run_id
-        case "input_dispatch":
-            key = f"{run_id}:{data['event_id']}"
-        case "operation_start" | "operation_end":
-            key = data["operation_id"]
-            values = {**values, "run_id": run_id}
-        case "attempt_start":
-            key = data["attempt_id"]
-            values = {
-                "run_id": run_id,
-                "request_id": data["request_id"],
-                "attempt": data.get("attempt", 1),
-                "adapter": data["adapter"],
-                "input": model_input(data, payloads),
-                "unsupported_options": data.get("unsupported_options", []),
-            }
-            values.update(
-                (name, data[name])
-                for name in ("operation_id", "operation", "purpose")
-                if name in data
-            )
-        case "attempt_response":
-            key = data["attempt_id"]
-            values = (
-                {
-                    "response": payloads[0],
-                    "raw_terminal_cost": data["raw_terminal_cost"],
-                }
-                if "raw_terminal_cost" in data
-                else payloads[0]
-            )
-        case "attempt_end" | "attempt_transport" | "stream_limit":
-            key = data["attempt_id"]
-        case "attempt_usage":
-            key = f"{data['attempt_id']}:{data['scope']}"
-        case "stream_fragment":
-            key = f"{data['attempt_id']}:{data['index']}"
-            values = payloads[0]
-        case "request_end":
-            key = data["request_id"]
-        case (
-            "event"
-            | "model_event"
-            | "tool_result"
-            | "tool_late_result"
-            | "tool_outcome"
-        ):
-            key = data["event_id"]
-            if kind == "event":
-                values = (
-                    {
-                        "event": payloads[0],
-                        "action_id": data.get("action_id"),
-                        "run_id": run_id,
-                        "tool_outcome": data["tool_outcome"],
-                    }
-                    if "tool_outcome" in data
-                    else payloads[0]
-                )
-            elif kind in {"tool_result", "tool_late_result"}:
-                values = {**values, "value": payloads[0]}
-        case "tool_start":
-            key = data["execution_id"]
-        case "tool_batch_interrupted":
-            key = data["interrupt_id"]
-        case "child_operation":
-            key = data["operation_id"]
-        case "child_operation_end":
-            key = data["child_operation_id"]
-        case "capture_gap":
-            key = data["gap_id"]
-        case _:
-            return None
-    if "child_operation_id" in data:
-        values = {
-            "child_conversation_id": data["child_conversation_id"],
-            "child_operation_id": data["child_operation_id"],
-            "value": values,
-        }
-    return f"{kind}:{key}", digest(encode(values))

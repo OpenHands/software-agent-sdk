@@ -12,13 +12,14 @@ from openhands.agent_server.persistence import ServerStores
 from openhands.agent_server.persistence.async_store import run_store
 from openhands.agent_server.project_board import ResolutionJudge
 from openhands.sdk.conversation.resolution import (
+    LLMDecisionModel,
     ResolutionState,
     ResolutionVerdict,
     judge_resolution,
     resolution_judge,
 )
 from openhands.sdk.llm import LLM
-from openhands.sdk.observability.trajectory_capture import ShadowCapture
+from openhands.sdk.observability.trajectory_capture import TrajectoryCapture
 
 
 ConversationContext = Callable[[], Awaitable[tuple[str | None, list[str]]]]
@@ -31,7 +32,7 @@ def make_resolution_judge(
     stores: Callable[[], ServerStores | None],
     context: ConversationContext | None = None,
     *,
-    trajectory: Callable[[], ShadowCapture | None] | None = None,
+    trajectory: Callable[[], TrajectoryCapture | None] | None = None,
 ) -> ResolutionJudge:
     """A judge for one conversation; ``agent_llm`` returns its live LLM (the
     profile's default when there is none yet), ``stores`` the server's
@@ -52,9 +53,8 @@ def make_resolution_judge(
         if context is not None:
             task, earlier = await context()
             state = state.model_copy(update={"task": task, "earlier": earlier})
-        if trajectory is not None:
+        if trajectory is not None and isinstance(model, LLMDecisionModel):
             model._trajectory = trajectory()
-            model._reply_event_id = state._reply_event_id
         return await judge_resolution(model, state)
 
     return judge

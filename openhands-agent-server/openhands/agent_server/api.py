@@ -60,7 +60,6 @@ from openhands.agent_server.dependencies import (
     check_workspace_session,
 )
 from openhands.agent_server.errors import GatewayTimeout, status_for
-from openhands.agent_server.exceptions import TrajectoryCaptureDisabled
 from openhands.agent_server.experimental_features_router import (
     experimental_features_router,
 )
@@ -86,10 +85,6 @@ from openhands.agent_server.persistence import (
     SettingsFileUnreadableError,
     reencrypt_stale_stores,
     run_store,
-)
-from openhands.agent_server.persistence.trajectory_webhook import (
-    CAPTURE_DISABLED,
-    TRAJECTORY_ERROR_HEADER,
 )
 from openhands.agent_server.plugins_router import plugins_router
 from openhands.agent_server.profiles_router import profiles_router
@@ -855,8 +850,6 @@ def _sanitize_validation_errors(errors: Sequence[Any]) -> list[dict]:
 async def _domain_error_handler(request: Request, exc: DomainError) -> JSONResponse:
     """Map a domain error to its status from ``ERROR_STATUS``, the only map."""
     headers = {"Retry-After": exc.retry_after} if exc.retry_after else {}
-    if isinstance(exc, TrajectoryCaptureDisabled):
-        headers[TRAJECTORY_ERROR_HEADER] = CAPTURE_DISABLED
     if isinstance(exc, GatewayTimeout):
         headers["x-should-retry"] = "true" if exc.retry_safe else "false"
         if exc.conversation_id is not None:

@@ -2,7 +2,6 @@ import os
 from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
 from math import inf
 from threading import Condition, Thread
 from time import monotonic
@@ -49,16 +48,6 @@ def begin_server_shutdown() -> None:
         shutdown.setdefault("deadline", monotonic() + _CLOSE_WAIT_SECONDS)
 
 
-@dataclass(frozen=True)
-class CaptureWrite:
-    shadow: JournalEntry | None
-    witness: JournalEntry | None
-
-    @property
-    def size(self) -> int:
-        return sum(entry.size for entry in (self.shadow, self.witness) if entry)
-
-
 class JournalSessions(ExitStack):
     def __init__(self, write_finished: Callable[[], None]) -> None:
         super().__init__()
@@ -81,7 +70,7 @@ class JournalSessions(ExitStack):
 class TrajectoryWriter:
     def __init__(
         self,
-        write: Callable[[JournalSessions, list[CaptureWrite]], None],
+        write: Callable[[JournalSessions, list[JournalEntry]], None],
         checkpoint_failure: Callable[[str], None] | None = None,
     ) -> None:
         self._write = write
@@ -89,7 +78,7 @@ class TrajectoryWriter:
         self._pid = os.getpid()
         self._server_shutdown = _SERVER_SHUTDOWNS.get(self._pid, {})
         self._condition = Condition()
-        self._queue: deque[tuple[float, CaptureWrite]] = deque()
+        self._queue: deque[tuple[float, JournalEntry]] = deque()
         self._thread: Thread | None = None
         self._stop_callbacks: list[Callable[[], None]] = []
         self._submitted = 0
@@ -120,7 +109,7 @@ class TrajectoryWriter:
                 self._condition.release()
         return self.shutdown_deadline
 
-    def submit(self, entry: CaptureWrite) -> int:
+    def submit(self, entry: JournalEntry) -> int:
         if os.getpid() != self._pid:
             raise RuntimeError("Trajectory writer belongs to another process")
         size = entry.size
@@ -297,7 +286,7 @@ class TrajectoryWriter:
         self._condition.notify_all()
         return callbacks
 
-    def _next_batch(self) -> list[CaptureWrite] | None:
+    def _next_batch(self) -> list[JournalEntry] | None:
         with self._condition:
             self._condition.wait_for(
                 lambda: self._failure is not None or self._closed or bool(self._queue),

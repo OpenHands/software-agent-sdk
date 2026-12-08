@@ -1,7 +1,6 @@
 import asyncio
 import json
 import sys
-from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Event, Thread
@@ -16,26 +15,17 @@ from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.models import StartConversationRequest
 from openhands.agent_server.persistence.trajectory_archive import (
     DirectoryStore,
-    coverage,
     read_seal,
     read_segments,
     seal_journal,
 )
-from openhands.agent_server.persistence.trajectory_provider_census import (
-    read_final_hop_inventory,
-)
-from openhands.agent_server.persistence.trajectory_validation import (
-    compare_verified_archive,
-    read_witness,
-)
 from openhands.sdk import LLM, Agent, LocalConversation
 from openhands.sdk.agent.acp_agent import ACPAgent
 from openhands.sdk.critic import APIBasedCritic
-from openhands.sdk.llm import Message, TextContent, llm as llm_module
+from openhands.sdk.llm import Message, TextContent
 from openhands.sdk.observability.trajectory_capture import (
-    ShadowCapture,
+    TrajectoryCapture,
     capture_run,
-    use_admission,
 )
 from openhands.sdk.observability.trajectory_journal import Journal
 from openhands.sdk.workspace import LocalWorkspace
@@ -46,17 +36,16 @@ def _read_archive(journal, tmp_path):
     return list(read_segments(store, read_seal(store, seal_journal(journal, store))))
 
 
-def _enroll(monkeypatch, tmp_path):
+def _capture(monkeypatch, tmp_path):
     conversation_id = uuid4()
     root = tmp_path / "spool"
-    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_SPOOL", str(root))
-    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SHADOW_IDS", str(conversation_id))
+    monkeypatch.setenv("OPENHANDS_TRAJECTORY_SPOOL", str(root))
     return conversation_id, root
 
 
 @pytest.mark.asyncio
 async def test_idle_eviction_records_a_gap_for_a_running_title(tmp_path, monkeypatch):
-    conversation_id, root = _enroll(monkeypatch, tmp_path)
+    conversation_id, root = _capture(monkeypatch, tmp_path)
     monkeypatch.setattr(
         "openhands.agent_server.event_service._TITLE_CLOSE_GRACE_SECONDS", 0.01
     )
@@ -108,7 +97,7 @@ async def test_idle_eviction_records_a_gap_for_a_running_title(tmp_path, monkeyp
 
 
 def test_critic_records_exact_json_and_separate_http_attempts(tmp_path, monkeypatch):
-    conversation_id, root = _enroll(monkeypatch, tmp_path)
+    conversation_id, root = _capture(monkeypatch, tmp_path)
     critic = APIBasedCritic(
         api_key="critic-transport-credential", mode="finish_and_message"
     )
@@ -269,7 +258,7 @@ def responses_provider():
         ("trajectory-unknown-model", True, False),
     ],
 )
-async def test_responses_witnesses_delivery_separate_from_request_stream(
+async def test_responses_records_delivery_separate_from_request_stream(
     responses_provider, tmp_path, model, request_stream, wire_stream, use_async
 ):
     url, requests = responses_provider
@@ -286,8 +275,7 @@ async def test_responses_witnesses_delivery_separate_from_request_stream(
         Message(role="user", content=[TextContent(text="Say OK")]),
     ]
     journal = Journal(tmp_path / "spool", "conversation")
-    witness = Journal(tmp_path / "witness", "conversation")
-    with capture_run(ShadowCapture(journal, witness), lambda: None, lambda: "finished"):
+    with capture_run(TrajectoryCapture(journal), lambda: None, lambda: "finished"):
         if use_async:
             await llm.aresponses(messages, on_token=lambda _: None)
         else:
@@ -315,22 +303,13 @@ async def test_responses_witnesses_delivery_separate_from_request_stream(
     (usage,) = (
         row.record.data for row in records if row.record.kind == "attempt_usage"
     )
-    reported = coverage(iter(records)).responses_stream_tokens_unavailable
     assert usage["tokens"] == {"prompt_tokens": 10, "completion_tokens": 0}
     assert "usage_status" not in usage
-    assert reported == []
-    with witness.read() as (_, items):
-        assert any(
-            record.data.get("key") == f"attempt_transport:{attempt_id}"
-            for record, _ in items
-        )
 
 
 @pytest.mark.asyncio
-async def test_enrolled_acp_turn_and_ask_expose_opaque_provider_gap(
-    tmp_path, monkeypatch
-):
-    conversation_id, root = _enroll(monkeypatch, tmp_path)
+async def test_acp_turn_and_ask_expose_opaque_provider_gap(tmp_path, monkeypatch):
+    conversation_id, root = _capture(monkeypatch, tmp_path)
     fake_server = (
         Path(__file__).parents[1] / "sdk" / "agent" / "fake_acp_models_server.py"
     )
@@ -366,155 +345,7 @@ async def test_enrolled_acp_turn_and_ask_expose_opaque_provider_gap(
         "Answer a follow-up question using the ACP session",
     ]
     assert not any(row.record.kind == "attempt_start" for row in records)
-    assert coverage(iter(records)).observed_gaps == [
+    assert [f"{gap['kind']}:{gap['error_type']}" for gap in gaps] == [
         "acp_internal_model_calls:UnobservableProvider",
         "acp_internal_model_calls:UnobservableProvider",
     ]
-
-
-@pytest.mark.parametrize(
-    ("instructions", "wire_override", "wire_temperature", "matches"),
-    [
-        ("Réponds brièvement.", None, 0, True),
-        ("Réponds brièvement.", "Reply at length.", 0, False),
-        ("Réponds brièvement.", "", 0, False),
-        ("", None, 0, True),
-        ("", None, 0.75, False),
-        ("", None, None, False),
-    ],
-)
-def test_responses_provider_census_verifies_instructions_and_temperature(
-    tmp_path,
-    monkeypatch,
-    responses_provider,
-    instructions,
-    wire_override,
-    wire_temperature,
-    matches,
-):
-    url, requests = responses_provider
-    send = llm_module.litellm_responses
-
-    def override_options(**kwargs):
-        kwargs["temperature"] = wire_temperature
-        if wire_override is not None:
-            kwargs["instructions"] = wire_override
-        return send(**kwargs)
-
-    monkeypatch.setattr(llm_module, "litellm_responses", override_options)
-    llm = LLM(
-        model="openai/gpt-4o",
-        base_url=url,
-        api_key="local",
-        num_retries=0,
-        stream=True,
-        temperature=0.0,
-    )
-    journal = Journal(tmp_path / "spool", "conversation")
-    witness = Journal(tmp_path / "witness", "conversation")
-    capture = ShadowCapture(journal, witness, origin="evaluation")
-    ticket = capture.admit()
-    assert ticket is not None
-    try:
-        with (
-            use_admission(ticket),
-            capture_run(capture, lambda: None, lambda: "finished"),
-        ):
-            llm.responses(
-                [
-                    Message(role="system", content=[TextContent(text=instructions)]),
-                    Message(role="user", content=[TextContent(text="Say OK")]),
-                ],
-                on_token=lambda _: None,
-            )
-    finally:
-        capture.close()
-
-    ((path, wire_request),) = requests
-    assert path == "/v1/responses"
-    observed_instructions = wire_request.get("instructions")
-    assert observed_instructions == (
-        wire_override if wire_override is not None else instructions or None
-    )
-    assert wire_request.get("temperature") == wire_temperature
-    store = DirectoryStore(tmp_path / "archive")
-    ref = seal_journal(journal, store)
-    seal = read_seal(store, ref)
-    (start,) = (
-        row for row in read_segments(store, seal) if row.record.kind == "attempt_start"
-    )
-    archived_request = start.model_input()
-    assert archived_request["instructions"] == (instructions or None)
-    assert archived_request["temperature"] == 0.0
-    base = [
-        wire_request["model"],
-        "input",
-        wire_request["input"],
-        wire_request.get("tools"),
-    ]
-    assert base == [
-        archived_request["model"],
-        "input",
-        archived_request["input"],
-        archived_request.get("tools"),
-    ]
-    admission = read_witness(witness, "evaluation", {ticket.run_id})
-    recording = tmp_path / "final-hop.json"
-    recording.write_text(
-        json.dumps(
-            {
-                "conversation_id": admission.conversation_id,
-                "requests": [{"path": path, "body": wire_request}],
-            }
-        )
-    )
-    observed = read_final_hop_inventory(recording)
-
-    def compare_fingerprints(fingerprints, observation):
-        manifest = {
-            **admission.model_dump(mode="json"),
-            "expected_through": seal.through,
-            "expected_provider_requests": fingerprints,
-            "provider_request_observation": observation,
-        }
-        return compare_verified_archive(store, ref, json.dumps(manifest).encode())
-
-    def fingerprint(fields):
-        return sha256(
-            json.dumps(
-                fields, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-            ).encode()
-        ).hexdigest()
-
-    historical = observed.observation.model_dump(exclude={"fingerprint_version"})
-
-    if instructions:
-        legacy = compare_fingerprints([fingerprint(base)], historical)
-        assert legacy["shadow_eligible"] is False
-        assert legacy["shadow_gaps"] == ["provider_request_mismatch:1"]
-        assert legacy["strict_delivery_authorization"] is None
-
-    historical_fields = (
-        base
-        if observed_instructions is None
-        else [*base, {"instructions": observed_instructions}]
-    )
-    old_report = compare_fingerprints([fingerprint(historical_fields)], historical)
-    assert old_report["provider_request_observation"] == historical
-    assert old_report["provider_requests_verified"] is (wire_override is None)
-
-    assert observed.observation.fingerprint_version == 2
-    report = compare_fingerprints(
-        observed.fingerprints, observed.observation.model_dump()
-    )
-    assert report["provider_requests_verified"] is matches, (
-        wire_request,
-        archived_request,
-    )
-    assert report["shadow_eligible"] is matches
-    assert report["shadow"]["responses_stream_tokens_unavailable"] == []
-    if matches:
-        assert report["strict_delivery_authorization"] is not None
-    else:
-        assert report["shadow_gaps"] == ["provider_request_mismatch:1"]
-        assert report["strict_delivery_authorization"] is None
