@@ -5,12 +5,13 @@ import socket
 import tempfile
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import ClassVar
 from unittest.mock import MagicMock
 
 import pytest
+from pydantic import PrivateAttr
 
 from openhands.sdk.agent import ACPAgent, Agent
 from openhands.sdk.agent.acp_agent import _OpenHandsACPBridge
@@ -191,6 +192,43 @@ def test_only_messages_after_the_agents_last_event_are_signalled_once(
         assert listener.ops() == ["turn_pickup", "turn_finished", "turn_pickup"]
         assert listener.signals[0]["message_ids"] == [first]
         assert listener.signals[2]["message_ids"] == queued
+    finally:
+        conversation.close()
+
+
+class InterruptedLLM(TestLLM):
+    _during_first_call: Callable[[], None] | None = PrivateAttr(default=None)
+
+    def completion(self, *args, **kwargs):
+        if self.call_count == 0 and self._during_first_call:
+            self._during_first_call()
+        return super().completion(*args, **kwargs)
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_a_message_sent_during_an_llm_call_is_signalled_at_the_next_step(
+    tmp_path, listener, mode
+):
+    llm = InterruptedLLM.from_messages([_tool_call(), _reply("done")])
+    conversation = LocalConversation(
+        agent=Agent(
+            llm=llm, tools=[Tool(name=SignalTool.name)], include_default_tools=[]
+        ),
+        workspace=tmp_path / "workspace",
+        persistence_dir=tmp_path / "conversation",
+        visualizer=None,
+        delete_on_close=True,
+    )
+    llm._during_first_call = lambda: conversation.send_message("sent mid-call")
+    try:
+        conversation.send_message("first")
+        _run(conversation, mode)
+        _wait_until(lambda: listener.ops()[-1:] == ["turn_finished"])
+        first, mid_call = _user_ids(conversation)
+        pickups = [
+            s["message_ids"] for s in listener.signals if s["op"] == "turn_pickup"
+        ]
+        assert pickups == [[first], [mid_call]]
     finally:
         conversation.close()
 

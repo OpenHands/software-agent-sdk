@@ -619,6 +619,7 @@ class LocalConversation(BaseConversation):
         self._hook_processor = None
         self._turn_signals = _enable_turn_pickup and bool(os.environ.get(SOCKET_ENV))
         self._picked_up: set[EventID] = set()
+        self._pickup_checked: int | None = None
         self._on_event = self._tree_stamping(self._rules_injecting(base_callback))
         self._on_token = (
             BaseConversation.compose_callbacks(token_callbacks)
@@ -2715,9 +2716,15 @@ class LocalConversation(BaseConversation):
     def _signal_queued_messages(self) -> None:
         if not self._turn_signals or isinstance(self.agent, ACPAgent):
             return
+        events = self._state.events
+        checked, self._pickup_checked = self._pickup_checked, len(events)
         queued = []
         for event in self._state.walk_back():
-            if event.source == "agent":
+            # A message sent while the lock is released mid-step lands before
+            # that step's agent events, so only the first check stops at them.
+            if checked is None and event.source == "agent":
+                break
+            if checked is not None and events.get_index(event.id) < checked:
                 break
             if isinstance(event, MessageEvent) and event.source == "user":
                 queued.append(event.id)
