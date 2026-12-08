@@ -8,8 +8,9 @@ WebSockets authenticate with a first frame `{"type": "auth",
 but still work). Several keys can be valid at once, so keys can be rotated
 without downtime, and a server with no keys is open. Browsers cannot attach a
 header to `<iframe src>` or `<img src>`, so `POST /api/auth/workspace-session`
-exchanges the header for an HttpOnly cookie that only the workspace file
-routes honor, and `DELETE` clears it. CORS decides which browser origins may
+exchanges the header (or an `api`-scope bearer JWT) for an HttpOnly cookie
+holding a random one-hour session token, which only the workspace file routes
+honor, and `DELETE` clears it. CORS decides which browser origins may
 call the API with credentials.
 
 Source: `openhands-agent-server/openhands/agent_server/auth_router.py`, `openhands-agent-server/openhands/agent_server/dependencies.py`, `openhands-agent-server/openhands/agent_server/middleware.py`, `openhands-agent-server/openhands/agent_server/sockets.py`, `openhands-agent-server/openhands/agent_server/config.py`, `openhands-agent-server/openhands/agent_server/env_parser.py`, `openhands-agent-server/openhands/agent_server/__main__.py`, `openhands-sdk/openhands/sdk/utils/command.py`
@@ -270,7 +271,7 @@ Preconditions:
   ignored body.
   ```sh
   control-agent-server api POST /api/auth/workspace-session --expect 204 --save F02.workspace-session-mint/loopback \
-    | jq -e '.response.headers["set-cookie"] | startswith("oh_workspace_session_key=") and contains("HttpOnly") and contains("Max-Age=315360000") and contains("Path=/api/conversations") and contains("SameSite=none") and contains("Secure") and contains("Partitioned")'
+    | jq -e '.response.headers["set-cookie"] | startswith("oh_workspace_session_key=") and contains("HttpOnly") and contains("Max-Age=3600") and contains("Path=/api/conversations") and contains("SameSite=none") and contains("Secure") and contains("Partitioned")'
   control-agent-server api POST /api/auth/workspace-session --auth none --expect 401 --check detail eq Unauthorized --save F02.workspace-session-mint/no-key \
     | jq -e '.response.headers["set-cookie"] == null'
   control-agent-server api POST /api/auth/workspace-session --auth bad --expect 401 --check detail eq Unauthorized | jq -e '.response.headers["set-cookie"] == null'
@@ -279,8 +280,8 @@ Preconditions:
   unset KEY
   control-agent-server api POST /api/auth/workspace-session --json '{"ignored": true}' --expect 204
   ```
-  The cookie value is the session key itself (the CLI prints it redacted);
-  the 401 responses set no cookie. The route sits in the header-only group,
+  The cookie value is a random session token, not the session key (the CLI
+  prints it redacted); the 401 responses set no cookie. The route sits in the header-only group,
   so a cross-site request that carries only the cookie cannot mint or renew
   it.
 - **The cookie alone opens workspace files (`F02.workspace-cookie-access`).**
@@ -430,7 +431,7 @@ Preconditions:
   control-agent-server api GET /api/conversations/count --run "$NOAUTH" --auth none --header 'X-Session-API-Key: qa-f02-anything' --expect 200
   control-agent-server ws listen /sockets/bash-events --run "$NOAUTH" --auth none --send '{"command":"echo qa-f02-open"}' --until-kind BashOutput --duration 20 --save F02.no-auth-mode/ws
   control-agent-server api POST /api/auth/workspace-session --run "$NOAUTH" --auth none --expect 204 --save F02.no-auth-mode/mint \
-    | jq -e '.response.headers["set-cookie"] | startswith("oh_workspace_session_key=\"\"")'
+    | jq -e '.response.headers["set-cookie"] | startswith("oh_workspace_session_key=") and (contains("oh_workspace_session_key=\"\"") | not)'
   control-agent-server api DELETE /api/auth/workspace-session --run "$NOAUTH" --auth none --expect 204
   control-agent-server stop --run "$NOAUTH"
   ```
@@ -541,10 +542,11 @@ Preconditions:
 
 ## Gotchas
 
-- The cookie value is the session key itself (HttpOnly, ten-year
-  `Max-Age`). There is no server-side session: `DELETE` only tells the
-  browser to drop it, a copied cookie keeps working until the key is rotated,
-  and rotating the key invalidates every cookie at once.
+- The cookie value is a random token from an in-memory session store
+  (HttpOnly, one-hour `Max-Age`). `DELETE` only tells the browser to drop it
+  (the cookie's path excludes the auth routes, so the server never sees it
+  there); a copied cookie keeps working until it expires, and a server
+  restart invalidates every cookie at once.
 - `Path=/api/conversations` (prefixed with the root path, if any) makes
   browsers send the cookie to every conversation route, not just workspace
   files; the server ignores it there (`F02.http-header-only`). Keep it that way: honoring it would open those
