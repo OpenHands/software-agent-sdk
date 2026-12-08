@@ -577,6 +577,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
     _parallel_executor: ParallelToolExecutor = PrivateAttr(
         default_factory=ParallelToolExecutor
     )
+    _consecutive_truncations: int = PrivateAttr(default=0)
 
     def model_post_init(self, __context: object) -> None:
         super().model_post_init(__context)
