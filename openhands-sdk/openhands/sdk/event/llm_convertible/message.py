@@ -1,8 +1,9 @@
 import copy
 from collections.abc import Sequence
-from typing import ClassVar
+from typing import ClassVar, Literal
+from uuid import UUID
 
-from pydantic import ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field
 from rich.text import Text
 
 from openhands.sdk.critic.result import CriticResult
@@ -20,6 +21,43 @@ from openhands.sdk.llm import (
     ThinkingBlock,
     content_to_str,
 )
+
+
+MessageOriginKind = Literal["message", "update", "user_turn", "user_message", "paused"]
+"""What a message another conversation sent is.
+
+- ``message``: that conversation's agent wrote to this one.
+- ``update``: that conversation, a project member, ended a turn or stopped, and
+  its coordinator is told.
+- ``user_turn``: a member's reply on a turn the user started there, copied to
+  the coordinator.
+- ``user_message``: what the user wrote in a member, copied to the coordinator.
+- ``paused``: the user paused a member that was working for the coordinator.
+
+The last three are saved for the coordinator's awareness and start no turn.
+"""
+
+
+class MessageOrigin(BaseModel):
+    """Where a message from another conversation comes from, as data.
+
+    The server writes it; the agent reads ``header`` above the message, and
+    clients read the other fields instead of parsing that text.
+    """
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid", frozen=True)
+
+    kind: MessageOriginKind
+    conversation_id: UUID = Field(description="The conversation it comes from.")
+    title: str | None = Field(
+        default=None, description="That conversation's title when it was sent."
+    )
+    header: str = Field(
+        description=(
+            "The line the agent reads above the message: who sent it and what "
+            "to do with it. Prepended by to_llm_message, not part of llm_message."
+        )
+    )
 
 
 class MessageEvent(LLMConvertibleEvent):
@@ -53,6 +91,14 @@ class MessageEvent(LLMConvertibleEvent):
         description=(
             "Optional identifier of the sender. "
             "Can be used to track message origin in multi-agent scenarios."
+        ),
+    )
+
+    origin: MessageOrigin | None = Field(
+        default=None,
+        description=(
+            "Set by the server on a message another conversation sent: what "
+            "kind of message it is and which conversation it comes from."
         ),
     )
 
@@ -115,7 +161,8 @@ class MessageEvent(LLMConvertibleEvent):
 
     def to_llm_message(self) -> Message:
         msg = copy.deepcopy(self.llm_message)
-        msg.content = list(msg.content) + list(self.extended_content)
+        header = [TextContent(text=self.origin.header)] if self.origin else []
+        msg.content = header + list(msg.content) + list(self.extended_content)
         return msg
 
     def __str__(self) -> str:

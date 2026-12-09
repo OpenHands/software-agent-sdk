@@ -54,7 +54,7 @@ from openhands.agent_server.local_storage import (
 from openhands.agent_server.mcp_oauth_store import (
     create_settings_backed_mcp_tool_provider,
 )
-from openhands.agent_server.message_sender import sender_message_line
+from openhands.agent_server.message_sender import sender_message_origin
 from openhands.agent_server.models import (
     BrokenConversationInfo,
     ConversationInfo,
@@ -73,7 +73,7 @@ from openhands.agent_server.persistence import (
     run_store,
 )
 from openhands.agent_server.project_service import ProjectService
-from openhands.agent_server.project_wake import project_sender_line
+from openhands.agent_server.project_wake import project_sender_origin
 from openhands.agent_server.pub_sub import Subscriber
 from openhands.agent_server.server_details_router import update_last_execution_time
 from openhands.agent_server.telemetry import (
@@ -113,7 +113,7 @@ from openhands.sdk.credential import (
     CredentialBindingError,
     VersionedCredentialBinding,
 )
-from openhands.sdk.event import MessageEvent
+from openhands.sdk.event import MessageEvent, MessageOrigin
 from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.git.exceptions import GitCommandError, GitRepositoryError
 from openhands.sdk.git.utils import run_git_command, validate_git_repository
@@ -1704,20 +1704,21 @@ class ConversationService:
         initial_message = request.initial_message
         first_message: Message | None = None
         initial_sender: str | None = None
+        initial_origin: MessageOrigin | None = None
         if initial_message is not None:
-            content = list(initial_message.content)
             sender_id = initial_message.sender_conversation_id
             if sender_id is not None:
-                sender_line = await sender_message_line(
+                initial_origin = await sender_message_origin(
                     self, sender_id, conversation_id
                 )
-                sender_line = (
-                    await project_sender_line(self, sender_id, request.tags)
-                    or sender_line
+                initial_origin = (
+                    await project_sender_origin(self, sender_id, request.tags)
+                    or initial_origin
                 )
-                content.insert(0, TextContent(text=sender_line))
                 initial_sender = conversation_sender(sender_id)
-            first_message = Message(role=initial_message.role, content=content)
+            first_message = Message(
+                role=initial_message.role, content=list(initial_message.content)
+            )
 
         runtime_profile = os.getenv("OH_RUNTIME_LAUNCHED_PROFILE")
         runtime_launched_profile = (
@@ -1904,6 +1905,7 @@ class ConversationService:
             gateway_run=gateway_run,
             initial_message=first_message,
             initial_sender=initial_sender,
+            initial_origin=initial_origin,
             reuse_request=request,
             max_budget_per_run=request.max_budget_per_run,
         )
@@ -1916,6 +1918,7 @@ class ConversationService:
         run_slot: RunSlot,
         initial_message: Message | None,
         initial_sender: str | None = None,
+        initial_origin: MessageOrigin | None = None,
         reuse_request: StartConversationRequest | None = None,
         max_budget_per_run: float | None = None,
         gateway_run: bool = False,
@@ -1957,7 +1960,10 @@ class ConversationService:
         try:
             if initial_message is not None:
                 await event_service.send_message(
-                    initial_message, False, sender=initial_sender
+                    initial_message,
+                    False,
+                    sender=initial_sender,
+                    origin=initial_origin,
                 )
                 await event_service.run(run_slot=run_slot)
 

@@ -1,5 +1,9 @@
 from openhands.sdk.event.llm_convertible.action import ActionEvent
-from openhands.sdk.event.llm_convertible.message import MessageEvent
+from openhands.sdk.event.llm_convertible.message import (
+    MessageEvent,
+    MessageOrigin,
+    MessageOriginKind,
+)
 from openhands.sdk.event.llm_convertible.observation import (
     AgentErrorEvent,
     ObservationBaseEvent,
@@ -16,6 +20,8 @@ __all__ = [
     "ObservationEvent",
     "ObservationBaseEvent",
     "MessageEvent",
+    "MessageOrigin",
+    "MessageOriginKind",
     "AgentErrorEvent",
     "UserRejectObservation",
     "RejectionSource",

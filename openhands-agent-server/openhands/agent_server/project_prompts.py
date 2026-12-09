@@ -128,18 +128,10 @@ def stop_line(title: str | None, conversation_id: UUID, *, status: str) -> str:
     )
 
 
-USER_MESSAGE_PREFIX = "[Message from the user in "
-USER_TURN_PREFIX = "[Reply in "
-PAUSED_PREFIX = "[Paused by the user: "
-AWARENESS_PREFIXES = (USER_MESSAGE_PREFIX, USER_TURN_PREFIX, PAUSED_PREFIX)
-"""How the copies a coordinator gets for its awareness begin. They are saved
-without a run and do not start a turn: the board ignores them."""
-
-
 def user_message_line(title: str | None, conversation_id: UUID) -> str:
     """First line of the copy a coordinator gets of the user's message to a member."""
     return (
-        f"{USER_MESSAGE_PREFIX}{_name(title, conversation_id)}, a "
+        f"[Message from the user in {_name(title, conversation_id)}, a "
         "conversation in your project. For your awareness: that conversation "
         "already has it and works on it, so do not forward or repeat it. The "
         "user's words follow.]"
@@ -150,7 +142,7 @@ def user_turn_line(title: str | None, conversation_id: UUID, *, asked: bool) -> 
     """First line of a member's final message on a turn the user started."""
     outcome = "with a question for the user" if asked else "of a turn"
     return (
-        f"{USER_TURN_PREFIX}{_name(title, conversation_id)}, a conversation in your "
+        f"[Reply in {_name(title, conversation_id)}, a conversation in your "
         f"project, to the user, who talks to it directly: its final message "
         f"{outcome} follows. For your awareness; the user has already seen "
         "it.]"
@@ -161,7 +153,7 @@ def paused_line(title: str | None, conversation_id: UUID) -> str:
     """First line of the note a coordinator gets when the user pauses a
     member during a turn the coordinator started."""
     return (
-        f"{PAUSED_PREFIX}{_name(title, conversation_id)}, a conversation in "
+        f"[Paused by the user: {_name(title, conversation_id)}, a conversation in "
         "your project that was working on your request. For your awareness: it "
         "will not run for your messages until the user resumes it. Its last "
         "message follows.]"

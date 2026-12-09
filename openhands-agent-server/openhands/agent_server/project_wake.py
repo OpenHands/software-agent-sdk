@@ -1,12 +1,13 @@
 """Messages one conversation sends another, and the coordinator's wake-up.
 
-:func:`project_sender_line` holds a project member's
-``sender_conversation_id`` to its project and writes the line its message
-opens with. :func:`notify_coordinator` wakes a project's coordinator when one of its
+:func:`project_sender_origin` holds a project member's
+``sender_conversation_id`` to its project and writes the origin its message
+carries. :func:`notify_coordinator` wakes a project's coordinator when one of its
 conversations finishes a run the coordinator asked for.
 
 The coordinator gets the member's final message, not its events: one user
-message that records the member as ``sender`` and opens with
+message that records the member as ``sender`` and carries an ``update``
+origin whose header is
 :func:`~openhands.agent_server.project_prompts.update_line`. A member the
 coordinator started that stops on the user instead (confirmation, error,
 stuck) sends :func:`~openhands.agent_server.project_prompts.stop_line`, and a
@@ -67,7 +68,13 @@ from openhands.sdk.conversation.types import (
     TURN_TAG_KEY,
     conversation_sender,
 )
-from openhands.sdk.event import ActionEvent, Event, MessageEvent
+from openhands.sdk.event import (
+    ActionEvent,
+    Event,
+    MessageEvent,
+    MessageOrigin,
+    MessageOriginKind,
+)
 from openhands.sdk.event.ask_user import ANSWER_HEADER_PREFIX, PendingAsk
 from openhands.sdk.logger import get_logger
 from openhands.sdk.tool.builtins.finish import FinishAction
@@ -107,13 +114,14 @@ async def _coordinator_id(
     return project.coordinator_conversation_id if project else None
 
 
-async def project_sender_line(
+async def project_sender_origin(
     service: "ConversationService", sender_id: UUID, target_tags: dict[str, str]
-) -> str | None:
-    """The line a message from a project member opens with, or ``None`` when
-    the sender is in no project (the generic sender line applies).
+) -> MessageOrigin | None:
+    """The origin of a message from a project member, or ``None`` when the
+    sender is in no project (the generic sender origin applies).
 
-    Called beside :func:`~openhands.agent_server.message_sender.sender_message_line`,
+    Called beside
+    :func:`~openhands.agent_server.message_sender.sender_message_origin`,
     which checks the sender exists and is not the target.
 
     Raises :class:`SenderError` when the target is not in the sender's
@@ -132,7 +140,12 @@ async def project_sender_line(
         raise SenderError("Sender is not a conversation of this project")
     coordinator = project.coordinator_conversation_id == sender_id
     role: SenderRole = "coordinator" if coordinator else "worker"
-    return sender_line(sender.title, sender_id, role=role)
+    return MessageOrigin(
+        kind="message",
+        conversation_id=sender_id,
+        title=sender.title,
+        header=sender_line(sender.title, sender_id, role=role),
+    )
 
 
 async def _coordinator(
@@ -158,19 +171,21 @@ async def _coordinator(
 async def _deliver(
     coordinator_id: UUID,
     coordinator: "EventService",
-    member_id: UUID,
-    content: list[TextContent],
+    origin: MessageOrigin,
+    text: str,
     *,
     run: bool,
 ) -> None:
-    """Save a message in the coordinator and, with ``run``, run it.
+    """Save a message from ``origin``'s member in the coordinator and, with
+    ``run``, run it.
 
     A coordinator that waits for confirmation keeps the message for its next
     run. When every run slot is taken, a background task waits for one
     instead of leaving the update unread. A failed save is retried before the
     update is given up.
     """
-    message = Message(role="user", content=list(content))
+    member_id = origin.conversation_id
+    message = Message(role="user", content=[TextContent(text=text)])
     run = run and not await _waits_for_confirmation(coordinator)
     for attempt in range(_DELIVERY_ATTEMPTS):
         last = attempt == _DELIVERY_ATTEMPTS - 1
@@ -179,6 +194,7 @@ async def _deliver(
                 message,
                 run=run,
                 sender=conversation_sender(member_id),
+                origin=origin,
                 keep_goal_loop=True,
             )
             return
@@ -275,6 +291,7 @@ async def notify_coordinator(
         member_events = await service.get_event_service(member_id)
         if member_events is not None:
             card = await asyncio.to_thread(member_events.pending_ask)
+    kind: MessageOriginKind = "user_turn" if by_user else "update"
     if by_user:
         line = user_turn_line(title, member_id, asked=asked)
     elif card is not None:
@@ -284,8 +301,8 @@ async def notify_coordinator(
     await _deliver(
         coordinator_id,
         coordinator,
-        member_id,
-        [TextContent(text=line), TextContent(text=update_text(text))],
+        MessageOrigin(kind=kind, conversation_id=member_id, title=title, header=line),
+        update_text(text),
         run=not by_user,
     )
     return True
@@ -324,17 +341,18 @@ async def notify_coordinator_of_stop(
         # delivers this, with the status the member comes back in.
         return False
     paused = status == "paused"
-    line = (
-        paused_line(title, member_id)
-        if paused
-        else stop_line(title, member_id, status=status)
+    origin = MessageOrigin(
+        kind="paused" if paused else "update",
+        conversation_id=member_id,
+        title=title,
+        header=(
+            paused_line(title, member_id)
+            if paused
+            else stop_line(title, member_id, status=status)
+        ),
     )
     await _deliver(
-        coordinator_id,
-        coordinator,
-        member_id,
-        [TextContent(text=line), TextContent(text=update_text(text))],
-        run=not paused,
+        coordinator_id, coordinator, origin, update_text(text), run=not paused
     )
     return True
 
@@ -359,18 +377,14 @@ async def relay_user_message(
         return False
     coordinator_id, coordinator = found
     member = await service.get_conversation(member_id)
-    await _deliver(
-        coordinator_id,
-        coordinator,
-        member_id,
-        [
-            TextContent(
-                text=user_message_line(member.title if member else None, member_id)
-            ),
-            TextContent(text=update_text(text)),
-        ],
-        run=False,
+    title = member.title if member else None
+    origin = MessageOrigin(
+        kind="user_message",
+        conversation_id=member_id,
+        title=title,
+        header=user_message_line(title, member_id),
     )
+    await _deliver(coordinator_id, coordinator, origin, update_text(text), run=False)
     return True
 
 

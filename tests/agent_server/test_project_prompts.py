@@ -64,7 +64,6 @@ def test_coordinator_context_and_long_memory_is_cut():
 
 def test_lines_name_the_conversation_as_a_mention():
     from openhands.agent_server.project_prompts import (
-        AWARENESS_PREFIXES,
         update_line,
         user_message_line,
         user_turn_line,
@@ -86,8 +85,6 @@ def test_lines_name_the_conversation_as_a_mention():
         assert f"](conversation:{cid.hex})" in line
         # The title cannot close the line early.
         assert line.count("]") == 2
-    assert lines[2].startswith(AWARENESS_PREFIXES)
-    assert lines[3].startswith(AWARENESS_PREFIXES)
 
 
 def test_worker_prompt_puts_the_users_messages_above_the_coordinators():

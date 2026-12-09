@@ -12,7 +12,6 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Final, Literal
 
-from openhands.agent_server.project_prompts import AWARENESS_PREFIXES
 from openhands.sdk.conversation.resolution import ResolutionState
 from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.conversation.title_utils import extract_message_text
@@ -27,6 +26,7 @@ from openhands.sdk.event import (
     ConversationStateUpdateEvent,
     Event,
     MessageEvent,
+    MessageOriginKind,
     ObservationEvent,
 )
 from openhands.sdk.event.ask_user import (
@@ -36,7 +36,6 @@ from openhands.sdk.event.ask_user import (
 )
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.event.conversation_state import FULL_STATE_KEY
-from openhands.sdk.llm.message import TextContent
 from openhands.sdk.tool.builtins.finish import FinishAction
 
 
@@ -63,12 +62,15 @@ def from_conversation(sender: str | None) -> bool:
     return sender is not None and sender.startswith(CONVERSATION_SENDER_PREFIX)
 
 
+AWARENESS_KINDS: frozenset[MessageOriginKind] = frozenset(
+    {"user_message", "user_turn", "paused"}
+)
+"""Origins of the copies a coordinator gets for its awareness. They are saved
+without a run and do not start a turn: the board ignores them."""
+
+
 def _is_awareness_note(event: MessageEvent) -> bool:
-    if event.sender is None or not event.sender.startswith(CONVERSATION_SENDER_PREFIX):
-        return False
-    content = event.llm_message.content
-    first = content[0] if content else None
-    return isinstance(first, TextContent) and first.text.startswith(AWARENESS_PREFIXES)
+    return event.origin is not None and event.origin.kind in AWARENESS_KINDS
 
 
 def starts_turn(event: Event) -> bool:

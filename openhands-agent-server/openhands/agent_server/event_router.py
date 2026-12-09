@@ -31,7 +31,7 @@ from openhands.agent_server.experimental_features import (
     host_experimental_features,
     is_enabled,
 )
-from openhands.agent_server.message_sender import SenderError, sender_message_line
+from openhands.agent_server.message_sender import SenderError, sender_message_origin
 from openhands.agent_server.models import (
     AskUserAnswerRequest,
     ConfirmationResponseRequest,
@@ -46,9 +46,9 @@ from openhands.agent_server.persistence import (
     SettingsStore,
     run_store,
 )
-from openhands.agent_server.project_wake import project_sender_line
+from openhands.agent_server.project_wake import project_sender_origin
 from openhands.agent_server.server_context import ServerContext, get_server_context
-from openhands.sdk import Message, TextContent
+from openhands.sdk import Message
 from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.conversation.types import conversation_sender
 from openhands.sdk.errors import (
@@ -59,7 +59,7 @@ from openhands.sdk.errors import (
     Unavailable,
     Unprocessable,
 )
-from openhands.sdk.event import Event, ReactionEvent
+from openhands.sdk.event import Event, MessageOrigin, ReactionEvent
 from openhands.sdk.event.ask_user import AskUserAnswerEvent
 
 
@@ -285,34 +285,34 @@ async def send_message(
     conversation's /run endpoint instead of resending the message.
 
     With ``sender_conversation_id``, the saved message records
-    ``sender: "conversation:<id hex>"`` and opens with a line telling the
-    receiving agent which conversation sent it, so agents and UIs can tell it
-    from the user's words. The sender must be another existing conversation,
+    ``sender: "conversation:<id hex>"`` and an ``origin`` whose header tells
+    the receiving agent which conversation sent it, so agents and UIs can
+    tell it from the user's words. The sender must be another existing conversation,
     and a sender in a project may only message its own project's
     conversations (422 otherwise).
     """
     content = list(request.content)
     sender: str | None = None
+    origin: MessageOrigin | None = None
     if request.sender_conversation_id is not None:
         if context.conversation_service is None:
             raise Unavailable("Conversation service is not available")
         try:
-            sender_line = await sender_message_line(
+            origin = await sender_message_origin(
                 context.conversation_service,
                 request.sender_conversation_id,
                 conversation_id,
             )
-            sender_line = (
-                await project_sender_line(
+            origin = (
+                await project_sender_origin(
                     context.conversation_service,
                     request.sender_conversation_id,
                     event_service.stored.tags,
                 )
-                or sender_line
+                or origin
             )
         except SenderError as e:
             raise Unprocessable(str(e))
-        content.insert(0, TextContent(text=sender_line))
         sender = conversation_sender(request.sender_conversation_id)
     message = Message(role=request.role, content=content)
     # The inner gateway route holds the lock for its whole turn; refuse before
@@ -320,7 +320,9 @@ async def send_message(
     _refuse_during_gateway_run(event_service)
     async with event_service._gateway_run_lock:
         _refuse_during_gateway_run(event_service)
-        await event_service.send_message(message, request.run, sender=sender)
+        await event_service.send_message(
+            message, request.run, sender=sender, origin=origin
+        )
     return Success()
 
 

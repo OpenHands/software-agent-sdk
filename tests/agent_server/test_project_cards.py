@@ -368,7 +368,10 @@ async def test_the_coordinator_gets_the_members_card(client, service, tmp_path):
     )
 
     (update,) = [e for e in await _events(service, cat) if isinstance(e, MessageEvent)]
-    header, body = (c.text for c in update.llm_message.content)  # type: ignore[union-attr]
+    assert update.origin is not None and update.origin.kind == "update"
+    assert update.origin.conversation_id == worker
+    header = update.origin.header
+    (body,) = (c.text for c in update.llm_message.content)  # type: ignore[union-attr]
     assert header.startswith("[Update from ") and worker.hex in header
     assert "for_conversation" in header and "Do not answer it yourself" in header
     assert body == text
