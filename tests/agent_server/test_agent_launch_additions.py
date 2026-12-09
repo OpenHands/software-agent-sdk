@@ -67,6 +67,7 @@ def test_launch_additions_accept_context_and_forbid_unknown_fields():
         workspace=LocalWorkspace(working_dir="/tmp"),
         agent_launch_additions=AgentLaunchAdditions(
             system_message_suffix_append=_RUNTIME_SERVICES,
+            selected_reasoning_effort="high",
         ),
     )
 
@@ -75,8 +76,20 @@ def test_launch_additions_accept_context_and_forbid_unknown_fields():
     assert (
         request.agent_launch_additions.system_message_suffix_append == _RUNTIME_SERVICES
     )
+    assert request.agent_launch_additions.selected_reasoning_effort == "high"
     with pytest.raises(ValidationError, match="Extra inputs"):
         AgentLaunchAdditions.model_validate({"tools_append": []})
+
+
+def test_reasoning_effort_launch_addition_requires_profile_source(tmp_path):
+    with pytest.raises(ValidationError, match="selected_reasoning_effort"):
+        StartConversationRequest(
+            agent=_agent("PROFILE_BASELINE"),
+            workspace=LocalWorkspace(working_dir=str(tmp_path)),
+            agent_launch_additions=AgentLaunchAdditions(
+                selected_reasoning_effort="high"
+            ),
+        )
 
 
 def test_launch_addition_uses_existing_acp_prompt_path():
