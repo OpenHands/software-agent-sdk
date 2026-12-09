@@ -80,6 +80,26 @@ def test_mcp_contract_has_named_maps_variants_and_discriminators() -> None:
     assert schemas["MCPTestResponse"]["discriminator"]["propertyName"] == "ok"
 
 
+def test_kind_discriminator_mappings_use_the_kind_values() -> None:
+    """Each `kind` mapping key is the value a payload carries.
+
+    Generated clients key their unions on these, so a definition name such
+    as `..._AlwaysConfirm-Input__1` would make every variant unmatchable.
+    """
+    schemas = build_public_openapi()["components"]["schemas"]
+    unions = {
+        name: schema["discriminator"]["mapping"]
+        for name, schema in schemas.items()
+        if schema.get("discriminator", {}).get("propertyName") == "kind"
+    }
+    assert "ConfirmationPolicyBase-Input" in unions
+
+    for name, mapping in unions.items():
+        for kind, ref in mapping.items():
+            target = schemas[ref.removeprefix("#/components/schemas/")]
+            assert target["properties"]["kind"]["const"] == kind, (name, kind)
+
+
 def test_settings_contract_exposes_typed_mcp_response_and_patch() -> None:
     document = build_public_openapi()
     schemas = document["components"]["schemas"]

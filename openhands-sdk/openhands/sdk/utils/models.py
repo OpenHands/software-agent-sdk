@@ -327,12 +327,14 @@ class DiscriminatedUnionMixin(OpenHandsModel):
                     sub_schema = gen.generate_inner(sub.__pydantic_core_schema__)
                     schemas.append(sub_schema)
 
-                # Build discriminator mapping from $ref schemas
-                mapping = {}
-                for option in schemas:
-                    if "$ref" in option:
-                        kind = option["$ref"].split("/")[-1]
-                        mapping[kind] = option["$ref"]
+                # Map each `kind` value to its schema. The key is the value a
+                # payload carries (the class name), not the definition name,
+                # which Pydantic may later rename (e.g. `Cat-Input`).
+                mapping = {
+                    kind: option["$ref"]
+                    for kind, option in zip(subclasses, schemas)
+                    if "$ref" in option
+                }
 
                 schema = {
                     "oneOf": schemas,
