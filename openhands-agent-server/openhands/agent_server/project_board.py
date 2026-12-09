@@ -39,6 +39,7 @@ from openhands.agent_server.project_turns import (
     TurnStarted,
     TurnStopped,
     TurnTracker,
+    UserReacted,
     UserWrote,
     ask_line,
 )
@@ -95,6 +96,10 @@ OnUserMessage = Callable[[str, str], Awaitable[object]]
 """Called when the user writes in a project member, with the project id
 (hex) and the message text."""
 
+OnUserReaction = Callable[[str, str], Awaitable[object]]
+"""Called when the user reacts in a project member, with the project id (hex)
+and the reaction as the agent sees it."""
+
 OnUserAnswer = Callable[[str, str, str | None, str | None], Awaitable[object]]
 """``(project, event_id, picked, words)`` when the user's event may answer an
 ``ask_user`` card: a tap on one (``picked`` is the option's label) or a
@@ -142,6 +147,7 @@ class ConversationOutcomeSubscriber(Subscriber[Event]):
     set_tag: SetTag
     on_finished: OnFinished | None = None
     on_user_message: OnUserMessage | None = None
+    on_user_reaction: OnUserReaction | None = None
     on_stopped: OnStopped | None = None
     on_user_answer: OnUserAnswer | None = None
     turn_sender_lookup: TurnSenderLookup | None = None
@@ -185,6 +191,10 @@ class ConversationOutcomeSubscriber(Subscriber[Event]):
             if self.on_user_message is not None:
                 relay = self.on_user_message
                 self._notify_later(lambda: relay(project, signal.text))
+        elif isinstance(signal, UserReacted):
+            if self.on_user_reaction is not None:
+                relay_reaction = self.on_user_reaction
+                self._notify_later(lambda: relay_reaction(project, signal.text))
         elif isinstance(signal, TurnStopped):
             if self.on_stopped is not None:
                 self._notify_stopped(project, signal, self.on_stopped)

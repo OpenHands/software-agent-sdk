@@ -77,6 +77,7 @@ workers on `POST .../children` (F04), and the server-owned tags on a start
 - `F36.remove-coordinator`: removing the coordinator from the project is 409.
 - `F36.message-rest`: `POST /api/conversations/{id}/events` saves the message and starts a run. Without `sender_conversation_id` the message has no `sender`; a member sending to a conversation outside its project is 422.
 - `F36.turn`: when a member's run finishes, its `turn` tag says whether the agent's last message asked something (`asking`, attention `asking`) or not (`finished`), and an `asking` turn saves the question, in one line of at most 200 characters, as the `ask` tag (reported as `ask`); a new user message clears both.
+- `F36.reaction`: a reaction the user leaves in a member reaches the coordinator as a copy for its awareness (`[Reaction from the user in ...`, sender the member, then the reaction as the member's agent sees it) without running it.
 - `F36.resolved`: a `resolved` tag (`user` or `auto`) puts a member in the `resolved` group, reported as `resolved`; a new user message clears it. Children do not copy `resolved` or `turn`. `POST .../resolve` and `.../reopen` set and clear it (204, 404 for a non-member), and a client's tag `PATCH` cannot change `project`, `turn`, `ask`, `resolved`, `resolvenote` or `prs`.
 - `F36.auto-resolve`: the resolution judge, on the `resolution_judge` LLM profile the first judged turn creates from the conversation's LLM, resolves a member's plain answer (`resolved=auto`, `resolvenote` like `1.00 nothing`, shown as `resolve_note`) and makes a hand-off `turn=asking` with the reply's last paragraph as `ask`; over that question the member's `{"by": "agent"}` resolve is 409 and a coordinator's message leaves it asking.
 - `F36.needs-you`: a turn that leaves part of the task undone, with no question, is `finished` and not resolved; once the rest is done the judge resolves it.
@@ -451,6 +452,24 @@ Preconditions:
   `asking`; the answer reopens the conversation and the next run
   finishes as `finished`, without an `ask`. The coordinator gets a copy of
   each of the user's messages and of each reply, and is not run.
+- **The user reacts in a member (`F36.reaction`).**
+  Requires: `F36.turn`
+  ```sh
+  control-agent-server api PATCH /api/settings/experimental/conversation_reactions --json '{"enabled": true}' --expect 200
+  control-agent-server api POST "/api/conversations/$W2/reactions" --json '{"emoji": "+1"}' --expect 200 --save F36.reaction/post
+  W2_HEX=$(printf %s "$W2" | tr -d -)
+  for _ in $(seq 30); do
+    control-agent-server conversation events "$CAT" --kinds MessageEvent --contains "[Reaction from the user in" >/dev/null 2>&1 && break
+    sleep 1
+  done
+  control-agent-server conversation events "$CAT" --kinds MessageEvent --contains "conversation:$W2_HEX), a conversation in your project. For your awareness: that conversation already sees it" --expect-min 1 \
+    --save F36.reaction/coordinator-copy
+  control-agent-server conversation events "$CAT" --kinds MessageEvent --contains "The user reacted" --expect-min 1
+  control-agent-server api GET "/api/conversations/$CAT" --check execution_status matches '^(idle|finished)$'
+  control-agent-server api GET "/api/conversations/$W2" --check tags.turn eq finished
+  ```
+  The coordinator gets the reaction, with the end of the reacted message,
+  and is not run; the member's turn is unchanged.
 - **Resolved (`F36.resolved`).**
   Requires: `F36.turn`
   Needs: `llm`
