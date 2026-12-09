@@ -23,7 +23,12 @@ from openhands.sdk.llm import (
 
 
 SenderKind = Literal[
-    "agent_message", "update", "reply_to_user", "user_message", "paused"
+    "agent_message",
+    "update",
+    "reply_to_user",
+    "user_message",
+    "user_reaction",
+    "paused",
 ]
 """What a user-role message that another conversation sent is.
 
@@ -32,9 +37,11 @@ SenderKind = Literal[
 - ``reply_to_user``: a member's reply to the user, on a turn the user started
   in that member, copied to the coordinator.
 - ``user_message``: what the user wrote in a member, copied to the coordinator.
+- ``user_reaction``: a reaction the user left in a member, copied to the
+  coordinator.
 - ``paused``: the user paused a member that was working for the coordinator.
 
-The last three are for the coordinator's awareness and start no turn.
+The last four are for the coordinator's awareness and start no turn.
 """
 
 _LEGACY_SENDER_HEADERS: tuple[tuple[str, SenderKind], ...] = (
@@ -42,6 +49,7 @@ _LEGACY_SENDER_HEADERS: tuple[tuple[str, SenderKind], ...] = (
     ("[Update from ", "update"),
     ("[Reply in ", "reply_to_user"),
     ("[Message from the user in ", "user_message"),
+    ("[Reaction from the user in ", "user_reaction"),
     ("[Paused by the user: ", "paused"),
 )
 """How the server's header opened each kind before ``sender_kind`` existed.

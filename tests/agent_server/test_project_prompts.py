@@ -66,6 +66,7 @@ def test_lines_name_the_conversation_as_a_mention():
     from openhands.agent_server.project_prompts import (
         update_line,
         user_message_line,
+        user_reaction_line,
         user_turn_line,
     )
 
@@ -76,6 +77,7 @@ def test_lines_name_the_conversation_as_a_mention():
         update_line(hostile, cid, asked=True),
         user_message_line(hostile, cid),
         user_turn_line(hostile, cid, asked=False),
+        user_reaction_line(hostile, cid),
     ]
 
     for line in lines:

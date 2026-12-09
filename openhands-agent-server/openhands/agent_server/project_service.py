@@ -11,8 +11,7 @@ the conversation service's public methods.
 
 import asyncio
 import functools
-from collections.abc import Mapping
-from contextlib import suppress
+from collections.abc import Coroutine, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -57,6 +56,7 @@ from openhands.agent_server.project_wake import (
     pass_on_answer,
     reconcile_coordinator_updates,
     relay_user_message,
+    relay_user_reaction,
 )
 from openhands.agent_server.resolution_judge import make_resolution_judge
 from openhands.sdk import LLM, Message, TextContent
@@ -252,9 +252,10 @@ class ProjectService:
     _watched: WeakValueDictionary[UUID, EventService] = field(
         default_factory=WeakValueDictionary, init=False
     )
-    # Agent resolves still writing; kept so they are not garbage collected.
-    _agent_resolves: set[asyncio.Task] = field(default_factory=set, init=False)
-    _reconcile_task: asyncio.Task | None = field(default=None, init=False)
+    # Work started in the background; kept so it is not garbage collected,
+    # and cancelled on close.
+    _background: set[asyncio.Task] = field(default_factory=set, init=False)
+    _closed: bool = field(default=False, init=False)
 
     @property
     def stores(self) -> ServerStores | None:
@@ -285,7 +286,7 @@ class ProjectService:
     def catch_up(self) -> None:
         """Deliver, in the background, coordinator updates a restart left
         undelivered."""
-        self._reconcile_task = asyncio.create_task(self._reconcile())
+        self.in_background(self._reconcile())
 
     async def _reconcile(self) -> None:
         try:
@@ -296,12 +297,21 @@ class ProjectService:
         if delivered:
             logger.info("Delivered %d missed coordinator update(s)", delivered)
 
+    def in_background(self, work: Coroutine[Any, Any, None]) -> None:
+        """Run ``work`` until it ends or the service closes."""
+        if self._closed:
+            work.close()
+            return
+        task = asyncio.create_task(work)
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+
     async def close(self) -> None:
-        if self._reconcile_task is not None:
-            self._reconcile_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await self._reconcile_task
-            self._reconcile_task = None
+        self._closed = True
+        tasks = list(self._background)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     # The board
 
@@ -327,6 +337,9 @@ class ProjectService:
             on_finished=functools.partial(notify_coordinator, service, conversation_id),
             on_user_message=functools.partial(
                 relay_user_message, service, conversation_id
+            ),
+            on_user_reaction=functools.partial(
+                relay_user_reaction, service, conversation_id
             ),
             on_stopped=functools.partial(
                 notify_coordinator_of_stop, service, conversation_id
@@ -545,9 +558,7 @@ class ProjectService:
                     exc_info=True,
                 )
 
-        task = asyncio.create_task(resolve())
-        self._agent_resolves.add(task)
-        task.add_done_callback(self._agent_resolves.discard)
+        self.in_background(resolve())
 
     # Starting conversations
 

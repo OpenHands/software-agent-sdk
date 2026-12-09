@@ -33,6 +33,7 @@ def _saved(sender: str | None, *texts: str) -> dict:
         ("[Update from [Docs](conversation:abab), a conversation in …]", "update"),
         ("[Reply in [Docs](conversation:abab), a conversation in …]", "reply_to_user"),
         ("[Message from the user in [Docs](conversation:abab), …]", "user_message"),
+        ("[Reaction from the user in [Docs](conversation:abab), …]", "user_reaction"),
         ("[Paused by the user: [Docs](conversation:abab), …]", "paused"),
     ],
 )

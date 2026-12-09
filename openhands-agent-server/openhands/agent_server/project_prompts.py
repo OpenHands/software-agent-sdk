@@ -138,6 +138,17 @@ def user_message_line(title: str | None, conversation_id: UUID) -> str:
     )
 
 
+def user_reaction_line(title: str | None, conversation_id: UUID) -> str:
+    """First line of the copy a coordinator gets of the user's reaction in a
+    member."""
+    return (
+        f"[Reaction from the user in {_name(title, conversation_id)}, a "
+        "conversation in your project. For your awareness: that conversation "
+        "already sees it, so there is nothing to forward. The reaction "
+        "follows.]"
+    )
+
+
 def user_turn_line(title: str | None, conversation_id: UUID, *, asked: bool) -> str:
     """First line of a member's final message on a turn the user started."""
     outcome = "with a question for the user" if asked else "of a turn"
