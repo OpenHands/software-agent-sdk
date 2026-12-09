@@ -118,6 +118,7 @@ from openhands.sdk.mcp.utils import MCPToolProvider
 from openhands.sdk.security.analyzer import SecurityAnalyzerBase
 from openhands.sdk.security.confirmation_policy import ConfirmationPolicyBase
 from openhands.sdk.tool.registry import is_tool_available
+from openhands.sdk.trajectory.capture import bind_capture
 from openhands.sdk.utils.async_utils import AsyncCallbackWrapper
 from openhands.sdk.utils.cipher import Cipher
 from openhands.sdk.utils.files import atomic_write_text
@@ -2141,7 +2142,8 @@ class EventService:
             # call) with the lock released -- both on this worker thread.
             with conversation._state:
                 events = list(conversation._state.events)
-            return controller.on_run_finished(events)
+            with bind_capture(conversation):
+                return controller.on_run_finished(events)
 
         def _user(text: str) -> Message:
             return Message(role="user", content=[TextContent(text=text)])

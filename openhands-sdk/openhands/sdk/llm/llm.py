@@ -71,6 +71,13 @@ from openhands.sdk.llm.utils.runtime_metadata import (
     store_result,
 )
 from openhands.sdk.settings.metadata import SettingProminence, field_meta
+from openhands.sdk.trajectory.capture import (
+    capture_attempt,
+    record_fragment,
+    record_request,
+    record_response,
+    record_stream,
+)
 from openhands.sdk.utils.deprecation import warn_deprecated
 from openhands.sdk.utils.pydantic_secrets import SecretField
 
@@ -1179,11 +1186,13 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         error: Exception,
         fallback_call_fn: Callable[[LLM], LLMResponse],
         session: LLMSession | None = None,
+        call_context: LLMCallContext | None = None,
     ) -> LLMResponse:
         """Handle an error from completion/responses: try fallback, then map and raise.
 
         Must be called from within an except block. Either returns an
         LLMResponse (fallback succeeded) or re-raises (mapped or original).
+        A fallback profile is decrypted with the cipher of ``call_context``.
         """
         if session is None:
             session = self.session
@@ -1195,6 +1204,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 primary_metrics=session.metrics,
                 call_fn=fallback_call_fn,
                 primary=self,
+                cipher=resolve_llm_call_context(call_context).cipher,
             )
             if result is not None:
                 return result
@@ -1208,6 +1218,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         error: Exception,
         fallback_call_fn: Callable[[LLM], LLMResponse],
         session: LLMSession | None = None,
+        call_context: LLMCallContext | None = None,
     ) -> LLMResponse:
         """Async variant of :meth:`_handle_error`.
 
@@ -1227,6 +1238,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 session.metrics,
                 fallback_call_fn,
                 primary=self,
+                cipher=resolve_llm_call_context(call_context).cipher,
             )
             if result is not None:
                 return result
@@ -2039,6 +2051,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         )
 
         @self._make_retry_decorator()
+        @capture_attempt(self.usage_id)
         def _one_attempt(**retry_kwargs: Any) -> ModelResponse:
             session.telemetry.on_request(telemetry_ctx=telemetry_ctx)
             final_kwargs = {**call_kwargs, **retry_kwargs}
@@ -2104,6 +2117,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                     **_caller_kwargs,
                 ),
                 session,
+                call_context,
             )
 
     # =========================================================================
@@ -2161,6 +2175,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         )
 
         @self._make_retry_decorator()
+        @capture_attempt(self.usage_id)
         @self._async_hard_timeout_decorator()
         async def _one_attempt(**retry_kwargs: Any) -> ModelResponse:
             session.telemetry.on_request(telemetry_ctx=telemetry_ctx)
@@ -2233,6 +2248,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                     **_caller_kwargs,
                 ),
                 session,
+                call_context,
             )
 
     # =========================================================================
@@ -2307,6 +2323,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         )
 
         @self._make_retry_decorator()
+        @capture_attempt(self.usage_id)
         def _one_attempt(**retry_kwargs: Any) -> ResponsesAPIResponse:
             session.telemetry.on_request(telemetry_ctx=telemetry_ctx)
             final_kwargs = {**call_kwargs, **retry_kwargs}
@@ -2315,10 +2332,13 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             )
             transport = ResponsesTransport(collect_tokens=False)
             ret = litellm_responses(
-                **transport.with_observed_client(litellm_kwargs, use_async=False)
+                **transport.with_observed_client(
+                    record_request(litellm_kwargs, "responses"), use_async=False
+                )
             )
 
             if isinstance(ret, ResponsesAPIResponse):
+                record_response(ret)
                 wire_usage = transport.bind(ret)
                 if user_enable_streaming:
                     logger.warning(
@@ -2351,8 +2371,10 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 if not isinstance(ret, Iterable):
                     raise TypeError(f"Expected a response stream, got {type(ret)}")
                 transport.observe_stream(ret)
+                record_stream(ret)
                 try:
                     for event in response_events(ret):
+                        record_fragment(event)
                         if isinstance(event, ResponseCompletedEvent):
                             completed_response = event
                         output_item, delta_chunk = self._process_stream_event(
@@ -2366,13 +2388,15 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                     close_responses_stream(ret)
 
                 completed_response = get_completed_response(ret, completed_response)
-                return self._finalize_stream_response(
+                response = self._finalize_stream_response(
                     completed_response,
                     collected_output_items,
                     session,
                     stream=ret,
                     transport=transport,
                 )
+                record_response(response)
+                return response
 
             raise AssertionError(f"Expected ResponsesAPIResponse, got {type(ret)}")
 
@@ -2428,6 +2452,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                     **_caller_kwargs,
                 ),
                 session,
+                call_context,
             )
 
     # =========================================================================
@@ -2488,6 +2513,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         )
 
         @self._make_retry_decorator()
+        @capture_attempt(self.usage_id)
         @self._async_hard_timeout_decorator()
         async def _one_attempt(
             **retry_kwargs: Any,
@@ -2504,10 +2530,13 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             )
             transport = ResponsesTransport(collect_tokens=False)
             ret = await litellm_aresponses(
-                **transport.with_observed_client(litellm_kwargs, use_async=True)
+                **transport.with_observed_client(
+                    record_request(litellm_kwargs, "responses"), use_async=True
+                )
             )
 
             if isinstance(ret, ResponsesAPIResponse):
+                record_response(ret)
                 wire_usage = transport.bind(ret)
                 if user_enable_streaming:
                     logger.warning(
@@ -2539,11 +2568,13 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 collected_output_items: list[object] = []
                 completed_response = get_completed_response(ret)
                 transport.observe_stream(ret)
+                record_stream(ret)
                 if isinstance(ret, AsyncIterable):
                     try:
                         async for event in async_response_events(
                             self._aiter_with_idle_timeout(ret)
                         ):
+                            record_fragment(event)
                             if isinstance(event, ResponseCompletedEvent):
                                 completed_response = event
                             output_item, delta_chunk = self._process_stream_event(
@@ -2566,6 +2597,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                     finally:
                         close_responses_stream(ret)
                     for event in events:
+                        record_fragment(event)
                         if isinstance(event, ResponseCompletedEvent):
                             completed_response = event
                         output_item, delta_chunk = self._process_stream_event(
@@ -2577,13 +2609,15 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                             await _invoke_token_callback(stream_cb, delta_chunk)
 
                 completed_response = get_completed_response(ret, completed_response)
-                return self._finalize_stream_response(
+                response = self._finalize_stream_response(
                     completed_response,
                     collected_output_items,
                     session,
                     stream=ret,
                     transport=transport,
                 )
+                record_response(response)
+                return response
 
             raise AssertionError(f"Expected ResponsesAPIResponse, got {type(ret)}")
 
@@ -2643,6 +2677,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                     **_caller_kwargs,
                 ),
                 session,
+                call_context,
             )
 
     # =========================================================================
@@ -2814,16 +2849,21 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             asynchronous=False,
         ) as guarded:
             ret = litellm_completion(
-                **self._prepare_transport_kwargs(
-                    messages=messages,
-                    enable_streaming=enable_streaming,
-                    **{**kwargs, **guarded},
+                **record_request(
+                    self._prepare_transport_kwargs(
+                        messages=messages,
+                        enable_streaming=enable_streaming,
+                        **{**kwargs, **guarded},
+                    ),
+                    "chat",
                 )
             )
             if enable_streaming and on_token is not None:
+                record_stream(ret)
                 chunks: list[ModelResponseStream] = []
                 stream = cast(Iterable[ModelResponseStream], ret)
                 for chunk in stream:
+                    record_fragment(chunk)
                     on_token(chunk)
                     chunks.append(chunk)
                 ret = self._combine_chat_stream(chunks, messages)
@@ -2831,6 +2871,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             assert isinstance(ret, ModelResponse), (
                 f"Expected ModelResponse, got {type(ret)}"
             )
+            record_response(ret)
             return ret
 
     async def _atransport_call(
@@ -2852,21 +2893,26 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         ) as guarded:
             try:
                 ret = await litellm_acompletion(
-                    **self._prepare_transport_kwargs(
-                        messages=messages,
-                        enable_streaming=enable_streaming,
-                        auth_values=auth_values,
-                        **{**kwargs, **guarded},
+                    **record_request(
+                        self._prepare_transport_kwargs(
+                            messages=messages,
+                            enable_streaming=enable_streaming,
+                            auth_values=auth_values,
+                            **{**kwargs, **guarded},
+                        ),
+                        "chat",
                     )
                 )
 
                 if enable_streaming and on_token is not None:
+                    record_stream(ret)
                     chunks: list[ModelResponseStream] = []
                     # Some litellm wrappers (lmnr 0.7.47's instrumentor) hand
                     # back a plain sync generator from ``litellm_acompletion``
                     if isinstance(ret, AsyncIterable):
                         stream = cast(AsyncIterable[ModelResponseStream], ret)
                         async for chunk in self._aiter_with_idle_timeout(stream):
+                            record_fragment(chunk)
                             await _invoke_token_callback(on_token, chunk)
                             chunks.append(chunk)
                     else:
@@ -2877,6 +2923,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                             None, list, cast(Iterable[ModelResponseStream], ret)
                         )
                         for chunk in synced_chunks:
+                            record_fragment(chunk)
                             await _invoke_token_callback(on_token, chunk)
                             chunks.append(chunk)
                     ret = self._combine_chat_stream(chunks, messages)
@@ -2884,6 +2931,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 assert isinstance(ret, ModelResponse), (
                     f"Expected ModelResponse, got {type(ret)}"
                 )
+                record_response(ret)
                 return ret
 
             finally:
