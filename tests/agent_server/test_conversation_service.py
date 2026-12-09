@@ -440,25 +440,25 @@ register_tool("qa_resume_echo", QaResumeEchoTool)
 """
 
 
-def _unload_resume_tool_module(monkeypatch) -> None:
+def _unload_tool_module(monkeypatch, module: str, tool: str) -> None:
     """Leave the process as a restarted server without the module finds it.
 
     The module goes off ``sys.path`` and out of ``sys.modules``, and its tool
-    is no longer registered.
+    is no longer registered. Each test imports its own module name, so a
+    module is never executed twice in one process (its Action and Observation
+    classes would then be defined twice, which breaks schema generation).
     """
     from openhands.sdk.tool import registry as tool_registry
 
     monkeypatch.undo()
-    # Not monkeypatch.delitem: its teardown would put the module back for
-    # the next test, whose import would then not register the tool.
-    sys.modules.pop("qa_resume_tools", None)
+    monkeypatch.delitem(sys.modules, module, raising=False)
     with tool_registry._LOCK:
         for reg in (
             tool_registry._REG,
             tool_registry._USABILITY_REG,
             tool_registry._TOOL_CLASSES,
         ):
-            reg.pop("qa_resume_echo", None)
+            reg.pop(tool, None)
 
 
 @pytest.mark.asyncio
@@ -493,7 +493,7 @@ async def test_resume_without_tool_module_drops_tool_instead_of_failing(
             )
             assert "qa_resume_echo" in event_service.get_conversation().agent.tools_map
     finally:
-        _unload_resume_tool_module(monkeypatch)
+        _unload_tool_module(monkeypatch, "qa_resume_tools", "qa_resume_echo")
 
     async with ConversationService(conversations_dir=conversations_dir) as restarted:
         app = FastAPI()
@@ -567,7 +567,11 @@ async def test_resume_continues_when_stored_tool_classes_are_gone(
     """
     module_dir = tmp_path / "modules"
     module_dir.mkdir()
-    (module_dir / "qa_resume_tools.py").write_text(_RESUME_TOOL_MODULE)
+    (module_dir / "qa_gone_tools.py").write_text(
+        _RESUME_TOOL_MODULE.replace("qa_resume_echo", "qa_gone_echo").replace(
+            "QaResumeEcho", "QaGoneEcho"
+        )
+    )
     monkeypatch.syspath_prepend(str(module_dir))
     conversations_dir = tmp_path / "conversations"
     workspace_dir = tmp_path / "workspace"
@@ -575,17 +579,17 @@ async def test_resume_continues_when_stored_tool_classes_are_gone(
     request = StartConversationRequest(
         agent=Agent(
             llm=LLM(model="gpt-4o", usage_id="test-llm", api_key=SecretStr("k")),
-            tools=[Tool(name="qa_resume_echo"), Tool(name="terminal")],
+            tools=[Tool(name="qa_gone_echo"), Tool(name="terminal")],
         ),
         workspace=LocalWorkspace(working_dir=str(workspace_dir)),
         confirmation_policy=NeverConfirm(),
-        tool_module_qualnames={"qa_resume_echo": "qa_resume_tools"},
+        tool_module_qualnames={"qa_gone_echo": "qa_gone_tools"},
         autotitle=False,
     )
     replies = [
         _model_reply(
             tool_call=(
-                "qa_resume_echo",
+                "qa_gone_echo",
                 {"text": "QA_BEFORE_RESTART", "security_risk": "LOW"},
             )
         ),
@@ -611,13 +615,13 @@ async def test_resume_continues_when_stored_tool_classes_are_gone(
                 await asyncio.wait_for(event_service._run_task, timeout=30)
                 events = list(event_service.get_conversation().state.events)
                 assert any(
-                    isinstance(e, ObservationEvent) and e.tool_name == "qa_resume_echo"
+                    isinstance(e, ObservationEvent) and e.tool_name == "qa_gone_echo"
                     for e in events
                 )
     finally:
-        _unload_resume_tool_module(monkeypatch)
+        _unload_tool_module(monkeypatch, "qa_gone_tools", "qa_gone_echo")
     assert not replies
-    assert "qa_resume_echo" in offered[0]
+    assert "qa_gone_echo" in offered[0]
 
     # In a new process the module's classes do not exist either. This one
     # still defines them, so rename the stored kinds to ones nothing defines.
@@ -625,8 +629,8 @@ async def test_resume_continues_when_stored_tool_classes_are_gone(
     renamed = 0
     for path in event_files:
         text = path.read_text()
-        if "QaResumeEcho" in text:
-            path.write_text(text.replace("QaResumeEcho", "QaGoneEcho"))
+        if "QaGoneEcho" in text:
+            path.write_text(text.replace("QaGoneEcho", "QaMissingEcho"))
             renamed += 1
     assert renamed >= 3  # the system prompt, the action, the observation
 
@@ -667,7 +671,7 @@ async def test_resume_continues_when_stored_tool_classes_are_gone(
 
     assert not replies
     assert len(offered) == 1
-    assert "qa_resume_echo" not in offered[0]
+    assert "qa_gone_echo" not in offered[0]
     assert "terminal" in offered[0]
 
 
