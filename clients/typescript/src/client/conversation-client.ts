@@ -546,6 +546,16 @@ export class ConversationClient {
   }
 
   /**
+   * Switch reasoning effort for a native OpenHands conversation. Pass null to
+   * clear the conversation-scoped effort.
+   */
+  async switchReasoningEffort(conversationId: string, effort: string | null): Promise<void> {
+    await this.client.post<Success>(`/api/conversations/${conversationId}/switch_reasoning_effort`, {
+      effort,
+    });
+  }
+
+  /**
    * Switch the model of an ACP conversation (the ACP analog of
    * {@link switchLLM}). On a live session the server calls the wrapper's
    * `session/set_model` in place; context is preserved. Before the first run

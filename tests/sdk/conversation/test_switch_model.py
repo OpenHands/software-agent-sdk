@@ -492,6 +492,43 @@ def test_switch_llm_swaps_when_store_empty(empty_profile_store):
     assert conv.get_llm_call_context().prompt_cache_key == str(conv.id)
 
 
+def test_switch_reasoning_effort_updates_conversation_llm(empty_profile_store):
+    conv = _make_conversation()
+    llm = _make_llm("reasoning-model", "reasoning").model_copy(
+        update={
+            "capability_overrides": {"supports_reasoning_effort": True},
+            "reasoning_effort": "high",
+        }
+    )
+    conv.switch_llm(llm)
+
+    conv.switch_reasoning_effort("low")
+
+    assert conv.agent.llm.reasoning_effort == "low"
+    assert conv.state.agent.llm.reasoning_effort == "low"
+    assert conv.llm_registry.get("reasoning").reasoning_effort == "low"
+
+
+def test_switch_reasoning_effort_rejects_unsupported_level(empty_profile_store):
+    conv = _make_conversation()
+    llm = _make_llm("reasoning-model", "reasoning").model_copy(
+        update={"capability_overrides": {"supports_reasoning_effort": True}}
+    )
+    conv.switch_llm(llm)
+
+    with pytest.raises(ValueError, match="not supported"):
+        conv.switch_reasoning_effort("ultra")
+
+    assert conv.agent.llm.reasoning_effort == "high"
+
+
+def test_switch_reasoning_effort_rejects_models_without_effort(empty_profile_store):
+    conv = _make_conversation()
+
+    with pytest.raises(ValueError, match="does not support"):
+        conv.switch_reasoning_effort("low")
+
+
 def test_switch_llm_refreshes_llm_condenser_credentials(
     empty_profile_store, tmp_path, monkeypatch
 ):

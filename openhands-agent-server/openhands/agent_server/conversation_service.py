@@ -90,6 +90,7 @@ from openhands.agent_server.utils import safe_rmtree, utc_now
 from openhands.sdk import LLM, Event, Message, TextContent
 from openhands.sdk.agent import ACPAgent
 from openhands.sdk.agent.acp_file_credentials import CODEX_AUTH_SECRET_NAME
+from openhands.sdk.agent.acp_models import ACPEffortOption
 from openhands.sdk.agent.base import (
     AgentBase,
 )
@@ -415,19 +416,25 @@ def _compose_conversation_info(
         or agent_state.get("acp_available_models")
         or []
     )
-    # Effort: live → persisted hint → the configured ``acp_effort`` before any
-    # session wrote a hint. A stored ``None`` hint means the model offers none.
-    current_effort = getattr(agent, "current_effort", None)
-    if current_effort is None:
-        if "acp_current_effort" in agent_state:
-            current_effort = agent_state["acp_current_effort"]
-        elif not agent_initialized:
-            current_effort = getattr(agent, "acp_effort", None)
-    available_efforts = (
-        getattr(agent, "available_efforts", None)
-        or agent_state.get("acp_available_efforts")
-        or []
-    )
+    # Effort: ACP live → persisted hint → the configured ``acp_effort`` before
+    # any session wrote a hint. A stored ``None`` hint means the model offers
+    # none. Native agents derive this from the active LLM's SDK capabilities.
+    if isinstance(agent, ACPAgent):
+        current_effort = getattr(agent, "current_effort", None)
+        if current_effort is None:
+            if "acp_current_effort" in agent_state:
+                current_effort = agent_state["acp_current_effort"]
+            elif not agent_initialized:
+                current_effort = getattr(agent, "acp_effort", None)
+        available_efforts = (
+            getattr(agent, "available_efforts", None)
+            or agent_state.get("acp_available_efforts")
+            or []
+        )
+    else:
+        available_values = agent.llm.available_reasoning_efforts()
+        current_effort = agent.llm.reasoning_effort if available_values else None
+        available_efforts = [ACPEffortOption(value=value) for value in available_values]
     # Static provider capability. Unlike the fields above it has no
     # meaningful live-vs-persisted distinction — it's derived from the stable
     # provider identity and written once at session init — so we read the

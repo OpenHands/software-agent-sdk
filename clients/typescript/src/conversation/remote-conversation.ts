@@ -391,6 +391,11 @@ export class RemoteConversation implements IConversation {
     return this.updateModelRouter({ mode: 'auto' });
   }
 
+  /** Switch this native OpenHands conversation's reasoning effort. */
+  async switchReasoningEffort(effort: string | null): Promise<void> {
+    await this.client.post(`/api/conversations/${this.id}/switch_reasoning_effort`, { effort });
+  }
+
   /**
    * Switch the model of an ACP conversation (the ACP analog of
    * {@link switchLlm}). On a live session the server calls the wrapper's

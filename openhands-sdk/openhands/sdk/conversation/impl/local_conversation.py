@@ -2371,6 +2371,38 @@ class LocalConversation(BaseConversation):
             self.llm_registry.add(new_llm)
         self._replace_agent_llm(new_llm)
 
+    def switch_reasoning_effort(self, effort: str | None) -> None:
+        """Switch a native OpenHands conversation's reasoning effort.
+
+        The value is stored on the conversation's active LLM, so subsequent
+        requests in this conversation use it without changing the saved LLM
+        profile or other conversations. ``None`` clears the per-conversation
+        value and lets the provider/default request shape omit the parameter.
+
+        Raises:
+            ValueError: If the conversation's agent is an :class:`ACPAgent`, the
+                active model does not support reasoning effort, or the requested
+                effort is not one of the SDK-reported native levels.
+        """
+        self._reject_llm_switch_on_acp()
+        if isinstance(self.agent.llm, RouterLLM):
+            raise ValueError(
+                "switch_reasoning_effort is not supported for RouterLLM "
+                "conversations; switch the active route instead."
+            )
+        available = self.agent.llm.available_reasoning_efforts()
+        if not available:
+            raise ValueError(
+                "The current model does not support configurable reasoning effort."
+            )
+        if effort is not None and effort not in available:
+            levels = ", ".join(available)
+            raise ValueError(
+                f"Reasoning effort {effort!r} is not supported for the current "
+                f"model. Available efforts: {levels}"
+            )
+        self.switch_llm(self.agent.llm.model_copy(update={"reasoning_effort": effort}))
+
     def switch_profile(self, profile_name: str) -> None:
         """Switch the agent's LLM to a profile loaded from disk.
 

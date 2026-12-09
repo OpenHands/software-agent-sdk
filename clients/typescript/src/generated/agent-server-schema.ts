@@ -3143,6 +3143,17 @@ export type BodySwitchConversationProfileApiConversationsConversationIdSwitchPro
 };
 
 /**
+ * Body_switch_conversation_reasoning_effort_api_conversations__conversation_id__switch_reasoning_effort_post
+ */
+export type BodySwitchConversationReasoningEffortApiConversationsConversationIdSwitchReasoningEffortPost =
+  {
+    /**
+     * Effort
+     */
+    effort?: string | null;
+  };
+
+/**
  * Body_upload_file_query_api_conversations__runtime_conversation_id__file_upload_post
  */
 export type BodyUploadFileQueryApiConversationsRuntimeConversationIdFileUploadPost = {
@@ -4934,7 +4945,7 @@ export type ConversationInfo = {
   /**
    * Available Efforts
    *
-   * Reasoning-effort levels the ACP session offers for its current model, verbatim from the server. Pass a ``value`` to ``switch_acp_effort``. Empty when the model offers none.
+   * Reasoning-effort levels the current conversation model offers. For ACP agents these are verbatim from the ACP server; pass a ``value`` to ``switch_acp_effort``. For native OpenHands agents these are the SDK-reported levels accepted by ``switch_reasoning_effort``. Empty when the model offers none.
    */
   available_efforts?: Array<AcpEffortOption>;
   /**
@@ -4973,7 +4984,7 @@ export type ConversationInfo = {
   /**
    * Current Effort
    *
-   * Reasoning effort the ACP session reports for its current model (the server's own default when none was requested). ``None`` when the model offers no effort setting, the server doesn't report one, or the agent is not ACP.
+   * Reasoning effort currently applied to the conversation. For ACP agents this is reported by the ACP session. For native OpenHands agents this is the conversation LLM's ``reasoning_effort`` when the SDK reports that the active model supports configurable effort. ``None`` when the current model offers no effort setting or the server does not report one.
    */
   current_effort?: string | null;
   /**
@@ -6970,7 +6981,7 @@ export type GrepAction = {
   /**
    * Path
    *
-   * The directory (absolute path) to search in. Defaults to the current working directory.
+   * Absolute path to a file or directory to search. A file path limits the search to that file. Defaults to the current working directory.
    */
   path?: string | null;
   /**
@@ -7024,7 +7035,7 @@ export type GrepObservation = {
   /**
    * Search Path
    *
-   * The directory that was searched
+   * The file or directory that was searched
    */
   search_path: string;
   /**
@@ -20260,7 +20271,7 @@ export type ConversationInfoWritable = {
   /**
    * Available Efforts
    *
-   * Reasoning-effort levels the ACP session offers for its current model, verbatim from the server. Pass a ``value`` to ``switch_acp_effort``. Empty when the model offers none.
+   * Reasoning-effort levels the current conversation model offers. For ACP agents these are verbatim from the ACP server; pass a ``value`` to ``switch_acp_effort``. For native OpenHands agents these are the SDK-reported levels accepted by ``switch_reasoning_effort``. Empty when the model offers none.
    */
   available_efforts?: Array<AcpEffortOption>;
   /**
@@ -20299,7 +20310,7 @@ export type ConversationInfoWritable = {
   /**
    * Current Effort
    *
-   * Reasoning effort the ACP session reports for its current model (the server's own default when none was requested). ``None`` when the model offers no effort setting, the server doesn't report one, or the agent is not ACP.
+   * Reasoning effort currently applied to the conversation. For ACP agents this is reported by the ACP session. For native OpenHands agents this is the conversation LLM's ``reasoning_effort`` when the SDK reports that the active model supports configurable effort. ``None`` when the current model offers no effort setting or the server does not report one.
    */
   current_effort?: string | null;
   /**
@@ -27647,6 +27658,49 @@ export type SwitchConversationProfileApiConversationsConversationIdSwitchProfile
 
 export type SwitchConversationProfileApiConversationsConversationIdSwitchProfilePostResponse =
   SwitchConversationProfileApiConversationsConversationIdSwitchProfilePostResponses[keyof SwitchConversationProfileApiConversationsConversationIdSwitchProfilePostResponses];
+
+export type SwitchConversationReasoningEffortApiConversationsConversationIdSwitchReasoningEffortPostData =
+  {
+    body?: BodySwitchConversationReasoningEffortApiConversationsConversationIdSwitchReasoningEffortPost;
+    path: {
+      /**
+       * Conversation Id
+       */
+      conversation_id: string;
+    };
+    query?: never;
+    url: '/api/conversations/{conversation_id}/switch_reasoning_effort';
+  };
+
+export type SwitchConversationReasoningEffortApiConversationsConversationIdSwitchReasoningEffortPostErrors =
+  {
+    /**
+     * Agent is ACP, model does not support effort, or invalid effort
+     */
+    400: unknown;
+    /**
+     * Conversation not found
+     */
+    404: unknown;
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+  };
+
+export type SwitchConversationReasoningEffortApiConversationsConversationIdSwitchReasoningEffortPostError =
+  SwitchConversationReasoningEffortApiConversationsConversationIdSwitchReasoningEffortPostErrors[keyof SwitchConversationReasoningEffortApiConversationsConversationIdSwitchReasoningEffortPostErrors];
+
+export type SwitchConversationReasoningEffortApiConversationsConversationIdSwitchReasoningEffortPostResponses =
+  {
+    /**
+     * Successful Response
+     */
+    200: Success;
+  };
+
+export type SwitchConversationReasoningEffortApiConversationsConversationIdSwitchReasoningEffortPostResponse =
+  SwitchConversationReasoningEffortApiConversationsConversationIdSwitchReasoningEffortPostResponses[keyof SwitchConversationReasoningEffortApiConversationsConversationIdSwitchReasoningEffortPostResponses];
 
 export type ServeWorkspaceRootApiConversationsConversationIdWorkspaceGetData = {
   body?: never;

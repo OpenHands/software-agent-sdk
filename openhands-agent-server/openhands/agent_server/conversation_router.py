@@ -822,6 +822,37 @@ async def load_conversation_plugin(
 
 
 @conversation_router.post(
+    "/{conversation_id}/switch_reasoning_effort",
+    responses=error_responses(
+        {
+            Invalid: "Agent is ACP, model does not support effort, or invalid effort",
+            NotFound: "Conversation not found",
+        }
+    ),
+)
+async def switch_conversation_reasoning_effort(
+    conversation_id: UUID,
+    effort: str | None = Body(default=None, embed=True),
+    conversation_service: ConversationService = Depends(get_conversation_service),
+) -> Success:
+    """Switch reasoning effort for a native OpenHands conversation.
+
+    The selection is conversation-scoped: it updates the active LLM stored in
+    this conversation's state and does not mutate the saved LLM profile or other
+    conversations using that profile. ``None`` clears the configured effort.
+    ACP conversations should use ``switch_acp_effort`` instead.
+    """
+    event_service = await conversation_service.get_event_service(conversation_id)
+    if event_service is None:
+        raise NotFound()
+    try:
+        await event_service.switch_reasoning_effort(effort)
+    except ValueError as e:
+        raise Invalid(str(e))
+    return Success()
+
+
+@conversation_router.post(
     "/{conversation_id}/switch_acp_model",
     responses=error_responses(
         {

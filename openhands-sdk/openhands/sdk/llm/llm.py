@@ -180,6 +180,14 @@ from openhands.sdk.logger import ENV_LOG_DIR, get_logger
 
 logger = get_logger(__name__)
 
+REASONING_EFFORT_LEVELS: tuple[str, ...] = (
+    "none",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+)
+
 litellm.modify_params = True
 
 _serialized_is_subscription = ContextVar(
@@ -2975,6 +2983,17 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             model_info=self._model_info,
             overrides=self.capability_overrides,
         )
+
+    def supports_reasoning_effort(self) -> bool:
+        return self._model_features().supports_reasoning_effort
+
+    def available_reasoning_efforts(self) -> tuple[str, ...]:
+        if not self.supports_reasoning_effort():
+            return ()
+        current = self.reasoning_effort
+        if current and current not in REASONING_EFFORT_LEVELS:
+            return (*REASONING_EFFORT_LEVELS, current)
+        return REASONING_EFFORT_LEVELS
 
     def _provider_has_joint_token_budget(self) -> bool:
         """Whether the provider enforces input + max_tokens <= context_window.
