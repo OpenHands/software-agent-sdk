@@ -161,6 +161,7 @@ ACP_LAST_PROMPT_USER_MESSAGE_ID = "acp_last_prompt_user_message_id"
 ACP_INFLIGHT_PROMPT_USER_MESSAGE_ID = "acp_inflight_prompt_user_message_id"
 ACP_SUPERSEDE_INFLIGHT_PROMPT = "acp_supersede_inflight_prompt"
 _RUNTIME_MCP_TIMEOUT_SECS = 30
+_INBOX_POLL_SECS = 0.05
 
 ACP_STOP_HOOK_FEEDBACK_PREFIX = "[Stop hook feedback]"
 
@@ -412,6 +413,9 @@ class LocalConversation(BaseConversation):
         # when called (see _start_running).
         self._pause_requests = 0
         self._step_holds_state_lock = False
+        # Messages sent while a step holds the state lock, saved when it ends.
+        self._inbox: list[tuple[Message, str | None]] = []
+        self._inbox_lock = threading.Lock()
 
         # Store plugin specs for lazy loading (no IO in constructor)
         # Plugins will be loaded on first run() or send_message() call
@@ -2506,6 +2510,9 @@ class LocalConversation(BaseConversation):
     def send_message(self, message: str | Message, sender: str | None = None) -> None:
         """Send a message to the agent.
 
+        Returns without waiting for a running step. A message sent while a
+        step holds the state lock is saved when that step ends.
+
         Args:
             message: Either a string (which will be converted to a user message)
                     or a Message object
@@ -2527,6 +2534,41 @@ class LocalConversation(BaseConversation):
         assert message.role == "user", (
             "Only user messages are allowed to be sent to the agent."
         )
+        if self._park_or_lock_state(message, sender):
+            return
+        try:
+            if not self._step_holds_state_lock:
+                self._drain_inbox()
+            self._append_user_message(message, sender)
+        finally:
+            self._state.release()
+
+    def _park_or_lock_state(self, message: Message, sender: str | None) -> bool:
+        """Take the state lock, or queue the message if a step holds it.
+
+        Returns True when the message was queued; otherwise the caller holds
+        the lock and must release it.
+        """
+        if self._state.owned():
+            return not self._state.acquire()
+        while True:
+            with self._inbox_lock:
+                if self._step_holds_state_lock:
+                    self._inbox.append((message, sender))
+                    return True
+            if self._state.acquire(timeout=_INBOX_POLL_SECS):
+                return False
+
+    def _drain_inbox(self) -> None:
+        """Save the queued messages in arrival order."""
+        while True:
+            with self._inbox_lock:
+                if not self._inbox:
+                    return
+                message, sender = self._inbox.pop(0)
+            self._append_user_message(message, sender)
+
+    def _append_user_message(self, message: Message, sender: str | None) -> None:
         with self._state:
             if self._state.execution_status in (
                 ConversationExecutionStatus.FINISHED,
@@ -2819,6 +2861,7 @@ class LocalConversation(BaseConversation):
                         )
                     finally:
                         self._step_holds_state_lock = False
+                    self._drain_inbox()
                     iteration += 1
 
                     # A step that ends in ERROR without raising (an ACP prompt
@@ -2928,6 +2971,7 @@ class LocalConversation(BaseConversation):
             ) from e
         finally:
             self._cancel_token = None
+            self._drain_inbox()
 
     @observe(name="conversation.arun")
     async def arun(self) -> None:
@@ -3128,6 +3172,7 @@ class LocalConversation(BaseConversation):
                             )
                         finally:
                             self._step_holds_state_lock = False
+                        self._drain_inbox()
                         iteration += 1
 
                         # astep releases the state lock for the LLM call, so a
@@ -3478,6 +3523,7 @@ class LocalConversation(BaseConversation):
                 ),
             ) from e
         finally:
+            self._drain_inbox()
             # A cancelled token must stay observable: interrupted tool calls run
             # in worker threads that can outlive arun() and still poll it. A
             # fresh token is created on the next run().
