@@ -43,6 +43,7 @@ from openhands.sdk.llm.decision import (
 )
 from openhands.sdk.llm.llm import LLM
 from openhands.sdk.llm.llm_profile_store import LLMProfileStore
+from openhands.sdk.llm.llm_response import LLMResponse
 from openhands.sdk.llm.message import Message, TextContent
 from openhands.sdk.logger import get_logger
 
@@ -312,15 +313,18 @@ class LLMDecisionModel(DecisionModel):
     model: str = Field(default="llm", description="Name used for metrics and spans.")
 
     def send(self, state: Any, questions: Mapping[str, Question]) -> DecisionReply:
-        response = self.llm.completion(
-            messages=[
-                Message(role="system", content=[TextContent(text=_LLM_SYSTEM)]),
-                Message(
-                    role="user",
-                    content=[TextContent(text=_llm_prompt(state, questions))],
-                ),
-            ],
-        )
+        response = self.llm.completion(messages=_llm_messages(state, questions))
+        return self._reply(response, questions)
+
+    async def asend(
+        self, state: Any, questions: Mapping[str, Question]
+    ) -> DecisionReply:
+        response = await self.llm.acompletion(messages=_llm_messages(state, questions))
+        return self._reply(response, questions)
+
+    def _reply(
+        self, response: LLMResponse, questions: Mapping[str, Question]
+    ) -> DecisionReply:
         text = "".join(
             c.text for c in response.message.content if isinstance(c, TextContent)
         )
@@ -328,12 +332,12 @@ class LLMDecisionModel(DecisionModel):
             answers=_parse_llm_answers(text, questions), model=self.llm.model
         )
 
-    async def asend(
-        self, state: Any, questions: Mapping[str, Question]
-    ) -> DecisionReply:
-        import asyncio
 
-        return await asyncio.to_thread(self.send, state, questions)
+def _llm_messages(state: Any, questions: Mapping[str, Question]) -> list[Message]:
+    return [
+        Message(role="system", content=[TextContent(text=_LLM_SYSTEM)]),
+        Message(role="user", content=[TextContent(text=_llm_prompt(state, questions))]),
+    ]
 
 
 RESOLUTION_JUDGE_PROFILE_NAME: Final[str] = "resolution_judge"
