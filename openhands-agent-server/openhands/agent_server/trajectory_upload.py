@@ -111,6 +111,38 @@ class TrajectoryUploader:
                 step.cancel()
             await self._client.aclose()
 
+    async def flush(self, seconds: float, conversation: str | None = None) -> int:
+        """Send what is pending now; return how many journals still have rows."""
+        found = await asyncio.to_thread(_journals, self._spool)
+        rejected_until = time.monotonic() + _MAX_BACKOFF_SECONDS
+        captures = []
+        for path, stamp in found.items():
+            if conversation is not None and path.parent.name != conversation:
+                continue
+            capture = self._captures.setdefault(path, _Capture(path))
+            capture.stamp = stamp
+            if capture.retry_at <= rejected_until:
+                captures.append(capture)
+        if captures:
+            flushes = [asyncio.create_task(self._flush(c)) for c in captures]
+            _, late = await asyncio.wait(flushes, timeout=seconds)
+            for flush in late:
+                flush.cancel()
+        return sum(
+            capture.pending
+            for capture in captures
+            if self._captures.get(capture.path) is capture
+        )
+
+    async def _flush(self, capture: _Capture) -> None:
+        if (step := self._steps.get(capture.path)) is not None:
+            await asyncio.wait([step])
+            if self._captures.get(capture.path) is not capture:
+                return
+        step = asyncio.create_task(self._step(capture, final=True))
+        self._steps[capture.path] = step
+        await step
+
     async def _run(self) -> None:
         while True:
             try:

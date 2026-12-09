@@ -4,9 +4,11 @@ import json
 from pathlib import Path
 from uuid import UUID
 
+import httpx
 import pytest
 from pydantic import SecretStr
 
+from openhands.agent_server import trajectory_upload
 from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.trajectory_upload import (
     CLOUD_URL_ENV,
@@ -166,3 +168,59 @@ async def test_deleting_a_broken_conversation_deletes_its_journals(
         assert await svc.delete_conversation(conversation_id)
 
     assert not (spool / conversation_id.hex).exists()
+
+
+@pytest.fixture
+def cloud(spool, monkeypatch) -> Receiver:
+    receiver = Receiver()
+    monkeypatch.setenv(CLOUD_URL_ENV, "http://cloud.test/api/v1/webhooks")
+    monkeypatch.setattr(trajectory_upload, "_SCAN_SECONDS", 3600)
+    start_uploader = TrajectoryUploader.start
+    monkeypatch.setattr(
+        TrajectoryUploader,
+        "start",
+        staticmethod(lambda key: start_uploader(key, transport=receiver.transport)),
+    )
+    return receiver
+
+
+def delivered(cloud: Receiver, conversation_id: UUID, journal: Path) -> list[dict]:
+    stored = cloud.captures[f"{conversation_id.hex}/{journal.stem}"]
+    return [json.loads(row) for row in stored.rows()]
+
+
+async def test_unload_closes_and_delivers_before_the_key_is_revoked(
+    tmp_path, spool, workspace, cloud
+):
+    async with service(tmp_path) as svc:
+        conversation_id = await start(svc, workspace, "hello")
+        journal = started_journal(spool, conversation_id)
+
+        assert await svc.unload_conversations(5) == (1, 0)
+
+        rows_sent = delivered(cloud, conversation_id, journal)
+        assert rows_sent[-1]["kind"] == "capture_end"
+        assert [row["seq"] for row in rows_sent] == list(range(1, len(rows_sent) + 1))
+        assert not journal.exists()
+        cloud.faults.extend([httpx.Response(401)] * 50)
+
+        reloaded = await svc.get_event_service(conversation_id)
+        assert reloaded is not None and reloaded.is_open()
+
+
+async def test_unload_with_nothing_loaded(tmp_path, spool, cloud):
+    async with service(tmp_path) as svc:
+        assert await svc.unload_conversations(1) == (0, 0)
+
+
+async def test_delete_uploads_the_journal_before_deleting_it(
+    tmp_path, spool, workspace, cloud
+):
+    async with service(tmp_path) as svc:
+        conversation_id = await start(svc, workspace, "hello")
+        journal = started_journal(spool, conversation_id)
+
+        assert await svc.delete_conversation(conversation_id)
+
+    assert delivered(cloud, conversation_id, journal)[-1]["kind"] == "capture_end"
+    assert not journals(spool, conversation_id)

@@ -4,6 +4,7 @@ import importlib
 import json
 import logging
 import os
+import time
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
@@ -2063,7 +2064,7 @@ class ConversationService:
                         self._delete_broken_conversation_dir, conversation_id
                     ):
                         return False
-                    await _delete_journals(conversation_id)
+                    await self._upload_then_delete_journals(conversation_id)
                     event_services.pop(conversation_id, None)
                     self._broken_metadata.pop(conversation_id, None)
                     self._conversation_records.pop(conversation_id, None)
@@ -2123,7 +2124,7 @@ class ConversationService:
                 event_service.conversation_dir,
                 f"conversation directory for {conversation_id}",
             )
-            await _delete_journals(conversation_id)
+            await self._upload_then_delete_journals(conversation_id)
             worktree_dir = self._worktree_dir(event_service.stored)
             # Forks share their source's worktree; the last one deleted removes it.
             if worktree_dir is not None and not any(
@@ -2592,6 +2593,13 @@ class ConversationService:
         except asyncio.CancelledError:
             raise
 
+    async def _upload_then_delete_journals(self, conversation_id: UUID) -> None:
+        if self._trajectory_uploader is not None:
+            await self._trajectory_uploader.flush(
+                _DELETE_UPLOAD_SECONDS, conversation_id.hex
+            )
+        await _delete_journals(conversation_id)
+
     async def _evict_idle_conversations_loop(self) -> None:
         """Periodically evict conversations idle beyond the TTL."""
         ttl = self.conversation_idle_ttl_seconds
@@ -2627,36 +2635,74 @@ class ConversationService:
                 and event_service.is_idle_evictable()
             ]
             for conversation_id in to_evict:
-                event_service = event_services.pop(conversation_id, None)
-                if event_service is None:
-                    continue
-                # Preserve runtime-only state so rehydration is faithful:
-                # sync the catalog to the current stored (switch_acp_model /
-                # secret updates replace it) and hand back credential bindings
-                # (close() clears them).
-                record = self._conversation_records.get(conversation_id)
-                if record is not None:
-                    record.stored = event_service.stored
-                    record.cached_info = None
-                bindings = dict(event_service.credential_bindings)
-                try:
-                    await event_service.__aexit__(None, None, None)
-                except Exception:
-                    logger.warning(
-                        "Failed to evict idle conversation %s",
-                        conversation_id,
-                        exc_info=True,
-                    )
-                else:
+                if await self._unload_locked(conversation_id):
                     logger.info(
                         "Evicted idle conversation %s (idle >= %.0fs)",
                         conversation_id,
                         ttl_seconds,
                     )
-                if bindings:
-                    pending = self._credential_bindings.setdefault(conversation_id, {})
-                    for secret_name, binding in bindings.items():
-                        pending.setdefault(secret_name, binding)
+
+    async def _unload_locked(self, conversation_id: UUID) -> bool:
+        """Close a loaded conversation, keeping its record so it re-hydrates."""
+        event_services = self._event_services
+        if event_services is None:
+            return False
+        event_service = event_services.pop(conversation_id, None)
+        if event_service is None:
+            return False
+        # Preserve runtime-only state so rehydration is faithful:
+        # sync the catalog to the current stored (switch_acp_model /
+        # secret updates replace it) and hand back credential bindings
+        # (close() clears them).
+        record = self._conversation_records.get(conversation_id)
+        if record is not None:
+            record.stored = event_service.stored
+            record.cached_info = None
+        bindings = dict(event_service.credential_bindings)
+        try:
+            await event_service.__aexit__(None, None, None)
+        except Exception:
+            logger.warning(
+                "Failed to unload conversation %s", conversation_id, exc_info=True
+            )
+            closed = False
+        else:
+            closed = True
+        if bindings:
+            pending = self._credential_bindings.setdefault(conversation_id, {})
+            for secret_name, binding in bindings.items():
+                pending.setdefault(secret_name, binding)
+        return closed
+
+    async def unload_conversations(self, seconds: float) -> tuple[int, int]:
+        """Close every loaded conversation, then upload its trajectory journals.
+
+        Returns how many conversations closed and how many journals still hold
+        rows Cloud has not acknowledged. Conversations re-hydrate on access.
+        """
+        deadline = time.monotonic() + seconds
+        async with self._exclusive_lifecycle():
+            event_services = self._event_services
+            if event_services is None:
+                raise ServiceInactive()
+            loaded = [
+                conversation_id
+                for conversation_id, event_service in event_services.items()
+                if event_service.is_open()
+            ]
+            closes = [
+                asyncio.create_task(self._unload_locked(conversation_id))
+                for conversation_id in loaded
+            ]
+            unloaded = 0
+            if closes:
+                done, _ = await asyncio.wait(closes, timeout=seconds)
+                unloaded = sum(1 for close in done if close.result())
+        pending = 0
+        if self._trajectory_uploader is not None:
+            remaining = max(0.0, deadline - time.monotonic())
+            pending = await self._trajectory_uploader.flush(remaining)
+        return unloaded, pending
 
     async def __aexit__(self, exc_type, exc_value, traceback):
         await self.projects.close()
@@ -2989,6 +3035,9 @@ class _EventSubscriber(Subscriber):
             return
         self.service.stored.updated_at = utc_now()
         update_last_execution_time()
+
+
+_DELETE_UPLOAD_SECONDS = 5.0
 
 
 async def _delete_journals(conversation_id: UUID) -> None:

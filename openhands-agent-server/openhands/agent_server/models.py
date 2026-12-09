@@ -697,6 +697,28 @@ class NavigateConversationRequest(BaseModel):
     )
 
 
+class UnloadConversationsRequest(BaseModel):
+    """Payload to unload every loaded conversation before the server stops."""
+
+    timeout_seconds: float = Field(
+        default=10.0,
+        gt=0,
+        le=60,
+        description="How long to wait for conversations to close and their "
+        "trajectory journals to upload.",
+    )
+
+
+class UnloadConversationsResponse(BaseModel):
+    """What an unload closed and what it could not deliver in time."""
+
+    unloaded: int = Field(description="Conversations that were closed")
+    trajectories_pending: int = Field(
+        description="Trajectory journals that still hold rows Cloud has not "
+        "acknowledged"
+    )
+
+
 class AskAgentRequest(BaseModel):
     """Payload to ask the agent a simple question."""
 
