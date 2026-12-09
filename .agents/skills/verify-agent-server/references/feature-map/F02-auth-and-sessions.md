@@ -8,8 +8,9 @@ WebSockets authenticate with a first frame `{"type": "auth",
 but still work). Several keys can be valid at once, so keys can be rotated
 without downtime, and a server with no keys is open. Browsers cannot attach a
 header to `<iframe src>` or `<img src>`, so `POST /api/auth/workspace-session`
-exchanges the header for an HttpOnly cookie that only the workspace file
-routes honor, and `DELETE` clears it. CORS decides which browser origins may
+exchanges the header (or an `api`-scope bearer JWT) for an HttpOnly cookie
+holding a random session token (no expiry for a session key, the JWT's expiry for a JWT), which only the workspace file routes
+honor, and `DELETE` clears it. CORS decides which browser origins may
 call the API with credentials.
 
 Source: `openhands-agent-server/openhands/agent_server/auth_router.py`, `openhands-agent-server/openhands/agent_server/dependencies.py`, `openhands-agent-server/openhands/agent_server/middleware.py`, `openhands-agent-server/openhands/agent_server/sockets.py`, `openhands-agent-server/openhands/agent_server/config.py`, `openhands-agent-server/openhands/agent_server/env_parser.py`, `openhands-agent-server/openhands/agent_server/__main__.py`, `openhands-sdk/openhands/sdk/utils/command.py`
@@ -23,11 +24,11 @@ Routes: `POST /api/auth/workspace-session`, `DELETE /api/auth/workspace-session`
 - `F02.ws-first-frame`: a first frame `{"type": "auth", "session_api_key": K}` authenticates `/sockets/events/{id}`, `/sockets/session/{id}` and `/sockets/bash-events`.
 - `F02.ws-first-frame-reject`: a wrong key, a wrong `type`, a missing key or a non-object first frame closes the socket with 4001 `Authentication failed`, before the conversation is looked up.
 - `F02.ws-auth-timeout`: a socket that sends no first frame is closed with 4001 after about 10 seconds.
-- `F02.ws-legacy-key`: the deprecated `session_api_key` query parameter and `X-Session-API-Key` header still open a socket, and a redundant auth frame sent after them is ignored.
+- `F02.ws-legacy-key`: the deprecated `session_api_key` query parameter and `X-Session-API-Key` header still open a socket, and a redundant auth frame (session key or `token`) sent after them is ignored.
 - `F02.ws-legacy-reject`: a wrong legacy key rejects the handshake itself (HTTP 403, no close frame), even when a correct first frame would follow.
 - `F02.workspace-session-mint`: `POST /api/auth/workspace-session` answers 204 with an HttpOnly `oh_workspace_session_key` cookie on `Path=/api/conversations`, `SameSite=none; Secure; Partitioned` on a loopback host, and 401 with no cookie without a valid header (the cookie itself cannot mint another).
 - `F02.workspace-session-plain-http`: over plain HTTP to a non-loopback host (no `X-Forwarded-Proto: https`) the workspace cookie is minted `SameSite=lax` without `Secure` or `Partitioned`, so browsers store it; the same host over HTTPS gets `SameSite=none; Secure; Partitioned`.
-- `F02.workspace-cookie-access`: the minted cookie alone (a cookie jar, no header) loads workspace files, also after a restart; a bogus cookie or no credential gets 401.
+- `F02.workspace-cookie-access`: the minted cookie alone (a cookie jar, no header) loads workspace files until the server restarts, after which it is 401 until a new one is minted; a bogus cookie or no credential gets 401. A cookie holding the session key itself (as older servers minted it) also still loads them.
 - `F02.workspace-session-delete`: `DELETE /api/auth/workspace-session` answers 204 with a `Max-Age=0` cookie on the same path, which drops the cookie from the jar so workspace files are 401 again; 401 without a header.
 - `F02.multiple-keys`: every configured key (`OH_SESSION_API_KEYS_0`, `_1`, ...) authenticates HTTP and WebSocket clients; an unlisted key does not.
 - `F02.rotate-key`: after a restart with a rotated key, the old key gets 401 on HTTP and 4001 on WebSockets and its workspace cookie stops working, while the new key works and conversations persist.
@@ -249,8 +250,8 @@ Preconditions:
   first frame runs (were the legacy key ignored, that frame would be read as
   a failed auth frame and closed with 4001). The redundant auth frame is
   skipped (its key is never checked) and the command still runs. The server
-  logs `session_api_key passed via query param or header is deprecated`
-  (wrapped over several log lines). A socket that merely stays open for a
+  logs `Credentials passed on the WebSocket upgrade request (query param or
+  headers) are deprecated` (wrapped over several log lines). A socket that merely stays open for a
   few seconds proves nothing: an unauthenticated one waits up to 10 seconds
   for its auth frame.
 - **Wrong legacy key fails the handshake (`F02.ws-legacy-reject`).** A wrong
@@ -279,26 +280,33 @@ Preconditions:
   unset KEY
   control-agent-server api POST /api/auth/workspace-session --json '{"ignored": true}' --expect 204
   ```
-  The cookie value is the session key itself (the CLI prints it redacted);
-  the 401 responses set no cookie. The route sits in the header-only group,
+  The cookie value is a random session token, not the session key (the CLI
+  prints it redacted); the 401 responses set no cookie. The route sits in the header-only group,
   so a cross-site request that carries only the cookie cannot mint or renew
   it.
 - **The cookie alone opens workspace files (`F02.workspace-cookie-access`).**
-  The browser flow: mint into the jar, then load the file with no header,
-  also after a restart.
+  The browser flow: mint into the jar, then load the file with no header.
+  A restart drops the in-memory sessions, so the old cookie is 401 until the
+  client mints again.
   ```sh
   control-agent-server exec --save F02.workspace-cookie-access/mint -- bash "$F02/jar.sh" POST /api/auth/workspace-session key 204 'has:set-cookie: oh_workspace_session_key='
   grep -q oh_workspace_session_key "$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f02-cookies.txt"
   control-agent-server exec --save F02.workspace-cookie-access/file-with-cookie -- bash "$F02/jar.sh" GET "/api/conversations/$CID/workspace/qa-f02.html" nokey 200 'has:qa-f02-workspace-file'
   control-agent-server restart
-  control-agent-server exec --save F02.workspace-cookie-access/after-restart -- bash "$F02/jar.sh" GET "/api/conversations/$CID/workspace/qa-f02.html" nokey 200 'has:qa-f02-workspace-file'
+  control-agent-server exec --save F02.workspace-cookie-access/after-restart -- bash "$F02/jar.sh" GET "/api/conversations/$CID/workspace/qa-f02.html" nokey 401
+  control-agent-server exec --save F02.workspace-cookie-access/remint -- bash "$F02/jar.sh" POST /api/auth/workspace-session key 204 'has:set-cookie: oh_workspace_session_key='
+  control-agent-server exec --save F02.workspace-cookie-access/after-remint -- bash "$F02/jar.sh" GET "/api/conversations/$CID/workspace/qa-f02.html" nokey 200 'has:qa-f02-workspace-file'
   control-agent-server api GET "/api/conversations/$CID/workspace/qa-f02.html" --auth none --cookie oh_workspace_session_key=qa-f02-bogus --expect 401 --save F02.workspace-cookie-access/bogus-cookie
+  KEY=$(cat "$AGENT_SERVER_VERIFY_RUN/private/session_api_key")
+  control-agent-server api GET "/api/conversations/$CID/workspace/qa-f02.html" --auth none --cookie "oh_workspace_session_key=$KEY" --expect 200 --save F02.workspace-cookie-access/legacy-key-cookie
+  unset KEY
   control-agent-server api GET "/api/conversations/$CID/workspace/qa-f02.html" --auth none --expect 401
   control-agent-server api GET "/api/conversations/$CID/workspace/qa-f02.html" --expect 200
   ```
-  The file loads with only the cookie, before and after the restart (the
-  cookie is the key, so there is no server-side session to lose). A bogus
-  cookie or none is 401; the header alone also works.
+  The file loads with only the cookie; after the restart the old cookie is 401
+  (sessions are in memory) and a re-minted one works. A bogus cookie or none
+  is 401; the header alone also works, and so does a cookie holding the
+  session key itself (what older servers minted).
 - **Delete the workspace cookie (`F02.workspace-session-delete`).** Clear it
   through the API, then through the jar.
   ```sh
@@ -430,7 +438,7 @@ Preconditions:
   control-agent-server api GET /api/conversations/count --run "$NOAUTH" --auth none --header 'X-Session-API-Key: qa-f02-anything' --expect 200
   control-agent-server ws listen /sockets/bash-events --run "$NOAUTH" --auth none --send '{"command":"echo qa-f02-open"}' --until-kind BashOutput --duration 20 --save F02.no-auth-mode/ws
   control-agent-server api POST /api/auth/workspace-session --run "$NOAUTH" --auth none --expect 204 --save F02.no-auth-mode/mint \
-    | jq -e '.response.headers["set-cookie"] | startswith("oh_workspace_session_key=\"\"")'
+    | jq -e '.response.headers["set-cookie"] | startswith("oh_workspace_session_key=") and (contains("oh_workspace_session_key=\"\"") | not)'
   control-agent-server api DELETE /api/auth/workspace-session --run "$NOAUTH" --auth none --expect 204
   control-agent-server stop --run "$NOAUTH"
   ```
@@ -541,10 +549,12 @@ Preconditions:
 
 ## Gotchas
 
-- The cookie value is the session key itself (HttpOnly, ten-year
-  `Max-Age`). There is no server-side session: `DELETE` only tells the
-  browser to drop it, a copied cookie keeps working until the key is rotated,
-  and rotating the key invalidates every cookie at once.
+- The cookie value is a random token from an in-memory session store
+  (HttpOnly, ten-year `Max-Age`). A session-key cookie has no server-side
+  expiry; a JWT cookie ends with the JWT. `DELETE` only tells the browser to
+  drop it (the cookie's path excludes the auth routes, so the server never
+  sees it there); a copied cookie keeps working, and a server restart
+  invalidates every cookie at once.
 - `Path=/api/conversations` (prefixed with the root path, if any) makes
   browsers send the cookie to every conversation route, not just workspace
   files; the server ignores it there (`F02.http-header-only`). Keep it that way: honoring it would open those

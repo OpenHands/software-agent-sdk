@@ -16,74 +16,18 @@ from openhands.agent_server.api import create_app
 from openhands.agent_server.auth import CredentialKind, auth_enabled, authenticate
 from openhands.agent_server.config import Config
 from openhands.agent_server.jwt_auth import AuthPublicKey
-
-
-ISSUER = "https://issuer.example"
-AUDIENCE = "agent-server"
-
-
-class Issuer:
-    """A token issuer holding the private key; the server only gets the public."""
-
-    def __init__(self, key: jwk.ECKey | jwk.OKPKey, alg: str, kid: str):
-        self.key = key
-        self.alg = alg
-        self.kid = kid
-
-    def public_key_config(self, **overrides) -> AuthPublicKey:
-        fields = {
-            "kid": self.kid,
-            "public_key": self.key.as_pem(private=False).decode(),
-            "issuer": ISSUER,
-            "audience": AUDIENCE,
-        }
-        return AuthPublicKey(**{**fields, **overrides})
-
-    def token(self, *, header: dict | None = None, **claims) -> str:
-        now = int(time.time())
-        payload = {
-            "iss": ISSUER,
-            "aud": AUDIENCE,
-            "sub": "orchestrator",
-            "scope": "api",
-            "nbf": now - 5,
-            "exp": now + 300,
-            **claims,
-        }
-        payload = {name: value for name, value in payload.items() if value is not None}
-        return jwt.encode(
-            {"alg": self.alg, "kid": self.kid, **(header or {})},
-            payload,
-            self.key,
-            algorithms=[self.alg],
-        )
-
-
-@pytest.fixture
-def es384() -> Issuer:
-    return Issuer(jwk.ECKey.generate_key("P-384"), "ES384", "ec-1")
-
-
-@pytest.fixture
-def eddsa() -> Issuer:
-    return Issuer(jwk.OKPKey.generate_key("Ed25519"), "EdDSA", "ed-1")
+from tests.agent_server.conftest import (
+    AUDIENCE,
+    ISSUER,
+    Issuer,
+    bearer,
+    config_for,
+)
 
 
 def _segment(value: dict) -> str:
     raw = json.dumps(value).encode()
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
-
-
-def config_for(*issuers: Issuer, **overrides) -> Config:
-    return Config(
-        session_api_keys=[],
-        auth_public_keys=[issuer.public_key_config() for issuer in issuers],
-        **overrides,
-    )
-
-
-def bearer(token: str) -> dict[str, str]:
-    return {"Authorization": f"Bearer {token}"}
 
 
 def test_valid_token_authenticates_as_jwt_principal(es384):
@@ -92,6 +36,24 @@ def test_valid_token_authenticates_as_jwt_principal(es384):
     assert principal is not None
     assert principal.kind is CredentialKind.JWT
     assert principal.subject == "orchestrator"
+
+
+def test_jwt_principal_carries_the_token_expiry(es384):
+    exp = int(time.time()) + 120
+
+    principal = authenticate(config_for(es384), bearer_token=es384.token(exp=exp))
+
+    assert principal is not None
+    assert principal.expires_at == exp
+
+
+def test_session_key_principal_has_no_expiry():
+    config = Config(session_api_keys=["session-key"])
+
+    principal = authenticate(config, "session-key")
+
+    assert principal is not None
+    assert principal.expires_at is None
 
 
 def test_eddsa_token_authenticates(eddsa):
@@ -331,13 +293,6 @@ def test_api_without_credentials_is_rejected_when_only_public_keys_configured(es
     assert client.get("/api/conversations").status_code == 401
 
 
-def test_workspace_session_cookie_is_not_minted_for_jwt_callers(client, es384):
-    response = client.post("/api/auth/workspace-session", headers=bearer(es384.token()))
-
-    assert response.status_code == 401
-    assert "set-cookie" not in response.headers
-
-
 def test_openapi_documents_bearer_scheme(client):
     schemes = client.get("/openapi.json").json()["components"]["securitySchemes"]
 
@@ -345,15 +300,6 @@ def test_openapi_documents_bearer_scheme(client):
         scheme["type"] == "http" and scheme["scheme"] == "bearer"
         for scheme in schemes.values()
     )
-
-
-def test_bearer_jwt_is_not_accepted_by_the_workspace_cookie_routes(client, es384):
-    response = client.get(
-        "/api/conversations/00000000-0000-0000-0000-000000000000/workspace",
-        headers=bearer(es384.token()),
-    )
-
-    assert response.status_code == 401
 
 
 @pytest.fixture
