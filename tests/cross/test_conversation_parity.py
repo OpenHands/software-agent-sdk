@@ -17,6 +17,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Generator, Sequence
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,8 @@ from pydantic import SecretStr
 
 from openhands.sdk import LLM, Agent, Conversation, Message, TextContent
 from openhands.sdk.conversation.base import BaseConversation
+from openhands.sdk.conversation.goal import GoalOutcome, GoalWaitingForConfirmation
+from openhands.sdk.conversation.goal.runner import run_goal
 from openhands.sdk.event import (
     ActionEvent,
     AgentErrorEvent,
@@ -45,6 +48,7 @@ from openhands.sdk.llm.exceptions import (
 from openhands.sdk.llm.llm_response import LLMResponse
 from openhands.sdk.security.confirmation_policy import AlwaysConfirm
 from openhands.sdk.security.llm_analyzer import LLMSecurityAnalyzer
+from openhands.sdk.testing import TestLLM
 from openhands.sdk.tool import (
     Action,
     Observation,
@@ -667,6 +671,33 @@ def _agent() -> Agent:
     # A known model keeps agent setup from looking up vision profiles over HTTP.
     llm = LLM(model="gpt-4o-mini", api_key=SecretStr("test"), usage_id="parity")
     return Agent(llm=llm, tools=[Tool(name="ParityEchoTool")])
+
+
+def test_remote_goal_retries_after_rejection_before_socket_update(
+    server, scripted_llm, monkeypatch
+):
+    workspace = RemoteWorkspace(
+        host=server["host"], working_dir=str(server["workspace_path"])
+    )
+    judge = TestLLM.from_messages([_reply('{"score":1,"complete":true,"missing":""}')])
+    scripted_llm.replies.extend([_echo_call("call_1"), _reply("Finished")])
+    with closing(
+        Conversation(agent=_agent(), workspace=workspace, visualizer=None)
+    ) as conversation:
+        conversation.set_confirmation_policy(AlwaysConfirm())
+        assert run_goal(
+            conversation, "Check the change", judge
+        ) == GoalWaitingForConfirmation(iterations=0)
+
+        # Withhold WebSocket updates to the client's state cache during the retry.
+        monkeypatch.setattr(
+            conversation.state, "update_state_from_event", lambda _: None
+        )
+        conversation.reject_pending_actions("Skip the check")
+        outcome = run_goal(conversation, "Finish the goal", judge)
+        assert isinstance(outcome, GoalOutcome)
+        assert outcome.status == "complete"
+        assert judge.call_count == 1
 
 
 def _same_for_callers(local: Any, remote: Any) -> bool:
