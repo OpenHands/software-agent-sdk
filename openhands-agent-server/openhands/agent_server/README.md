@@ -126,7 +126,8 @@ whose value is a random token. A session-key caller's token does not expire, lik
 the key itself; a JWT caller's token expires with the JWT. It is not a credential:
 only the workspace routes accept it, and it is kept in memory, so a server restart
 (or the JWT's expiry) makes the workspace routes answer `401` until the client
-mints a new one.
+mints a new one. A cookie holding the session key itself, as older servers minted
+it, is still accepted by the workspace routes (and only by them).
 
 Credentials sent on the WebSocket upgrade request (query parameter or headers) are
 deprecated in favor of first-frame auth, because browsers cannot set headers on a

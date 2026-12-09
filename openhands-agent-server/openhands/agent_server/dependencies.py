@@ -178,11 +178,14 @@ def check_workspace_session(
     ``POST /api/auth/workspace-session``.
     The cookie is required because browsers cannot attach custom headers to
     ``<iframe src>`` or ``<img src>`` requests, which is how the canvas
-    frontend embeds workspace artifacts. Its value is a random short-lived
-    token, not a credential: only this router looks it up.
+    frontend embeds workspace artifacts. Its value is a random token, not a
+    credential: only this router looks it up.
+
+    A cookie holding a session key is still accepted: servers before workspace
+    sessions minted the cookie that way, and such cookies outlive an upgrade.
     """
     token = bearer.credentials if bearer else None
-    if authenticate(config, header_key, bearer_token=token) is not None:
+    if authenticate(config, header_key, cookie_token, bearer_token=token) is not None:
         return
     if not sessions.is_valid(cookie_token):
         raise Unauthenticated()

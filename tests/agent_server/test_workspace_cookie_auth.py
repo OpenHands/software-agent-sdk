@@ -400,14 +400,17 @@ def test_cookie_value_is_not_the_session_key(client_factory, workspace_with_inde
     assert client.cookies[WORKSPACE_SESSION_COOKIE_NAME] != SESSION_KEY
 
 
-def test_raw_session_key_in_cookie_is_rejected(client_factory, workspace_with_index):
-    """Cookies minted before upgrade carried the session key; they stop working."""
+def test_session_key_in_cookie_still_opens_workspace_files(
+    client_factory, workspace_with_index
+):
+    """Cookies minted by older servers carry the session key and keep working."""
     cid = uuid4()
     client = client_factory(conversation_id=cid, workspace_dir=workspace_with_index)
 
     client.cookies.set(WORKSPACE_SESSION_COOKIE_NAME, SESSION_KEY)
 
-    assert client.get(_workspace_url(cid)).status_code == 401
+    assert client.get(_workspace_url(cid)).status_code == 200
+    assert client.get("/api/conversations").status_code == 401
 
 
 def test_session_key_cookie_does_not_expire(
