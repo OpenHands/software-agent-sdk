@@ -8962,6 +8962,11 @@ class TestACPFileSecretMaterialisation:
 
         agent._executor = AsyncExecutor()
         with ExitStack() as stack:
+            # Hermetic: exclude the runner's ambient env (e.g. a real
+            # ANTHROPIC_API_KEY or PI_CODING_AGENT_DIR) so it cannot be read as
+            # an already-configured credential and silence the warning these
+            # tests assert on.
+            stack.enter_context(patch.dict("os.environ", {}, clear=True))
             stack.enter_context(
                 patch(
                     "openhands.sdk.agent.acp_agent.asyncio.create_subprocess_exec",
