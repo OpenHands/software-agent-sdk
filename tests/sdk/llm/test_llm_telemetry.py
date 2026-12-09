@@ -276,7 +276,7 @@ class TestUsageNormalization:
             input_tokens=3000,
             output_tokens=50,
             total_tokens=3050,
-            input_tokens_details=InputTokensDetails(**details),
+            input_tokens_details=InputTokensDetails.model_validate(details),
         )
         raw = {
             "input_tokens": 3000,
