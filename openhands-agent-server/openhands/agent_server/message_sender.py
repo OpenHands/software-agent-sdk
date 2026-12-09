@@ -4,7 +4,6 @@ from typing import TYPE_CHECKING
 from uuid import UUID
 
 from openhands.sdk.conversation.types import conversation_mention
-from openhands.sdk.event import MessageOrigin
 
 
 if TYPE_CHECKING:
@@ -29,10 +28,10 @@ def sender_line(title: str | None, conversation_id: UUID) -> str:
     )
 
 
-async def sender_message_origin(
+async def sender_message_line(
     service: "ConversationService", sender_id: UUID, target_id: UUID
-) -> MessageOrigin:
-    """The origin of a message from ``sender_id`` to ``target_id``.
+) -> str:
+    """The line a message from ``sender_id`` to ``target_id`` opens with.
 
     Raises :class:`SenderError` when the sender does not exist or is the
     target itself.
@@ -42,9 +41,4 @@ async def sender_message_origin(
     sender = await service.get_conversation(sender_id)
     if sender is None:
         raise SenderError("Sender conversation not found")
-    return MessageOrigin(
-        kind="message",
-        conversation_id=sender_id,
-        title=sender.title,
-        header=sender_line(sender.title, sender_id),
-    )
+    return sender_line(sender.title, sender_id)

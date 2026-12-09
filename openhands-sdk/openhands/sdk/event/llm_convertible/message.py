@@ -1,9 +1,8 @@
 import copy
 from collections.abc import Sequence
-from typing import ClassVar, Literal
-from uuid import UUID
+from typing import Any, ClassVar, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import ConfigDict, Field, model_validator
 from rich.text import Text
 
 from openhands.sdk.critic.result import CriticResult
@@ -23,40 +22,45 @@ from openhands.sdk.llm import (
 )
 
 
-MessageOriginKind = Literal["message", "update", "user_turn", "user_message", "paused"]
-"""What a message another conversation sent is.
+SenderKind = Literal["message", "update", "user_turn", "user_message", "paused"]
+"""What a user-role message that another conversation sent is.
 
 - ``message``: that conversation's agent wrote to this one.
-- ``update``: that conversation, a project member, ended a turn or stopped, and
-  its coordinator is told.
+- ``update``: a project member ended a turn or stopped; its coordinator is told.
 - ``user_turn``: a member's reply on a turn the user started there, copied to
   the coordinator.
 - ``user_message``: what the user wrote in a member, copied to the coordinator.
 - ``paused``: the user paused a member that was working for the coordinator.
 
-The last three are saved for the coordinator's awareness and start no turn.
+The last three are for the coordinator's awareness and start no turn.
 """
 
+_LEGACY_SENDER_HEADERS: tuple[tuple[str, SenderKind], ...] = (
+    ("[Sent by ", "message"),
+    ("[Update from ", "update"),
+    ("[Reply in ", "user_turn"),
+    ("[Message from the user in ", "user_message"),
+    ("[Paused by the user: ", "paused"),
+)
+"""How the server's header opened each kind before ``sender_kind`` existed.
+Read only to migrate events saved then; nothing else parses headers."""
 
-class MessageOrigin(BaseModel):
-    """Where a message from another conversation comes from, as data.
 
-    The server writes it; the agent reads ``header`` above the message, and
-    clients read the other fields instead of parsing that text.
-    """
+def _field(value: Any, name: str) -> Any:
+    return value.get(name) if isinstance(value, dict) else getattr(value, name, None)
 
-    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid", frozen=True)
 
-    kind: MessageOriginKind
-    conversation_id: UUID = Field(description="The conversation it comes from.")
-    title: str | None = Field(
-        default=None, description="That conversation's title when it was sent."
-    )
-    header: str = Field(
-        description=(
-            "The line the agent reads above the message: who sent it and what "
-            "to do with it. Prepended by to_llm_message, not part of llm_message."
-        )
+def _legacy_sender_kind(data: dict[str, Any]) -> SenderKind | None:
+    sender = data.get("sender")
+    if not isinstance(sender, str) or not sender.startswith("conversation:"):
+        return None
+    content = _field(data.get("llm_message"), "content")
+    text = _field(content[0], "text") if content else None
+    if not isinstance(text, str):
+        return None
+    return next(
+        (kind for prefix, kind in _LEGACY_SENDER_HEADERS if text.startswith(prefix)),
+        None,
     )
 
 
@@ -94,11 +98,13 @@ class MessageEvent(LLMConvertibleEvent):
         ),
     )
 
-    origin: MessageOrigin | None = Field(
+    sender_kind: SenderKind | None = Field(
         default=None,
         description=(
-            "Set by the server on a message another conversation sent: what "
-            "kind of message it is and which conversation it comes from."
+            "Set by the server, with a ``conversation:<id>`` sender, on a "
+            "message another conversation sent: what kind of message it is. "
+            "The message's first text block is then the server's header for "
+            "the agent, which clients may show differently."
         ),
     )
 
@@ -106,6 +112,16 @@ class MessageEvent(LLMConvertibleEvent):
         default=None,
         description="Optional critic evaluation of this message and preceding history.",
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_sender_kind(cls, data: Any) -> Any:
+        """Events saved before ``sender_kind`` get it from their header."""
+        if isinstance(data, dict) and data.get("sender_kind") is None:
+            kind = _legacy_sender_kind(data)
+            if kind is not None:
+                data = {**data, "sender_kind": kind}
+        return data
 
     @property
     def reasoning_content(self) -> str:
@@ -161,8 +177,7 @@ class MessageEvent(LLMConvertibleEvent):
 
     def to_llm_message(self) -> Message:
         msg = copy.deepcopy(self.llm_message)
-        header = [TextContent(text=self.origin.header)] if self.origin else []
-        msg.content = header + list(msg.content) + list(self.extended_content)
+        msg.content = list(msg.content) + list(self.extended_content)
         return msg
 
     def __str__(self) -> str:

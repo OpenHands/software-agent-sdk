@@ -26,8 +26,8 @@ from openhands.sdk.event import (
     ConversationStateUpdateEvent,
     Event,
     MessageEvent,
-    MessageOriginKind,
     ObservationEvent,
+    SenderKind,
 )
 from openhands.sdk.event.ask_user import (
     ANSWER_HEADER_PREFIX,
@@ -62,15 +62,15 @@ def from_conversation(sender: str | None) -> bool:
     return sender is not None and sender.startswith(CONVERSATION_SENDER_PREFIX)
 
 
-AWARENESS_KINDS: frozenset[MessageOriginKind] = frozenset(
+AWARENESS_KINDS: frozenset[SenderKind] = frozenset(
     {"user_message", "user_turn", "paused"}
 )
-"""Origins of the copies a coordinator gets for its awareness. They are saved
+"""Kinds of the copies a coordinator gets for its awareness. They are saved
 without a run and do not start a turn: the board ignores them."""
 
 
 def _is_awareness_note(event: MessageEvent) -> bool:
-    return event.origin is not None and event.origin.kind in AWARENESS_KINDS
+    return event.sender_kind in AWARENESS_KINDS
 
 
 def starts_turn(event: Event) -> bool:

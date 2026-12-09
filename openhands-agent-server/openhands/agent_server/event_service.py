@@ -92,9 +92,9 @@ from openhands.sdk.credential import (
 from openhands.sdk.event import (
     ActionEvent,
     AgentErrorEvent,
-    MessageOrigin,
     ObservationEvent,
     ReactionEvent,
+    SenderKind,
     StreamingDeltaEvent,
     UserRejectObservation,
 )
@@ -1012,15 +1012,14 @@ class EventService:
         *,
         run_slot: RunSlot | None = None,
         sender: str | None = None,
-        origin: MessageOrigin | None = None,
+        sender_kind: SenderKind | None = None,
         keep_goal_loop: bool = False,
     ):
         """Append a message and, with ``run``, start a run to handle it.
 
         ``sender`` is recorded on the saved event; see
-        :data:`openhands.sdk.conversation.types.CONVERSATION_SENDER_PREFIX`.
-        ``origin`` says what a message from another conversation is; the
-        agent reads its header above the message.
+        :data:`openhands.sdk.conversation.types.CONVERSATION_SENDER_PREFIX`,
+        and so is ``sender_kind`` (:data:`openhands.sdk.event.SenderKind`).
 
         ``keep_goal_loop`` leaves an active ``/goal`` loop running, for
         messages the server delivers rather than the user writes.
@@ -1036,7 +1035,7 @@ class EventService:
             sender = GOAL_LOOP_SENDER
         kwargs = {
             name: value
-            for name, value in (("sender", sender), ("origin", origin))
+            for name, value in (("sender", sender), ("sender_kind", sender_kind))
             if value is not None
         }
         send_message = (

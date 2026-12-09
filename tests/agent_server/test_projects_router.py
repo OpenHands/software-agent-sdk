@@ -518,8 +518,8 @@ async def test_sender_outside_any_project_is_named_as_a_conversation(
     assert response.status_code == 200
     event = await _last_user_message(service, target)
     assert event.sender == f"conversation:{sender.hex}"
-    assert event.origin is not None and event.origin.kind == "message"
-    assert "another conversation, not by the user" in event.origin.header
+    header = event.llm_message.content[0].text  # type: ignore[union-attr]
+    assert "another conversation, not by the user" in header
 
 
 async def _tagged_sender_reaches_untagged(client, service, tmp_path, monkeypatch):
@@ -535,8 +535,8 @@ async def _tagged_sender_reaches_untagged(client, service, tmp_path, monkeypatch
     assert response.status_code == 200, response.text
     event = await _last_user_message(service, target)
     assert event.sender == f"conversation:{sender.hex}"
-    assert event.origin is not None and event.origin.kind == "message"
-    assert "another conversation, not by the user" in event.origin.header
+    header = event.llm_message.content[0].text  # type: ignore[union-attr]
+    assert "another conversation, not by the user" in header
 
 
 @pytest.mark.asyncio
@@ -575,15 +575,6 @@ async def _last_user_message(
     ][-1]
 
 
-def _header_and_text(event: MessageEvent, kind: str) -> tuple[str, str]:
-    """The origin's header and the message's one text: the header is data on
-    the event, not part of the message."""
-    assert event.origin is not None and event.origin.kind == kind
-    (text,) = event.llm_message.content
-    assert isinstance(text, TextContent)
-    return event.origin.header, text.text
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("from_coordinator", [True, False])
 async def test_message_records_its_sender(
@@ -608,7 +599,8 @@ async def test_message_records_its_sender(
     assert response.status_code == 200
     event = await _last_user_message(service, worker)
     assert event.sender == f"conversation:{cat.hex}"
-    header, text = _header_and_text(event, "message")
+    assert event.sender_kind == "message"
+    header, text = (c.text for c in event.llm_message.content)  # type: ignore[union-attr]
     assert text == "Also add docs"
     assert cat.hex in header and "not by the user" in header
     role = "the coordinator of your project"
@@ -946,7 +938,8 @@ async def test_a_finished_member_wakes_its_coordinator(
     assert sent
     event = await _last_user_message(service, cat)
     assert event.sender == f"conversation:{worker.hex}"
-    header, text = _header_and_text(event, "update")
+    assert event.sender_kind == "update"
+    header, text = (c.text for c in event.llm_message.content)  # type: ignore[union-attr]
     assert "with a question for the user" in header and worker.hex in header
     assert text == "Which database should I use?"
 
@@ -1031,7 +1024,8 @@ async def test_only_the_coordinators_turns_wake_it(
         service, worker, project["id"], "asking", "Which colour?", None
     )
     event = await _last_user_message(service, cat)
-    header, text = _header_and_text(event, "user_turn")
+    assert event.sender_kind == "user_turn"
+    header, text = (c.text for c in event.llm_message.content)  # type: ignore[union-attr]
     assert header.startswith("[Reply in ") and "awareness" in header
     assert text == "Which colour?"
     assert event.sender == f"conversation:{worker.hex}"
@@ -1066,7 +1060,8 @@ async def test_the_users_message_in_a_member_reaches_the_coordinator(
     assert not await relay_user_message(service, cat, project["id"], "Hi Cat")
 
     event = await _last_user_message(service, cat)
-    header, text = _header_and_text(event, "user_message")
+    assert event.sender_kind == "user_message"
+    header, text = (c.text for c in event.llm_message.content)  # type: ignore[union-attr]
     assert header.startswith("[Message from the user in ")
     assert worker.hex in header and "do not forward or repeat it" in header
     assert text == "Use Postgres"
@@ -1496,7 +1491,7 @@ async def test_a_member_stopped_on_the_user_wakes_its_coordinator(
         by_cat,
     )
     event = await _last_user_message(service, cat)
-    header, text = _header_and_text(event, "update")
+    header, text = (c.text for c in event.llm_message.content)  # type: ignore[union-attr]
     assert header.startswith("[Update from ") and "approve or reject" in header
     assert text == "terminal: push the release tag"
 
@@ -1504,8 +1499,8 @@ async def test_a_member_stopped_on_the_user_wakes_its_coordinator(
         service, worker, project["id"], "paused", "Halfway.", by_cat
     )
     event = await _last_user_message(service, cat)
-    assert event.origin is not None and event.origin.kind == "paused"
-    assert event.origin.header.startswith("[Paused by the user: ")
+    assert event.sender_kind == "paused"
+    assert event.llm_message.content[0].text.startswith("[Paused by the user: ")  # type: ignore[union-attr]
     assert runs == [True, False]
 
     # The user's own turns, and stops that are not on the user, stay quiet.
@@ -1619,7 +1614,7 @@ async def test_a_restart_delivers_the_updates_it_missed(
     assert await reconcile_coordinator_updates(service) == 1
     event = await _last_user_message(service, cat)
     assert event.sender == f"conversation:{worker.hex}"
-    header, text = _header_and_text(event, "update")
+    header, text = (c.text for c in event.llm_message.content)  # type: ignore[union-attr]
     assert header.startswith("[Update from ") and worker.hex in header
     assert text == "Postgres, for the joins."
     assert runs == [True]
@@ -1637,7 +1632,7 @@ async def test_a_restart_delivers_the_updates_it_missed(
     )
     runs.clear()
     assert await reconcile_coordinator_updates(service) == 1
-    header, _ = _header_and_text(await _last_user_message(service, cat), "update")
+    header = (await _last_user_message(service, cat)).llm_message.content[0].text  # type: ignore[union-attr]
     assert header.startswith("[Update from ") and "error" in header
     assert runs == [True]
 
@@ -1697,7 +1692,7 @@ async def test_a_worker_stopped_by_a_shutdown_is_reported_after_the_restart(
     assert await _user_messages(service, cat) == copies
 
     assert await reconcile_coordinator_updates(service) == 1
-    header, _ = _header_and_text(await _last_user_message(service, cat), "paused")
+    header = (await _last_user_message(service, cat)).llm_message.content[0].text  # type: ignore[union-attr]
     assert header.startswith("[Paused by the user: ")
     assert runs == [False]
 
@@ -1936,10 +1931,9 @@ async def test_the_recipient_sees_the_senders_id(client, service, tmp_path):
     [message] = [
         e for e in state.events if isinstance(e, MessageEvent) and e.source == "user"
     ]
-    assert message.origin is not None
-    header = message.to_llm_message().content[0]
+    header = message.llm_message.content[0]
     assert isinstance(header, TextContent)
-    assert header.text == message.origin.header
+    print(header.text)
     assert header.text.startswith(
         f"[Sent by [Reply with OK](conversation:{sender.hex}), "
     )

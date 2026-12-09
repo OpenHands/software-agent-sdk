@@ -435,7 +435,7 @@ async def test_start_child_conversation_delivers_task_as_first_message(
         Message(role="user", content=[TextContent(text="Write the docs")]),
         False,
         sender=f"conversation:{launch.parent_id.hex}",
-        origin=None,
+        sender_kind=None,
     )
     # The run is admitted with the slot acquired before the child was persisted.
     child_service.run.assert_awaited_once()
@@ -809,10 +809,9 @@ async def test_a_project_worker_runs_its_profile_not_the_parents_agent(
     # Only the project tag: the parent's app markers describe the parent.
     assert set(launch.child.tags) == {"project"}
     sent = launch.services[child_id].send_message.await_args
-    assert [c.text for c in sent.args[0].content] == ["Fix the login bug"]
-    origin = sent.kwargs["origin"]
-    assert (origin.kind, origin.conversation_id) == ("message", launch.parent_id)
-    assert origin.header.startswith("[Sent by [Coordinator](conversation:")
+    header, task = (c.text for c in sent.args[0].content)
+    assert header.startswith("[Sent by [Coordinator](conversation:")
+    assert task == "Fix the login bug"
     assert sent.kwargs["sender"] == f"conversation:{launch.parent_id.hex}"
 
 
@@ -1208,15 +1207,8 @@ async def test_first_message_records_the_sending_conversation(tmp_path, workspac
         (first,) = page.items
         assert isinstance(first, MessageEvent)
         assert first.sender == f"conversation:{sender_info.id.hex}"
-        (text,) = first.llm_message.content
-        assert isinstance(text, TextContent)
-        assert first.origin is not None
-        assert first.origin.kind == "message"
-        assert first.origin.conversation_id == sender_info.id
-        # The agent reads the header above the message.
-        header, _ = first.to_llm_message().content
-        assert isinstance(header, TextContent)
-        assert header.text == first.origin.header
+        header, text = first.llm_message.content
+        assert isinstance(header, TextContent) and isinstance(text, TextContent)
         assert header.text.startswith(
             f"[Sent by [untitled conversation](conversation:{sender_info.id.hex}), "
             "another "
