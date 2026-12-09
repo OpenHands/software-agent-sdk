@@ -600,6 +600,7 @@ async def test_message_records_its_sender(
     assert response.status_code == 200
     event = await _last_user_message(service, worker)
     assert event.sender == f"conversation:{cat.hex}"
+    assert event.sender_kind == "agent_message"
     header, text = (c.text for c in event.llm_message.content)  # type: ignore[union-attr]
     assert text == "Also add docs"
     assert cat.hex in header and "not by the user" in header
@@ -938,6 +939,7 @@ async def test_a_finished_member_wakes_its_coordinator(
     assert sent
     event = await _last_user_message(service, cat)
     assert event.sender == f"conversation:{worker.hex}"
+    assert event.sender_kind == "update"
     header, text = (c.text for c in event.llm_message.content)  # type: ignore[union-attr]
     assert "with a question for the user" in header and worker.hex in header
     assert text == "Which database should I use?"
@@ -1023,6 +1025,7 @@ async def test_only_the_coordinators_turns_wake_it(
         service, worker, project["id"], "asking", "Which colour?", None
     )
     event = await _last_user_message(service, cat)
+    assert event.sender_kind == "reply_to_user"
     header, text = (c.text for c in event.llm_message.content)  # type: ignore[union-attr]
     assert header.startswith("[Reply in ") and "awareness" in header
     assert text == "Which colour?"
@@ -1058,6 +1061,7 @@ async def test_the_users_message_in_a_member_reaches_the_coordinator(
     assert not await relay_user_message(service, cat, project["id"], "Hi Cat")
 
     event = await _last_user_message(service, cat)
+    assert event.sender_kind == "user_message"
     header, text = (c.text for c in event.llm_message.content)  # type: ignore[union-attr]
     assert header.startswith("[Message from the user in ")
     assert worker.hex in header and "do not forward or repeat it" in header
@@ -1082,6 +1086,7 @@ async def test_the_users_reaction_in_a_member_reaches_the_coordinator_quietly(
     assert not await relay_user_reaction(service, worker, project["id"], "  ")
 
     event = await _last_user_message(service, cat)
+    assert event.sender_kind == "user_reaction"
     header, text = (c.text for c in event.llm_message.content)  # type: ignore[union-attr]
     assert header.startswith("[Reaction from the user in ")
     assert worker.hex in header and "awareness" in header
@@ -1119,6 +1124,7 @@ async def test_reacting_in_a_worker_leaves_a_note_in_the_coordinator(
         await asyncio.sleep(0.01)
 
     event = await _last_user_message(service, cat)
+    assert event.sender_kind == "user_reaction"
     header, text = (c.text for c in event.llm_message.content)  # type: ignore[union-attr]
     assert header.startswith("[Reaction from the user in ")
     assert text == "[The user reacted \N{PARTY POPPER} to this message:]\nShipped."
@@ -1555,6 +1561,7 @@ async def test_a_member_stopped_on_the_user_wakes_its_coordinator(
         service, worker, project["id"], "paused", "Halfway.", by_cat
     )
     event = await _last_user_message(service, cat)
+    assert event.sender_kind == "paused"
     assert event.llm_message.content[0].text.startswith("[Paused by the user: ")  # type: ignore[union-attr]
     assert runs == [True, False]
 

@@ -285,7 +285,8 @@ async def send_message(
     conversation's /run endpoint instead of resending the message.
 
     With ``sender_conversation_id``, the saved message records
-    ``sender: "conversation:<id hex>"`` and opens with a line telling the
+    ``sender: "conversation:<id hex>"`` and ``sender_kind: "agent_message"``, and
+    opens with a line telling the
     receiving agent which conversation sent it, so agents and UIs can tell it
     from the user's words. The sender must be another existing conversation,
     and a sender in a project may only message its own project's
@@ -320,7 +321,12 @@ async def send_message(
     _refuse_during_gateway_run(event_service)
     async with event_service._gateway_run_lock:
         _refuse_during_gateway_run(event_service)
-        await event_service.send_message(message, request.run, sender=sender)
+        await event_service.send_message(
+            message,
+            request.run,
+            sender=sender,
+            sender_kind="agent_message" if sender is not None else None,
+        )
     return Success()
 
 

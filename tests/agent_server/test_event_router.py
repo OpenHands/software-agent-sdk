@@ -191,7 +191,10 @@ class TestSendMessageFromAnotherConversation:
         assert response.json() == {"success": True}
         (message, run_flag), kwargs = mock_event_service.send_message.call_args
         assert run_flag is True
-        assert kwargs == {"sender": f"{CONVERSATION_SENDER_PREFIX}{sender_id.hex}"}
+        assert kwargs == {
+            "sender": f"{CONVERSATION_SENDER_PREFIX}{sender_id.hex}",
+            "sender_kind": "agent_message",
+        }
         header, text = message.content
         assert header.text == (
             f"[Sent by [Release notes](conversation:{sender_id.hex}), another "
@@ -238,7 +241,7 @@ class TestSendMessageFromAnotherConversation:
 
         assert response.status_code == 200
         (message, _), kwargs = mock_event_service.send_message.call_args
-        assert kwargs == {"sender": None}
+        assert kwargs == {"sender": None, "sender_kind": None}
         assert [c.text for c in message.content] == ["Hi"]
 
 

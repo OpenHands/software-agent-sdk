@@ -94,6 +94,7 @@ from openhands.sdk.event import (
     AgentErrorEvent,
     ObservationEvent,
     ReactionEvent,
+    SenderKind,
     StreamingDeltaEvent,
     UserRejectObservation,
 )
@@ -1011,12 +1012,14 @@ class EventService:
         *,
         run_slot: RunSlot | None = None,
         sender: str | None = None,
+        sender_kind: SenderKind | None = None,
         keep_goal_loop: bool = False,
     ):
         """Append a message and, with ``run``, start a run to handle it.
 
         ``sender`` is recorded on the saved event; see
-        :data:`openhands.sdk.conversation.types.CONVERSATION_SENDER_PREFIX`.
+        :data:`openhands.sdk.conversation.types.CONVERSATION_SENDER_PREFIX`,
+        and so is ``sender_kind`` (:data:`openhands.sdk.event.SenderKind`).
 
         ``keep_goal_loop`` leaves an active ``/goal`` loop running, for
         messages the server delivers rather than the user writes.
@@ -1030,9 +1033,14 @@ class EventService:
         explicit_interrupt_generation = self._explicit_interrupt_generation
         if _from_goal_loop and sender is None:
             sender = GOAL_LOOP_SENDER
+        kwargs = {
+            name: value
+            for name, value in (("sender", sender), ("sender_kind", sender_kind))
+            if value is not None
+        }
         send_message = (
-            partial(self._conversation.send_message, sender=sender)
-            if sender is not None
+            partial(self._conversation.send_message, **kwargs)
+            if kwargs
             else self._conversation.send_message
         )
         await self.run_state_op(send_message, message)

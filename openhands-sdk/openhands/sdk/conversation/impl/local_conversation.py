@@ -55,6 +55,7 @@ from openhands.sdk.event import (
     ObservationEvent,
     PauseEvent,
     ReactionEvent,
+    SenderKind,
     UserRejectObservation,
 )
 from openhands.sdk.event.ask_user import (
@@ -2503,7 +2504,13 @@ class LocalConversation(BaseConversation):
         return new_agent
 
     @observe(name="conversation.send_message")
-    def send_message(self, message: str | Message, sender: str | None = None) -> None:
+    def send_message(
+        self,
+        message: str | Message,
+        sender: str | None = None,
+        *,
+        sender_kind: SenderKind | None = None,
+    ) -> None:
         """Send a message to the agent.
 
         Args:
@@ -2513,6 +2520,8 @@ class LocalConversation(BaseConversation):
                    message origin in multi-agent scenarios. For example, when
                    one agent delegates to another, the sender can be set to
                    identify which agent is sending the message.
+            sender_kind: Set by a server for a message another conversation
+                   sent; see :data:`~openhands.sdk.event.SenderKind`.
         """
         # ACPAgent startup can take much longer than a normal send_message()
         # round-trip because it launches and initializes a subprocess-backed
@@ -2565,6 +2574,7 @@ class LocalConversation(BaseConversation):
                 activated_skills=activated_skill_names,
                 extended_content=extended_content,
                 sender=sender,
+                sender_kind=sender_kind,
             )
             self._on_event(user_msg_event)
 

@@ -1,8 +1,8 @@
 import copy
 from collections.abc import Sequence
-from typing import ClassVar
+from typing import Any, ClassVar, Literal
 
-from pydantic import ConfigDict, Field
+from pydantic import ConfigDict, Field, model_validator
 from rich.text import Text
 
 from openhands.sdk.critic.result import CriticResult
@@ -20,6 +20,60 @@ from openhands.sdk.llm import (
     ThinkingBlock,
     content_to_str,
 )
+
+
+SenderKind = Literal[
+    "agent_message",
+    "update",
+    "reply_to_user",
+    "user_message",
+    "user_reaction",
+    "paused",
+]
+"""What a user-role message that another conversation sent is.
+
+- ``agent_message``: that conversation's agent wrote to this one.
+- ``update``: a project member ended a turn or stopped; its coordinator is told.
+- ``reply_to_user``: a member's reply to the user, on a turn the user started
+  in that member, copied to the coordinator.
+- ``user_message``: what the user wrote in a member, copied to the coordinator.
+- ``user_reaction``: a reaction the user left in a member, copied to the
+  coordinator.
+- ``paused``: the user paused a member that was working for the coordinator.
+
+The last four are for the coordinator's awareness and start no turn.
+"""
+
+_LEGACY_SENDER_HEADERS: tuple[tuple[str, SenderKind], ...] = (
+    ("[Sent by ", "agent_message"),
+    ("[Update from ", "update"),
+    ("[Reply in ", "reply_to_user"),
+    ("[Message from the user in ", "user_message"),
+    ("[Reaction from the user in ", "user_reaction"),
+    ("[Paused by the user: ", "paused"),
+)
+"""How the server's header opened each kind before ``sender_kind`` existed.
+Read only to migrate events saved then; nothing else parses headers."""
+
+
+def _legacy_sender_kind(data: dict[str, Any]) -> SenderKind | None:
+    sender = data.get("sender")
+    if not isinstance(sender, str) or not sender.startswith("conversation:"):
+        return None
+    message = data.get("llm_message")
+    content = message.content if isinstance(message, Message) else None
+    if isinstance(message, dict):
+        content = message.get("content")
+    first = content[0] if isinstance(content, list) and content else None
+    text = first.text if isinstance(first, TextContent) else None
+    if isinstance(first, dict) and first.get("type") == "text":
+        text = first.get("text")
+    if not isinstance(text, str):
+        return None
+    return next(
+        (kind for prefix, kind in _LEGACY_SENDER_HEADERS if text.startswith(prefix)),
+        None,
+    )
 
 
 class MessageEvent(LLMConvertibleEvent):
@@ -56,10 +110,30 @@ class MessageEvent(LLMConvertibleEvent):
         ),
     )
 
+    sender_kind: SenderKind | None = Field(
+        default=None,
+        description=(
+            "Set by the server, with a ``conversation:<id>`` sender, on a "
+            "message another conversation sent: what kind of message it is. "
+            "The message's first text block is then the server's header for "
+            "the agent, which clients may show differently."
+        ),
+    )
+
     critic_result: CriticResult | None = Field(
         default=None,
         description="Optional critic evaluation of this message and preceding history.",
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_sender_kind(cls, data: Any) -> Any:
+        """Events saved before ``sender_kind`` get it from their header."""
+        if isinstance(data, dict) and data.get("sender_kind") is None:
+            kind = _legacy_sender_kind(data)
+            if kind is not None:
+                data = {**data, "sender_kind": kind}
+        return data
 
     @property
     def reasoning_content(self) -> str:

@@ -15,6 +15,7 @@ from openhands.sdk.event.llm_convertible import (
     ObservationBaseEvent,
     ObservationEvent,
     RejectionSource,
+    SenderKind,
     SystemPromptEvent,
     UserRejectObservation,
 )
@@ -45,6 +46,7 @@ __all__ = [
     "ObservationEvent",
     "ObservationBaseEvent",
     "MessageEvent",
+    "SenderKind",
     "AgentErrorEvent",
     "UserRejectObservation",
     "RejectionSource",
