@@ -48,10 +48,13 @@ class TestACPProviderInfo:
             assert isinstance(info, ACPProviderInfo)
 
     def test_default_commands_prefer_offline_cache(self):
+        # Providers whose CLI ships its own native ACP server are launched
+        # directly; everything else must go through npx's offline cache.
+        native = {"antigravity", "hermes"}
+        native_commands = {"antigravity": ("agy", "acp"), "hermes": ("hermes", "acp")}
         for key, info in ACP_PROVIDERS.items():
-            if key == "antigravity":
-                # Google's standalone CLI ships its own native ACP server.
-                assert info.default_command == ("agy", "acp")
+            if key in native:
+                assert info.default_command == native_commands[key]
             else:
                 assert info.default_command[:3] == ("npx", "-y", "--prefer-offline")
 
@@ -67,6 +70,31 @@ class TestACPProviderInfo:
         assert info.session_meta_key is None
         assert info.binary_name == "agy"
         assert info.data_dir_env_var == "HOME"
+        assert info.file_secrets == ()
+
+    def test_hermes_metadata(self):
+        info = ACP_PROVIDERS["hermes"]
+        assert info.key == "hermes"
+        assert info.display_name == "Hermes Agent"
+        # Native CLI subcommand: Hermes publishes nothing to npm.
+        assert info.default_command == ("hermes", "acp")
+        # Auth comes from Hermes' own config / ACP authMethods, not an env var.
+        assert info.api_key_env_var is None
+        assert info.base_url_env_var is None
+        # ``initialize`` advertises no ACP modes block; approval policy and
+        # model are session/new configOptions.
+        assert info.default_session_mode is None
+        # ``hermes acp`` reports agentInfo.name "hermes-agent".
+        assert info.agent_name_patterns == ("hermes",)
+        # The model is a configOptions entry applied via ``set_config_option``,
+        # not ``set_session_model`` — but this flag gates the *initial*
+        # application too (``_maybe_set_session_model`` returns early when it is
+        # false), so it stays True or the session-creation model is dropped.
+        assert info.supports_set_session_model is True
+        assert info.supports_runtime_model_switch is True
+        assert info.session_meta_key is None
+        assert info.binary_name == "hermes"
+        assert info.data_dir_env_var == "HERMES_HOME"
         assert info.file_secrets == ()
 
     def test_claude_code_metadata(self):
