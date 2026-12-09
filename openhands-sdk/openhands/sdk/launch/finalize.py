@@ -118,6 +118,35 @@ def finalize(
         agent = _with_client_tools(agent, client_tools)
     if experimental_feature_tools and not isinstance(agent, ACPAgent):
         agent = _with_client_tools(agent, experimental_feature_tools)
+    if additions and additions.allowed_tool_types is not None:
+        if not agent.supports_openhands_tools:
+            raise AgentLaunchError(
+                "Tool type allowlists are unsupported by agents that manage "
+                "their own tools"
+            )
+        agent = agent.model_copy(
+            update={"allowed_tool_types": frozenset(additions.allowed_tool_types)}
+        )
+    if additions and additions.allowed_skill_names is not None:
+        if not agent.supports_openhands_tools:
+            raise AgentLaunchError(
+                "Skill name allowlists are unsupported by agents that manage "
+                "their own skills"
+            )
+        allowed_context = _context_of(agent).model_copy(
+            update={"allowed_skill_names": frozenset(additions.allowed_skill_names)}
+        )
+        agent = agent.model_copy(
+            update={
+                "agent_context": allowed_context.model_copy(
+                    update={
+                        "skills": allowed_context.filter_allowed_skills(
+                            allowed_context.skills
+                        )
+                    }
+                )
+            }
+        )
     return LaunchedAgent(agent=agent, profile=profile, _token=_FINALIZE_TOKEN)
 
 

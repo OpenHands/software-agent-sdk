@@ -1322,6 +1322,16 @@ class LocalConversation(BaseConversation):
             if len(kept) != len(merged_context.skills):
                 merged_context = merged_context.model_copy(update={"skills": kept})
                 ambient_contributions_dropped = True
+        protected_skills: dict[str, Skill] = {}
+        if (
+            merged_context is not None
+            and merged_context.allowed_skill_names is not None
+        ):
+            protected_skills = {
+                skill.name: skill
+                for skill in merged_context.skills
+                if skill.name in merged_context.allowed_skill_names
+            }
         for server_name in stale_servers & merged_mcp.keys():
             del merged_mcp[server_name]
             ambient_contributions_dropped = True
@@ -1591,6 +1601,20 @@ class LocalConversation(BaseConversation):
             )
             logger.debug("Expanded MCP config variables")
 
+        skills_filtered = False
+        if merged_context is not None:
+            # In restricted launches, workspace and plugin content must not
+            # shadow Skills already resolved into the conversation context.
+            filtered_skills = merged_context.filter_allowed_skills(
+                protected_skills.get(skill.name, skill)
+                for skill in merged_context.skills
+            )
+            if filtered_skills != merged_context.skills:
+                merged_context = merged_context.model_copy(
+                    update={"skills": filtered_skills}
+                )
+                skills_filtered = True
+
         # Update agent with merged content only if something changed.
         # Skip update otherwise to avoid unnecessary agent state mutations.
         if (
@@ -1601,6 +1625,7 @@ class LocalConversation(BaseConversation):
             or ambient_contributions_dropped
             or marketplace_skills_loaded
             or memory_loaded
+            or skills_filtered
         ):
             self.agent = self.agent.model_copy(
                 update={

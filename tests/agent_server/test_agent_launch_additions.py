@@ -20,6 +20,7 @@ from openhands.sdk.conversation.state import (
     ConversationState,
 )
 from openhands.sdk.launch import LaunchRuntime, finalize
+from openhands.sdk.launch.errors import AgentLaunchError
 from openhands.sdk.profiles import OpenHandsAgentProfile
 from openhands.sdk.skills import Skill
 from openhands.sdk.tool.client_tool import ClientToolSpec
@@ -67,6 +68,8 @@ def test_launch_additions_accept_context_and_forbid_unknown_fields():
         workspace=LocalWorkspace(working_dir="/tmp"),
         agent_launch_additions=AgentLaunchAdditions(
             system_message_suffix_append=_RUNTIME_SERVICES,
+            allowed_tool_types=["FinishTool", "InvokeSkillTool"],
+            allowed_skill_names=["task-understanding"],
         ),
     )
 
@@ -75,8 +78,23 @@ def test_launch_additions_accept_context_and_forbid_unknown_fields():
     assert (
         request.agent_launch_additions.system_message_suffix_append == _RUNTIME_SERVICES
     )
+    assert request.agent_launch_additions.allowed_tool_types == [
+        "FinishTool",
+        "InvokeSkillTool",
+    ]
+    assert request.agent_launch_additions.allowed_skill_names == ["task-understanding"]
+    assert request.model_dump(mode="json")["agent_launch_additions"][
+        "allowed_tool_types"
+    ] == ["FinishTool", "InvokeSkillTool"]
+    assert request.model_dump(mode="json")["agent_launch_additions"][
+        "allowed_skill_names"
+    ] == ["task-understanding"]
     with pytest.raises(ValidationError, match="Extra inputs"):
         AgentLaunchAdditions.model_validate({"tools_append": []})
+    with pytest.raises(ValidationError):
+        AgentLaunchAdditions(allowed_tool_types=[])
+    with pytest.raises(ValidationError):
+        AgentLaunchAdditions(allowed_skill_names=[])
 
 
 def test_launch_addition_uses_existing_acp_prompt_path():
@@ -111,6 +129,15 @@ async def test_launch_additions_apply_after_agent_resolution(
     raw_agent = _agent("PROFILE_BASELINE")
     additions = AgentLaunchAdditions(
         system_message_suffix_append=f"  {_RUNTIME_SERVICES}  ",
+        skills=[
+            Skill(
+                name="task-understanding",
+                content="# Task Understanding",
+                is_agentskills_format=True,
+            )
+        ],
+        allowed_tool_types=["FinishTool", "InvokeSkillTool"],
+        allowed_skill_names=["task-understanding"],
     )
     request = (
         StartConversationRequest(
@@ -145,7 +172,9 @@ async def test_launch_additions_apply_after_agent_resolution(
     with (
         patch(
             "openhands.agent_server.conversation_service.server_launch_stores",
-            return_value=fakes.stores(profile),
+            return_value=fakes.stores(
+                profile, skills=[Skill(name="profile-extra", content="# Extra")]
+            ),
         ),
         patch.object(
             service,
@@ -162,6 +191,12 @@ async def test_launch_additions_apply_after_agent_resolution(
     suffix = agent.agent_context.system_message_suffix
     assert suffix == f"PROFILE_BASELINE\n\n{_RUNTIME_SERVICES}"
     assert [tool.name for tool in agent.tools] == ["canvas_ui_client"]
+    assert agent.llm.model == "gpt-4o"
+    assert agent.allowed_tool_types == frozenset({"FinishTool", "InvokeSkillTool"})
+    assert agent.agent_context.allowed_skill_names == frozenset({"task-understanding"})
+    assert [skill.name for skill in agent.agent_context.skills] == [
+        "task-understanding"
+    ]
     assert stored.agent_launch_additions is None
     assert stored.client_tools == [_CANVAS_UI]
     assert stored.tool_module_qualnames == {}
@@ -173,6 +208,12 @@ async def test_launch_additions_apply_after_agent_resolution(
     assert restored_suffix is not None
     assert restored_suffix.count("<RUNTIME_SERVICES>") == 1
     assert [tool.name for tool in restored_agent.tools] == ["canvas_ui_client"]
+    assert restored_agent.allowed_tool_types == frozenset(
+        {"FinishTool", "InvokeSkillTool"}
+    )
+    assert restored_agent.agent_context.allowed_skill_names == frozenset(
+        {"task-understanding"}
+    )
     restored = StoredConversation.model_validate(stored.model_dump(mode="json"))
     assert restored.client_tools == [_CANVAS_UI]
 
@@ -241,9 +282,32 @@ class TestLaunchSkills:
 
     def test_the_field_defaults_to_none(self):
         assert AgentLaunchAdditions().skills is None
+        assert AgentLaunchAdditions().allowed_tool_types is None
+        assert AgentLaunchAdditions().allowed_skill_names is None
 
     def test_unused_skills_are_omitted_from_existing_launch_payloads(self):
         additions = AgentLaunchAdditions(system_message_suffix_append=_RUNTIME_SERVICES)
 
         assert "skills" not in additions.model_dump(mode="json")
         assert "skills" not in additions.model_dump()
+        assert "allowed_tool_types" not in additions.model_dump(mode="json")
+        assert "allowed_tool_types" not in additions.model_dump()
+        assert "allowed_skill_names" not in additions.model_dump(mode="json")
+        assert "allowed_skill_names" not in additions.model_dump()
+
+
+def test_tool_allowlist_rejects_agents_that_manage_their_own_tools():
+    agent = ACPAgent(acp_command=["echo", "test"])
+
+    with pytest.raises(AgentLaunchError, match="Tool type allowlists are unsupported"):
+        finalize(
+            agent,
+            LaunchRuntime(),
+            additions=AgentLaunchAdditions(allowed_tool_types=["FinishTool"]),
+        )
+    with pytest.raises(AgentLaunchError, match="Skill name allowlists are unsupported"):
+        finalize(
+            agent,
+            LaunchRuntime(),
+            additions=AgentLaunchAdditions(allowed_skill_names=["task-understanding"]),
+        )

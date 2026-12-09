@@ -68,7 +68,7 @@ class InvokeSkillExecutor(ToolExecutor):
 
         state = conversation.state
         ctx = state.agent.agent_context
-        skills = list(ctx.skills) if ctx else []
+        skills = ctx.filter_allowed_skills(ctx.skills) if ctx else []
         working_dir = state.workspace.working_dir
         return skills, Path(working_dir) if working_dir else None
 

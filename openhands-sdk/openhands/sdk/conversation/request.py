@@ -161,6 +161,28 @@ class AgentLaunchAdditions(BaseModel):
             "Only valid with `agent_profile_id`."
         ),
     )
+    allowed_tool_types: list[str] | None = Field(
+        default=None,
+        min_length=1,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Optional allowlist of Agent tool implementation class names. The "
+            "serving runtime applies it after resolving all configured and "
+            "runtime-provided tools. Unsupported agent kinds or unavailable "
+            "allowlisted types fail the launch."
+        ),
+    )
+    allowed_skill_names: list[str] | None = Field(
+        default=None,
+        min_length=1,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Optional allowlist of Skill names for this conversation. Applied to "
+            "profile, launch-supplied, and workspace-loaded Skills. Unsupported "
+            "agent kinds fail the launch. A previously resolved Skill wins a "
+            "same-name conflict with a workspace or plugin Skill."
+        ),
+    )
     llm_profile_ref: str | None = Field(
         default=None,
         min_length=1,

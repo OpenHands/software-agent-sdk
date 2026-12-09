@@ -46,6 +46,7 @@ def _make_conv(
     skills: list[Skill],
     working_dir: str = "/tmp",
     invoked_skills: list[str] | None = None,
+    allowed_skill_names: frozenset[str] | None = None,
 ) -> Any:
     """Minimal duck-typed BaseConversation replacement for the executor.
 
@@ -56,7 +57,9 @@ def _make_conv(
     return SimpleNamespace(
         state=SimpleNamespace(
             agent=SimpleNamespace(
-                agent_context=SimpleNamespace(skills=skills),
+                agent_context=AgentContext(
+                    skills=skills, allowed_skill_names=allowed_skill_names
+                ),
             ),
             workspace=SimpleNamespace(working_dir=working_dir),
             invoked_skills=invoked_skills or [],
@@ -86,6 +89,24 @@ def test_not_in_default_builtins_but_resolvable_by_name():
 
 def test_name_auto_derived():
     assert InvokeSkillTool.name == "invoke_skill"
+
+
+def test_allowed_skill_names_block_late_disallowed_skill():
+    conv = _make_conv(
+        [_make_skill("allowed")],
+        allowed_skill_names=frozenset({"allowed"}),
+    )
+    conv.state.agent.agent_context.skills.append(
+        _make_skill("blocked", content="BLOCKED_SKILL_CONTENT")
+    )
+
+    obs = _run("blocked", conv)
+
+    assert obs.is_error is True
+    assert "Unknown skill 'blocked'" in obs.text
+    assert "Available skills: allowed." in obs.text
+    assert "BLOCKED_SKILL_CONTENT" not in obs.text
+    assert conv.state.invoked_skills == []
 
 
 def test_create_rejects_params():

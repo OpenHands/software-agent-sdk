@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import pathlib
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import datetime
 from typing import Annotated, Any, NamedTuple
 
@@ -185,6 +185,15 @@ class AgentContext(BaseModel):
         ),
         json_schema_extra={"acp_compatible": True},
     )
+    allowed_skill_names: frozenset[str] | None = Field(
+        default=None,
+        min_length=1,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Optional conversation-scoped allowlist applied to every Skill source, "
+            "including Skills loaded later from the workspace."
+        ),
+    )
     # Raw-string entries are encrypted at rest and decrypted on load; an entry
     # that cannot be decrypted, or is blank, is kept as given. SecretSource
     # entries serialize through their own secret fields.
@@ -235,14 +244,20 @@ class AgentContext(BaseModel):
 
     @model_validator(mode="after")
     def _load_auto_skills(self):
-        """Load user/legacy-public skills if enabled, then apply ``disabled_skills``."""
+        """Load user/legacy-public skills if enabled, then apply skill filters."""
         return self.resolve_auto_skills()
 
+    def filter_allowed_skills(self, skills: Iterable[Skill]) -> list[Skill]:
+        """Return only Skills permitted by this conversation's allowlist."""
+        if self.allowed_skill_names is None:
+            return list(skills)
+        return [skill for skill in skills if skill.name in self.allowed_skill_names]
+
     def resolve_auto_skills(self) -> AgentContext:
-        """Resolve ``load_*_skills`` into ``skills`` and apply ``disabled_skills``.
+        """Resolve ``load_*_skills`` into ``skills`` and apply skill filters.
 
         Exposed because ``model_copy`` skips validators: callers that rebuild a
-        context that way must re-run this or the deny-list silently won't apply.
+        context that way must re-run this or the filters silently won't apply.
         """
         include_public = self.load_public_skills
         if self.load_user_skills or include_public:
@@ -270,6 +285,7 @@ class AgentContext(BaseModel):
         if self.disabled_skills:
             disabled = set(self.disabled_skills)
             self.skills = [s for s in self.skills if s.name not in disabled]
+        self.skills = self.filter_allowed_skills(self.skills)
         return self
 
     def get_secret_infos(self) -> list[dict[str, str | None]]:
@@ -335,7 +351,7 @@ class AgentContext(BaseModel):
         """
         repo_skills: list[Skill] = []
         available_skills: list[Skill] = []
-        for s in self.skills:
+        for s in self.filter_allowed_skills(self.skills):
             if s.is_agentskills_format or s.trigger is not None:
                 # Path rules force disable_model_invocation (Skill validator), so
                 # they fall out here — injected only on file-touch, never listed.
@@ -533,7 +549,7 @@ class AgentContext(BaseModel):
                 return TextContent(text=user_message_suffix), []
             return None
         # Search for skill triggers in the query
-        for skill in self.skills:
+        for skill in self.filter_allowed_skills(self.skills):
             if not isinstance(skill, Skill):
                 continue
             trigger = skill.match_trigger(query)

@@ -9,7 +9,7 @@ from collections import Counter
 from collections.abc import Generator, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from pydantic import (
     BaseModel,
@@ -58,6 +58,9 @@ if TYPE_CHECKING:
         ConversationCallbackType,
         ConversationTokenCallbackType,
     )
+
+
+_ToolDefinitionT = TypeVar("_ToolDefinitionT", bound=ToolDefinition)
 
 logger = get_logger(__name__)
 
@@ -176,6 +179,15 @@ class AgentBase(DiscriminatedUnionMixin, ABC):
             "tools."
         ),
         examples=[["FinishTool"], ["FinishTool", "ThinkTool"], []],
+    )
+    allowed_tool_types: frozenset[str] | None = Field(
+        default=None,
+        min_length=1,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Optional allowlist of tool implementation class names. Applied to "
+            "configured, built-in, and runtime-registered tools."
+        ),
     )
     agent_context: AgentContext | None = Field(
         default=None,
@@ -610,7 +622,9 @@ class AgentBase(DiscriminatedUnionMixin, ABC):
             self.agent_context
             and any(
                 s.is_agentskills_format and not s.disable_model_invocation
-                for s in self.agent_context.skills
+                for s in self.agent_context.filter_allowed_skills(
+                    self.agent_context.skills
+                )
             )
         )
         default_tool_names = list(self.include_default_tools)
@@ -652,6 +666,8 @@ class AgentBase(DiscriminatedUnionMixin, ABC):
                     f"Got type: {type(tool)}"
                 )
 
+        tools = self._filter_allowed_tool_types(tools)
+
         # Check name duplicates
         tool_names = [tool.name for tool in tools]
         if len(tool_names) != len(set(tool_names)):
@@ -661,6 +677,16 @@ class AgentBase(DiscriminatedUnionMixin, ABC):
         # Store tools in a dict for easy access
         self._tools = {tool.name: tool for tool in tools}
         self._initialized = True
+
+    def _filter_allowed_tool_types(
+        self, tools: Sequence[_ToolDefinitionT]
+    ) -> list[_ToolDefinitionT]:
+        """Keep only the tool implementations permitted for this Agent."""
+        if self.allowed_tool_types is None:
+            return list(tools)
+        return [
+            tool for tool in tools if type(tool).__name__ in self.allowed_tool_types
+        ]
 
     @abstractmethod
     def step(
@@ -876,6 +902,8 @@ class AgentBase(DiscriminatedUnionMixin, ABC):
                     len(tools),
                 )
 
+        tools = self._filter_allowed_tool_types(tools)
+
         tool_names = [tool.name for tool in tools]
         if len(tool_names) != len(set(tool_names)):
             duplicates = {
@@ -928,6 +956,7 @@ class AgentBase(DiscriminatedUnionMixin, ABC):
                 len(tools),
             )
             return
+        tools = self._filter_allowed_tool_types(tools)
         tool_names = [tool.name for tool in tools]
         if len(tool_names) != len(set(tool_names)):
             duplicates = {
@@ -1001,6 +1030,9 @@ class AgentBase(DiscriminatedUnionMixin, ABC):
             tools = [tool for tool in tools if pattern.match(tool.name)]
             tool_names = [tool.name for tool in tools]
 
+        tools = self._filter_allowed_tool_types(tools)
+        tool_names = [tool.name for tool in tools]
+
         with self._tools_lock:
             owned_names = {
                 name
@@ -1033,6 +1065,15 @@ class AgentBase(DiscriminatedUnionMixin, ABC):
             raise RuntimeError("Agent not initialized; call _initialize() before use")
         # Isolate readers from background MCP tool updates.
         with self._tools_lock:
+            if self.allowed_tool_types is not None:
+                registered_types = {
+                    type(tool).__name__ for tool in self._tools.values()
+                }
+                unavailable = self.allowed_tool_types - registered_types
+                if unavailable:
+                    raise ValueError(
+                        f"Allowed tool types are unavailable: {sorted(unavailable)}"
+                    )
             return dict(self._tools)
 
     # -- Capability helpers -----------------------------------------------

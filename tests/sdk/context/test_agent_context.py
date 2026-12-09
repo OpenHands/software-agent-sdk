@@ -63,6 +63,24 @@ class TestAgentContext:
         )
         assert [s.name for s in context.skills] == ["keep"]
 
+    def test_allowed_skill_names_filter_context_skills(self):
+        allowed = Skill(name="allowed", content="allowed content")
+        blocked = Skill(name="blocked", content="blocked content")
+        context = AgentContext(
+            skills=[allowed, blocked],
+            allowed_skill_names=frozenset({"allowed"}),
+        )
+
+        assert [skill.name for skill in context.skills] == ["allowed"]
+        suffix = context.get_system_message_suffix()
+        assert suffix is not None
+        assert "allowed content" in suffix
+        assert "blocked content" not in suffix
+
+    def test_allowed_skill_names_must_not_be_empty(self):
+        with pytest.raises(ValueError):
+            AgentContext(allowed_skill_names=frozenset())
+
     def test_disabled_skills_empty_keeps_all(self):
         """The default empty deny-list keeps every skill."""
         a = Skill(name="a", content="a", source="a.md", trigger=None)

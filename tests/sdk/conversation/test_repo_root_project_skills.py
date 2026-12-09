@@ -208,6 +208,61 @@ def test_disabled_skills_drops_project_skill_at_lazy_merge(tmp_path: Path):
     conversation.close()
 
 
+def test_allowed_skill_names_filter_lazily_loaded_project_skills(tmp_path: Path):
+    (tmp_path / "AGENTS.md").write_text("# Guidelines\n\nPROJECT_SKILL_SENTINEL\n")
+
+    agent = _agent(
+        AgentContext(
+            skills=[Skill(name="profile-skill", content="PROFILE_SKILL_SENTINEL")],
+            load_project_skills=True,
+            allowed_skill_names=frozenset({"agents"}),
+            current_datetime="2026-01-01T00:00:00Z",
+        )
+    )
+    conversation = LocalConversation(
+        agent=agent,
+        workspace=tmp_path,
+        persistence_dir=tmp_path / "conversation",
+        delete_on_close=True,
+    )
+    conversation.send_message("hi")
+
+    assert conversation.agent.agent_context is not None
+    assert [skill.name for skill in conversation.agent.agent_context.skills] == [
+        "agents"
+    ]
+    assert (
+        "PROJECT_SKILL_SENTINEL" in conversation.agent.agent_context.skills[0].content
+    )
+    conversation.close()
+
+
+def test_restricted_project_skill_does_not_shadow_resolved_skill(tmp_path: Path):
+    (tmp_path / "AGENTS.md").write_text("# Guidelines\n\nPROJECT_SKILL_SENTINEL\n")
+
+    agent = _agent(
+        AgentContext(
+            skills=[Skill(name="agents", content="RESOLVED_SKILL_SENTINEL")],
+            load_project_skills=True,
+            allowed_skill_names=frozenset({"agents"}),
+            current_datetime="2026-01-01T00:00:00Z",
+        )
+    )
+    conversation = LocalConversation(
+        agent=agent,
+        workspace=tmp_path,
+        persistence_dir=tmp_path / "conversation",
+        delete_on_close=True,
+    )
+    conversation.send_message("hi")
+
+    assert conversation.agent.agent_context is not None
+    assert [skill.content for skill in conversation.agent.agent_context.skills] == [
+        "RESOLVED_SKILL_SENTINEL"
+    ]
+    conversation.close()
+
+
 def test_load_project_skills_failure_does_not_block_conversation(tmp_path: Path):
     """Project-skill loading is best-effort: a load error must not break startup."""
     (tmp_path / "AGENTS.md").write_text("# Guidelines\n\nSENTINEL\n")

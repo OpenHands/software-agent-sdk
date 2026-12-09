@@ -2252,6 +2252,18 @@ export type AgentLaunchAdditions = {
    * Deployment-controlled text appended to the resolved agent's system-message suffix.
    */
   system_message_suffix_append?: string | null;
+  /**
+   * Allowed Tool Types
+   *
+   * Optional allowlist of Agent tool implementation class names. The serving runtime applies it after resolving all configured and runtime-provided tools. Unsupported agent kinds or unavailable allowlisted types fail the launch.
+   */
+  allowed_tool_types?: Array<string> | null;
+  /**
+   * Allowed Skill Names
+   *
+   * Optional allowlist of Skill names for this conversation. Applied to profile, launch-supplied, and workspace-loaded Skills. Unsupported agent kinds fail the launch. A previously resolved Skill wins a same-name conflict with a workspace or plugin Skill.
+   */
+  allowed_skill_names?: Array<string> | null;
 };
 
 /**
@@ -19561,6 +19573,18 @@ export type AgentLaunchAdditionsWritable = {
    * Deployment-controlled text appended to the resolved agent's system-message suffix.
    */
   system_message_suffix_append?: string | null;
+  /**
+   * Allowed Tool Types
+   *
+   * Optional allowlist of Agent tool implementation class names. The serving runtime applies it after resolving all configured and runtime-provided tools. Unsupported agent kinds or unavailable allowlisted types fail the launch.
+   */
+  allowed_tool_types?: Array<string> | null;
+  /**
+   * Allowed Skill Names
+   *
+   * Optional allowlist of Skill names for this conversation. Applied to profile, launch-supplied, and workspace-loaded Skills. Unsupported agent kinds fail the launch. A previously resolved Skill wins a same-name conflict with a workspace or plugin Skill.
+   */
+  allowed_skill_names?: Array<string> | null;
 };
 
 /**
