@@ -3855,8 +3855,7 @@ class LocalConversation(BaseConversation):
     def condense(self) -> None:
         """Synchronously force condense the conversation history.
 
-        If the agent is currently running, `condense()` will wait for the
-        ongoing step to finish before proceeding.
+        This does not advance the agent or execute pending actions.
 
         Raises ValueError if no compatible condenser exists.
         """

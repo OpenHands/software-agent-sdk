@@ -93,6 +93,18 @@
       "tracking": "https://github.com/OpenHands/software-agent-sdk/pull/4422"
     },
     {
+      "endpoints": [
+        "GET /api/conversations/{}/voice",
+        "POST /api/conversations/{}/voice/messages",
+        "POST /api/conversations/{}/voice/realtime",
+        "GET /api/conversations/{}/voice/realtime/{}",
+        "DELETE /api/conversations/{}/voice/realtime/{}"
+      ],
+      "reason": "Voice broker endpoints are implemented in this PR but not in the pinned server release.",
+      "owner": "OpenHands SDK maintainers",
+      "tracking": "https://github.com/OpenHands/software-agent-sdk/pull/5180"
+    },
+    {
       "endpoints": ["POST /api/conversations/{}/events/batch"],
       "reason": "Browser-safe batch-events route added with its typed client in the same change; the pinned Agent Server release predates it. The canonical GET batch operation requires a GET body that fetch/browsers reject.",
       "owner": "OpenHands TypeScript client maintainers",

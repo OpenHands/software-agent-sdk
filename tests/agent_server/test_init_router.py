@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from threading import Event
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
@@ -62,6 +63,7 @@ def _dormant_app(
     app = FastAPI()
     context = replace(build_server_context(config), vscode_service=vscode_service)
     install_server_context(app, context)
+    app.state.codex_voice = AsyncMock()
     return app
 
 
@@ -864,6 +866,7 @@ async def test_lifespan_teardown_releases_conversation_service_after_init(
     assert init_svc._started is None
     assert context.conversation_service._event_services is None
     assert context.bash_event_service._closed
+    app.state.codex_voice.close.assert_awaited_once()
 
 
 class TestSessionKeyExport:

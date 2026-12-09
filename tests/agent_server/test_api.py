@@ -659,10 +659,11 @@ class TestServiceParallelization:
             # Create a mock FastAPI app
             mock_app = AsyncMock()
             mock_app.state = SimpleNamespace(
+                codex_voice=AsyncMock(),
                 server_context=replace(
                     build_server_context(Config()),
                     vscode_service=mock_vscode_service,
-                )
+                ),
             )
 
             async with api_lifespan(mock_app):
@@ -705,6 +706,7 @@ class TestServiceParallelization:
             mock_app = AsyncMock()
             mock_backend_manager = AsyncMock()
             mock_app.state = SimpleNamespace(
+                codex_voice=AsyncMock(),
                 server_context=replace(
                     build_server_context(Config()),
                     vscode_service=mock_vscode_service,
@@ -719,6 +721,7 @@ class TestServiceParallelization:
             # Verify all services were stopped
             mock_vscode_service.stop.assert_called_once()
             mock_tool_preload_service.stop.assert_called_once()
+            mock_app.state.codex_voice.close.assert_awaited_once()
             mock_backend_manager.shutdown.assert_awaited_once()
 
     async def test_services_handle_none_values(self):
@@ -735,7 +738,7 @@ class TestServiceParallelization:
             # Create a mock FastAPI app
             mock_app = AsyncMock()
             mock_app.state = SimpleNamespace(
-                server_context=_context_without_side_services()
+                codex_voice=AsyncMock(), server_context=_context_without_side_services()
             )
 
             # This should not raise any exceptions
@@ -764,10 +767,11 @@ class TestServiceParallelization:
         ):
             mock_app = AsyncMock()
             mock_app.state = SimpleNamespace(
+                codex_voice=AsyncMock(),
                 server_context=replace(
                     _context_without_side_services(),
                     conversation_registry=cast(ConversationRegistry, registry),
-                )
+                ),
             )
 
             async with api_lifespan(mock_app):
@@ -794,7 +798,7 @@ class TestServiceParallelization:
         ):
             mock_app = AsyncMock()
             mock_app.state = SimpleNamespace(
-                server_context=_context_without_side_services()
+                codex_voice=AsyncMock(), server_context=_context_without_side_services()
             )
             async with api_lifespan(mock_app):
                 assert os.environ["TMUX_TMPDIR"] == str(expected_tmux_tmpdir)
@@ -820,7 +824,7 @@ class TestServiceParallelization:
         ):
             mock_app = AsyncMock()
             mock_app.state = SimpleNamespace(
-                server_context=_context_without_side_services()
+                codex_voice=AsyncMock(), server_context=_context_without_side_services()
             )
             async with api_lifespan(mock_app):
                 assert os.environ["TMUX_TMPDIR"] == str(user_tmux_tmpdir)
@@ -854,7 +858,7 @@ class TestServiceParallelization:
         ):
             mock_app = AsyncMock()
             mock_app.state = SimpleNamespace(
-                server_context=_context_without_side_services()
+                codex_voice=AsyncMock(), server_context=_context_without_side_services()
             )
             async with api_lifespan(mock_app):
                 assert os.environ[overridden] == "C.UTF-8"
@@ -885,7 +889,7 @@ class TestServiceParallelization:
         ):
             mock_app = AsyncMock()
             mock_app.state = SimpleNamespace(
-                server_context=_context_without_side_services()
+                codex_voice=AsyncMock(), server_context=_context_without_side_services()
             )
             async with api_lifespan(mock_app):
                 assert os.environ["TMUX_TMPDIR"] == str(substitute)
@@ -922,7 +926,7 @@ class TestServiceParallelization:
         ):
             mock_app = AsyncMock()
             mock_app.state = SimpleNamespace(
-                server_context=_context_without_side_services()
+                codex_voice=AsyncMock(), server_context=_context_without_side_services()
             )
             with caplog.at_level("WARNING"):
                 async with api_lifespan(mock_app):
@@ -951,7 +955,7 @@ class TestServiceParallelization:
         ):
             mock_app = AsyncMock()
             mock_app.state = SimpleNamespace(
-                server_context=_context_without_side_services()
+                codex_voice=AsyncMock(), server_context=_context_without_side_services()
             )
             async with api_lifespan(mock_app):
                 assert os.environ["TMUX_TMPDIR"] == str(expected_tmux_tmpdir)
