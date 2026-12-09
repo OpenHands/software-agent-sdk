@@ -2712,6 +2712,12 @@ describe('Auxiliary API clients', () => {
       updated_at: '2026-11-10T00:00:00Z',
       content: '- a\n',
     };
+    const summary = {
+      project_id: 'p-1',
+      needs_you: 2,
+      working: 1,
+      last_active_at: '2026-11-10T00:00:00Z',
+    };
     const json = (body: unknown, status = 200) =>
       new Response(JSON.stringify(body), {
         status,
@@ -2736,6 +2742,7 @@ describe('Auxiliary API clients', () => {
       () => json({ files: [memory] }),
       () => json(memory),
       () => json({ deleted: true }),
+      () => json({ summaries: [summary] }),
     ];
     global.fetch = vi.fn().mockImplementation(() => {
       const next = responses.shift();
@@ -2762,6 +2769,7 @@ describe('Auxiliary API clients', () => {
     await expect(client.listMemory('p-1')).resolves.toEqual([memory]);
     await client.writeMemory('p-1', 'MEMORY.md', '- a\n', { baseRevision: 'r1' });
     await client.deleteMemory('p-1', 'topic.md', { baseRevision: 'r2' });
+    await expect(client.listSummaries()).resolves.toEqual([summary]);
 
     const calls = (global.fetch as Mock).mock.calls.map(([url, init]) => [
       init.method,
@@ -2783,6 +2791,7 @@ describe('Auxiliary API clients', () => {
       'GET http://example.com/api/projects/p-1/memory',
       'PUT http://example.com/api/projects/p-1/memory/MEMORY.md',
       'DELETE http://example.com/api/projects/p-1/memory/topic.md?base_revision=r2',
+      'GET http://example.com/api/projects/summaries',
     ]);
     expect(JSON.parse(calls[1][2])).toEqual({ name: 'Launch', coordinator: { working_dir: '/w' } });
     expect(calls[9][2]).toBeInstanceOf(FormData);

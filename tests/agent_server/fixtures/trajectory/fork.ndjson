@@ -1,0 +1,3 @@
+{"v":1,"seq":1,"id":"a708e92001fd4969b2fb41c4f4300ea1","kind":"capture_start","time":"2026-12-08T17:44:00.625183Z","run_id":null,"data":{"capture_id":"ea11359e84584144a6df7ee7699b604a","conversation_id":"8e94fb998a5c4b86a4167dd4e479e3c9","reason":"new","sdk_version":"1.67.0"},"payloads":{}}
+{"v":1,"seq":2,"id":"c780bc22a07347bd82e21986accff7d2","kind":"fork","time":"2026-12-08T17:44:00.625404Z","run_id":null,"data":{"from_event_id":null,"source_conversation_id":"b9316480ba654bc08b2014caa50ed269"},"payloads":{}}
+{"v":1,"seq":3,"id":"fe56246f491344aa8d7d6f23764bea02","kind":"capture_end","time":"2026-12-08T17:44:00.628695Z","run_id":null,"data":{},"payloads":{}}
