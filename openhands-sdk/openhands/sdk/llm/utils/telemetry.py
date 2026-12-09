@@ -134,6 +134,14 @@ def normalize_usage(
                 if input_details is not None
                 else 0
             ),
+            cache_write_tokens=(
+                _reported_token_count(
+                    (input_details.model_extra or {}).get("cache_write_tokens")
+                )
+                or 0
+                if input_details is not None
+                else 0
+            ),
         )
 
     if isinstance(usage, Mapping):
@@ -143,11 +151,9 @@ def normalize_usage(
             return None
         input_details = usage.get("input_tokens_details")
         output_details = usage.get("output_tokens_details")
-        cached = (
-            input_details.get("cached_tokens")
-            if isinstance(input_details, Mapping)
-            else None
-        )
+        details = input_details if isinstance(input_details, Mapping) else {}
+        cached = details.get("cached_tokens")
+        written = details.get("cache_write_tokens")
         reasoning = (
             output_details.get("reasoning_tokens")
             if isinstance(output_details, Mapping)
@@ -158,6 +164,7 @@ def normalize_usage(
             completion_tokens=completion,
             reasoning_tokens=_reported_token_count(reasoning) or 0,
             cache_read_tokens=_reported_token_count(cached) or 0,
+            cache_write_tokens=_reported_token_count(written) or 0,
         )
 
     return None
