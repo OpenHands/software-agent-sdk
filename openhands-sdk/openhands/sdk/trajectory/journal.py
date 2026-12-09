@@ -616,6 +616,22 @@ def last_row(path: Path) -> tuple[int, str | None]:
     return (found[0], found[1]) if found else (0, None)
 
 
+def progress(path: Path, after: int) -> tuple[int, bool, bool]:
+    """Return the last seq, whether a run ended after ``after``, and if closed."""
+    with _read(path) as db:
+        last = db.execute(
+            "SELECT seq, kind FROM rows ORDER BY seq DESC LIMIT 1"
+        ).fetchone()
+        boundary = db.execute(
+            "SELECT 1 FROM rows WHERE seq > ? AND kind IN ('run_end', 'capture_end')"
+            " LIMIT 1",
+            (after,),
+        ).fetchone()
+    if last is None:
+        return 0, False, False
+    return last[0], boundary is not None, last[1] == "capture_end"
+
+
 def iter_rows(path: Path) -> Iterator[bytes]:
     """Yield every encoded row, without the trailing newline."""
     with _read(path) as db:

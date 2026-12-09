@@ -85,6 +85,7 @@ from openhands.agent_server.telemetry import (
 )
 from openhands.agent_server.telemetry.sanitizer import model_family, safe_token
 from openhands.agent_server.title_executor import TitleExecutor
+from openhands.agent_server.trajectory_upload import TrajectoryUploader
 from openhands.agent_server.utils import safe_rmtree, utc_now
 from openhands.sdk import LLM, Event, Message, TextContent
 from openhands.sdk.agent import ACPAgent
@@ -128,7 +129,9 @@ from openhands.sdk.tool.client_tool import register_client_tools
 from openhands.sdk.tool.registry import get_tool_module_qualnames, is_tool_available
 from openhands.sdk.trajectory.capture import (
     bind_capture,
+    capture_enabled,
     delete_journals,
+    suppress_capture,
 )
 from openhands.sdk.utils.cipher import Cipher
 from openhands.sdk.utils.pydantic_secrets import cipher_context, client_context
@@ -650,6 +653,7 @@ class ConversationService:
     )
     _lease_renewal_task: asyncio.Task | None = field(default=None, init=False)
     _eviction_task: asyncio.Task | None = field(default=None, init=False)
+    _trajectory_uploader: TrajectoryUploader | None = field(default=None, init=False)
     # Set by get_instance(), once the projects store has its config: catch up
     # on coordinator updates a restart left undelivered.
     reconcile_projects_on_start: bool = False
@@ -2059,6 +2063,7 @@ class ConversationService:
                         self._delete_broken_conversation_dir, conversation_id
                     ):
                         return False
+                    await _delete_journals(conversation_id)
                     event_services.pop(conversation_id, None)
                     self._broken_metadata.pop(conversation_id, None)
                     self._conversation_records.pop(conversation_id, None)
@@ -2067,10 +2072,11 @@ class ConversationService:
                 if event_service is None and record is None:
                     return False
 
-            event_service = await self._get_or_load_event_service_locked(
-                conversation_id,
-                require_runtime_bindings=False,
-            )
+            with suppress_capture():
+                event_service = await self._get_or_load_event_service_locked(
+                    conversation_id,
+                    require_runtime_bindings=False,
+                )
             if event_service is None:
                 return False
 
@@ -2117,7 +2123,7 @@ class ConversationService:
                 event_service.conversation_dir,
                 f"conversation directory for {conversation_id}",
             )
-            await asyncio.to_thread(delete_journals, str(conversation_id))
+            await _delete_journals(conversation_id)
             worktree_dir = self._worktree_dir(event_service.stored)
             # Forks share their source's worktree; the last one deleted removes it.
             if worktree_dir is not None and not any(
@@ -2332,7 +2338,10 @@ class ConversationService:
             fork_agent = cast(AgentBase, fork_conv.agent)
             fork_workspace = fork_conv.workspace
             fork_conv.delete_on_close = False
-            fork_conv.close()
+            if capture_enabled():
+                await asyncio.to_thread(fork_conv.close)
+            else:
+                fork_conv.close()
 
             # _start_event_service will resume from the persisted fork directory.
             # Copy the source's stored metadata so request-level configuration
@@ -2561,6 +2570,7 @@ class ConversationService:
         if self.reconcile_projects_on_start:
             self.projects.catch_up()
 
+        self._trajectory_uploader = TrajectoryUploader.start(self.session_api_key)
         return self
 
     async def _renew_all_leases_loop(self) -> None:
@@ -2710,6 +2720,9 @@ class ConversationService:
                 self._event_services = None
                 self._conversation_records = {}
                 self._credential_bindings = {}
+        if self._trajectory_uploader is not None:
+            await self._trajectory_uploader.close()
+            self._trajectory_uploader = None
         if self._run_executor is not None:
             self._run_executor.shutdown(wait=False)
             self._run_executor = None
@@ -2976,6 +2989,11 @@ class _EventSubscriber(Subscriber):
             return
         self.service.stored.updated_at = utc_now()
         update_last_execution_time()
+
+
+async def _delete_journals(conversation_id: UUID) -> None:
+    if capture_enabled():
+        await asyncio.to_thread(delete_journals, str(conversation_id))
 
 
 @observe(

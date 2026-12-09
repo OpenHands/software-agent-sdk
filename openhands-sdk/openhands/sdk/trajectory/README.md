@@ -125,7 +125,7 @@ Base URL `OPENHANDS_TRAJECTORY_CLOUD_URL` (`<web_url>/api/v1/webhooks`), header
 |---|---|---|
 | `200 {"acked_through": M}` | stored (M ≥ L) | continue from M+1 |
 | `409 {"acked_through": M}` | N ≠ M+1 (lost ack, re-batching) | continue from M+1 |
-| `410` | stop: capture off in Cloud, unsupported storage, conversation without owner | stop this capture for the process lifetime |
+| `410` | stop: capture off in Cloud, unsupported storage, conversation without owner | stop this capture for the process lifetime; delete the journal once it has `capture_end` |
 | `413`, `422` | malformed or oversized batch, or different bytes for an already stored range (sender bug or local corruption) | log an error, back off 1 h |
 | `401`, `403`, `429`, `5xx`, network | transient (a busy receiver answers `503` with `Retry-After: 5`) | exponential backoff with jitter, cap 5 min, honor `Retry-After` |
 
@@ -137,8 +137,19 @@ One uploader per agent-server scans the spool, independent of which
 conversations are loaded. It keeps one request in flight per capture and a
 small global limit, and sends when there are new rows and 15 s passed, a run
 ended, or the capture closed. A write never triggers a request. After
-`capture_end` is acknowledged it deletes the journal and its lock. Shutdown
-makes one bounded attempt (≤ 3 s in total).
+`capture_end` is acknowledged it deletes the journal and its lock. If Cloud
+acknowledges more rows than the journal holds (a journal restored from an
+older copy), it logs an error and renames the journal `*.held` once no writer
+holds it; the next load starts a new capture. A journal it cannot read is
+retried later (after 1 h if SQLite reports it corrupt); only the writer sets
+corrupt journals aside. Shutdown makes one bounded attempt (≤ 3 s in total),
+deleting journals whose `capture_end` it gets acknowledged.
+
+Known gap: Cloud revokes the session key before it pauses or deletes a
+sandbox, so that attempt gets `401`. After a pause, the resumed sandbox sends
+the rest. After a delete, or a pause never resumed, the rows since the last
+upload and `capture_end` are lost, and the export tags the capture as open
+(#7437).
 
 ## Storage (Cloud)
 
@@ -166,3 +177,5 @@ In the event-store bucket, never touching event objects:
   deduplicated by `event_id`); a fork links to its source conversation.
 - Problems are tags, never errors: no `capture_end` (open capture), `seq` gaps,
   missing payloads, `capture_gap` rows. Several captures are not a problem.
+- `tests/agent_server/fixtures/trajectory/*.ndjson` are golden journals made by a
+  real capture (tool call, retry, streamed call, `spool_lost`, fork).
