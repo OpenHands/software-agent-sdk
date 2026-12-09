@@ -1,6 +1,7 @@
 """The parts of ChatGPT-subscription access a program can reach without an
 interactive login: cached credentials, the LLM `subscription_login` returns,
-the parameters it sends, serialization and env rehydration.
+the parameters it sends (with and without a configured `reasoning_effort`),
+serialization and env rehydration.
 
 Usage: subscription.py
 
@@ -45,6 +46,7 @@ out["login_error"] = err
 if llm is not None:
     out |= {
         "is_subscription": llm.is_subscription,
+        "reasoning_effort": llm.reasoning_effort,
         "model": llm.model,
         "base_url": llm.base_url,
         "stream": llm.stream,
@@ -105,6 +107,42 @@ if llm is not None:
             == "Bearer cached-access-token",
             "originator": headers.get("originator"),
         }
+
+    # A configured reasoning effort is forwarded; a reasoning summary is not.
+    effort_llm, err = attempt(
+        lambda: LLM.subscription_login(
+            vendor="openai",
+            model="gpt-5.5",
+            reasoning_effort="high",
+            reasoning_summary="detailed",
+        )
+    )
+    out["effort"] = {"login_error": err}
+    if effort_llm is not None:
+        with FakeProvider([{"text": "codex reply"}]) as server:
+            local = effort_llm.model_copy(update={"base_url": server.url})
+            _, err = attempt(lambda: local.responses(messages, on_token=lambda _e: None))
+            body = server.requests[-1]["body"] if server.requests else {}
+        out["effort"] |= {
+            "configured": effort_llm.reasoning_effort,
+            "error": err,
+            "reasoning": body.get("reasoning"),
+            "include_sent": "include" in body,
+        }
+    # A saved subscription config is rebuilt with the effort it was given, and
+    # with none when it set none.
+    from openhands.sdk.llm.auth.openai import create_subscription_llm_from_config
+
+    out["restored_effort"] = {}
+    for label, extra in (("set", {"reasoning_effort": "xhigh"}), ("unset", {})):
+        restored, err = attempt(
+            lambda extra=extra: create_subscription_llm_from_config(
+                LLM(model="openai/gpt-5.5", auth_type="subscription", **extra)
+            )
+        )
+        out["restored_effort"][label] = (
+            restored.reasoning_effort if restored is not None else err
+        )
 
     dumped = llm.model_dump_json()
     restored = LLM.model_validate_json(dumped)

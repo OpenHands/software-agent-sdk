@@ -1,8 +1,11 @@
 # Authentication and workspace sessions
 
 How a consumer proves who it is. A server configured with session API keys
-accepts exactly one HTTP credential on its `/api/*` routes, the
-`X-Session-API-Key` header, and answers 401 to everything else. Its
+accepts the `X-Session-API-Key` header on its `/api/*` routes and answers
+401 to everything else; a server configured with public keys also accepts a
+short-lived JWT signed by the matching private key as
+`Authorization: Bearer` there (and, with the `init` scope, on
+`POST /api/init`), but nowhere else. Its
 WebSockets authenticate with a first frame `{"type": "auth",
 "session_api_key": ...}` (the query parameter and header forms are deprecated
 but still work). Several keys can be valid at once, so keys can be rotated
@@ -12,14 +15,14 @@ exchanges the header for an HttpOnly cookie that only the workspace file
 routes honor, and `DELETE` clears it. CORS decides which browser origins may
 call the API with credentials.
 
-Source: `openhands-agent-server/openhands/agent_server/auth_router.py`, `openhands-agent-server/openhands/agent_server/dependencies.py`, `openhands-agent-server/openhands/agent_server/middleware.py`, `openhands-agent-server/openhands/agent_server/sockets.py`, `openhands-agent-server/openhands/agent_server/config.py`, `openhands-agent-server/openhands/agent_server/env_parser.py`, `openhands-agent-server/openhands/agent_server/__main__.py`, `openhands-sdk/openhands/sdk/utils/command.py`
+Source: `openhands-agent-server/openhands/agent_server/auth_router.py`, `openhands-agent-server/openhands/agent_server/dependencies.py`, `openhands-agent-server/openhands/agent_server/middleware.py`, `openhands-agent-server/openhands/agent_server/sockets.py`, `openhands-agent-server/openhands/agent_server/config.py`, `openhands-agent-server/openhands/agent_server/env_parser.py`, `openhands-agent-server/openhands/agent_server/__main__.py`, `openhands-sdk/openhands/sdk/utils/command.py`, `openhands-agent-server/openhands/agent_server/auth.py`, `openhands-agent-server/openhands/agent_server/jwt_auth.py`, `openhands-sdk/openhands/sdk/utils/internal_credential.py`
 
 Routes: `POST /api/auth/workspace-session`, `DELETE /api/auth/workspace-session`
 
 ## Sub-features
 
 - `F02.http-key-required`: with keys configured, `/api/*` routes answer 401 `{"detail": "Unauthorized"}` to a missing or wrong `X-Session-API-Key` and serve requests that carry the run's key.
-- `F02.http-header-only`: regular `/api/*` routes accept the key only in the header: the workspace cookie, the `session_api_key` query parameter and `Authorization: Bearer` all get 401.
+- `F02.http-header-only`: regular `/api/*` routes accept the key only in the header: the workspace cookie, the `session_api_key` query parameter and the key as `Authorization: Bearer` all get 401.
 - `F02.ws-first-frame`: a first frame `{"type": "auth", "session_api_key": K}` authenticates `/sockets/events/{id}`, `/sockets/session/{id}` and `/sockets/bash-events`.
 - `F02.ws-first-frame-reject`: a wrong key, a wrong `type`, a missing key or a non-object first frame closes the socket with 4001 `Authentication failed`, before the conversation is looked up.
 - `F02.ws-auth-timeout`: a socket that sends no first frame is closed with 4001 after about 10 seconds.
@@ -40,11 +43,15 @@ Routes: `POST /api/auth/workspace-session`, `DELETE /api/auth/workspace-session`
 - `F02.default-bind`: a server started without `--host` listens on `127.0.0.1` when no session key is configured and on `0.0.0.0` when one is; `--host 0.0.0.0` without a key refuses to start unless `OH_AUTH_DISABLED=true`, which binds and logs a warning.
 - `F02.workspace-cookie-root-path`: behind a path prefix (`OH_WEB_URL` with a path), a cookie minted through the prefixed URL is sent back by the browser to the prefixed workspace file URLs.
 - `F02.workspace-session-ipv6-loopback`: a mint reached through the IPv6 loopback (`Host: [::1]:PORT`) gets `Secure; Partitioned`, like `localhost` and `127.0.0.1`.
+- `F02.jwt-bearer`: with public keys configured (`OH_AUTH_PUBLIC_KEYS_N_KID`, `_PUBLIC_KEY`, `_ISSUER`, `_AUDIENCE`), `/api/*` routes accept `Authorization: Bearer <JWT>` signed by one of them (ES384 with a P-384 PEM key, EdDSA with an Ed25519 JWK) with matching `iss`/`aud`, `exp`/`nbf` and `scope: api`, alongside the session key; a server with only public keys requires a credential.
+- `F02.jwt-reject`: an expired or not-yet-valid token, a wrong `iss` or `aud`, an unknown `kid`, a signature from another key, `alg: none`, HS256 forged with the public key, a missing `exp` or `scope`, a scope the route or key does not allow, and a lifetime over `auth_token_max_lifetime_seconds` all get 401.
+- `F02.jwt-http-only`: a valid JWT opens only the header-authenticated `/api/*` routes: the workspace-session mint answers 401 with no cookie, the workspace file routes, the `/v1/*` gateway and WebSocket first frames refuse it.
+- `F02.jwt-init-scope`: on a dormant `--deferred-init` server whose key allows `init`, `POST /api/init` accepts a JWT with `scope: init` and initializes the server; an `api`-scoped token gets 401.
 
 ## How to get to it (agent POV)
 
 - REST: every `/api/*` route takes `X-Session-API-Key` when keys are
-  configured. The probes and `/server_info` (F01) and `GET /api/init` need no
+  configured, and `Authorization: Bearer <JWT>` when public keys are. The probes and `/server_info` (F01) and `GET /api/init` need no
   key; the OpenAI-compatible `/v1/*` gateway also accepts
   `Authorization: Bearer` (its own family). An unknown `/api` path is 404 even
   without a key.
@@ -69,7 +76,13 @@ Routes: `POST /api/auth/workspace-session`, `DELETE /api/auth/workspace-session`
   `ConversationEventStream` authenticates with the first frame, while
   `BashWebSocketClient` still uses the deprecated query parameter.
 - Configuration: `OH_SESSION_API_KEYS_0..N` (or `session_api_keys` in the
-  config file), legacy `SESSION_API_KEY`; CORS: `OH_ALLOW_CORS_ORIGINS_0..N`,
+  config file), legacy `SESSION_API_KEY`; JWT public keys:
+  `OH_AUTH_PUBLIC_KEYS_N_KID`, `_PUBLIC_KEY` (PEM or one JWK as JSON; EC
+  P-384 or Ed25519/Ed448, private keys refused), `_ISSUER`, `_AUDIENCE`,
+  `_SCOPES_M` (default `api`; `init` for `POST /api/init`), plus
+  `OH_AUTH_TOKEN_MAX_LIFETIME_SECONDS` (3600) and
+  `OH_AUTH_TOKEN_LEEWAY_SECONDS` (30) (`auth_public_keys` and friends in
+  the config file); CORS: `OH_ALLOW_CORS_ORIGINS_0..N`,
   `OH_ALLOW_CORS_ORIGIN_REGEX`, `DOCKER_HOST_ADDR`; `OH_WEB_URL` with a path
   sets the app's root path.
 - Command line: `python -m openhands.agent_server [--host H] [--port 8000]`
@@ -356,14 +369,15 @@ Preconditions:
 
   Needs: `tmux`
   ```sh
-  KEY=$(cat "$AGENT_SERVER_VERIFY_RUN/private/session_api_key")
-  SECRET=$(cat "$AGENT_SERVER_VERIFY_RUN/private/secret_key")
+  # Leading dashes are stripped so argparse never reads a value as a flag.
+  KEY_TAIL=$(sed 's/^-*//' "$AGENT_SERVER_VERIFY_RUN/private/session_api_key")
+  SECRET_TAIL=$(sed 's/^-*//' "$AGENT_SERVER_VERIFY_RUN/private/secret_key")
   control-agent-server api POST /api/bash/execute_bash_command --json '{"command":"env"}' --expect 200 \
     --check exit_code eq 0 --check stdout contains PATH= \
     --check stdout not-contains OH_SESSION_API_KEYS --check stdout not-contains SESSION_API_KEY \
     --check stdout not-contains OH_SECRET_KEY --check stdout not-contains qa-f02-second-key \
-    --check stdout not-contains "$KEY" --check stdout not-contains "$SECRET" --save F02.keys-hidden-from-commands/env
-  unset KEY SECRET
+    --check stdout not-contains "$KEY_TAIL" --check stdout not-contains "$SECRET_TAIL" --save F02.keys-hidden-from-commands/env
+  unset KEY_TAIL SECRET_TAIL
   ```
   The command's environment has none of the key variables or values (the
   run's current key, the second key from `F02.multiple-keys` and the secret
@@ -456,9 +470,10 @@ Preconditions:
   the socket accepts it); `env` runs (exit 0, `PATH=` in its output) and
   shows neither the variable nor its value.
 - **Default bind address (`F02.default-bind`).** Start this checkout's
-  server three times without the launcher, as an operator would, each in its
+  server four times without the launcher, as an operator would, each in its
   own private network namespace: no key and no `--host`, a key and no
-  `--host`, and no key with an explicit `--host 0.0.0.0`.
+  `--host`, no key with an explicit `--host 0.0.0.0`, and the same with
+  `OH_AUTH_DISABLED=true`.
   ```sh
   QA_F02_PYTHON="$(jq -r .checkout "$AGENT_SERVER_VERIFY_RUN/run.json")/.venv/bin/python"
   control-agent-server exec --save F02.default-bind/no-key --expect-output 'Starting OpenHands Agent Server on 127.0.0.1:8000' \
@@ -467,15 +482,20 @@ Preconditions:
   control-agent-server exec --save F02.default-bind/with-key --expect-output 'Starting OpenHands Agent Server on 0.0.0.0:8000' \
     --expect-output 'listening on 0.0.0.0:8000' --reject-output 'Binding to all interfaces' -- \
     unshare -rn env -i PATH="$PATH" QA_F02_PYTHON="$QA_F02_PYTHON" OH_SESSION_API_KEYS_0=qa-f02-bind-key bash "$F02/bind.sh" "$F02/bind-key"
-  control-agent-server exec --save F02.default-bind/wildcard-no-key --expect-output 'listening on 0.0.0.0:8000' \
-    --expect-output 'Binding to all interfaces (0.0.0.0) without a session API key' -- \
-    unshare -rn env -i PATH="$PATH" QA_F02_PYTHON="$QA_F02_PYTHON" bash "$F02/bind.sh" "$F02/bind-wildcard" --host 0.0.0.0
+  control-agent-server exec --save F02.default-bind/wildcard-no-key \
+    --expect-output 'Refusing to start on 0.0.0.0 without a credential' --expect-output 'bind.sh exit 1' --reject-output 'listening on' -- \
+    unshare -rn env -i PATH="$PATH" QA_F02_PYTHON="$QA_F02_PYTHON" bash -c 'bash "$1/bind.sh" "$1/bind-wildcard" --host 0.0.0.0 2>&1; echo "bind.sh exit $?"' _ "$F02"
+  control-agent-server exec --save F02.default-bind/wildcard-auth-disabled --expect-output 'listening on 0.0.0.0:8000' \
+    --expect-output 'OH_AUTH_DISABLED is set and no credential is configured' -- \
+    unshare -rn env -i PATH="$PATH" QA_F02_PYTHON="$QA_F02_PYTHON" OH_AUTH_DISABLED=true bash "$F02/bind.sh" "$F02/bind-auth-disabled" --host 0.0.0.0
   ```
   Without keys the server listens on `127.0.0.1:8000` only; with
   `OH_SESSION_API_KEYS_0` it listens on every interface (`0.0.0.0`), and
-  neither logs the warning. An explicit `--host 0.0.0.0` without a key is
-  honored (it listens on `0.0.0.0`) and logs `Binding to all interfaces
-  (0.0.0.0) without a session API key`. The address comes from the kernel's
+  neither logs a warning. An explicit `--host 0.0.0.0` without a key exits
+  before binding with `Refusing to start on 0.0.0.0 without a credential`
+  (no listening socket). With `OH_AUTH_DISABLED=true` it starts, listens on
+  `0.0.0.0` and logs `OH_AUTH_DISABLED is set and no credential is
+  configured`. The address comes from the kernel's
   socket table (`/proc/net/tcp`), not only from the startup line. The
   namespace keeps the unauthenticated wildcard server unreachable from
   outside, and `env -i` keeps this shell's `OH_*` variables away from it.
@@ -538,6 +558,181 @@ Preconditions:
   server's origin, so its file previews load. Cross-site embedding on plain
   HTTP stays unsupported. The same host behind HTTPS (`X-Forwarded-Proto:
   https`) gets `SameSite=none; Secure; Partitioned`, like loopback.
+
+- **Signed bearer tokens (`F02.jwt-bearer`).** An issuer holds the private
+  keys; the server gets only the public ones. `jwt.py` (written here, run
+  with the checkout's Python and its `joserfc`) generates an EC P-384 key, an
+  Ed25519 key and an unrelated P-384 key under `$F02/jwt-keys`, and mints one
+  token per variant: `ok` is ES384 with `kid: qa-ec`, `iss:
+  https://qa-issuer.example`, `aud: qa-agent-server`, `scope: api`,
+  `nbf` now and `exp` in five minutes; `ed` is the same claims as EdDSA with
+  `kid: qa-ed`; every other variant changes exactly one thing. The run
+  restarts with both public keys (the EC one as PEM, the Ed25519 one as a
+  JWK) and keeps its session key; a second server gets only the EC key.
+  ```sh
+  cat > "$F02/jwt.py" <<'EOF'
+  # jwt.py keygen DIR | jwt.py token DIR VARIANT
+  import base64, hashlib, hmac, json, sys, time
+  from pathlib import Path
+  from joserfc import jwk, jwt
+  cmd, d = sys.argv[1], Path(sys.argv[2])
+  if cmd == "keygen":
+      d.mkdir(parents=True, exist_ok=True)
+      for name, key in (("ec", jwk.ECKey.generate_key("P-384")), ("ed", jwk.OKPKey.generate_key("Ed25519")), ("other", jwk.ECKey.generate_key("P-384"))):
+          (d / f"{name}.private.json").write_text(json.dumps(key.as_dict(private=True)))
+          (d / f"{name}.public.pem").write_bytes(key.as_pem(private=False))
+          (d / f"{name}.public.json").write_text(json.dumps(key.as_dict(private=False)))
+      sys.exit(0)
+  v = sys.argv[3]
+  now = int(time.time())
+  claims = {"iss": "https://qa-issuer.example", "aud": "qa-agent-server", "sub": "qa-f02-user", "scope": "api", "nbf": now - 5, "exp": now + 300}
+  keyname, alg, kid = "ec", "ES384", "qa-ec"
+  if v == "ed": keyname, alg, kid = "ed", "EdDSA", "qa-ed"
+  elif v == "expired": claims.update(nbf=now - 600, exp=now - 300)
+  elif v == "not-yet": claims.update(nbf=now + 600, exp=now + 900)
+  elif v == "wrong-iss": claims["iss"] = "https://qa-other-issuer.example"
+  elif v == "wrong-aud": claims["aud"] = "qa-other-audience"
+  elif v == "unknown-kid": kid = "qa-unknown"
+  elif v == "wrong-key": keyname = "other"
+  elif v == "no-scope": del claims["scope"]
+  elif v == "init-scope": claims["scope"] = "init"
+  elif v == "api-init-scope": claims["scope"] = "api init"
+  elif v == "too-long": claims["exp"] = now + 7200
+  elif v == "no-exp": del claims["exp"]
+  elif v not in ("ok", "none", "hs256"): sys.exit(f"unknown variant {v}")
+  seg = lambda o: base64.urlsafe_b64encode(json.dumps(o).encode()).rstrip(b"=").decode()
+  if v == "none":
+      print(f"{seg({'alg': 'none', 'kid': kid})}.{seg(claims)}.")
+  elif v == "hs256":  # forged with the public key as the HMAC secret
+      signing = f"{seg({'alg': 'HS256', 'kid': kid, 'typ': 'JWT'})}.{seg(claims)}"
+      mac = hmac.new((d / "ec.public.pem").read_bytes(), signing.encode(), hashlib.sha256).digest()
+      print(f"{signing}.{base64.urlsafe_b64encode(mac).rstrip(b'=').decode()}")
+  else:
+      key = jwk.import_key(json.loads((d / f"{keyname}.private.json").read_text()))
+      print(jwt.encode({"alg": alg, "kid": kid}, claims, key, algorithms=[alg]))
+  EOF
+  QA_F02_PYTHON="$(jq -r .checkout "$AGENT_SERVER_VERIFY_RUN/run.json")/.venv/bin/python"
+  "$QA_F02_PYTHON" -I -W ignore "$F02/jwt.py" keygen "$F02/jwt-keys"
+  control-agent-server restart --env OH_AUTH_PUBLIC_KEYS_0_KID=qa-ec --env "OH_AUTH_PUBLIC_KEYS_0_PUBLIC_KEY=$(cat "$F02/jwt-keys/ec.public.pem")" \
+    --env OH_AUTH_PUBLIC_KEYS_0_ISSUER=https://qa-issuer.example --env OH_AUTH_PUBLIC_KEYS_0_AUDIENCE=qa-agent-server \
+    --env OH_AUTH_PUBLIC_KEYS_1_KID=qa-ed --env "OH_AUTH_PUBLIC_KEYS_1_PUBLIC_KEY=$(cat "$F02/jwt-keys/ed.public.json")" \
+    --env OH_AUTH_PUBLIC_KEYS_1_ISSUER=https://qa-issuer.example --env OH_AUTH_PUBLIC_KEYS_1_AUDIENCE=qa-agent-server
+  TOK=$("$QA_F02_PYTHON" -I -W ignore "$F02/jwt.py" token "$F02/jwt-keys" ok)
+  control-agent-server api GET "/api/conversations/$CID" --auth none --header "Authorization: Bearer $TOK" --expect 200 --check id eq "$CID" --save F02.jwt-bearer/es384
+  control-agent-server api GET /api/conversations/search --auth none --header "Authorization: Bearer $TOK" --expect 200 --check items len-ge 1
+  TOK=$("$QA_F02_PYTHON" -I -W ignore "$F02/jwt.py" token "$F02/jwt-keys" ed)
+  control-agent-server api GET /api/conversations/count --auth none --header "Authorization: Bearer $TOK" --expect 200 --check . ge 1 --save F02.jwt-bearer/eddsa
+  control-agent-server api GET /api/conversations/count --auth none --expect 401
+  control-agent-server api GET /api/conversations/count --expect 200
+  control-agent-server api GET /openapi.json --auth none --max-chars 200 --check components.securitySchemes.HTTPBearer.scheme eq bearer \
+    --check components.securitySchemes.APIKeyHeader.name eq X-Session-API-Key
+  JWTONLY=$(control-agent-server launch --new --no-auth --name f02-jwt-only --env OH_AUTH_PUBLIC_KEYS_0_KID=qa-ec \
+    --env "OH_AUTH_PUBLIC_KEYS_0_PUBLIC_KEY=$(cat "$F02/jwt-keys/ec.public.pem")" \
+    --env OH_AUTH_PUBLIC_KEYS_0_ISSUER=https://qa-issuer.example --env OH_AUTH_PUBLIC_KEYS_0_AUDIENCE=qa-agent-server --print-run)
+  trap 'control-agent-server stop --run "$JWTONLY" >/dev/null' EXIT
+  control-agent-server api GET /api/conversations/count --run "$JWTONLY" --auth none --expect 401 --check detail eq Unauthorized --save F02.jwt-bearer/jwt-only-no-credential
+  TOK=$("$QA_F02_PYTHON" -I -W ignore "$F02/jwt.py" token "$F02/jwt-keys" ok)
+  control-agent-server api GET /api/conversations/count --run "$JWTONLY" --auth none --header "Authorization: Bearer $TOK" --expect 200 --save F02.jwt-bearer/jwt-only-token
+  control-agent-server api GET /api/settings --run "$JWTONLY" --auth none --header "Authorization: Bearer $TOK" --expect 200
+  control-agent-server stop --run "$JWTONLY"
+  unset TOK
+  ```
+  Both tokens read the conversation list (ES384 and EdDSA, each selected by
+  its `kid`), and the session key keeps working beside them; no credential
+  is still 401. The OpenAPI document declares both schemes (`APIKeyHeader`
+  for `X-Session-API-Key`, `HTTPBearer`). The second server has no session key at all, yet it is not
+  open: without a credential it answers 401 `{"detail": "Unauthorized"}`,
+  and the same token gets 200 there too.
+- **Tokens that fail verification (`F02.jwt-reject`).** One change per
+  token against the `ok` token's claims, after a positive control.
+
+  Requires: `F02.jwt-bearer`
+  ```sh
+  jwt_status() { control-agent-server api GET /api/conversations/count --auth none --header "Authorization: Bearer $("$QA_F02_PYTHON" -I -W ignore "$F02/jwt.py" token "$F02/jwt-keys" "$1")" --expect "$2" --check-header set-cookie missing "${@:3}"; }
+  jwt_status ok 200
+  jwt_status expired 401 --check detail eq Unauthorized --save F02.jwt-reject/expired
+  jwt_status not-yet 401
+  jwt_status wrong-iss 401 --save F02.jwt-reject/wrong-iss
+  jwt_status wrong-aud 401 --save F02.jwt-reject/wrong-aud
+  jwt_status unknown-kid 401 --save F02.jwt-reject/unknown-kid
+  jwt_status wrong-key 401 --save F02.jwt-reject/wrong-signing-key
+  jwt_status none 401 --save F02.jwt-reject/alg-none
+  jwt_status hs256 401 --save F02.jwt-reject/hs256-public-key
+  jwt_status no-scope 401 --save F02.jwt-reject/no-scope
+  jwt_status init-scope 401 --save F02.jwt-reject/init-scope
+  jwt_status api-init-scope 401 --save F02.jwt-reject/scope-not-allowed-by-key
+  jwt_status too-long 401 --save F02.jwt-reject/lifetime-over-max
+  jwt_status no-exp 401
+  control-agent-server api GET /api/conversations/count --auth none --header 'Authorization: Bearer qa-f02-not-a-jwt' --expect 401
+  control-agent-server logs --grep 'Bearer token rejected' --expect-min 5
+  ```
+  Only the `ok` token gets 200; every other variant is 401
+  `{"detail": "Unauthorized"}`: expired, not yet valid, wrong issuer or
+  audience, a `kid` no key has, a valid ES384 signature from a key the server
+  does not have, the unsigned `alg: none`, an HS256 token whose HMAC secret is
+  the server's own public PEM, no `scope`, `scope: init` (the `/api/*` routes
+  need `api`), `scope: api init` (this key allows only the default `api`, and
+  a token claiming any scope outside the key's list is refused), a two-hour
+  lifetime (the default maximum is 3600 seconds) and no `exp`. The server
+  logs `Bearer token rejected: ...` with the reason at INFO; the response
+  never says which check failed.
+- **JWTs reach only the header-authenticated API (`F02.jwt-http-only`).**
+  Present the `ok` token everywhere else a credential is accepted, each next
+  to a positive control with the session key.
+
+  Requires: `F02.jwt-bearer`
+  ```sh
+  TOK=$("$QA_F02_PYTHON" -I -W ignore "$F02/jwt.py" token "$F02/jwt-keys" ok)
+  control-agent-server api GET /api/conversations/count --auth none --header "Authorization: Bearer $TOK" --expect 200
+  control-agent-server api POST /api/auth/workspace-session --auth none --header "Authorization: Bearer $TOK" --expect 401 --check detail eq Unauthorized \
+    --check-header set-cookie missing --save F02.jwt-http-only/mint
+  control-agent-server api POST /api/auth/workspace-session --expect 204 --check-header set-cookie contains oh_workspace_session_key=
+  control-agent-server api GET "/api/conversations/$CID/workspace/qa-f02.html" --auth none --header "Authorization: Bearer $TOK" --expect 401 --save F02.jwt-http-only/workspace-file
+  control-agent-server api GET "/api/conversations/$CID/workspace/qa-f02.html" --expect 200
+  control-agent-server api GET /v1/models --auth none --header "Authorization: Bearer $TOK" --expect 401 --save F02.jwt-http-only/v1-models
+  control-agent-server api GET /v1/models --auth bearer --expect 200
+  control-agent-server ws listen "/sockets/events/$CID" --auth none --send '{"type":"auth","session_api_key":"'"$TOK"'"}' --expect-close 4001 --duration 10 --save F02.jwt-http-only/ws-first-frame
+  control-agent-server ws listen "/sockets/events/$CID" --until-kind ConversationStateUpdateEvent --duration 15
+  unset TOK
+  ```
+  The token that reads the API is refused everywhere else: the cookie mint
+  answers 401 with no `Set-Cookie` (a JWT caller has no session key to turn
+  into a cookie), the workspace file routes (header or cookie only) answer
+  401, the `/v1` gateway reads its Bearer value as a session key and answers
+  401, and a WebSocket first frame carrying the token is closed with 4001.
+  The session key opens each of them. A server configured with only public
+  keys therefore has no usable WebSocket or workspace cookie.
+- **The `init` scope opens `POST /api/init` (`F02.jwt-init-scope`).** A
+  second, dormant server whose EC key allows both scopes.
+
+  Requires: `F02.jwt-bearer`
+  ```sh
+  DORMANT=$(control-agent-server launch --new --no-auth --deferred-init --name f02-jwt-init --env OH_AUTH_PUBLIC_KEYS_0_KID=qa-ec \
+    --env "OH_AUTH_PUBLIC_KEYS_0_PUBLIC_KEY=$(cat "$F02/jwt-keys/ec.public.pem")" \
+    --env OH_AUTH_PUBLIC_KEYS_0_ISSUER=https://qa-issuer.example --env OH_AUTH_PUBLIC_KEYS_0_AUDIENCE=qa-agent-server \
+    --env OH_AUTH_PUBLIC_KEYS_0_SCOPES_0=api --env OH_AUTH_PUBLIC_KEYS_0_SCOPES_1=init --print-run)
+  trap 'control-agent-server stop --run "$DORMANT" >/dev/null' EXIT
+  API_TOK=$("$QA_F02_PYTHON" -I -W ignore "$F02/jwt.py" token "$F02/jwt-keys" ok)
+  INIT_TOK=$("$QA_F02_PYTHON" -I -W ignore "$F02/jwt.py" token "$F02/jwt-keys" init-scope)
+  control-agent-server api GET /api/init --run "$DORMANT" --auth none --check state eq dormant
+  control-agent-server api POST /api/init --run "$DORMANT" --auth none --json '{}' --expect 401
+  control-agent-server api POST /api/init --run "$DORMANT" --auth none --header "Authorization: Bearer $API_TOK" --json '{}' --expect 401 --save F02.jwt-init-scope/api-scope
+  control-agent-server api POST /api/init --run "$DORMANT" --auth none --header "Authorization: Bearer $INIT_TOK" --json '{"bogus":1}' --expect 422 --check 'detail.0.type' eq extra_forbidden
+  control-agent-server api GET /api/init --run "$DORMANT" --auth none --check state eq dormant
+  control-agent-server api POST /api/init --run "$DORMANT" --auth none --header "Authorization: Bearer $INIT_TOK" --json '{}' --expect 200 --save F02.jwt-init-scope/init-scope
+  control-agent-server api GET /api/init --run "$DORMANT" --auth none --check state eq ready --until-ok 60
+  control-agent-server api GET /api/conversations/count --run "$DORMANT" --auth none --header "Authorization: Bearer $API_TOK" --expect 200
+  control-agent-server api GET /api/conversations/count --run "$DORMANT" --auth none --header "Authorization: Bearer $INIT_TOK" --expect 401
+  control-agent-server api GET /api/conversations/count --run "$DORMANT" --auth none --expect 401
+  control-agent-server stop --run "$DORMANT"
+  unset API_TOK INIT_TOK
+  ```
+  With no credential and with an `api`-scoped token the init call is 401.
+  The `init`-scoped token passes authentication (a bad body is then 422 and
+  the state stays dormant) and a valid one initializes the server
+  (`ready`). After init the `api` token reads `/api/*` and the `init` token
+  does not, and no credential is 401: the public keys from the boot
+  environment still apply after init.
 
 ## Gotchas
 

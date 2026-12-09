@@ -184,15 +184,20 @@ Preconditions:
     --duration 5 --expect-frames 4 --expect-open --save "F07.error-frame/invalid-$CID"
   control-agent-server state cat "evidence/F07.error-frame/invalid-$CID.json" \
     --check frames.1.direction eq sent --check frames.2.direction eq sent \
-    --check frames.5.frame.type eq error --check frames.5.frame.code eq ValidationError --check frames.5.frame.detail contains role \
-    --check frames.6.frame.type eq error --check frames.6.frame.code eq ValidationError
+    --check summary.kinds.sync eq 1 --check summary.kinds.transient:ConversationStateUpdateEvent eq 1 --check summary.kinds.error eq 2
+  python3 -c 'import json, sys; print(json.dumps([f["frame"] for f in json.load(open(sys.argv[1]))["frames"] if f.get("kind") == "error"]))' \
+    "$AGENT_SERVER_VERIFY_RUN/evidence/F07.error-frame/invalid-$CID.json" \
+    | control-agent-server assert --check . len-eq 2 --check 0.code eq ValidationError --check 0.detail contains role --check 1.code eq ValidationError
   control-agent-server api GET "/api/conversations/$CID/events/count" --check . eq 5
   ```
-  Exactly four frames in five seconds: after `sync` and the snapshot come two
-  `error` frames (`ValidationError`, the first naming the missing `role`),
-  and nothing else; the second `error` shows the socket survived the first,
+  Exactly four frames in five seconds: `sync`, the snapshot and two `error`
+  frames (`ValidationError`, the first naming the missing `role`), and
+  nothing else; the second `error` shows the socket survived the first,
   it is still open at the end, and nothing was persisted. The saved capture
   lists the two sent frames first, right after the `opened` entry (`frames.1` and `frames.2`).
+  The checks count frames by kind instead of by position, because the first
+  `error` can overtake `sync` while #6745 lasts; `F07.sync-first-during-run`
+  owns that order.
 - **Non-JSON and binary frames (`F07.error-non-json`).** The CLI's `--send`
   only takes JSON, so a short `websockets` program sends the raw frames.
   ```sh
@@ -242,9 +247,10 @@ Preconditions:
     --send '{"content":"QA_F07_AFTER_AUTH"}' --duration 5 --expect-frames 3 --expect-kind error --expect-open \
     --save "F07.auth-frame-ignored/redundant-$CID"
   control-agent-server state cat "evidence/F07.auth-frame-ignored/redundant-$CID.json" \
-    --check frames.3.frame.type eq sync --check frames.4.frame.type eq transient \
-    --check frames.5.frame.type eq error --check frames.5.frame.code eq ValidationError \
-    --check frames.5.frame.detail contains QA_F07_AFTER_AUTH --check frames.6.direction ne received
+    --check summary.kinds.sync eq 1 --check summary.kinds.transient:ConversationStateUpdateEvent eq 1 --check summary.kinds.error eq 1
+  python3 -c 'import json, sys; print(json.dumps([f["frame"] for f in json.load(open(sys.argv[1]))["frames"] if f.get("kind") == "error"]))' \
+    "$AGENT_SERVER_VERIFY_RUN/evidence/F07.auth-frame-ignored/redundant-$CID.json" \
+    | control-agent-server assert --check . len-eq 1 --check 0.code eq ValidationError --check 0.detail contains QA_F07_AFTER_AUTH
   control-agent-server api GET "/api/conversations/$CID/events/count" --check . eq 5
   ```
   `sync`, the snapshot and exactly one `error` frame (`ValidationError`,

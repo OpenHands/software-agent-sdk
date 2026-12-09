@@ -725,7 +725,7 @@ control-agent-server api GET /api/conversations/count --query status=idle --chec
   control-agent-server api GET "/api/conversations/$X/events/search" --query kind=$AGENT_ERROR_KIND \
     --check items len-eq 1 --check items.0.tool_call_id eq "$XCALL" --check items.0.recovery_reason eq server_restart \
     --check items.0.classification.kind eq internal --check items.0.classification.retryable eq false \
-    --check items.0.error contains 'A restart occurred while this tool was in progress' --save F05.restart-hard-tool-call/agent-error
+    --check items.0.error contains 'A restart occurred before the tool result was recorded' --save F05.restart-hard-tool-call/agent-error
   XERR=$(control-agent-server api GET "/api/conversations/$X/events/search" --query kind=$AGENT_ERROR_KIND --field items.0.id)
   control-agent-server api GET "/api/conversations/$X/events/$XERR" --check recovery_reason eq server_restart --save F05.restart-hard-tool-call/get-one
   control-agent-server api GET "/api/conversations/$X/events/count" --query kind=$OBSERVATION_KIND --check . eq 0
@@ -735,8 +735,8 @@ control-agent-server api GET /api/conversations/count --query status=idle --chec
   ```
   Before the crash `X` is `running` with one `ActionEvent` and no result.
   After it, `X` is `error` and carries exactly one `AgentErrorEvent`
-  answering `XCALL` ("A restart occurred while this tool was in
-  progress..."), marked `recovery_reason` `server_restart` and classified
+  answering `XCALL` ("A restart occurred before the tool result was
+  recorded..."), marked `recovery_reason` `server_restart` and classified
   `internal`, not retryable, the same on search, get-one and the socket
   replay, and no observation. `T`'s `AgentErrorEvent` from an interrupt has
   no `recovery_reason` (search omits null fields), so a consumer can tell a
