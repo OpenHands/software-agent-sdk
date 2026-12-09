@@ -1904,7 +1904,7 @@ class ConversationService:
             gateway_run=gateway_run,
             initial_message=first_message,
             initial_sender=initial_sender,
-            initial_sender_kind="message" if initial_sender else None,
+            initial_sender_kind="agent_message" if initial_sender else None,
             reuse_request=request,
             max_budget_per_run=request.max_budget_per_run,
         )

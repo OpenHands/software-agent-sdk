@@ -193,7 +193,7 @@ class TestSendMessageFromAnotherConversation:
         assert run_flag is True
         assert kwargs == {
             "sender": f"{CONVERSATION_SENDER_PREFIX}{sender_id.hex}",
-            "sender_kind": "message",
+            "sender_kind": "agent_message",
         }
         header, text = message.content
         assert header.text == (

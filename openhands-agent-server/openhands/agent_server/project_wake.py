@@ -287,7 +287,7 @@ async def notify_coordinator(
         coordinator_id,
         coordinator,
         member_id,
-        "user_turn" if by_user else "update",
+        "reply_to_user" if by_user else "update",
         [TextContent(text=line), TextContent(text=update_text(text))],
         run=not by_user,
     )

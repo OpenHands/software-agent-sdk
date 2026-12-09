@@ -63,7 +63,7 @@ def from_conversation(sender: str | None) -> bool:
 
 
 AWARENESS_KINDS: frozenset[SenderKind] = frozenset(
-    {"user_message", "user_turn", "paused"}
+    {"user_message", "reply_to_user", "paused"}
 )
 """Kinds of the copies a coordinator gets for its awareness. They are saved
 without a run and do not start a turn: the board ignores them."""

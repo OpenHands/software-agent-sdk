@@ -599,7 +599,7 @@ async def test_message_records_its_sender(
     assert response.status_code == 200
     event = await _last_user_message(service, worker)
     assert event.sender == f"conversation:{cat.hex}"
-    assert event.sender_kind == "message"
+    assert event.sender_kind == "agent_message"
     header, text = (c.text for c in event.llm_message.content)  # type: ignore[union-attr]
     assert text == "Also add docs"
     assert cat.hex in header and "not by the user" in header
@@ -1024,7 +1024,7 @@ async def test_only_the_coordinators_turns_wake_it(
         service, worker, project["id"], "asking", "Which colour?", None
     )
     event = await _last_user_message(service, cat)
-    assert event.sender_kind == "user_turn"
+    assert event.sender_kind == "reply_to_user"
     header, text = (c.text for c in event.llm_message.content)  # type: ignore[union-attr]
     assert header.startswith("[Reply in ") and "awareness" in header
     assert text == "Which colour?"

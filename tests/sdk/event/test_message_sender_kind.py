@@ -26,9 +26,12 @@ def _saved(sender: str | None, *texts: str) -> dict:
 @pytest.mark.parametrize(
     ("header", "kind"),
     [
-        ("[Sent by [Docs](conversation:abab), another conversation, …]", "message"),
+        (
+            "[Sent by [Docs](conversation:abab), another conversation, …]",
+            "agent_message",
+        ),
         ("[Update from [Docs](conversation:abab), a conversation in …]", "update"),
-        ("[Reply in [Docs](conversation:abab), a conversation in …]", "user_turn"),
+        ("[Reply in [Docs](conversation:abab), a conversation in …]", "reply_to_user"),
         ("[Message from the user in [Docs](conversation:abab), …]", "user_message"),
         ("[Paused by the user: [Docs](conversation:abab), …]", "paused"),
     ],

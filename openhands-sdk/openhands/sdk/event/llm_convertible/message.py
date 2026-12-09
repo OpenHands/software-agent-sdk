@@ -22,13 +22,15 @@ from openhands.sdk.llm import (
 )
 
 
-SenderKind = Literal["message", "update", "user_turn", "user_message", "paused"]
+SenderKind = Literal[
+    "agent_message", "update", "reply_to_user", "user_message", "paused"
+]
 """What a user-role message that another conversation sent is.
 
-- ``message``: that conversation's agent wrote to this one.
+- ``agent_message``: that conversation's agent wrote to this one.
 - ``update``: a project member ended a turn or stopped; its coordinator is told.
-- ``user_turn``: a member's reply on a turn the user started there, copied to
-  the coordinator.
+- ``reply_to_user``: a member's reply to the user, on a turn the user started
+  in that member, copied to the coordinator.
 - ``user_message``: what the user wrote in a member, copied to the coordinator.
 - ``paused``: the user paused a member that was working for the coordinator.
 
@@ -36,9 +38,9 @@ The last three are for the coordinator's awareness and start no turn.
 """
 
 _LEGACY_SENDER_HEADERS: tuple[tuple[str, SenderKind], ...] = (
-    ("[Sent by ", "message"),
+    ("[Sent by ", "agent_message"),
     ("[Update from ", "update"),
-    ("[Reply in ", "user_turn"),
+    ("[Reply in ", "reply_to_user"),
     ("[Message from the user in ", "user_message"),
     ("[Paused by the user: ", "paused"),
 )

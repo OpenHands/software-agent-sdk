@@ -285,7 +285,7 @@ async def send_message(
     conversation's /run endpoint instead of resending the message.
 
     With ``sender_conversation_id``, the saved message records
-    ``sender: "conversation:<id hex>"`` and ``sender_kind: "message"``, and
+    ``sender: "conversation:<id hex>"`` and ``sender_kind: "agent_message"``, and
     opens with a line telling the
     receiving agent which conversation sent it, so agents and UIs can tell it
     from the user's words. The sender must be another existing conversation,
@@ -325,7 +325,7 @@ async def send_message(
             message,
             request.run,
             sender=sender,
-            sender_kind="message" if sender is not None else None,
+            sender_kind="agent_message" if sender is not None else None,
         )
     return Success()
 
