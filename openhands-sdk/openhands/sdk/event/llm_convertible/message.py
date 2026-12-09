@@ -46,16 +46,18 @@ _LEGACY_SENDER_HEADERS: tuple[tuple[str, SenderKind], ...] = (
 Read only to migrate events saved then; nothing else parses headers."""
 
 
-def _field(value: Any, name: str) -> Any:
-    return value.get(name) if isinstance(value, dict) else getattr(value, name, None)
-
-
 def _legacy_sender_kind(data: dict[str, Any]) -> SenderKind | None:
     sender = data.get("sender")
     if not isinstance(sender, str) or not sender.startswith("conversation:"):
         return None
-    content = _field(data.get("llm_message"), "content")
-    text = _field(content[0], "text") if content else None
+    message = data.get("llm_message")
+    content = message.content if isinstance(message, Message) else None
+    if isinstance(message, dict):
+        content = message.get("content")
+    first = content[0] if isinstance(content, list) and content else None
+    text = first.text if isinstance(first, TextContent) else None
+    if isinstance(first, dict) and first.get("type") == "text":
+        text = first.get("text")
     if not isinstance(text, str):
         return None
     return next(
