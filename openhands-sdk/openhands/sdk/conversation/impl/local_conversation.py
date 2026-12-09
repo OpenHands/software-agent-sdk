@@ -3,6 +3,7 @@ import atexit
 import contextlib
 import copy
 import json
+import os
 import threading
 import uuid
 from collections.abc import Collection, Mapping, Sequence
@@ -30,6 +31,11 @@ from openhands.sdk.conversation.state import (
 )
 from openhands.sdk.conversation.stuck_detector import StuckDetector
 from openhands.sdk.conversation.title_utils import generate_conversation_title
+from openhands.sdk.conversation.turn_pickup import (
+    SOCKET_ENV,
+    send_turn_finished,
+    send_turn_pickup,
+)
 from openhands.sdk.conversation.types import (
     ConversationCallbackType,
     ConversationID,
@@ -325,6 +331,7 @@ class LocalConversation(BaseConversation):
         mcp_startup_budget: float | None = None,
         _parent_llm_call_context: LLMCallContext | None = None,
         _mcp_config_from_parent: bool = False,
+        _enable_turn_pickup: bool = True,
         **_: object,
     ):
         """Initialize the conversation.
@@ -624,6 +631,9 @@ class LocalConversation(BaseConversation):
         # This runs on first run()/send_message() call and handles both
         # explicit hooks and plugin hooks in one place
         self._hook_processor = None
+        self._turn_signals = _enable_turn_pickup and bool(os.environ.get(SOCKET_ENV))
+        self._picked_up: set[EventID] = set()
+        self._pickup_checked: int | None = None
         self._on_event = self._tree_stamping(self._rules_injecting(base_callback))
         self._on_token = (
             BaseConversation.compose_callbacks(token_callbacks)
@@ -2754,6 +2764,34 @@ class LocalConversation(BaseConversation):
             state._save_depth = save_depth
             self._step_holds_state_lock = held_flag
 
+    def _signal_pickup(self, message_ids: Sequence[EventID]) -> None:
+        """Tell the sandbox host which user messages the agent is consuming now."""
+        new = [
+            message_id
+            for message_id in message_ids
+            if message_id not in self._picked_up
+        ]
+        if self._turn_signals and new:
+            self._picked_up.update(new)
+            send_turn_pickup(str(self._state.id), new)
+
+    def _signal_queued_messages(self) -> None:
+        if not self._turn_signals or isinstance(self.agent, ACPAgent):
+            return
+        events = self._state.events
+        checked, self._pickup_checked = self._pickup_checked, len(events)
+        queued = []
+        for event in self._state.walk_back():
+            # A message sent while the lock is released mid-step lands before
+            # that step's agent events, so only the first check stops at them.
+            if checked is None and event.source == "agent":
+                break
+            if checked is not None and events.get_index(event.id) < checked:
+                break
+            if isinstance(event, MessageEvent) and event.source == "user":
+                queued.append(event.id)
+        self._signal_pickup(queued[::-1])
+
     @observe(name="conversation.run")
     def run(self) -> None:
         """Runs the conversation until the agent finishes.
@@ -2776,7 +2814,11 @@ class LocalConversation(BaseConversation):
                 as an LLM error.
         """
         with llm_call_context_scope(self._llm_call_context):
-            self._run()
+            try:
+                self._run()
+            finally:
+                if self._turn_signals:
+                    send_turn_finished(str(self._state.id))
 
     def _run(self) -> None:
         """Implement :meth:`run` inside the active LLM context scope."""
@@ -2856,6 +2898,7 @@ class LocalConversation(BaseConversation):
                     # re-acquiring it instead of deadlocking (#3485).
                     self._step_holds_state_lock = True
                     try:
+                        self._signal_queued_messages()
                         self.agent.step(
                             self, on_event=self._on_event, on_token=self._on_token
                         )
@@ -2993,7 +3036,11 @@ class LocalConversation(BaseConversation):
         the LLM conversation history stays consistent.
         """
         with llm_call_context_scope(self._llm_call_context):
-            await self._arun()
+            try:
+                await self._arun()
+            finally:
+                if self._turn_signals:
+                    send_turn_finished(str(self._state.id))
 
     async def _arun(self) -> None:
         """Implement :meth:`arun` inside the active LLM context scope."""
@@ -3165,6 +3212,7 @@ class LocalConversation(BaseConversation):
                         self._step_holds_state_lock = True
                         last_user_message_id = self._state.last_user_message_id
                         try:
+                            self._signal_queued_messages()
                             await self.agent.astep(
                                 self,
                                 on_event=self._on_event,
