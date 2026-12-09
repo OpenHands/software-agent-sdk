@@ -36,6 +36,11 @@ from openhands.sdk.event.llm_convertible import AgentErrorEvent
 from openhands.sdk.logger import get_logger
 from openhands.sdk.observability.laminar import record_tool_result
 from openhands.sdk.observability.utils import extract_action_name
+from openhands.sdk.trajectory.capture import (
+    record_batch_interrupted,
+    record_late_result,
+    record_tool,
+)
 
 
 if TYPE_CHECKING:
@@ -169,6 +174,8 @@ class ParallelToolExecutor:
                         cancel_token is None or not cancel_token.is_cancelled
                     ):
                         completed[action.id] = events
+                    else:
+                        ctx.run(record_late_result, action.id)
                 return events
 
             future = pool.submit(run)
@@ -184,6 +191,7 @@ class ParallelToolExecutor:
         except asyncio.CancelledError as exc:
             with completed_lock:
                 interrupted = True
+            record_batch_interrupted(action_events, completed)
             raise _ToolBatchCancelled(completed) from exc
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
@@ -252,6 +260,7 @@ class ParallelToolExecutor:
             )
             return self._cancelled_error(action, span_owner)
 
+        tool_runner = record_tool(tool_runner)
         try:
             if tool is None:
                 return tool_runner(action)

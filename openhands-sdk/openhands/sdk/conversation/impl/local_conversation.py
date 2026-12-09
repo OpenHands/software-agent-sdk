@@ -151,6 +151,12 @@ from openhands.sdk.tool import ToolDefinition
 from openhands.sdk.tool.builtins import InvokeSkillTool
 from openhands.sdk.tool.client_tool import ClientToolSpec
 from openhands.sdk.tool.schema import Action, Observation
+from openhands.sdk.trajectory.capture import (
+    TrajectoryCapture,
+    capture_run,
+    captured,
+    suppress_capture,
+)
 from openhands.sdk.utils.cipher import Cipher
 from openhands.sdk.utils.pydantic_secrets import client_context
 from openhands.sdk.utils.redact import (
@@ -414,6 +420,7 @@ class LocalConversation(BaseConversation):
         self._late_mcp_lock = threading.Lock()
         self._late_mcp_ready = []
         self._cleanup_complete = False
+        self._trajectory: TrajectoryCapture | None = None
         self._arun_task = None
         self._cancel_token = None
         # Counts pause() calls; run()/arun() compare it with the value they saw
@@ -558,7 +565,12 @@ class LocalConversation(BaseConversation):
             # regions), so updating state here is thread-safe.
             # Single chokepoint: stamps parent_id (catching any event a hook
             # swapped in downstream of _tree_stamping) and advances HEAD.
-            self._state.append_event(e)
+            if self._trajectory is None:
+                self._state.append_event(e)
+            else:
+                e = self._state._stamp_parent_id(e)
+                self._state.append_event(e)
+                self._trajectory.event(e)
 
         def _track_last_user_message(e):
             # Track user MessageEvent IDs here so hook callbacks (which may
@@ -704,6 +716,11 @@ class LocalConversation(BaseConversation):
             secret_values: dict[str, SecretValue] = {k: v for k, v in secrets.items()}
             self.update_secrets(secret_values)
 
+        self._trajectory = TrajectoryCapture.for_conversation(
+            str(self._state.id),
+            resumed=len(self._state.events) > 0,
+            delegated=_parent_llm_call_context is not None,
+        )
         atexit.register(self.close)
         self._start_observability_span(
             str(desired_id),
@@ -1102,7 +1119,7 @@ class LocalConversation(BaseConversation):
 
         # Hold the state lock while reading mutable state from the source
         # conversation to avoid torn reads if run() is executing concurrently.
-        with self._state:
+        with self._state, suppress_capture():
             # Validate before constructing the fork so an unknown branch point
             # does not leave an orphaned persistence directory behind.
             if from_event_id is not None and from_event_id not in self._state.events:
@@ -1203,6 +1220,11 @@ class LocalConversation(BaseConversation):
 
             event_count = len(source_events)
 
+        fork_conv._trajectory = TrajectoryCapture.for_conversation(
+            str(fork_id), resumed=False
+        )
+        if fork_conv._trajectory is not None:
+            fork_conv._trajectory.fork(str(self.id), from_event_id)
         logger.info(
             f"Forked conversation {self.id} → {fork_id} "
             f"({event_count} events copied, "
@@ -2519,6 +2541,7 @@ class LocalConversation(BaseConversation):
         return new_agent
 
     @observe(name="conversation.send_message")
+    @captured
     def send_message(self, message: str | Message, sender: str | None = None) -> None:
         """Send a message to the agent.
 
@@ -2815,12 +2838,18 @@ class LocalConversation(BaseConversation):
             ConversationRunError: If an error is raised during the run, such
                 as an LLM error.
         """
-        with llm_call_context_scope(self._llm_call_context):
+        with (
+            llm_call_context_scope(self._llm_call_context),
+            capture_run(self._trajectory, self._execution_status),
+        ):
             try:
                 self._run()
             finally:
                 if self._turn_signals:
                     send_turn_finished(str(self._state.id))
+
+    def _execution_status(self) -> str:
+        return self._state.execution_status.value
 
     def _run(self) -> None:
         """Implement :meth:`run` inside the active LLM context scope."""
@@ -3037,7 +3066,10 @@ class LocalConversation(BaseConversation):
         observation is patched with a synthetic ``AgentErrorEvent`` so
         the LLM conversation history stays consistent.
         """
-        with llm_call_context_scope(self._llm_call_context):
+        with (
+            llm_call_context_scope(self._llm_call_context),
+            capture_run(self._trajectory, self._execution_status),
+        ):
             try:
                 await self._arun()
             finally:
@@ -3781,6 +3813,14 @@ class LocalConversation(BaseConversation):
         """Close the conversation and clean up all tool executors."""
         if self._cleanup_complete:
             return
+        try:
+            self._close()
+        finally:
+            if self._trajectory is not None:
+                self._trajectory.close()
+
+    @captured
+    def _close(self) -> None:
         first_attempt = not self._cleanup_initiated
         if first_attempt:
             with self._late_mcp_lock:
@@ -3834,6 +3874,7 @@ class LocalConversation(BaseConversation):
         name="conversation.ask_agent",
         metadata={OPERATION_METADATA_KEY: "ask_agent"},
     )
+    @captured
     def ask_agent(self, question: str) -> str:
         """Ask the agent a simple, stateless question and get a direct LLM response.
 
@@ -3922,6 +3963,7 @@ class LocalConversation(BaseConversation):
         ignore_inputs=["llm"],
         metadata={OPERATION_METADATA_KEY: "title_generation"},
     )
+    @captured
     def generate_title(self, llm: LLM | None = None, max_length: int = 50) -> str:
         """Generate a title for the conversation based on the first user message.
 
@@ -3948,6 +3990,7 @@ class LocalConversation(BaseConversation):
             call_context=self._llm_call_context,
         )
 
+    @captured
     def condense(self) -> None:
         """Synchronously force condense the conversation history.
 
@@ -4020,6 +4063,7 @@ class LocalConversation(BaseConversation):
 
         logger.info("Condensation request processed")
 
+    @captured
     def rerun_actions(
         self,
         rerun_log_path: str | Path | None = None,
@@ -4127,6 +4171,7 @@ class LocalConversation(BaseConversation):
         logger.info(f"Rerun complete: {action_count} actions processed successfully")
         return True
 
+    @captured
     def execute_tool(self, tool_name: str, action: Action) -> Observation:
         """Execute a tool directly without going through the agent loop.
 

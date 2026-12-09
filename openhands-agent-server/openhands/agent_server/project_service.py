@@ -352,6 +352,7 @@ class ProjectService:
                 functools.partial(_agent_llm, event_service),
                 lambda: self.stores,
                 functools.partial(conversation_context, event_service),
+                lambda: event_service._conversation,
             ),
         )
         try:

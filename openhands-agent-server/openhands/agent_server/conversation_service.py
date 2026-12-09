@@ -126,6 +126,10 @@ from openhands.sdk.mcp.utils import MCPToolProvider
 from openhands.sdk.observability import OPERATION_METADATA_KEY, observe
 from openhands.sdk.tool.client_tool import register_client_tools
 from openhands.sdk.tool.registry import get_tool_module_qualnames, is_tool_available
+from openhands.sdk.trajectory.capture import (
+    bind_capture,
+    delete_journals,
+)
 from openhands.sdk.utils.cipher import Cipher
 from openhands.sdk.utils.pydantic_secrets import cipher_context, client_context
 from openhands.sdk.workspace import LocalWorkspace
@@ -2113,6 +2117,7 @@ class ConversationService:
                 event_service.conversation_dir,
                 f"conversation directory for {conversation_id}",
             )
+            await asyncio.to_thread(delete_journals, str(conversation_id))
             worktree_dir = self._worktree_dir(event_service.stored)
             # Forks share their source's worktree; the last one deleted removes it.
             if worktree_dir is not None and not any(
@@ -2991,14 +2996,15 @@ def _generate_title_traced(
     call_context = (
         conversation.get_llm_call_context() if conversation else LLMCallContext()
     )
-    return generate_title_from_message(
-        message,
-        llm,
-        max_length,
-        call_context=call_context,
-        on_error=on_error,
-        prompt=prompt,
-    )
+    with bind_capture(conversation):
+        return generate_title_from_message(
+            message,
+            llm,
+            max_length,
+            call_context=call_context,
+            on_error=on_error,
+            prompt=prompt,
+        )
 
 
 @dataclass

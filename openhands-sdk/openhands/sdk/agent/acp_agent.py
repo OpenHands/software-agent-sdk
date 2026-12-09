@@ -145,6 +145,7 @@ from openhands.sdk.settings.acp_providers import (
 )
 from openhands.sdk.tool import Tool  # noqa: TC002
 from openhands.sdk.tool.builtins.finish import FinishAction, FinishObservation
+from openhands.sdk.trajectory.capture import record_gap
 from openhands.sdk.utils import maybe_truncate
 from openhands.sdk.utils.pydantic_secrets import SecretField
 from openhands.sdk.utils.redact import redact_text_secrets
@@ -3980,6 +3981,7 @@ class ACPAgent(AgentBase):
         conn = self._conn
         session_id = self._session_id
         usage_sync = self._client.prepare_usage_sync(session_id)
+        record_gap("acp_unobserved")
         response = await conn.prompt(session_id=session_id, prompt=prompt_blocks)
         if self._client.get_turn_usage_update(session_id) is None:
             try:

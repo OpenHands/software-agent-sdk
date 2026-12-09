@@ -18,6 +18,7 @@ from openhands.sdk.conversation.resolution import (
     resolution_judge,
 )
 from openhands.sdk.llm import LLM
+from openhands.sdk.trajectory.capture import bind_capture
 
 
 ConversationContext = Callable[[], Awaitable[tuple[str | None, list[str]]]]
@@ -29,6 +30,7 @@ def make_resolution_judge(
     agent_llm: Callable[[], LLM | None],
     stores: Callable[[], ServerStores | None],
     context: ConversationContext | None = None,
+    conversation: Callable[[], object] | None = None,
 ) -> ResolutionJudge:
     """A judge for one conversation; ``agent_llm`` returns its live LLM (the
     profile's default when there is none yet), ``stores`` the server's
@@ -44,6 +46,7 @@ def make_resolution_judge(
         if context is not None:
             task, earlier = await context()
             state = state.model_copy(update={"task": task, "earlier": earlier})
-        return await judge_resolution(model, state)
+        with bind_capture(conversation() if conversation is not None else None):
+            return await judge_resolution(model, state)
 
     return judge

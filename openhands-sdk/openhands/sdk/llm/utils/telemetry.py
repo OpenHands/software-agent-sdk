@@ -37,6 +37,10 @@ from openhands.sdk.llm.utils.provider_usage import (
     response_without_usage_cost,
 )
 from openhands.sdk.logger import get_logger
+from openhands.sdk.trajectory.capture import (
+    capturing_attempt,
+    record_usage,
+)
 from openhands.sdk.utils.deprecation import warn_deprecated
 from openhands.sdk.utils.redact import is_secret_key, redact_text_secrets, sanitize_dict
 
@@ -130,6 +134,14 @@ def normalize_usage(
                 if input_details is not None
                 else 0
             ),
+            cache_write_tokens=(
+                _reported_token_count(
+                    (input_details.model_extra or {}).get("cache_write_tokens")
+                )
+                or 0
+                if input_details is not None
+                else 0
+            ),
         )
 
     if isinstance(usage, Mapping):
@@ -139,11 +151,9 @@ def normalize_usage(
             return None
         input_details = usage.get("input_tokens_details")
         output_details = usage.get("output_tokens_details")
-        cached = (
-            input_details.get("cached_tokens")
-            if isinstance(input_details, Mapping)
-            else None
-        )
+        details = input_details if isinstance(input_details, Mapping) else {}
+        cached = details.get("cached_tokens")
+        written = details.get("cache_write_tokens")
         reasoning = (
             output_details.get("reasoning_tokens")
             if isinstance(output_details, Mapping)
@@ -154,6 +164,7 @@ def normalize_usage(
             completion_tokens=completion,
             reasoning_tokens=_reported_token_count(reasoning) or 0,
             cache_read_tokens=_reported_token_count(cached) or 0,
+            cache_write_tokens=_reported_token_count(written) or 0,
         )
 
     return None
@@ -399,6 +410,16 @@ class Telemetry(BaseModel):
 
         # 3) tokens - normalize the provider's usage shape exactly once
         usage = normalize_usage(_response_usage(resp))
+        if capturing_attempt():
+            record_usage(
+                resp,
+                usage,
+                cost,
+                wire_cost_header=wire_cost_header,
+                wire_usage=wire_usage,
+                ambiguous=ambiguous_cost,
+                token_rates=self._token_rates() is not None,
+            )
 
         if usage is not None and usage.has_tokens:
             self._record_usage(
