@@ -8,21 +8,47 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 from urllib.request import urlopen
 
 from pydantic import Field, PrivateAttr
 
 from openhands.sdk.logger import get_logger
 from openhands.sdk.utils.command import execute_command
+from openhands.sdk.utils.pydantic_secrets import SecretField
 from openhands.sdk.workspace import PlatformType, RemoteWorkspace
 from openhands.workspace.docker.workspace import (
+    _SECRET_KEY_ENV,
+    _SESSION_API_KEY_ENV,
+    _is_session_api_key_env as _is_direct_session_api_key_env,
     check_port_available,
     find_available_tcp_port,
+    select_session_api_key,
+    session_api_key_enforced,
+    warn_about_session_key_changes,
 )
 
 
 logger = get_logger(__name__)
+
+_CONTAINER_ENV_PREFIXES = ("APPTAINERENV_", "SINGULARITYENV_")
+
+
+def _is_session_api_key_env(name: str) -> bool:
+    for prefix in _CONTAINER_ENV_PREFIXES:
+        if name.startswith(prefix):
+            name = name.removeprefix(prefix)
+            break
+    return _is_direct_session_api_key_env(name)
+
+
+def _configured_secret_key() -> str | None:
+    """Return OH_SECRET_KEY, or its Apptainer-prefixed form when only that is set."""
+    for prefix in ("", *_CONTAINER_ENV_PREFIXES):
+        value = os.environ.get(f"{prefix}{_SECRET_KEY_ENV}")
+        if value:
+            return value
+    return None
 
 
 class ApptainerWorkspace(RemoteWorkspace):
@@ -54,6 +80,11 @@ class ApptainerWorkspace(RemoteWorkspace):
         default="",
         description=("Remote host URL (set automatically during container startup)."),
     )
+    api_key: Annotated[str | None, SecretField(redact_as_text=True)] = Field(
+        default=None,
+        repr=False,
+        description="API key for authenticating with the agent server.",
+    )
 
     # Apptainer-specific configuration
     server_image: str | None = Field(
@@ -72,11 +103,14 @@ class ApptainerWorkspace(RemoteWorkspace):
         description="Port to bind the container to. If None, finds available port.",
     )
     forward_env: list[str] = Field(
-        default_factory=lambda: ["DEBUG", "SESSION_API_KEY", "OH_SESSION_API_KEYS_0"],
+        default_factory=lambda: ["DEBUG"],
+        description="Environment variables to forward to the container.",
+    )
+    public: bool = Field(
+        default=False,
         description=(
-            "Environment variables to forward to the container. The session "
-            "API key variables are forwarded so the sandboxed agent server can "
-            "authenticate network-bound requests when it binds 0.0.0.0."
+            "Whether to bind the agent server to all host interfaces instead of "
+            "loopback. Authentication remains required."
         ),
     )
     mount_dir: str | None = Field(
@@ -198,17 +232,27 @@ class ApptainerWorkspace(RemoteWorkspace):
         else:
             self._sif_path = self._prepare_sif_image()
 
+        api_key, generated = select_session_api_key(self.api_key)
+        object.__setattr__(self, "api_key", api_key)
+        warn_about_session_key_changes(
+            api_key=api_key,
+            generated=generated,
+            forward_env=self.forward_env,
+            # Without --compat Apptainer mounts the home directory.
+            persistent=not self.enable_docker_compat
+            or bool(self.mount_dir or self.extra_bind_mounts)
+            or bool(os.getenv("OPENHANDS_APPTAINER_EXTRA_BINDS", "").strip()),
+            secret_key_set=_configured_secret_key() is not None,
+            is_session_key=_is_session_api_key_env,
+        )
+
         # Run container
         self._instance_name = f"agent-server-{uuid.uuid4()}"
         try:
             self._start_container()
 
             # Set host for RemoteWorkspace to use
-            object.__setattr__(self, "host", f"http://localhost:{self.host_port}")
-            # Apptainer inherits SESSION_API_KEY from environment by default
-            # We need to match it if present
-            session_api_key = os.environ.get("SESSION_API_KEY")
-            object.__setattr__(self, "api_key", session_api_key)
+            object.__setattr__(self, "host", f"http://127.0.0.1:{self.host_port}")
 
             # Wait for container to be healthy
             self._wait_for_health(timeout=self.health_check_timeout)
@@ -258,11 +302,33 @@ class ApptainerWorkspace(RemoteWorkspace):
 
     def _start_container(self) -> None:
         """Start the Apptainer container instance."""
-        # Prepare environment variables
-        env_args: list[str] = []
+        # Pass every variable through the environment of the apptainer
+        # process, so the values stay off the command line. Remove inherited
+        # session-key and secret-key variables so they cannot override the
+        # selected ones.
+        assert self.api_key is not None
+        secret_key_names = {
+            f"{prefix}{_SECRET_KEY_ENV}" for prefix in ("", *_CONTAINER_ENV_PREFIXES)
+        }
+        process_env = {
+            key: value
+            for key, value in os.environ.items()
+            if not _is_session_api_key_env(key) and key not in secret_key_names
+        }
+        container_env = {_SESSION_API_KEY_ENV: self.api_key}
+        secret_key = _configured_secret_key()
+        if secret_key:
+            container_env[_SECRET_KEY_ENV] = secret_key
         for key in self.forward_env:
-            if key in os.environ:
-                env_args += ["--env", f"{key}={os.environ[key]}"]
+            if key in secret_key_names or _is_session_api_key_env(key):
+                continue
+            if os.environ.get(key):
+                container_env[key] = os.environ[key]
+        # Use the prefixed form in both modes. --compat drops the inherited
+        # environment, and without --compat the image's own ENV wins over a
+        # plain inherited variable but not over a prefixed one.
+        for key, value in container_env.items():
+            process_env[f"{_CONTAINER_ENV_PREFIXES[0]}{key}"] = value
 
         # Prepare bind mounts
         bind_args: list[str] = []
@@ -291,6 +357,10 @@ class ApptainerWorkspace(RemoteWorkspace):
             container_opts.append("--fakeroot")
         if self.enable_docker_compat:
             container_opts.append("--compat")
+        else:
+            # Apptainer shell-evaluates prefixed variables unless told not to.
+            # --compat already implies this.
+            container_opts.append("--no-eval")
         if self.enable_gpu:
             container_opts.append("--nv")
         if self.disable_mount_locations:
@@ -307,11 +377,10 @@ class ApptainerWorkspace(RemoteWorkspace):
             "apptainer",
             "run",
             *container_opts,
-            *env_args,
             *bind_args,
             self._sif_path,
             "--host",
-            "0.0.0.0",
+            "0.0.0.0" if self.public else "127.0.0.1",
             "--port",
             str(self.host_port),
         ]
@@ -325,6 +394,7 @@ class ApptainerWorkspace(RemoteWorkspace):
             stderr=subprocess.STDOUT,
             text=True,
             start_new_session=True,
+            env=process_env,
         )
 
         # Optionally stream logs in background
@@ -359,10 +429,14 @@ class ApptainerWorkspace(RemoteWorkspace):
         while time.time() - start < timeout:
             try:
                 with urlopen(health_url, timeout=1.0) as resp:
-                    if 200 <= getattr(resp, "status", 200) < 300:
-                        return
+                    healthy = 200 <= getattr(resp, "status", 200) < 300
             except Exception:
-                pass
+                healthy = False
+            assert self.api_key is not None
+            if healthy and session_api_key_enforced(
+                f"http://127.0.0.1:{self.host_port}", self.api_key
+            ):
+                return
 
             # Check if process is still running
             if self._process and self._process.poll() is not None:

@@ -144,7 +144,7 @@ def test_image_input_guard_does_not_preempt_multimodal_router(monkeypatch):
     )
     primary = TestLLM.from_messages(
         [Message(role="assistant", content=[TextContent(text="router handled image")])],
-        model="claude-sonnet-4-5-20250929",
+        model="claude-sonnet-5-5",
     )
     secondary = TestLLM.from_messages([], model="text-only-model", disable_vision=True)
     router = MultimodalRouter(

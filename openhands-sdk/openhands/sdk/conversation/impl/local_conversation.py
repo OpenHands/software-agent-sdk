@@ -9,6 +9,7 @@ import uuid
 from collections.abc import Collection, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from datetime import datetime
+from os import getenv
 from pathlib import Path, PurePath
 from typing import Any, Final, TypeGuard, cast
 
@@ -166,6 +167,7 @@ ACP_LAST_PROMPT_USER_MESSAGE_ID = "acp_last_prompt_user_message_id"
 ACP_INFLIGHT_PROMPT_USER_MESSAGE_ID = "acp_inflight_prompt_user_message_id"
 ACP_SUPERSEDE_INFLIGHT_PROMPT = "acp_supersede_inflight_prompt"
 _RUNTIME_MCP_TIMEOUT_SECS = 30
+_INBOX_POLL_SECS = 0.05
 
 ACP_STOP_HOOK_FEEDBACK_PREFIX = "[Stop hook feedback]"
 
@@ -418,6 +420,9 @@ class LocalConversation(BaseConversation):
         # when called (see _start_running).
         self._pause_requests = 0
         self._step_holds_state_lock = False
+        # Messages sent while a step holds the state lock, saved when it ends.
+        self._inbox: list[tuple[Message, str | None]] = []
+        self._inbox_lock = threading.Lock()
 
         # Store plugin specs for lazy loading (no IO in constructor)
         # Plugins will be loaded on first run() or send_message() call
@@ -432,17 +437,16 @@ class LocalConversation(BaseConversation):
 
         # Create-or-resume: factory inspects BASE_STATE to decide
         desired_id = conversation_id or uuid.uuid4()
+        self._emit_native_tool_outcome_fields = str(desired_id) in {
+            entry.strip()
+            for entry in getenv(
+                "OPENHANDS_NATIVE_TOOL_OUTCOME_COMPATIBLE_IDS", ""
+            ).split(",")
+        }
         # The registry owns this conversation's LLM sessions (usage metrics and
         # telemetry per usage_id); the call context carries them to every LLM
         # call. Agent LLMs are registered later, in _ensure_agent_ready().
         self.llm_registry = LLMRegistry()
-        self._llm_call_context = (
-            _parent_llm_call_context or LLMCallContext()
-        ).for_conversation(
-            str(desired_id),
-            prompt_cache_key=prompt_cache_key,
-            sessions=self.llm_registry.sessions,
-        )
 
         # Resolve client-defined tools, then register them and inject the matching
         # Tool specs into the agent so the agent can call them. Execution is
@@ -508,6 +512,16 @@ class LocalConversation(BaseConversation):
             stuck_detection=stuck_detection,
             cipher=cipher,
             tags=tags,
+        )
+        # Use the restored state on resume. Delegated conversations inherit
+        # the root's tags, even when they load a different LLM profile.
+        parent_context = _parent_llm_call_context or LLMCallContext(
+            tags=tuple(sorted(self._state.tags.items())),
+        )
+        self._llm_call_context = parent_context.for_conversation(
+            str(self._state.id),
+            prompt_cache_key=prompt_cache_key,
+            sessions=self.llm_registry.sessions,
         )
         # base_state.json is the source of truth for the agent. On resume with
         # ``agent=None`` the state holds the persisted agent; adopt it here so
@@ -700,6 +714,14 @@ class LocalConversation(BaseConversation):
         )
         self.delete_on_close = delete_on_close
 
+    def _project_native_tool_outcome(self, event: Event) -> Event:
+        if (
+            isinstance(event, AgentErrorEvent)
+            and not self._emit_native_tool_outcome_fields
+        ):
+            return event._with_legacy_tool_outcome_shape()
+        return event
+
     def _tree_stamping(
         self, inner: ConversationCallbackType
     ) -> ConversationCallbackType:
@@ -711,7 +733,9 @@ class LocalConversation(BaseConversation):
         """
 
         def wrapped(event: Event) -> None:
-            inner(self._state._stamp_parent_id(event))
+            inner(
+                self._state._stamp_parent_id(self._project_native_tool_outcome(event))
+            )
 
         return cast(ConversationCallbackType, wrapped)
 
@@ -1108,7 +1132,6 @@ class LocalConversation(BaseConversation):
                 # Same cipher as the source, so the fork's base_state.json keeps
                 # secrets encrypted rather than redacted (#5465).
                 cipher=self._cipher,
-                _parent_llm_call_context=self._llm_call_context,
             )
 
             # Branch slice copies path_to_root(event) (root-first, re-rootable);
@@ -1123,9 +1146,10 @@ class LocalConversation(BaseConversation):
                 fork_leaf = self._state.leaf_event_id
 
             for event in source_events:
-                fork_conv._state.events.append(
+                copied = fork_conv._project_native_tool_outcome(
                     _copy_event_for_fork(event, self._state.events)
                 )
+                fork_conv._state.events.append(copied)
             fork_conv._state.leaf_event_id = fork_leaf
             # A full fork inherits the source's empty-HEAD state; a branch slice
             # roots HEAD at a real event (from_event_id), so it is never empty.
@@ -2496,6 +2520,9 @@ class LocalConversation(BaseConversation):
     def send_message(self, message: str | Message, sender: str | None = None) -> None:
         """Send a message to the agent.
 
+        Returns without waiting for a running step. A message sent while a
+        step holds the state lock is saved when that step ends.
+
         Args:
             message: Either a string (which will be converted to a user message)
                     or a Message object
@@ -2517,6 +2544,41 @@ class LocalConversation(BaseConversation):
         assert message.role == "user", (
             "Only user messages are allowed to be sent to the agent."
         )
+        if self._park_or_lock_state(message, sender):
+            return
+        try:
+            if not self._step_holds_state_lock:
+                self._drain_inbox()
+            self._append_user_message(message, sender)
+        finally:
+            self._state.release()
+
+    def _park_or_lock_state(self, message: Message, sender: str | None) -> bool:
+        """Take the state lock, or queue the message if a step holds it.
+
+        Returns True when the message was queued; otherwise the caller holds
+        the lock and must release it.
+        """
+        if self._state.owned():
+            return not self._state.acquire()
+        while True:
+            with self._inbox_lock:
+                if self._step_holds_state_lock:
+                    self._inbox.append((message, sender))
+                    return True
+            if self._state.acquire(timeout=_INBOX_POLL_SECS):
+                return False
+
+    def _drain_inbox(self) -> None:
+        """Save the queued messages in arrival order."""
+        while True:
+            with self._inbox_lock:
+                if not self._inbox:
+                    return
+                message, sender = self._inbox.pop(0)
+            self._append_user_message(message, sender)
+
+    def _append_user_message(self, message: Message, sender: str | None) -> None:
         with self._state:
             if self._state.execution_status in (
                 ConversationExecutionStatus.FINISHED,
@@ -2842,7 +2904,18 @@ class LocalConversation(BaseConversation):
                         )
                     finally:
                         self._step_holds_state_lock = False
+                    self._drain_inbox()
                     iteration += 1
+
+                    # A step that ends in ERROR without raising (an ACP prompt
+                    # that went idle past acp_prompt_timeout) ends the run, as
+                    # in arun(). Looping would send the same prompt again until
+                    # stuck detection or max_iteration_per_run (#6645).
+                    if (
+                        self._state.execution_status
+                        == ConversationExecutionStatus.ERROR
+                    ):
+                        break
 
                     # Check for non-finished terminal conditions
                     # Note: We intentionally do NOT check for FINISHED status here.
@@ -2941,6 +3014,7 @@ class LocalConversation(BaseConversation):
             ) from e
         finally:
             self._cancel_token = None
+            self._drain_inbox()
 
     @observe(name="conversation.arun")
     async def arun(self) -> None:
@@ -3146,6 +3220,7 @@ class LocalConversation(BaseConversation):
                             )
                         finally:
                             self._step_holds_state_lock = False
+                        self._drain_inbox()
                         iteration += 1
 
                         # astep releases the state lock for the LLM call, so a
@@ -3496,6 +3571,7 @@ class LocalConversation(BaseConversation):
                 ),
             ) from e
         finally:
+            self._drain_inbox()
             # A cancelled token must stay observable: interrupted tool calls run
             # in worker threads that can outlive arun() and still poll it. A
             # fresh token is created on the next run().
@@ -3601,9 +3677,11 @@ class LocalConversation(BaseConversation):
                         "Tool call interrupted before completion. "
                         "The conversation was paused."
                     ),
+                    cancelled=True,
                     tool_name=ae.tool_name,
                     tool_call_id=ae.tool_call_id,
                     classification=AGENT_OUTCOME,
+                    action_id=ae.id,
                 )
             )
 

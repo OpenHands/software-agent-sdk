@@ -119,6 +119,17 @@ PROJECTS = ExperimentalFeatureDefinition(
     ),
 )
 
+# Read by clients only: the agent server gives this feature no tools or routes.
+MARKETPLACE = ExperimentalFeatureDefinition(
+    key="marketplace",
+    label="Marketplace",
+    description=(
+        "Shows the Marketplace under Customize: one page to browse and install "
+        "MCP servers, skills, plugins, Apps and automation templates, from the "
+        "OpenHands extensions catalog and marketplaces you add."
+    ),
+)
+
 EXPERIMENTAL_FEATURES: list[ExperimentalFeatureDefinition] = [
     CONVERSATION_REACTIONS,
     ASK_USER,
@@ -126,6 +137,7 @@ EXPERIMENTAL_FEATURES: list[ExperimentalFeatureDefinition] = [
     MESSAGE_EDITS,
     FACTORIES,
     PROJECTS,
+    MARKETPLACE,
 ]
 
 

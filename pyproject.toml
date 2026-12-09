@@ -32,7 +32,7 @@ openhands-agent-server = { workspace = true }
 [dependency-groups]
 dev = [
     "pre-commit>=4.7.0",
-    "packaging>=26.3",
+    "packaging>=26.4",
     "pillow>=13.0.0",
     "psutil>=7.2.2",
     "pyright[nodejs]>=1.1.414",
