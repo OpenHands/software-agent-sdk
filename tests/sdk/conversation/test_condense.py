@@ -11,6 +11,7 @@ from pydantic import SecretStr
 
 from openhands.sdk.agent import Agent
 from openhands.sdk.context.condenser import LLMSummarizingCondenser
+from openhands.sdk.context.condenser.utils import get_total_token_count
 from openhands.sdk.context.view import View
 from openhands.sdk.conversation import Conversation
 from openhands.sdk.conversation.impl.remote_conversation import RemoteConversation
@@ -491,6 +492,70 @@ def _assert_tool_results_follow_calls(conv) -> None:
             e.tool_call_id for e in conv.state.events if isinstance(e, ObservationEvent)
         }
         assert tool_call_ids == result_ids
+
+
+# ---------------------------------------------------------------------------
+# Token-pressure condensation during run()
+# ---------------------------------------------------------------------------
+
+
+def test_local_conversation_run_recovers_when_only_a_summary_can_be_forgotten(
+    tmp_path,
+):
+    """run() hard-resets and calls the agent again when the protected prefix plus
+    a summary is over the token limit, instead of replacing the summary on every
+    step until the iteration budget runs out (#7345)."""
+    task = "Please tidy the release notes. " * 120
+    summary = "The agent planned the work. " * 90
+
+    # Measure the protected prefix: the system prompt plus the first user message.
+    probe_llm = TestLLM.from_messages([])
+    probe = Conversation(
+        agent=Agent(llm=probe_llm, tools=[]),
+        persistence_dir=str(tmp_path / "probe"),
+        workspace=str(tmp_path),
+    )
+    probe.send_message(task)
+    prefix_tokens = get_total_token_count(probe.state.view.events, probe_llm)
+
+    llm = TestLLM.from_messages(
+        [
+            Message(
+                role="assistant",
+                content=[TextContent(text="Planning.")],
+                tool_calls=[
+                    MessageToolCall(
+                        id="call_1",
+                        name="think",
+                        arguments=json.dumps({"thought": "Read the notes. " * 200}),
+                        origin="completion",
+                    )
+                ],
+            ),
+            Message(role="assistant", content=[TextContent(text="Done.")]),
+        ]
+    )
+    # One summary per iteration, so an unfixed loop fails on the assertions below.
+    summarizer = TestLLM.from_messages(
+        [Message(role="assistant", content=[TextContent(text=summary)])] * 12,
+        usage_id="test-condenser-llm",
+    )
+    # The prefix fits under the limit; the prefix plus a summary does not.
+    condenser = LLMSummarizingCondenser(
+        llm=summarizer, max_size=100, max_tokens=prefix_tokens + 300, keep_first=2
+    )
+    conv = Conversation(
+        agent=Agent(llm=llm, condenser=condenser, tools=[]),
+        persistence_dir=str(tmp_path / "run"),
+        workspace=str(tmp_path),
+        max_iteration_per_run=12,
+    )
+    conv.send_message(task)
+    conv.run()
+
+    assert conv.state.execution_status == ConversationExecutionStatus.FINISHED
+    assert llm.call_count == 2
+    assert summarizer.call_count == 2
 
 
 # ---------------------------------------------------------------------------

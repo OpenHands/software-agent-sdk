@@ -23,7 +23,7 @@ then, from its event log.
 
 import asyncio
 import weakref
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import datetime
 from itertools import islice
 from typing import TYPE_CHECKING
@@ -47,6 +47,7 @@ from openhands.agent_server.project_prompts import (
     update_line,
     update_text,
     user_message_line,
+    user_reaction_line,
     user_turn_line,
 )
 from openhands.agent_server.project_turns import (
@@ -82,8 +83,6 @@ logger = get_logger(__name__)
 
 _DELIVERY_ATTEMPTS = 3
 _DELIVERY_RETRY_SECONDS = (1.0, 5.0)
-# Runs waiting for a free slot, kept so they are not garbage collected.
-_waiting_runs: set[asyncio.Task] = set()
 
 
 async def _load_projects(service: "ConversationService") -> PersistedProjects | None:
@@ -156,6 +155,7 @@ async def _coordinator(
 
 
 async def _deliver(
+    service: "ConversationService",
     coordinator_id: UUID,
     coordinator: "EventService",
     member_id: UUID,
@@ -183,7 +183,7 @@ async def _deliver(
             )
             return
         except ConversationRunLimitExceeded:
-            _run_when_free(coordinator_id, coordinator)
+            _run_when_free(service, coordinator_id, coordinator)
             return
         except ServiceInactive:
             raise
@@ -212,7 +212,9 @@ async def _waits_for_confirmation(service: "EventService") -> bool:
     )
 
 
-def _run_when_free(coordinator_id: UUID, coordinator: "EventService") -> None:
+def _run_when_free(
+    service: "ConversationService", coordinator_id: UUID, coordinator: "EventService"
+) -> None:
     """Run the coordinator for a saved update once a run slot frees."""
 
     async def wait_and_run() -> None:
@@ -232,9 +234,7 @@ def _run_when_free(coordinator_id: UUID, coordinator: "EventService") -> None:
             )
 
     logger.info("Coordinator %s got an update; waiting for a run slot", coordinator_id)
-    task = asyncio.create_task(wait_and_run())
-    _waiting_runs.add(task)
-    task.add_done_callback(_waiting_runs.discard)
+    service.projects.in_background(wait_and_run())
 
 
 async def notify_coordinator(
@@ -282,6 +282,7 @@ async def notify_coordinator(
     else:
         line = update_line(title, member_id, asked=asked)
     await _deliver(
+        service,
         coordinator_id,
         coordinator,
         member_id,
@@ -330,6 +331,7 @@ async def notify_coordinator_of_stop(
         else stop_line(title, member_id, status=status)
     )
     await _deliver(
+        service,
         coordinator_id,
         coordinator,
         member_id,
@@ -352,6 +354,36 @@ async def relay_user_message(
     waking it for every message would only tempt it to forward the message
     back. Returns whether a copy was saved.
     """
+    return await _relay_quietly(
+        service, member_id, project_hex, text, line=user_message_line
+    )
+
+
+async def relay_user_reaction(
+    service: "ConversationService",
+    member_id: UUID,
+    project_hex: str,
+    text: str,
+) -> bool:
+    """Copy a reaction the user left in a member to the project's coordinator.
+
+    Saved without a run, like :func:`relay_user_message`: a reaction never
+    wakes an agent. Returns whether a copy was saved.
+    """
+    return await _relay_quietly(
+        service, member_id, project_hex, text, line=user_reaction_line
+    )
+
+
+async def _relay_quietly(
+    service: "ConversationService",
+    member_id: UUID,
+    project_hex: str,
+    text: str,
+    *,
+    line: Callable[[str | None, UUID], str],
+) -> bool:
+    """Save ``text`` in the coordinator under ``line``, without a run."""
     if not text.strip():
         return False
     found = await _coordinator(service, member_id, project_hex)
@@ -360,13 +392,12 @@ async def relay_user_message(
     coordinator_id, coordinator = found
     member = await service.get_conversation(member_id)
     await _deliver(
+        service,
         coordinator_id,
         coordinator,
         member_id,
         [
-            TextContent(
-                text=user_message_line(member.title if member else None, member_id)
-            ),
+            TextContent(text=line(member.title if member else None, member_id)),
             TextContent(text=update_text(text)),
         ],
         run=False,
