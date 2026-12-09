@@ -48,10 +48,13 @@ class TestACPProviderInfo:
             assert isinstance(info, ACPProviderInfo)
 
     def test_default_commands_prefer_offline_cache(self):
+        native_launchers = {"antigravity", "atomcode"}
         for key, info in ACP_PROVIDERS.items():
-            if key == "antigravity":
-                # Google's standalone CLI ships its own native ACP server.
-                assert info.default_command == ("agy", "acp")
+            if key in native_launchers:
+                # Standalone CLIs ship their own native ACP servers.
+                assert info.default_command[1:] == ("acp",), (
+                    f"{key}: native launcher command must end with 'acp'"
+                )
             else:
                 assert info.default_command[:3] == ("npx", "-y", "--prefer-offline")
 
@@ -214,6 +217,24 @@ class TestACPProviderInfo:
         # credential file to materialise.
         assert info.file_secrets == ()
 
+    def test_atomcode_metadata(self):
+        info = ACP_PROVIDERS["atomcode"]
+        assert info.key == "atomcode"
+        assert info.display_name == "AtomCode"
+        # Native binary, not an npx wrapper.
+        assert info.default_command == ("atomcode", "acp")
+        assert info.api_key_env_var == "ATOMCODE_API_KEY"
+        assert info.base_url_env_var == "ATOMCODE_BASE_URL"
+        # No permission-suppressing mode; the ACP bridge auto-approves.
+        assert info.default_session_mode is None
+        assert info.agent_name_patterns == ("atomcode",)
+        assert info.supports_set_session_model is True
+        assert info.supports_runtime_model_switch is True
+        assert info.session_meta_key is None
+        assert info.binary_name == "atomcode"
+        assert info.data_dir_env_var == "ATOMCODE_HOME"
+        assert info.file_secrets == ()
+
     def test_provider_info_is_frozen(self):
         info = ACP_PROVIDERS["claude-code"]
         with pytest.raises((AttributeError, TypeError)):
@@ -295,6 +316,15 @@ class TestDetectACPProviderByCommand:
         assert info is ACP_PROVIDERS["antigravity"]
         assert detect_acp_provider_by_command(["/usr/bin/my-agy-wrapper"]) is None
         assert detect_acp_provider_by_agent_name("some-random-agy-utility") is None
+
+    def test_detects_native_atomcode_launcher(self):
+        info = detect_acp_provider_by_command(["/usr/local/bin/atomcode", "acp"])
+        assert info is ACP_PROVIDERS["atomcode"]
+        assert detect_acp_provider_by_command(["my-atomcode-wrapper"]) is None
+
+    def test_detects_atomcode_by_agent_name(self):
+        info = detect_acp_provider_by_agent_name("atomcode")
+        assert info is ACP_PROVIDERS["atomcode"]
 
     def test_tolerates_version_pin(self):
         info = detect_acp_provider_by_command(

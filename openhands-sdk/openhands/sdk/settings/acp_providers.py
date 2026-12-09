@@ -582,6 +582,27 @@ ACP_PROVIDERS: Mapping[str, ACPProviderInfo] = MappingProxyType(
             # Relocating HOME is the only single lever that moves all of them.
             data_dir_env_var="HOME",
         ),
+        "atomcode": ACPProviderInfo(
+            key="atomcode",
+            display_name="AtomCode",
+            # A native Rust binary the user installs separately; not baked
+            # into the agent-server image (no ``ACP_INSTALL_CATALOG`` entry).
+            default_command=("atomcode", "acp"),
+            api_key_env_var="ATOMCODE_API_KEY",
+            base_url_env_var="ATOMCODE_BASE_URL",
+            # AtomCode's ACP does not document a mode that disables permission
+            # prompts; ``None`` skips ``session/set_mode`` and lets the ACP
+            # bridge auto-approve permission requests (the pi precedent).
+            default_session_mode=None,
+            agent_name_patterns=("atomcode",),
+            supports_set_session_model=True,
+            supports_runtime_model_switch=True,
+            session_meta_key=None,
+            binary_name="atomcode",
+            # ``$ATOMCODE_HOME`` (default ``~/.atomcode``) relocates the data
+            # root.
+            data_dir_env_var="ATOMCODE_HOME",
+        ),
     }
 )
 """Read-only registry of built-in ACP providers keyed by ``acp_server`` value."""

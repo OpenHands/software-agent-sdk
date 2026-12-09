@@ -22,6 +22,29 @@
     "supports_runtime_model_switch": true,
     "supports_set_session_model": true
   },
+  "atomcode": {
+    "agent_name_patterns": [
+      "atomcode"
+    ],
+    "api_key_env_var": "ATOMCODE_API_KEY",
+    "base_url_env_var": "ATOMCODE_BASE_URL",
+    "binary_name": "atomcode",
+    "data_dir_env_var": "ATOMCODE_HOME",
+    "default_command": [
+      "atomcode",
+      "acp"
+    ],
+    "default_session_mode": null,
+    "display_name": "AtomCode",
+    "effort_config_id": null,
+    "effort_levels": [],
+    "env_conflicts": [],
+    "file_secrets": [],
+    "key": "atomcode",
+    "session_meta_key": null,
+    "supports_runtime_model_switch": true,
+    "supports_set_session_model": true
+  },
   "claude-code": {
     "agent_name_patterns": [
       "claude-agent"
