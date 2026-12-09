@@ -300,6 +300,10 @@ def _owned_capabilities(model: str | None) -> dict[str, bool | str]:
         "",
         identity,
     )
+    # OpenRouter spells Claude versions with dots (``claude-sonnet-4.6``) where
+    # Anthropic, Bedrock and Vertex use hyphens (``claude-sonnet-4-6``).
+    if identity.startswith("claude-"):
+        identity = re.sub(r"(?<=\d)\.(?=\d)", "-", identity)
     values: dict[str, bool | str] = {}
     for pattern, capabilities in _MODEL_CAPABILITIES:
         candidate = route if "/" in pattern else identity
