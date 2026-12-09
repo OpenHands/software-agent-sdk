@@ -36,41 +36,45 @@ STARTED = threading.Event()
 RELEASE = threading.Event()
 
 
-class _ServerHoldAction(Action):
+class _PauseServerHoldAction(Action):
     pass
 
 
-class _ServerHoldObservation(Observation):
+class _PauseServerHoldObservation(Observation):
     @property
     def to_llm_content(self) -> Sequence[TextContent]:
         return [TextContent(text="unblocked")]
 
 
-class _ServerHoldExecutor(ToolExecutor[_ServerHoldAction, _ServerHoldObservation]):
+class _PauseServerHoldExecutor(
+    ToolExecutor[_PauseServerHoldAction, _PauseServerHoldObservation]
+):
     def __call__(
-        self, action: _ServerHoldAction, conversation=None
-    ) -> _ServerHoldObservation:
+        self, action: _PauseServerHoldAction, conversation=None
+    ) -> _PauseServerHoldObservation:
         STARTED.set()
         RELEASE.wait(TOOL_TIMEOUT_SECS)
-        return _ServerHoldObservation()
+        return _PauseServerHoldObservation()
 
 
-class _ServerHoldTool(ToolDefinition[_ServerHoldAction, _ServerHoldObservation]):
+class _PauseServerHoldTool(
+    ToolDefinition[_PauseServerHoldAction, _PauseServerHoldObservation]
+):
     name: ClassVar[str] = "agent_server_pause_block_until_released"
 
     @classmethod
-    def create(cls, conv_state=None, **params) -> Sequence["_ServerHoldTool"]:
+    def create(cls, conv_state=None, **params) -> Sequence["_PauseServerHoldTool"]:
         return [
             cls(
                 description="Blocks until the test releases it",
-                action_type=_ServerHoldAction,
-                observation_type=_ServerHoldObservation,
-                executor=_ServerHoldExecutor(),
+                action_type=_PauseServerHoldAction,
+                observation_type=_PauseServerHoldObservation,
+                executor=_PauseServerHoldExecutor(),
             )
         ]
 
 
-register_tool(_ServerHoldTool.name, _ServerHoldTool)
+register_tool(_PauseServerHoldTool.name, _PauseServerHoldTool)
 
 
 @pytest_asyncio.fixture
@@ -104,7 +108,7 @@ async def test_pause_returns_while_tool_runs(conversation_service, tmp_path):
                 tool_calls=[
                     MessageToolCall(
                         id="call_1",
-                        name=_ServerHoldTool.name,
+                        name=_PauseServerHoldTool.name,
                         arguments="{}",
                         origin="completion",
                     )
@@ -118,7 +122,7 @@ async def test_pause_returns_while_tool_runs(conversation_service, tmp_path):
         parent_llm=llm,
         workspace_dir=str(tmp_path / "ws"),
         usage_id="pause-during-tool",
-        tools=[Tool(name=_ServerHoldTool.name)],
+        tools=[Tool(name=_PauseServerHoldTool.name)],
         initial_text="start",
     )
     event_service = await conversation_service.get_event_service(info.id)

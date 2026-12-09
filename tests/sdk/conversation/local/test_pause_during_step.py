@@ -49,38 +49,44 @@ class _Gate:
 GATE = _Gate()
 
 
-class _HoldAction(Action):
+class _PauseStepHoldAction(Action):
     pass
 
 
-class _HoldObservation(Observation):
+class _PauseStepHoldObservation(Observation):
     @property
     def to_llm_content(self) -> Sequence[TextContent]:
         return [TextContent(text="unblocked")]
 
 
-class _HoldExecutor(ToolExecutor[_HoldAction, _HoldObservation]):
-    def __call__(self, action: _HoldAction, conversation=None) -> _HoldObservation:
+class _PauseStepHoldExecutor(
+    ToolExecutor[_PauseStepHoldAction, _PauseStepHoldObservation]
+):
+    def __call__(
+        self, action: _PauseStepHoldAction, conversation=None
+    ) -> _PauseStepHoldObservation:
         GATE.block()
-        return _HoldObservation()
+        return _PauseStepHoldObservation()
 
 
-class _HoldTool(ToolDefinition[_HoldAction, _HoldObservation]):
+class _PauseStepHoldTool(
+    ToolDefinition[_PauseStepHoldAction, _PauseStepHoldObservation]
+):
     name: ClassVar[str] = "pause_block_until_released"
 
     @classmethod
-    def create(cls, conv_state=None, **params) -> Sequence["_HoldTool"]:
+    def create(cls, conv_state=None, **params) -> Sequence["_PauseStepHoldTool"]:
         return [
             cls(
                 description="Blocks until the test releases it",
-                action_type=_HoldAction,
-                observation_type=_HoldObservation,
-                executor=_HoldExecutor(),
+                action_type=_PauseStepHoldAction,
+                observation_type=_PauseStepHoldObservation,
+                executor=_PauseStepHoldExecutor(),
             )
         ]
 
 
-register_tool(_HoldTool.name, _HoldTool)
+register_tool(_PauseStepHoldTool.name, _PauseStepHoldTool)
 
 
 class _GatedFirstCallLLM(TestLLM):
@@ -99,7 +105,7 @@ def _tool_call_message() -> Message:
         tool_calls=[
             MessageToolCall(
                 id="call_1",
-                name=_HoldTool.name,
+                name=_PauseStepHoldTool.name,
                 arguments="{}",
                 origin="completion",
             )
@@ -120,7 +126,7 @@ def _fresh_gate():
 
 
 def _conversation(tmp_path, llm: TestLLM) -> LocalConversation:
-    agent = Agent(llm=llm, tools=[Tool(name=_HoldTool.name)])
+    agent = Agent(llm=llm, tools=[Tool(name=_PauseStepHoldTool.name)])
     conversation = Conversation(agent=agent, workspace=str(tmp_path), visualizer=None)
     assert isinstance(conversation, LocalConversation)
     return conversation
