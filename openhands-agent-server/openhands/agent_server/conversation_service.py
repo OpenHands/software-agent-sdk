@@ -124,12 +124,12 @@ from openhands.sdk.llm.llm_profile_store import LLMProfileStore
 from openhands.sdk.marketplace import MarketplaceRegistration
 from openhands.sdk.mcp.utils import MCPToolProvider
 from openhands.sdk.observability import OPERATION_METADATA_KEY, observe
-from openhands.sdk.observability.trajectory_capture import (
+from openhands.sdk.tool.client_tool import register_client_tools
+from openhands.sdk.tool.registry import get_tool_module_qualnames, is_tool_available
+from openhands.sdk.trajectory.capture import (
     bind_capture,
     delete_journals,
 )
-from openhands.sdk.tool.client_tool import register_client_tools
-from openhands.sdk.tool.registry import get_tool_module_qualnames, is_tool_available
 from openhands.sdk.utils.cipher import Cipher
 from openhands.sdk.utils.pydantic_secrets import cipher_context, client_context
 from openhands.sdk.workspace import LocalWorkspace

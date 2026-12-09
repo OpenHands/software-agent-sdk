@@ -1,4 +1,4 @@
-"""One SQLite journal per capture, written by one thread (see trajectory.md)."""
+"""One SQLite journal per capture, written by one thread (see README.md)."""
 
 import hashlib
 import json

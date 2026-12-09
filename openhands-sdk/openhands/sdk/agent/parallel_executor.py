@@ -35,12 +35,12 @@ from openhands.sdk.event.error_classification import (
 from openhands.sdk.event.llm_convertible import AgentErrorEvent
 from openhands.sdk.logger import get_logger
 from openhands.sdk.observability.laminar import record_tool_result
-from openhands.sdk.observability.trajectory_capture import (
+from openhands.sdk.observability.utils import extract_action_name
+from openhands.sdk.trajectory.capture import (
     record_batch_interrupted,
     record_late_result,
     record_tool,
 )
-from openhands.sdk.observability.utils import extract_action_name
 
 
 if TYPE_CHECKING:

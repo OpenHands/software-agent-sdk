@@ -20,8 +20,8 @@ from openhands.sdk import Action, Agent, Observation, Tool, ToolDefinition
 from openhands.sdk.conversation import LocalConversation
 from openhands.sdk.event import MessageEvent
 from openhands.sdk.llm import LLM, Message, TextContent
-from openhands.sdk.observability.trajectory_journal import iter_rows, last_row
 from openhands.sdk.tool import ToolExecutor, register_tool
+from openhands.sdk.trajectory.journal import iter_rows, last_row
 
 
 COST_HEADER = "x-litellm-response-cost"

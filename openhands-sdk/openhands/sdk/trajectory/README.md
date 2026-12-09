@@ -158,7 +158,7 @@ In the event-store bucket, never touching event objects:
 
 - Cloud: list `segments/`, read them, deduplicate rows by `seq`, check `seq`
   is contiguous from 1, resolve payload references.
-- Local: `python -m openhands.agent_server.persistence.trajectory export
+- Local: `python -m openhands.sdk.trajectory export
   <journal.sqlite3> [-o rows.ndjson]` writes the same rows.
 - A conversation's captures are stitched in `capture_start` order (events
   deduplicated by `event_id`); a fork links to its source conversation.
