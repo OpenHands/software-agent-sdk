@@ -23,7 +23,7 @@ then, from its event log.
 
 import asyncio
 import weakref
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import datetime
 from itertools import islice
 from typing import TYPE_CHECKING
@@ -47,6 +47,7 @@ from openhands.agent_server.project_prompts import (
     update_line,
     update_text,
     user_message_line,
+    user_reaction_line,
     user_turn_line,
 )
 from openhands.agent_server.project_turns import (
@@ -353,6 +354,36 @@ async def relay_user_message(
     waking it for every message would only tempt it to forward the message
     back. Returns whether a copy was saved.
     """
+    return await _relay_quietly(
+        service, member_id, project_hex, text, line=user_message_line
+    )
+
+
+async def relay_user_reaction(
+    service: "ConversationService",
+    member_id: UUID,
+    project_hex: str,
+    text: str,
+) -> bool:
+    """Copy a reaction the user left in a member to the project's coordinator.
+
+    Saved without a run, like :func:`relay_user_message`: a reaction never
+    wakes an agent. Returns whether a copy was saved.
+    """
+    return await _relay_quietly(
+        service, member_id, project_hex, text, line=user_reaction_line
+    )
+
+
+async def _relay_quietly(
+    service: "ConversationService",
+    member_id: UUID,
+    project_hex: str,
+    text: str,
+    *,
+    line: Callable[[str | None, UUID], str],
+) -> bool:
+    """Save ``text`` in the coordinator under ``line``, without a run."""
     if not text.strip():
         return False
     found = await _coordinator(service, member_id, project_hex)
@@ -366,9 +397,7 @@ async def relay_user_message(
         coordinator,
         member_id,
         [
-            TextContent(
-                text=user_message_line(member.title if member else None, member_id)
-            ),
+            TextContent(text=line(member.title if member else None, member_id)),
             TextContent(text=update_text(text)),
         ],
         run=False,

@@ -41,6 +41,7 @@ from openhands.agent_server.project_wake import (
     notify_coordinator_of_stop,
     reconcile_coordinator_updates,
     relay_user_message,
+    relay_user_reaction,
 )
 from openhands.agent_server.projects_router import projects_router
 from openhands.sdk import LLM, Agent, Message, TextContent
@@ -1062,6 +1063,65 @@ async def test_the_users_message_in_a_member_reaches_the_coordinator(
     assert worker.hex in header and "do not forward or repeat it" in header
     assert text == "Use Postgres"
     assert event.sender == f"conversation:{worker.hex}"
+    assert runs == [False]
+
+
+@pytest.mark.asyncio
+async def test_the_users_reaction_in_a_member_reaches_the_coordinator_quietly(
+    client, stores, service, tmp_path, monkeypatch
+):
+    cat = await _start(service, tmp_path)
+    worker = await _start(service, tmp_path, title="worker")
+    project = await _project_led_by(client, stores, service, cat)
+    await _join(service, project["id"], worker)
+    runs = _record_runs(monkeypatch)
+    reaction = "[The user reacted \N{THUMBS UP SIGN} to this message:]\nShipped."
+
+    assert await relay_user_reaction(service, worker, project["id"], reaction)
+    assert not await relay_user_reaction(service, cat, project["id"], reaction)
+    assert not await relay_user_reaction(service, worker, project["id"], "  ")
+
+    event = await _last_user_message(service, cat)
+    header, text = (c.text for c in event.llm_message.content)  # type: ignore[union-attr]
+    assert header.startswith("[Reaction from the user in ")
+    assert worker.hex in header and "awareness" in header
+    assert text == reaction
+    assert event.sender == f"conversation:{worker.hex}"
+    assert runs == [False]
+
+
+@pytest.mark.asyncio
+async def test_reacting_in_a_worker_leaves_a_note_in_the_coordinator(
+    client, stores, service, tmp_path, monkeypatch
+):
+    cat = await _start(service, tmp_path)
+    worker = await _start(service, tmp_path, title="worker")
+    project = await _project_led_by(client, stores, service, cat)
+    await _join(service, project["id"], worker)
+    runs = _record_runs(monkeypatch)
+    worker_events = await service.get_event_service(worker)
+    assert worker_events is not None
+    conversation = worker_events.get_conversation()
+    with conversation.state:
+        conversation._on_event(
+            MessageEvent(
+                source="agent",
+                llm_message=Message(
+                    role="assistant", content=[TextContent(text="Shipped.")]
+                ),
+            )
+        )
+
+    await worker_events.react("tada")
+    for _ in range(50):
+        if await _user_messages(service, cat):
+            break
+        await asyncio.sleep(0.01)
+
+    event = await _last_user_message(service, cat)
+    header, text = (c.text for c in event.llm_message.content)  # type: ignore[union-attr]
+    assert header.startswith("[Reaction from the user in ")
+    assert text == "[The user reacted \N{PARTY POPPER} to this message:]\nShipped."
     assert runs == [False]
 
 

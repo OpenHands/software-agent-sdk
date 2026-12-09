@@ -56,6 +56,7 @@ from openhands.agent_server.project_wake import (
     pass_on_answer,
     reconcile_coordinator_updates,
     relay_user_message,
+    relay_user_reaction,
 )
 from openhands.agent_server.resolution_judge import make_resolution_judge
 from openhands.sdk import LLM, Message, TextContent
@@ -336,6 +337,9 @@ class ProjectService:
             on_finished=functools.partial(notify_coordinator, service, conversation_id),
             on_user_message=functools.partial(
                 relay_user_message, service, conversation_id
+            ),
+            on_user_reaction=functools.partial(
+                relay_user_reaction, service, conversation_id
             ),
             on_stopped=functools.partial(
                 notify_coordinator_of_stop, service, conversation_id
