@@ -440,13 +440,32 @@ register_tool("qa_resume_echo", QaResumeEchoTool)
 """
 
 
+def _unload_resume_tool_module(monkeypatch) -> None:
+    """Leave the process as a restarted server without the module finds it.
+
+    The module goes off ``sys.path`` and out of ``sys.modules``, and its tool
+    is no longer registered.
+    """
+    from openhands.sdk.tool import registry as tool_registry
+
+    monkeypatch.undo()
+    # Not monkeypatch.delitem: its teardown would put the module back for
+    # the next test, whose import would then not register the tool.
+    sys.modules.pop("qa_resume_tools", None)
+    with tool_registry._LOCK:
+        for reg in (
+            tool_registry._REG,
+            tool_registry._USABILITY_REG,
+            tool_registry._TOOL_CLASSES,
+        ):
+            reg.pop("qa_resume_echo", None)
+
+
 @pytest.mark.asyncio
 async def test_resume_without_tool_module_drops_tool_instead_of_failing(
     tmp_path, monkeypatch
 ):
     """#6746: a tool module that is gone after a restart costs only its tool."""
-    from openhands.sdk.tool import registry as tool_registry
-
     module_dir = tmp_path / "modules"
     module_dir.mkdir()
     (module_dir / "qa_resume_tools.py").write_text(_RESUME_TOOL_MODULE)
@@ -474,17 +493,7 @@ async def test_resume_without_tool_module_drops_tool_instead_of_failing(
             )
             assert "qa_resume_echo" in event_service.get_conversation().agent.tools_map
     finally:
-        # A restarted server without the module: off sys.path, never imported,
-        # its tool not registered.
-        monkeypatch.undo()
-        monkeypatch.delitem(sys.modules, "qa_resume_tools", raising=False)
-        with tool_registry._LOCK:
-            for reg in (
-                tool_registry._REG,
-                tool_registry._USABILITY_REG,
-                tool_registry._TOOL_CLASSES,
-            ):
-                reg.pop("qa_resume_echo", None)
+        _unload_resume_tool_module(monkeypatch)
 
     async with ConversationService(conversations_dir=conversations_dir) as restarted:
         app = FastAPI()
@@ -516,6 +525,150 @@ async def test_resume_without_tool_module_drops_tool_instead_of_failing(
         assert "qa_resume_echo" not in conversation.agent.tools_map
         assert "terminal" in conversation.agent.tools_map
         assert [t.name for t in conversation.state.agent.tools] == ["terminal"]
+
+
+def _model_reply(*, text: str = "", tool_call: tuple[str, dict] | None = None):
+    from litellm.types.utils import Choices, Message as LiteLLMMessage, ModelResponse
+
+    calls = None
+    if tool_call is not None:
+        name, arguments = tool_call
+        calls = [
+            ChatCompletionMessageToolCall(
+                id=f"call_{name}",
+                type="function",
+                function=Function(name=name, arguments=json.dumps(arguments)),
+            )
+        ]
+    return ModelResponse(
+        choices=[
+            Choices(
+                index=0,
+                finish_reason="tool_calls" if calls else "stop",
+                message=LiteLLMMessage(
+                    role="assistant", content=text or None, tool_calls=calls
+                ),
+            )
+        ],
+        model="gpt-4o",
+    )
+
+
+@pytest.mark.asyncio
+async def test_resume_continues_when_stored_tool_classes_are_gone(
+    tmp_path, monkeypatch
+):
+    """The stored system prompt names a tool whose class no longer exists.
+
+    A restarted server without the module cannot load the stored definitions
+    of its tool (the system prompt's tool list, its actions and observations).
+    The conversation must still take a message and run, offering the model
+    only the tools the resumed agent has.
+    """
+    module_dir = tmp_path / "modules"
+    module_dir.mkdir()
+    (module_dir / "qa_resume_tools.py").write_text(_RESUME_TOOL_MODULE)
+    monkeypatch.syspath_prepend(str(module_dir))
+    conversations_dir = tmp_path / "conversations"
+    workspace_dir = tmp_path / "workspace"
+    workspace_dir.mkdir()
+    request = StartConversationRequest(
+        agent=Agent(
+            llm=LLM(model="gpt-4o", usage_id="test-llm", api_key=SecretStr("k")),
+            tools=[Tool(name="qa_resume_echo"), Tool(name="terminal")],
+        ),
+        workspace=LocalWorkspace(working_dir=str(workspace_dir)),
+        confirmation_policy=NeverConfirm(),
+        tool_module_qualnames={"qa_resume_echo": "qa_resume_tools"},
+        autotitle=False,
+    )
+    replies = [
+        _model_reply(
+            tool_call=(
+                "qa_resume_echo",
+                {"text": "QA_BEFORE_RESTART", "security_risk": "LOW"},
+            )
+        ),
+        _model_reply(text="echoed"),
+    ]
+    offered: list[list[str]] = []
+
+    async def complete(*args, **kwargs):
+        offered.append([t["function"]["name"] for t in kwargs.get("tools") or []])
+        return replies.pop(0)
+
+    try:
+        with patch("openhands.sdk.llm.llm.litellm_acompletion", new=complete):
+            async with ConversationService(conversations_dir=conversations_dir) as svc:
+                info, _ = await svc.start_conversation(request)
+                event_service = await svc.get_event_service(info.id)
+                assert event_service is not None
+                await event_service.send_message(
+                    Message(role="user", content=[TextContent(text="echo")]),
+                    run=True,
+                )
+                assert event_service._run_task is not None
+                await asyncio.wait_for(event_service._run_task, timeout=30)
+                events = list(event_service.get_conversation().state.events)
+                assert any(
+                    isinstance(e, ObservationEvent) and e.tool_name == "qa_resume_echo"
+                    for e in events
+                )
+    finally:
+        _unload_resume_tool_module(monkeypatch)
+    assert not replies
+    assert "qa_resume_echo" in offered[0]
+
+    # In a new process the module's classes do not exist either. This one
+    # still defines them, so rename the stored kinds to ones nothing defines.
+    event_files = sorted((conversations_dir / info.id.hex / "events").glob("*.json"))
+    renamed = 0
+    for path in event_files:
+        text = path.read_text()
+        if "QaResumeEcho" in text:
+            path.write_text(text.replace("QaResumeEcho", "QaGoneEcho"))
+            renamed += 1
+    assert renamed >= 3  # the system prompt, the action, the observation
+
+    replies.append(_model_reply(text="still here"))
+    offered.clear()
+    with patch("openhands.sdk.llm.llm.litellm_acompletion", new=complete):
+        async with ConversationService(
+            conversations_dir=conversations_dir
+        ) as restarted:
+            app = FastAPI()
+            app.include_router(event_router, prefix="/api")
+            app.dependency_overrides[get_conversation_service] = lambda: restarted
+            install_test_context(app, conversation_service=restarted)
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                sent = await client.post(
+                    f"/api/conversations/{info.id}/events",
+                    json={
+                        "role": "user",
+                        "content": [{"type": "text", "text": "still there?"}],
+                        "run": True,
+                    },
+                )
+            assert sent.status_code == 200, sent.text
+            event_service = await restarted.get_event_service(info.id)
+            assert event_service is not None
+            if event_service._run_task is not None:
+                await asyncio.wait_for(event_service._run_task, timeout=30)
+            state = event_service.get_conversation().state
+            assert state.execution_status == ConversationExecutionStatus.FINISHED
+            assert any(
+                isinstance(e, MessageEvent)
+                and e.source == "agent"
+                and TextContent(text="still here") in e.llm_message.content
+                for e in state.events
+            )
+
+    assert not replies
+    assert len(offered) == 1
+    assert "qa_resume_echo" not in offered[0]
+    assert "terminal" in offered[0]
 
 
 def _create_running_terminal_action(tool_call_id: str = "call_1") -> ActionEvent:
