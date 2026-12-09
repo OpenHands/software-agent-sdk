@@ -645,6 +645,27 @@ def detect_acp_provider_by_agent_name(agent_name: str) -> ACPProviderInfo | None
     return None
 
 
+def _extract_basename(token: str) -> str:
+    """Extract basename from a path, handling both POSIX and Windows separators.
+
+    Strips trailing ``@version`` pins (e.g. ``@google/gemini-cli@0.46.0`` → ``gemini-cli``)
+    and Windows ``.exe`` suffix (e.g. ``atomcode.exe`` → ``atomcode``).
+
+    Used by :func:`detect_acp_provider_by_command` to normalize command tokens
+    before matching against provider patterns.
+    """
+    # Split on both POSIX (/) and Windows (\) separators
+    parts = token.replace("\\", "/").rsplit("/", 1)
+    base = parts[-1].lower()
+    at = base.rfind("@")
+    if at > 0:  # strip a trailing @version pin (not a leading @scope)
+        base = base[:at]
+    # Strip .exe suffix (Windows executable)
+    if base.endswith(".exe"):
+        base = base[:-4]
+    return base
+
+
 def detect_acp_provider_by_command(
     command: Sequence[str],
 ) -> ACPProviderInfo | None:
@@ -654,41 +675,53 @@ def detect_acp_provider_by_command(
     (``"codex-acp"``, ``"claude-agent"``, ``"gemini-cli"``, ``"pi-acp"``) are
     prefixes of its npm-package / binary basename. Native launchers whose
     name differs from ``agentInfo.name`` are also matched by exact binary
-    basename (e.g. ``agy`` for Antigravity), so we can pick the provider
-    *before* the server starts and reports its name (when the subprocess
-    environment, e.g. a relocated data dir, must already be set).
+    basename (e.g. ``agy`` for Antigravity, ``atomcode`` for AtomCode), so we
+    can pick the provider *before* the server starts and reports its name
+    (when the subprocess environment, e.g. a relocated data dir, must already
+    be set).
 
     Matching is deliberately stricter than
     :func:`detect_acp_provider_by_agent_name` because the launch command is
     *caller-controlled*: each token is reduced to its basename (last path segment,
-    minus a trailing ``@version`` pin) and a provider matches only when that
-    basename *starts with* one of its patterns. This accepts the real forms —
-    ``@agentclientprotocol/codex-acp``, ``@google/gemini-cli@0.46.0``,
-    ``/opt/node_modules/.bin/codex-acp`` — while rejecting incidental substrings
-    like ``my-codex-acp-wrapper`` or ``/opt/shims/not-codex-acp`` that a plain
-    substring test would misattribute.
+    minus a trailing ``@version`` pin or ``.exe`` suffix) and a provider matches
+    only when that basename *starts with* one of its patterns. This accepts the
+    real forms — ``@agentclientprotocol/codex-acp``, ``@google/gemini-cli@0.46.0``,
+    ``/opt/node_modules/.bin/codex-acp``, ``C:\\Tools\\AtomCode\\atomcode.exe`` —
+    while rejecting incidental substrings like ``my-codex-acp-wrapper`` or
+    ``/opt/shims/not-codex-acp`` that a plain substring test would misattribute.
+
+    For native (non-npx) launchers, matching is even stricter: the basename must
+    appear as argv0 (the executable itself), not as an argument. This prevents
+    false positives from commands like ``some-wrapper atomcode`` where ``atomcode``
+    is merely an argument, not the executable being invoked.
 
     Returns ``None`` for a custom/unrecognised command, so callers that require a
     known provider (e.g. data-dir isolation) safely no-op.
     """
-    bases: list[str] = []
-    for token in command:
-        base = token.rsplit("/", 1)[-1].lower()
-        at = base.rfind("@")
-        if at > 0:  # strip a trailing @version pin (not a leading @scope)
-            base = base[:at]
-        bases.append(base)
+    bases: list[str] = [_extract_basename(token) for token in command]
     for info in ACP_PROVIDERS.values():
-        if any(
-            base.startswith(pat) for base in bases for pat in info.agent_name_patterns
-        ):
-            return info
-        # Native, non-npm launchers may have a short binary name that must
-        # not be used as a substring of the runtime agent name (e.g. "agy").
-        # Match that launcher exactly instead.
-        launcher = info.default_command[0].rsplit("/", 1)[-1].lower()
-        if launcher != "npx" and launcher in bases:
-            return info
+        launcher_token = _extract_basename(info.default_command[0])
+        if launcher_token == "npx":
+            # NPM-based providers: prefix-match agent_name_patterns across all
+            # tokens (accepts ``@agentclientprotocol/codex-acp``, versioned
+            # packages, absolute paths to the binary).
+            if any(
+                base.startswith(pat)
+                for base in bases
+                for pat in info.agent_name_patterns
+            ):
+                return info
+        else:
+            # Native (non-npx) binary: exact match against binary_name in argv0
+            # only. This prevents false positives from wrapper names
+            # (``atomcode-wrapper``) and commands where the binary name appears
+            # as an argument rather than the executable being invoked.
+            if (
+                info.binary_name
+                and bases
+                and _extract_basename(info.binary_name) == bases[0]
+            ):
+                return info
     return None
 
 

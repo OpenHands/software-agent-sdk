@@ -338,6 +338,28 @@ class TestDetectACPProviderByCommand:
         assert info is ACP_PROVIDERS["atomcode"]
         assert detect_acp_provider_by_command(["my-atomcode-wrapper"]) is None
 
+    def test_native_launcher_handles_windows_paths_and_exe_suffix(self):
+        # (a) Windows path with backslashes and .exe suffix
+        info = detect_acp_provider_by_command(
+            ["C:\\Tools\\AtomCode\\atomcode.exe", "acp"]
+        )
+        assert info is ACP_PROVIDERS["atomcode"]
+        # Antigravity Windows variant
+        info = detect_acp_provider_by_command(["C:\\agy\\agy.exe", "acp"])
+        assert info is ACP_PROVIDERS["antigravity"]
+
+    def test_native_launcher_rejects_wrapper_names(self):
+        # (b) Wrapper name containing provider name should NOT match
+        # (was false positive before: "atomcode-wrapper" contains "atomcode")
+        assert detect_acp_provider_by_command(["atomcode-wrapper", "acp"]) is None
+        assert detect_acp_provider_by_command(["agy-wrapper", "acp"]) is None
+
+    def test_native_launcher_rejects_provider_as_argument_only(self):
+        # (c) Provider name as non-argv0 argument should NOT match
+        # (was false positive before: launcher "atomcode" found in bases at position 1)
+        assert detect_acp_provider_by_command(["some-program", "atomcode"]) is None
+        assert detect_acp_provider_by_command(["bash", "agy"]) is None
+
     def test_tolerates_version_pin(self):
         info = detect_acp_provider_by_command(
             ["npx", "-y", "@google/gemini-cli@0.43.0", "--acp"]
