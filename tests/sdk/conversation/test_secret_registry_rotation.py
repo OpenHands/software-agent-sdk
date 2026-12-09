@@ -66,6 +66,7 @@ def test_update_secrets_masks_both_new_and_previous_values_immediately() -> None
             ],
         )
     )
+    assert isinstance(masked_msg.content[0], TextContent)
     assert masked_msg.content[0].text == "model old=<secret-hidden> new=<secret-hidden>"
 
     # 2. Exporting $DEPLOY_TOKEN returns v2 and STILL masks v1 afterwards
@@ -237,3 +238,15 @@ def test_local_conversation_secret_rotation_masks_file_view_and_persisted_events
         raw = ef.read_text()
         assert tok_v1 not in raw, f"Prior rotated secret leaked in {ef}"
         assert tok_v2 not in raw, f"Active updated secret leaked in {ef}"
+
+
+def test_rotated_overlapping_secret_values_masked_in_full() -> None:
+    """Overlapping occurrences between a rotated previous value and the new
+    value are merged and masked without leaking cleartext fragments (#7002, #7340).
+    """
+    reg = SecretRegistry()
+    reg.update_secrets({"TOKEN": "ovlA1234"})
+    assert reg.mask_secrets_in_output("init=ovlA1234") == "init=<secret-hidden>"
+
+    reg.update_secrets({"TOKEN": "1234ovlB"})
+    assert reg.mask_secrets_in_output("joined=ovlA1234ovlB") == "joined=<secret-hidden>"

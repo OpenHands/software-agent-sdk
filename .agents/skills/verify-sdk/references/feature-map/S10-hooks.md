@@ -82,6 +82,15 @@ Preconditions:
     --check blocked_after_run eq 0 --check action_block_after_pop eq false \
     --check user_prompt_hook_blocked.0 eq true --check hook_message_id_set eq true
   ```
+- **Context and a deny on one prompt (`S10.user-prompt-context`, `S10.user-prompt-block`).** The same program with `--arg with-context`: `add_context.sh` runs before `deny_secret_prompt.sh` on the same `UserPromptSubmit` matcher, so one message both gets context and is denied.
+  ```sh
+  export SDK_VERIFY_RUN=$(control-sdk new --field run)
+  control-sdk program S10/blocked_prompt --arg with-context \
+    --check message_has_context eq true --check user_prompt_hook_blocked.1 eq true \
+    --check blocked_id_is_message_id eq true --check hooks_after_message eq true \
+    --check run_error missing --check execution_status eq finished --check blocked_after_run eq 0
+  ```
+  Expected: injecting `additionalContext` keeps the message's `id` and `timestamp`, so the block is recorded under the id the agent step looks up (`last_user_message_id`), the run finishes without an LLM call, and the hook events are not older than the message. Known failure (reproduced 2026-12-06, [#7302](https://github.com/OpenHands/software-agent-sdk/issues/7302)): `HookEventProcessor._handle_user_prompt_submit` rebuilds the `MessageEvent` with a new id and timestamp to add the context, while the block and the hook events carry the original id, so `blocked_id_is_message_id` and `hooks_after_message` are false, the step finds no block and calls the model (`run_error` is `TestLLM: no more scripted responses`, `execution_status` `error`), and `blocked_after_run` stays 1. Fix proposed in [#7303](https://github.com/OpenHands/software-agent-sdk/pull/7303).
 - **A command hook and the conversation's secrets (`S10.command-exec`).** `programs/S10/hook_secrets.py`: `Conversation(secrets={"VERIFY_HOOK_SECRET": ...}, hook_config=...)` with a `PreToolUse(terminal)` command hook, and a scripted terminal call; both run `test -n "$VERIFY_HOOK_SECRET"` and print `SET` or `UNSET`, never the value.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)

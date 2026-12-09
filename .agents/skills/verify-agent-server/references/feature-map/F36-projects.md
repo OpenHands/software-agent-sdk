@@ -67,6 +67,8 @@ workers on `POST .../children` (F04), and the server-owned tags on a start
 - `F36.patch`: `PATCH` renames and changes the description, keeps `created_at` and moves `updated_at`; omitted fields stay.
 - `F36.coordinator`: creating a project with `coordinator` starts a new, idle coordinator conversation tagged `project=<id>` with the client's other tags, the coordinator prompt (naming its own id) and the coordinator tools; the conversations endpoint reports it as `coordinator`, apart from the other conversations. A project never adopts an existing conversation.
 - `F36.coordinator-missing`: a coordinator with an unknown `agent_profile_id` is 404 and creates no project.
+- `F36.from-conversation`: creating a project with `coordinator.source_conversation_id` (a conversation outside any project) starts the coordinator on a note from the server, a user message with `sender: "system"` that opens `[System: the user started this project from the conversation [Title](conversation:<hex>).]`; the coordinator reads that conversation with `read_conversation` (the coordinator has it with only `projects` on) and answers from it. The source conversation keeps its tags and stays out of the project.
+- `F36.from-conversation-refused`: a `source_conversation_id` that names no conversation is 404, and one that is already a project member is 422; neither creates a project.
 - `F36.coordinator-active-llm`: when the active agent profile names an LLM profile that is not saved (the seeded `default` profile keeps `llm_profile_ref: "default"` until a real LLM is set up), creating a project with a coordinator answers 201 and builds `project-coordinator` on the active LLM profile instead of the dangling reference.
 - `F36.start-member`: only the coordinator starts conversations in its project: its `POST .../children` starts a member tagged `project=<id>`, and a member's own `POST .../children` is 409.
 - `F36.client-tags`: a client cannot start or fork a conversation whose `project` tag names an existing project: 422, and nothing is created. The other project keys (`turn`, `ask`, `resolved`, `resolvenote`, `prs`), or a `project` tag naming no project, are ordinary client tags.
@@ -75,6 +77,7 @@ workers on `POST .../children` (F04), and the server-owned tags on a start
 - `F36.remove-coordinator`: removing the coordinator from the project is 409.
 - `F36.message-rest`: `POST /api/conversations/{id}/events` saves the message and starts a run. Without `sender_conversation_id` the message has no `sender`; a member sending to a conversation outside its project is 422.
 - `F36.turn`: when a member's run finishes, its `turn` tag says whether the agent's last message asked something (`asking`, attention `asking`) or not (`finished`), and an `asking` turn saves the question, in one line of at most 200 characters, as the `ask` tag (reported as `ask`); a new user message clears both.
+- `F36.reaction`: a reaction the user leaves in a member reaches the coordinator as a copy for its awareness (`[Reaction from the user in ...`, sender the member, then the reaction as the member's agent sees it) without running it.
 - `F36.resolved`: a `resolved` tag (`user` or `auto`) puts a member in the `resolved` group, reported as `resolved`; a new user message clears it. Children do not copy `resolved` or `turn`. `POST .../resolve` and `.../reopen` set and clear it (204, 404 for a non-member), and a client's tag `PATCH` cannot change `project`, `turn`, `ask`, `resolved`, `resolvenote` or `prs`.
 - `F36.auto-resolve`: the resolution judge, on the `resolution_judge` LLM profile the first judged turn creates from the conversation's LLM, resolves a member's plain answer (`resolved=auto`, `resolvenote` like `1.00 nothing`, shown as `resolve_note`) and makes a hand-off `turn=asking` with the reply's last paragraph as `ask`; over that question the member's `{"by": "agent"}` resolve is 409 and a coordinator's message leaves it asking.
 - `F36.needs-you`: a turn that leaves part of the task undone, with no question, is `finished` and not resolved; once the rest is done the judge resolves it.
@@ -103,9 +106,10 @@ workers on `POST .../children` (F04), and the server-owned tags on a start
 
 - REST: `GET /api/projects` returns `{"projects": [ProjectItem]}`, oldest first.
   `POST /api/projects` with `{"name", "description"?, "worker_agent_profile_id"?,
-  "coordinator"?: {"working_dir", "agent_profile_id"?, "title"?, "tags"?, ...}}`
-  answers 201 and the `ProjectItem`; with `coordinator` it first starts that
-  new coordinator conversation. `GET`, `PATCH` (`name`, `description`,
+  "coordinator"?: {"working_dir", "agent_profile_id"?, "title"?, "tags"?,
+  "source_conversation_id"?, ...}}` answers 201 and the `ProjectItem`; with
+  `coordinator` it first starts that new coordinator conversation, which runs
+  at once on the server's note when `source_conversation_id` is set. `GET`, `PATCH` (`name`, `description`,
   `worker_agent_profile_id`) and `DELETE` act on `/api/projects/{project_id}`.
 - REST: `GET /api/projects/{project_id}/conversations` returns
   `{"project_id", "coordinator": ProjectConversation | null, "conversations": [ProjectConversation]}`
@@ -288,6 +292,18 @@ Preconditions:
   control-agent-server api GET /api/projects --check . not-contains qa-f36-ghost
   ```
   Nothing is created.
+- **Start from a conversation, refused (`F36.from-conversation-refused`).**
+  Requires: `F36.coordinator`
+  ```sh
+  control-agent-server api POST /api/projects \
+    --json "{\"name\": \"qa-f36-nosource\", \"coordinator\": {\"working_dir\": \"$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f36-cat\", \"source_conversation_id\": \"00000000-0000-0000-0000-000000000002\"}}" \
+    --expect 404 --save F36.from-conversation-refused/unknown
+  control-agent-server api POST /api/projects \
+    --json "{\"name\": \"qa-f36-member-source\", \"coordinator\": {\"working_dir\": \"$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f36-cat\", \"source_conversation_id\": \"$CAT\"}}" \
+    --expect 422 --check detail contains 'already in a project' --save F36.from-conversation-refused/member
+  control-agent-server api GET /api/projects --check . not-contains qa-f36-nosource --check . not-contains qa-f36-member-source
+  ```
+  Nothing is created: the source is checked before the project is saved.
 - **A coordinator on the active LLM profile (`F36.coordinator-active-llm`).**
   A second server whose `default` agent profile is seeded before any LLM
   profile exists, so it names the unsaved `default` LLM profile; then a stub
@@ -436,6 +452,24 @@ Preconditions:
   `asking`; the answer reopens the conversation and the next run
   finishes as `finished`, without an `ask`. The coordinator gets a copy of
   each of the user's messages and of each reply, and is not run.
+- **The user reacts in a member (`F36.reaction`).**
+  Requires: `F36.turn`
+  ```sh
+  control-agent-server api PATCH /api/settings/experimental/conversation_reactions --json '{"enabled": true}' --expect 200
+  control-agent-server api POST "/api/conversations/$W2/reactions" --json '{"emoji": "+1"}' --expect 200 --save F36.reaction/post
+  W2_HEX=$(printf %s "$W2" | tr -d -)
+  for _ in $(seq 30); do
+    control-agent-server conversation events "$CAT" --kinds MessageEvent --contains "[Reaction from the user in" >/dev/null 2>&1 && break
+    sleep 1
+  done
+  control-agent-server conversation events "$CAT" --kinds MessageEvent --contains "conversation:$W2_HEX), a conversation in your project. For your awareness: that conversation already sees it" --expect-min 1 \
+    --save F36.reaction/coordinator-copy
+  control-agent-server conversation events "$CAT" --kinds MessageEvent --contains "The user reacted" --expect-min 1
+  control-agent-server api GET "/api/conversations/$CAT" --check execution_status matches '^(idle|finished)$'
+  control-agent-server api GET "/api/conversations/$W2" --check tags.turn eq finished
+  ```
+  The coordinator gets the reaction, with the end of the reacted message,
+  and is not run; the member's turn is unchanged.
 - **Resolved (`F36.resolved`).**
   Requires: `F36.turn`
   Needs: `llm`
@@ -838,6 +872,36 @@ Preconditions:
   agent event among the last five, since the child's update can land right
   after the answer. Canvas accepts the target
   UUID with or without dashes, case-insensitively. Needs `jq`.
+- **Model-backed: start a project from a conversation (`F36.from-conversation`).**
+  Requires: `F36.coordinator`
+  Needs: `llm`
+  ```sh
+  mkdir -p "$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f36-source"
+  SRC=$(control-agent-server conversation start --workspace "$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f36-source" \
+    --title qa-f36-source --wait --timeout 300 --print-id \
+    --prompt 'Plan only, no code: a tiny CLI that prints the weather for a city, in Python with argparse and the wttr.in API. The codeword for this plan is MAGENTA-OTTER. Reply with a two-line summary.')
+  SRC_HEX=$(printf %s "$SRC" | tr -d -)
+  P5=$(control-agent-server api POST /api/projects \
+    --json "{\"name\": \"qa-f36-source\", \"coordinator\": {\"working_dir\": \"$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f36-source\", \"source_conversation_id\": \"$SRC\"}}" \
+    --expect 201 --save F36.from-conversation/post --field id)
+  CAT5=$(python3 -c 'import sys, uuid; print(uuid.UUID(sys.argv[1]))' \
+    "$(control-agent-server api GET "/api/projects/$P5" --field coordinator_conversation_id)")
+  control-agent-server conversation wait "$CAT5" --until idle,finished --timeout 600
+  control-agent-server conversation events "$CAT5" --kinds MessageEvent --contains '"sender": "system"' \
+    --expect-count 1 --show 1 --full --save F36.from-conversation/note \
+    | grep -F "the user started this project from the conversation [qa-f36-source](conversation:$SRC_HEX)"
+  control-agent-server conversation events "$CAT5" --kinds ActionEvent --contains '"tool_name": "read_conversation"' \
+    --expect-min 1 --save F36.from-conversation/read
+  control-agent-server conversation events "$CAT5" --kinds ObservationEvent --contains MAGENTA-OTTER --expect-min 1 \
+    --save F36.from-conversation/observed
+  control-agent-server api GET "/api/conversations/$SRC" --check tags not-contains project
+  ```
+  The coordinator runs at once on the server's note (sender `system`, the
+  source named as a mention), calls `read_conversation` and so sees the
+  source's codeword. The note also suggests saving what is useful to project
+  memory; whether it does is the model's call, so the recipe does not assert
+  it. The source keeps its tags. Here the `conversation_mentions` feature is
+  off: Projects alone gives the coordinator `read_conversation`.
 - **Model-backed: no approval by message (`F36.tool-message-refuses-confirmation`).**
   Requires: `F36.attention`, `F36.tool-start-and-list`
   Needs: `llm`, `tmux`

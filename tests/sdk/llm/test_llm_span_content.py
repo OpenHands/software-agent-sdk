@@ -340,7 +340,7 @@ def test_reasoning_history_stays_in_transport_but_not_spans(
             [result.message, Message(role="user", content=[TextContent(text="NEXT")])]
         )
 
-    sent_history = json.dumps(calls[1])
+    sent_history = json.dumps(calls[1]["input" if api == "responses" else "messages"])
     assert reasoning in sent_history
     if api == "chat_thinking":
         assert signature in sent_history
