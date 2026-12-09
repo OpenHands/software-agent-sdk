@@ -3729,6 +3729,13 @@ class LocalConversation(BaseConversation):
         Note: If called during an LLM completion, the pause will not take
         effect until the current LLM call completes.
         """
+
+        self._pause(server_shutdown=False)
+
+    def _pause_for_server_shutdown(self) -> None:
+        self._pause(server_shutdown=True)
+
+    def _pause(self, *, server_shutdown: bool) -> None:
         with self._state:
             # Counted under the lock, before the early return: a pause on an
             # already-PAUSED conversation while run()/arun() is starting must still
@@ -3746,8 +3753,9 @@ class LocalConversation(BaseConversation):
                 self._state.transition(
                     ConversationExecutionStatus.PAUSED, "pause requested"
                 )
-                pause_event = PauseEvent()
-                self._on_event(pause_event)
+                self._on_event(
+                    PauseEvent(source="environment" if server_shutdown else "user")
+                )
                 logger.info("Agent execution pause requested")
 
     def interrupt(self) -> None:
