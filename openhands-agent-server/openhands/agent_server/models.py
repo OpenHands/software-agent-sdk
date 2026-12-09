@@ -377,6 +377,10 @@ class _ConversationInfoBase(BaseModel):
 class ConversationInfo(_ConversationInfoBase):
     """Information about a conversation running locally without a Runtime sandbox."""
 
+    run_active: bool | None = Field(
+        default=None,
+        description="Whether the Agent Server has a run task in progress, when known.",
+    )
     agent: AgentBase = Field(
         ...,
         description="The agent running in the conversation.",

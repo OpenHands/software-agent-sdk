@@ -47,6 +47,8 @@ export interface ConversationInfo {
    * Note: This field was renamed from agent_status to execution_status in the API.
    */
   execution_status: ConversationExecutionStatus;
+  /** Whether the Agent Server has a run task in progress, when known. */
+  run_active?: boolean | null;
   current_effort?: string | null;
   available_efforts?: ACPEffortOption[];
   /**

@@ -19,6 +19,7 @@ from collections import deque
 from collections.abc import Callable, Generator, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -698,6 +699,43 @@ def test_remote_goal_retries_after_rejection_before_socket_update(
         assert isinstance(outcome, GoalOutcome)
         assert outcome.status == "complete"
         assert judge.call_count == 1
+
+
+def test_remote_goal_waits_for_confirmation_without_websocket(
+    server, scripted_llm, monkeypatch
+):
+    workspace = RemoteWorkspace(
+        host=server["host"], working_dir=str(server["workspace_path"])
+    )
+    scripted_llm.replies.extend([_echo_call("first"), _echo_call("second")])
+    judge = TestLLM.from_messages([])
+    with closing(
+        Conversation(agent=_agent(), workspace=workspace, visualizer=None)
+    ) as conversation:
+        conversation.set_confirmation_policy(AlwaysConfirm())
+        assert conversation._ws_client is not None
+        conversation._ws_client.stop()
+        monkeypatch.setattr(
+            conversation, "run", partial(conversation.run, poll_interval=0.1, timeout=5)
+        )
+
+        assert run_goal(
+            conversation, "Check the change", judge
+        ) == GoalWaitingForConfirmation(iterations=0)
+        assert judge.call_count == 0
+        events = conversation.state.events
+        assert [e.tool_call_id for e in events if isinstance(e, ActionEvent)] == [
+            "first"
+        ]
+
+        conversation.run()  # Explicitly approve the first batch.
+        assert [e.tool_call_id for e in events if isinstance(e, ObservationEvent)] == [
+            "first"
+        ]
+        assert [e.tool_call_id for e in events if isinstance(e, ActionEvent)] == [
+            "first",
+            "second",
+        ]
 
 
 def _same_for_callers(local: Any, remote: Any) -> bool:

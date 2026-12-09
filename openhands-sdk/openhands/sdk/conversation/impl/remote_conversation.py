@@ -622,9 +622,12 @@ class RemoteState(ConversationStateProtocol):
             f"{self._conversation_info_base_path}/{self._conversation_id}",
         )
         state = resp.json()
+        self._replace_snapshot(state)
+        return state
+
+    def _replace_snapshot(self, state: dict) -> None:
         with self._lock:
             self._cached_state = state
-            return state
 
     def update_state_from_event(self, event: ConversationStateUpdateEvent) -> None:
         """Update cached state from a ConversationStateUpdateEvent."""
@@ -1495,8 +1498,9 @@ class RemoteConversation(BaseConversation):
 
         As a fallback, it also polls the server periodically. If the WebSocket
         is delayed or disconnected, polling still surfaces ERROR/STUCK promptly.
-        A REST-only FINISHED status is not authoritative because stop hooks can
-        still revert it to RUNNING before the server-side run task exits.
+        A confirmation wait completes the run once the server's task has ended.
+        For servers without task activity information, a sustained confirmation
+        wait uses the same fallback as FINISHED, which stop hooks can still veto.
 
         Args:
             poll_interval: Time in seconds between status polls (fallback).
@@ -1521,6 +1525,7 @@ class RemoteConversation(BaseConversation):
         # dropped after the run finishes on the server).
         TERMINAL_HARD_FALLBACK_SECS = 30.0
         terminal_first_seen_at: float | None = None
+        last_terminal_status: str | None = None
 
         while True:
             elapsed = time.monotonic() - start_time
@@ -1559,7 +1564,8 @@ class RemoteConversation(BaseConversation):
             # This catches ERROR/STUCK states that need immediate attention,
             # and provides a fallback if WebSocket is delayed/disconnected.
             try:
-                status = self._poll_status_once()
+                info = self._poll_conversation_info()
+                status = info.get("execution_status")
             except Exception as exc:
                 self._handle_poll_exception(exc)
                 # Reset on error: we cannot confirm the server is still in a
@@ -1574,14 +1580,22 @@ class RemoteConversation(BaseConversation):
                 # Raises ConversationRunError for ERROR/STUCK states
                 self._handle_conversation_status(status, since)
 
-                if status and ConversationExecutionStatus(status).is_terminal():
-                    # ERROR/STUCK have already been handled above. FINISHED from
-                    # REST is advisory because stop hooks can still veto it;
-                    # prefer waiting for the server's post-run WebSocket state update.
-                    terminal_poll_count += 1
+                waiting = status == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+                run_active = info.get("run_active")
+                if waiting and run_active is False:
+                    break
+
+                # Approval starts a run while the old batch can still show WAITING.
+                # Older servers omit run_active, so use the same grace as FINISHED.
+                if status == ConversationExecutionStatus.FINISHED or (
+                    waiting and run_active is None
+                ):
                     now = time.monotonic()
-                    if terminal_first_seen_at is None:
+                    if terminal_first_seen_at is None or status != last_terminal_status:
                         terminal_first_seen_at = now
+                        terminal_poll_count = 0
+                        last_terminal_status = status
+                    terminal_poll_count += 1
                     if terminal_poll_count == TERMINAL_POLL_WARNING_THRESHOLD:
                         logger.warning(
                             "REST has reported terminal status %s for %d polls "
@@ -1603,12 +1617,13 @@ class RemoteConversation(BaseConversation):
                             terminal_secs,
                             elapsed,
                         )
-                        self._state.refresh_from_server()
-                        self._state.events.reconcile()
-                        return
+                        break
                 else:
                     terminal_poll_count = 0
                     terminal_first_seen_at = None
+
+        self._state._replace_snapshot(info)
+        self._state.events.reconcile()
 
     def _drain_terminal_status_queue(self) -> None:
         """Empty the WS terminal-status hint queue.
@@ -1622,16 +1637,15 @@ class RemoteConversation(BaseConversation):
             except Empty:
                 break
 
-    def _poll_status_once(self) -> str | None:
-        """Fetch the current execution status from the remote conversation."""
+    def _poll_conversation_info(self) -> dict:
+        """Read a REST snapshot without overwriting newer WebSocket updates."""
         resp = _send_request(
             self._client,
             "GET",
             f"{CONVERSATIONS_PATH}/{self._id}",
             timeout=30,
         )
-        info = resp.json()
-        return info.get("execution_status")
+        return resp.json()
 
     def _handle_conversation_status(self, status: str | None, since: int = 0) -> bool:
         """Handle non-running statuses; return True if the run is complete."""

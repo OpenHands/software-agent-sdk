@@ -2937,6 +2937,9 @@ class EventService:
     def is_open(self) -> bool:
         return bool(self._conversation)
 
+    def is_run_active(self) -> bool:
+        return self._run_task is not None and not self._run_task.done()
+
     def touch(self) -> None:
         """Record activity so idle-eviction defers this conversation."""
         self._last_active_monotonic = time.monotonic()
@@ -2965,13 +2968,12 @@ class EventService:
 
         In-flight work includes running conversation-scoped bash commands.
         """
-        run_active = self._run_task is not None and not self._run_task.done()
         goal_active = (
             self._goal_loop_task is not None and not self._goal_loop_task.done()
         )
         if (
             self._closing
-            or run_active
+            or self.is_run_active()
             or goal_active
             or self._rerun_requested
             or self._acp_internal_rerun_requested
