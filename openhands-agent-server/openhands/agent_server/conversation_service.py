@@ -2200,9 +2200,10 @@ class ConversationService:
         return True
 
     async def list_tagged_conversations(
-        self, key: str, value: str
+        self, key: str, value: str | None = None
     ) -> list[tuple[StoredConversation, ConversationExecutionStatus]]:
-        """Return conversations whose tag ``key`` equals ``value``.
+        """Return conversations whose tag ``key`` equals ``value``, or that
+        carry ``key`` with any value when ``value`` is ``None``.
 
         Reads the in-memory catalog with refreshed execution statuses, as the
         status-filtered search does, so no full ``ConversationState`` is
@@ -2216,7 +2217,11 @@ class ConversationService:
         matches = [
             (record.stored, record.execution_status)
             for record in self._conversation_records.values()
-            if record.stored.tags.get(key) == value
+            if (
+                key in record.stored.tags
+                if value is None
+                else record.stored.tags.get(key) == value
+            )
             and record.execution_status != ConversationExecutionStatus.DELETING
         ]
         matches.sort(key=lambda item: item[0].updated_at, reverse=True)
