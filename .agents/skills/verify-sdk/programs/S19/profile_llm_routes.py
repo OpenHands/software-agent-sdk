@@ -44,10 +44,19 @@ llms = LLMProfileStore()
 for name in ("fast", "smart", "cheap"):
     llms.save(
         name,
-        LLM(model=f"openai/{name}-model", api_key=SecretStr(f"sk-{name}"), usage_id="agent"),
+        LLM(
+            model=f"openai/{name}-model",
+            api_key=SecretStr(f"sk-{name}"),
+            usage_id="agent",
+        ),
         include_secrets=True,
     )
-names = lambda: [n.removesuffix(".json") for n in llms.list()]  # noqa: E731
+
+
+def names() -> list[str]:
+    return [n.removesuffix(".json") for n in llms.list()]
+
+
 stores = LaunchStores(llm_profiles=llms, mcp_config={}, skills=lambda: [])
 stores_with_names = LaunchStores(
     llm_profiles=llms, mcp_config={}, skills=lambda: [], llm_profile_names=names
@@ -66,8 +75,12 @@ def describe(llm):
         return {
             "type": "RouterLLM",
             "routes": sorted(llm.llms_for_routing),
-            "route_models": {k: v.model for k, v in sorted(llm.llms_for_routing.items())},
-            "routes_stream": sorted(k for k, v in llm.llms_for_routing.items() if v.stream),
+            "route_models": {
+                k: v.model for k, v in sorted(llm.llms_for_routing.items())
+            },
+            "routes_stream": sorted(
+                k for k, v in llm.llms_for_routing.items() if v.stream
+            ),
             "routes_with_key": sorted(
                 k for k, v in llm.llms_for_routing.items() if v.api_key is not None
             ),
@@ -101,13 +114,18 @@ everything = OpenHandsAgentProfile(
 out["all"], _ = launch(everything, stores_with_names)
 out["all_without_names"], _ = launch(everything)
 dangling = OpenHandsAgentProfile(
-    name="dangling", llm_profile_ref="fast", available_llm_profile_refs=["ghost", "smart"]
+    name="dangling",
+    llm_profile_ref="fast",
+    available_llm_profile_refs=["ghost", "smart"],
 )
 try:
     resolve(dangling, stores)
     out["dangling"] = None
 except UnresolvedProfileReferences as exc:
-    out["dangling"] = {"type": type(exc).__name__, "llm_profile_refs": exc.llm_profile_refs}
+    out["dangling"] = {
+        "type": type(exc).__name__,
+        "llm_profile_refs": exc.llm_profile_refs,
+    }
 preview = preview_launch(dangling, stores, LaunchRuntime())
 out["dangling_preview"] = {
     "valid": preview.valid,
@@ -118,11 +136,15 @@ out["dangling_preview"] = {
 agents = AgentProfileStore()
 agents.save(scoped)
 out["referrers_of_smart"] = sorted(find_referrers(agents, "smart"))
-_, out["delete_smart_error"] = attempt(lambda: delete_llm_profile(agents, llms, "smart"))
+_, out["delete_smart_error"] = attempt(
+    lambda: delete_llm_profile(agents, llms, "smart")
+)
 out["delete_smart_refused"] = (out["delete_smart_error"] or "").startswith(
     ProfileReferenced.__name__
 )
-_, out["rename_error"] = attempt(lambda: rename_llm_profile(agents, llms, "smart", "brainy"))
+_, out["rename_error"] = attempt(
+    lambda: rename_llm_profile(agents, llms, "smart", "brainy")
+)
 reloaded = agents.load("router")
 out["after_rename"] = {
     "llm_profile_ref": reloaded.llm_profile_ref,
@@ -136,7 +158,9 @@ if resolved is not None:
     scripted = router.model_copy(
         update={
             "llms_for_routing": {
-                name: make_llm([{"finish": f"answered by {name}"}], usage_id=f"route-{name}")
+                name: make_llm(
+                    [{"finish": f"answered by {name}"}], usage_id=f"route-{name}"
+                )
                 for name in router.llms_for_routing
             }
         }

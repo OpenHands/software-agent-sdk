@@ -76,7 +76,7 @@ class HookedLLM(TestLLM):
 
 
 class FailingLLM(TestLLM):
-    def completion(self, *args, **kwargs):
+    def completion(self, *_args, **_kwargs):
         raise RuntimeError("QA_S04_MODEL_DOWN")
 
 
@@ -184,8 +184,7 @@ emit(
         "pickup_ids_hex32_unique": len({s["pickup_id"] for s in pickups})
         == len(pickups)
         and all(
-            len(s["pickup_id"]) == 32 and int(s["pickup_id"], 16) >= 0
-            for s in pickups
+            len(s["pickup_id"]) == 32 and int(s["pickup_id"], 16) >= 0 for s in pickups
         ),
         "pickup_times_in_window": all(
             before_ns <= s["pickup_realtime_ns"] <= after_ns for s in pickups

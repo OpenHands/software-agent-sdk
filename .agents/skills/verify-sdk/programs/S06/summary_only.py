@@ -38,7 +38,11 @@ probe.close()
 
 agent_llm = make_llm(
     script=[
-        {"text": "Planning.", "tool": "think", "args": {"thought": "Read the notes. " * 200}},
+        {
+            "text": "Planning.",
+            "tool": "think",
+            "args": {"thought": "Read the notes. " * 200},
+        },
         {"text": "Done."},
     ]
 )
@@ -61,7 +65,9 @@ except Exception as error:  # noqa: BLE001 - reported, not judged here
     run_error = f"{type(error).__name__}: {error}"[:300]
 
 events = list(conversation.state.events)
-first_user = next(e for e in events if isinstance(e, MessageEvent) and e.source == "user")
+first_user = next(
+    e for e in events if isinstance(e, MessageEvent) and e.source == "user"
+)
 system_prompt = next(e for e in events if isinstance(e, SystemPromptEvent))
 condensations = [
     {

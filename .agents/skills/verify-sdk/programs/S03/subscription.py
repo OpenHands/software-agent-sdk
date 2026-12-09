@@ -121,7 +121,9 @@ if llm is not None:
     if effort_llm is not None:
         with FakeProvider([{"text": "codex reply"}]) as server:
             local = effort_llm.model_copy(update={"base_url": server.url})
-            _, err = attempt(lambda: local.responses(messages, on_token=lambda _e: None))
+            _, err = attempt(
+                lambda: local.responses(messages, on_token=lambda _e: None)
+            )
             body = server.requests[-1]["body"] if server.requests else {}
         out["effort"] |= {
             "configured": effort_llm.reasoning_effort,
