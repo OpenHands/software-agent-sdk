@@ -370,6 +370,19 @@ class TestDetectACPProviderByCommand:
             info = detect_acp_provider_by_command(command)
             assert info is ACP_PROVIDERS["antigravity"], command
 
+    def test_detects_legacy_antigravity_name_pattern_launcher(self):
+        # Before the native-binary tightening, an ``antigravity``-prefixed
+        # basename also resolved to antigravity. Keep that so a launcher not
+        # named after the short ``agy`` binary still relocates HOME.
+        for command in (
+            ["antigravity", "acp"],
+            ["/usr/local/bin/antigravity", "acp"],
+            ["bash", "/opt/antigravity/bin/antigravity", "acp"],
+            ["C:\\Tools\\Antigravity\\antigravity.exe", "acp"],
+        ):
+            info = detect_acp_provider_by_command(command)
+            assert info is ACP_PROVIDERS["antigravity"], command
+
     def test_tolerates_version_pin(self):
         info = detect_acp_provider_by_command(
             ["npx", "-y", "@google/gemini-cli@0.43.0", "--acp"]

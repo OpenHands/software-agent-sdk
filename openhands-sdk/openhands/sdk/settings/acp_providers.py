@@ -618,6 +618,13 @@ ACP_PROVIDERS: Mapping[str, ACPProviderInfo] = MappingProxyType(
 # /usr/local/bin/agy acp`` launches still resolve to Antigravity.
 _ARGV0_ONLY_LAUNCHERS = frozenset({"atomcode"})
 
+# Native launchers that additionally match their agent-name pattern as a
+# basename prefix on any token, as they did before the native-binary
+# tightening: Antigravity's launcher may be named ``antigravity*`` rather than
+# its short ``agy`` binary, and skipping detection would skip its HOME-based
+# data isolation.
+_NAME_PATTERN_LAUNCHERS = frozenset({"antigravity"})
+
 
 def default_acp_file_secrets() -> tuple[ACPFileSecretSpec, ...]:
     """Built-in file-content credential specs across all supported providers.
@@ -687,7 +694,8 @@ def detect_acp_provider_by_command(
     basename (e.g. ``agy`` for Antigravity, ``atomcode`` for AtomCode), so we
     can pick the provider *before* the server starts and reports its name
     (when the subprocess environment, e.g. a relocated data dir, must already
-    be set).
+    be set). Antigravity also keeps its pre-tightening agent-name-pattern
+    match, so a launcher named ``antigravity`` resolves too.
 
     Matching is deliberately stricter than
     :func:`detect_acp_provider_by_agent_name` because the launch command is
@@ -701,8 +709,10 @@ def detect_acp_provider_by_command(
 
     For native (non-npx) launchers the binary basename must match a token
     exactly (never a prefix), so wrapper names like ``agy-wrapper`` are
-    rejected. AtomCode is stricter still: its basename must be argv0, the
-    executed program, not a later argument — reporters launch it behind a
+    rejected, except that Antigravity also accepts its ``antigravity``
+    name-pattern prefix on any token (legacy launchers that are not the
+    ``agy`` binary). AtomCode is stricter still: its basename must be argv0,
+    the executed program, not a later argument — reporters launch it behind a
     Windows wrapper where the bare name can otherwise appear in unrelated
     arguments. Other native launchers keep matching in any position so legacy
     ``bash /usr/local/bin/agy acp`` launches stay attributed to Antigravity.
@@ -730,7 +740,14 @@ def detect_acp_provider_by_command(
             if info.key in _ARGV0_ONLY_LAUNCHERS:
                 matched = bool(bases) and bases[0] == binary
             else:
-                matched = binary in bases
+                matched = binary in bases or (
+                    info.key in _NAME_PATTERN_LAUNCHERS
+                    and any(
+                        base.startswith(pat)
+                        for base in bases
+                        for pat in info.agent_name_patterns
+                    )
+                )
             if matched:
                 return info
     return None
