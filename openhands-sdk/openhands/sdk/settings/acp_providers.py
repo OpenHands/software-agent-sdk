@@ -611,6 +611,14 @@ ACP_PROVIDERS: Mapping[str, ACPProviderInfo] = MappingProxyType(
 """Read-only registry of built-in ACP providers keyed by ``acp_server`` value."""
 
 
+# Native launchers whose binary name may only attribute a command as argv0.
+# AtomCode's reported Windows launch wraps ``atomcode.exe`` and the bare name
+# also shows up in unrelated arguments (#20302); every other native launcher
+# keeps matching its binary in any position so legacy ``bash
+# /usr/local/bin/agy acp`` launches still resolve to Antigravity.
+_ARGV0_ONLY_LAUNCHERS = frozenset({"atomcode"})
+
+
 def default_acp_file_secrets() -> tuple[ACPFileSecretSpec, ...]:
     """Built-in file-content credential specs across all supported providers.
 
@@ -648,8 +656,9 @@ def detect_acp_provider_by_agent_name(agent_name: str) -> ACPProviderInfo | None
 def _extract_basename(token: str) -> str:
     """Extract basename from a path, handling both POSIX and Windows separators.
 
-    Strips trailing ``@version`` pins (e.g. ``@google/gemini-cli@0.46.0`` → ``gemini-cli``)
-    and Windows ``.exe`` suffix (e.g. ``atomcode.exe`` → ``atomcode``).
+    Strips trailing ``@version`` pins (e.g. ``@google/gemini-cli@0.46.0`` →
+    ``gemini-cli``) and Windows ``.exe`` suffix (e.g. ``atomcode.exe`` →
+    ``atomcode``).
 
     Used by :func:`detect_acp_provider_by_command` to normalize command tokens
     before matching against provider patterns.
@@ -690,10 +699,13 @@ def detect_acp_provider_by_command(
     while rejecting incidental substrings like ``my-codex-acp-wrapper`` or
     ``/opt/shims/not-codex-acp`` that a plain substring test would misattribute.
 
-    For native (non-npx) launchers, matching is even stricter: the basename must
-    appear as argv0 (the executable itself), not as an argument. This prevents
-    false positives from commands like ``some-wrapper atomcode`` where ``atomcode``
-    is merely an argument, not the executable being invoked.
+    For native (non-npx) launchers the binary basename must match a token
+    exactly (never a prefix), so wrapper names like ``agy-wrapper`` are
+    rejected. AtomCode is stricter still: its basename must be argv0, the
+    executed program, not a later argument — reporters launch it behind a
+    Windows wrapper where the bare name can otherwise appear in unrelated
+    arguments. Other native launchers keep matching in any position so legacy
+    ``bash /usr/local/bin/agy acp`` launches stay attributed to Antigravity.
 
     Returns ``None`` for a custom/unrecognised command, so callers that require a
     known provider (e.g. data-dir isolation) safely no-op.
@@ -711,16 +723,15 @@ def detect_acp_provider_by_command(
                 for pat in info.agent_name_patterns
             ):
                 return info
-        else:
-            # Native (non-npx) binary: exact match against binary_name in argv0
-            # only. This prevents false positives from wrapper names
-            # (``atomcode-wrapper``) and commands where the binary name appears
-            # as an argument rather than the executable being invoked.
-            if (
-                info.binary_name
-                and bases
-                and _extract_basename(info.binary_name) == bases[0]
-            ):
+        elif info.binary_name:
+            # Native (non-npx) binary: exact basename match, rejecting wrapper
+            # names (``agy-wrapper``) that a prefix test would accept.
+            binary = _extract_basename(info.binary_name)
+            if info.key in _ARGV0_ONLY_LAUNCHERS:
+                matched = bool(bases) and bases[0] == binary
+            else:
+                matched = binary in bases
+            if matched:
                 return info
     return None
 

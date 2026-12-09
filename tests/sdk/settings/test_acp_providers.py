@@ -354,11 +354,21 @@ class TestDetectACPProviderByCommand:
         assert detect_acp_provider_by_command(["atomcode-wrapper", "acp"]) is None
         assert detect_acp_provider_by_command(["agy-wrapper", "acp"]) is None
 
-    def test_native_launcher_rejects_provider_as_argument_only(self):
-        # (c) Provider name as non-argv0 argument should NOT match
-        # (was false positive before: launcher "atomcode" found in bases at position 1)
+    def test_atomcode_launcher_rejects_provider_as_argument_only(self):
+        # (c) AtomCode is argv0-only: its binary name as a non-argv0 argument
+        # must NOT match (was a false positive before).
         assert detect_acp_provider_by_command(["some-program", "atomcode"]) is None
-        assert detect_acp_provider_by_command(["bash", "agy"]) is None
+
+    def test_detects_legacy_antigravity_bash_launcher(self):
+        # Antigravity keeps the pre-tightening contract: a wrapper such as bash
+        # launching the native binary still resolves to antigravity, so its
+        # HOME-based data isolation is not skipped.
+        for command in (
+            ["bash", "/usr/local/bin/agy", "acp"],
+            ["bash", "agy"],
+        ):
+            info = detect_acp_provider_by_command(command)
+            assert info is ACP_PROVIDERS["antigravity"], command
 
     def test_tolerates_version_pin(self):
         info = detect_acp_provider_by_command(
