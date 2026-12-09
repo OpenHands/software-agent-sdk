@@ -126,6 +126,10 @@ from openhands.sdk.mcp.utils import MCPToolProvider
 from openhands.sdk.observability import OPERATION_METADATA_KEY, observe
 from openhands.sdk.tool.client_tool import register_client_tools
 from openhands.sdk.tool.registry import get_tool_module_qualnames, is_tool_available
+from openhands.sdk.trajectory.capture import (
+    bind_capture,
+    delete_journals,
+)
 from openhands.sdk.utils.cipher import Cipher
 from openhands.sdk.utils.pydantic_secrets import cipher_context, client_context
 from openhands.sdk.workspace import LocalWorkspace
@@ -2113,6 +2117,7 @@ class ConversationService:
                 event_service.conversation_dir,
                 f"conversation directory for {conversation_id}",
             )
+            await asyncio.to_thread(delete_journals, str(conversation_id))
             worktree_dir = self._worktree_dir(event_service.stored)
             # Forks share their source's worktree; the last one deleted removes it.
             if worktree_dir is not None and not any(
@@ -2189,9 +2194,10 @@ class ConversationService:
         return True
 
     async def list_tagged_conversations(
-        self, key: str, value: str
+        self, key: str, value: str | None = None
     ) -> list[tuple[StoredConversation, ConversationExecutionStatus]]:
-        """Return conversations whose tag ``key`` equals ``value``.
+        """Return conversations whose tag ``key`` equals ``value``, or that
+        carry ``key`` with any value when ``value`` is ``None``.
 
         Reads the in-memory catalog with refreshed execution statuses, as the
         status-filtered search does, so no full ``ConversationState`` is
@@ -2205,7 +2211,11 @@ class ConversationService:
         matches = [
             (record.stored, record.execution_status)
             for record in self._conversation_records.values()
-            if record.stored.tags.get(key) == value
+            if (
+                key in record.stored.tags
+                if value is None
+                else record.stored.tags.get(key) == value
+            )
             and record.execution_status != ConversationExecutionStatus.DELETING
         ]
         matches.sort(key=lambda item: item[0].updated_at, reverse=True)
@@ -2986,14 +2996,15 @@ def _generate_title_traced(
     call_context = (
         conversation.get_llm_call_context() if conversation else LLMCallContext()
     )
-    return generate_title_from_message(
-        message,
-        llm,
-        max_length,
-        call_context=call_context,
-        on_error=on_error,
-        prompt=prompt,
-    )
+    with bind_capture(conversation):
+        return generate_title_from_message(
+            message,
+            llm,
+            max_length,
+            call_context=call_context,
+            on_error=on_error,
+            prompt=prompt,
+        )
 
 
 @dataclass
@@ -3057,7 +3068,8 @@ class AutoTitleSubscriber(Subscriber):
             return None
 
         try:
-            return self.llm_profile_store.load(profile_name, cipher=self.service.cipher)
+            store = self.llm_profile_store.with_cipher(self.service.cipher)
+            return store.load(profile_name)
         except (FileNotFoundError, ValueError) as e:
             logger.warning(
                 f"Failed to load title LLM profile '{profile_name}': {e}. "

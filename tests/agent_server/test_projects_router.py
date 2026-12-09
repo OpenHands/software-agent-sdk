@@ -10,6 +10,7 @@ import asyncio
 import json
 import os
 from collections.abc import AsyncIterator, Iterator
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -41,6 +42,7 @@ from openhands.agent_server.project_wake import (
     notify_coordinator_of_stop,
     reconcile_coordinator_updates,
     relay_user_message,
+    relay_user_reaction,
 )
 from openhands.agent_server.projects_router import projects_router
 from openhands.sdk import LLM, Agent, Message, TextContent
@@ -649,6 +651,50 @@ def test_sender_fields_are_left_out_of_a_plain_message():
 
 
 @pytest.mark.asyncio
+async def test_summaries_count_every_projects_conversations_in_one_request(
+    client, service, tmp_path
+):
+    busy = (await client.post("/api/projects", json={"name": "Busy"})).json()
+    quiet = (await client.post("/api/projects", json={"name": "Quiet"})).json()
+    cases = {
+        # title: (status, tags)
+        "approval": (ConversationExecutionStatus.WAITING_FOR_CONFIRMATION, {}),
+        "question": (ConversationExecutionStatus.FINISHED, {"turn": "asking"}),
+        "running": (ConversationExecutionStatus.RUNNING, {}),
+        "done": (ConversationExecutionStatus.FINISHED, {"resolved": "auto"}),
+        "idle": (ConversationExecutionStatus.IDLE, {}),
+    }
+    for title, (status, tags) in cases.items():
+        cid = await _start(
+            service, tmp_path, title=title, tags={"project": busy["id"], **tags}
+        )
+        await _set_status(service, cid, status)
+    await _start(service, tmp_path, title="orphan", tags={"project": "f" * 32})
+    await _start(service, tmp_path, title="outsider")
+
+    response = await client.get("/api/projects/summaries")
+
+    assert response.status_code == 200
+    summaries = response.json()["summaries"]
+    assert [(s["project_id"], s["needs_you"], s["working"]) for s in summaries] == [
+        (busy["id"], 2, 1),
+        (quiet["id"], 0, 0),
+    ]
+    board = (await client.get(f"/api/projects/{busy['id']}/conversations")).json()
+    latest = max(c["updated_at"] for c in board["conversations"])
+    assert datetime.fromisoformat(
+        summaries[0]["last_active_at"]
+    ) == datetime.fromisoformat(latest)
+    assert summaries[1]["last_active_at"] == quiet["updated_at"]
+
+
+async def test_summaries_are_empty_without_projects(client):
+    response = await client.get("/api/projects/summaries")
+
+    assert response.status_code == 200
+    assert response.json() == {"summaries": []}
+
+
 async def test_resolved_and_turn_tags_refine_attention(client, service, tmp_path):
     project = (await client.post("/api/projects", json={"name": "P"})).json()
     cases = {
@@ -1062,6 +1108,65 @@ async def test_the_users_message_in_a_member_reaches_the_coordinator(
     assert worker.hex in header and "do not forward or repeat it" in header
     assert text == "Use Postgres"
     assert event.sender == f"conversation:{worker.hex}"
+    assert runs == [False]
+
+
+@pytest.mark.asyncio
+async def test_the_users_reaction_in_a_member_reaches_the_coordinator_quietly(
+    client, stores, service, tmp_path, monkeypatch
+):
+    cat = await _start(service, tmp_path)
+    worker = await _start(service, tmp_path, title="worker")
+    project = await _project_led_by(client, stores, service, cat)
+    await _join(service, project["id"], worker)
+    runs = _record_runs(monkeypatch)
+    reaction = "[The user reacted \N{THUMBS UP SIGN} to this message:]\nShipped."
+
+    assert await relay_user_reaction(service, worker, project["id"], reaction)
+    assert not await relay_user_reaction(service, cat, project["id"], reaction)
+    assert not await relay_user_reaction(service, worker, project["id"], "  ")
+
+    event = await _last_user_message(service, cat)
+    header, text = (c.text for c in event.llm_message.content)  # type: ignore[union-attr]
+    assert header.startswith("[Reaction from the user in ")
+    assert worker.hex in header and "awareness" in header
+    assert text == reaction
+    assert event.sender == f"conversation:{worker.hex}"
+    assert runs == [False]
+
+
+@pytest.mark.asyncio
+async def test_reacting_in_a_worker_leaves_a_note_in_the_coordinator(
+    client, stores, service, tmp_path, monkeypatch
+):
+    cat = await _start(service, tmp_path)
+    worker = await _start(service, tmp_path, title="worker")
+    project = await _project_led_by(client, stores, service, cat)
+    await _join(service, project["id"], worker)
+    runs = _record_runs(monkeypatch)
+    worker_events = await service.get_event_service(worker)
+    assert worker_events is not None
+    conversation = worker_events.get_conversation()
+    with conversation.state:
+        conversation._on_event(
+            MessageEvent(
+                source="agent",
+                llm_message=Message(
+                    role="assistant", content=[TextContent(text="Shipped.")]
+                ),
+            )
+        )
+
+    await worker_events.react("tada")
+    for _ in range(50):
+        if await _user_messages(service, cat):
+            break
+        await asyncio.sleep(0.01)
+
+    event = await _last_user_message(service, cat)
+    header, text = (c.text for c in event.llm_message.content)  # type: ignore[union-attr]
+    assert header.startswith("[Reaction from the user in ")
+    assert text == "[The user reacted \N{PARTY POPPER} to this message:]\nShipped."
     assert runs == [False]
 
 
@@ -1551,6 +1656,46 @@ async def test_an_update_waits_for_a_run_slot_instead_of_being_dropped(
     assert await _user_messages(service, cat) == 1
 
 
+@pytest.mark.asyncio
+async def test_closing_stops_an_update_waiting_for_a_run_slot(
+    client, stores, service, tmp_path, monkeypatch
+):
+    """At shutdown, a coordinator run waiting for a slot is cancelled rather
+    than left pending."""
+    cat = await _start(service, tmp_path)
+    worker = await _start(service, tmp_path)
+    project = await _project_led_by(client, stores, service, cat)
+    await _join(service, project["id"], worker)
+    original = EventService.send_message
+
+    async def full(self, message, run=False, **kwargs):
+        await original(self, message, False, **kwargs)
+        if run:
+            raise ConversationRunLimitExceeded("full")
+
+    waiting = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def run_when_free(self):
+        waiting.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    monkeypatch.setattr(EventService, "send_message", full)
+    monkeypatch.setattr(EventService, "run_saved_message_when_free", run_when_free)
+    assert await notify_coordinator(
+        service, worker, project["id"], "finished", "Done.", f"conversation:{cat.hex}"
+    )
+    await asyncio.wait_for(waiting.wait(), 1)
+
+    await asyncio.wait_for(service.projects.close(), 1)
+
+    assert cancelled.is_set()
+
+
 async def _agent_says(
     service: ConversationService,
     conversation_id: UUID,
@@ -1780,7 +1925,7 @@ async def test_resolve_by_the_agent_is_auto_and_never_over_the_user(
     assert (
         await client.post(f"{base}/{member.hex}/resolve", **agent)
     ).status_code == 202
-    await asyncio.gather(*service.projects._agent_resolves)
+    await asyncio.gather(*service.projects._background)
     assert await _tags(service, member) == {
         "project": project["id"],
         "turn": "finished",
@@ -1794,7 +1939,7 @@ async def test_resolve_by_the_agent_is_auto_and_never_over_the_user(
     assert (
         await client.post(f"{base}/{member.hex}/resolve", **agent)
     ).status_code == 202
-    await asyncio.gather(*service.projects._agent_resolves)
+    await asyncio.gather(*service.projects._background)
     assert (await _tags(service, member))["resolved"] == "user"
     assert "resolvenote" not in await _tags(service, member)
     bad = await client.post(f"{base}/{member.hex}/resolve", json={"by": "coordinator"})

@@ -26,6 +26,7 @@ from openhands.sdk.conversation.goal.controller import (
 from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.conversation.types import GOAL_LOOP_SENDER
 from openhands.sdk.event.ask_user import find_pending_ask
+from openhands.sdk.trajectory.capture import bind_capture
 
 
 if TYPE_CHECKING:
@@ -79,7 +80,8 @@ def run_goal(
             == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
         ):
             return GoalWaitingForConfirmation(iterations=controller.iteration)
-        step = controller.on_run_finished(conversation.state.events)
+        with bind_capture(conversation):
+            step = controller.on_run_finished(conversation.state.events)
         if isinstance(step, GoalDone):
             return step.outcome
         if isinstance(step, GoalAsked):
