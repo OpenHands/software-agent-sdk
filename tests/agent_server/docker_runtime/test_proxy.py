@@ -1,5 +1,4 @@
 import asyncio
-from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -9,6 +8,7 @@ from openhands.agent_server.docker_runtime.proxy import (
     _bridge_websocket_loop,
     bridge_websocket,
 )
+from openhands.agent_server.docker_runtime.registry import ConversationContainer
 from openhands.agent_server.persistence import ServerStores
 
 
@@ -318,7 +318,9 @@ async def test_bridge_authenticates_upstream_with_the_inner_key_only(monkeypatch
         send,
     )
     await client.accept()
-    target = SimpleNamespace(host="http://inner", api_key="inner-key")
+    target = ConversationContainer(
+        host="http://inner", api_key="inner-key", container_id="container"
+    )
 
     await bridge_websocket(
         client,
