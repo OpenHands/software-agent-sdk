@@ -409,8 +409,20 @@ class ConversationOutcomeSubscriber(Subscriber[Event]):
 
         self._notify_tail = asyncio.create_task(run())
 
+    async def close(self) -> None:
+        """Stop the judge and every queued tag update and notification.
+
+        Cancelling a chain's last task cancels the ones it waits on.
+        """
+        tasks = [
+            task for task in (self._judging, self._tail, self._notify_tail) if task
+        ]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
     async def drain(self) -> None:
-        """Wait for queued tag updates and notifications (tests, shutdown)."""
+        """Wait for queued tag updates and notifications (tests)."""
         if self._tail is not None:
             await asyncio.gather(self._tail, return_exceptions=True)
         if self._notify_tail is not None:

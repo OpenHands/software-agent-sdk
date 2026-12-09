@@ -82,8 +82,6 @@ logger = get_logger(__name__)
 
 _DELIVERY_ATTEMPTS = 3
 _DELIVERY_RETRY_SECONDS = (1.0, 5.0)
-# Runs waiting for a free slot, kept so they are not garbage collected.
-_waiting_runs: set[asyncio.Task] = set()
 
 
 async def _load_projects(service: "ConversationService") -> PersistedProjects | None:
@@ -156,6 +154,7 @@ async def _coordinator(
 
 
 async def _deliver(
+    service: "ConversationService",
     coordinator_id: UUID,
     coordinator: "EventService",
     member_id: UUID,
@@ -183,7 +182,7 @@ async def _deliver(
             )
             return
         except ConversationRunLimitExceeded:
-            _run_when_free(coordinator_id, coordinator)
+            _run_when_free(service, coordinator_id, coordinator)
             return
         except ServiceInactive:
             raise
@@ -212,7 +211,9 @@ async def _waits_for_confirmation(service: "EventService") -> bool:
     )
 
 
-def _run_when_free(coordinator_id: UUID, coordinator: "EventService") -> None:
+def _run_when_free(
+    service: "ConversationService", coordinator_id: UUID, coordinator: "EventService"
+) -> None:
     """Run the coordinator for a saved update once a run slot frees."""
 
     async def wait_and_run() -> None:
@@ -232,9 +233,7 @@ def _run_when_free(coordinator_id: UUID, coordinator: "EventService") -> None:
             )
 
     logger.info("Coordinator %s got an update; waiting for a run slot", coordinator_id)
-    task = asyncio.create_task(wait_and_run())
-    _waiting_runs.add(task)
-    task.add_done_callback(_waiting_runs.discard)
+    service.projects.in_background(wait_and_run())
 
 
 async def notify_coordinator(
@@ -282,6 +281,7 @@ async def notify_coordinator(
     else:
         line = update_line(title, member_id, asked=asked)
     await _deliver(
+        service,
         coordinator_id,
         coordinator,
         member_id,
@@ -330,6 +330,7 @@ async def notify_coordinator_of_stop(
         else stop_line(title, member_id, status=status)
     )
     await _deliver(
+        service,
         coordinator_id,
         coordinator,
         member_id,
@@ -360,6 +361,7 @@ async def relay_user_message(
     coordinator_id, coordinator = found
     member = await service.get_conversation(member_id)
     await _deliver(
+        service,
         coordinator_id,
         coordinator,
         member_id,

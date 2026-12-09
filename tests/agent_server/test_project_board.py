@@ -898,6 +898,43 @@ async def test_the_turn_shows_while_the_judge_thinks():
 
 
 @pytest.mark.asyncio
+async def test_closing_stops_a_judge_still_thinking():
+    """A judge waiting on its LLM at shutdown is cancelled, not left running."""
+    store = _Tags({"project": "p1"})
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def hanging_judge(state: ResolutionState) -> ResolutionVerdict | None:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return None
+
+    subscriber = ConversationOutcomeSubscriber(
+        conversation_id=uuid4(),
+        tags=lambda: store.tags,
+        set_tag=store.set_tag,
+        judge=hanging_judge,
+    )
+    for event in (
+        _message("user", "Fix the typo"),
+        _status("running"),
+        _message("agent", "Fixed."),
+        _status("finished"),
+    ):
+        await subscriber(event)
+    await asyncio.wait_for(started.wait(), 1)
+
+    await asyncio.wait_for(subscriber.close(), 1)
+
+    assert cancelled.is_set()
+    assert store.tags == {"project": "p1", "turn": "finished"}
+
+
+@pytest.mark.asyncio
 async def test_judge_sends_a_question_without_a_question_mark_to_the_user():
     store = _Tags({"project": "p1"})
     verdict = verdict_from_judgments(
