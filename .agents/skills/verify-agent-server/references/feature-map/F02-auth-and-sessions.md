@@ -24,7 +24,7 @@ Routes: `POST /api/auth/workspace-session`, `DELETE /api/auth/workspace-session`
 - `F02.ws-first-frame`: a first frame `{"type": "auth", "session_api_key": K}` authenticates `/sockets/events/{id}`, `/sockets/session/{id}` and `/sockets/bash-events`.
 - `F02.ws-first-frame-reject`: a wrong key, a wrong `type`, a missing key or a non-object first frame closes the socket with 4001 `Authentication failed`, before the conversation is looked up.
 - `F02.ws-auth-timeout`: a socket that sends no first frame is closed with 4001 after about 10 seconds.
-- `F02.ws-legacy-key`: the deprecated `session_api_key` query parameter and `X-Session-API-Key` header still open a socket, and a redundant auth frame sent after them is ignored.
+- `F02.ws-legacy-key`: the deprecated `session_api_key` query parameter and `X-Session-API-Key` header still open a socket, and a redundant auth frame (session key or `token`) sent after them is ignored.
 - `F02.ws-legacy-reject`: a wrong legacy key rejects the handshake itself (HTTP 403, no close frame), even when a correct first frame would follow.
 - `F02.workspace-session-mint`: `POST /api/auth/workspace-session` answers 204 with an HttpOnly `oh_workspace_session_key` cookie on `Path=/api/conversations`, `SameSite=none; Secure; Partitioned` on a loopback host, and 401 with no cookie without a valid header (the cookie itself cannot mint another).
 - `F02.workspace-session-plain-http`: over plain HTTP to a non-loopback host (no `X-Forwarded-Proto: https`) the workspace cookie is minted `SameSite=lax` without `Secure` or `Partitioned`, so browsers store it; the same host over HTTPS gets `SameSite=none; Secure; Partitioned`.
@@ -250,8 +250,8 @@ Preconditions:
   first frame runs (were the legacy key ignored, that frame would be read as
   a failed auth frame and closed with 4001). The redundant auth frame is
   skipped (its key is never checked) and the command still runs. The server
-  logs `session_api_key passed via query param or header is deprecated`
-  (wrapped over several log lines). A socket that merely stays open for a
+  logs `Credentials passed on the WebSocket upgrade request (query param or
+  headers) are deprecated` (wrapped over several log lines). A socket that merely stays open for a
   few seconds proves nothing: an unauthenticated one waits up to 10 seconds
   for its auth frame.
 - **Wrong legacy key fails the handshake (`F02.ws-legacy-reject`).** A wrong

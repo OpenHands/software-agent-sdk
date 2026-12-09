@@ -38,6 +38,24 @@ def test_valid_token_authenticates_as_jwt_principal(es384):
     assert principal.subject == "orchestrator"
 
 
+def test_jwt_principal_carries_the_token_expiry(es384):
+    exp = int(time.time()) + 120
+
+    principal = authenticate(config_for(es384), bearer_token=es384.token(exp=exp))
+
+    assert principal is not None
+    assert principal.expires_at == exp
+
+
+def test_session_key_principal_has_no_expiry():
+    config = Config(session_api_keys=["session-key"])
+
+    principal = authenticate(config, "session-key")
+
+    assert principal is not None
+    assert principal.expires_at is None
+
+
 def test_eddsa_token_authenticates(eddsa):
     assert authenticate(config_for(eddsa), bearer_token=eddsa.token()) is not None
 

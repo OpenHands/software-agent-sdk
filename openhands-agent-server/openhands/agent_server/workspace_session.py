@@ -35,11 +35,13 @@ class WorkspaceSessionStore:
         self._expires_at: dict[bytes, float] = {}
         self._lock = threading.Lock()
 
-    def create(self) -> str:
+    def create(self, lifetime_seconds: float) -> str:
+        """Issue a token valid for ``lifetime_seconds`` (callers cap it at
+        ``ttl_seconds`` and at the lifetime of the credential they authenticated)."""
         token = secrets.token_urlsafe(32)
         with self._lock:
             self._prune_expired()
-            self._expires_at[_digest(token)] = time.time() + self.ttl_seconds
+            self._expires_at[_digest(token)] = time.time() + lifetime_seconds
         return token
 
     def is_valid(self, token: str | None) -> bool:

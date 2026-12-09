@@ -488,3 +488,52 @@ def test_workspace_accepts_bearer_jwt(client_factory, workspace_with_index, es38
 
     assert ok.status_code == 200
     assert init_scope.status_code == 401
+
+
+def test_cookie_minted_by_a_jwt_never_outlives_the_jwt(
+    client_factory, workspace_with_index, es384, monkeypatch
+):
+    cid = uuid4()
+    client = client_factory(
+        conversation_id=cid,
+        workspace_dir=workspace_with_index,
+        auth_public_keys=[es384.public_key_config()],
+    )
+    exp = int(time.time()) + 120
+
+    mint = client.post(
+        "/api/auth/workspace-session", headers=bearer(es384.token(exp=exp))
+    )
+
+    assert mint.status_code == 204
+    max_age = int(mint.headers["set-cookie"].split("Max-Age=")[1].split(";")[0])
+    assert 0 < max_age <= 120
+    assert client.get(_workspace_url(cid)).status_code == 200
+
+    monkeypatch.setattr(
+        "openhands.agent_server.workspace_session.time.time", lambda: exp + 1
+    )
+
+    assert client.get(_workspace_url(cid)).status_code == 401
+
+
+def test_jwt_within_clock_leeway_of_expiry_cannot_mint_a_cookie(client_factory, es384):
+    client = client_factory(
+        conversation_id=uuid4(), auth_public_keys=[es384.public_key_config()]
+    )
+    just_expired = es384.token(exp=int(time.time()) - 5)
+
+    resp = client.post("/api/auth/workspace-session", headers=bearer(just_expired))
+
+    assert resp.status_code == 401
+    assert "set-cookie" not in {k.lower() for k in resp.headers}
+
+
+def test_session_key_cookie_gets_the_full_lifetime(client_factory):
+    client = client_factory(conversation_id=uuid4())
+
+    mint = client.post(
+        "/api/auth/workspace-session", headers={"X-Session-API-Key": SESSION_KEY}
+    )
+
+    assert f"Max-Age={WORKSPACE_SESSION_TTL_SECONDS}" in mint.headers["set-cookie"]

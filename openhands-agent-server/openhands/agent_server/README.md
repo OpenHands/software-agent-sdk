@@ -114,7 +114,7 @@ verified against configured public keys (`auth_public_keys`). A JWT must carry t
 |---|---|---|
 | `/api/*` REST routes | `X-Session-API-Key` header | `Authorization: Bearer <jwt>` |
 | OpenAI gateway (`/v1/*`) | `X-Session-API-Key` header or `Authorization: Bearer <key>` | `Authorization: Bearer <jwt>` |
-| WebSockets (`/sockets/*`) | First frame `{"type":"auth","session_api_key":"..."}`, `X-Session-API-Key` header, or the deprecated `session_api_key` query parameter | First frame `{"type":"auth","token":"<jwt>"}` or `Authorization: Bearer <jwt>` header |
+| WebSockets (`/sockets/*`) | First frame `{"type":"auth","session_api_key":"..."}`. Deprecated: `X-Session-API-Key` header or `session_api_key` query parameter | First frame `{"type":"auth","token":"<jwt>"}`. Deprecated: `Authorization: Bearer <jwt>` header |
 | Workspace files (`/api/conversations/{id}/workspace/*`) | Header, or the workspace cookie | Bearer header, or the workspace cookie |
 | Canvas App backend sessions (`/app-backends/{name}/session`) | `X-Session-API-Key` header | `Authorization: Bearer <jwt>` |
 | VSCode | `GET /api/vscode/url` takes either credential and returns a URL carrying code-server's own random token; the session key is never the editor's credential | same |
@@ -122,9 +122,15 @@ verified against configured public keys (`auth_public_keys`). A JWT must carry t
 The workspace cookie (`oh_workspace_session_key`) exists because browsers cannot
 attach headers to `<iframe src>` or `<img src>` requests. A caller holding either
 credential calls `POST /api/auth/workspace-session` and receives an HttpOnly cookie
-whose value is a random token valid for one hour. It is not a credential: only the
+whose value is a random token valid for one hour, or until the JWT expires if
+that is sooner. It is not a credential: only the
 workspace routes accept it, and it is kept in memory, so a server restart or its
 expiry makes the workspace routes answer `401` until the client mints a new one.
+
+Credentials sent on the WebSocket upgrade request (query parameter or headers) are
+deprecated in favor of first-frame auth, because browsers cannot set headers on a
+WebSocket and a URL ends up in access logs. A socket authenticated with a JWT is
+not closed when the JWT expires; it stays open until the client disconnects.
 
 ### Telemetry
 

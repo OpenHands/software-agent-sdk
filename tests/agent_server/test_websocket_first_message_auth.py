@@ -502,6 +502,11 @@ async def test_bash_socket_error_send_failure_log_omits_exceptions(caplog):
             True,
             id="auth-frame",
         ),
+        pytest.param(
+            {"type": "auth", "token": "header.payload.signature"},
+            True,
+            id="jwt-auth-frame",
+        ),
         pytest.param({"type": "auth"}, True, id="auth-frame-without-key"),
         pytest.param(
             {"type": "auth", "command": "printf hi"},
@@ -616,3 +621,64 @@ async def test_query_param_jwt_is_rejected(jwt_config, es384):
     ws = _make_mock_websocket()
 
     assert await _accept_authenticated_websocket(ws, es384.token(), jwt_config) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "upgrade_credential",
+    ["query", "session-key-header", "bearer-header"],
+)
+async def test_upgrade_request_credentials_are_deprecated(
+    jwt_config, es384, caplog, upgrade_credential
+):
+    caplog.set_level(logging.WARNING, logger="openhands.agent_server.sockets")
+    headers = {
+        "session-key-header": {"x-session-api-key": "sk-oh-valid"},
+        "bearer-header": {"authorization": f"Bearer {es384.token()}"},
+    }.get(upgrade_credential, {})
+    query_key = "sk-oh-valid" if upgrade_credential == "query" else None
+    ws = _make_mock_websocket(headers=headers)
+
+    assert await _accept_authenticated_websocket(ws, query_key, jwt_config) is True
+
+    assert "deprecated" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_first_message_credentials_are_not_deprecated(jwt_config, es384, caplog):
+    caplog.set_level(logging.WARNING, logger="openhands.agent_server.sockets")
+    ws = _make_mock_websocket()
+    ws.receive_text.return_value = json.dumps({"type": "auth", "token": es384.token()})
+
+    assert await _accept_authenticated_websocket(ws, None, jwt_config) is True
+
+    assert "deprecated" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_events_socket_ignores_redundant_jwt_auth_frame(jwt_config, es384):
+    """A client that authenticates on the upgrade and also sends a JWT auth
+    frame gets no ``ServerErrorEvent`` for that frame."""
+    from openhands.agent_server.event_service import EventService
+    from openhands.agent_server.sockets import events_socket
+
+    token = es384.token()
+    ws = _make_mock_websocket(headers={"authorization": f"Bearer {token}"})
+    ws.receive_json.side_effect = [
+        {"type": "auth", "token": token},
+        {"role": "user", "content": []},
+        WebSocketDisconnect(),
+    ]
+    event_service = MagicMock(spec=EventService)
+    event_service.subscribe_to_events = AsyncMock(return_value=uuid4())
+    event_service.unsubscribe_from_events = AsyncMock(return_value=True)
+    event_service.send_message = AsyncMock()
+    conv_service = MagicMock()
+    conv_service.get_event_service = AsyncMock(return_value=event_service)
+
+    await events_socket(
+        uuid4(), ws, session_api_key=None, config=jwt_config, conv_service=conv_service
+    )
+
+    ws.send_json.assert_not_called()
+    assert event_service.send_message.await_count == 1

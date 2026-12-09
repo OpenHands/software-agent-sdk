@@ -9,9 +9,11 @@ authentication.  Three auth methods are supported (highest to lowest precedence)
    ``{"type": "auth", "session_api_key": "..."}`` as the very first WebSocket
    frame after the connection opens.  This keeps tokens out of URLs and
    therefore out of reverse-proxy / load-balancer access logs.
-2. Query parameter ``session_api_key`` — deprecated, kept for backwards compat.
-3. ``X-Session-API-Key`` header or ``Authorization: Bearer <jwt>`` header — for
-   non-browser clients.
+2. Credentials on the upgrade request — deprecated, kept for backwards compat:
+   the ``session_api_key`` query parameter, the ``X-Session-API-Key`` header or
+   the ``Authorization: Bearer <jwt>`` header. Browsers cannot set headers on a
+   WebSocket, so only non-browser clients can use the headers; first-message
+   auth works for every client.
 """
 
 import asyncio
@@ -108,8 +110,8 @@ async def _accept_authenticated_websocket(
 
     Authentication is attempted in the following order:
 
-    1. Query parameter / ``X-Session-API-Key`` / ``Authorization: Bearer``.
-       The query parameter is deprecated.
+    1. Query parameter / ``X-Session-API-Key`` / ``Authorization: Bearer``
+       (all deprecated).
     2. First-message auth — the client sends ``{"type": "auth", "token": "<jwt>"}``
        or ``{"type": "auth", "session_api_key": "..."}`` as the first frame.
 
@@ -127,11 +129,10 @@ async def _accept_authenticated_websocket(
     # Credential supplied on the upgrade request (query param or headers).
     if resolved_key is not None or bearer_token is not None:
         if authenticate(config, resolved_key, bearer_token=bearer_token) is not None:
-            if resolved_key is not None:
-                logger.warning(
-                    "session_api_key passed via query param or header is "
-                    "deprecated. Use first-message auth instead."
-                )
+            logger.warning(
+                "Credentials passed on the WebSocket upgrade request (query "
+                "param or headers) are deprecated. Use first-message auth instead."
+            )
             await websocket.accept()
             return True
         logger.warning("WebSocket authentication failed: invalid credential")
@@ -484,7 +485,7 @@ def _is_auth_control_message(data: object) -> bool:
     return (
         isinstance(data, dict)
         and data.get("type") == "auth"
-        and set(data) <= {"type", "session_api_key"}
+        and set(data) <= {"type", "session_api_key", "token"}
     )
 
 

@@ -20,6 +20,7 @@ keeping cookies off the rest of the API removes the CSRF surface that
 cookie auth would otherwise add.
 """
 
+import time
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request, Response, status
@@ -166,18 +167,24 @@ async def create_workspace_session(
 
     Caller must already be authenticated by the parent router's dependency
     (``X-Session-API-Key`` or an ``api``-scope bearer JWT). The cookie value
-    is a random token that expires after one hour, not the caller's
-    credential. It is only honored by the workspace routes and is HttpOnly so
-    JS in workspace HTML cannot read it back.
+    is a random token that expires after one hour (sooner for a JWT caller:
+    it never outlives the JWT), not the caller's credential. It is only
+    honored by the workspace routes and is HttpOnly so JS in workspace HTML
+    cannot read it back.
     """
     if principal.kind is CredentialKind.INTERNAL:
         raise Unauthenticated()
+    lifetime = sessions.ttl_seconds
+    if principal.expires_at is not None:
+        lifetime = min(lifetime, int(principal.expires_at - time.time()))
+    if lifetime <= 0:
+        raise Unauthenticated()
     _set_workspace_cookie(
         response,
-        value=sessions.create(),
+        value=sessions.create(lifetime),
         path=_cookie_path(request),
         secure=_request_is_secure_context(request),
-        max_age=sessions.ttl_seconds,
+        max_age=lifetime,
     )
     response.status_code = status.HTTP_204_NO_CONTENT
     return response
