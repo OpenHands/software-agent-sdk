@@ -273,7 +273,7 @@ def test_verified_lists_keep_two_latest_versions_per_line():
         "deepseek": ({"deepseek-v4-pro", "deepseek-v3.2-reasoner"}, set()),
         "moonshot": ({"kimi-k3.1-pro", "kimi-k3", "kimi-k2.7-code"}, {"kimi-k2.6"}),
         "minimax": (
-            {"minimax-m3.1-flash", "minimax-m3", "minimax-m2.7"},
+            {"minimax-m4", "minimax-m3.1-flash", "minimax-m3", "minimax-m2.7"},
             {"minimax-m2.5"},
         ),
         "glm": ({"glm-5.3", "glm-5.2"}, {"glm-5.1"}),
@@ -312,6 +312,24 @@ def test_verified_lists_keep_two_latest_versions_per_line():
     assert not {"gpt-5.5", "claude-opus-4-8", "claude-opus-4-7", "minimax-m2.5"} & set(
         VERIFIED_OPENHANDS_MODELS
     )
+
+
+def test_official_minimax_presets_are_the_large_and_small_pair():
+    """M4 is the large preset and M3.1-Flash the small one; M3 stays verified."""
+    from openhands.sdk.llm.utils.verified_models import (
+        MINIMAX_API_MODEL_IDS,
+        OFFICIAL_MINIMAX_PRESETS,
+        VERIFIED_MINIMAX_MODELS,
+    )
+
+    assert OFFICIAL_MINIMAX_PRESETS == {
+        "large": "minimax-m4",
+        "small": "minimax-m3.1-flash",
+    }
+    assert set(OFFICIAL_MINIMAX_PRESETS.values()) <= set(VERIFIED_MINIMAX_MODELS)
+    assert "minimax-m3" in VERIFIED_MINIMAX_MODELS
+    assert "minimax-m3" not in OFFICIAL_MINIMAX_PRESETS.values()
+    assert MINIMAX_API_MODEL_IDS["minimax-m4"] == "MiniMax-M4"
 
 
 def test_trinity_model_is_openhands_only():

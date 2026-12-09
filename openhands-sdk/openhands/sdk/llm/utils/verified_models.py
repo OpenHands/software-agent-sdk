@@ -80,12 +80,40 @@ VERIFIED_MOONSHOT_MODELS = [
     "kimi-for-coding",
 ]
 
-# M3 (incl. flash) and M2.7.
+# M4, M3 (incl. flash), and M2.7. Catalog ids stay normalized; the MiniMax API
+# id for M4 is ``MiniMax-M4`` (see ``MINIMAX_API_MODEL_IDS``).
 VERIFIED_MINIMAX_MODELS = [
+    "minimax-m4",
     "minimax-m3.1-flash",
     "minimax-m3",
     "minimax-m2.7",
 ]
+
+# Official MiniMax presets only. Large is the main model; small is the
+# title-generation model. M3 stays in the verified catalog and is not a preset.
+OFFICIAL_MINIMAX_PRESETS = {
+    "large": "minimax-m4",
+    "small": "minimax-m3.1-flash",
+}
+
+# Normalized catalog id -> id the MiniMax API expects.
+MINIMAX_API_MODEL_IDS = {
+    "minimax-m4": "MiniMax-M4",
+}
+
+MINIMAX_M4_CONTEXT_WINDOW = 1_000_000
+# Recommended ``max_completion_tokens``. The API hard maximum is 262144.
+MINIMAX_M4_MAX_OUTPUT_TOKENS = 131_072
+MINIMAX_M4_REASONING_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+MINIMAX_M4_DEFAULT_REASONING_EFFORT = "max"
+
+
+def is_minimax_m4_model(model: str | None) -> bool:
+    """Whether ``model`` is MiniMax-M4, including provider-prefixed forms."""
+    if not model:
+        return False
+    return model.strip().lower().rsplit("/", 1)[-1] == "minimax-m4"
+
 
 # GLM 5.3 and 5.2.
 VERIFIED_GLM_MODELS = [
@@ -202,6 +230,7 @@ VERIFIED_OPENHANDS_MODELS = [
     "gpt-5.6",
     "gpt-5.3-codex",
     "gpt-5.2-codex",
+    "minimax-m4",
     "minimax-m3.1-flash",
     "minimax-m3",
     "minimax-m2.7",

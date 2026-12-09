@@ -260,6 +260,14 @@ _MODEL_CAPABILITIES: tuple[tuple[str, dict[str, bool | str]], ...] = (
         "openrouter/minimax-m2*",
         {"force_string_serializer": True, "send_reasoning_content": True},
     ),
+    # MiniMax-M4 always thinks. Effort is low..max; off/none are rejected.
+    (
+        "minimax-m4*",
+        {
+            "thinking_mode": "adaptive",
+            "supports_reasoning_effort": True,
+        },
+    ),
     ("kimi-k2-thinking*", {"send_reasoning_content": True}),
     ("kimi-k2.5", {"send_reasoning_content": True}),
     ("kimi-k2.6", {"send_reasoning_content": True}),
