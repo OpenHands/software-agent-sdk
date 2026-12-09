@@ -37,7 +37,7 @@ from openhands.sdk.llm.utils.provider_usage import (
     response_without_usage_cost,
 )
 from openhands.sdk.logger import get_logger
-from openhands.sdk.observability.trajectory_capture import (
+from openhands.sdk.trajectory.capture import (
     capturing_attempt,
     record_usage,
 )

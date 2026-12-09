@@ -31,7 +31,7 @@ from litellm.types.utils import ModelResponse
 from pydantic import BaseModel
 
 from openhands.sdk.logger import get_logger
-from openhands.sdk.observability.trajectory_journal import (
+from openhands.sdk.trajectory.journal import (
     SPOOL_ENV,
     JournalWriter,
     Payload,

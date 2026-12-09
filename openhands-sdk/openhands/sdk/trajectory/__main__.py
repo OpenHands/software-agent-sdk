@@ -1,17 +1,15 @@
-"""Export a trajectory journal as the rows it uploads (see trajectory.md)."""
+"""Export a trajectory journal as the rows it uploads (see README.md)."""
 
 import argparse
 import sqlite3
 import sys
 from pathlib import Path
 
-from openhands.sdk.observability.trajectory_journal import iter_rows
+from openhands.sdk.trajectory.journal import iter_rows
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(
-        prog="python -m openhands.agent_server.persistence.trajectory"
-    )
+    parser = argparse.ArgumentParser(prog="python -m openhands.sdk.trajectory")
     commands = parser.add_subparsers(dest="command", required=True)
     export = commands.add_parser("export", help="Write a journal's rows as NDJSON.")
     export.add_argument("journal", type=Path)

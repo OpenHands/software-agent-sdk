@@ -20,8 +20,12 @@ from openhands.sdk import Agent, Tool
 from openhands.sdk.conversation import LocalConversation
 from openhands.sdk.event import ObservationEvent
 from openhands.sdk.llm import Message, MessageToolCall
-from openhands.sdk.observability import trajectory_capture, trajectory_journal
-from openhands.sdk.observability.trajectory_capture import (
+from openhands.sdk.testing import TestLLM
+from openhands.sdk.trajectory import (
+    capture as trajectory_capture,
+    journal as trajectory_journal,
+)
+from openhands.sdk.trajectory.capture import (
     TrajectoryCapture,
     bind_capture,
     capture_attempt,
@@ -30,15 +34,14 @@ from openhands.sdk.observability.trajectory_capture import (
     record_request,
     record_response,
 )
-from openhands.sdk.observability.trajectory_journal import (
+from openhands.sdk.trajectory.journal import (
     SPOOL_ENV,
     SPOOL_MAX_BYTES_ENV,
     Payload,
     last_row,
     spool_bytes,
 )
-from openhands.sdk.testing import TestLLM
-from tests.sdk.observability.trajectory_support import (
+from tests.sdk.trajectory.support import (
     Provider,
     WaitExecutor,
     WaitTool,
@@ -273,7 +276,7 @@ def test_reopen_after_kill_marks_the_crash(spool):
         import time
         from openhands.sdk.event import MessageEvent
         from openhands.sdk.llm import Message, TextContent
-        from openhands.sdk.observability.trajectory_capture import TrajectoryCapture
+        from openhands.sdk.trajectory.capture import TrajectoryCapture
 
         capture = TrajectoryCapture.for_conversation(
             "{conversation_id}", resumed=False

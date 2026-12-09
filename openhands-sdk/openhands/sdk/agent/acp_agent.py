@@ -132,7 +132,6 @@ from openhands.sdk.llm import LLM, ImageContent, Message, MessageToolCall, TextC
 from openhands.sdk.logger import get_logger
 from openhands.sdk.mcp.config import MCPOAuthAuthCredential, MCPServer
 from openhands.sdk.observability.laminar import maybe_init_laminar, observe
-from openhands.sdk.observability.trajectory_capture import record_gap
 from openhands.sdk.settings.acp_providers import (
     ACP_PROVIDERS,
     ACPEnvConflictSpec,
@@ -146,6 +145,7 @@ from openhands.sdk.settings.acp_providers import (
 )
 from openhands.sdk.tool import Tool  # noqa: TC002
 from openhands.sdk.tool.builtins.finish import FinishAction, FinishObservation
+from openhands.sdk.trajectory.capture import record_gap
 from openhands.sdk.utils import maybe_truncate
 from openhands.sdk.utils.pydantic_secrets import SecretField
 from openhands.sdk.utils.redact import redact_text_secrets

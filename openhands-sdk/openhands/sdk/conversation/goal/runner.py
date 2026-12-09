@@ -23,7 +23,7 @@ from openhands.sdk.conversation.goal.controller import (
 )
 from openhands.sdk.conversation.types import GOAL_LOOP_SENDER
 from openhands.sdk.event.ask_user import find_pending_ask
-from openhands.sdk.observability.trajectory_capture import bind_capture
+from openhands.sdk.trajectory.capture import bind_capture
 
 
 if TYPE_CHECKING:

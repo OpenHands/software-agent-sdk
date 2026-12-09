@@ -18,7 +18,7 @@ from openhands.sdk.conversation.resolution import (
     resolution_judge,
 )
 from openhands.sdk.llm import LLM
-from openhands.sdk.observability.trajectory_capture import bind_capture
+from openhands.sdk.trajectory.capture import bind_capture
 
 
 ConversationContext = Callable[[], Awaitable[tuple[str | None, list[str]]]]

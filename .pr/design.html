@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>send_message does not wait for a running step</title>
+<style>
+  body { font: 15px/1.5 system-ui, sans-serif; max-width: 880px; margin: 2rem auto; padding: 0 1rem; color: #1b1f24; }
+  h1 { font-size: 1.5rem; } h2 { font-size: 1.1rem; margin-top: 2rem; border-bottom: 1px solid #d0d7de; padding-bottom: .2rem; }
+  pre { background: #f6f8fa; padding: .75rem; overflow-x: auto; font-size: 13px; }
+  code { background: #f6f8fa; padding: 0 .2rem; }
+  table { border-collapse: collapse; width: 100%; } th, td { border: 1px solid #d0d7de; padding: .35rem .5rem; text-align: left; vertical-align: top; }
+  .before { color: #b42318; } .after { color: #067647; }
+  @media (prefers-color-scheme: dark) {
+    body { background: #0d1117; color: #e6edf3; } pre, code { background: #161b22; } th, td, h2 { border-color: #30363d; }
+    .before { color: #ff7b72; } .after { color: #56d364; }
+  }
+</style>
+</head>
+<body>
+<h1>send_message does not wait for a running step</h1>
+
+<h2>Problem</h2>
+<p><code>LocalConversation.run()</code> and <code>arun()</code> hold the state lock across <code>agent.step()</code> /
+<code>astep()</code>, which includes tool execution (<code>arun()</code> releases it only for LLM I/O).
+<code>send_message()</code> takes the same lock, so <code>POST /api/conversations/{id}/events</code> returns only when
+the tool call ends. A caller with a timeout gives up, the request keeps waiting inside the agent-server, and the
+message is saved anyway; a caller that retries saves it again.</p>
+
+<h2>Before / after</h2>
+<table>
+<tr><th></th><th class="before">Before</th><th class="after">After</th></tr>
+<tr><td>Send during a 30 s tool</td><td>returns after 30.5 s</td><td>returns in 0.06 s</td></tr>
+<tr><td>Caller with a 5 s timeout, 4 attempts</td><td>3x 502, then 200; 4 copies of the message, 3 extra agent steps</td><td>one 200; 1 copy</td></tr>
+<tr><td>Concurrent sends (state executor has 4 workers)</td><td>each blocked send holds a worker until the step ends</td><td>no worker is held</td></tr>
+<tr><td>Where the message sits in the log</td><td>after the step's observations</td><td>after the step's observations (unchanged)</td></tr>
+</table>
+
+<h2>Design</h2>
+<pre>send_message(msg)
+  if the calling thread owns the state lock          -> take it (re-entrant), save now
+  loop: acquire(state lock, timeout=50 ms)
+        on timeout: if a step holds the lock         -> append to inbox, return
+  holding the lock: drain inbox first, then save msg
+
+run()/arun() after agent.step()/astep() returns      -> drain inbox (still under the lock)
+run()/arun() final `finally`                         -> drain inbox (error, interrupt, early exit)</pre>
+<p>The inbox is an in-memory list under its own <code>threading.Lock</code>. A sender queues only when
+<code>_step_holds_state_lock</code> is true, checked under the inbox lock; the run loop clears that flag before it
+drains, so a message is either queued before the drain or sees the flag cleared and takes the lock. A message never
+waits behind a step without being drained.</p>
+<p>Saving goes through the old code path unchanged (<code>_append_user_message</code>): FINISHED/STUCK go back to
+IDLE, skill triggers run, the event is persisted and published. The run loop already handles a message that arrives
+at the end of a step, so draining right after the step reproduces what a blocked sender did, without the wait.</p>
+
+<h2>Preserved</h2>
+<ul>
+<li><b>Order</b>: inbox is FIFO; a direct send drains it before saving its own message.</li>
+<li><b>Adjacency</b>: nothing is saved between a tool call and its result; the drain happens after the step's observations.</li>
+<li><b>Pause / interrupt / error</b>: the final drain runs after the interrupt handler's orphan-action patch and after the ERROR transition.</li>
+<li><b>#3485</b>: <code>_step_holds_state_lock</code> keeps its meaning; <code>switch_llm</code> logic is untouched. The released-lock windows of <code>arun()</code> clear the flag, so sends there take the lock directly.</li>
+<li><b>Sync/async parity</b>: both loops call the same drain.</li>
+<li><b>ACP</b>: its <code>arun()</code> branch never holds the lock across the prompt, so it never queues.</li>
+</ul>
+
+<h2>Trade-offs</h2>
+<ul>
+<li>A 200 from <code>POST /events</code> now means "accepted", not "in the event log". The event appears (and is published) when the step ends.</li>
+<li>The queue is in memory, like pending reactions. A process crash during the step loses the queued message; before, the caller would have been waiting on a request that fails the same way.</li>
+<li>The wait loop polls the lock every 50 ms, only while the lock is contended, and returns as soon as it frees.</li>
+</ul>
+
+<h2>Rejected</h2>
+<table>
+<tr><th>Alternative</th><th>Why not</th></tr>
+<tr><td>Release the state lock during tool execution (as <code>arun()</code> does for LLM I/O)</td><td>Lets pause, status changes and other mutators run against a half-finished step, and a message saved then lands between a tool call and its result (#1841). It would still need a hold-back for the message.</td></tr>
+<tr><td>Agent-server route enqueues without waiting</td><td>Moves the wait to a background thread that still holds one of 4 state-executor workers; direct SDK callers (CLI) still block.</td></tr>
+<tr><td>Durable inbox file</td><td>Closes the crash window, but adds recovery code and a second source of truth for the log. Can follow if needed.</td></tr>
+</table>
+
+<h2>Compatibility</h2>
+<p>No signature or REST schema changes. <code>send_message</code> keeps its contract for idle conversations. Behind a running
+step the event is saved later than before the call returns, never earlier than the step's results.</p>
+</body>
+</html>

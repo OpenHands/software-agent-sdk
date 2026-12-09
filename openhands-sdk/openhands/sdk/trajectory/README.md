@@ -71,8 +71,10 @@ stored rows are identical:
 - A lone surrogate in a string is written as its JSON escape (`\udxxx`).
 - `run_id` is set on the rows of a `run()`'s own work, including its
   sub-agents and a tool that finishes after the run ended. Rows recorded from
-  other threads during a run (events emitted by the agent-server, a message
-  sent or a pause requested meanwhile) have a null `run_id`.
+  other threads during a run (events emitted by the agent-server, a pause
+  requested meanwhile) have a null `run_id`. A message sent while a step runs
+  is saved by the run when the step ends, so it carries the run's `run_id`;
+  one sent between steps or outside a run has a null `run_id`.
 - A row is at most 32 MiB; a larger row is replaced by
   `capture_gap{kind:"row_too_large", row_kind}` with the same `id`, and a row
   that cannot be encoded by `capture_gap{kind:"row_unencodable", row_kind}`.
@@ -169,7 +171,7 @@ In the event-store bucket, never touching event objects:
 
 - Cloud: list `segments/`, read them, deduplicate rows by `seq`, check `seq`
   is contiguous from 1, resolve payload references.
-- Local: `python -m openhands.agent_server.persistence.trajectory export
+- Local: `python -m openhands.sdk.trajectory export
   <journal.sqlite3> [-o rows.ndjson]` writes the same rows.
 - A conversation's captures are stitched in `capture_start` order (events
   deduplicated by `event_id`); a fork links to its source conversation.

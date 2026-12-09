@@ -2,11 +2,11 @@ from uuid import uuid4
 
 import pytest
 
-from openhands.agent_server.persistence.trajectory import main
 from openhands.sdk.event import MessageEvent
 from openhands.sdk.llm import Message, TextContent
-from openhands.sdk.observability.trajectory_capture import TrajectoryCapture
-from openhands.sdk.observability.trajectory_journal import SPOOL_ENV, iter_rows
+from openhands.sdk.trajectory.__main__ import main
+from openhands.sdk.trajectory.capture import TrajectoryCapture
+from openhands.sdk.trajectory.journal import SPOOL_ENV, iter_rows
 
 
 @pytest.fixture

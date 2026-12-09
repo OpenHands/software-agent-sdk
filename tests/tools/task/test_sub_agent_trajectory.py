@@ -5,11 +5,11 @@ import pytest
 
 from openhands.sdk import Agent
 from openhands.sdk.conversation import LocalConversation
-from openhands.sdk.observability.trajectory_capture import bind_capture
-from openhands.sdk.observability.trajectory_journal import SPOOL_ENV
 from openhands.sdk.subagent.registry import _reset_registry_for_tests, register_agent
+from openhands.sdk.trajectory.capture import bind_capture
+from openhands.sdk.trajectory.journal import SPOOL_ENV
 from openhands.tools.task.manager import TaskManager, TaskStatus
-from tests.sdk.observability.trajectory_support import (
+from tests.sdk.trajectory.support import (
     Provider,
     journals,
     llm,

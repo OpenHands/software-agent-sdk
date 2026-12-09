@@ -42,7 +42,7 @@ from openhands.sdk.llm.llm import LLM_RETRY_EXCEPTIONS
 from openhands.sdk.llm.utils.metrics import Metrics, MetricsSnapshot
 from openhands.sdk.llm.utils.retry_mixin import RetryMixin, transient_error_condition
 from openhands.sdk.logger import get_logger
-from openhands.sdk.observability.trajectory_capture import (
+from openhands.sdk.trajectory.capture import (
     capture_attempt,
     record_request,
     record_response,

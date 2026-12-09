@@ -1,11 +1,6 @@
-from __future__ import annotations
-
 import os
-from typing import TYPE_CHECKING
 
-
-if TYPE_CHECKING:
-    from openhands.sdk.event import ActionEvent
+from openhands.sdk.event import ActionEvent
 
 
 def get_env(key: str) -> str | None:
