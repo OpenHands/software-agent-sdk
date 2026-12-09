@@ -118,7 +118,7 @@ def test_long_reply_keeps_its_end():
 def _llm_replying(text: str) -> MagicMock:
     llm = MagicMock(spec=LLM)
     llm.model = "some-llm"
-    llm.completion.return_value = MagicMock(
+    llm.acompletion.return_value = MagicMock(
         message=Message(role="assistant", content=[TextContent(text=text)])
     )
     return llm
@@ -140,7 +140,7 @@ async def test_llm_adapter_answers_the_typed_questions():
 
     assert verdict.owed == "review"
     assert not verdict.resolved
-    prompt = llm.completion.call_args.kwargs["messages"][1].content[0].text
+    prompt = llm.acompletion.call_args.kwargs["messages"][1].content[0].text
     assert "Opened PR #3." in prompt
     assert all(name in prompt for name in RESOLUTION_QUESTIONS)
 

@@ -128,8 +128,8 @@ _CASES: list[tuple[Any, list[str], Callable[[Any], Any]]] = [
         lambda e: e.rejection_reason,
     ),
     (
-        AgentErrorEvent(tool_name="tool", tool_call_id=ID, error=TEXT),
-        ["tool_call_id"],
+        AgentErrorEvent(tool_name="tool", tool_call_id=ID, action_id=ID, error=TEXT),
+        ["tool_call_id", "action_id"],
         lambda e: e.error,
     ),
     (

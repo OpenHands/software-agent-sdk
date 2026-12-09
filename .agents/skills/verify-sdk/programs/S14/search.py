@@ -41,12 +41,15 @@ search_steps = [
     ("grep_many", "grep", {"pattern": "needle", "path": "{ws}/many"}),
     ("grep_secret", "grep", {"pattern": SECRET}),
 ]
-# Patterns with a directory part, kept out of the rg-vs-Python comparison
-# below. The program runs in the workspace, so the second one searches a path
-# that is not the process's cwd, which ripgrep resolves against (#7052).
+# Patterns with a directory part, and grep on one file, kept out of the
+# rg-vs-Python comparison below. The program runs in the workspace, so the
+# second one searches a path that is not the process's cwd, which ripgrep
+# resolves against (#7052).
 dir_steps = [
     ("glob_dir", "glob", {"pattern": "src/**/*.py"}),
     ("glob_dir_in_path", "glob", {"pattern": "pkg/*.py", "path": "{ws}/src"}),
+    # A file as `path` searches that file (#7257).
+    ("grep_file", "grep", {"pattern": "def \\w+", "path": "{ws}/src/old.py"}),
 ]
 patch = f"*** Begin Patch\n*** Add File: added.txt\n+token {SECRET}\n*** End Patch"
 tools = [

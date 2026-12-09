@@ -11,8 +11,7 @@ the conversation service's public methods.
 
 import asyncio
 import functools
-from collections.abc import Mapping
-from contextlib import suppress
+from collections.abc import Coroutine, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -57,9 +56,10 @@ from openhands.agent_server.project_wake import (
     pass_on_answer,
     reconcile_coordinator_updates,
     relay_user_message,
+    relay_user_reaction,
 )
 from openhands.agent_server.resolution_judge import make_resolution_judge
-from openhands.sdk import LLM, TextContent
+from openhands.sdk import LLM, Message, TextContent
 from openhands.sdk.agent.base import PROJECT_COORDINATOR_PROMPT, PROJECT_WORKER_PROMPT
 from openhands.sdk.conversation.message_request import SendMessageRequest
 from openhands.sdk.conversation.request import ConversationConfig
@@ -69,6 +69,7 @@ from openhands.sdk.conversation.types import (
     PULL_REQUESTS_TAG_KEY,
     RESOLVE_NOTE_TAG_KEY,
     RESOLVED_TAG_KEY,
+    SYSTEM_SENDER,
 )
 from openhands.sdk.errors import Conflict, Unprocessable
 from openhands.sdk.event.ask_user import ASK_USER_TOOL_NAME
@@ -91,9 +92,11 @@ PROJECT_MEMBER_TOOLS = (
     "list_artifacts",
     "read_project_memory",
     "update_project_memory",
+    "read_conversation",
 )
-"""Tools every project conversation gets: save deliverables and keep the
-project's memory."""
+"""Tools every project conversation gets: save deliverables, keep the
+project's memory, and read a conversation the user or the coordinator
+mentions, such as one outside the project the user turned into it."""
 
 
 PROJECT_WORKER_TOOLS = (*PROJECT_MEMBER_TOOLS, "resolve_conversation")
@@ -107,6 +110,7 @@ PROJECT_COORDINATOR_TOOLS = (
     "message_worker",
     "read_worker",
     "start_child_conversation",
+    "find_conversations",
     *PROJECT_MEMBER_TOOLS,
 )
 """Tools the server adds to a coordinator it starts with a new project."""
@@ -248,9 +252,10 @@ class ProjectService:
     _watched: WeakValueDictionary[UUID, EventService] = field(
         default_factory=WeakValueDictionary, init=False
     )
-    # Agent resolves still writing; kept so they are not garbage collected.
-    _agent_resolves: set[asyncio.Task] = field(default_factory=set, init=False)
-    _reconcile_task: asyncio.Task | None = field(default=None, init=False)
+    # Work started in the background; kept so it is not garbage collected,
+    # and cancelled on close.
+    _background: set[asyncio.Task] = field(default_factory=set, init=False)
+    _closed: bool = field(default=False, init=False)
 
     @property
     def stores(self) -> ServerStores | None:
@@ -281,7 +286,7 @@ class ProjectService:
     def catch_up(self) -> None:
         """Deliver, in the background, coordinator updates a restart left
         undelivered."""
-        self._reconcile_task = asyncio.create_task(self._reconcile())
+        self.in_background(self._reconcile())
 
     async def _reconcile(self) -> None:
         try:
@@ -292,12 +297,21 @@ class ProjectService:
         if delivered:
             logger.info("Delivered %d missed coordinator update(s)", delivered)
 
+    def in_background(self, work: Coroutine[Any, Any, None]) -> None:
+        """Run ``work`` until it ends or the service closes."""
+        if self._closed:
+            work.close()
+            return
+        task = asyncio.create_task(work)
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+
     async def close(self) -> None:
-        if self._reconcile_task is not None:
-            self._reconcile_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await self._reconcile_task
-            self._reconcile_task = None
+        self._closed = True
+        tasks = list(self._background)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     # The board
 
@@ -323,6 +337,9 @@ class ProjectService:
             on_finished=functools.partial(notify_coordinator, service, conversation_id),
             on_user_message=functools.partial(
                 relay_user_message, service, conversation_id
+            ),
+            on_user_reaction=functools.partial(
+                relay_user_reaction, service, conversation_id
             ),
             on_stopped=functools.partial(
                 notify_coordinator_of_stop, service, conversation_id
@@ -541,9 +558,7 @@ class ProjectService:
                     exc_info=True,
                 )
 
-        task = asyncio.create_task(resolve())
-        self._agent_resolves.add(task)
-        task.add_done_callback(self._agent_resolves.discard)
+        self.in_background(resolve())
 
     # Starting conversations
 
@@ -555,16 +570,18 @@ class ProjectService:
         agent_profile_id: UUID | None = None,
         title: str | None = None,
         options: Mapping[str, Any] | None = None,
+        first_note: str | None = None,
     ) -> ConversationInfo:
-        """Start an idle coordinator conversation for a new project.
+        """Start the coordinator conversation of a new project.
 
         It runs ``agent_profile_id``, or else the predefined coordinator
         profile (or the user's active one when that cannot be made), with
         the coordinator's prompt, project context and project tools added by
-        the server, and joins the project through its ``project`` tag. It gets
-        no first message: it waits for the user. ``options`` are more
-        ``StartConversationRequest`` fields from the client (its own tags,
-        launch additions, policies).
+        the server, and joins the project through its ``project`` tag.
+        ``options`` are more ``StartConversationRequest`` fields from the
+        client (its own tags, launch additions, policies). With ``first_note``,
+        a message the server writes for the user (:data:`SYSTEM_SENDER`), it
+        runs on that note at once; without one it waits for the user.
 
         Raises ValueError when there is no profile to run or it cannot start.
         """
@@ -623,7 +640,16 @@ class ProjectService:
             raise ValueError(
                 f"Cannot start the coordinator from agent profile {profile_id}: {exc}"
             ) from exc
-        return await self._titled(info, title)
+        info = await self._titled(info, title)
+        if first_note is not None:
+            coordinator = await self.conversations.get_event_service(info.id)
+            assert coordinator is not None  # started just now
+            await coordinator.send_message(
+                Message(role="user", content=[TextContent(text=first_note)]),
+                True,
+                sender=SYSTEM_SENDER,
+            )
+        return info
 
     async def _titled(
         self, info: ConversationInfo, title: str | None
