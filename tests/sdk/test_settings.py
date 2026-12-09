@@ -495,6 +495,7 @@ def test_export_agent_settings_schema_emits_variant_tagged_sections() -> None:
         "kimi-code",
         "pi",
         "opencode",
+        "atomcode",
         "custom",
     }
 

@@ -27,7 +27,7 @@
       "atomcode"
     ],
     "api_key_env_var": "ATOMCODE_API_KEY",
-    "base_url_env_var": "ATOMCODE_BASE_URL",
+    "base_url_env_var": null,
     "binary_name": "atomcode",
     "data_dir_env_var": "ATOMCODE_HOME",
     "default_command": [

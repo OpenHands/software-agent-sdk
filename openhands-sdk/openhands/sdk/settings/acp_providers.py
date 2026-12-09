@@ -589,7 +589,10 @@ ACP_PROVIDERS: Mapping[str, ACPProviderInfo] = MappingProxyType(
             # into the agent-server image (no ``ACP_INSTALL_CATALOG`` entry).
             default_command=("atomcode", "acp"),
             api_key_env_var="ATOMCODE_API_KEY",
-            base_url_env_var="ATOMCODE_BASE_URL",
+            # AtomCode 5.2.10 resolves endpoint from its config.toml (per-account
+            # model preset / default preset), not from an env var. ATOMCODE_BASE_URL
+            # would be silently ignored; omit the field rather than mislead users.
+            base_url_env_var=None,
             # AtomCode's ACP does not document a mode that disables permission
             # prompts; ``None`` skips ``session/set_mode`` and lets the ACP
             # bridge auto-approve permission requests (the pi precedent).
