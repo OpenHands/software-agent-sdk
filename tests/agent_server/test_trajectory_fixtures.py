@@ -13,8 +13,8 @@ from uuid import uuid4
 
 import pytest
 
-from openhands.sdk.observability.trajectory_journal import SPOOL_ENV, iter_rows
-from tests.sdk.observability.trajectory_support import (
+from openhands.sdk.trajectory.journal import SPOOL_ENV, iter_rows
+from tests.sdk.trajectory.support import (
     Provider,
     error_reply,
     opened,

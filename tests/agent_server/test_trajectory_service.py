@@ -8,17 +8,17 @@ import pytest
 from pydantic import SecretStr
 
 from openhands.agent_server.conversation_service import ConversationService
-from openhands.agent_server.persistence.trajectory_upload import (
+from openhands.agent_server.trajectory_upload import (
     CLOUD_URL_ENV,
     TrajectoryUploader,
 )
 from openhands.sdk.llm import Message, TextContent
-from openhands.sdk.observability import trajectory_capture
-from openhands.sdk.observability.trajectory_journal import SPOOL_ENV, JournalWriter
 from openhands.sdk.testing import TestLLM
+from openhands.sdk.trajectory import capture as trajectory_capture
+from openhands.sdk.trajectory.journal import SPOOL_ENV, JournalWriter
 from tests.agent_server.stress.scripts import start_conversation_with_test_llm
 from tests.agent_server.trajectory_receiver import Receiver
-from tests.sdk.observability.trajectory_support import (
+from tests.sdk.trajectory.support import (
     journals,
     kinds,
     rows,

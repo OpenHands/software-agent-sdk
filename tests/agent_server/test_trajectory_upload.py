@@ -8,20 +8,20 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 
-from openhands.agent_server.persistence import trajectory_upload
-from openhands.agent_server.persistence.trajectory_upload import (
+from openhands.agent_server import trajectory_upload
+from openhands.agent_server.trajectory_upload import (
     CLOUD_URL_ENV,
     TrajectoryUploader,
 )
-from openhands.sdk.observability import trajectory_journal
-from openhands.sdk.observability.trajectory_capture import TrajectoryCapture
-from openhands.sdk.observability.trajectory_journal import (
+from openhands.sdk.trajectory import journal as trajectory_journal
+from openhands.sdk.trajectory.capture import TrajectoryCapture
+from openhands.sdk.trajectory.journal import (
     SPOOL_ENV,
     iter_rows,
     last_row,
 )
 from tests.agent_server.trajectory_receiver import Receiver
-from tests.sdk.observability.trajectory_support import (
+from tests.sdk.trajectory.support import (
     journals,
     kinds,
     message_event,

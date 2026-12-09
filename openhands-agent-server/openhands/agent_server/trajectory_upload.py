@@ -12,7 +12,7 @@ from pathlib import Path
 import httpx
 
 from openhands.sdk.logger import get_logger
-from openhands.sdk.observability.trajectory_journal import (
+from openhands.sdk.trajectory.journal import (
     SPOOL_ENV,
     corrupt,
     lock,
