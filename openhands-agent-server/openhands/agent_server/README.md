@@ -122,10 +122,11 @@ verified against configured public keys (`auth_public_keys`). A JWT must carry t
 The workspace cookie (`oh_workspace_session_key`) exists because browsers cannot
 attach headers to `<iframe src>` or `<img src>` requests. A caller holding either
 credential calls `POST /api/auth/workspace-session` and receives an HttpOnly cookie
-whose value is a random token valid for one hour, or until the JWT expires if
-that is sooner. It is not a credential: only the
-workspace routes accept it, and it is kept in memory, so a server restart or its
-expiry makes the workspace routes answer `401` until the client mints a new one.
+whose value is a random token. A session-key caller's token does not expire, like
+the key itself; a JWT caller's token expires with the JWT. It is not a credential:
+only the workspace routes accept it, and it is kept in memory, so a server restart
+(or the JWT's expiry) makes the workspace routes answer `401` until the client
+mints a new one.
 
 Credentials sent on the WebSocket upgrade request (query parameter or headers) are
 deprecated in favor of first-frame auth, because browsers cannot set headers on a

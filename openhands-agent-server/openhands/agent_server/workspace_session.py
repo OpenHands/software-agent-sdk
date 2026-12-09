@@ -1,4 +1,4 @@
-"""Short-lived browser sessions for the workspace static-file routes.
+"""Browser sessions for the workspace static-file routes.
 
 Browsers cannot attach credential headers to ``<iframe src>`` or ``<img src>``
 requests, so a caller that already holds a valid credential exchanges it for a
@@ -8,13 +8,15 @@ honored by the workspace routes alone.
 """
 
 import hashlib
+import math
 import secrets
 import threading
 import time
 from typing import Final
 
 
-WORKSPACE_SESSION_TTL_SECONDS: Final = 60 * 60
+# Sessions without an expiry accumulate one entry per mint, so the store is bounded.
+MAX_WORKSPACE_SESSIONS: Final = 10_000
 
 
 def _digest(token: str) -> bytes:
@@ -30,18 +32,22 @@ class WorkspaceSessionStore:
     minting runs on the event loop, hence the lock.
     """
 
-    def __init__(self, ttl_seconds: int = WORKSPACE_SESSION_TTL_SECONDS) -> None:
-        self.ttl_seconds = ttl_seconds
+    def __init__(self) -> None:
         self._expires_at: dict[bytes, float] = {}
         self._lock = threading.Lock()
 
-    def create(self, lifetime_seconds: float) -> str:
-        """Issue a token valid for ``lifetime_seconds`` (callers cap it at
-        ``ttl_seconds`` and at the lifetime of the credential they authenticated)."""
+    def create(self, lifetime_seconds: float | None) -> str:
+        """Issue a token valid for ``lifetime_seconds``, or until the process
+        ends (or ``MAX_WORKSPACE_SESSIONS`` newer sessions evict it) if ``None``."""
         token = secrets.token_urlsafe(32)
+        expires_at = (
+            math.inf if lifetime_seconds is None else (time.time() + lifetime_seconds)
+        )
         with self._lock:
             self._prune_expired()
-            self._expires_at[_digest(token)] = time.time() + lifetime_seconds
+            self._expires_at[_digest(token)] = expires_at
+            while len(self._expires_at) > MAX_WORKSPACE_SESSIONS:
+                del self._expires_at[next(iter(self._expires_at))]
         return token
 
     def is_valid(self, token: str | None) -> bool:

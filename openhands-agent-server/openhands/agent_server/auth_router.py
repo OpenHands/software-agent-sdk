@@ -38,6 +38,11 @@ from openhands.sdk.errors import Unauthenticated
 
 auth_router = APIRouter(prefix="/auth", tags=["Auth"])
 
+# Cookie lifetime in seconds. Set to effectively "never expire" — browsers
+# (per RFC 6265bis, e.g. Chrome) clamp Max-Age to ~400 days regardless of
+# the value sent, so this is the longest persistence the spec allows.
+_COOKIE_MAX_AGE_SECONDS = 60 * 60 * 24 * 365 * 10  # 10 years
+
 # Path scope: only sent on workspace-router URLs. Other /api/* endpoints
 # never see the cookie. Prefixed with the app's ``root_path`` per request.
 _COOKIE_PATH = "/api/conversations"
@@ -167,24 +172,25 @@ async def create_workspace_session(
 
     Caller must already be authenticated by the parent router's dependency
     (``X-Session-API-Key`` or an ``api``-scope bearer JWT). The cookie value
-    is a random token that expires after one hour (sooner for a JWT caller:
-    it never outlives the JWT), not the caller's credential. It is only
-    honored by the workspace routes and is HttpOnly so JS in workspace HTML
-    cannot read it back.
+    is a random token, not the caller's credential. It does not expire for a
+    session-key caller, whose key does not either, and never outlives the JWT
+    for a JWT caller. It is only honored by the workspace routes and is
+    HttpOnly so JS in workspace HTML cannot read it back.
     """
     if principal.kind is CredentialKind.INTERNAL:
         raise Unauthenticated()
-    lifetime = sessions.ttl_seconds
+    lifetime = None
+    max_age = _COOKIE_MAX_AGE_SECONDS
     if principal.expires_at is not None:
-        lifetime = min(lifetime, int(principal.expires_at - time.time()))
-    if lifetime <= 0:
-        raise Unauthenticated()
+        max_age = lifetime = int(principal.expires_at - time.time())
+        if lifetime <= 0:
+            raise Unauthenticated()
     _set_workspace_cookie(
         response,
         value=sessions.create(lifetime),
         path=_cookie_path(request),
         secure=_request_is_secure_context(request),
-        max_age=lifetime,
+        max_age=max_age,
     )
     response.status_code = status.HTTP_204_NO_CONTENT
     return response

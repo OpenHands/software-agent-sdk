@@ -21,7 +21,10 @@ from openhands.agent_server.dependencies import (
     get_conversation_service,
 )
 from openhands.agent_server.event_service import EventService
-from openhands.agent_server.workspace_session import WORKSPACE_SESSION_TTL_SECONDS
+from openhands.agent_server.workspace_session import (
+    MAX_WORKSPACE_SESSIONS,
+    WorkspaceSessionStore,
+)
 from openhands.sdk.utils.internal_credential import internal_credential_headers
 from openhands.sdk.workspace import LocalWorkspace
 from tests.agent_server.conftest import bearer
@@ -167,7 +170,7 @@ def test_mint_session_returns_cookie_attrs_over_https(client_factory):
     set_cookie = resp.headers["set-cookie"]
     assert set_cookie.startswith(f"{WORKSPACE_SESSION_COOKIE_NAME}=")
     assert SESSION_KEY not in set_cookie
-    assert "Max-Age=3600" in set_cookie
+    assert "Max-Age=315360000" in set_cookie
     # Cross-site iframe requirements:
     assert "SameSite=none" in set_cookie
     assert "Secure" in set_cookie
@@ -407,7 +410,9 @@ def test_raw_session_key_in_cookie_is_rejected(client_factory, workspace_with_in
     assert client.get(_workspace_url(cid)).status_code == 401
 
 
-def test_cookie_expires(client_factory, workspace_with_index, monkeypatch):
+def test_session_key_cookie_does_not_expire(
+    client_factory, workspace_with_index, monkeypatch
+):
     cid = uuid4()
     client = client_factory(conversation_id=cid, workspace_dir=workspace_with_index)
     client.post(
@@ -418,10 +423,10 @@ def test_cookie_expires(client_factory, workspace_with_index, monkeypatch):
     now = time.time()
     monkeypatch.setattr(
         "openhands.agent_server.workspace_session.time.time",
-        lambda: now + WORKSPACE_SESSION_TTL_SECONDS + 1,
+        lambda: now + 5 * 365 * 24 * 3600,
     )
 
-    assert client.get(_workspace_url(cid)).status_code == 401
+    assert client.get(_workspace_url(cid)).status_code == 200
 
 
 def test_each_mint_issues_a_distinct_token(client_factory):
@@ -529,11 +534,11 @@ def test_jwt_within_clock_leeway_of_expiry_cannot_mint_a_cookie(client_factory, 
     assert "set-cookie" not in {k.lower() for k in resp.headers}
 
 
-def test_session_key_cookie_gets_the_full_lifetime(client_factory):
-    client = client_factory(conversation_id=uuid4())
+def test_session_store_evicts_the_oldest_non_expiring_session():
+    store = WorkspaceSessionStore()
 
-    mint = client.post(
-        "/api/auth/workspace-session", headers={"X-Session-API-Key": SESSION_KEY}
-    )
+    tokens = [store.create(None) for _ in range(MAX_WORKSPACE_SESSIONS + 1)]
 
-    assert f"Max-Age={WORKSPACE_SESSION_TTL_SECONDS}" in mint.headers["set-cookie"]
+    assert not store.is_valid(tokens[0])
+    assert store.is_valid(tokens[1])
+    assert store.is_valid(tokens[-1])

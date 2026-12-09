@@ -9,7 +9,7 @@ but still work). Several keys can be valid at once, so keys can be rotated
 without downtime, and a server with no keys is open. Browsers cannot attach a
 header to `<iframe src>` or `<img src>`, so `POST /api/auth/workspace-session`
 exchanges the header (or an `api`-scope bearer JWT) for an HttpOnly cookie
-holding a random one-hour session token, which only the workspace file routes
+holding a random session token (no expiry for a session key, the JWT's expiry for a JWT), which only the workspace file routes
 honor, and `DELETE` clears it. CORS decides which browser origins may
 call the API with credentials.
 
@@ -271,7 +271,7 @@ Preconditions:
   ignored body.
   ```sh
   control-agent-server api POST /api/auth/workspace-session --expect 204 --save F02.workspace-session-mint/loopback \
-    | jq -e '.response.headers["set-cookie"] | startswith("oh_workspace_session_key=") and contains("HttpOnly") and contains("Max-Age=3600") and contains("Path=/api/conversations") and contains("SameSite=none") and contains("Secure") and contains("Partitioned")'
+    | jq -e '.response.headers["set-cookie"] | startswith("oh_workspace_session_key=") and contains("HttpOnly") and contains("Max-Age=315360000") and contains("Path=/api/conversations") and contains("SameSite=none") and contains("Secure") and contains("Partitioned")'
   control-agent-server api POST /api/auth/workspace-session --auth none --expect 401 --check detail eq Unauthorized --save F02.workspace-session-mint/no-key \
     | jq -e '.response.headers["set-cookie"] == null'
   control-agent-server api POST /api/auth/workspace-session --auth bad --expect 401 --check detail eq Unauthorized | jq -e '.response.headers["set-cookie"] == null'
@@ -546,10 +546,11 @@ Preconditions:
 ## Gotchas
 
 - The cookie value is a random token from an in-memory session store
-  (HttpOnly, one-hour `Max-Age`). `DELETE` only tells the browser to drop it
-  (the cookie's path excludes the auth routes, so the server never sees it
-  there); a copied cookie keeps working until it expires, and a server
-  restart invalidates every cookie at once.
+  (HttpOnly, ten-year `Max-Age`). A session-key cookie has no server-side
+  expiry; a JWT cookie ends with the JWT. `DELETE` only tells the browser to
+  drop it (the cookie's path excludes the auth routes, so the server never
+  sees it there); a copied cookie keeps working, and a server restart
+  invalidates every cookie at once.
 - `Path=/api/conversations` (prefixed with the root path, if any) makes
   browsers send the cookie to every conversation route, not just workspace
   files; the server ignores it there (`F02.http-header-only`). Keep it that way: honoring it would open those
