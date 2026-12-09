@@ -10,6 +10,7 @@ import asyncio
 import json
 import os
 from collections.abc import AsyncIterator, Iterator
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -650,6 +651,50 @@ def test_sender_fields_are_left_out_of_a_plain_message():
 
 
 @pytest.mark.asyncio
+async def test_summaries_count_every_projects_conversations_in_one_request(
+    client, service, tmp_path
+):
+    busy = (await client.post("/api/projects", json={"name": "Busy"})).json()
+    quiet = (await client.post("/api/projects", json={"name": "Quiet"})).json()
+    cases = {
+        # title: (status, tags)
+        "approval": (ConversationExecutionStatus.WAITING_FOR_CONFIRMATION, {}),
+        "question": (ConversationExecutionStatus.FINISHED, {"turn": "asking"}),
+        "running": (ConversationExecutionStatus.RUNNING, {}),
+        "done": (ConversationExecutionStatus.FINISHED, {"resolved": "auto"}),
+        "idle": (ConversationExecutionStatus.IDLE, {}),
+    }
+    for title, (status, tags) in cases.items():
+        cid = await _start(
+            service, tmp_path, title=title, tags={"project": busy["id"], **tags}
+        )
+        await _set_status(service, cid, status)
+    await _start(service, tmp_path, title="orphan", tags={"project": "f" * 32})
+    await _start(service, tmp_path, title="outsider")
+
+    response = await client.get("/api/projects/summaries")
+
+    assert response.status_code == 200
+    summaries = response.json()["summaries"]
+    assert [(s["project_id"], s["needs_you"], s["working"]) for s in summaries] == [
+        (busy["id"], 2, 1),
+        (quiet["id"], 0, 0),
+    ]
+    board = (await client.get(f"/api/projects/{busy['id']}/conversations")).json()
+    latest = max(c["updated_at"] for c in board["conversations"])
+    assert datetime.fromisoformat(
+        summaries[0]["last_active_at"]
+    ) == datetime.fromisoformat(latest)
+    assert summaries[1]["last_active_at"] == quiet["updated_at"]
+
+
+async def test_summaries_are_empty_without_projects(client):
+    response = await client.get("/api/projects/summaries")
+
+    assert response.status_code == 200
+    assert response.json() == {"summaries": []}
+
+
 async def test_resolved_and_turn_tags_refine_attention(client, service, tmp_path):
     project = (await client.post("/api/projects", json={"name": "P"})).json()
     cases = {
