@@ -359,6 +359,8 @@ def _compose_conversation_info(
     stored: StoredConversation,
     state: ConversationState,
     sub_conversation_ids: list[UUID] | None = None,
+    *,
+    managed_confirmation: bool = False,
 ) -> ConversationInfo:
     # Use mode='json' so SecretStr in nested structures (e.g. LookupSecret.headers,
     # agent.agent_context.secrets) serialize to strings. Without it, validation
@@ -452,6 +454,8 @@ def _compose_conversation_info(
         client_tools=stored.client_tools,
         tool_module_qualnames=dict(stored.tool_module_qualnames),
         launched_agent_profile=stored.launched_agent_profile,
+        explicit_confirmation=state.explicit_confirmation,
+        managed_confirmation=managed_confirmation and state.explicit_confirmation,
     )
 
 
@@ -459,15 +463,16 @@ def _compose_conversation_info_sync(
     stored: StoredConversation,
     state: ConversationState,
     sub_conversation_ids: list[UUID] | None = None,
+    *,
+    managed_confirmation: bool = False,
 ) -> ConversationInfo:
     with state:
-        return _compose_conversation_info(stored, state, sub_conversation_ids)
-
-
-def _compose_webhook_conversation_info(
-    stored: StoredConversation, state: ConversationState
-) -> ConversationInfo:
-    return _compose_conversation_info(stored, state)
+        return _compose_conversation_info(
+            stored,
+            state,
+            sub_conversation_ids,
+            managed_confirmation=managed_confirmation,
+        )
 
 
 def _update_state_tags_sync(
@@ -476,12 +481,6 @@ def _update_state_tags_sync(
     with state:
         state.tags = tags
     return state
-
-
-def _compose_webhook_conversation_info_sync(
-    stored: StoredConversation, state: ConversationState
-) -> ConversationInfo:
-    return _compose_conversation_info_sync(stored, state)
 
 
 def _register_agent_definitions(
@@ -624,6 +623,7 @@ class ConversationService:
     acp_skill_sourcing: ACPSkillSourcing = "native"
     enable_browser: bool = True
     registered_marketplaces: list[MarketplaceRegistration] = field(default_factory=list)
+    managed_confirmation: bool = False
     _event_services: dict[UUID, EventService] | None = field(default=None, init=False)
     _conversation_records: dict[UUID, _ConversationRecord] = field(
         default_factory=dict, init=False
@@ -659,6 +659,32 @@ class ConversationService:
 
     def __post_init__(self) -> None:
         self.projects = ProjectService(self)
+
+    def _compose_info(
+        self,
+        stored: StoredConversation,
+        state: ConversationState,
+        sub_conversation_ids: list[UUID] | None = None,
+    ) -> ConversationInfo:
+        return _compose_conversation_info(
+            stored,
+            state,
+            sub_conversation_ids,
+            managed_confirmation=self.managed_confirmation,
+        )
+
+    def _compose_info_sync(
+        self,
+        stored: StoredConversation,
+        state: ConversationState,
+        sub_conversation_ids: list[UUID] | None = None,
+    ) -> ConversationInfo:
+        return _compose_conversation_info_sync(
+            stored,
+            state,
+            sub_conversation_ids,
+            managed_confirmation=self.managed_confirmation,
+        )
 
     def ensure_active(self) -> None:
         """Raise :class:`ServiceInactive` unless the service is running."""
@@ -966,7 +992,7 @@ class ConversationService:
             # case, so retain the live-state fallback.
             state = await event_service.get_state()
             conversation_info = await asyncio.to_thread(
-                _compose_conversation_info_sync, event_service.stored, state, children
+                self._compose_info_sync, event_service.stored, state, children
             )
             # status-write: index mirror
             record.execution_status = conversation_info.execution_status
@@ -998,7 +1024,7 @@ class ConversationService:
         if state is None:
             return None
         conversation_info = await asyncio.to_thread(
-            _compose_conversation_info, record.stored, state, children
+            self._compose_info, record.stored, state, children
         )
         record.state_signature = signature
         record.stored_signature = stored_signature
@@ -1265,7 +1291,7 @@ class ConversationService:
                 execution_status=state.execution_status,
             )
             self._conversation_records[conversation_id] = record
-            return _compose_conversation_info(
+            return self._compose_info(
                 event_service.stored, state, self._children_of(conversation_id)
             )
         item = await self._catalog_item(conversation_id, record)
@@ -1558,7 +1584,7 @@ class ConversationService:
                 execution_status=state.execution_status,
             )
             return (
-                _compose_conversation_info(
+                self._compose_info(
                     existing_event_service.stored,
                     state,
                     self._children_of(conversation_id),
@@ -1604,7 +1630,7 @@ class ConversationService:
             if event_service is not None:
                 state = await event_service.get_state()
                 return (
-                    _compose_conversation_info(
+                    self._compose_info(
                         event_service.stored,
                         state,
                         self._children_of(conversation_id),
@@ -1962,11 +1988,11 @@ class ConversationService:
                 await event_service.run(run_slot=run_slot)
 
             state = await event_service.get_state()
-            conversation_info = _compose_conversation_info(event_service.stored, state)
+            conversation_info = self._compose_info(event_service.stored, state)
 
             # Notify conversation webhooks about the started conversation
             await self._notify_conversation_webhooks(
-                _compose_webhook_conversation_info(event_service.stored, state)
+                self._compose_info(event_service.stored, state)
             )
 
             return conversation_info, True
@@ -1981,9 +2007,7 @@ class ConversationService:
             await event_service.pause()
             # Notify conversation webhooks about the paused conversation
             state = await event_service.get_state()
-            conversation_info = _compose_webhook_conversation_info(
-                event_service.stored, state
-            )
+            conversation_info = self._compose_info(event_service.stored, state)
             await self._notify_conversation_webhooks(conversation_info)
         return bool(event_service)
 
@@ -1998,9 +2022,7 @@ class ConversationService:
         if event_service:
             await event_service.interrupt()
             state = await event_service.get_state()
-            conversation_info = _compose_webhook_conversation_info(
-                event_service.stored, state
-            )
+            conversation_info = self._compose_info(event_service.stored, state)
             await self._notify_conversation_webhooks(conversation_info)
         return bool(event_service)
 
@@ -2073,9 +2095,7 @@ class ConversationService:
             # Notify conversation webhooks about the stopped conversation before closing
             try:
                 state = await event_service.get_state()
-                conversation_info = _compose_webhook_conversation_info(
-                    event_service.stored, state
-                )
+                conversation_info = self._compose_info(event_service.stored, state)
                 # status-write: webhook payload
                 conversation_info.execution_status = (
                     ConversationExecutionStatus.DELETING
@@ -2170,7 +2190,7 @@ class ConversationService:
         # full-state snapshot under the state lock, but do the synchronous wait in a
         # worker thread so metadata updates cannot block the FastAPI event loop.
         conversation_info = await event_service.run_state_op(
-            _compose_webhook_conversation_info_sync, event_service.stored, state
+            self._compose_info_sync, event_service.stored, state
         )
         await self._notify_conversation_webhooks(conversation_info)
 
@@ -2360,7 +2380,7 @@ class ConversationService:
                 raise
 
         state = await fork_event_service.get_state()
-        return _compose_conversation_info(
+        return self._compose_info(
             fork_event_service.stored, state, self._children_of(fork_conv_id)
         )
 
@@ -2454,6 +2474,7 @@ class ConversationService:
                     "parent_conversation_id": parent_id,
                     "forked_from_conversation_id": None,
                     "forked_from_event_id": None,
+                    **parent_service.current_confirmation_settings(),
                 }
             )
             info, _ = await self._launch_prepared_conversation(
@@ -2496,7 +2517,7 @@ class ConversationService:
 
         await event_service.navigate_to(event_id)
         state = await event_service.get_state()
-        return _compose_conversation_info(
+        return self._compose_info(
             event_service.stored, state, self._children_of(conversation_id)
         )
 
@@ -2743,6 +2764,7 @@ class ConversationService:
             acp_skill_sourcing=config.acp_skill_sourcing,
             enable_browser=config.enable_browser,
             registered_marketplaces=config.registered_marketplaces,
+            managed_confirmation=config.managed_confirmation,
             reconcile_projects_on_start=True,
         )
 
@@ -2777,6 +2799,7 @@ class ConversationService:
             credential_bindings=credential_bindings,
             owner_instance_id=self.owner_instance_id,
             lease_ttl_seconds=self.lease_ttl_seconds,
+            managed_confirmation=self.managed_confirmation,
         )
         # Lease renewal is handled by the centralized
         # _renew_all_leases_loop task on ConversationService.

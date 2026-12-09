@@ -6,6 +6,7 @@ Background: https://github.com/OpenHands/software-agent-sdk/issues/2523
 from __future__ import annotations
 
 import io
+import json
 import os
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -18,10 +19,17 @@ import pytest
 from fastapi import FastAPI, Request, Response, status
 from fastapi.testclient import TestClient
 from fastapi.websockets import WebSocketDisconnect
+from joserfc.jwk import ECKey
 from pydantic import SecretStr
 
 from openhands.agent_server.api import api_lifespan, create_app
-from openhands.agent_server.config import CONFIG_PATH_ENV, Config, load_config
+from openhands.agent_server.config import (
+    CONFIG_PATH_ENV,
+    CONFIRMATION_ATTESTATION_JWKS_ENV,
+    MANAGED_CONFIRMATION_ENV,
+    Config,
+    load_config,
+)
 from openhands.agent_server.errors import status_for
 from openhands.agent_server.init_router import (
     InitRequest,
@@ -30,13 +38,17 @@ from openhands.agent_server.init_router import (
     _build_initialized_config,
     require_initialized,
 )
+from openhands.agent_server.models import StartConversationRequest
 from openhands.agent_server.server_context import (
     build_server_context,
     install_server_context,
     server_context_of,
 )
 from openhands.agent_server.vscode_service import VSCodeService
+from openhands.sdk import LLM, Agent
 from openhands.sdk.errors import DomainError
+from openhands.sdk.security.confirmation_policy import ExplicitConfirm
+from openhands.sdk.workspace import LocalWorkspace
 
 
 @pytest.fixture(autouse=True)
@@ -948,3 +960,126 @@ class TestSessionKeyExport:
         with TestClient(create_app(cfg)):
             assert os.environ["OH_SESSION_API_KEYS_0"] == "file-key"
         assert "OH_SESSION_API_KEYS_0" not in os.environ
+
+
+def _public_jwks(key: ECKey) -> str:
+    return json.dumps({"keys": [key.as_dict(private=False)]})
+
+
+def _explicit_conversation(workspace_dir: Path) -> dict:
+    workspace_dir.mkdir(parents=True, exist_ok=True)
+    return StartConversationRequest(
+        agent=Agent(llm=LLM(model="gpt-4o", usage_id="test-llm"), tools=[]),
+        workspace=LocalWorkspace(working_dir=str(workspace_dir)),
+        confirmation_policy=ExplicitConfirm(),
+        autotitle=False,
+    ).model_dump(mode="json")
+
+
+def _deferred_config(tmp_path: Path) -> Config:
+    return Config(
+        deferred_init=True,
+        conversations_path=tmp_path / "convs",
+        bash_events_dir=tmp_path / "bash",
+    )
+
+
+def _init_body(tmp_path: Path, env: dict[str, str]) -> dict:
+    return {
+        "session_api_keys": ["user-session-key"],
+        "conversations_path": str(tmp_path / "u" / "convs"),
+        "bash_events_dir": str(tmp_path / "u" / "bash"),
+        "env": env,
+    }
+
+
+def _confirmation_capabilities(client: TestClient) -> set[str]:
+    capabilities = client.get("/server_info").json()["capabilities"]
+    return {c for c in capabilities if c.startswith("confirmation_")}
+
+
+@pytest.fixture
+def _no_confirmation_env(monkeypatch):
+    monkeypatch.delenv(MANAGED_CONFIRMATION_ENV, raising=False)
+    monkeypatch.delenv(CONFIRMATION_ATTESTATION_JWKS_ENV, raising=False)
+
+
+def test_init_env_turns_on_managed_confirmation(tmp_path, _no_confirmation_env):
+    env = {
+        MANAGED_CONFIRMATION_ENV: "1",
+        CONFIRMATION_ATTESTATION_JWKS_ENV: _public_jwks(ECKey.generate_key("P-256")),
+    }
+    headers = {"X-Session-API-Key": "user-session-key"}
+    with TestClient(create_app(_deferred_config(tmp_path))) as client:
+        assert _confirmation_capabilities(client) == set()
+
+        assert (
+            client.post("/api/init", json=_init_body(tmp_path, env)).status_code == 200
+        )
+
+        assert _confirmation_capabilities(client) == {
+            "confirmation_client_decision_id_v1",
+            "confirmation_managed_mode_v1",
+        }
+        created = client.post(
+            "/api/conversations",
+            json=_explicit_conversation(tmp_path / "workspace"),
+            headers=headers,
+        )
+        assert created.status_code == 201
+        info = client.get(
+            f"/api/conversations/{created.json()['id']}", headers=headers
+        ).json()
+        assert info["explicit_confirmation"] is True
+        assert info["managed_confirmation"] is True
+
+
+@pytest.mark.parametrize("problem", ["missing_keys", "private_key", "malformed"])
+def test_init_with_unusable_confirmation_keys_stays_dormant(
+    tmp_path, _no_confirmation_env, problem
+):
+    key = ECKey.generate_key("P-256")
+    env = {MANAGED_CONFIRMATION_ENV: "1"}
+    if problem == "private_key":
+        env[CONFIRMATION_ATTESTATION_JWKS_ENV] = json.dumps(
+            {"keys": [key.as_dict(private=True)]}
+        )
+    elif problem == "malformed":
+        env[CONFIRMATION_ATTESTATION_JWKS_ENV] = '{"keys": ['
+    with TestClient(create_app(_deferred_config(tmp_path))) as client:
+        response = client.post("/api/init", json=_init_body(tmp_path, env))
+
+        assert response.status_code == 500
+        status = client.get("/api/init").json()
+        assert status["state"] == "dormant"
+        private_d = str(key.as_dict(private=True)["d"])
+        assert private_d not in response.text and private_d not in status["error"]
+        assert MANAGED_CONFIRMATION_ENV not in os.environ
+        assert _confirmation_capabilities(client) == set()
+
+        env[CONFIRMATION_ATTESTATION_JWKS_ENV] = _public_jwks(key)
+        retry = client.post("/api/init", json=_init_body(tmp_path, env))
+        assert retry.status_code == 200
+        assert "confirmation_managed_mode_v1" in _confirmation_capabilities(client)
+
+
+def test_init_without_confirmation_env_keeps_legacy_mode(
+    tmp_path, _no_confirmation_env
+):
+    headers = {"X-Session-API-Key": "user-session-key"}
+    with TestClient(create_app(_deferred_config(tmp_path))) as client:
+        body = _init_body(tmp_path, {"GITHUB_TOKEN": "token"})
+        assert client.post("/api/init", json=body).status_code == 200
+
+        assert _confirmation_capabilities(client) == set()
+        created = client.post(
+            "/api/conversations",
+            json=_explicit_conversation(tmp_path / "workspace"),
+            headers=headers,
+        )
+        assert created.status_code == 201
+        info = client.get(
+            f"/api/conversations/{created.json()['id']}", headers=headers
+        ).json()
+        assert info["explicit_confirmation"] is True
+        assert info["managed_confirmation"] is False

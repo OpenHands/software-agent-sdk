@@ -1,6 +1,6 @@
 from abc import ABC, abstractmethod
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 
 from openhands.sdk.security.risk import SecurityRisk
 from openhands.sdk.utils.models import DiscriminatedUnionMixin
@@ -59,3 +59,32 @@ class ConfirmRisky(ConfirmationPolicyBase):
         # guaranteed to never be UNKNOWN (by the validator), we're guaranteed to get a
         # boolean here.
         return risk.is_riskier(self.threshold)
+
+
+class ExplicitConfirm(ConfirmationPolicyBase):
+    """Opt-in explicit confirmation mode wrapping another policy.
+
+    ``policy`` decides which new tool-call batches pause. A paused batch then
+    runs only after an approval bound to its confirmation request
+    (``decide_confirmation``); calling ``run()`` again is not an approval.
+    Once a conversation uses this policy, its confirmation policy and
+    security analyzer can no longer be changed. SDK versions that predate
+    this policy fail to load a conversation that uses it.
+
+    A sub-agent task started without its own permission mode inherits this
+    policy unchanged. Nothing lets a person approve a sub-agent's batch, so
+    when one pauses for approval the task fails with an error instead of
+    waiting forever, and the paused calls are not run; batches the wrapped
+    policy lets through still run.
+    """
+
+    policy: ConfirmationPolicyBase = Field(default_factory=AlwaysConfirm)
+
+    @field_validator("policy")
+    def validate_policy(cls, v: ConfirmationPolicyBase) -> ConfirmationPolicyBase:
+        if isinstance(v, ExplicitConfirm):
+            raise ValueError("ExplicitConfirm cannot wrap ExplicitConfirm")
+        return v
+
+    def should_confirm(self, risk: SecurityRisk = SecurityRisk.UNKNOWN) -> bool:
+        return self.policy.should_confirm(risk)

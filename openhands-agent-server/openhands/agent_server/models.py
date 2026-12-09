@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from openhands.sdk.agent.acp_models import ACPEffortOption, ACPModelInfo
 from openhands.sdk.agent.base import AgentBase
+from openhands.sdk.conversation.confirmation import ConfirmationRecord
 from openhands.sdk.conversation.conversation_stats import ConversationStats
 from openhands.sdk.conversation.request import (  # re-export for backward compat
     ACPEnabledAgent as ACPEnabledAgent,
@@ -192,6 +193,13 @@ class _ConversationInfoBase(BaseModel):
     security_analyzer: SecurityAnalyzerBase | None = Field(
         default=None,
         description="Optional security analyzer to evaluate action risks.",
+    )
+    confirmation_records: list[ConfirmationRecord] = Field(
+        default_factory=list,
+        description=(
+            "Recent explicit-confirmation records, oldest first; the last one "
+            "is current. Only used with the ExplicitConfirm policy."
+        ),
     )
     activated_knowledge_skills: list[str] = Field(
         default_factory=list,
@@ -405,6 +413,20 @@ class ConversationInfo(_ConversationInfoBase):
             "this when the hosting server manages runtime lifecycle."
         ),
     )
+    explicit_confirmation: bool = Field(
+        default=False,
+        description=(
+            "Whether the conversation uses the ExplicitConfirm policy, so each "
+            "decision needs a request_id. False means legacy confirmation."
+        ),
+    )
+    managed_confirmation: bool = Field(
+        default=False,
+        description=(
+            "Whether this server enforces attested explicit decisions for the "
+            "conversation (managed_confirmation on and explicit_confirmation)."
+        ),
+    )
 
 
 class BrokenConversationInfo(BaseModel):
@@ -508,10 +530,36 @@ class ConfirmationResponseRequest(BaseModel):
 
     accept: bool
     reason: str = "User rejected the action."
+    request_id: str | None = Field(
+        default=None,
+        description=(
+            "The pending confirmation request to decide. Required when the "
+            "conversation uses the ExplicitConfirm policy; the decision then "
+            "applies only to the exact actions of that request."
+        ),
+    )
+    client_decision_id: UUID | None = Field(
+        default=None,
+        description=(
+            "Opaque caller id to commit with the first accepted explicit "
+            "decision. Requires request_id and an X-Confirmation-Attestation "
+            "header signed for exactly this decision. A retry returns the "
+            "record as first committed, with its original id or none."
+        ),
+    )
 
 
 class Success(BaseModel):
     success: bool = True
+
+
+class ConfirmationResponse(Success):
+    record: ConfirmationRecord | None = Field(
+        default=None,
+        description=(
+            "The committed confirmation record, for decisions made with a request_id."
+        ),
+    )
 
 
 class FileUploadResult(Success):

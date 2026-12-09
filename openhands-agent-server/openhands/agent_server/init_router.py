@@ -237,7 +237,7 @@ def _build_initialized_config(base: Config, req: InitRequest) -> Config:
         updates["max_concurrent_runs"] = req.max_concurrent_runs
     if req.telemetry is not None:
         updates["telemetry"] = req.telemetry
-    return base.model_copy(update=updates)
+    return base.model_copy(update=updates).with_confirmation_env(req.env or {})
 
 
 def _restore_environ(previous: dict[str, str | None]) -> None:

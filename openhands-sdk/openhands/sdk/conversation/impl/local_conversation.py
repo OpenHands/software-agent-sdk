@@ -7,7 +7,7 @@ import threading
 import uuid
 from collections.abc import Collection, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from datetime import datetime
+from datetime import UTC, datetime
 from os import getenv
 from pathlib import Path, PurePath
 from typing import Any, Final, TypeGuard, cast
@@ -21,6 +21,11 @@ from openhands.sdk.context.prompts.prompt import render_template
 from openhands.sdk.context.view import View
 from openhands.sdk.conversation.base import BaseConversation
 from openhands.sdk.conversation.cancellation import CancellationToken
+from openhands.sdk.conversation.confirmation import (
+    ConfirmationConflict,
+    ConfirmationRecord,
+    confirmation_actions_digest,
+)
 from openhands.sdk.conversation.event_store import ROOT_PARENT_ID, EventLog
 from openhands.sdk.conversation.exceptions import ConversationRunError
 from openhands.sdk.conversation.secret_registry import SecretRegistry, SecretValue
@@ -42,11 +47,15 @@ from openhands.sdk.conversation.visualizer import (
     DefaultConversationVisualizer,
 )
 from openhands.sdk.credential import CredentialBindingError
+from openhands.sdk.errors import Invalid
 from openhands.sdk.event import (
     ActionEvent,
     AgentErrorEvent,
     Condensation,
     CondensationRequest,
+    ConfirmationDecision,
+    ConfirmationDecisionEvent,
+    ConversationStateUpdateEvent,
     Event,
     EventID,
     InterruptEvent,
@@ -62,6 +71,7 @@ from openhands.sdk.event.ask_user import (
     answer_message_text,
     find_pending_ask_back,
 )
+from openhands.sdk.event.confirmation import confirmation_decision_event_id
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.event.error_classification import AGENT_OUTCOME
 from openhands.sdk.event.message_edit import message_text
@@ -125,6 +135,7 @@ from openhands.sdk.secret import StaticSecret
 from openhands.sdk.security.analyzer import SecurityAnalyzerBase
 from openhands.sdk.security.confirmation_policy import (
     ConfirmationPolicyBase,
+    ExplicitConfirm,
 )
 from openhands.sdk.skills import (
     Skill,
@@ -165,6 +176,21 @@ _RUNTIME_MCP_TIMEOUT_SECS = 30
 ACP_STOP_HOOK_FEEDBACK_PREFIX = "[Stop hook feedback]"
 
 ASK_AGENT_LLM_USAGE_ID: Final[str] = "ask-agent-llm"
+
+
+def require_explicit_confirmation_support(agent: AgentBase) -> None:
+    """Refuse an agent whose tool calls the conversation cannot gate.
+
+    Raises:
+        Invalid: ``agent`` does not support ``ExplicitConfirm``.
+    """
+    # Read from the agent's own class: a subclass may run tools elsewhere
+    # (e.g. an overridden step), so it has to opt in itself.
+    if not vars(type(agent)).get("supports_explicit_confirmation", False):
+        raise Invalid(
+            f"{type(agent).__name__} does not support explicit confirmation: "
+            "its tool calls cannot be gated by the conversation"
+        )
 
 
 def _agent_already_surfaced_error(events: Sequence[Event], since: int = 0) -> bool:
@@ -322,6 +348,7 @@ class LocalConversation(BaseConversation):
         profile_store_dir: str | Path | None = None,
         stream_callbacks: list[StreamProgressCallbackType] | None = None,
         mcp_startup_budget: float | None = None,
+        managed_confirmation: bool = False,
         _parent_llm_call_context: LLMCallContext | None = None,
         _mcp_config_from_parent: bool = False,
         **_: object,
@@ -412,6 +439,11 @@ class LocalConversation(BaseConversation):
         # when called (see _start_running).
         self._pause_requests = 0
         self._step_holds_state_lock = False
+        # Set by the deployment, never read from persisted state.
+        self._managed_confirmation = managed_confirmation
+        # decision_id -> digest of the actions, for human decisions this
+        # instance committed. Under managed confirmation only these count.
+        self._decided_here: dict[str, str] = {}
 
         # Store plugin specs for lazy loading (no IO in constructor)
         # Plugins will be loaded on first run() or send_message() call
@@ -687,6 +719,8 @@ class LocalConversation(BaseConversation):
         if secrets:
             secret_values: dict[str, SecretValue] = {k: v for k, v in secrets.items()}
             self.update_secrets(secret_values)
+
+        self._recover_explicit_confirmation()
 
         atexit.register(self.close)
         self._start_observability_span(
@@ -1091,6 +1125,8 @@ class LocalConversation(BaseConversation):
             # does not leave an orphaned persistence directory behind.
             if from_event_id is not None and from_event_id not in self._state.events:
                 raise ValueError(f"Unknown from_event_id: {from_event_id}")
+            if self._state.explicit_confirmation:
+                require_explicit_confirmation_support(fork_agent)
 
             # Determine persistence_dir for the fork.
             # Pass the *base* directory only — __init__ calls
@@ -1118,7 +1154,15 @@ class LocalConversation(BaseConversation):
                 # Same cipher as the source, so the fork's base_state.json keeps
                 # secrets encrypted rather than redacted (#5465).
                 cipher=self._cipher,
+                managed_confirmation=self._managed_confirmation,
             )
+
+            # Explicit confirmation carries over before any event is copied, but
+            # no decision does: copied tool calls still waiting get a fresh
+            # request in the fork.
+            if self._state.explicit_confirmation:
+                fork_conv._state.security_analyzer = self._state.security_analyzer
+                fork_conv._state.confirmation_policy = self._state.confirmation_policy
 
             # Branch slice copies path_to_root(event) (root-first, re-rootable);
             # a full fork copies the whole log and inherits the source's HEAD.
@@ -1213,6 +1257,14 @@ class LocalConversation(BaseConversation):
         with self._state:
             if event_id is not None and event_id not in self._state.events:
                 raise ValueError(f"Unknown event_id: {event_id}")
+            if self._state.explicit_confirmation and any(
+                not r.retired for r in self._state.confirmation_records
+            ):
+                # A deliberate HEAD move retires every decision in the same
+                # write, so moving back can neither revive an old approval nor
+                # replay an old rejection: waiting calls that never started
+                # are asked again; started ones stay settled as unknown.
+                self._state.retire_confirmation_records(event_id)
             self._state.leaf_event_id = event_id  # autosaves base_state.json
             # Mark an explicit empty HEAD so it is not misread as a legacy/unset
             # leaf (which would resolve back to the last event). See
@@ -2736,7 +2788,17 @@ class LocalConversation(BaseConversation):
         with llm_call_context_scope(self._llm_call_context):
             self._run()
 
-    def _run(self) -> None:
+    def _run_approved(self, request_id: str) -> None:
+        """Run for the ``ExplicitConfirm`` approval ``request_id`` only.
+
+        Starts, and takes its first step, only while that approval still
+        authorizes exactly the waiting calls (see :meth:`_admit_explicit_step`);
+        otherwise it returns without doing any work.
+        """
+        with llm_call_context_scope(self._llm_call_context):
+            self._run(approved_request_id=request_id)
+
+    def _run(self, approved_request_id: str | None = None) -> None:
         """Implement :meth:`run` inside the active LLM context scope."""
         pause_requests_at_call = self._pause_requests
         # Ensure agent is fully initialized (loads plugins and initializes agent)
@@ -2745,7 +2807,10 @@ class LocalConversation(BaseConversation):
         self._cancel_token = CancellationToken()
 
         with self._state:
-            started = self._start_running(pause_requests_at_call)
+            started = (
+                approved_request_id is None
+                or self._approval_dispatchable(approved_request_id)
+            ) and self._start_running(pause_requests_at_call)
 
         iteration = 0
         _run_start_event_count = len(self._state.events)
@@ -2799,6 +2864,13 @@ class LocalConversation(BaseConversation):
                     if self._check_stuck_or_nudge():
                         continue
 
+                    if (
+                        self._state.explicit_confirmation
+                        and not self._admit_explicit_step(approved_request_id)
+                    ):
+                        break
+                    approved_request_id = None
+
                     # clear the flag before calling agent.step() (user approved)
                     if (
                         self._state.execution_status
@@ -2843,6 +2915,8 @@ class LocalConversation(BaseConversation):
                         self.state.execution_status
                         == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
                     ):
+                        if self._state.explicit_confirmation:
+                            self._admit_explicit_step()
                         break
 
                     budget_detail = self._budget_exceeded_detail()
@@ -2951,7 +3025,12 @@ class LocalConversation(BaseConversation):
         with llm_call_context_scope(self._llm_call_context):
             await self._arun()
 
-    async def _arun(self) -> None:
+    async def _arun_approved(self, request_id: str) -> None:
+        """Async variant of :meth:`_run_approved`."""
+        with llm_call_context_scope(self._llm_call_context):
+            await self._arun(approved_request_id=request_id)
+
+    async def _arun(self, approved_request_id: str | None = None) -> None:
         """Implement :meth:`arun` inside the active LLM context scope."""
         self._arun_task = asyncio.current_task()
         self._cancel_token = CancellationToken()
@@ -2994,7 +3073,10 @@ class LocalConversation(BaseConversation):
                     updated_agent_state.pop(ACP_INFLIGHT_PROMPT_USER_MESSAGE_ID, None)
                     self._state.agent_state = updated_agent_state
 
-            started = self._start_running(pause_requests_at_call)
+            started = (
+                approved_request_id is None
+                or self._approval_dispatchable(approved_request_id)
+            ) and self._start_running(pause_requests_at_call)
             last_acp_prompt_user_message_id = self._state.agent_state.get(
                 ACP_LAST_PROMPT_USER_MESSAGE_ID
             )
@@ -3046,6 +3128,13 @@ class LocalConversation(BaseConversation):
 
                     if self._check_stuck_or_nudge():
                         continue
+
+                    if (
+                        self._state.explicit_confirmation
+                        and not self._admit_explicit_step(approved_request_id)
+                    ):
+                        break
+                    approved_request_id = None
 
                     if (
                         self._state.execution_status
@@ -3163,7 +3252,7 @@ class LocalConversation(BaseConversation):
                                     "User message arrived while awaiting "
                                     "confirmation; rejecting the pending action"
                                 )
-                                self.reject_pending_actions(
+                                self._supersede_waiting_actions(
                                     "Superseded by a new user message"
                                 )
                             if iteration >= self.max_iteration_per_run:
@@ -3189,6 +3278,8 @@ class LocalConversation(BaseConversation):
                             self.state.execution_status
                             == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
                         ):
+                            if self._state.explicit_confirmation:
+                                self._admit_explicit_step()
                             break
 
                         budget_detail = self._budget_exceeded_detail()
@@ -3486,10 +3577,31 @@ class LocalConversation(BaseConversation):
             self._arun_task = None
 
     def set_confirmation_policy(self, policy: ConfirmationPolicyBase) -> None:
-        """Set the confirmation policy and store it in conversation state."""
+        """Set the confirmation policy and store it in conversation state.
+
+        Raises:
+            ConfirmationConflict: The conversation uses ``ExplicitConfirm`` and
+                ``policy`` differs from it; explicit mode cannot be changed.
+            Invalid: ``policy`` is ``ExplicitConfirm`` and the agent does not
+                support explicit confirmation.
+        """
         with self._state:
+            if self._state.explicit_confirmation:
+                if policy != self._state.confirmation_policy:
+                    raise ConfirmationConflict(
+                        "conflict",
+                        "Explicit confirmation mode cannot be changed or disabled",
+                    )
+                return
+            if isinstance(policy, ExplicitConfirm):
+                require_explicit_confirmation_support(self.agent)
             self._state.confirmation_policy = policy
         logger.info(f"Confirmation policy set to: {policy}")
+
+    @property
+    def managed_confirmation(self) -> bool:
+        """Whether only decisions this process committed authorize dispatch."""
+        return self._managed_confirmation
 
     @property
     def on_stream(self) -> StreamProgressCallbackType | None:
@@ -3522,7 +3634,17 @@ class LocalConversation(BaseConversation):
 
         This is a non-invasive method to reject actions between run() calls.
         Also clears the agent_waiting_for_confirmation flag.
+
+        Raises:
+            ConfirmationConflict: The conversation uses ``ExplicitConfirm``;
+                use :meth:`decide_confirmation` with the request id instead.
         """
+        if self._state.explicit_confirmation:
+            raise ConfirmationConflict(
+                "decision_required",
+                "Explicit confirmation mode requires decide_confirmation() "
+                "with the pending request id",
+            )
         pending_actions = ConversationState.get_unmatched_actions(
             self._state.active_branch()
         )
@@ -3558,6 +3680,568 @@ class LocalConversation(BaseConversation):
                 )
                 self._on_event(rejection_event)
                 logger.info(f"Rejected pending action: {action_event} - {reason}")
+
+    def decide_confirmation(
+        self,
+        request_id: str,
+        approve: bool,
+        reason: str | None = None,
+        *,
+        client_decision_id: uuid.UUID | None = None,
+        actions_digest: str | None = None,
+    ) -> ConfirmationRecord:
+        """Approve or reject the pending explicit-confirmation request.
+
+        The decision is committed to the persisted state before anything is
+        published. Repeating the decision for the same request returns the
+        committed record. A rejection answers each action with a
+        ``UserRejectObservation``; an approval runs nothing by itself, the
+        next ``run()`` dispatches exactly the approved actions.
+
+        ``client_decision_id`` is committed in the same write as the first
+        accepted decision. A repeated decision returns the record as
+        committed: its original id, or none, whatever the retry supplied.
+
+        ``actions_digest`` is the digest a trusted caller attested with the
+        decision. When given, and always under managed confirmation, it must
+        equal the request's ``actions_digest``, which must still be the
+        digest of the exact waiting actions. A request whose actions no
+        longer match is re-issued. Under managed confirmation only a decision
+        this process committed is ever repeated.
+
+        Raises:
+            ConfirmationConflict: Explicit mode is off or the request needs no
+                decision (``not_pending``); the request is unknown, superseded,
+                no longer bound to the active branch, decided by an earlier
+                process under managed confirmation, or attested for other
+                actions (``stale``); or it already has the opposite decision
+                (``conflict``).
+        """
+        decision: ConfirmationDecision = "approved" if approve else "rejected"
+        with self._state:
+            state = self._state
+            if not state.explicit_confirmation:
+                raise ConfirmationConflict(
+                    "not_pending", "Explicit confirmation mode is not enabled"
+                )
+            record = next(
+                (r for r in state.confirmation_records if r.request_id == request_id),
+                None,
+            )
+            if record is None or record.decision == "superseded":
+                raise ConfirmationConflict(
+                    "stale", "Unknown, expired or superseded confirmation request"
+                )
+            if self._unproven(record):
+                raise ConfirmationConflict(
+                    "stale", "Confirmation request was re-issued; decide the new one"
+                )
+            attested = self._managed_confirmation or actions_digest is not None
+            if attested and actions_digest != record.actions_digest:
+                if (
+                    record.actions_digest is None
+                    and record.pending
+                    and record == state.current_confirmation
+                ):
+                    self._reissue_confirmation(record)
+                raise ConfirmationConflict(
+                    "stale", "Decision was not attested for these actions"
+                )
+            if record.decision == decision:
+                # Reconcile a publication a crash may have cut short; this
+                # never changes the record or authorizes another batch.
+                self._publish_confirmation_decision(record, reason)
+                return record
+            if record.decision is not None:
+                raise ConfirmationConflict(
+                    "conflict", f"Confirmation request was already {record.decision}"
+                )
+            if not record.requires_confirmation:
+                raise ConfirmationConflict(
+                    "not_pending", "Confirmation request needs no decision"
+                )
+            if (
+                record.retired
+                or record != state.current_confirmation
+                or not self._confirmation_is_bound(record)
+            ):
+                raise ConfirmationConflict(
+                    "stale",
+                    "Confirmation request no longer matches the pending actions",
+                )
+            digest = confirmation_actions_digest(self._unanswered_actions(record))
+            if attested and digest != record.actions_digest:
+                self._reissue_confirmation(record)
+                raise ConfirmationConflict(
+                    "stale", "Pending actions changed; the request was re-issued"
+                )
+            record = self._decided(record, decision)
+            if client_decision_id is not None:
+                record = record.model_copy(
+                    update={"client_decision_id": str(client_decision_id)}
+                )
+            state.commit_confirmation_record(record)
+            assert record.decision_id is not None
+            self._decided_here[record.decision_id] = digest
+            self._publish_confirmation_decision(record, reason)
+            if (
+                not approve
+                and state.execution_status
+                == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+            ):
+                state.transition(
+                    ConversationExecutionStatus.IDLE, "pending actions rejected"
+                )
+            return record
+
+    def begin_tool_dispatch(
+        self, action_events: Sequence[ActionEvent], *, pending: bool
+    ) -> None:
+        """Persist that a batch is about to run, before any tool runs.
+
+        No-op unless explicit confirmation is on. A ``pending`` batch (tool
+        calls from an earlier step) must exactly match the current approved
+        record; a fresh batch the policy let through gets a record of its own.
+        Caller holds the state lock.
+
+        Raises:
+            ConfirmationConflict: A pending batch is not approved for dispatch.
+        """
+        state = self._state
+        if not state.explicit_confirmation:
+            return
+        if not pending:
+            self._mint_confirmation(
+                action_events, requires_confirmation=False, dispatch_started=True
+            )
+            return
+        current = state.current_confirmation
+        if (
+            current is None
+            or not self._authorizes(current, action_events)
+            or current.action_ids != [ae.id for ae in action_events]
+            or not self._confirmation_is_bound(current)
+        ):
+            raise ConfirmationConflict(
+                "decision_required", "Pending actions are not approved for dispatch"
+            )
+        state.commit_confirmation_record(
+            current.model_copy(
+                update={
+                    "dispatch_started": True,
+                    "dispatch_head_event_id": state.leaf_event_id,
+                }
+            )
+        )
+
+    def _approval_dispatchable(self, request_id: str) -> bool:
+        """Whether ``request_id`` is the approval that may still dispatch."""
+        approval = self._undispatched_approval()
+        return approval is not None and approval.request_id == request_id
+
+    def _undispatched_approval(self) -> ConfirmationRecord | None:
+        """The approved request whose batch provably has not started.
+
+        ``begin_tool_dispatch`` persists ``dispatch_started`` before the first
+        tool of a batch runs, so an approved current record that still
+        authorizes dispatch and covers exactly the calls waiting on the active
+        branch means none of them started. Anything else returns ``None``.
+        """
+        with self._state:
+            current = self._state.current_confirmation
+            if (
+                not self._state.explicit_confirmation
+                or current is None
+                or current.decision != "approved"
+                or not self._authorizes(current)
+                or not self._confirmation_is_bound(current)
+            ):
+                return None
+            return current
+
+    def _admit_explicit_step(self, approved_request_id: str | None = None) -> bool:
+        """Whether the run loop may take a step in explicit confirmation mode.
+
+        Waiting tool calls run only under an approved record bound to them.
+        Otherwise the current request keeps waiting, or a fresh one is minted
+        for exactly the waiting calls (after a fork, a HEAD move, or a request
+        that no longer matches). A run started for ``approved_request_id``
+        takes no step at all unless that approval is still the one that
+        authorizes the waiting calls: it may have been spent or retired
+        between scheduling and this check. Caller holds the state lock.
+        """
+        state = self._state
+        if approved_request_id is not None and not self._approval_dispatchable(
+            approved_request_id
+        ):
+            if self._admit_explicit_step() and state.execution_status in (
+                ConversationExecutionStatus.RUNNING,
+                ConversationExecutionStatus.WAITING_FOR_CONFIRMATION,
+            ):
+                state.transition(
+                    ConversationExecutionStatus.IDLE, "approval no longer applies"
+                )
+            return False
+        self._settle_explicit_records()
+        waiting = state.waiting_actions()
+        if not waiting:
+            return True
+        current = state.current_confirmation
+        if current is not None and self._confirmation_is_bound(current):
+            if self._authorizes(current):
+                return True
+            if current.pending:
+                self._await_confirmation()
+                return False
+        if current is not None and current.pending:
+            self._supersede_confirmation(current)
+        self._mint_confirmation(waiting, requires_confirmation=True)
+        self._await_confirmation()
+        return False
+
+    def _settle_explicit_records(self) -> None:
+        """Answer waiting calls whose fate a record already fixed.
+
+        A waiting call whose exact action event belongs to a batch of this
+        conversation whose dispatch started is answered as having an unknown
+        outcome and never run again, retired or not and wherever HEAD has
+        moved: the record's own HEAD may have fallen off the branch (a rewind
+        onto an earlier call of the batch, or past an event after it). Calls
+        of a batch that was rejected, or superseded by a newer message, are
+        rejected only while that record is on the active branch and not
+        retired. Results already recorded are kept.
+        """
+        state = self._state
+        waiting = {ae.id for ae in state.waiting_actions()}
+        for record in list(state.confirmation_records):
+            if waiting.isdisjoint(record.action_ids):
+                continue
+            if record.dispatch_started:
+                if record.conversation_id == state.id:
+                    self._emit_unknown_outcomes(record)
+            elif (
+                record.decision == "rejected" or record.superseded_reason
+            ) and self._on_branch(record):
+                self._publish_confirmation_decision(record)
+
+    def _recover_explicit_confirmation(self) -> None:
+        """Finish publishing committed decisions after a reopen."""
+        with self._state:
+            state = self._state
+            if not state.explicit_confirmation:
+                return
+            require_explicit_confirmation_support(state.agent)
+            self._advance_lagging_head()
+            for record in state.confirmation_records:
+                if record.decision is not None:
+                    self._publish_confirmation_decision(record)
+            self._settle_explicit_records()
+            current = state.current_confirmation
+            if (
+                self._managed_confirmation
+                and current is not None
+                and not current.dispatch_started
+                and state.waiting_actions()
+                and self._confirmation_is_bound(current)
+            ):
+                # Persisted records are not trusted under managed
+                # confirmation: calls that did not start need a new request.
+                self._reissue_confirmation(current)
+            if (
+                state.execution_status
+                == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+                and not state.waiting_actions()
+            ):
+                state.transition(
+                    ConversationExecutionStatus.IDLE, "no tool call is waiting"
+                )
+
+    def _advance_lagging_head(self) -> None:
+        """Re-attach results appended after the last saved HEAD.
+
+        HEAD is saved when the state lock is released, so a process that
+        stops mid-step leaves the step's events after HEAD. If the saved HEAD
+        is still where the current batch's dispatch started (no deliberate
+        move since), HEAD moves to the newest tree event after it, provided
+        every tree event after it lies on that one chain back to the saved
+        HEAD. ``ConversationStateUpdateEvent``s (which the agent server
+        persists for state changes such as the dispatch record) are not tree
+        nodes: they are skipped and never become HEAD. Only the tail after
+        HEAD is read.
+        """
+        state = self._state
+        current = state.current_confirmation
+        leaf = state.leaf_event_id
+        if (
+            current is None
+            or current.retired
+            or not current.dispatch_started
+            or leaf is None
+            or leaf != current.dispatch_head_event_id
+        ):
+            return
+        tree_tail: dict[EventID, Event] = {}
+        newest: EventID | None = None
+        for index in range(len(state.events) - 1, -1, -1):
+            event = state.events[index]
+            if event.id == leaf:
+                break
+            if isinstance(event, ConversationStateUpdateEvent):
+                continue
+            newest = newest or event.id
+            tree_tail[event.id] = event
+        else:
+            return
+        if newest is None:
+            return
+        chain = 0
+        cursor: EventID | None = newest
+        while cursor != leaf:
+            event = tree_tail.get(cursor) if cursor is not None else None
+            if event is None:
+                return
+            cursor = event.parent_id
+            chain += 1
+        if chain == len(tree_tail):
+            state.leaf_event_id = newest
+            state.rebuild_view()
+
+    def _on_branch(self, record: ConfirmationRecord) -> bool:
+        """Whether ``record`` belongs to this conversation's active branch."""
+        state = self._state
+        return record.conversation_id == state.id and any(
+            event.id == record.head_event_id
+            for event in state.walk_back(until=record.head_event_id)
+        )
+
+    def _confirmation_is_bound(self, record: ConfirmationRecord) -> bool:
+        """Whether ``record`` covers exactly the calls waiting on this branch."""
+        waiting = self._state.waiting_actions()
+        return [ae.id for ae in waiting] == record.action_ids and self._on_branch(
+            record
+        )
+
+    @staticmethod
+    def _decided(
+        record: ConfirmationRecord, decision: ConfirmationDecision
+    ) -> ConfirmationRecord:
+        return record.model_copy(
+            update={
+                "decision": decision,
+                "decision_id": uuid.uuid4().hex,
+                "decided_at": datetime.now(UTC).isoformat(),
+            }
+        )
+
+    def _mint_confirmation(
+        self,
+        action_events: Sequence[ActionEvent],
+        *,
+        requires_confirmation: bool,
+        dispatch_started: bool = False,
+    ) -> ConfirmationRecord:
+        head = self._state._resolve_active_leaf()
+        assert head is not None, "tool calls are on the active branch"
+        record = ConfirmationRecord(
+            request_id=uuid.uuid4().hex,
+            conversation_id=self._state.id,
+            head_event_id=head,
+            action_ids=[ae.id for ae in action_events],
+            tool_call_ids=[ae.tool_call_id for ae in action_events],
+            requires_confirmation=requires_confirmation,
+            dispatch_started=dispatch_started,
+            dispatch_head_event_id=head if dispatch_started else None,
+            actions_digest=confirmation_actions_digest(action_events),
+        )
+        self._state.commit_confirmation_record(record)
+        return record
+
+    def _supersede_confirmation(
+        self, record: ConfirmationRecord, reason: str | None = None
+    ) -> None:
+        """Abandon a pending request.
+
+        With ``reason`` the supersession is terminal: the reason is committed
+        with the decision, so its calls are answered (now, or on reopen after
+        a crash) instead of being presented again. Without it, a branch
+        change only invalidated the request and its calls are asked again.
+        """
+        record = self._decided(record, "superseded").model_copy(
+            update={"superseded_reason": reason}
+        )
+        self._state.commit_confirmation_record(record)
+        self._publish_confirmation_decision(record)
+
+    def _supersede_waiting_actions(self, reason: str) -> None:
+        """Answer the waiting tool calls without a human decision."""
+        if not self._state.explicit_confirmation:
+            self.reject_pending_actions(reason)
+            return
+        self._admit_explicit_step()
+        current = self._state.current_confirmation
+        if current is not None and current.pending:
+            self._supersede_confirmation(current, reason)
+        self._state.transition(
+            ConversationExecutionStatus.IDLE, "pending actions superseded"
+        )
+
+    def _await_confirmation(self) -> None:
+        self._state.transition(
+            ConversationExecutionStatus.WAITING_FOR_CONFIRMATION,
+            "explicit confirmation required",
+        )
+
+    def _publish_confirmation_decision(
+        self, record: ConfirmationRecord, reason: str | None = None
+    ) -> None:
+        """Publish what follows a committed decision; safe to repeat.
+
+        Under managed confirmation a human decision this process did not
+        commit is neither published nor acted on.
+        """
+        assert record.decision is not None and record.decision_id is not None
+        assert record.decided_at is not None
+        if self._unproven(record):
+            return
+        event_id = confirmation_decision_event_id(record.decision_id)
+        if event_id not in self._state.events:
+            self._on_event(
+                ConfirmationDecisionEvent(
+                    id=event_id,
+                    source="environment" if record.decision == "superseded" else "user",
+                    request_id=record.request_id,
+                    decision_id=record.decision_id,
+                    decision=record.decision,
+                    action_ids=list(record.action_ids),
+                    tool_call_ids=list(record.tool_call_ids),
+                    decided_at=record.decided_at,
+                    client_decision_id=record.client_decision_id,
+                )
+            )
+        # A retired rejection or supersession stays on record but answers
+        # nothing on the branch HEAD moved to; those calls get a fresh request.
+        # (Calls whose dispatch started are settled as unknown outcomes.)
+        if record.retired:
+            return
+        if record.decision == "rejected":
+            for action_event in self._unanswered_actions(record):
+                self._emit_rejection(action_event, reason or "User rejected the action")
+        elif record.superseded_reason:
+            for action_event in self._unanswered_actions(record):
+                # The observation keeps the legacy rejection_source ("user",
+                # as when a message supersedes a legacy pending call); the
+                # ConfirmationDecisionEvent above records the supersession.
+                self._emit_rejection(action_event, record.superseded_reason)
+
+    def _authorizes(
+        self,
+        record: ConfirmationRecord,
+        action_events: Sequence[ActionEvent] | None = None,
+    ) -> bool:
+        """Whether ``record`` authorizes dispatching its calls.
+
+        Under managed confirmation only an approval this process committed
+        does, for ``action_events`` (the calls about to run) when given.
+        """
+        if not record.authorizes_dispatch:
+            return False
+        if not self._managed_confirmation:
+            return True
+        return record.decision == "approved" and self._decided_here_for(
+            record, action_events
+        )
+
+    def _unproven(self, record: ConfirmationRecord) -> bool:
+        """A human decision managed confirmation does not trust."""
+        return (
+            self._managed_confirmation
+            and record.decision in ("approved", "rejected")
+            and not self._decided_here_for(record)
+        )
+
+    def _decided_here_for(
+        self,
+        record: ConfirmationRecord,
+        action_events: Sequence[ActionEvent] | None = None,
+    ) -> bool:
+        """Whether this process committed ``record``'s decision on these actions.
+
+        The digest is taken from ``action_events``, or from the action events
+        the record names, never from the record itself.
+        """
+        committed = self._decided_here.get(record.decision_id or "")
+        if committed is None:
+            return False
+        if action_events is None:
+            action_events = self._recorded_actions(record)
+            if action_events is None:
+                return False
+        return committed == confirmation_actions_digest(action_events)
+
+    def _reissue_confirmation(self, record: ConfirmationRecord) -> None:
+        """Replace ``record`` with a new request for the waiting calls."""
+        if record.pending:
+            self._supersede_confirmation(record)
+        self._mint_confirmation(
+            self._state.waiting_actions(), requires_confirmation=True
+        )
+
+    def _recorded_actions(self, record: ConfirmationRecord) -> list[ActionEvent] | None:
+        events = self._state.events
+        found: list[ActionEvent] = []
+        for action_id in record.action_ids:
+            try:
+                event = events[events.get_index(action_id)]
+            except KeyError:
+                return None
+            if not isinstance(event, ActionEvent):
+                return None
+            found.append(event)
+        return found
+
+    def _unanswered_actions(self, record: ConfirmationRecord) -> list[ActionEvent]:
+        waiting = {ae.id: ae for ae in self._state.waiting_actions()}
+        return [waiting[i] for i in record.action_ids if i in waiting]
+
+    def _emit_unknown_outcomes(self, record: ConfirmationRecord) -> None:
+        """Answer ``record``'s calls still waiting on the active branch.
+
+        Each error is appended at HEAD and paired by tool-call id; results
+        recorded on another branch are neither reused nor answered again.
+        """
+        for action_event in self._unanswered_actions(record):
+            logger.warning(
+                "Tool call %s was already dispatched; its outcome is unknown "
+                "and it is not run again",
+                action_event.id,
+            )
+            self._on_event(
+                AgentErrorEvent(
+                    error=(
+                        "Tool call outcome unknown: it was already dispatched "
+                        "once and is not run again."
+                    ),
+                    tool_name=action_event.tool_name,
+                    tool_call_id=action_event.tool_call_id,
+                    classification=AGENT_OUTCOME,
+                )
+            )
+
+    def _emit_rejection(self, action_event: ActionEvent, reason: str) -> None:
+        rejection_event = UserRejectObservation(
+            action_id=action_event.id,
+            tool_name=action_event.tool_name,
+            tool_call_id=action_event.tool_call_id,
+            rejection_reason=reason,
+        )
+        record_tool_result(
+            self,
+            name=extract_action_name(action_event),
+            tool_call_id=action_event.tool_call_id,
+            tool_input=action_event.action,
+            tool_output=rejection_event.to_llm_message(),
+        )
+        self._on_event(rejection_event)
 
     def _emit_orphaned_action_errors(self) -> None:
         """Emit ``AgentErrorEvent`` for actions that have no observation.
@@ -3677,8 +4361,22 @@ class LocalConversation(BaseConversation):
         logger.info(f"Added {len(secrets)} secrets to conversation")
 
     def set_security_analyzer(self, analyzer: SecurityAnalyzerBase | None) -> None:
-        """Set the security analyzer for the conversation."""
+        """Set the security analyzer for the conversation.
+
+        Raises:
+            ConfirmationConflict: The conversation uses ``ExplicitConfirm`` and
+                ``analyzer`` differs from the current one.
+        """
         with self._state:
+            if (
+                self._state.explicit_confirmation
+                and analyzer != self._state.security_analyzer
+            ):
+                raise ConfirmationConflict(
+                    "conflict",
+                    "The security analyzer cannot be changed in explicit "
+                    "confirmation mode",
+                )
             self._state.security_analyzer = analyzer
 
     def close(self) -> None:
@@ -3960,6 +4658,11 @@ class LocalConversation(BaseConversation):
             KeyError: If a tool from the original conversation is not available.
                 This is a configuration error (different from execution failure).
         """
+        if self._state.explicit_confirmation:
+            raise ConfirmationConflict(
+                "decision_required",
+                "rerun_actions() is unavailable in explicit confirmation mode",
+            )
         # Ensure agent is initialized (loads plugins and initializes tools)
         self._ensure_agent_ready()
 

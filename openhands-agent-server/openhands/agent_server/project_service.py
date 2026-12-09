@@ -781,6 +781,7 @@ class ProjectService:
             name: getattr(coordinator, name) for name in ConversationConfig.model_fields
         }
         config.update(
+            coordinator_service.current_confirmation_settings(),
             conversation_id=worker_id,
             parent_conversation_id=coordinator_id,
             worktree=request.isolation == "worktree",

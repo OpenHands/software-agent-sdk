@@ -57,6 +57,7 @@ from openhands.sdk.conversation.state import (
 )
 from openhands.sdk.credential import CredentialSyncError
 from openhands.sdk.critic.impl.api import APIBasedCritic
+from openhands.sdk.errors import Invalid
 from openhands.sdk.event import ActionEvent, AgentErrorEvent, ObservationEvent
 from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.event.llm_convertible import MessageEvent
@@ -67,7 +68,13 @@ from openhands.sdk.llm.call_context import LLMCallContext
 from openhands.sdk.llm.llm_profile_store import LLMProfileStore
 from openhands.sdk.mcp.config import dump_mcp_config
 from openhands.sdk.secret import SecretSource, StaticSecret
-from openhands.sdk.security.confirmation_policy import NeverConfirm
+from openhands.sdk.security.confirmation_policy import (
+    AlwaysConfirm,
+    ConfirmRisky,
+    ExplicitConfirm,
+    NeverConfirm,
+)
+from openhands.sdk.security.llm_analyzer import LLMSecurityAnalyzer
 from openhands.sdk.security.risk import SecurityRisk
 from openhands.sdk.settings import ACPAgentSettings
 from openhands.sdk.subagent.registry import (
@@ -79,6 +86,7 @@ from openhands.sdk.utils.cipher import Cipher
 from openhands.sdk.workspace import LocalWorkspace
 from openhands.tools.terminal.definition import TerminalAction, TerminalObservation
 from tests.agent_server.conftest import install_test_context
+from tests.sdk.conversation.explicit_confirmation_fixture import SubclassedAgent
 
 
 @pytest.mark.parametrize("missing_worktree", ["sibling", "owned"])
@@ -5371,9 +5379,9 @@ async def test_search_composes_conversation_info_off_event_loop(persisted_conver
     loop_ident = threading.get_ident()
     found = {}
 
-    def spy(stored, state, children):
+    def spy(stored, state, children=None, **kwargs):
         found["thread_ident"] = threading.get_ident()
-        return original_compose(stored, state, children)
+        return original_compose(stored, state, children, **kwargs)
 
     async with ConversationService(conversations_dir=conversations_dir) as restarted:
         assert restarted._event_services == {}
@@ -5714,3 +5722,208 @@ async def test_settings_launch_builds_the_agent_once(conversation_service, tmp_p
 
     create_agent.assert_called_once()
     assert "browser_tool_set" in [t.name for t in captured["agent"].tools]
+
+
+@pytest.mark.asyncio
+async def test_explicit_confirmation_starts_with_its_security_analyzer(tmp_path):
+    conversations_dir = tmp_path / "conversations"
+    workspace_dir = tmp_path / "workspace"
+    workspace_dir.mkdir()
+    request = StartConversationRequest(
+        agent=_sample_agent(),
+        workspace=LocalWorkspace(working_dir=str(workspace_dir)),
+        confirmation_policy=ExplicitConfirm(),
+        security_analyzer=LLMSecurityAnalyzer(),
+    )
+    async with ConversationService(conversations_dir=conversations_dir) as service:
+        info, _ = await service.start_conversation(request)
+
+    async with ConversationService(conversations_dir=conversations_dir) as service:
+        reloaded = await service.get_conversation(info.id)
+
+    for started in (info, reloaded):
+        assert started is not None
+        assert isinstance(started.confirmation_policy, ExplicitConfirm)
+        assert isinstance(started.security_analyzer, LLMSecurityAnalyzer)
+
+
+@pytest.mark.asyncio
+async def test_unsupported_explicit_confirmation_start_leaves_nothing(tmp_path):
+    conversations_dir = tmp_path / "conversations"
+    workspace_dir = tmp_path / "workspace"
+    workspace_dir.mkdir()
+    request = StartConversationRequest(
+        agent=SubclassedAgent(llm=LLM(model="gpt-4o", usage_id="test-llm"), tools=[]),
+        workspace=LocalWorkspace(working_dir=str(workspace_dir)),
+        confirmation_policy=ExplicitConfirm(),
+    )
+    async with ConversationService(conversations_dir=conversations_dir) as service:
+        with pytest.raises(Invalid):
+            await service.start_conversation(request)
+        page = await service.search_conversations()
+
+    assert page.items == []
+    assert [p for p in conversations_dir.glob("*") if p.is_dir()] == []
+
+
+class _OtherAlwaysConfirm(AlwaysConfirm):
+    """A synthetic wrapped policy that is not the built-in AlwaysConfirm."""
+
+
+def _managed_request(workspace_dir: Path, **config) -> StartConversationRequest:
+    workspace_dir.mkdir(exist_ok=True)
+    return StartConversationRequest(
+        agent=_sample_agent(),
+        workspace=LocalWorkspace(working_dir=str(workspace_dir)),
+        **config,
+    )
+
+
+_UNSUPPORTED_MANAGED_CONFIGS = {
+    "never_confirm": {"confirmation_policy": NeverConfirm()},
+    "wraps_confirm_risky": {
+        "confirmation_policy": ExplicitConfirm(policy=ConfirmRisky())
+    },
+    "wraps_never_confirm": {
+        "confirmation_policy": ExplicitConfirm(policy=NeverConfirm())
+    },
+    "wraps_other_policy": {
+        "confirmation_policy": ExplicitConfirm(policy=_OtherAlwaysConfirm())
+    },
+    "with_analyzer": {
+        "confirmation_policy": ExplicitConfirm(),
+        "security_analyzer": LLMSecurityAnalyzer(),
+    },
+}
+
+
+@pytest.mark.parametrize("config", _UNSUPPORTED_MANAGED_CONFIGS)
+@pytest.mark.asyncio
+async def test_managed_server_refuses_a_relaxed_start(tmp_path, config):
+    conversations_dir = tmp_path / "conversations"
+    request = _managed_request(
+        tmp_path / "workspace", **_UNSUPPORTED_MANAGED_CONFIGS[config]
+    )
+    async with ConversationService(
+        conversations_dir=conversations_dir, managed_confirmation=True
+    ) as service:
+        with pytest.raises(Invalid):
+            await service.start_conversation(request)
+
+    assert [p for p in conversations_dir.glob("*") if p.is_dir()] == []
+
+
+@pytest.mark.asyncio
+async def test_managed_server_starts_the_app_default(tmp_path):
+    request = _managed_request(
+        tmp_path / "workspace", confirmation_policy=ExplicitConfirm()
+    )
+    async with ConversationService(
+        conversations_dir=tmp_path / "conversations", managed_confirmation=True
+    ) as service:
+        info, _ = await service.start_conversation(request)
+
+    assert type(info.confirmation_policy) is ExplicitConfirm
+    assert type(info.confirmation_policy.policy) is AlwaysConfirm
+    assert info.security_analyzer is None
+    assert info.managed_confirmation
+
+
+def _tamper_on_disk(conversation_dir: Path, files: tuple[str, ...], **fields) -> None:
+    for name in files:
+        path = conversation_dir / name
+        data = json.loads(path.read_text())
+        for key, value in fields.items():
+            data[key] = value.model_dump(mode="json")
+        path.write_text(json.dumps(data))
+
+
+@pytest.mark.parametrize(
+    ("files", "fields", "loads"),
+    [
+        (("base_state.json",), {"confirmation_policy": NeverConfirm()}, True),
+        (
+            ("base_state.json", "meta.json"),
+            {"confirmation_policy": NeverConfirm()},
+            False,
+        ),
+        (
+            ("base_state.json",),
+            {"confirmation_policy": ExplicitConfirm(policy=NeverConfirm())},
+            False,
+        ),
+        (("base_state.json",), {"security_analyzer": LLMSecurityAnalyzer()}, False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_managed_server_does_not_load_a_relaxed_policy(
+    tmp_path, files, fields, loads
+):
+    conversations_dir = tmp_path / "conversations"
+    request = _managed_request(
+        tmp_path / "workspace", confirmation_policy=ExplicitConfirm()
+    )
+    async with ConversationService(
+        conversations_dir=conversations_dir, managed_confirmation=True
+    ) as service:
+        info, _ = await service.start_conversation(request)
+    _tamper_on_disk(conversations_dir / info.id.hex, files, **fields)
+
+    async with ConversationService(
+        conversations_dir=conversations_dir, managed_confirmation=True
+    ) as service:
+        if loads:
+            event_service = await service.get_event_service(info.id)
+            assert event_service is not None
+            state = event_service.get_conversation().state
+            assert type(state.confirmation_policy) is ExplicitConfirm
+            assert type(state.confirmation_policy.policy) is AlwaysConfirm
+        else:
+            with pytest.raises(Invalid):
+                await service.get_event_service(info.id)
+
+
+@pytest.mark.asyncio
+async def test_managed_server_setters_cannot_relax_gating(tmp_path):
+    request = _managed_request(
+        tmp_path / "workspace", confirmation_policy=ExplicitConfirm()
+    )
+    async with ConversationService(
+        conversations_dir=tmp_path / "conversations", managed_confirmation=True
+    ) as service:
+        info, _ = await service.start_conversation(request)
+        event_service = await service.get_event_service(info.id)
+        assert event_service is not None
+
+        with pytest.raises(Invalid):
+            await event_service.set_security_analyzer(LLMSecurityAnalyzer())
+        with pytest.raises(Invalid):
+            await event_service.set_confirmation_policy(
+                ExplicitConfirm(policy=NeverConfirm())
+            )
+        await event_service.set_confirmation_policy(ExplicitConfirm())
+
+        state = event_service.get_conversation().state
+        assert state.confirmation_policy == ExplicitConfirm()
+        assert state.security_analyzer is None
+
+
+@pytest.mark.asyncio
+async def test_unmanaged_server_keeps_loading_non_explicit_conversations(tmp_path):
+    conversations_dir = tmp_path / "conversations"
+    workspace_dir = tmp_path / "workspace"
+    workspace_dir.mkdir()
+    request = StartConversationRequest(
+        agent=_sample_agent(),
+        workspace=LocalWorkspace(working_dir=str(workspace_dir)),
+    )
+    async with ConversationService(conversations_dir=conversations_dir) as service:
+        info, _ = await service.start_conversation(request)
+
+    async with ConversationService(conversations_dir=conversations_dir) as service:
+        assert await service.get_event_service(info.id) is not None
+    async with ConversationService(
+        conversations_dir=conversations_dir, managed_confirmation=True
+    ) as service:
+        with pytest.raises(Invalid):
+            await service.get_event_service(info.id)

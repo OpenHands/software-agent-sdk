@@ -51,6 +51,8 @@ from openhands.sdk.errors import Conflict
 from openhands.sdk.event import MessageEvent
 from openhands.sdk.git.exceptions import GitCommandError
 from openhands.sdk.git.utils import run_git_command
+from openhands.sdk.security.confirmation_policy import ExplicitConfirm
+from openhands.sdk.security.llm_analyzer import LLMSecurityAnalyzer
 from openhands.sdk.tool.spec import Tool
 from openhands.sdk.workspace import LocalWorkspace
 
@@ -341,6 +343,7 @@ async def _launch_child(
     parent_tags: dict[str, str] | None = None,
     project: ProjectItem | None = None,
     grandchild: bool = False,
+    confirmation_settings: dict[str, Any] | None = None,
 ) -> _ChildLaunch:
     """Start a parent in *workspace_dir*, then launch a child from it.
 
@@ -384,6 +387,10 @@ async def _launch_child(
             parent_service.stored = parent_service.stored.model_copy(
                 update={"title": "Coordinator"}
             )
+            if confirmation_settings is not None:
+                parent_service.current_confirmation_settings.return_value = (
+                    confirmation_settings
+                )
             result = await service.start_child_conversation(parent_info.id, request)
             if grandchild and result is not None:
                 result = await service.start_child_conversation(
@@ -682,6 +689,7 @@ async def _launch_worker(
     *,
     project: ProjectItem | None = None,
     grandchild: bool = False,
+    confirmation_settings: dict[str, Any] | None = None,
 ):
     from openhands.agent_server import conversation_service as module
     from openhands.sdk.tool import Tool
@@ -714,6 +722,7 @@ async def _launch_worker(
         },
         project=project,
         grandchild=grandchild,
+        confirmation_settings=confirmation_settings,
     )
     return launch, sources
 
@@ -1246,3 +1255,56 @@ def test_router_maps_an_unknown_sender_to_422(tmp_path):
 
     assert response.status_code == 422
     assert response.json()["detail"] == "Sender conversation not found"
+
+
+@pytest.mark.asyncio
+async def test_child_inherits_the_parents_updated_confirmation_after_reload(
+    tmp_path, workspace_dir
+):
+    """The policy and analyzer set after the start live in base_state.json,
+    not meta.json; a reloaded parent still hands its current ones down."""
+    conversations_dir = tmp_path / "conversations"
+    async with ConversationService(conversations_dir=conversations_dir) as service:
+        parent_info, _ = await service.start_conversation(_start_request(workspace_dir))
+        parent_service = await service.get_event_service(parent_info.id)
+        assert parent_service is not None
+        await parent_service.set_security_analyzer(LLMSecurityAnalyzer())
+        await parent_service.set_confirmation_policy(ExplicitConfirm())
+
+    services: dict[UUID, Any] = {}
+    async with ConversationService(conversations_dir=conversations_dir) as service:
+        # Load the real parent first; only the child's service is stood in.
+        assert await service.get_event_service(parent_info.id) is not None
+        with patch(
+            "openhands.agent_server.conversation_service.EventService",
+            side_effect=_event_service_factory(services),
+        ):
+            result = await service.start_child_conversation(
+                parent_info.id, StartChildConversationRequest(task="Write the docs")
+            )
+
+    assert result is not None
+    child_stored = services[result.conversation_id].stored
+    assert isinstance(child_stored.confirmation_policy, ExplicitConfirm)
+    assert isinstance(child_stored.security_analyzer, LLMSecurityAnalyzer)
+
+
+@pytest.mark.asyncio
+async def test_a_project_worker_inherits_the_coordinators_current_confirmation(
+    tmp_path, workspace_dir, monkeypatch
+):
+    launch, _ = await _launch_worker(
+        tmp_path,
+        workspace_dir,
+        monkeypatch,
+        uuid4(),
+        confirmation_settings={
+            "confirmation_policy": ExplicitConfirm(),
+            "security_analyzer": LLMSecurityAnalyzer(),
+        },
+    )
+
+    assert launch.result is not None
+    worker_stored = launch.services[launch.result.conversation_id].stored
+    assert isinstance(worker_stored.confirmation_policy, ExplicitConfirm)
+    assert isinstance(worker_stored.security_analyzer, LLMSecurityAnalyzer)
