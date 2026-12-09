@@ -227,6 +227,7 @@ class TaskManager:
                     persistence_dir=self._persistence_dir,
                     conversation_id=conversation_id,
                     hook_config=factory.definition.hooks,
+                    _enable_turn_pickup=False,
                     _parent_llm_call_context=(
                         self.parent_conversation.get_llm_call_context()
                     ),
@@ -336,6 +337,7 @@ class TaskManager:
                 max_iteration_per_run=max_iteration_per_run,
                 max_budget_per_run=max_budget_per_run,
                 hook_config=hook_config,
+                _enable_turn_pickup=False,
                 _parent_llm_call_context=parent.get_llm_call_context(),
                 mcp_tool_provider=parent._mcp_tool_provider,
                 _mcp_config_from_parent=True,
