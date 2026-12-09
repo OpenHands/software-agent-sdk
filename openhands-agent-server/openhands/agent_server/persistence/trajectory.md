@@ -143,6 +143,12 @@ retried later (after 1 h if SQLite reports it corrupt); only the writer sets
 corrupt journals aside. Shutdown makes one bounded attempt (≤ 3 s in total),
 deleting journals whose `capture_end` it gets acknowledged.
 
+Known gap: Cloud revokes the session key before it pauses or deletes a
+sandbox, so that attempt gets `401`. After a pause, the resumed sandbox sends
+the rest. After a delete, or a pause never resumed, the rows since the last
+upload and `capture_end` are lost, and the export tags the capture as open
+(#7437).
+
 ## Storage (Cloud)
 
 In the event-store bucket, never touching event objects:
