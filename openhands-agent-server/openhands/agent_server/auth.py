@@ -26,6 +26,8 @@ class Principal:
 
     kind: CredentialKind
     subject: str | None = None
+    expires_at: float | None = None
+    """Epoch seconds at which the credential stops being valid (JWTs only)."""
 
 
 ANONYMOUS = Principal(CredentialKind.ANONYMOUS)
@@ -69,7 +71,11 @@ def authenticate(
             leeway_seconds=config.auth_token_leeway_seconds,
         )
         if verified is not None and scope in verified.scopes:
-            return Principal(CredentialKind.JWT, subject=verified.subject)
+            return Principal(
+                CredentialKind.JWT,
+                subject=verified.subject,
+                expires_at=verified.expires_at,
+            )
     for candidate in presented:
         if candidate and candidate in config.session_api_keys:
             return Principal(CredentialKind.SESSION_API_KEY)

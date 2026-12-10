@@ -3144,9 +3144,27 @@ class LocalConversation(BaseConversation):
                     ):
                         if find_pending_ask_back(self._state.walk_back()) is not None:
                             break
-                        if self._hook_processor is not None:
-                            should_stop, feedback = self._hook_processor.run_stop(
-                                reason="agent_finished"
+                        hook_processor = self._hook_processor
+                        if hook_processor is not None and (
+                            hook_processor.has_stop_hooks()
+                        ):
+                            async with self._released_state_lock_during_io():
+                                (
+                                    stop_ok,
+                                    stop_results,
+                                ) = await hook_processor.arun_stop_hooks(
+                                    reason="agent_finished"
+                                )
+                            # A pause or new message may have landed while the
+                            # lock was released; re-evaluate instead of acting
+                            # on a stale FINISHED.
+                            if (
+                                self._state.execution_status
+                                != ConversationExecutionStatus.FINISHED
+                            ):
+                                continue
+                            should_stop, feedback = hook_processor.handle_stop_results(
+                                stop_ok, stop_results, reason="agent_finished"
                             )
                             if not should_stop:
                                 logger.info("Stop hook denied agent stopping")

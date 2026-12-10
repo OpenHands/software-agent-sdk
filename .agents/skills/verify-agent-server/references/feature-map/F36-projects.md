@@ -32,7 +32,7 @@ on keep their `project` tag and tools; each project tool answers that Projects
 is turned off, and outside a project that the conversation is not part of
 one.
 
-Source: `openhands-agent-server/openhands/agent_server/projects_router.py`, `openhands-agent-server/openhands/agent_server/project_board.py`, `openhands-agent-server/openhands/agent_server/project_artifacts.py`, `openhands-agent-server/openhands/agent_server/project_profiles.py`, `openhands-agent-server/openhands/agent_server/persistence/models.py`, `openhands-agent-server/openhands/agent_server/persistence/store.py`, `openhands-tools/openhands/tools/project/`
+Source: `openhands-agent-server/openhands/agent_server/projects_router.py`, `openhands-agent-server/openhands/agent_server/project_board.py`, `openhands-agent-server/openhands/agent_server/project_artifacts.py`, `openhands-agent-server/openhands/agent_server/project_profiles.py`, `openhands-agent-server/openhands/agent_server/persistence/models.py`, `openhands-agent-server/openhands/agent_server/persistence/store.py`, `openhands-tools/openhands/tools/project/`, `openhands-agent-server/openhands/agent_server/project_prompts.py`, `openhands-agent-server/openhands/agent_server/project_service.py`, `openhands-agent-server/openhands/agent_server/project_turns.py`, `openhands-agent-server/openhands/agent_server/project_wake.py`
 
 Needs: `llm`
 
@@ -45,7 +45,7 @@ Routes: `GET /api/projects/{project_id}/artifacts`,
 `GET /api/projects/{project_id}/memory/{name}`,
 `PUT /api/projects/{project_id}/memory/{name}`,
 `DELETE /api/projects/{project_id}/memory/{name}`,
-`GET /api/projects`, `POST /api/projects`,
+`GET /api/projects`, `POST /api/projects`, `GET /api/projects/summaries`,
 `GET /api/projects/{project_id}`, `PATCH /api/projects/{project_id}`,
 `DELETE /api/projects/{project_id}`, `GET /api/projects/{project_id}/conversations`,
 `DELETE /api/projects/{project_id}/conversations/{conversation_id}`,
@@ -73,6 +73,7 @@ workers on `POST .../children` (F04), and the server-owned tags on a start
 - `F36.start-member`: only the coordinator starts conversations in its project: its `POST .../children` starts a member tagged `project=<id>`, and a member's own `POST .../children` is 409.
 - `F36.client-tags`: a client cannot start or fork a conversation whose `project` tag names an existing project: 422, and nothing is created. The other project keys (`turn`, `ask`, `resolved`, `resolvenote`, `prs`), or a `project` tag naming no project, are ordinary client tags.
 - `F36.attention`: conversations are grouped `needs_you` (waiting for confirmation), then `working`, `idle` (finished or never run), newest-updated first within a group; non-members are left out.
+- `F36.summaries`: `GET /api/projects/summaries` returns one `{project_id, needs_you, working, last_active_at}` per project, oldest first, in one request: `needs_you` counts the members (coordinator included) whose attention is `needs_you` or `asking`, `working` those whose attention is `working`.
 - `F36.remove-conversation`: `DELETE .../conversations/{conversation_id}` clears the `project` tag and the board tags (`resolved`, `resolvenote`, `turn`, `ask`, and `prs` per `F36.pull-requests`), and no other tag; a second delete, or a delete through another project, is 404.
 - `F36.remove-coordinator`: removing the coordinator from the project is 409.
 - `F36.message-rest`: `POST /api/conversations/{id}/events` saves the message and starts a run. Without `sender_conversation_id` the message has no `sender`; a member sending to a conversation outside its project is 422.
@@ -378,6 +379,18 @@ Preconditions:
   finished one follows (`resolved` when the judge resolved it); the untagged
   conversation is not listed. A member copies its coordinator's confirmation
   policy when it starts, so this one asks for approval only after it is set.
+- **Counts for every project (`F36.summaries`).**
+  Requires: `F36.create`, `F36.attention`
+  ```sh
+  control-agent-server api GET /api/projects/summaries --expect 200 --check summaries len-eq 2 \
+    --check summaries.0.project_id eq "$P1" --check summaries.0.needs_you eq 0 --check summaries.0.working eq 0 \
+    --check summaries.1.project_id eq "$P2" --check summaries.1.needs_you ge 1 --check summaries.1.working eq 0 \
+    --check summaries.1.last_active_at exists --save F36.summaries/list
+  control-agent-server api GET /api/projects/summaries --auth none --expect 401
+  ```
+  One entry per project, in the project list's order. The second project
+  counts the member waiting for approval under `needs_you` and nothing
+  under `working`; the first has no members, so both counts are 0.
 - **Remove a conversation (`F36.remove-conversation`).**
   Requires: `F36.start-member`, `F36.create`
   ```sh
@@ -741,6 +754,7 @@ Preconditions:
   control-agent-server api GET "/api/projects/$P2/conversations" --expect 404 --check detail eq 'Projects are turned off'
   control-agent-server api GET "/api/projects/$P2/memory/MEMORY.md" --expect 404 --check detail eq 'Projects are turned off'
   control-agent-server api GET "/api/projects/$P2/artifacts" --expect 404 --check detail eq 'Projects are turned off'
+  control-agent-server api GET /api/projects/summaries --expect 404 --check detail eq 'Projects are turned off'
   control-agent-server api POST /api/projects --json '{"name": "qa-f36-while-off"}' --expect 404 --save F36.flag-off/create
   control-agent-server state cat "$PJ" --check projects len-eq 2 --not-contains qa-f36-while-off
   control-agent-server api GET "/api/conversations/$CAT" --check tags.project eq "$P2"
@@ -979,6 +993,10 @@ Preconditions:
 
 ## Gotchas
 
+- Agent Canvas's Projects sidebar does not call `GET /api/projects/summaries`
+  yet: it sends one `GET /api/projects/{id}/conversations` per project on
+  each refresh. Follow-up:
+  [OpenHands/OpenHands#20504](https://github.com/OpenHands/OpenHands/issues/20504).
 - Membership is the `project` tag, but a client's `PATCH /api/conversations/{id}`
   cannot change it (nor `turn`, `ask`, `resolved`, `resolvenote`): a `tags` body that
   omits `project` keeps the conversation in its project. Use the project

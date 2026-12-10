@@ -122,6 +122,7 @@ class VerifiedToken:
     issuer: str
     subject: str | None
     scopes: frozenset[str]
+    expires_at: float
 
 
 def verify_token(
@@ -178,4 +179,5 @@ def verify_token(
         issuer=configured.issuer,
         subject=subject if isinstance(subject, str) else None,
         scopes=scopes,
+        expires_at=float(claims["exp"]),
     )
