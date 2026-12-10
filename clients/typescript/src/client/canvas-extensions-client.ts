@@ -1,4 +1,5 @@
 import { HttpClient } from './http-client';
+import type { ApiKeyProvider, AuthScheme } from './credentials';
 import type {
   AgentServerAppBackendSessionResponse,
   AgentServerCanvasBackendDataDeleteResponse,
@@ -12,6 +13,8 @@ import type {
 export interface CanvasExtensionsClientOptions {
   host: string;
   apiKey?: string;
+  apiKeyProvider?: ApiKeyProvider;
+  authScheme?: AuthScheme;
   timeout?: number;
   appBackendIngressUrl?: string;
 }
@@ -31,12 +34,16 @@ export class CanvasExtensionsClient {
     this.client = new HttpClient({
       baseUrl: this.host,
       apiKey: this.apiKey,
+      apiKeyProvider: options.apiKeyProvider,
+      authScheme: options.authScheme,
       timeout,
     });
     if (this.appBackendIngressUrl) {
       this.appBackendClient = new HttpClient({
         baseUrl: this.appBackendIngressUrl,
         apiKey: this.apiKey,
+        apiKeyProvider: options.apiKeyProvider,
+        authScheme: options.authScheme,
         timeout,
       });
     }

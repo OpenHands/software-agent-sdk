@@ -304,6 +304,74 @@ def test_websocket_client_retries_after_retryable_connection_closed():
     assert retry_delays == [1.0, 1.0]
 
 
+def _run_provider_client(provider, auth_scheme, *, connections: int):
+    sent_per_connection: list[list[str]] = []
+
+    def callback(event):
+        if len(sent_per_connection) == connections and event.id.startswith("state-"):
+            client._stop.set()
+
+    class _MockConnect:
+        def __call__(self, url, *args, **kwargs):
+            sent_messages: list[str] = []
+            sent_per_connection.append(sent_messages)
+            return _MockWebSocketContext(
+                _MockWebSocket(
+                    [_state_update_payload(f"state-{len(sent_per_connection)}")],
+                    close_code=1000,
+                    sent_messages=sent_messages,
+                )
+            )
+
+    client = WebSocketCallbackClient(
+        host="http://localhost:8000",
+        conversation_id="test-conv-id",
+        callback=callback,
+        api_key="stale-static-key",
+        api_key_provider=provider,
+        auth_scheme=auth_scheme,
+    )
+
+    async def no_sleep(delay):
+        return None
+
+    client._sleep_before_retry = no_sleep
+    with patch(
+        "openhands.sdk.conversation.impl.remote_conversation.websockets.connect",
+        _MockConnect(),
+    ):
+        asyncio.run(client._client_loop())
+    return sent_per_connection
+
+
+def test_websocket_client_presents_a_fresh_provider_token_on_each_reconnect():
+    tokens = iter(["jwt-1", "jwt-2"])
+
+    sent = _run_provider_client(lambda: next(tokens), "bearer", connections=2)
+
+    assert sent == [
+        [json.dumps({"type": "auth", "token": "jwt-1"})],
+        [json.dumps({"type": "auth", "token": "jwt-2"})],
+    ]
+
+
+def test_websocket_client_retries_when_the_credential_provider_fails():
+    calls = iter([RuntimeError("issuer down"), "jwt-2"])
+
+    def provider():
+        value = next(calls)
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    sent = _run_provider_client(provider, "session_api_key", connections=2)
+
+    assert sent == [
+        [],
+        [json.dumps({"type": "auth", "session_api_key": "jwt-2"})],
+    ]
+
+
 @pytest.mark.parametrize("close_code", [4001, 4004])
 def test_websocket_client_stops_after_fatal_connection_closed(close_code):
     """Test that fatal WebSocket close codes are not retried."""

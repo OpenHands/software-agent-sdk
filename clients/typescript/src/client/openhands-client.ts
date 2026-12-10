@@ -1,6 +1,7 @@
 import { AgentProfilesClient } from './agent-profiles-client';
 import { BashClient } from './bash-client';
 import { CanvasExtensionsClient } from './canvas-extensions-client';
+import type { ApiKeyProvider, AuthScheme, CredentialOptions } from './credentials';
 import { ConversationClient } from './conversation-client';
 import { FileClient } from './file-client';
 import { GitClient } from './git-client';
@@ -32,6 +33,14 @@ export interface OpenHandsClientOptions {
   host: string;
   apiKey?: string;
   timeout?: number;
+}
+
+/** Agent-server clients can present a refreshable credential instead of a static key. */
+export interface AgentServerClientOptions extends OpenHandsClientOptions {
+  /** Called for every request, so short-lived tokens stay fresh. Overrides `apiKey`. */
+  apiKeyProvider?: ApiKeyProvider;
+  /** How the credential is sent. Defaults to `session-api-key`. */
+  authScheme?: AuthScheme;
 }
 
 export interface OpenHandsRequestOptions {
@@ -149,17 +158,24 @@ export class AgentServerClient extends OpenHandsClient {
 
   private readonly client: HttpClient;
 
-  constructor(options: OpenHandsClientOptions) {
+  private readonly credentials: CredentialOptions;
+
+  constructor(options: AgentServerClientOptions) {
     super(options);
+    this.credentials = {
+      apiKey: this.apiKey,
+      apiKeyProvider: options.apiKeyProvider,
+      authScheme: options.authScheme,
+    };
     const clientOptions = {
       host: this.host,
-      apiKey: this.apiKey,
+      ...this.credentials,
       timeout: this.timeout,
     };
 
     this.client = new HttpClient({
       baseUrl: this.host,
-      apiKey: this.apiKey,
+      ...this.credentials,
       timeout: this.timeout,
     });
     this.server = new ServerClient(clientOptions);
@@ -188,18 +204,18 @@ export class AgentServerClient extends OpenHandsClient {
 
   async request<TResponse = unknown>(options: OpenHandsRequestOptions): Promise<TResponse> {
     const host = options.hostOverride?.replace(/\/+$/, '') ?? this.host;
-    const apiKey =
-      options.authMode === 'none'
-        ? undefined
-        : options.authMode === 'session-api-key'
-          ? (options.sessionApiKey ?? undefined)
-          : this.apiKey;
+    const usesClientCredentials =
+      options.authMode !== 'none' && options.authMode !== 'session-api-key';
     const client =
-      host === this.host && apiKey === this.apiKey
+      host === this.host && usesClientCredentials
         ? this.client
         : new HttpClient({
             baseUrl: host,
-            apiKey,
+            ...(usesClientCredentials
+              ? this.credentials
+              : options.authMode === 'session-api-key'
+                ? { apiKey: options.sessionApiKey ?? undefined }
+                : {}),
             timeout: this.timeout,
           });
 
