@@ -379,6 +379,10 @@ class TestDetectACPProviderByCommand:
             ["/usr/local/bin/antigravity", "acp"],
             ["bash", "/opt/antigravity/bin/antigravity", "acp"],
             ["C:\\Tools\\Antigravity\\antigravity.exe", "acp"],
+            # A basename that merely *starts with* the pattern must also match,
+            # not only the exact ``antigravity`` basename.
+            ["antigravity-launcher", "acp"],
+            ["/opt/bin/antigravity-custom", "acp"],
         ):
             info = detect_acp_provider_by_command(command)
             assert info is ACP_PROVIDERS["antigravity"], command
