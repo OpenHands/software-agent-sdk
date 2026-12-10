@@ -17,7 +17,6 @@ from pydantic import (
     Field,
     PrivateAttr,
     SecretStr,
-    TypeAdapter,
     model_validator,
 )
 
@@ -41,7 +40,6 @@ from openhands.sdk.trajectory.capture import (
     capturing_attempt,
     record_usage,
 )
-from openhands.sdk.utils.deprecation import warn_deprecated
 from openhands.sdk.utils.redact import is_secret_key, redact_text_secrets, sanitize_dict
 
 
@@ -230,12 +228,6 @@ class Telemetry(BaseModel):
         "and can export LLM message content while completion logging is "
         "disabled.",
     )
-    log_enabled: bool = Field(
-        default=False,
-        description="Deprecated alias for completion_logging_enabled. "
-        "Deprecated since v1.63.0 and scheduled for removal in v1.68.0.",
-        deprecated=True,
-    )
     log_dir: str | None = Field(
         default=None, description="Directory to write logs if enabled"
     )
@@ -263,55 +255,16 @@ class Telemetry(BaseModel):
         extra="forbid", arbitrary_types_allowed=True
     )
 
-    @staticmethod
-    def _normalize_log_enabled_alias(data: Any) -> Any:
-        if not isinstance(data, dict):
-            return data
-        normalized = dict(data)
-        if "log_enabled" in normalized:
-            old_value = TypeAdapter(bool).validate_python(normalized["log_enabled"])
-            if "completion_logging_enabled" in normalized:
-                new_value = TypeAdapter(bool).validate_python(
-                    normalized["completion_logging_enabled"]
-                )
-                if old_value != new_value:
-                    raise ValueError(
-                        "Conflicting values for log_enabled (deprecated) and "
-                        "completion_logging_enabled: pass only "
-                        "completion_logging_enabled."
-                    )
-            else:
-                normalized["completion_logging_enabled"] = old_value
-                warn_deprecated(
-                    "Telemetry(log_enabled=...)",
-                    deprecated_in="1.63.0",
-                    removed_in="1.68.0",
-                    details="Use completion_logging_enabled instead.",
-                    stacklevel=4,
-                )
-        if "completion_logging_enabled" in normalized:
-            normalized["log_enabled"] = normalized["completion_logging_enabled"]
-        return normalized
-
     @model_validator(mode="before")
     @classmethod
-    def _migrate_log_enabled_alias(cls, data: Any) -> Any:
-        return cls._normalize_log_enabled_alias(data)
-
-    def __setattr__(self, name: str, value: Any) -> None:
-        if name in ("log_enabled", "completion_logging_enabled"):
-            if name == "log_enabled":
-                warn_deprecated(
-                    "Telemetry.log_enabled assignment",
-                    deprecated_in="1.63.0",
-                    removed_in="1.68.0",
-                    details="Use completion_logging_enabled instead.",
-                    stacklevel=3,
-                )
-            super().__setattr__("completion_logging_enabled", value)
-            super().__setattr__("log_enabled", value)
-            return
-        super().__setattr__(name, value)
+    def _migrate_log_enabled(cls, data: Any) -> Any:
+        if not isinstance(data, dict) or "log_enabled" not in data:
+            return data
+        # Payloads from before v1.63 carry only the old key.
+        migrated = dict(data)
+        legacy = migrated.pop("log_enabled")
+        migrated.setdefault("completion_logging_enabled", legacy)
+        return migrated
 
     def model_copy(
         self,
@@ -319,12 +272,7 @@ class Telemetry(BaseModel):
         update: Mapping[str, Any] | None = None,
         deep: bool = False,
     ) -> Self:
-        normalized = (
-            self._normalize_log_enabled_alias(dict(update))
-            if update is not None
-            else None
-        )
-        copied = super().model_copy(update=normalized, deep=deep)
+        copied = super().model_copy(update=update, deep=deep)
         # Each copy owns its request span, even while the original is active.
         copied._span = None
         copied._span_cm = None

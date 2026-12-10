@@ -37,7 +37,7 @@ Examples: `examples/01_standalone_sdk/13_get_llm_metrics.py`, `examples/01_stand
 - `S02.image-inline`: with `inline_image_urls` (auto for providers that reject URLs, such as Moonshot Kimi) http image URLs are fetched and sent as base64 `data:` URLs, bounded by `OH_INLINE_IMAGE_MAX_MB`, `OH_INLINE_IMAGE_FETCH_TIMEOUT_S`, `OH_INLINE_IMAGE_CACHE_BYTES`. Unit: `tests/sdk/llm/test_image_inline.py`. Example: none. Real-LLM: none.
 - `S02.image-request-guard`: `completion`, `acompletion`, `responses` and `aresponses` raise `LLMBadRequestError` before any HTTP request when the latest user message carries an image and `vision_is_active()` is false (a model without vision, or `disable_vision=True`); `get_token_count` and `format_messages_for_llm` still work on those messages; an image only in an older message does not block the call and is left out of the request; `capability_overrides={"supports_vision": True}` sends the image. Unit: `tests/sdk/llm/test_capability_wire.py::test_disabled_vision_rejects_request_but_not_token_count`, `::test_image_reaches_http_boundary`, `tests/sdk/agent/test_non_multimodal_image_input.py::test_llm_image_guard_scoped_to_latest_user_message`. Example: none. Real-LLM: none.
 - `S02.image-adapter-loss`: on the native `deepseek/` route, when LiteLLM's adapter drops an image from the request body the call is refused as `LLMBadRequestError` before anything is sent and is not retried; an adapter that delivers every image sends the request as usual. Unit: `tests/sdk/llm/test_capability_wire.py::test_native_deepseek_adapter_must_deliver_or_reject_images`, `tests/sdk/llm/test_image_delivery.py::test_image_loss_surfaces_as_bad_request_through_litellm_wrapping`, `tests/sdk/llm/test_image_delivery.py::test_provider_failure_with_images_delivered_is_left_alone`. Example: none. Real-LLM: none.
-- `S02.log-completions`: `log_completions_to_file=True` writes each request and response as JSON under `log_completions_folder`. `log_completions` is a deprecated alias for the same flag (deprecated in v1.63.0, removal scheduled for v1.68.0): either name sets both, passing the two with different values raises `ValueError`, and a dump carries both keys. Unit: `tests/sdk/llm/test_llm_log_completions_integration.py`, `tests/sdk/llm/test_completion_logging_aliases.py`. Example: none. Real-LLM: none.
+- `S02.log-completions`: `log_completions_to_file=True` writes each request and response as JSON under `log_completions_folder`. The old `log_completions` key (removed in v1.68.0) is still accepted when loading a payload and maps onto that flag; a dump carries only `log_completions_to_file`. Unit: `tests/sdk/llm/test_llm_log_completions_integration.py`, `tests/sdk/llm/test_completion_logging_aliases.py`. Example: none. Real-LLM: none.
 - `S02.serialization`: an `LLM` dumps with `api_key` and other secrets masked, round-trips through JSON, `model_copy` keeps configuration while refreshing provider info, and `LLM.load_from_env(prefix="LLM_")` builds an `LLM` from `LLM_*` variables, casting types. Unit: `tests/sdk/llm/test_llm_serialization.py`, `tests/sdk/llm/test_llm.py::test_llm_model_copy_preserves_configuration`, `tests/sdk/test_settings.py::test_llm_load_from_env_rehydrates_subscription_runtime` (the only `load_from_env` test; subscription case). Example: none. Real-LLM: none.
 
 ## How to get to it (agent POV)
@@ -309,17 +309,16 @@ The scripted bullets point a real `LLM` (`openai/...`, `anthropic/...`) at `prog
     --check tool_image.error eq LLMBadRequestError --check tool_image.retries eq 0 --check tool_image.requests eq 0
   ```
   Expected: with the installed LiteLLM (1.108.3) the adapter drops both images, so each call is refused once as `LLMBadRequestError` and the endpoint receives nothing; the refusal is not retried, also when LiteLLM wraps it as a provider error, while a provider failure on a request whose images were all delivered keeps its usual mapping and retries.
-- **The completion-log flag and its alias (`S02.log-completions`).**
+- **The completion-log flag and the removed `log_completions` key (`S02.log-completions`).**
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)
   control-sdk program S02/llm_calls --arg log-alias \
-    --check default.to_file eq false --check default.dump_alias eq false \
-    --check new_name.to_file eq true --check new_name.dump_alias eq true --check new_name.warnings len-eq 0 \
-    --check alias.error missing --check alias.to_file eq true --check alias.dump_to_file eq true --check alias.dump_alias eq true \
-    --check both_equal.to_file eq true \
-    --check conflict.is_value_error eq true --check conflict.message contains "Conflicting values for log_completions"
+    --check default.to_file eq false --check default.dump_legacy eq false \
+    --check new_name.to_file eq true --check new_name.dump_legacy eq false \
+    --check legacy.error missing --check legacy.to_file eq true --check legacy.dump_legacy eq false \
+    --check both_new_wins.to_file eq false
   ```
-  `LLM(log_completions=True)` turns on `log_completions_to_file`; a dump has both keys with the same value; `log_completions=True` with `log_completions_to_file=False` is refused.
+  `LLM(log_completions=True)` from an old payload turns on `log_completions_to_file`; a dump carries only the new key; when both are given the new key wins.
 - **Serialization and env loading (`S02.serialization`).**
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)
@@ -401,7 +400,6 @@ The scripted bullets point a real `LLM` (`openai/...`, `anthropic/...`) at `prog
 - `num_retries` is the total number of attempts, not extra retries; the temperature bump on an empty response applies only when the temperature is exactly 0.
 - LiteLLM picks the exception class from the error body's `type`, not only the HTTP status: a 503 or 401 whose body says `invalid_request_error` surfaces as a bad-request error. Fake servers must set a type that matches the status.
 - `TestLLM` skips the response validation that decides a choice is content-free; a scripted empty reply is returned to the agent as it is. Prove `S02.no-response-retry` with a real `LLM` against the local endpoint.
-- The `log_completions` alias warns (`DeprecatedWarning`) only once the installed SDK version reaches 1.63.0, the release its deprecation names; an older build accepts it silently. The conflict error is a pydantic `ValidationError`, which is a `ValueError`.
 - The image guard looks only at the latest user message. Images in older turns or in tool results never raise; for a model without vision they are dropped from the request.
 - The output budget default (at most 16384) applies to every model, so a model that advertises 64000 output tokens still gets 16384 per request until `max_output_tokens` is set.
 - Inline images from `localhost`/private addresses are refused unless `OH_INLINE_IMAGE_ALLOW_PRIVATE_HOSTS=1`; `force_string_serializer` keeps the list form for turns that carry an image.

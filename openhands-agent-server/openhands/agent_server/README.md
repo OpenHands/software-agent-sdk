@@ -179,12 +179,10 @@ SDK programs. Its default is `false`. Tracing is enabled separately through
 observability configuration, such as an OTLP endpoint or Laminar initialization.
 Completion logging remains useful for debugging with a folder or callback.
 
-`log_completions` is a deprecated alias for `log_completions_to_file`. Internally,
-`Telemetry.completion_logging_enabled` replaces `Telemetry.log_enabled`. Both old
-names remain accepted during the deprecation period. The SDK keeps old and new
-values synchronized and includes the old keys in serialized settings for older
-SDK/server consumers. Supplying conflicting values for both names raises an
-error. Deprecation begins in v1.63.0, with removal scheduled for v1.68.0.
+The old `LLM.log_completions` and `Telemetry.log_enabled` keys were removed in
+v1.68.0. Payloads that still carry them load: the value maps onto
+`log_completions_to_file` / `Telemetry.completion_logging_enabled` unless the new
+key is also present.
 
 #### Consent
 
