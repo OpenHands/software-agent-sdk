@@ -52,6 +52,7 @@ def preview_launch(
         mcp_server_refs=profile.mcp_server_refs,
         resolved_mcp_config_keys=resolved_keys,
         secret_refs=profile.secret_refs,
+        integration_refs=profile.integration_refs,
     )
     if isinstance(profile, OpenHandsAgentProfile):
         diagnostics.llm_profile_ref = profile.llm_profile_ref
@@ -80,6 +81,7 @@ def preview_launch(
         launched = finalize(resolved, runtime, load_memory=load_memory)
     except UnresolvedProfileReferences as exc:
         diagnostics.errors.extend(exc.problems)
+        diagnostics.dangling_llm_profile_refs = exc.llm_profile_refs
         diagnostics.dangling_mcp_server_refs = exc.mcp_server_refs
         diagnostics.dangling_meta_profile_ref = exc.meta_profile_ref
         diagnostics.dangling_meta_profile_llm_refs = exc.meta_profile_llm_refs

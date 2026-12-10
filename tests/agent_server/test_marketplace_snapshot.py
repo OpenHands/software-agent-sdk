@@ -35,6 +35,23 @@ def _write_marketplace(path: Path, name: str) -> None:
     )
 
 
+def test_disabled_public_catalog_does_not_fetch_or_serve_cached_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "extensions"
+    _write_marketplace(repo / ".plugin" / "marketplace.json", "manifest")
+    monkeypatch.setattr(
+        marketplace_snapshot, "update_skills_repository", lambda *args: repo
+    )
+    monkeypatch.setattr(skills_service, "service_list_installed_skills", lambda **k: [])
+    monkeypatch.setattr(plugins_service, "list_installed_plugins", lambda **k: [])
+    assert skills_service.service_get_marketplace_catalog()
+    assert plugins_service.service_get_plugins_marketplace_catalog()
+    monkeypatch.setenv("OH_PUBLIC_CATALOG_ENABLED", "false")
+    assert skills_service.service_get_marketplace_catalog() == []
+    assert plugins_service.service_get_plugins_marketplace_catalog() == []
+
+
 def test_manifest_discovery_precedes_explicit_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

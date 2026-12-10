@@ -13,6 +13,7 @@ from openhands.sdk.skills.skill import (
     DEFAULT_MARKETPLACE_PATH,
     PUBLIC_SKILLS_REF,
     PUBLIC_SKILLS_REPO,
+    public_catalog_enabled,
 )
 from openhands.sdk.skills.utils import (
     get_skills_cache_dir,
@@ -38,6 +39,8 @@ def load_marketplace_snapshot(
     marketplace_path: str = DEFAULT_MARKETPLACE_PATH,
 ) -> Marketplace | None:
     """Return a successfully loaded marketplace, reusing it within the TTL."""
+    if not public_catalog_enabled():
+        return None
     now = monotonic()
     cached = _marketplace_cache.get(marketplace_path)
     if cached is not None and now - cached[0] < _MARKETPLACE_TTL_SECONDS:

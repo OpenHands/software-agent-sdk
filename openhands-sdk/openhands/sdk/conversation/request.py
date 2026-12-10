@@ -41,7 +41,16 @@ from openhands.sdk.security.confirmation_policy import (
     ConfirmationPolicyBase,
     NeverConfirm,
 )
-from openhands.sdk.settings.model import validate_agent_settings
+from openhands.sdk.settings.model import (
+    DEFAULT_WORKTREE_BRANCH_PREFIX,
+    DOCKER_MEMORY_PATTERN,
+    GIT_BRANCH_PREFIX_PATTERN,
+    GIT_REF_PATTERN,
+    MIN_CONTAINER_CPUS,
+    ConversationRuntime,
+    WorktreeBase,
+    validate_agent_settings,
+)
 from openhands.sdk.skills import Skill
 from openhands.sdk.subagent.schema import AgentDefinition
 from openhands.sdk.tool.client_tool import ClientToolSpec
@@ -87,8 +96,9 @@ class StartChildConversationRequest(BaseModel):
         description=(
             "Workspace isolation for the child. 'worktree' runs it in a git "
             "worktree carved from the parent's workspace when that workspace is a "
-            "git repository; 'shared' runs it in the parent's directory. Backends "
-            "that manage workspaces themselves may ignore this."
+            "git repository with a usable base commit; otherwise it shares the "
+            "parent's directory. 'shared' always uses the parent's directory. "
+            "Backends that manage workspaces themselves may ignore this."
         ),
     )
 
@@ -139,16 +149,105 @@ class AgentLaunchAdditions(BaseModel):
             "(the default) adds nothing."
         ),
     )
+    selected_llm_profile_ref: str | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "LLM profile to use as the initial/default route for this "
+            "conversation instead of the agent profile's own `llm_profile_ref`. "
+            "If the selected agent profile scopes available LLM routes, the "
+            "value must be one of those routes. Recorded in "
+            "`launched_agent_profile`; the stored profile is not modified. "
+            "Only valid with `agent_profile_id`."
+        ),
+    )
     llm_profile_ref: str | None = Field(
         default=None,
         min_length=1,
         description=(
-            "LLM profile to launch an OpenHands Agent Profile with instead of "
-            "its own `llm_profile_ref`. Recorded in `launched_agent_profile`; "
-            "the stored profile is not modified. Only valid with "
-            "`agent_profile_id`."
+            "Deprecated alias for `selected_llm_profile_ref`. If both are set, "
+            "they must be equal."
         ),
     )
+
+    @model_validator(mode="after")
+    def _selected_llm_aliases_agree(self) -> AgentLaunchAdditions:
+        if (
+            self.selected_llm_profile_ref is not None
+            and self.llm_profile_ref is not None
+            and self.selected_llm_profile_ref != self.llm_profile_ref
+        ):
+            raise ValueError(
+                "selected_llm_profile_ref and llm_profile_ref must match "
+                "when both are set"
+            )
+        return self
+
+    @property
+    def effective_selected_llm_profile_ref(self) -> str | None:
+        return self.selected_llm_profile_ref or self.llm_profile_ref
+
+
+class ConversationContainerOptions(BaseModel):
+    """Resources for a conversation's container.
+
+    Only the Docker runtime applies them, when it creates the conversation's
+    container; a local conversation ignores them. An unset field keeps the
+    server's configured limit; a set one replaces it and is not capped by it.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    memory: str | None = Field(
+        default=None,
+        pattern=DOCKER_MEMORY_PATTERN,
+        description=(
+            "Container memory limit in `docker run --memory` syntax; replaces "
+            "the server's limit and is not capped by it."
+        ),
+    )
+    cpus: float | None = Field(
+        default=None,
+        ge=MIN_CONTAINER_CPUS,
+        description=(
+            "Number of CPUs the container may use (`docker run --cpus`); "
+            "replaces the server's limit and is not capped by it."
+        ),
+    )
+    browser: bool = Field(
+        default=True,
+        description=(
+            "False turns the browser off. True cannot turn it on for an image "
+            "without one."
+        ),
+    )
+
+
+class ConversationWorktreeOptions(BaseModel):
+    """How the server creates a conversation's worktree (``worktree=True``)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    base: WorktreeBase = Field(
+        default="default_branch",
+        description="What the worktree branches from; `ref` uses `ref`.",
+    )
+    ref: str | None = Field(
+        default=None,
+        pattern=GIT_REF_PATTERN,
+        description="Branch, tag or commit to branch from when `base` is `ref`.",
+    )
+    branch_prefix: str = Field(
+        default=DEFAULT_WORKTREE_BRANCH_PREFIX,
+        pattern=GIT_BRANCH_PREFIX_PATTERN,
+        description="Start of the worktree's branch name; the conversation id ends it.",
+    )
+
+    @model_validator(mode="after")
+    def _ref_for_ref_base(self) -> ConversationWorktreeOptions:
+        if self.base == "ref" and self.ref is None:
+            raise ValueError("A `ref` base needs a `ref`")
+        return self
 
 
 class ConversationConfig(BaseModel):
@@ -171,9 +270,14 @@ class ConversationConfig(BaseModel):
         default=False,
         description=(
             "If true and the workspace is already inside a git repository, create "
-            "a dedicated git worktree for this conversation under "
-            "`/tmp/conversation-worktrees/<conversation_id>/<project_name>`."
+            "a dedicated git worktree for this conversation under the server's "
+            "conversation worktree root (by default "
+            "`/tmp/conversation-worktrees/<conversation_id>/<project_name>`)."
         ),
+    )
+    worktree_options: ConversationWorktreeOptions | None = Field(
+        default=None,
+        description="How the worktree is created (`worktree=True`); unset: defaults.",
     )
     conversation_id: UUID | None = Field(
         default=None,
@@ -346,6 +450,16 @@ class ConversationConfig(BaseModel):
             "the agent's LLM."
         ),
     )
+    prompt: str | None = Field(
+        default=None,
+        description=(
+            "Optional prompt that replaces the default title-generation user "
+            "message. Use {conversation_content} to place the first user "
+            "message and {max_length} to place the title length limit. If the "
+            "conversation placeholder is omitted, the message is appended "
+            "automatically. Empty or unset values use the default prompt."
+        ),
+    )
 
 
 class StartConversationRequest(ConversationConfig):
@@ -357,9 +471,9 @@ class StartConversationRequest(ConversationConfig):
     server turns the source into the conversation's agent at launch; this model
     only checks that exactly one source is given.
 
-    Note: the agent lives here on the *request*, deliberately not on
+    Note: the agent and budget live here on the *request*, deliberately not on
     ``ConversationConfig``. The persisted record (``StoredConversation``) does
-    not carry the agent — its single source of truth is ``ConversationState`` /
+    not carry them — their single source of truth is ``ConversationState`` /
     ``base_state.json``.
     """
 
@@ -379,6 +493,30 @@ class StartConversationRequest(ConversationConfig):
         ),
     )
     agent: AgentBase = Field(default=cast(AgentBase, None))
+    max_budget_per_run: float | None = Field(
+        default=None,
+        gt=0,
+        allow_inf_nan=False,
+        description=(
+            "Hard cost ceiling in USD, checked against the conversation's "
+            "accumulated LLM cost across all of its LLMs after each agent step, "
+            "so a step may overshoot it. Despite the name, accumulated cost does "
+            "not reset between runs. When reached, the run stops with a "
+            "`MaxBudgetReached` error. `None` disables the check."
+        ),
+    )
+    conversation_runtime: ConversationRuntime | None = Field(
+        default=None,
+        description=(
+            "Runtime that executes this conversation. Unset uses the server's "
+            "configured `conversation_runtime`; another value is only accepted "
+            "when the server lists it in `available_conversation_runtimes`."
+        ),
+    )
+    container: ConversationContainerOptions | None = Field(
+        default=None,
+        description="Resources for the conversation's container (Docker runtime).",
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -387,7 +525,7 @@ class StartConversationRequest(ConversationConfig):
             return data
         # An explicit null means "not this source"; ``agent`` has no nullable
         # type of its own.
-        payload = {
+        payload: dict[str, Any] = {
             name: value
             for name, value in data.items()
             if value is not None or name not in ("agent", "agent_settings")
@@ -425,9 +563,14 @@ class StartConversationRequest(ConversationConfig):
                 " provided"
             )
         additions = self.agent_launch_additions
-        if additions is not None and additions.llm_profile_ref and not has_profile:
+        if (
+            additions is not None
+            and additions.effective_selected_llm_profile_ref
+            and not has_profile
+        ):
             raise ValueError(
-                "`agent_launch_additions.llm_profile_ref` requires `agent_profile_id`"
+                "`agent_launch_additions.selected_llm_profile_ref` requires "
+                "`agent_profile_id`"
             )
         return self
 

@@ -1,4 +1,5 @@
 import asyncio
+import contextvars
 import importlib
 import json
 import logging
@@ -7,6 +8,8 @@ from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID, uuid4
@@ -15,15 +18,27 @@ from weakref import WeakValueDictionary
 import httpx
 from pydantic import BaseModel
 
+from openhands.agent_server.auth import primary_session_api_key
 from openhands.agent_server.config import ACPSkillSourcing, Config, WebhookSpec
 from openhands.agent_server.conversation_lease import (
     DEFAULT_LEASE_TTL_SECONDS,
+    ConversationLease,
     ConversationLeaseHeldError,
 )
 from openhands.agent_server.event_service import (
     LEASE_RENEW_INTERVAL_SECONDS,
     EventService,
     RunSlot,
+)
+from openhands.agent_server.exceptions import (
+    CredentialBindingActivationRequired,
+    InvalidParentConversation,
+    ServiceInactive,
+    UnavailableAgentTool,
+)
+from openhands.agent_server.experimental_features import (
+    experimental_feature_tools,
+    host_experimental_features,
 )
 from openhands.agent_server.launch import (
     is_codex_source,
@@ -36,7 +51,12 @@ from openhands.agent_server.local_storage import (
     conversation_worktree_dir,
     remove_conversation_worktree,
 )
+from openhands.agent_server.mcp_oauth_store import (
+    create_settings_backed_mcp_tool_provider,
+)
+from openhands.agent_server.message_sender import sender_message_line
 from openhands.agent_server.models import (
+    BrokenConversationInfo,
     ConversationInfo,
     ConversationPage,
     ConversationSortOrder,
@@ -47,7 +67,13 @@ from openhands.agent_server.models import (
     StoredConversation,
     UpdateConversationRequest,
 )
-from openhands.agent_server.persistence import FileSecretsStore
+from openhands.agent_server.persistence import (
+    PersistedSettings,
+    ServerStores,
+    run_store,
+)
+from openhands.agent_server.project_service import ProjectService
+from openhands.agent_server.project_wake import project_sender_line
 from openhands.agent_server.pub_sub import Subscriber
 from openhands.agent_server.server_details_router import update_last_execution_time
 from openhands.agent_server.telemetry import (
@@ -58,20 +84,30 @@ from openhands.agent_server.telemetry import (
     get_telemetry_sink,
 )
 from openhands.agent_server.telemetry.sanitizer import model_family, safe_token
+from openhands.agent_server.title_executor import TitleExecutor
+from openhands.agent_server.trajectory_upload import TrajectoryUploader
 from openhands.agent_server.utils import safe_rmtree, utc_now
 from openhands.sdk import LLM, Event, Message, TextContent
 from openhands.sdk.agent import ACPAgent
 from openhands.sdk.agent.acp_file_credentials import CODEX_AUTH_SECRET_NAME
-from openhands.sdk.agent.base import AgentBase
+from openhands.sdk.agent.base import (
+    AgentBase,
+)
 from openhands.sdk.conversation.impl.local_conversation import LocalConversation
 from openhands.sdk.conversation.persistence_const import BASE_STATE
+from openhands.sdk.conversation.request import ConversationWorktreeOptions
 from openhands.sdk.conversation.state import (
     ConversationExecutionStatus,
     ConversationState,
 )
 from openhands.sdk.conversation.title_utils import (
     extract_message_text,
+    generate_fallback_title,
     generate_title_from_message,
+)
+from openhands.sdk.conversation.types import (
+    PROJECT_TAG_KEY,
+    conversation_sender,
 )
 from openhands.sdk.credential import (
     CredentialAuthorizationRejected,
@@ -82,13 +118,23 @@ from openhands.sdk.event import MessageEvent
 from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.git.exceptions import GitCommandError, GitRepositoryError
 from openhands.sdk.git.utils import run_git_command, validate_git_repository
-from openhands.sdk.launch import LaunchedAgent, finalize
+from openhands.sdk.launch import LaunchedAgent, LaunchStoreError, LaunchStores, finalize
+from openhands.sdk.launch.finalize import ProjectRole
 from openhands.sdk.llm.call_context import LLMCallContext
+from openhands.sdk.llm.llm_profile_store import LLMProfileStore
+from openhands.sdk.marketplace import MarketplaceRegistration
 from openhands.sdk.mcp.utils import MCPToolProvider
 from openhands.sdk.observability import OPERATION_METADATA_KEY, observe
 from openhands.sdk.tool.client_tool import register_client_tools
 from openhands.sdk.tool.registry import get_tool_module_qualnames, is_tool_available
+from openhands.sdk.trajectory.capture import (
+    bind_capture,
+    capture_enabled,
+    delete_journals,
+    suppress_capture,
+)
 from openhands.sdk.utils.cipher import Cipher
+from openhands.sdk.utils.pydantic_secrets import cipher_context, client_context
 from openhands.sdk.workspace import LocalWorkspace
 
 
@@ -97,10 +143,11 @@ if TYPE_CHECKING:
 
 
 _AUTOMATION_TAG_KEYS = ("automationtrigger", "automationid", "automationrunid")
-
-
-class CredentialBindingActivationRequired(RuntimeError):
-    pass
+# Close codes for the sockets of a conversation the server tears down. A
+# sandbox pause closes none: a reconnect would load the conversation again
+# before the sandbox freezes.
+CONVERSATION_DELETED_WS_CLOSE = (4004, "Conversation deleted")
+SERVER_SHUTDOWN_WS_CLOSE = (1012, "Server shutting down")
 
 
 def _build_worktree_guidance(
@@ -109,7 +156,12 @@ def _build_worktree_guidance(
     worktree_root: Path,
     workspace_dir: Path,
     branch: str,
+    options: ConversationWorktreeOptions,
 ) -> str:
+    base_ref = {
+        "head": "the original workspace's current HEAD",
+        "ref": f"`{options.ref}`",
+    }.get(options.base, "the main/master branch")
     return (
         "This conversation uses a dedicated git worktree.\n"
         f"- Original workspace: {source_workspace}\n"
@@ -117,7 +169,7 @@ def _build_worktree_guidance(
         f"- Active workspace: {workspace_dir}\n"
         f"- Branch: {branch}\n"
         "Do all file and git work inside this worktree. Do your work on a new, "
-        "appropriately-named branch, based off the main/master branch, "
+        f"appropriately-named branch, based off {base_ref}, "
         "and do not switch back to the original workspace."
     )
 
@@ -141,6 +193,20 @@ def _local_branch_exists(repo_root: Path, branch: str) -> bool:
     return True
 
 
+def _fetch_origin(repo_root: Path) -> None:
+    """Refresh ``origin``'s refs for a worktree start point; keep cached ones on
+    failure."""
+    try:
+        run_git_command(["git", "fetch", "origin"], repo_root, timeout=60)
+    except GitCommandError as exc:
+        logger.warning(
+            "git fetch origin failed while choosing worktree start point "
+            "for %s; using cached refs. Error: %s",
+            repo_root,
+            exc,
+        )
+
+
 def _get_worktree_start_point(repo_root: Path) -> str:
     """Resolve the base ref a new conversation worktree should be created from.
 
@@ -153,19 +219,11 @@ def _get_worktree_start_point(repo_root: Path) -> str:
          exists locally.
       3. Local ``master`` if neither remote default nor local ``main`` is
          available.
-      4. Fall back to ``HEAD`` only when none of the above applies, so worktree
-         creation still succeeds on freshly initialized repos.
+      4. Fall back to ``HEAD`` only when none of the above applies. The planner
+         checks whether the selected ref resolves to a commit.
     """
     if _has_git_remote(repo_root):
-        try:
-            run_git_command(["git", "fetch", "origin"], repo_root, timeout=60)
-        except GitCommandError as exc:
-            logger.warning(
-                "git fetch origin failed while choosing worktree start point "
-                "for %s; using cached refs. Error: %s",
-                repo_root,
-                exc,
-            )
+        _fetch_origin(repo_root)
         try:
             ref = run_git_command(
                 ["git", "symbolic-ref", "refs/remotes/origin/HEAD"],
@@ -191,6 +249,8 @@ class _WorktreePlan:
     worktree_root: Path
     workspace_dir: Path
     branch: str
+    options: ConversationWorktreeOptions
+    start_point: str
 
     @property
     def guidance(self) -> str:
@@ -199,6 +259,7 @@ class _WorktreePlan:
             worktree_root=self.worktree_root,
             workspace_dir=self.workspace_dir,
             branch=self.branch,
+            options=self.options,
         )
 
 
@@ -206,7 +267,9 @@ def _plan_conversation_worktree(
     workspace: LocalWorkspace,
     conversation_id: UUID,
     conversation_worktree_root: Path,
+    options: ConversationWorktreeOptions | None,
 ) -> _WorktreePlan | None:
+    options = options or ConversationWorktreeOptions()
     source_workspace = Path(workspace.working_dir).resolve()
     try:
         validate_git_repository(source_workspace)
@@ -219,30 +282,58 @@ def _plan_conversation_worktree(
     except (GitCommandError, GitRepositoryError):
         return None
 
+    start_ref = _worktree_start_point(repo_root, options)
+    try:
+        run_git_command(
+            ["git", "rev-parse", "--verify", "--quiet", f"{start_ref}^{{commit}}"],
+            repo_root,
+            expected_failure=True,
+        )
+    except GitCommandError as exc:
+        if exc.exit_code == 1 and options.base != "ref":
+            return None
+        raise
+
     worktree_root = conversation_worktree_root / str(conversation_id) / repo_root.name
     return _WorktreePlan(
         repo_root=repo_root,
         source_workspace=source_workspace,
         worktree_root=worktree_root,
         workspace_dir=worktree_root / source_workspace.relative_to(repo_root),
-        branch=f"openhands/{conversation_id}",
+        branch=f"{options.branch_prefix}{conversation_id}",
+        options=options,
+        # Keep the ref so Git preserves remote branch tracking configuration.
+        start_point=start_ref,
     )
+
+
+def _worktree_start_point(repo_root: Path, options: ConversationWorktreeOptions) -> str:
+    if options.base == "head":
+        return "HEAD"
+    if options.base == "ref" and options.ref:
+        if _has_git_remote(repo_root):
+            _fetch_origin(repo_root)
+        return options.ref
+    return _get_worktree_start_point(repo_root)
 
 
 def _create_conversation_worktree(plan: _WorktreePlan) -> LocalWorkspace:
     repo_root = plan.repo_root
-    plan.worktree_root.parent.mkdir(parents=True, exist_ok=True)
+    worktree_root = plan.worktree_root
+    worktree_root.parent.mkdir(parents=True, exist_ok=True)
 
-    if plan.worktree_root.exists():
-        try:
-            run_git_command(
-                ["git", "worktree", "remove", "--force", str(plan.worktree_root)],
-                repo_root,
-            )
-        except GitCommandError:
-            safe_rmtree(plan.worktree_root)
-
-    run_git_command(["git", "worktree", "prune"], repo_root)
+    # Other containers' worktrees are not mounted here. Global pruning would
+    # unregister those live siblings, so remove only this conversation's entry.
+    registered_worktrees = run_git_command(
+        ["git", "worktree", "list", "--porcelain", "-z"], repo_root
+    ).split("\0")
+    if f"worktree {worktree_root}" in registered_worktrees:
+        run_git_command(
+            ["git", "worktree", "remove", "--force", str(worktree_root)],
+            repo_root,
+        )
+    elif worktree_root.exists():
+        safe_rmtree(worktree_root)
 
     if run_git_command(["git", "branch", "--list", plan.branch], repo_root):
         run_git_command(["git", "branch", "-D", plan.branch], repo_root)
@@ -255,7 +346,7 @@ def _create_conversation_worktree(plan: _WorktreePlan) -> LocalWorkspace:
             "-b",
             plan.branch,
             str(plan.worktree_root),
-            _get_worktree_start_point(repo_root),
+            plan.start_point,
         ],
         repo_root,
     )
@@ -265,16 +356,6 @@ def _create_conversation_worktree(plan: _WorktreePlan) -> LocalWorkspace:
 
 
 logger = logging.getLogger(__name__)
-
-
-class InvalidParentConversation(ValueError):
-    """``parent_conversation_id`` is unknown, self-referential, or in
-    a different workspace."""
-
-
-class UnavailableAgentTool(ValueError):
-    """The agent names a tool whose ``tool_module_qualnames`` module the server
-    cannot import, so the agent could never be built."""
 
 
 def _same_workspace(a: LocalWorkspace, b: LocalWorkspace) -> bool:
@@ -334,7 +415,20 @@ def _compose_conversation_info(
         or agent_state.get("acp_available_models")
         or []
     )
-    # Static provider capability. Unlike the two fields above it has no
+    # Effort: live → persisted hint → the configured ``acp_effort`` before any
+    # session wrote a hint. A stored ``None`` hint means the model offers none.
+    current_effort = getattr(agent, "current_effort", None)
+    if current_effort is None:
+        if "acp_current_effort" in agent_state:
+            current_effort = agent_state["acp_current_effort"]
+        elif not agent_initialized:
+            current_effort = getattr(agent, "acp_effort", None)
+    available_efforts = (
+        getattr(agent, "available_efforts", None)
+        or agent_state.get("acp_available_efforts")
+        or []
+    )
+    # Static provider capability. Unlike the fields above it has no
     # meaningful live-vs-persisted distinction — it's derived from the stable
     # provider identity and written once at session init — so we read the
     # persisted value directly. Defaults False for non-ACP agents and
@@ -342,8 +436,13 @@ def _compose_conversation_info(
     supports_runtime_model_switch = bool(
         agent_state.get("acp_supports_runtime_model_switch", False)
     )
+    state_fields = state.model_dump(mode="json", context={"use_snapshot": True})
+    # A tag PATCH writes ``meta.json`` first, then waits for the state lock to
+    # set the state's tags, which a run can hold for a whole LLM step. Rows
+    # composed meanwhile (from ``base_state.json``) must show the new tags.
+    state_fields["tags"] = dict(stored.tags)
     return ConversationInfo(
-        **state.model_dump(mode="json"),
+        **state_fields,
         title=stored.title,
         metrics=stored.metrics,
         created_at=stored.created_at,
@@ -354,6 +453,8 @@ def _compose_conversation_info(
         sub_conversation_ids=sub_conversation_ids or [],
         current_model_id=current_model_id,
         available_models=available_models,
+        current_effort=current_effort,
+        available_efforts=available_efforts,
         supports_runtime_model_switch=supports_runtime_model_switch,
         client_tools=stored.client_tools,
         tool_module_qualnames=dict(stored.tool_module_qualnames),
@@ -394,6 +495,7 @@ def _register_agent_definitions(
     agent_defs: list["AgentDefinition"],
     *,
     context: str,
+    cipher: Cipher | None = None,
 ) -> None:
     """Register agent definitions into the subagent registry.
 
@@ -408,7 +510,7 @@ def _register_agent_definitions(
     registered = 0
     for agent_def in agent_defs:
         try:
-            factory = agent_definition_to_factory(agent_def)
+            factory = agent_definition_to_factory(agent_def, cipher=cipher)
             register_agent_if_absent(
                 name=agent_def.name,
                 factory_func=factory,
@@ -450,6 +552,7 @@ def _stored_metadata_signature(stored: StoredConversation) -> int:
         mode="json",
         include={
             "title",
+            "tags",
             "metrics",
             "created_at",
             "updated_at",
@@ -471,7 +574,7 @@ def _read_execution_status_sync(
     Validating the full ``ConversationState`` costs an agent, LLM config,
     workspace, secret registry and stats blob to reach one enum field.
     """
-    with suppress(OSError, ValueError):
+    with suppress(OSError, ValueError, AttributeError):
         with open(base_state_path, "rb") as f:
             payload = json.loads(f.read())
         return ConversationExecutionStatus(
@@ -514,7 +617,10 @@ class ConversationService:
     cipher: Cipher | None = None
     runtime_cipher_resolver: Callable[[UUID], Cipher] | None = None
     mcp_tool_provider: MCPToolProvider | None = None
-    secrets_store: FileSecretsStore | None = None
+    # The persistent stores of the server this service belongs to. ``None``
+    # is a service without any: it starts conversations with default settings
+    # and cannot launch from a profile.
+    stores: ServerStores | None = None
     owner_instance_id: str = field(default_factory=lambda: uuid4().hex)
     max_concurrent_runs: int = 10
     lease_ttl_seconds: float = DEFAULT_LEASE_TTL_SECONDS
@@ -524,11 +630,16 @@ class ConversationService:
     )
     acp_skill_sourcing: ACPSkillSourcing = "native"
     enable_browser: bool = True
+    registered_marketplaces: list[MarketplaceRegistration] = field(default_factory=list)
     _event_services: dict[UUID, EventService] | None = field(default=None, init=False)
     _conversation_records: dict[UUID, _ConversationRecord] = field(
         default_factory=dict, init=False
     )
+    _broken_metadata: dict[UUID, BrokenConversationInfo] = field(
+        default_factory=dict, init=False
+    )
     _lifecycle_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
+    _worktree_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
     _lifecycle_condition: asyncio.Condition = field(
         default_factory=asyncio.Condition, init=False
     )
@@ -542,60 +653,90 @@ class ConversationService:
     )
     _lease_renewal_task: asyncio.Task | None = field(default=None, init=False)
     _eviction_task: asyncio.Task | None = field(default=None, init=False)
+    _trajectory_uploader: TrajectoryUploader | None = field(default=None, init=False)
+    # Set by get_instance(), once the projects store has its config: catch up
+    # on coordinator updates a restart left undelivered.
+    reconcile_projects_on_start: bool = False
+    projects: ProjectService = field(init=False)
     _run_executor: ThreadPoolExecutor | None = field(default=None, init=False)
+    _title_executor: TitleExecutor | None = field(default=None, init=False)
     _run_semaphore: asyncio.Semaphore | None = field(default=None, init=False)
     _credential_bindings: dict[UUID, dict[str, VersionedCredentialBinding]] = field(
         default_factory=dict, init=False
     )
 
+    def __post_init__(self) -> None:
+        self.projects = ProjectService(self)
+
+    def ensure_active(self) -> None:
+        """Raise :class:`ServiceInactive` unless the service is running."""
+        if self._event_services is None:
+            raise ServiceInactive()
+
     def _load_catalog_sync(
         self, conversation_id: UUID | None = None
-    ) -> dict[UUID, _ConversationRecord]:
+    ) -> tuple[dict[UUID, _ConversationRecord], dict[UUID, BrokenConversationInfo]]:
         records: dict[UUID, _ConversationRecord] = {}
+        broken: dict[UUID, BrokenConversationInfo] = {}
         directories = (
             [self.conversations_dir / conversation_id.hex]
             if conversation_id is not None
             else self.conversations_dir.iterdir()
         )
         for conversation_dir in directories:
-            meta_file = conversation_dir / "meta.json"
-            if not meta_file.exists():
-                continue
             try:
+                directory_id = UUID(conversation_dir.name)
+            except ValueError:
+                continue
+            if (
+                directory_id.hex != conversation_dir.name
+                or conversation_dir.is_symlink()
+            ):
+                continue
+            meta_file = conversation_dir / "meta.json"
+            base_state_path = str(conversation_dir / BASE_STATE)
+            raw_metadata = b""
+            try:
+                raw_metadata = meta_file.read_bytes()
                 stored = StoredConversation.model_validate_json(
-                    meta_file.read_text(),
-                    context={"cipher": self._cipher_for(UUID(conversation_dir.name))},
+                    raw_metadata,
+                    context=cipher_context(self._cipher_for(directory_id)),
                 )
-                execution_status = ConversationExecutionStatus.IDLE
-                base_state_file = conversation_dir / BASE_STATE
-                base_state_path = str(base_state_file)
-                # Signature before read, so a racing write leaves a stale
-                # signature and the next query re-reads rather than trusting it.
-                signature = _state_signature(base_state_path)
-                if base_state_file.exists():
-                    # Strict on purpose: a corrupt base state still drops the
-                    # conversation from the catalog and logs below.
-                    payload = json.loads(base_state_file.read_text())
-                    execution_status = ConversationExecutionStatus(
-                        payload.get(
-                            "execution_status", ConversationExecutionStatus.IDLE.value
-                        )
-                    )
-                else:
-                    signature = None
-                records[stored.id] = _ConversationRecord(
-                    stored=stored,
-                    execution_status=execution_status,
-                    state_signature=signature,
-                    base_state_path=base_state_path,
+                if stored.id != directory_id:
+                    raise ValueError("Conversation ID does not match its directory")
+            except (OSError, ValueError, TypeError):
+                signature = _state_signature(str(meta_file)) or _state_signature(
+                    base_state_path
                 )
-            except Exception:
-                logger.exception(
-                    "error_loading_conversation_catalog:%s",
-                    conversation_dir,
-                    stack_info=True,
+                if signature is None:
+                    continue
+                timestamp = datetime.fromtimestamp(signature[0] / 1e9, UTC)
+                title = None
+                with suppress(ValueError):
+                    metadata = json.loads(raw_metadata)
+                    if isinstance(metadata, dict) and isinstance(
+                        metadata.get("title"), str
+                    ):
+                        title = metadata["title"]
+                broken[directory_id] = BrokenConversationInfo(
+                    id=directory_id,
+                    title=title,
+                    created_at=timestamp,
+                    updated_at=timestamp,
+                    reason="metadata",
                 )
-        return records
+                logger.warning("Unreadable conversation metadata: %s", directory_id)
+                continue
+
+            signature = _state_signature(base_state_path)
+            execution_status = _read_execution_status_sync(base_state_path)
+            records[directory_id] = _ConversationRecord(
+                stored=stored,
+                execution_status=execution_status or ConversationExecutionStatus.IDLE,
+                state_signature=signature if execution_status is not None else None,
+                base_state_path=base_state_path,
+            )
+        return records, broken
 
     def _base_state_path(
         self, conversation_id: UUID, record: _ConversationRecord
@@ -618,10 +759,9 @@ class ConversationService:
         base_state_file = self.conversations_dir / conversation_id.hex / BASE_STATE
         if not base_state_file.exists():
             return None
-        cipher = self._cipher_for(conversation_id)
-        context = {"cipher": cipher} if cipher else None
         return ConversationState.model_validate_json(
-            base_state_file.read_text(), context=context
+            base_state_file.read_text(),
+            context=cipher_context(self._cipher_for(conversation_id)),
         )
 
     def _agent_from_base_state(self, conversation_id: UUID) -> AgentBase | None:
@@ -691,7 +831,7 @@ class ConversationService:
         async with self._exclusive_lifecycle():
             event_services = self._event_services
             if event_services is None:
-                raise ValueError("inactive_service")
+                raise ServiceInactive()
             active_services = tuple(event_services.items())
             results = await asyncio.gather(
                 *(
@@ -727,13 +867,35 @@ class ConversationService:
         return isinstance(agent, ACPAgent) and agent.acp_server == "codex"
 
     async def _has_local_codex_credential(self) -> bool:
-        if self.secrets_store is None:
+        if self.stores is None:
             return False
-        value = await asyncio.to_thread(
-            self.secrets_store.get_secret,
-            CODEX_AUTH_SECRET_NAME,
-        )
+        value = await run_store(self.stores.secrets.get_secret, CODEX_AUTH_SECRET_NAME)
         return value is not None
+
+    async def _load_settings(self) -> PersistedSettings:
+        """The stored agent preferences, or the defaults when there are none."""
+        stores = self.stores
+        if stores is None:
+            return PersistedSettings()
+        # FileSettingsStore.load re-raises PermissionError/OSError by design;
+        # every launch reads it, so a bad file mode must not take down request
+        # shapes that need nothing from settings.
+        try:
+            settings = await run_store(stores.settings.load)
+        except (PermissionError, OSError):
+            logger.warning(
+                "Cannot read settings; starting without the stored agent preferences",
+                exc_info=True,
+            )
+            return PersistedSettings()
+        return settings or PersistedSettings()
+
+    def _launch_stores(self, settings: PersistedSettings) -> LaunchStores:
+        if self.stores is None:
+            raise LaunchStoreError("This server has no profile stores")
+        return server_launch_stores(
+            settings, self.stores, self.cipher, self.registered_marketplaces
+        )
 
     async def _resolve_credential_bindings(
         self,
@@ -752,19 +914,24 @@ class ConversationService:
             for name, binding in self._credential_bindings.pop(stored.id, {}).items()
             if self._profile_allows_secret(stored, name)
         }
+        if not isinstance(agent, ACPAgent):
+            # Only ACP agents use file credential bindings; the live path
+            # refuses them for any other agent (CredentialBindingActivationTooLate).
+            # Drop a pending binding so a regular conversation never requires one.
+            return {}
         if (
             self._profile_allows_secret(stored, CODEX_AUTH_SECRET_NAME)
             and CODEX_AUTH_SECRET_NAME not in bindings
             and self._is_codex_agent(agent)
             and await self._has_local_codex_credential()
         ):
-            assert self.secrets_store is not None
+            assert self.stores is not None
             from openhands.agent_server.credential_binding import (
                 LocalVersionedCredentialBinding,
             )
 
             bindings[CODEX_AUTH_SECRET_NAME] = LocalVersionedCredentialBinding(
-                self.secrets_store,
+                self.stores.secrets,
                 CODEX_AUTH_SECRET_NAME,
             )
         return bindings
@@ -777,7 +944,7 @@ class ConversationService:
     ) -> ConversationInfo | None:
         event_services = self._event_services
         if event_services is None:
-            raise ValueError("inactive_service")
+            raise ServiceInactive()
 
         children = (
             children_index.get(conversation_id, [])
@@ -809,6 +976,7 @@ class ConversationService:
             conversation_info = await asyncio.to_thread(
                 _compose_conversation_info_sync, event_service.stored, state, children
             )
+            # status-write: index mirror
             record.execution_status = conversation_info.execution_status
             return conversation_info
 
@@ -843,6 +1011,7 @@ class ConversationService:
         record.state_signature = signature
         record.stored_signature = stored_signature
         record.cached_info = conversation_info
+        # status-write: index mirror
         record.execution_status = conversation_info.execution_status
         return conversation_info
 
@@ -885,7 +1054,7 @@ class ConversationService:
         """
         event_services = self._event_services
         if event_services is None:
-            raise ValueError("inactive_service")
+            raise ServiceInactive()
 
         targets: list[tuple[UUID, str, tuple[int, int] | None]] = []
         for conversation_id, record in list(self._conversation_records.items()):
@@ -893,6 +1062,7 @@ class ConversationService:
             if event_service is not None and event_service.is_open():
                 # Authoritative: we own it, so disk can only be staler.
                 state = await event_service.get_state()
+                # status-write: index mirror
                 record.execution_status = state.execution_status
                 # Autosave will invalidate any signature and cached info we hold.
                 record.state_signature = None
@@ -922,6 +1092,7 @@ class ConversationService:
                 # Went live while we were reading disk; memory wins.
                 continue
             if status is not None:
+                # status-write: index mirror
                 record.execution_status = status
             # A persisted change (or a move to an unreadable state) invalidates
             # any cached ConversationInfo derived from the previous snapshot.
@@ -932,27 +1103,30 @@ class ConversationService:
         """Refresh one catalog record changed by an external runtime."""
         event_services = self._event_services
         if event_services is None:
-            raise ValueError("inactive_service")
-        disk_records = await asyncio.to_thread(self._load_catalog_sync, conversation_id)
-        if conversation_id not in disk_records:
+            raise ServiceInactive()
+        async with self._conversation_lifecycle(conversation_id):
             event_service = event_services.get(conversation_id)
-            if event_service is None or not event_service.is_open():
+            if event_service is not None and event_service.is_open():
+                return
+            disk_records, broken = await asyncio.to_thread(
+                self._load_catalog_sync, conversation_id
+            )
+            self._broken_metadata.pop(conversation_id, None)
+            self._broken_metadata.update(broken)
+            record = disk_records.get(conversation_id)
+            if record is None:
                 self._conversation_records.pop(conversation_id, None)
-            return
-        record = disk_records[conversation_id]
-        event_service = event_services.get(conversation_id)
-        if event_service is not None and event_service.is_open():
-            return
-        existing = self._conversation_records.setdefault(conversation_id, record)
-        if existing.stored != record.stored:
-            existing.stored = record.stored
-            existing.cached_info = None
+                return
+            existing = self._conversation_records.setdefault(conversation_id, record)
+            if existing.stored != record.stored:
+                existing.stored = record.stored
+                existing.cached_info = None
 
     async def _reconcile_active_records(self) -> None:
         """Add injected live services to the in-memory catalog."""
         event_services = self._event_services
         if event_services is None:
-            raise ValueError("inactive_service")
+            raise ServiceInactive()
         for conversation_id, event_service in event_services.items():
             if conversation_id in self._conversation_records:
                 continue
@@ -988,6 +1162,7 @@ class ConversationService:
             _register_agent_definitions(
                 stored.agent_definitions,
                 context=f"resuming conversation {stored.id}",
+                cipher=self.cipher,
             )
 
     def _get_conversation_lock(self, conversation_id: UUID) -> asyncio.Lock:
@@ -1033,7 +1208,7 @@ class ConversationService:
     ) -> EventService | None:
         event_services = self._event_services
         if event_services is None:
-            raise ValueError("inactive_service")
+            raise ServiceInactive()
         if (
             conversation_id not in event_services
             and conversation_id not in self._conversation_records
@@ -1051,7 +1226,7 @@ class ConversationService:
     ) -> EventService | None:
         event_services = self._event_services
         if event_services is None:
-            raise ValueError("inactive_service")
+            raise ServiceInactive()
 
         event_service = event_services.get(conversation_id)
         if event_service is not None and event_service.is_open():
@@ -1086,7 +1261,7 @@ class ConversationService:
 
     async def get_conversation(self, conversation_id: UUID) -> ConversationInfo | None:
         if self._event_services is None:
-            raise ValueError("inactive_service")
+            raise ServiceInactive()
         record = self._conversation_records.get(conversation_id)
         if record is None:
             event_service = self._event_services.get(conversation_id)
@@ -1101,7 +1276,31 @@ class ConversationService:
             return _compose_conversation_info(
                 event_service.stored, state, self._children_of(conversation_id)
             )
-        return await self._conversation_info(conversation_id, record)
+        item = await self._catalog_item(conversation_id, record)
+        return item if isinstance(item, ConversationInfo) else None
+
+    async def _catalog_item(
+        self,
+        conversation_id: UUID,
+        record: _ConversationRecord,
+        children_index: dict[UUID, list[UUID]] | None = None,
+    ) -> ConversationInfo | BrokenConversationInfo:
+        try:
+            info = await self._conversation_info(
+                conversation_id, record, children_index
+            )
+            if info is not None:
+                return info
+        except (OSError, ValueError, TypeError):
+            pass
+        return BrokenConversationInfo(
+            id=conversation_id,
+            title=record.stored.title,
+            created_at=record.stored.created_at,
+            updated_at=record.stored.updated_at,
+            tags=record.stored.tags or {},
+            reason="state",
+        )
 
     async def get_acp_conversation(
         self, conversation_id: UUID
@@ -1115,44 +1314,7 @@ class ConversationService:
         execution_status: ConversationExecutionStatus | None = None,
         sort_order: ConversationSortOrder = ConversationSortOrder.CREATED_AT_DESC,
     ) -> ConversationPage:
-        items, next_page_id = await self._search_conversations(
-            page_id=page_id,
-            limit=limit,
-            execution_status=execution_status,
-            sort_order=sort_order,
-        )
-        return ConversationPage(
-            items=items,
-            next_page_id=next_page_id,
-        )
-
-    async def search_acp_conversations(
-        self,
-        page_id: str | None = None,
-        limit: int = 100,
-        execution_status: ConversationExecutionStatus | None = None,
-        sort_order: ConversationSortOrder = ConversationSortOrder.CREATED_AT_DESC,
-    ) -> ConversationPage:
-        items, next_page_id = await self._search_conversations(
-            page_id=page_id,
-            limit=limit,
-            execution_status=execution_status,
-            sort_order=sort_order,
-        )
-        return ConversationPage(
-            items=items,
-            next_page_id=next_page_id,
-        )
-
-    async def _search_conversations(
-        self,
-        page_id: str | None,
-        limit: int,
-        execution_status: ConversationExecutionStatus | None,
-        sort_order: ConversationSortOrder,
-    ) -> tuple[list[ConversationInfo], str | None]:
-        if self._event_services is None:
-            raise ValueError("inactive_service")
+        self.ensure_active()
         await self._reconcile_active_records()
 
         if execution_status is not None:
@@ -1162,24 +1324,41 @@ class ConversationService:
             # only for the page items.
             await self._refresh_execution_statuses()
 
-        records = [
+        records: list[tuple[UUID, _ConversationRecord | BrokenConversationInfo]] = [
             (conversation_id, record)
             for conversation_id, record in self._conversation_records.items()
             if execution_status is None or record.execution_status == execution_status
         ]
-        if sort_order in (
+        if execution_status is None:
+            records.extend(
+                (conversation_id, broken)
+                for conversation_id, broken in self._broken_metadata.items()
+                if conversation_id not in self._conversation_records
+            )
+
+        sort_by_created = sort_order in (
             ConversationSortOrder.CREATED_AT,
             ConversationSortOrder.CREATED_AT_DESC,
-        ):
-            records.sort(
-                key=lambda item: item[1].stored.created_at,
-                reverse=sort_order == ConversationSortOrder.CREATED_AT_DESC,
+        )
+
+        def timestamp(
+            item: tuple[UUID, _ConversationRecord | BrokenConversationInfo],
+        ) -> datetime:
+            record = item[1]
+            metadata = (
+                record.stored if isinstance(record, _ConversationRecord) else record
             )
-        else:
-            records.sort(
-                key=lambda item: item[1].stored.updated_at,
-                reverse=sort_order == ConversationSortOrder.UPDATED_AT_DESC,
-            )
+            date = metadata.created_at if sort_by_created else metadata.updated_at
+            return date if date.tzinfo is not None else date.replace(tzinfo=UTC)
+
+        records.sort(
+            key=timestamp,
+            reverse=sort_order
+            in (
+                ConversationSortOrder.CREATED_AT_DESC,
+                ConversationSortOrder.UPDATED_AT_DESC,
+            ),
+        )
 
         start_index = 0
         if page_id:
@@ -1188,20 +1367,36 @@ class ConversationService:
                     start_index = i
                     break
 
-        items: list[ConversationInfo] = []
-        next_page_id = None
+        page = ConversationPage(items=[])
         children_index = self._children_index()
         for conversation_id, record in records[start_index:]:
-            if len(items) >= limit:
-                next_page_id = conversation_id.hex
+            if len(page.items) + len(page.broken_items) >= limit:
+                page.next_page_id = conversation_id.hex
                 break
-            conversation_info = await self._conversation_info(
-                conversation_id, record, children_index
-            )
-            if conversation_info is not None:
-                items.append(conversation_info)
+            if isinstance(record, BrokenConversationInfo):
+                if self._broken_metadata.get(conversation_id) is record:
+                    page.broken_items.append(record)
+                continue
+            item = await self._catalog_item(conversation_id, record, children_index)
+            if conversation_id not in self._conversation_records:
+                continue
+            if isinstance(item, ConversationInfo):
+                page.items.append(item)
+            elif execution_status is None:
+                page.broken_items.append(item)
 
-        return items, next_page_id
+        return page
+
+    async def search_acp_conversations(
+        self,
+        page_id: str | None = None,
+        limit: int = 100,
+        execution_status: ConversationExecutionStatus | None = None,
+        sort_order: ConversationSortOrder = ConversationSortOrder.CREATED_AT_DESC,
+    ) -> ConversationPage:
+        return await self.search_conversations(
+            page_id, limit, execution_status, sort_order
+        )
 
     async def count_conversations(
         self,
@@ -1215,11 +1410,11 @@ class ConversationService:
     ) -> int:
         """Count conversations matching the given filters."""
         if self._event_services is None:
-            raise ValueError("inactive_service")
+            raise ServiceInactive()
         await self._reconcile_active_records()
 
         if execution_status is None:
-            return len(self._conversation_records)
+            return len(self._conversation_records.keys() | self._broken_metadata.keys())
 
         await self._refresh_execution_statuses()
         return sum(
@@ -1311,7 +1506,7 @@ class ConversationService:
         catalog cannot change between the existence check and the reuse.
         """
         if self._event_services is None:
-            raise ValueError("inactive_service")
+            raise ServiceInactive()
         existing_record = self._conversation_records.get(conversation_id)
         existing_event_service = self._event_services.get(conversation_id)
         stored = (
@@ -1433,10 +1628,26 @@ class ConversationService:
             )
         return conversation_info, False
 
+    async def _run_worktree_git[**P, T](
+        self, fn: Callable[P, T], *args: P.args, **kwargs: P.kwargs
+    ) -> T:
+        """Run a blocking worktree git step off the event loop, one at a time."""
+        async with self._worktree_lock:
+            return await asyncio.to_thread(fn, *args, **kwargs)
+
     async def start_conversation(
-        self, request: StartConversationRequest
+        self,
+        request: StartConversationRequest,
+        *,
+        gateway_run: bool = False,
+        project_role: ProjectRole | None = None,
     ) -> tuple[ConversationInfo, bool]:
-        return await self._start_conversation(request)
+        """Start a conversation. ``project_role`` gives a project's
+        coordinator or worker its prompt, project context and tools; only the
+        server sets it."""
+        return await self._start_conversation(
+            request, gateway_run=gateway_run, project_role=project_role
+        )
 
     async def start_acp_conversation(
         self, request: StartConversationRequest
@@ -1446,10 +1657,13 @@ class ConversationService:
     async def _start_conversation(
         self,
         request: StartConversationRequest,
+        *,
+        gateway_run: bool = False,
+        project_role: ProjectRole | None = None,
     ) -> tuple[ConversationInfo, bool]:
         """Start a local event_service and return its id."""
         if self._event_services is None:
-            raise ValueError("inactive_service")
+            raise ServiceInactive()
         conversation_id = request.conversation_id or uuid4()
         if self._has_conversation(conversation_id):
             async with self._conversation_lifecycle(conversation_id):
@@ -1458,13 +1672,22 @@ class ConversationService:
                 )
 
         with await RunSlot.acquire(self._run_semaphore) as run_slot:
-            return await self._create_conversation(request, conversation_id, run_slot)
+            return await self._create_conversation(
+                request,
+                conversation_id,
+                run_slot,
+                gateway_run=gateway_run,
+                project_role=project_role,
+            )
 
     async def _create_conversation(
         self,
         request: StartConversationRequest,
         conversation_id: UUID,
         run_slot: RunSlot,
+        *,
+        gateway_run: bool = False,
+        project_role: ProjectRole | None = None,
     ) -> tuple[ConversationInfo, bool]:
         # The link is immutable after creation, so cycles beyond self-parent are
         # impossible; allowing reparenting would require a real ancestor walk.
@@ -1486,6 +1709,24 @@ class ConversationService:
                     f"to a different workspace"
                 )
 
+        initial_message = request.initial_message
+        first_message: Message | None = None
+        initial_sender: str | None = None
+        if initial_message is not None:
+            content = list(initial_message.content)
+            sender_id = initial_message.sender_conversation_id
+            if sender_id is not None:
+                sender_line = await sender_message_line(
+                    self, sender_id, conversation_id
+                )
+                sender_line = (
+                    await project_sender_line(self, sender_id, request.tags)
+                    or sender_line
+                )
+                content.insert(0, TextContent(text=sender_line))
+                initial_sender = conversation_sender(sender_id)
+            first_message = Message(role=initial_message.role, content=content)
+
         runtime_profile = os.getenv("OH_RUNTIME_LAUNCHED_PROFILE")
         runtime_launched_profile = (
             LaunchedAgentProfile.model_validate_json(runtime_profile)
@@ -1493,34 +1734,20 @@ class ConversationService:
             else None
         )
 
-        from openhands.agent_server.persistence import (
-            PersistedSettings,
-            get_settings_store,
-        )
-
-        # get_settings_store() is safe here: get_instance() initialises the
-        # singleton with the server cipher before any conversation can start.
-        # FileSettingsStore.load re-raises PermissionError/OSError by design;
-        # now that every launch reads it, a bad file mode must not take down
-        # request shapes that need nothing from settings.
-        try:
-            settings = await asyncio.to_thread(
-                lambda: get_settings_store().load() or PersistedSettings()
-            )
-        except (PermissionError, OSError):
-            logger.warning(
-                "Cannot read settings; starting without the stored agent preferences",
-                exc_info=True,
-            )
-            settings = PersistedSettings()
+        settings = await self._load_settings()
         # ``ACPAgentSettings.agent_context`` is nullable, hence the guard.
         stored_context = settings.agent_settings.agent_context
         load_memory = bool(stored_context and stored_context.load_memory)
+        # In a Docker runtime the user's switches live on the host.
+        host_features = host_experimental_features()
+        experimental_features = (
+            settings.experimental_features if host_features is None else host_features
+        )
 
         source = await asyncio.to_thread(
             launch_source,
             request,
-            lambda: server_launch_stores(settings, self.cipher),
+            lambda: self._launch_stores(settings),
             self.cipher,
         )
         secrets = scoped_secrets(request.secrets, source)
@@ -1565,8 +1792,12 @@ class ConversationService:
         )
 
         worktree = (
-            _plan_conversation_worktree(
-                request.workspace, conversation_id, self.conversation_worktree_root
+            await self._run_worktree_git(
+                _plan_conversation_worktree,
+                request.workspace,
+                conversation_id,
+                self.conversation_worktree_root,
+                request.worktree_options,
             )
             if request.worktree
             else None
@@ -1580,6 +1811,10 @@ class ConversationService:
                 additions=request.agent_launch_additions,
                 extra_suffixes=[worktree.guidance] if worktree else (),
                 client_tools=client_tools,
+                experimental_feature_tools=experimental_feature_tools(
+                    experimental_features
+                ),
+                project_role=project_role,
                 load_memory=load_memory,
                 managed_secrets=(
                     [CODEX_AUTH_SECRET_NAME] if managed_codex_credential else ()
@@ -1600,7 +1835,7 @@ class ConversationService:
                 f"import: {', '.join(missing_tools)}"
             )
         workspace = (
-            _create_conversation_worktree(worktree)
+            await self._run_worktree_git(_create_conversation_worktree, worktree)
             if worktree is not None
             else request.workspace
         )
@@ -1622,6 +1857,7 @@ class ConversationService:
             _register_agent_definitions(
                 request.agent_definitions,
                 context=f"conversation {conversation_id}",
+                cipher=self.cipher,
             )
 
         # Plugin loading is handled lazily by LocalConversation, which fetches
@@ -1629,7 +1865,7 @@ class ConversationService:
         # and merges plugin skills/MCP/hooks into the agent.
         #
         # Use mode='json' so SecretStr in nested structures (e.g. LookupSecret.headers)
-        # serialize to plain strings. Pass expose_secrets=True so StaticSecret values
+        # serialize to plain strings. Dump in plaintext so StaticSecret values
         # are preserved through the round-trip; the dict is only used in-process to
         # construct StoredConversation, not sent over the network.
         request_data = request.model_copy(
@@ -1640,12 +1876,13 @@ class ConversationService:
             }
         ).model_dump(
             mode="json",
-            context={"expose_secrets": True},
+            context=client_context("plaintext"),
             exclude={
                 "agent",
                 "agent_settings",
                 "agent_profile_id",
                 "agent_launch_additions",
+                "max_budget_per_run",
             },
         )
         launched_agent_profile = launched.profile or runtime_launched_profile
@@ -1660,7 +1897,7 @@ class ConversationService:
                         else None
                     ),
                 },
-                context={"cipher": self.cipher},
+                context=cipher_context(self.cipher),
             )
         else:
             stored = StoredConversation(
@@ -1668,17 +1905,15 @@ class ConversationService:
                 launched_agent_profile=launched_agent_profile,
                 **request_data,
             )
-        initial_message = request.initial_message
         return await self._launch_prepared_conversation(
             stored,
             launched,
             run_slot=run_slot,
-            initial_message=(
-                Message(role=initial_message.role, content=initial_message.content)
-                if initial_message
-                else None
-            ),
+            gateway_run=gateway_run,
+            initial_message=first_message,
+            initial_sender=initial_sender,
             reuse_request=request,
+            max_budget_per_run=request.max_budget_per_run,
         )
 
     async def _launch_prepared_conversation(
@@ -1688,7 +1923,10 @@ class ConversationService:
         *,
         run_slot: RunSlot,
         initial_message: Message | None,
+        initial_sender: str | None = None,
         reuse_request: StartConversationRequest | None = None,
+        max_budget_per_run: float | None = None,
+        gateway_run: bool = False,
     ) -> tuple[ConversationInfo, bool]:
         """Persist a prepared conversation, deliver its first message and notify.
 
@@ -1718,21 +1956,32 @@ class ConversationService:
             # New conversation: the agent is written to base_state.json (its
             # single source of truth), not to meta.json. Pass it explicitly.
             event_service = await self._start_event_service(
-                stored, is_new_conversation=True, launched=launched
+                stored,
+                is_new_conversation=True,
+                launched=launched,
+                max_budget_per_run=max_budget_per_run,
+                gateway_run=gateway_run,
             )
-        if initial_message is not None:
-            await event_service.send_message(initial_message, False)
-            await event_service.run(run_slot=run_slot)
+        try:
+            if initial_message is not None:
+                await event_service.send_message(
+                    initial_message, False, sender=initial_sender
+                )
+                await event_service.run(run_slot=run_slot)
 
-        state = await event_service.get_state()
-        conversation_info = _compose_conversation_info(event_service.stored, state)
+            state = await event_service.get_state()
+            conversation_info = _compose_conversation_info(event_service.stored, state)
 
-        # Notify conversation webhooks about the started conversation
-        await self._notify_conversation_webhooks(
-            _compose_webhook_conversation_info(event_service.stored, state)
-        )
+            # Notify conversation webhooks about the started conversation
+            await self._notify_conversation_webhooks(
+                _compose_webhook_conversation_info(event_service.stored, state)
+            )
 
-        return conversation_info, True
+            return conversation_info, True
+        except BaseException:
+            if gateway_run:
+                event_service._active_gateway_runs -= 1
+            raise
 
     async def pause_conversation(self, conversation_id: UUID) -> bool:
         event_service = await self._get_or_load_event_service(conversation_id)
@@ -1771,20 +2020,63 @@ class ConversationService:
             self.conversation_worktree_root, stored.workspace.working_dir
         )
 
+    def _delete_broken_conversation_dir(self, conversation_id: UUID) -> bool:
+        conversation_dir = self.conversations_dir / conversation_id.hex
+        if not conversation_dir.is_dir() or conversation_dir.is_symlink():
+            return False
+
+        lease = None
+        generation = None
+        if self.lease_ttl_seconds > 0:
+            lease = ConversationLease(
+                conversation_dir=conversation_dir,
+                owner_instance_id=self.owner_instance_id,
+                ttl_seconds=self.lease_ttl_seconds,
+            )
+            try:
+                generation = lease.claim().generation
+            except ConversationLeaseHeldError:
+                return False
+
+        if safe_rmtree(
+            conversation_dir, f"conversation directory for {conversation_id}"
+        ):
+            return True
+        if lease is not None and generation is not None:
+            lease.release(generation)
+        raise OSError(f"Could not delete conversation {conversation_id}")
+
     async def delete_conversation(self, conversation_id: UUID) -> bool:
         event_services = self._event_services
         if event_services is None:
-            raise ValueError("inactive_service")
-        if (
-            conversation_id not in event_services
-            and conversation_id not in self._conversation_records
-        ):
-            return False
+            raise ServiceInactive()
         async with self._conversation_lifecycle(conversation_id):
-            event_service = await self._get_or_load_event_service_locked(
-                conversation_id,
-                require_runtime_bindings=False,
-            )
+            event_service = event_services.get(conversation_id)
+            record = self._conversation_records.get(conversation_id)
+            if event_service is None or not event_service.is_open():
+                broken = conversation_id in self._broken_metadata
+                if record is not None:
+                    item = await self._catalog_item(conversation_id, record)
+                    broken = isinstance(item, BrokenConversationInfo)
+                if broken:
+                    if not await asyncio.to_thread(
+                        self._delete_broken_conversation_dir, conversation_id
+                    ):
+                        return False
+                    await _delete_journals(conversation_id)
+                    event_services.pop(conversation_id, None)
+                    self._broken_metadata.pop(conversation_id, None)
+                    self._conversation_records.pop(conversation_id, None)
+                    self._credential_bindings.pop(conversation_id, None)
+                    return True
+                if event_service is None and record is None:
+                    return False
+
+            with suppress_capture():
+                event_service = await self._get_or_load_event_service_locked(
+                    conversation_id,
+                    require_runtime_bindings=False,
+                )
             if event_service is None:
                 return False
 
@@ -1794,6 +2086,7 @@ class ConversationService:
                 conversation_info = _compose_webhook_conversation_info(
                     event_service.stored, state
                 )
+                # status-write: webhook payload
                 conversation_info.execution_status = (
                     ConversationExecutionStatus.DELETING
                 )
@@ -1802,6 +2095,10 @@ class ConversationService:
                 logger.warning(
                     f"Failed to notify webhooks for conversation {conversation_id}: {e}"
                 )
+
+            # Tell open sockets the conversation is gone: 4004 is final for
+            # clients, so they stop instead of reconnecting to a 4004.
+            await event_service.close_connections(*CONVERSATION_DELETED_WS_CLOSE)
 
             # Close the event service
             try:
@@ -1826,6 +2123,7 @@ class ConversationService:
                 event_service.conversation_dir,
                 f"conversation directory for {conversation_id}",
             )
+            await _delete_journals(conversation_id)
             worktree_dir = self._worktree_dir(event_service.stored)
             # Forks share their source's worktree; the last one deleted removes it.
             if worktree_dir is not None and not any(
@@ -1853,22 +2151,27 @@ class ConversationService:
         if event_service is None:
             return False
 
-        loop = asyncio.get_running_loop()
         state = await event_service.get_state()
         update: dict[str, Any] = {"updated_at": utc_now()}
         if request.title is not None:
             update["title"] = request.title.strip()
         if request.tags is not None:
             update["tags"] = request.tags
+        # Membership, not None: an explicit null removes the budget limit.
+        budget_updated = "max_budget_per_run" in request.model_fields_set
         # Persist first: a refused write (e.g. lost lease ownership) must leave
         # the in-memory metadata and state untouched.
         await event_service.save_meta(event_service.stored.model_copy(update=update))
         if request.tags is not None:
             # Keep the persisted ConversationState update under the state lock so
             # autosave and state-change callbacks observe a consistent mutation.
-            state = await loop.run_in_executor(
-                None, _update_state_tags_sync, state, request.tags
+            state = await event_service.run_state_op(
+                _update_state_tags_sync, state, request.tags
             )
+        if budget_updated:
+            # base_state.json owns the budget; the event service is loaded
+            # above, so this writes the live state under its lock.
+            await event_service.set_max_budget_per_run(request.max_budget_per_run)
         record = self._conversation_records.get(conversation_id)
         if record is not None:
             record.stored = event_service.stored
@@ -1877,8 +2180,8 @@ class ConversationService:
         # Notify conversation webhooks about the updated conversation. Compose the
         # full-state snapshot under the state lock, but do the synchronous wait in a
         # worker thread so metadata updates cannot block the FastAPI event loop.
-        conversation_info = await loop.run_in_executor(
-            None, _compose_webhook_conversation_info_sync, event_service.stored, state
+        conversation_info = await event_service.run_state_op(
+            _compose_webhook_conversation_info_sync, event_service.stored, state
         )
         await self._notify_conversation_webhooks(conversation_info)
 
@@ -1887,12 +2190,42 @@ class ConversationService:
             updated_fields.append("title")
         if request.tags is not None:
             updated_fields.append("tags")
+        if budget_updated:
+            updated_fields.append("max_budget_per_run")
         logger.info(
             "Successfully updated conversation %s (%s)",
             conversation_id,
             ", ".join(updated_fields),
         )
         return True
+
+    async def list_tagged_conversations(
+        self, key: str, value: str | None = None
+    ) -> list[tuple[StoredConversation, ConversationExecutionStatus]]:
+        """Return conversations whose tag ``key`` equals ``value``, or that
+        carry ``key`` with any value when ``value`` is ``None``.
+
+        Reads the in-memory catalog with refreshed execution statuses, as the
+        status-filtered search does, so no full ``ConversationState`` is
+        loaded. Results are newest-updated first; deleting conversations are
+        left out.
+        """
+        if self._event_services is None:
+            raise ServiceInactive()
+        await self._reconcile_active_records()
+        await self._refresh_execution_statuses()
+        matches = [
+            (record.stored, record.execution_status)
+            for record in self._conversation_records.values()
+            if (
+                key in record.stored.tags
+                if value is None
+                else record.stored.tags.get(key) == value
+            )
+            and record.execution_status != ConversationExecutionStatus.DELETING
+        ]
+        matches.sort(key=lambda item: item[0].updated_at, reverse=True)
+        return matches
 
     async def get_event_service(self, conversation_id: UUID) -> EventService | None:
         return await self._get_or_load_event_service(conversation_id)
@@ -1902,7 +2235,7 @@ class ConversationService:
     ) -> EventService | None:
         """Open append-only event history without acquiring a runtime lease."""
         if self._event_services is None:
-            raise ValueError("inactive_service")
+            raise ServiceInactive()
         record = self._conversation_records.get(conversation_id)
         if record is None:
             return None
@@ -1967,7 +2300,7 @@ class ConversationService:
                 conversation.
         """
         if self._event_services is None:
-            raise ValueError("inactive_service")
+            raise ServiceInactive()
 
         # Reject duplicate fork IDs before fork() writes into its persistence
         # directory. The catalog includes both live and unloaded conversations.
@@ -1991,18 +2324,24 @@ class ConversationService:
                 raise ValueError(f"Conversation with id {fork_id} already exists")
 
             # fork() deep-copies events and state into ``fork_dir``.
-            fork_conv = await asyncio.to_thread(
-                source_conversation.fork,
-                conversation_id=fork_conv_id,
-                tags=tags,
-                reset_metrics=reset_metrics,
-                from_event_id=from_event_id,
+            fork_conv = await source_service.run_state_op(
+                partial(
+                    contextvars.copy_context().run,
+                    source_conversation.fork,
+                    conversation_id=fork_conv_id,
+                    tags=tags,
+                    reset_metrics=reset_metrics,
+                    from_event_id=from_event_id,
+                )
             )
             # Extract the persisted data, then discard the temporary conversation.
             fork_agent = cast(AgentBase, fork_conv.agent)
             fork_workspace = fork_conv.workspace
             fork_conv.delete_on_close = False
-            fork_conv.close()
+            if capture_enabled():
+                await asyncio.to_thread(fork_conv.close)
+            else:
+                fork_conv.close()
 
             # _start_event_service will resume from the persisted fork directory.
             # Copy the source's stored metadata so request-level configuration
@@ -2056,9 +2395,14 @@ class ConversationService:
         resolved agent, but it starts with a fresh event history: ``task`` is
         delivered as the child's first user message. With
         ``isolation="worktree"`` the child runs in a git worktree carved from
-        the parent's workspace when that workspace is a git repository;
-        otherwise (or with ``isolation="shared"``) it shares the parent's
-        directory. The link is recorded via ``parent_conversation_id``.
+        the parent's workspace when that workspace is a git repository with
+        a usable base commit; otherwise (or with ``isolation="shared"``) it
+        shares the parent's directory. The link is recorded via
+        ``parent_conversation_id``.
+
+        In a project, the coordinator starts workers instead (see
+        :meth:`ProjectService.start_worker`): a worker runs an agent profile,
+        not a copy of the coordinator's agent.
 
         Returns ``None`` when *parent_id* does not exist.
 
@@ -2067,26 +2411,37 @@ class ConversationService:
                 Nothing is persisted in that case.
         """
         if self._event_services is None:
-            raise ValueError("inactive_service")
+            raise ServiceInactive()
 
         parent_service = await self._get_or_load_event_service(parent_id)
         if parent_service is None:
             return None
+
+        # Only a member of an existing project, with Projects on, starts
+        # workers; any other conversation starts an ordinary child.
+        if await self.projects.member_of(parent_service.stored.tags) is not None:
+            return await self.projects.start_worker(parent_service, request)
 
         # Admission first, as in a normal start: a full server refuses the
         # launch before a worktree or the child's persistence directory exists.
         with await RunSlot.acquire(self._run_semaphore) as run_slot:
             parent_stored = parent_service.stored
             parent_agent = cast(AgentBase, parent_service.get_conversation().agent)
+            # A child spends under the same cap as its parent.
+            max_budget_per_run = parent_service.get_conversation().max_budget_per_run
             child_id = uuid4()
 
             # Reuse the worktree machinery of a regular start: a worktree is
             # planned (and its guidance appended to the child's agent) only when
-            # the parent workspace is a git repository; otherwise the child
-            # shares it.
+            # the parent workspace has a usable git base commit; otherwise
+            # the child shares it.
             worktree = (
-                _plan_conversation_worktree(
-                    parent_stored.workspace, child_id, self.conversation_worktree_root
+                await self._run_worktree_git(
+                    _plan_conversation_worktree,
+                    parent_stored.workspace,
+                    child_id,
+                    self.conversation_worktree_root,
+                    None,
                 )
                 if request.isolation == "worktree"
                 else None
@@ -2101,7 +2456,7 @@ class ConversationService:
                 )
             )
             workspace = (
-                _create_conversation_worktree(worktree)
+                await self._run_worktree_git(_create_conversation_worktree, worktree)
                 if worktree is not None
                 else parent_stored.workspace
             )
@@ -2124,9 +2479,12 @@ class ConversationService:
                 child_stored,
                 launched,
                 run_slot=run_slot,
+                max_budget_per_run=max_budget_per_run,
                 initial_message=Message(
                     role="user", content=[TextContent(text=request.task)]
                 ),
+                # The parent's agent wrote the task, not the user.
+                initial_sender=conversation_sender(parent_id),
             )
 
         return StartChildConversationResponse(
@@ -2167,9 +2525,12 @@ class ConversationService:
             max_workers=self.max_concurrent_runs,
             thread_name_prefix="conversation-run",
         )
+        self._title_executor = TitleExecutor()
         self._run_semaphore = asyncio.Semaphore(self.max_concurrent_runs)
         self._event_services = {}
-        self._conversation_records = await asyncio.to_thread(self._load_catalog_sync)
+        self._conversation_records, self._broken_metadata = await asyncio.to_thread(
+            self._load_catalog_sync
+        )
 
         # Initialize conversation webhook subscribers
         self._conversation_webhook_subscribers = [
@@ -2206,7 +2567,10 @@ class ConversationService:
             self._eviction_task = asyncio.create_task(
                 self._evict_idle_conversations_loop()
             )
+        if self.reconcile_projects_on_start:
+            self.projects.catch_up()
 
+        self._trajectory_uploader = TrajectoryUploader.start(self.session_api_key)
         return self
 
     async def _renew_all_leases_loop(self) -> None:
@@ -2295,6 +2659,7 @@ class ConversationService:
                         pending.setdefault(secret_name, binding)
 
     async def __aexit__(self, exc_type, exc_value, traceback):
+        await self.projects.close()
         if self._eviction_task is not None:
             self._eviction_task.cancel()
             with suppress(asyncio.CancelledError):
@@ -2312,6 +2677,14 @@ class ConversationService:
             if event_services is None:
                 return
             services = tuple(event_services.items())
+            # "Service restart": clients reconnect once the server is back.
+            await asyncio.gather(
+                *[
+                    event_service.close_connections(*SERVER_SHUTDOWN_WS_CLOSE)
+                    for _, event_service in services
+                ],
+                return_exceptions=True,
+            )
             results = await asyncio.gather(
                 *[
                     event_service.__aexit__(exc_type, exc_value, traceback)
@@ -2347,9 +2720,15 @@ class ConversationService:
                 self._event_services = None
                 self._conversation_records = {}
                 self._credential_bindings = {}
+        if self._trajectory_uploader is not None:
+            await self._trajectory_uploader.close()
+            self._trajectory_uploader = None
         if self._run_executor is not None:
             self._run_executor.shutdown(wait=False)
             self._run_executor = None
+        if self._title_executor is not None and not failures:
+            self._title_executor.shutdown(wait=False, cancel_futures=True)
+            self._title_executor = None
         if failures:
             assert self._event_services is not None
             for event_service in self._event_services.values():
@@ -2368,33 +2747,26 @@ class ConversationService:
             raise credential_failure or failures[0]
 
     @classmethod
-    def get_instance(cls, config: Config) -> "ConversationService":
-        # Initialise the settings-store singleton with the server cipher before
-        # any conversation handler can call get_settings_store() without config.
-        from openhands.agent_server.mcp_oauth_store import (
-            create_settings_backed_mcp_tool_provider,
-        )
-        from openhands.agent_server.persistence import (
-            get_secrets_store,
-            get_settings_store,
-        )
-
-        get_settings_store(config)
+    def get_instance(
+        cls, config: Config, stores: ServerStores
+    ) -> "ConversationService":
         return ConversationService(
             conversations_dir=config.conversations_path,
             webhook_specs=config.webhooks,
-            session_api_key=(
-                config.session_api_keys[0] if config.session_api_keys else None
-            ),
+            session_api_key=primary_session_api_key(config),
             cipher=config.cipher,
-            mcp_tool_provider=create_settings_backed_mcp_tool_provider(config),
-            secrets_store=get_secrets_store(config),
+            mcp_tool_provider=create_settings_backed_mcp_tool_provider(
+                config, stores.settings
+            ),
+            stores=stores,
             max_concurrent_runs=config.max_concurrent_runs,
             lease_ttl_seconds=config.lease_ttl_seconds,
             conversation_idle_ttl_seconds=config.conversation_idle_ttl_seconds,
             conversation_worktree_root=config.conversation_worktree_root,
             acp_skill_sourcing=config.acp_skill_sourcing,
             enable_browser=config.enable_browser,
+            registered_marketplaces=config.registered_marketplaces,
+            reconcile_projects_on_start=True,
         )
 
     async def _start_event_service(
@@ -2404,10 +2776,12 @@ class ConversationService:
         is_new_conversation: bool = False,
         launched: LaunchedAgent | None = None,
         persisted_agent: AgentBase | None = None,
+        max_budget_per_run: float | None = None,
+        gateway_run: bool = False,
     ) -> EventService:
         event_services = self._event_services
         if event_services is None:
-            raise ValueError("inactive_service")
+            raise ServiceInactive()
 
         # A new conversation starts with the ``launched`` agent (meta.json does
         # not carry it). Otherwise the agent is read from base_state.json, and
@@ -2420,6 +2794,7 @@ class ConversationService:
             stored=stored,
             conversations_dir=self.conversations_dir,
             agent=launched.agent if launched is not None else None,
+            initial_max_budget_per_run=max_budget_per_run,
             cipher=self._cipher_for(stored.id),
             mcp_tool_provider=self.mcp_tool_provider,
             credential_bindings=credential_bindings,
@@ -2429,7 +2804,10 @@ class ConversationService:
         # Lease renewal is handled by the centralized
         # _renew_all_leases_loop task on ConversationService.
         event_service._external_lease_renewal = True
+        if gateway_run:
+            event_service._active_gateway_runs += 1
         event_service._run_executor = self._run_executor
+        event_service._title_executor = self._title_executor
         event_service._run_semaphore = self._run_semaphore
 
         try:
@@ -2440,9 +2818,16 @@ class ConversationService:
             await event_service.subscribe_to_events(
                 _EventSubscriber(service=event_service)
             )
+            if PROJECT_TAG_KEY in stored.tags:
+                await self.projects.watch(event_service)
             if stored.autotitle and stored.title is None:
                 await event_service.subscribe_to_events(
-                    AutoTitleSubscriber(service=event_service)
+                    AutoTitleSubscriber(
+                        service=event_service,
+                        llm_profile_store=(
+                            self.stores.llm_profiles if self.stores else None
+                        ),
+                    )
                 )
             await self._maybe_subscribe_telemetry(
                 event_service, stored, is_new_conversation=is_new_conversation
@@ -2466,8 +2851,9 @@ class ConversationService:
             # even if the system is not shut down gracefully
             await event_service.save_meta()
             if self._event_services is not event_services:
-                raise ValueError("inactive_service")
-        except Exception:
+                raise ServiceInactive()
+            state = await event_service.get_state()
+        except BaseException:
             try:
                 await event_service.close()
             except Exception as close_error:
@@ -2483,7 +2869,6 @@ class ConversationService:
             raise
 
         event_services[stored.id] = event_service
-        state = await event_service.get_state()
         self._conversation_records[stored.id] = _ConversationRecord(
             stored=event_service.stored,
             execution_status=state.execution_status,
@@ -2606,6 +2991,11 @@ class _EventSubscriber(Subscriber):
         update_last_execution_time()
 
 
+async def _delete_journals(conversation_id: UUID) -> None:
+    if capture_enabled():
+        await asyncio.to_thread(delete_journals, str(conversation_id))
+
+
 @observe(
     name="conversation.generate_title",
     ignore_inputs=["conversation", "llm", "on_error"],
@@ -2619,27 +3009,33 @@ def _generate_title_traced(
     llm: LLM | None,
     max_length: int,
     on_error: Callable[[Exception], None] | None = None,
+    prompt: str | None = None,
 ) -> str:
     call_context = (
         conversation.get_llm_call_context() if conversation else LLMCallContext()
     )
-    return generate_title_from_message(
-        message, llm, max_length, call_context=call_context, on_error=on_error
-    )
+    with bind_capture(conversation):
+        return generate_title_from_message(
+            message,
+            llm,
+            max_length,
+            call_context=call_context,
+            on_error=on_error,
+            prompt=prompt,
+        )
 
 
 @dataclass
 class AutoTitleSubscriber(Subscriber):
     service: EventService
+    # Where ``title_llm_profile`` is looked up; ``None`` leaves titling to the
+    # agent's own LLM.
+    llm_profile_store: LLMProfileStore | None = None
 
     async def __call__(self, event: Event) -> None:
         # Only act on incoming user messages
         if not isinstance(event, MessageEvent) or event.source != "user":
             return
-        # Guard: skip if a title was already set (e.g. by a concurrent task)
-        if self.service.stored.title is not None:
-            return
-
         # Extract the message text now, before spawning the background task,
         # to avoid a race where the event hasn't been persisted to the events
         # list yet when title generation tries to read it.
@@ -2647,45 +3043,35 @@ class AutoTitleSubscriber(Subscriber):
         if not message_text:
             return
 
-        # Precedence: title_llm_profile (if configured and loads) → agent.llm →
-        # truncation. This keeps auto-titling non-breaking for consumers who
-        # don't configure title_llm_profile.
         conversation = self.service._conversation
-        title_llm = self._load_title_llm()
-        if title_llm is None:
-            title_llm = conversation.agent.llm if conversation else None
 
-        # Surface an LLM failure during auto-titling to the UI (issue #16686);
-        # generation itself stays non-fatal and falls back to truncation.
         def _on_title_error(exc: Exception) -> None:
-            self.service._publish_error_event_sync(exc)
+            if not self.service._closing and self.service.stored.title is None:
+                self.service._publish_error_event_sync(exc)
 
-        async def _generate_and_save() -> None:
-            try:
-                loop = asyncio.get_running_loop()
-                title = await loop.run_in_executor(
-                    None,
-                    _generate_title_traced,
-                    conversation,
-                    message_text,
-                    title_llm,
-                    50,
-                    _on_title_error,
-                )
-                if title and self.service.stored.title is None:
-                    await self.service.save_meta(
-                        self.service.stored.model_copy(
-                            update={"title": title, "updated_at": utc_now()}
-                        )
-                    )
-            except Exception:
-                logger.warning(
-                    f"Auto-title generation failed for "
-                    f"conversation {self.service.stored.id}",
-                    exc_info=True,
-                )
+        def _generate(title_llm: LLM | None) -> str | None:
+            if self.service.stored.title is not None:
+                return None
+            return _generate_title_traced(
+                conversation,
+                message_text,
+                title_llm,
+                50,
+                _on_title_error,
+                self.service.stored.prompt,
+            )
 
-        asyncio.create_task(_generate_and_save())
+        async def _generate_with_profile() -> str | None:
+            title_llm = await run_store(self._load_title_llm)
+            if title_llm is None and conversation is not None:
+                title_llm = conversation.agent.llm
+            title = await self.service._run_title(
+                partial(_generate, title_llm),
+                allow_queue=True,
+            )
+            return title if title is not None else generate_fallback_title(message_text)
+
+        self.service.schedule_auto_title(_generate_with_profile)
 
     def _load_title_llm(self) -> LLM | None:
         """Load the LLM for title generation from profile store.
@@ -2696,16 +3082,12 @@ class AutoTitleSubscriber(Subscriber):
             falls back to the agent's LLM (and then to message truncation).
         """
         profile_name = self.service.stored.title_llm_profile
-        if not profile_name:
+        if not profile_name or self.llm_profile_store is None:
             return None
 
         try:
-            from openhands.agent_server.persistence.store import (
-                get_llm_profile_store,
-            )
-
-            profile_store = get_llm_profile_store()
-            return profile_store.load(profile_name, cipher=self.service.cipher)
+            store = self.llm_profile_store.with_cipher(self.service.cipher)
+            return store.load(profile_name)
         except (FileNotFoundError, ValueError) as e:
             logger.warning(
                 f"Failed to load title LLM profile '{profile_name}': {e}. "
@@ -2722,6 +3104,7 @@ class WebhookSubscriber(Subscriber):
     session_api_key: str | None = None
     queue: list[Event] = field(default_factory=list)
     _flush_timer: asyncio.Task | None = field(default=None, init=False)
+    _post_task: asyncio.Task | None = field(default=None, init=False)
     _post_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
     _queue_sizes: list[int] = field(default_factory=list, init=False)
     _queue_bytes: int = field(default=0, init=False)
@@ -2745,14 +3128,17 @@ class WebhookSubscriber(Subscriber):
         self._enqueue(event)
 
         if self._buffer_full():
-            if self._post_lock.locked():
-                # The in-flight _post_events re-checks the buffer when it is
-                # done and re-arms the timer if a post fails.
+            if self._post_lock.locked() or self._post_in_flight():
                 self._start_flush_timer()
                 return
             # Cancel timer since we're flushing due to buffer size
             self._cancel_flush_timer()
-            await self._post_events()
+            # Post in the background: the event's publish future must not wait
+            # for the receiver, because a run's wrap-up waits for pending
+            # publishes before it clears itself, and a slow receiver would keep
+            # a finished conversation answering 409 to POST /run.
+            self._post_task = asyncio.create_task(self._post_events())
+            self._post_task.add_done_callback(self._log_post_failure)
         elif self.queue:
             self._start_flush_timer()
 
@@ -2762,8 +3148,26 @@ class WebhookSubscriber(Subscriber):
         # Cancel any pending flush timer
         self._cancel_flush_timer()
 
+        # Let a background post finish so close() still delivers in order.
+        post_task = self._post_task
+        if post_task is not None and not post_task.done():
+            await asyncio.wait({post_task})
+
         if self.queue:
             await self._post_events()
+
+    def _post_in_flight(self) -> bool:
+        return self._post_task is not None and not self._post_task.done()
+
+    def _log_post_failure(self, task: asyncio.Task) -> None:
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.error(
+                f"Webhook post for conversation {self.conversation_id.hex} failed",
+                exc_info=exc,
+            )
 
     async def _post_events(self):
         """Post bounded batches serially until the queue is empty or a post fails."""
@@ -2833,7 +3237,7 @@ class WebhookSubscriber(Subscriber):
         # mode="json" makes types such as set and SecretStr JSON-safe.
         if hasattr(event, "model_dump"):
             return event.model_dump(mode="json")
-        return event.__dict__
+        return dict(event.__dict__)
 
     @classmethod
     def _event_size(cls, event: Event) -> int:
@@ -3000,20 +3404,3 @@ class ConversationWebhookSubscriber:
                         f"{conversations_url} after {self.spec.num_retries + 1} "
                         f"attempts. Response: {response_content}"
                     )
-
-
-_conversation_service: ConversationService | None = None
-
-
-def get_default_conversation_service() -> ConversationService:
-    global _conversation_service
-    if _conversation_service:
-        return _conversation_service
-
-    from openhands.agent_server.config import (
-        get_default_config,
-    )
-
-    config = get_default_config()
-    _conversation_service = ConversationService.get_instance(config)
-    return _conversation_service

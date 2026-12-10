@@ -355,8 +355,13 @@ def load_all_skills(
     sandbox_exposed_urls: list[ExposedUrlData] | None = None,
     marketplace_path: str | None = DEFAULT_MARKETPLACE_PATH,
     registered_marketplaces: list[MarketplaceRegistration] | None = None,
+    load_registered_marketplaces: bool | None = None,
 ) -> SkillLoadResult:
-    """Merge skills: sandbox < marketplace < public < user < org < project."""
+    """Merge skills: sandbox < marketplace < public < user < org < project.
+
+    ``load_registered_marketplaces=None`` keeps the legacy coupling of
+    registered-marketplace loading to ``load_public``.
+    """
     sources: dict[str, int] = {}
     skill_lists: list[list[Skill]] = []
 
@@ -369,6 +374,8 @@ def load_all_skills(
     sources["sandbox"] = len(sandbox_skills)
     skill_lists.append(sandbox_skills)
 
+    if load_registered_marketplaces is None:
+        load_registered_marketplaces = load_public
     auto_load_registrations = [
         registration
         for registration in registered_marketplaces or []
@@ -376,7 +383,7 @@ def load_all_skills(
     ]
 
     marketplace_skills: list[Skill] = []
-    if load_public and auto_load_registrations:
+    if load_registered_marketplaces and auto_load_registrations:
         marketplace_skills = load_registered_marketplace_skills(auto_load_registrations)
     sources["registered_marketplaces"] = len(marketplace_skills)
     skill_lists.append(marketplace_skills)
@@ -437,7 +444,7 @@ def discover_profile_skills() -> list[Skill]:
     """Skill catalog an OpenHands profile launches with (#4017).
 
     Returns the merged user + public skills — the deterministic sources of
-    :func:`load_all_skills`. ``resolve_agent_profile`` keeps all of them except
+    :func:`load_all_skills`. ``openhands.sdk.launch.resolve`` keeps all of them except
     the profile's ``disabled_skills`` deny-list. ``load_all_skills`` already
     absorbs and logs benign per-source failures, so this does not swallow errors:
     an unexpected failure propagates rather than silently resolving the profile

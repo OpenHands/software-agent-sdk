@@ -222,16 +222,19 @@ class TaskManager:
             with detached_delegate_context() as link:
                 conversation = LocalConversation(
                     agent=worker_agent,
+                    secrets=self.parent_conversation.state.secret_registry.secret_sources,
                     workspace=self.parent_conversation.state.workspace.working_dir,
                     persistence_dir=self._persistence_dir,
                     conversation_id=conversation_id,
                     hook_config=factory.definition.hooks,
+                    _enable_turn_pickup=False,
                     _parent_llm_call_context=(
                         self.parent_conversation.get_llm_call_context()
                     ),
                     mcp_tool_provider=self.parent_conversation._mcp_tool_provider,
                     _mcp_config_from_parent=True,
                     delete_on_close=True,
+                    prompt_cache_key=str(self.parent_conversation.state.id),
                     observability_metadata=self._delegate_observability_metadata(
                         task_id=resume, subagent_type=subagent_type, link=link
                     ),
@@ -326,6 +329,7 @@ class TaskManager:
         with detached_delegate_context() as link:
             return LocalConversation(
                 agent=worker_agent,
+                secrets=parent.state.secret_registry.secret_sources,
                 workspace=parent.state.workspace.working_dir,
                 visualizer=visualizer,
                 persistence_dir=self._persistence_dir,
@@ -333,6 +337,7 @@ class TaskManager:
                 max_iteration_per_run=max_iteration_per_run,
                 max_budget_per_run=max_budget_per_run,
                 hook_config=hook_config,
+                _enable_turn_pickup=False,
                 _parent_llm_call_context=parent.get_llm_call_context(),
                 mcp_tool_provider=parent._mcp_tool_provider,
                 _mcp_config_from_parent=True,
