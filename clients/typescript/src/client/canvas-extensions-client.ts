@@ -1,5 +1,6 @@
 import { HttpClient } from './http-client';
 import type { ApiKeyProvider, AuthScheme } from './credentials';
+import { trimTrailingSlashes } from './url-utils';
 import type {
   AgentServerAppBackendSessionResponse,
   AgentServerCanvasBackendDataDeleteResponse,
@@ -27,9 +28,12 @@ export class CanvasExtensionsClient {
   private readonly appBackendClient?: HttpClient;
 
   constructor(options: CanvasExtensionsClientOptions) {
-    this.host = options.host.replace(/\/+$/, '');
+    this.host = trimTrailingSlashes(options.host);
     this.apiKey = options.apiKey;
-    this.appBackendIngressUrl = options.appBackendIngressUrl?.replace(/\/+$/, '');
+    this.appBackendIngressUrl =
+      options.appBackendIngressUrl === undefined
+        ? undefined
+        : trimTrailingSlashes(options.appBackendIngressUrl);
     const timeout = options.timeout || 60000;
     this.client = new HttpClient({
       baseUrl: this.host,

@@ -21,6 +21,7 @@ import { SkillsClient } from './skills-client';
 import { SubAgentsClient } from './sub-agents-client';
 import { ToolClient } from './tool-client';
 import { VSCodeClient } from './vscode-client';
+import { trimTrailingSlashes } from './url-utils';
 import { WorkspacesClient } from './workspaces-client';
 
 export type OpenHandsClientKind = 'agent-server' | 'cloud';
@@ -78,7 +79,7 @@ export abstract class OpenHandsClient {
   protected readonly timeout: number;
 
   constructor(options: OpenHandsClientOptions) {
-    this.host = options.host.replace(/\/+$/, '');
+    this.host = trimTrailingSlashes(options.host);
     this.apiKey = options.apiKey;
     this.timeout = options.timeout || 60000;
   }
@@ -203,7 +204,10 @@ export class AgentServerClient extends OpenHandsClient {
   }
 
   async request<TResponse = unknown>(options: OpenHandsRequestOptions): Promise<TResponse> {
-    const host = options.hostOverride?.replace(/\/+$/, '') ?? this.host;
+    const host =
+      (options.hostOverride === undefined
+        ? undefined
+        : trimTrailingSlashes(options.hostOverride)) ?? this.host;
     const usesClientCredentials =
       options.authMode !== 'none' && options.authMode !== 'session-api-key';
     const client =
