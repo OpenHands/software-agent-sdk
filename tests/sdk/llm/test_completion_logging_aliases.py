@@ -14,6 +14,7 @@ from openhands.sdk import Message, TextContent
 from openhands.sdk.llm import LLM
 from openhands.sdk.llm.utils.metrics import Metrics
 from openhands.sdk.llm.utils.telemetry import Telemetry
+from openhands.sdk.settings import OpenHandsAgentSettings
 from tests.conftest import create_mock_litellm_response
 
 
@@ -86,9 +87,7 @@ def test_persisted_round_trip_uses_only_new_key():
 
 
 def test_old_llm_key_loads_inside_agent_settings():
-    from openhands.sdk.settings import AgentSettings
-
-    settings = AgentSettings.model_validate(
+    settings = OpenHandsAgentSettings.model_validate(
         {"llm": {"model": "gpt-4o", "log_completions": True}}
     )
     assert settings.llm.log_completions_to_file is True
