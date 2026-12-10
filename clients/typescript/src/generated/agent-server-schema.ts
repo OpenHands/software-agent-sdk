@@ -8323,14 +8323,6 @@ export type LlmInput = {
     [key: string]: unknown;
   };
   /**
-   * Log Completions
-   *
-   * Deprecated alias for log_completions_to_file. Deprecated since v1.63.0 and scheduled for removal in v1.68.0.
-   *
-   * @deprecated
-   */
-  log_completions?: boolean;
-  /**
    * Log Completions Folder
    *
    * The folder to log LLM completions to. Required if log_completions_to_file is True.
@@ -8672,14 +8664,6 @@ export type LlmOutput = {
   litellm_extra_body?: {
     [key: string]: unknown;
   };
-  /**
-   * Log Completions
-   *
-   * Deprecated alias for log_completions_to_file. Deprecated since v1.63.0 and scheduled for removal in v1.68.0.
-   *
-   * @deprecated
-   */
-  log_completions?: boolean;
   /**
    * Log Completions Folder
    *
@@ -21433,14 +21417,6 @@ export type LlmInputWritable = {
     [key: string]: unknown;
   };
   /**
-   * Log Completions
-   *
-   * Deprecated alias for log_completions_to_file. Deprecated since v1.63.0 and scheduled for removal in v1.68.0.
-   *
-   * @deprecated
-   */
-  log_completions?: boolean;
-  /**
    * Log Completions Folder
    *
    * The folder to log LLM completions to. Required if log_completions_to_file is True.
@@ -21776,14 +21752,6 @@ export type LlmOutputWritable = {
   litellm_extra_body?: {
     [key: string]: unknown;
   };
-  /**
-   * Log Completions
-   *
-   * Deprecated alias for log_completions_to_file. Deprecated since v1.63.0 and scheduled for removal in v1.68.0.
-   *
-   * @deprecated
-   */
-  log_completions?: boolean;
   /**
    * Log Completions Folder
    *

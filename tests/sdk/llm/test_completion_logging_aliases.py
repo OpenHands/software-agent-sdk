@@ -1,13 +1,11 @@
-"""Regression tests for the log_completions_to_file / completion_logging_enabled
-rename and its deprecated aliases (log_completions, Telemetry.log_enabled).
+"""Tests for the log_completions_to_file / completion_logging_enabled names and
+loading of payloads that still use the removed log_completions / log_enabled keys.
 """
 
 import contextlib
 import json
-import warnings
 
 import pytest
-from deprecation import DeprecatedWarning
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -20,12 +18,9 @@ from tests.conftest import create_mock_litellm_response
 
 
 @pytest.fixture(autouse=True)
-def deprecation_release(monkeypatch):
+def disable_observability(monkeypatch):
     monkeypatch.setattr(
         "openhands.sdk.observability.laminar.should_enable_observability", lambda: False
-    )
-    monkeypatch.setattr(
-        "openhands.sdk.utils.deprecation._current_version", lambda: "1.63.0"
     )
 
 
@@ -33,56 +28,93 @@ def _llm(**kwargs) -> LLM:
     return LLM(model="gpt-4o", usage_id="test", **kwargs)
 
 
-def test_canonical_name_defaults_false_no_warning():
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        llm = _llm()
-    assert llm.log_completions_to_file is False
-    assert llm.log_completions is False
+def test_canonical_name_defaults_false():
+    assert _llm().log_completions_to_file is False
+    assert Telemetry(metrics=Metrics(model_name="test")).completion_logging_enabled is (
+        False
+    )
 
 
-def test_canonical_name_only_no_warning():
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        llm = _llm(log_completions_to_file=True)
-    assert llm.log_completions_to_file is True
-    assert llm.log_completions is True
+def test_canonical_name_only():
+    assert _llm(log_completions_to_file=True).log_completions_to_file is True
 
 
-def test_old_name_only_sets_new_field_and_warns():
-    with pytest.warns(DeprecatedWarning):
-        llm = LLM(model="gpt-4o", usage_id="test", log_completions=True)
-    assert llm.log_completions_to_file is True
-
-
-def test_old_and_new_equal_values_allowed_without_warning():
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", DeprecatedWarning)
-        llm = _llm(log_completions=True, log_completions_to_file=True)
-    assert llm.log_completions_to_file is True
-
-
-def test_old_and_new_conflicting_values_raise():
-    with pytest.raises(ValueError, match="Conflicting values"):
-        _llm(log_completions=True, log_completions_to_file=False)
-
-
-def test_serialization_includes_legacy_key_for_old_consumers():
-    llm = _llm(log_completions_to_file=True)
-    dumped = llm.model_dump(mode="json")
+def test_serialization_omits_removed_keys():
+    dumped = _llm(log_completions_to_file=True).model_dump(mode="json")
     assert dumped["log_completions_to_file"] is True
-    assert dumped["log_completions"] is True
+    assert "log_completions" not in dumped
+    telemetry = Telemetry(
+        metrics=Metrics(model_name="test"), completion_logging_enabled=True
+    )
+    assert "log_enabled" not in telemetry.model_dump(mode="json")
 
 
-def test_old_round_trip_from_persisted_json():
-    old_payload = {
-        "model": "gpt-4o",
-        "usage_id": "test",
-        "log_completions": True,
-    }
-    with pytest.warns(DeprecatedWarning):
-        llm = LLM.model_validate(old_payload)
-    assert llm.log_completions_to_file is True
+@pytest.mark.parametrize("value", [True, False, "true", "false", 1, 0])
+def test_llm_old_log_completions_key_maps_to_new_field(value):
+    expected = value in (True, "true", 1)
+    llm = LLM.model_validate(
+        {"model": "gpt-4o", "usage_id": "t", "log_completions": value}
+    )
+    assert llm.log_completions_to_file is expected
+    assert llm.telemetry.completion_logging_enabled is expected
+    assert "log_completions" not in llm.model_dump()
+
+
+def test_llm_old_key_never_overrides_new_field():
+    llm = LLM.model_validate(
+        {
+            "model": "gpt-4o",
+            "usage_id": "t",
+            "log_completions": True,
+            "log_completions_to_file": False,
+        }
+    )
+    assert llm.log_completions_to_file is False
+
+
+def test_llm_from_persisted_old_payload():
+    saved = {"model": "gpt-4o", "usage_id": "t", "log_completions": True}
+    assert LLM.from_persisted(saved).log_completions_to_file is True
+
+
+def test_persisted_round_trip_uses_only_new_key():
+    llm = _llm(log_completions_to_file=True)
+    saved = json.loads(json.dumps(llm.to_persisted()))
+    assert saved["log_completions_to_file"] is True
+    assert "log_completions" not in saved
+    assert LLM.from_persisted(saved).log_completions_to_file is True
+
+
+def test_old_llm_key_loads_inside_agent_settings():
+    from openhands.sdk.settings import AgentSettings
+
+    settings = AgentSettings.model_validate(
+        {"llm": {"model": "gpt-4o", "log_completions": True}}
+    )
+    assert settings.llm.log_completions_to_file is True
+
+
+def test_telemetry_old_log_enabled_key_maps_to_new_field():
+    telemetry = Telemetry.model_validate(
+        {
+            "model_name": "gpt-4o",
+            "log_enabled": True,
+            "metrics": Metrics(model_name="x"),
+        }
+    )
+    assert telemetry.completion_logging_enabled is True
+    assert "log_enabled" not in telemetry.model_dump()
+
+
+def test_telemetry_old_key_never_overrides_new_field():
+    telemetry = Telemetry.model_validate(
+        {
+            "log_enabled": True,
+            "completion_logging_enabled": False,
+            "metrics": Metrics(model_name="x"),
+        }
+    )
+    assert telemetry.completion_logging_enabled is False
 
 
 @pytest.mark.parametrize("deep", [False, True])
@@ -107,45 +139,6 @@ def test_model_copy_with_new_name_updates_telemetry(deep: bool):
     assert llm.telemetry.completion_logging_enabled is False
 
 
-@pytest.mark.parametrize("deep", [False, True])
-def test_model_copy_with_old_name_updates_new_field_and_warns(deep: bool):
-    llm = _llm()
-    with pytest.warns(DeprecatedWarning):
-        copied = llm.model_copy(deep=deep, update={"log_completions": True})
-    assert copied.log_completions_to_file is True
-    assert copied.telemetry.completion_logging_enabled is True
-    assert llm.telemetry.completion_logging_enabled is False
-
-
-def test_model_copy_conflicting_names_raise():
-    llm = _llm()
-    with pytest.raises(ValueError, match="Conflicting values"):
-        llm.model_copy(
-            update={"log_completions": True, "log_completions_to_file": False}
-        )
-
-
-def test_telemetry_old_kwarg_sets_new_field_and_warns():
-    with pytest.warns(DeprecatedWarning):
-        telemetry = Telemetry(
-            model_name="gpt-4o", log_enabled=True, metrics=Metrics(model_name="gpt-4o")
-        )
-    assert telemetry.completion_logging_enabled is True
-    assert telemetry.log_enabled is True
-
-
-def test_telemetry_conflicting_names_raise():
-    with pytest.raises(ValueError, match="Conflicting values"):
-        Telemetry.model_validate(
-            {
-                "model_name": "gpt-4o",
-                "log_enabled": True,
-                "completion_logging_enabled": False,
-                "metrics": Metrics(model_name="gpt-4o"),
-            }
-        )
-
-
 def test_telemetry_callback_path_independent_of_tracing():
     """Completion logging via callback fires regardless of OTel tracing config."""
     calls: list[tuple[str, str]] = []
@@ -163,39 +156,6 @@ def test_telemetry_callback_path_independent_of_tracing():
     assert "CALLBACK_OK" in calls[0][1]
 
 
-@pytest.mark.parametrize("value", ["false", "0", 0, False])
-def test_old_false_values_keep_logging_disabled(value):
-    with pytest.warns(DeprecatedWarning):
-        llm = _llm(log_completions=value)
-    assert llm.log_completions_to_file is False
-    with pytest.warns(DeprecatedWarning):
-        telemetry = Telemetry.model_validate(
-            {"log_enabled": value, "metrics": Metrics(model_name="test")}
-        )
-    assert telemetry.completion_logging_enabled is False
-
-
-def test_old_attributes_remain_assignable():
-    llm = _llm()
-    with pytest.warns(DeprecatedWarning):
-        llm.log_completions = True
-    assert llm.log_completions_to_file is True
-    telemetry = Telemetry(metrics=Metrics(model_name="test"))
-    with pytest.warns(DeprecatedWarning):
-        telemetry.log_enabled = True
-    assert telemetry.completion_logging_enabled is True
-
-
-def test_persisted_configuration_retains_legacy_enabled_key():
-    llm = _llm(log_completions_to_file=True)
-    saved = json.loads(json.dumps(llm.to_persisted()))
-    assert saved["log_completions"] is True
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", DeprecatedWarning)
-        restored = LLM.from_persisted(saved)
-    assert restored.log_completions_to_file is True
-
-
 def test_new_public_option_writes_completion_file(monkeypatch, tmp_path):
     monkeypatch.setattr(
         "openhands.sdk.llm.llm.litellm_completion",
@@ -211,14 +171,6 @@ def test_new_public_option_writes_completion_file(monkeypatch, tmp_path):
     files = list(tmp_path.iterdir())
     assert len(files) == 1
     assert "RENAMED_FILE_OK" in files[0].read_text()
-
-
-def test_telemetry_model_copy_accepts_old_update_name():
-    telemetry = Telemetry(metrics=Metrics(model_name="test"))
-    with pytest.warns(DeprecatedWarning):
-        copied = telemetry.model_copy(update={"log_enabled": True})
-    assert copied.completion_logging_enabled is True
-    assert telemetry.completion_logging_enabled is False
 
 
 def test_copied_telemetry_preserves_original_active_span(monkeypatch):
@@ -254,46 +206,7 @@ def test_copied_telemetry_preserves_original_active_span(monkeypatch):
         (Telemetry, "completion_logging_enabled", "log_enabled"),
     ],
 )
-def test_schemas_keep_deprecated_aliases(model, canonical, legacy, mode):
+def test_schemas_omit_removed_keys(model, canonical, legacy, mode):
     properties = model.model_json_schema(mode=mode)["properties"]
     assert properties[canonical]["type"] == "boolean"
-    assert properties[legacy]["type"] == "boolean"
-    assert properties[legacy]["deprecated"] is True
-
-
-def test_omitted_and_default_aliases_stay_excluded_when_requested():
-    llm = _llm()
-    for data in (
-        llm.model_dump(exclude_unset=True),
-        llm.model_dump(exclude_defaults=True),
-    ):
-        assert "log_completions" not in data
-        assert "log_completions_to_file" not in data
-
-
-def test_canonical_assignment_keeps_old_wire_value_enabled():
-    llm = _llm()
-    llm.log_completions_to_file = True
-    assert llm.model_dump()["log_completions"] is True
-
-
-@pytest.mark.parametrize("enabled", [False, True])
-def test_canonical_configuration_round_trips_without_alias_warning(enabled):
-    llm = _llm(log_completions_to_file=enabled)
-    telemetry = Telemetry(
-        metrics=Metrics(model_name="test"), completion_logging_enabled=enabled
-    )
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", DeprecatedWarning)
-        restored_llm = LLM.model_validate(llm.model_dump())
-        copied_llm = llm.model_copy(
-            update={"log_completions_to_file": enabled, "log_completions": enabled}
-        )
-        restored_telemetry = Telemetry.model_validate(telemetry.model_dump())
-        copied_telemetry = telemetry.model_copy(
-            update={"completion_logging_enabled": enabled, "log_enabled": enabled}
-        )
-    assert restored_llm.log_completions_to_file is enabled
-    assert copied_llm.log_completions_to_file is enabled
-    assert restored_telemetry.completion_logging_enabled is enabled
-    assert copied_telemetry.completion_logging_enabled is enabled
+    assert legacy not in properties
