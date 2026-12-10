@@ -135,10 +135,10 @@ INTELLIGENT_UI = ExperimentalFeatureDefinition(
     label="Intelligent interface",
     description=(
         "A small helper model does little things for you: sums up what each "
-        "project conversation is doing and suggests replies. It runs on a "
-        "model you pick in Model roles, usually a fraction of a cent per use. "
-        "You see what it spent, and a daily limit pauses these niceties when "
-        "reached. Your agents keep working as before."
+        "project conversation is doing, suggests a reply, and tidies garbled "
+        "answers from GLM models. It runs on a model you pick here, usually a "
+        "fraction of a cent per use. You see what it spent, and a daily limit "
+        "pauses these niceties when reached. Your agents keep working as before."
     ),
 )
 
@@ -176,14 +176,8 @@ def experimental_feature_flags(
     ]
 
 
-def experimental_feature_tools(
-    features: Mapping[str, bool], oracle_profile: str | None = None
-) -> list[Tool]:
-    """Tools to add to an OpenHands agent for the features that are on.
-
-    ``oracle_profile`` is the user's Second opinion model role: with the
-    intelligent interface on, picking it gives the agent ``ask_oracle``.
-    """
+def experimental_feature_tools(features: Mapping[str, bool]) -> list[Tool]:
+    """Tools to add to an OpenHands agent for the features that are on."""
     tools: list[Tool] = []
     if is_enabled(features, CONVERSATION_REACTIONS.key):
         # Tool names as registered by openhands.tools.reaction.
@@ -197,9 +191,6 @@ def experimental_feature_tools(
     if is_enabled(features, MESSAGE_EDITS.key):
         # Tool name as registered by openhands.tools.message_edit.
         tools.append(Tool(name="edit_message"))
-    if is_enabled(features, INTELLIGENT_UI.key) and oracle_profile:
-        # Registered by openhands.tools.ask_oracle.
-        tools.append(Tool(name="ask_oracle", params={"profile_name": oracle_profile}))
     return tools
 
 

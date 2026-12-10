@@ -1,19 +1,16 @@
-"""Model roles for the intelligent interface: side models the user picks.
+"""The intelligent interface's helper model.
 
-A role names one of the user's saved LLM profiles (see
-:class:`~openhands.agent_server.persistence.models.ModelRoles`). Three roles
-exist: ``helper`` runs the interface niceties, ``decisions`` runs the Projects
-judge, ``oracle`` answers an agent's ``ask_oracle``. Roles count only while the
-``intelligent_ui`` experimental feature is on; turned off, everything works as
-it did before.
+The user turns on the ``intelligent_ui`` experimental feature and picks, right
+under its switch, one of their saved LLM profiles to be the helper, with a
+daily spending limit (:class:`~openhands.agent_server.persistence.models.\
+IntelligentUISettings`). Turned off, everything works as it did before.
 
-The helper is the one role this module runs. :func:`ask_helper` makes one
-stateless call on the helper's profile and returns its text, or ``None`` when
-the niceties should not show: the feature is off, no helper is picked, today's
-limit is spent, or the helper keeps failing. It never falls back to the
-conversation's own model, so a nicety never costs what an agent costs. Each
-call's cost goes in a small ledger next to the settings
-(:class:`HelperLedger`), which the limit and the Model roles page read.
+:func:`ask_helper` makes one stateless call on the helper's profile and returns
+its text, or ``None`` when the niceties should not show: the feature is off,
+no helper is picked, today's limit is spent, or the helper keeps failing. It
+never falls back to the conversation's own model, so a nicety never costs what
+an agent costs. Each call's cost goes in a small ledger next to the settings
+(:class:`HelperLedger`), which the limit and the settings route read.
 """
 
 import asyncio
@@ -35,7 +32,7 @@ from openhands.agent_server.experimental_features import (
     feature_enabled_now,
 )
 from openhands.agent_server.persistence import (
-    ModelRoles,
+    IntelligentUISettings,
     PersistedSettings,
     ServerStores,
     run_store,
@@ -46,9 +43,6 @@ from openhands.sdk.logger import get_logger
 
 
 logger = get_logger(__name__)
-
-RoleName = Literal["helper", "decisions", "oracle"]
-ROLE_NAMES: Final[tuple[RoleName, ...]] = ("helper", "decisions", "oracle")
 
 HELPER_USAGE_PREFIX: Final[str] = "helper"
 HELPER_TIMEOUT_SECONDS: Final[int] = 30
@@ -180,51 +174,54 @@ def cost_per_use(model: str) -> float | None:
     return prompt * TYPICAL_INPUT_TOKENS + completion * TYPICAL_OUTPUT_TOKENS
 
 
-RoleStatus = Literal["off", "default", "ready", "missing", "paused", "failing"]
+HelperStatus = Literal["off", "ready", "missing", "paused", "failing"]
 
 
 @dataclass(frozen=True)
 class HelperState:
     """Why the helper may or may not run now."""
 
-    status: RoleStatus
+    status: HelperStatus
     profile: str | None
     usage: HelperUsage
     limit: float
 
 
 def helper_state(
-    roles: ModelRoles, usage: HelperUsage, profiles: set[str], now: datetime
+    settings: IntelligentUISettings,
+    usage: HelperUsage,
+    profiles: set[str],
+    now: datetime,
 ) -> HelperState:
     today = now.astimezone().date()
-    profile = roles.helper
-    status: RoleStatus
+    profile = settings.helper_profile
+    status: HelperStatus
     if profile is None:
         status = "off"
     elif profile not in profiles:
         status = "missing"
     elif usage.held(now):
         status = "failing"
-    elif usage.today(today).cost >= roles.helper_daily_limit:
+    elif usage.today(today).cost >= settings.daily_limit:
         status = "paused"
     else:
         status = "ready"
-    return HelperState(status, profile, usage, roles.helper_daily_limit)
+    return HelperState(status, profile, usage, settings.daily_limit)
 
 
 def _profile_names(stores: ServerStores) -> set[str]:
     return {str(s["name"]) for s in stores.llm_profiles.list_summaries()}
 
 
-async def roles_in_effect(stores: ServerStores) -> ModelRoles | None:
-    """The user's roles while the intelligent interface is on, else None."""
+async def settings_in_effect(stores: ServerStores) -> IntelligentUISettings | None:
+    """The helper settings while the intelligent interface is on, else None."""
     if not await feature_enabled_now(INTELLIGENT_UI.key, stores.settings):
         return None
     try:
         settings = await run_store(stores.settings.load) or PersistedSettings()
     except (PermissionError, OSError, ValueError):
         return None
-    return settings.model_roles
+    return settings.intelligent_ui
 
 
 def _reply_text(message: Message) -> str:
@@ -256,20 +253,22 @@ async def ask_helper(
     """One stateless call on the helper's profile, or ``None`` when the
     niceties should not show. Never raises: a nicety failing must not break
     what asked for it. ``force`` skips the failure hold (a test call)."""
-    roles = await roles_in_effect(stores)
-    if roles is None or roles.helper is None:
+    settings = await settings_in_effect(stores)
+    if settings is None or settings.helper_profile is None:
         return None
     book = ledger(stores)
     now = datetime.now(UTC)
     usage = await asyncio.to_thread(book.read)
     profiles = await asyncio.to_thread(_profile_names, stores)
-    state = helper_state(roles, usage, profiles, now)
+    state = helper_state(settings, usage, profiles, now)
     if state.status not in ("ready", "failing") or (
         state.status == "failing" and not force
     ):
         return None
     try:
-        loaded = await asyncio.to_thread(stores.llm_profiles.load, roles.helper)
+        loaded = await asyncio.to_thread(
+            stores.llm_profiles.load, settings.helper_profile
+        )
         llm = loaded.model_copy(
             update={
                 "usage_id": f"{HELPER_USAGE_PREFIX}:{purpose}",

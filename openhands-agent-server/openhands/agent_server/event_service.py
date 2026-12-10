@@ -71,6 +71,7 @@ from openhands.sdk.conversation.impl.local_conversation import (
     ACP_SUPERSEDE_INFLIGHT_PROMPT,
     LocalConversation,
 )
+from openhands.sdk.conversation.outward_text import OutwardTextFilter
 from openhands.sdk.conversation.persistence_const import BASE_STATE, EVENTS_DIR
 from openhands.sdk.conversation.response_utils import get_agent_final_response
 from openhands.sdk.conversation.secret_registry import SecretValue
@@ -2544,6 +2545,19 @@ class EventService:
         await self.run_state_op(self._conversation.update_secrets, secrets)
         if stored is not self.stored:
             await self.save_meta(stored)
+
+    def set_outward_text_filter(self, text_filter: OutwardTextFilter | None) -> None:
+        """Pass the agent's terminal messages through ``text_filter`` before
+        they are stored (see ``LocalConversation.set_outward_text_filter``)."""
+        if not self._conversation:
+            raise ServiceInactive()
+        self._conversation.set_outward_text_filter(text_filter)
+
+    def agent_model(self) -> str | None:
+        """The model the conversation's agent runs on right now."""
+        conversation = self._conversation
+        llm = getattr(conversation.agent, "llm", None) if conversation else None
+        return getattr(llm, "model", None)
 
     async def set_confirmation_policy(self, policy: ConfirmationPolicyBase):
         """Set the confirmation policy for the conversation."""

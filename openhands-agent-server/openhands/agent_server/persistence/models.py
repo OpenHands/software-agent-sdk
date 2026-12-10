@@ -173,33 +173,18 @@ class MarketplaceSourceSettings(MarketplaceRegistration):
     )
 
 
-class ModelRoles(BaseModel):
-    """Side models the user picked for the intelligent interface, each the
-    name of a saved LLM profile, or ``None`` for the role's default."""
+class IntelligentUISettings(BaseModel):
+    """The intelligent interface's own settings, shown under its switch."""
 
-    helper: str | None = Field(
+    helper_profile: str | None = Field(
         default=None,
         description=(
-            "Small model for interface niceties (board summaries, suggested "
-            "replies). None means the niceties stay off: they never run on the "
-            "conversation's own model."
+            "Saved LLM profile the helper runs on (board summaries, suggested "
+            "replies, GLM cleanup). None means the niceties stay off: they "
+            "never run on the conversation's own model."
         ),
     )
-    decisions: str | None = Field(
-        default=None,
-        description=(
-            "Model the Projects judge runs on. None means the "
-            "`resolution_judge` profile, created from the conversation's model."
-        ),
-    )
-    oracle: str | None = Field(
-        default=None,
-        description=(
-            "Stronger model agents may ask for a second opinion (the "
-            "`ask_oracle` tool, given to conversations started while it is set)."
-        ),
-    )
-    helper_daily_limit: float = Field(
+    daily_limit: float = Field(
         default=0.25,
         ge=0,
         description=(
@@ -268,12 +253,12 @@ class PersistedSettings(BaseModel):
             "openhands.agent_server.experimental_features for the known features."
         ),
     )
-    model_roles: ModelRoles = Field(
-        default_factory=ModelRoles,
+    intelligent_ui: IntelligentUISettings = Field(
+        default_factory=IntelligentUISettings,
         description=(
-            "Side models for the intelligent interface. Read only while the "
+            "The helper model and its daily limit. Read only while the "
             "`intelligent_ui` experimental feature is on. Changed through "
-            "/api/model-roles; additive with a default."
+            "/api/settings/intelligent-ui; additive with a default."
         ),
     )
     misc_settings: dict[str, Any] = Field(
@@ -499,7 +484,7 @@ class PersistedSettings(BaseModel):
         additive and defaults to empty. An older server ignores it and drops
         it on its next save, so after a downgrade every feature is off again.
         ``marketplaces`` was added the same way: an older server drops the
-        user's added marketplaces on its next save. So was ``model_roles``.
+        user's added marketplaces on its next save. So was ``intelligent_ui``.
         """
         if not isinstance(data, dict):
             return cls.model_validate(data, context=context)

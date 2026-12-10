@@ -1,4 +1,4 @@
-"""Tests for the intelligent interface's model roles and helper model."""
+"""Tests for the intelligent interface's helper model and its settings."""
 
 from collections.abc import AsyncIterator
 from datetime import UTC, date, datetime, timedelta
@@ -8,21 +8,21 @@ import pytest
 from fastapi import FastAPI
 from pydantic import SecretStr
 
-from openhands.agent_server import model_roles
+from openhands.agent_server import intelligent_ui
 from openhands.agent_server.api import add_domain_error_handler
 from openhands.agent_server.dependencies import get_settings_store, get_stores
-from openhands.agent_server.model_roles import (
+from openhands.agent_server.intelligent_ui import (
     HelperLedger,
     ask_helper,
     ledger,
 )
-from openhands.agent_server.model_roles_router import (
+from openhands.agent_server.intelligent_ui_router import (
+    intelligent_ui_router,
     last_exchange,
-    model_roles_router,
     parse_replies,
 )
 from openhands.agent_server.persistence import (
-    ModelRoles,
+    IntelligentUISettings,
     PersistedSettings,
     ServerStores,
 )
@@ -32,10 +32,10 @@ from openhands.sdk.llm import Message, MessageToolCall, TextContent
 from openhands.sdk.tool.builtins.finish import FinishAction
 
 
-def _turn_on(stores: ServerStores, roles: ModelRoles) -> None:
+def _turn_on(stores: ServerStores, ui: IntelligentUISettings) -> None:
     stores.settings.save(
         PersistedSettings(
-            experimental_features={"intelligent_ui": True}, model_roles=roles
+            experimental_features={"intelligent_ui": True}, intelligent_ui=ui
         )
     )
 
@@ -57,7 +57,7 @@ def calls(monkeypatch) -> list[tuple[str, str]]:
         seen.append((llm.model, llm.usage_id))
         return "ok", 0.01
 
-    monkeypatch.setattr(model_roles, "_call", fake_call)
+    monkeypatch.setattr(intelligent_ui, "_call", fake_call)
     return seen
 
 
@@ -70,11 +70,11 @@ async def test_helper_stays_off_without_the_feature_or_a_picked_model(
 ):
     _save_profile(server_stores, "small", "deepseek/deepseek-chat")
     server_stores.settings.save(
-        PersistedSettings(model_roles=ModelRoles(helper="small"))
+        PersistedSettings(intelligent_ui=IntelligentUISettings(helper_profile="small"))
     )
     assert await ask_helper(server_stores, "summary", "s", "u") is None
 
-    _turn_on(server_stores, ModelRoles())
+    _turn_on(server_stores, IntelligentUISettings())
     assert await ask_helper(server_stores, "summary", "s", "u") is None
     assert calls == []
 
@@ -82,7 +82,7 @@ async def test_helper_stays_off_without_the_feature_or_a_picked_model(
 @pytest.mark.asyncio
 async def test_helper_runs_on_its_profile_and_records_the_spend(server_stores, calls):
     _save_profile(server_stores, "small", "deepseek/deepseek-chat")
-    _turn_on(server_stores, ModelRoles(helper="small"))
+    _turn_on(server_stores, IntelligentUISettings(helper_profile="small"))
 
     assert await ask_helper(server_stores, "summary", "s", "u") == "ok"
 
@@ -94,7 +94,9 @@ async def test_helper_runs_on_its_profile_and_records_the_spend(server_stores, c
 @pytest.mark.asyncio
 async def test_helper_pauses_once_the_daily_limit_is_spent(server_stores, calls):
     _save_profile(server_stores, "small", "deepseek/deepseek-chat")
-    _turn_on(server_stores, ModelRoles(helper="small", helper_daily_limit=0.015))
+    _turn_on(
+        server_stores, IntelligentUISettings(helper_profile="small", daily_limit=0.015)
+    )
 
     assert await ask_helper(server_stores, "a", "s", "u") == "ok"
     assert await ask_helper(server_stores, "b", "s", "u") == "ok"
@@ -107,7 +109,7 @@ async def test_a_failing_helper_is_held_until_a_test_call_works(
     server_stores, monkeypatch
 ):
     _save_profile(server_stores, "small", "deepseek/deepseek-chat")
-    _turn_on(server_stores, ModelRoles(helper="small"))
+    _turn_on(server_stores, IntelligentUISettings(helper_profile="small"))
     attempts: list[str] = []
     answer: list[str | Exception] = [RuntimeError("401 invalid key")]
 
@@ -117,7 +119,7 @@ async def test_a_failing_helper_is_held_until_a_test_call_works(
             raise answer[0]
         return answer[0], 0.0
 
-    monkeypatch.setattr(model_roles, "_call", flaky_call)
+    monkeypatch.setattr(intelligent_ui, "_call", flaky_call)
 
     assert await ask_helper(server_stores, "a", "s", "u") is None
     assert await ask_helper(server_stores, "b", "s", "u") is None
@@ -155,54 +157,51 @@ async def client(server_stores: ServerStores) -> AsyncIterator[httpx.AsyncClient
     add_domain_error_handler(app)
     app.dependency_overrides[get_settings_store] = lambda: server_stores.settings
     app.dependency_overrides[get_stores] = lambda: server_stores
-    app.include_router(model_roles_router, prefix="/api")
+    app.include_router(intelligent_ui_router, prefix="/api")
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
         yield c
 
 
-@pytest.mark.asyncio
-async def test_roles_answer_404_with_the_feature_off(client):
-    assert (await client.get("/api/model-roles")).status_code == 404
+URL = "/api/settings/intelligent-ui"
 
 
 @pytest.mark.asyncio
-async def test_picking_roles_and_reading_them_back(client, server_stores):
-    _turn_on(server_stores, ModelRoles())
+async def test_settings_answer_404_with_the_feature_off(client):
+    assert (await client.get(URL)).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_picking_the_helper_and_reading_it_back(client, server_stores):
+    _turn_on(server_stores, IntelligentUISettings())
     _save_profile(server_stores, "small", "deepseek/deepseek-chat")
     _save_profile(server_stores, "big", "anthropic/claude-opus-4-5")
 
-    before = (await client.get("/api/model-roles")).json()
-    assert [(r["role"], r["status"]) for r in before["roles"]] == [
-        ("helper", "off"),
-        ("decisions", "default"),
-        ("oracle", "off"),
-    ]
+    before = (await client.get(URL)).json()
+    assert (before["helper"]["profile"], before["helper"]["status"]) == (None, "off")
+    assert before["daily_limit"] == 0.25
     # Cheapest typical use first.
     assert [c["profile"] for c in before["choices"]] == ["small", "big"]
 
     response = await client.patch(
-        "/api/model-roles",
-        json={"helper": "small", "oracle": "big", "helper_daily_limit": 0.5},
+        URL, json={"helper_profile": "small", "daily_limit": 0.5}
     )
     assert response.status_code == 200
-    roles = {r["role"]: r for r in response.json()["roles"]}
-    assert (roles["helper"]["profile"], roles["helper"]["status"]) == (
-        "small",
-        "ready",
-    )
-    assert roles["oracle"]["model"] == "anthropic/claude-opus-4-5"
-    assert response.json()["helper"]["daily_limit"] == 0.5
+    body = response.json()
+    assert (body["helper"]["profile"], body["helper"]["status"]) == ("small", "ready")
+    assert body["helper"]["model"] == "deepseek/deepseek-chat"
+    assert body["daily_limit"] == 0.5
 
-    cleared = await client.patch("/api/model-roles", json={"oracle": None})
-    oracle = cleared.json()["roles"][2]
-    assert (oracle["profile"], oracle["status"]) == (None, "off")
-    assert cleared.json()["roles"][0]["profile"] == "small"
+    kept = await client.patch(URL, json={"daily_limit": 1})
+    assert kept.json()["helper"]["profile"] == "small"
+    cleared = await client.patch(URL, json={"helper_profile": None})
+    assert cleared.json()["helper"]["status"] == "off"
+    assert cleared.json()["daily_limit"] == 1
 
 
 @pytest.mark.asyncio
 async def test_switching_the_helper_forgets_its_failures(client, server_stores):
-    _turn_on(server_stores, ModelRoles(helper="broken"))
+    _turn_on(server_stores, IntelligentUISettings(helper_profile="broken"))
     _save_profile(server_stores, "broken", "deepseek/deepseek-chat")
     _save_profile(server_stores, "small", "deepseek/deepseek-chat")
     book = ledger(server_stores)
@@ -210,36 +209,34 @@ async def test_switching_the_helper_forgets_its_failures(client, server_stores):
     book.record_success(0.01, now.date(), now)
     book.record_failure("bad key", now)
     book.record_failure("bad key", now)
-    assert (await client.get("/api/model-roles")).json()["roles"][0][
-        "status"
-    ] == "failing"
+    assert (await client.get(URL)).json()["helper"]["status"] == "failing"
 
-    response = await client.patch("/api/model-roles", json={"helper": "small"})
+    response = await client.patch(URL, json={"helper_profile": "small"})
 
     body = response.json()
-    assert body["roles"][0]["status"] == "ready"
-    assert body["helper"]["last_error"] is None
-    assert body["helper"]["today_cost"] == 0.01
+    assert body["helper"]["status"] == "ready"
+    assert body["spend"]["last_error"] is None
+    assert body["spend"]["today_cost"] == 0.01
 
 
 @pytest.mark.asyncio
 async def test_picking_an_unknown_profile_is_refused(client, server_stores):
-    _turn_on(server_stores, ModelRoles())
+    _turn_on(server_stores, IntelligentUISettings())
 
-    response = await client.patch("/api/model-roles", json={"helper": "nope"})
+    response = await client.patch(URL, json={"helper_profile": "nope"})
 
     assert response.status_code == 422
     settings = server_stores.settings.load()
-    assert settings is not None and settings.model_roles.helper is None
+    assert settings is not None and settings.intelligent_ui.helper_profile is None
 
 
 @pytest.mark.asyncio
 async def test_a_deleted_helper_profile_shows_as_missing(client, server_stores):
-    _turn_on(server_stores, ModelRoles(helper="gone"))
+    _turn_on(server_stores, IntelligentUISettings(helper_profile="gone"))
 
-    roles = (await client.get("/api/model-roles")).json()["roles"]
+    helper = (await client.get(URL)).json()["helper"]
 
-    assert roles[0]["status"] == "missing"
+    assert helper["status"] == "missing"
 
 
 # Suggested replies
@@ -313,7 +310,7 @@ async def test_summary_is_plain_text(monkeypatch):
     async def context():
         return "write count.py", []
 
-    monkeypatch.setattr(model_roles, "ask_helper", helper)
+    monkeypatch.setattr(intelligent_ui, "ask_helper", helper)
     ended = TurnEnded(
         turn="finished",
         ask=None,
@@ -323,7 +320,7 @@ async def test_summary_is_plain_text(monkeypatch):
         sender_known=False,
         judged=None,
     )
-    line = await model_roles.summarize_turn(lambda: object(), context, None, ended)  # type: ignore[arg-type]
+    line = await intelligent_ui.summarize_turn(lambda: object(), context, None, ended)  # type: ignore[arg-type]
     assert line == "count.py done and tested"
 
 
@@ -333,7 +330,7 @@ def test_short_error_keeps_the_providers_sentence():
         "Authentication Fails, Your api key: ****-key is invalid (request_id: 1)"
     )
     assert (
-        model_roles.short_error(error)
+        intelligent_ui.short_error(error)
         == "Authentication Fails, Your api key: ****-key is invalid"
     )
-    assert model_roles.short_error(TimeoutError()) == "TimeoutError"
+    assert intelligent_ui.short_error(TimeoutError()) == "TimeoutError"

@@ -24,6 +24,10 @@ from openhands.sdk.conversation.base import BaseConversation
 from openhands.sdk.conversation.cancellation import CancellationToken
 from openhands.sdk.conversation.event_store import ROOT_PARENT_ID, EventLog
 from openhands.sdk.conversation.exceptions import ConversationRunError
+from openhands.sdk.conversation.outward_text import (
+    OutwardTextFilter,
+    filter_outward_text,
+)
 from openhands.sdk.conversation.secret_registry import SecretRegistry, SecretValue
 from openhands.sdk.conversation.state import (
     ConversationExecutionStatus,
@@ -648,7 +652,10 @@ class LocalConversation(BaseConversation):
         self._turn_signals = _enable_turn_pickup and bool(os.environ.get(SOCKET_ENV))
         self._picked_up: set[EventID] = set()
         self._pickup_checked: int | None = None
-        self._on_event = self._tree_stamping(self._rules_injecting(base_callback))
+        self._outward_text_filter: OutwardTextFilter | None = None
+        self._on_event = self._tree_stamping(
+            self._rules_injecting(self._outward_filtering(base_callback))
+        )
         self._on_token = (
             BaseConversation.compose_callbacks(token_callbacks)
             if token_callbacks
@@ -754,6 +761,29 @@ class LocalConversation(BaseConversation):
         def wrapped(event: Event) -> None:
             inner(
                 self._state._stamp_parent_id(self._project_native_tool_outcome(event))
+            )
+
+        return cast(ConversationCallbackType, wrapped)
+
+    def set_outward_text_filter(self, text_filter: OutwardTextFilter | None) -> None:
+        """Pass the agent's terminal messages (its plain answers and the
+        ``finish`` message) through ``text_filter`` before they are stored;
+        ``None`` turns it off. See :mod:`openhands.sdk.conversation.outward_text`.
+        """
+        self._outward_text_filter = text_filter
+
+    def _outward_filtering(
+        self, inner: ConversationCallbackType
+    ) -> ConversationCallbackType:
+        """Wrap a callback so the agent's terminal text goes through the
+        outward text filter, when one is set, before ``inner`` sees it."""
+
+        def wrapped(event: Event) -> None:
+            text_filter = self._outward_text_filter
+            inner(
+                event
+                if text_filter is None
+                else filter_outward_text(event, text_filter)
             )
 
         return cast(ConversationCallbackType, wrapped)
@@ -1668,7 +1698,9 @@ class LocalConversation(BaseConversation):
                 visualizer=self._visualizer,
                 conversation_stats=self._state.stats,
             )
-            self._on_event = self._tree_stamping(self._rules_injecting(raw_on_event))
+            self._on_event = self._tree_stamping(
+                self._rules_injecting(self._outward_filtering(raw_on_event))
+            )
             self._hook_processor.set_conversation_state(self._state)
             self._hook_processor.run_session_start()
 
@@ -1762,7 +1794,9 @@ class LocalConversation(BaseConversation):
             visualizer=self._visualizer,
             conversation_stats=self._state.stats,
         )
-        self._on_event = self._tree_stamping(self._rules_injecting(raw_on_event))
+        self._on_event = self._tree_stamping(
+            self._rules_injecting(self._outward_filtering(raw_on_event))
+        )
         self._hook_processor.set_conversation_state(self._state)
         self._hook_processor.run_session_start()
 

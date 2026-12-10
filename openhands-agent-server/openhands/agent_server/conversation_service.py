@@ -67,6 +67,7 @@ from openhands.agent_server.models import (
     StoredConversation,
     UpdateConversationRequest,
 )
+from openhands.agent_server.outward_cleanup import glm_cleanup
 from openhands.agent_server.persistence import (
     PersistedSettings,
     ServerStores,
@@ -1812,7 +1813,7 @@ class ConversationService:
                 extra_suffixes=[worktree.guidance] if worktree else (),
                 client_tools=client_tools,
                 experimental_feature_tools=experimental_feature_tools(
-                    experimental_features, settings.model_roles.oracle
+                    experimental_features
                 ),
                 project_role=project_role,
                 load_memory=load_memory,
@@ -2812,6 +2813,13 @@ class ConversationService:
 
         try:
             await event_service.start()
+            event_service.set_outward_text_filter(
+                glm_cleanup(
+                    lambda: self.stores,
+                    event_service.agent_model,
+                    asyncio.get_running_loop(),
+                )
+            )
             # Register subscribers after start() so subscribe_to_events runs
             # its initial-state push synchronously and any failure surfaces to
             # the caller instead of being silently logged on a later publish.

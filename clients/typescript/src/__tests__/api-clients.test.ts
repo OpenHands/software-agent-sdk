@@ -38,7 +38,7 @@ import {
   ProjectsClient,
   projectIdKey,
   ServerClient,
-  ModelRolesClient,
+  IntelligentUIClient,
   SettingsClient,
   SharedClient,
   SkillsClient,
@@ -2311,9 +2311,9 @@ describe('Auxiliary API clients', () => {
       expect((global.fetch as Mock).mock.calls[0][1].cache).toBe(cache);
     }
   );
-  it('ModelRolesClient reads and picks roles and asks for replies', async () => {
-    const roles = { roles: [], helper: {}, choices: [] };
-    const responses = [roles, roles, { ok: true, roles }, { replies: ['Ship it'] }];
+  it('IntelligentUIClient reads and sets the helper and asks for replies', async () => {
+    const settings = { helper: {}, daily_limit: 0.25, spend: {}, choices: [] };
+    const responses = [settings, settings, { ok: true, settings }, { replies: ['Ship it'] }];
     global.fetch = vi.fn().mockImplementation(() =>
       Promise.resolve(
         new Response(JSON.stringify(responses.shift()), {
@@ -2323,22 +2323,22 @@ describe('Auxiliary API clients', () => {
       )
     ) as typeof fetch;
 
-    const client = new ModelRolesClient({ host: 'http://example.com/' });
+    const client = new IntelligentUIClient({ host: 'http://example.com/' });
 
-    await client.getModelRoles();
-    await client.updateModelRoles({ helper: 'small', oracle: null });
+    await client.getSettings();
+    await client.updateSettings({ helper_profile: 'small', daily_limit: 0.5 });
     await client.testHelper();
     await expect(client.suggestedReplies('c 1')).resolves.toEqual({ replies: ['Ship it'] });
 
     const calls = (global.fetch as Mock).mock.calls.map(([url, init]) => [url, init.method]);
     expect(calls).toEqual([
-      ['http://example.com/api/model-roles', 'GET'],
-      ['http://example.com/api/model-roles', 'PATCH'],
-      ['http://example.com/api/model-roles/helper/test', 'POST'],
+      ['http://example.com/api/settings/intelligent-ui', 'GET'],
+      ['http://example.com/api/settings/intelligent-ui', 'PATCH'],
+      ['http://example.com/api/settings/intelligent-ui/test', 'POST'],
       ['http://example.com/api/conversations/c%201/suggested-replies', 'POST'],
     ]);
     expect((global.fetch as Mock).mock.calls[1][1].body).toBe(
-      JSON.stringify({ helper: 'small', oracle: null })
+      JSON.stringify({ helper_profile: 'small', daily_limit: 0.5 })
     );
   });
 

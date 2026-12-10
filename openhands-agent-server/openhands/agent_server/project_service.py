@@ -24,8 +24,8 @@ from openhands.agent_server.experimental_features import (
     ASK_USER,
     feature_enabled_now,
 )
+from openhands.agent_server.intelligent_ui import summarize_turn
 from openhands.agent_server.launch import LaunchFailure
-from openhands.agent_server.model_roles import summarize_turn
 from openhands.agent_server.models import (
     ConversationInfo,
     StartChildConversationRequest,

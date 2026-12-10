@@ -1,4 +1,5 @@
-"""Routes for the intelligent interface: model roles and suggested replies.
+"""Routes for the intelligent interface: its helper settings and suggested
+replies.
 
 Experimental: answered only while the ``intelligent_ui`` feature is on, and
 left out of the OpenAPI schema (see agent_server/AGENTS.md).
@@ -23,11 +24,9 @@ from openhands.agent_server.experimental_features import (
     INTELLIGENT_UI,
     feature_enabled_now,
 )
-from openhands.agent_server.model_roles import (
-    ROLE_NAMES,
+from openhands.agent_server.intelligent_ui import (
+    HelperStatus,
     HelperUsage,
-    RoleName,
-    RoleStatus,
     ask_helper,
     cost_per_use,
     helper_state,
@@ -35,7 +34,7 @@ from openhands.agent_server.model_roles import (
 )
 from openhands.agent_server.persistence import (
     FileSettingsStore,
-    ModelRoles,
+    IntelligentUISettings,
     PersistedSettings,
     ServerStores,
     run_store,
@@ -57,25 +56,23 @@ async def _require_intelligent_ui(
         raise NotFound(INTELLIGENT_UI_OFF_DETAIL)
 
 
-model_roles_router = APIRouter(
+intelligent_ui_router = APIRouter(
     tags=["Intelligent interface"],
     dependencies=[Depends(_require_intelligent_ui)],
     include_in_schema=False,
 )
 
 
-class RoleInfo(BaseModel):
-    role: RoleName
+class HelperInfo(BaseModel):
     profile: str | None = Field(
-        description="The saved LLM profile the role uses; None for its default."
+        description="The saved LLM profile the helper uses; None when unpicked."
     )
     model: str | None = None
-    status: RoleStatus = Field(
+    status: HelperStatus = Field(
         description=(
-            "`off`: nothing picked (helper) · `default`: the role's own default "
-            "(decisions: `resolution_judge`) · `ready` · `missing`: the profile "
-            "was deleted · `paused`: today's limit is spent (helper) · "
-            "`failing`: the last calls failed (helper)."
+            "`off`: nothing picked · `ready` · `missing`: the profile was "
+            "deleted · `paused`: today's limit is spent · `failing`: the last "
+            "calls failed."
         )
     )
     cost_per_use: float | None = Field(
@@ -84,7 +81,6 @@ class RoleInfo(BaseModel):
 
 
 class HelperSpend(BaseModel):
-    daily_limit: float
     today_cost: float
     today_uses: int
     week_cost: float
@@ -100,21 +96,21 @@ class ProfileChoice(BaseModel):
     cost_per_use: float | None = None
 
 
-class ModelRolesResponse(BaseModel):
-    roles: list[RoleInfo]
-    helper: HelperSpend
+class IntelligentUIResponse(BaseModel):
+    helper: HelperInfo
+    daily_limit: float
+    spend: HelperSpend
     choices: list[ProfileChoice] = Field(
         description="Every saved LLM profile, cheapest typical use first."
     )
 
 
-class ModelRolesUpdate(BaseModel):
-    """Fields left out keep their value; ``null`` clears a role."""
+class IntelligentUIUpdate(BaseModel):
+    """Fields left out keep their value; ``helper_profile: null`` turns the
+    helper off."""
 
-    helper: str | None = None
-    decisions: str | None = None
-    oracle: str | None = None
-    helper_daily_limit: float | None = Field(default=None, ge=0)
+    helper_profile: str | None = None
+    daily_limit: float | None = Field(default=None, ge=0)
 
 
 def _choices(stores: ServerStores) -> list[ProfileChoice]:
@@ -133,36 +129,25 @@ def _choices(stores: ServerStores) -> list[ProfileChoice]:
 
 
 def _describe(
-    roles: ModelRoles, usage: HelperUsage, choices: list[ProfileChoice]
-) -> ModelRolesResponse:
+    settings: IntelligentUISettings,
+    usage: HelperUsage,
+    choices: list[ProfileChoice],
+) -> IntelligentUIResponse:
     by_name = {c.profile: c for c in choices}
     now = datetime.now(UTC)
-    helper = helper_state(roles, usage, set(by_name), now)
-
-    def info(role: RoleName) -> RoleInfo:
-        profile: str | None = roles.model_dump()[role]
-        choice = by_name.get(profile) if profile else None
-        status: RoleStatus
-        if role == "helper":
-            status = helper.status
-        elif profile is None:
-            status = "default" if role == "decisions" else "off"
-        else:
-            status = "ready" if choice else "missing"
-        return RoleInfo(
-            role=role,
-            profile=profile,
-            model=choice.model if choice else None,
-            status=status,
-            cost_per_use=choice.cost_per_use if choice else None,
-        )
-
+    state = helper_state(settings, usage, set(by_name), now)
+    choice = by_name.get(state.profile) if state.profile else None
     today = now.astimezone().date()
     day, week = usage.today(today), usage.week(today)
-    return ModelRolesResponse(
-        roles=[info(role) for role in ROLE_NAMES],
-        helper=HelperSpend(
-            daily_limit=roles.helper_daily_limit,
+    return IntelligentUIResponse(
+        helper=HelperInfo(
+            profile=state.profile,
+            model=choice.model if choice else None,
+            status=state.status,
+            cost_per_use=choice.cost_per_use if choice else None,
+        ),
+        daily_limit=settings.daily_limit,
+        spend=HelperSpend(
             today_cost=day.cost,
             today_uses=day.uses,
             week_cost=week.cost,
@@ -175,44 +160,48 @@ def _describe(
     )
 
 
-async def _current(stores: ServerStores) -> ModelRolesResponse:
+async def _current(stores: ServerStores) -> IntelligentUIResponse:
     settings = await run_store(stores.settings.load) or PersistedSettings()
     usage = await asyncio.to_thread(ledger(stores).read)
     choices = await asyncio.to_thread(_choices, stores)
-    return _describe(settings.model_roles, usage, choices)
+    return _describe(settings.intelligent_ui, usage, choices)
 
 
-@model_roles_router.get("/model-roles", response_model=ModelRolesResponse)
-async def get_model_roles(
+@intelligent_ui_router.get(
+    "/settings/intelligent-ui", response_model=IntelligentUIResponse
+)
+async def get_intelligent_ui(
     stores: Annotated[ServerStores, Depends(get_stores)],
-) -> ModelRolesResponse:
-    """The user's model roles, what the helper spent, and the profiles to
+) -> IntelligentUIResponse:
+    """The helper model, its daily limit, what it spent, and the profiles to
     pick from."""
     return await _current(stores)
 
 
-@model_roles_router.patch("/model-roles", response_model=ModelRolesResponse)
-async def update_model_roles(
-    payload: ModelRolesUpdate,
+@intelligent_ui_router.patch(
+    "/settings/intelligent-ui", response_model=IntelligentUIResponse
+)
+async def update_intelligent_ui(
+    payload: IntelligentUIUpdate,
     stores: Annotated[ServerStores, Depends(get_stores)],
-) -> ModelRolesResponse:
-    """Pick, change or clear roles, or change the helper's daily limit."""
+) -> IntelligentUIResponse:
+    """Pick, change or clear the helper, or change its daily limit."""
     changes = payload.model_dump(include=payload.model_fields_set)
-    names = {str(s["name"]) for s in stores.llm_profiles.list_summaries()}
-    for role in ROLE_NAMES:
-        picked = changes.get(role)
-        if picked is not None and picked not in names:
+    picked = changes.get("helper_profile")
+    if picked is not None:
+        names = {str(s["name"]) for s in stores.llm_profiles.list_summaries()}
+        if picked not in names:
             raise Unprocessable(f"No saved LLM profile named {picked!r}")
-    if changes.get("helper_daily_limit", 0) is None:
-        changes.pop("helper_daily_limit")
+    if changes.get("daily_limit", 0) is None:
+        changes.pop("daily_limit")
 
     switched = False
 
     def apply(settings: PersistedSettings) -> PersistedSettings:
         nonlocal switched
-        previous = settings.model_roles.helper
-        settings.model_roles = settings.model_roles.model_copy(update=changes)
-        switched = settings.model_roles.helper != previous
+        previous = settings.intelligent_ui.helper_profile
+        settings.intelligent_ui = settings.intelligent_ui.model_copy(update=changes)
+        switched = settings.intelligent_ui.helper_profile != previous
         return settings
 
     try:
@@ -226,10 +215,10 @@ async def update_model_roles(
 
 class HelperTest(BaseModel):
     ok: bool
-    roles: ModelRolesResponse
+    settings: IntelligentUIResponse
 
 
-@model_roles_router.post("/model-roles/helper/test", response_model=HelperTest)
+@intelligent_ui_router.post("/settings/intelligent-ui/test", response_model=HelperTest)
 async def test_helper(
     stores: Annotated[ServerStores, Depends(get_stores)],
 ) -> HelperTest:
@@ -243,7 +232,7 @@ async def test_helper(
         max_output_tokens=5,
         force=True,
     )
-    return HelperTest(ok=reply is not None, roles=await _current(stores))
+    return HelperTest(ok=reply is not None, settings=await _current(stores))
 
 
 # Suggested replies
@@ -319,7 +308,7 @@ def parse_replies(text: str) -> list[str]:
     return replies[:REPLIES_KEPT]
 
 
-@model_roles_router.post(
+@intelligent_ui_router.post(
     "/conversations/{conversation_id}/suggested-replies",
     response_model=SuggestedReplies,
 )
@@ -347,8 +336,7 @@ async def suggested_replies(
         _cache[key] = replies
         while len(_cache) > _CACHE_SIZE:
             _cache.popitem(last=False)
-    roles = await _current(stores)
-    helper = roles.roles[0]
+    helper = (await _current(stores)).helper
     return SuggestedReplies(
         replies=replies,
         for_event_id=event.id,

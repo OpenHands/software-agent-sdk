@@ -71,13 +71,13 @@ from openhands.agent_server.init_router import (
     init_router,
     require_initialized,
 )
+from openhands.agent_server.intelligent_ui_router import intelligent_ui_router
 from openhands.agent_server.llm_router import llm_router
 from openhands.agent_server.local_secret_resolver import local_secret_resolution
 from openhands.agent_server.marketplaces_router import marketplaces_router
 from openhands.agent_server.mcp_router import mcp_oauth_redirect_router, mcp_router
 from openhands.agent_server.meta_profiles_router import meta_profiles_router
 from openhands.agent_server.middleware import CORSDispatcher
-from openhands.agent_server.model_roles_router import model_roles_router
 from openhands.agent_server.openai.router import (
     check_openai_api_key,
     openai_router,
@@ -748,7 +748,7 @@ def _add_api_routes(app: FastAPI) -> None:
     api_router.include_router(profiles_router)
     api_router.include_router(agent_profiles_router)
     api_router.include_router(meta_profiles_router)
-    api_router.include_router(model_roles_router)
+    api_router.include_router(intelligent_ui_router)
     # /api/auth/* mints workspace cookies and requires the header to bootstrap,
     # so it lives under the header-only auth group.
     api_router.include_router(auth_router)
