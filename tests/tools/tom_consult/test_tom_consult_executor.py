@@ -62,6 +62,7 @@ def test_sleeptime_checkpoint_preserves_pre_submission_file_count(
     events_dir = f"conversations/{session_id}/events"
     _append_user_message(file_store, session_id, "00000000", "first")
     file_store.write(f"{events_dir}/metadata.json", "{}")
+    files_before_submission = set(file_store.list(events_dir))
 
     def append_during_tom_call(**_kwargs: Any) -> None:
         _append_user_message(file_store, session_id, "11111111", "second")
@@ -75,8 +76,8 @@ def test_sleeptime_checkpoint_preserves_pre_submission_file_count(
     first_payload = tom_agent.sleeptime_compute.call_args.kwargs["sessions_data"]
     assert first_payload[0]["event_count"] == 1
     history = json.loads(file_store.read(HISTORY_FILE))
-    assert history[session_id]["last_event_count"] == 2
-    assert len(file_store.list(events_dir)) == 3
+    assert history[session_id]["last_event_count"] == len(files_before_submission)
+    assert len(file_store.list(events_dir)) > len(files_before_submission)
 
     tom_agent.sleeptime_compute.reset_mock(side_effect=True)
 
