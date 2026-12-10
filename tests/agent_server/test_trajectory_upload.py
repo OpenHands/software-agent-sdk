@@ -424,3 +424,69 @@ async def test_session_key_and_protocol_headers_are_sent(spool):
 def test_not_started_without_configuration(monkeypatch):
     monkeypatch.delenv(CLOUD_URL_ENV, raising=False)
     assert TrajectoryUploader.start("session-key") is None
+
+
+async def test_flush_sends_an_open_capture_without_waiting(
+    spool, receiver, monkeypatch
+):
+    monkeypatch.setattr(trajectory_upload, "_SCAN_SECONDS", 3600)
+    uploader = start(receiver)
+    await asyncio.sleep(0.1)
+    try:
+        conversation_id = uuid4()
+        open_capture = capture(conversation_id, 2, close=False)
+        path = journal(spool, conversation_id)
+        await until(lambda: last_row(path)[0] == 3)
+
+        assert await uploader.flush(5) == 0
+        assert (
+            receiver.captures[f"{conversation_id.hex}/{path.stem}"].acked_through == 3
+        )
+        assert path.exists()
+        open_capture.close()
+    finally:
+        await uploader.close()
+
+
+async def test_flush_is_scoped_to_one_conversation(spool, receiver, monkeypatch):
+    monkeypatch.setattr(trajectory_upload, "_SCAN_SECONDS", 3600)
+    uploader = start(receiver)
+    await asyncio.sleep(0.1)
+    try:
+        kept, flushed = uuid4(), uuid4()
+        capture(kept, 1)
+        capture(flushed, 1)
+        flushed_path = journal(spool, flushed)
+
+        assert await uploader.flush(5, flushed.hex) == 0
+
+        assert not flushed_path.exists()
+        assert {key.split("/")[0] for _, key, _ in receiver.requests} == {flushed.hex}
+    finally:
+        await uploader.close()
+
+
+async def test_flush_is_bounded_and_reports_what_is_left(spool, receiver):
+    capture(uuid4(), 1)
+    receiver.hang = True
+    uploader = start(receiver)
+    try:
+        started = time.monotonic()
+        assert await uploader.flush(0.3) == 1
+        assert time.monotonic() - started < 1
+    finally:
+        await uploader.close()
+
+
+async def test_flush_never_sends_a_range_twice_with_the_loop(spool, receiver):
+    uploader = start(receiver)
+    try:
+        for _ in range(5):
+            capture(uuid4(), 3)
+            await uploader.flush(5)
+        await until(lambda: not list(spool.glob("*/*.sqlite3")))
+    finally:
+        await uploader.close()
+
+    posts = [request for request in receiver.requests if request[0] == "POST"]
+    assert len(posts) == len(set(posts)) == 5

@@ -47,7 +47,7 @@ private.
   (default 1 GiB), and keep at least 5 % of the filesystem or 1 GiB free,
   whichever is smaller. Each writer checks both after every 4 MiB it writes;
   the capture that finds them exceeded records `spool_full` and stops.
-  Deleting a conversation deletes its journals.
+  Deleting a conversation uploads, then deletes, its journals.
 - Use local POSIX storage, never FUSE or network filesystems: they do not give
   SQLite WAL its guarantees, and their slow `fsync` stalls the process. Cloud
   sandboxes set the spool to `/var/openhands/trajectories` (the persistent
@@ -145,11 +145,12 @@ retried later (after 1 h if SQLite reports it corrupt); only the writer sets
 corrupt journals aside. Shutdown makes one bounded attempt (≤ 3 s in total),
 deleting journals whose `capture_end` it gets acknowledged.
 
-Known gap: Cloud revokes the session key before it pauses or deletes a
-sandbox, so that attempt gets `401`. After a pause, the resumed sandbox sends
-the rest. After a delete, or a pause never resumed, the rows since the last
-upload and `capture_end` are lost, and the export tags the capture as open
-(#7437).
+Cloud revokes the session key before it pauses or deletes a sandbox, so the
+shutdown attempt would get `401`. Before revoking, Cloud calls
+`POST /api/conversations/unload`: the agent server closes every loaded
+conversation (writing `capture_end` and sending queued webhook events) and
+uploads the journals within a timeout. Deleting a conversation uploads its
+journals within 5 s before deleting them.
 
 ## Storage (Cloud)
 

@@ -56,6 +56,8 @@ from openhands.agent_server.models import (
     StartConversationRequest,
     StartGoalRequest,
     Success,
+    UnloadConversationsRequest,
+    UnloadConversationsResponse,
     UpdateConversationRequest,
     UpdateSecretsRequest,
     trim_conversation_response_skills,
@@ -382,6 +384,23 @@ async def start_conversation(
     if not include_skills:
         info = trim_conversation_response_skills(info)
     return info
+
+
+@conversation_router.post("/unload")
+async def unload_conversations(
+    request: UnloadConversationsRequest,
+    conversation_service: ConversationService = Depends(get_conversation_service),
+) -> UnloadConversationsResponse:
+    """Close every loaded conversation and upload its trajectory journals.
+
+    Call this before stopping or pausing the server, while its session key is
+    still accepted: queued webhook events and journal rows are sent now.
+    Conversations load again on their next request.
+    """
+    unloaded, pending = await conversation_service.unload_conversations(
+        request.timeout_seconds
+    )
+    return UnloadConversationsResponse(unloaded=unloaded, trajectories_pending=pending)
 
 
 @conversation_router.post(
