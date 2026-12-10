@@ -47,6 +47,7 @@ from openhands.sdk.conversation.visualizer import (
     ConversationVisualizerBase,
     DefaultConversationVisualizer,
 )
+from openhands.sdk.conversation.workspace_snapshots import WorkspaceSnapshots
 from openhands.sdk.credential import CredentialBindingError
 from openhands.sdk.event import (
     ActionEvent,
@@ -521,6 +522,15 @@ class LocalConversation(BaseConversation):
             cipher=cipher,
             tags=tags,
         )
+        self._workspace_snapshots = (
+            WorkspaceSnapshots.from_env(
+                self._state.persistence_dir,
+                self.workspace.working_dir,
+                self._state.id.hex,
+            )
+            if _parent_llm_call_context is None
+            else None
+        )
         # Use the restored state on resume. Delegated conversations inherit
         # the root's tags, even when they load a different LLM profile.
         parent_context = _parent_llm_call_context or LLMCallContext(
@@ -583,6 +593,8 @@ class LocalConversation(BaseConversation):
                 # Track the latest real user message ID for hook-blocked checks.
                 # Stop-hook feedback is emitted with source="environment".
                 self._state.last_user_message_id = e.id
+                if self._workspace_snapshots is not None:
+                    self._workspace_snapshots.note_user_message(e.id)
 
         # The user's reactions that arrived while tool calls were waiting
         # for their results. They join the log once every call is answered:
@@ -2845,6 +2857,8 @@ class LocalConversation(BaseConversation):
             try:
                 self._run()
             finally:
+                if self._workspace_snapshots is not None:
+                    self._workspace_snapshots.after_run()
                 if self._turn_signals:
                     send_turn_finished(str(self._state.id))
 
@@ -2924,6 +2938,8 @@ class LocalConversation(BaseConversation):
                             "pending actions confirmed",
                         )
 
+                    if self._workspace_snapshots is not None:
+                        self._workspace_snapshots.before_step()
                     # Mark the step as holding the state lock so state-mutating
                     # tools (e.g. switch_llm) running on worker threads skip
                     # re-acquiring it instead of deadlocking (#3485).
@@ -3073,8 +3089,17 @@ class LocalConversation(BaseConversation):
             try:
                 await self._arun()
             finally:
+                if self._workspace_snapshots is not None:
+                    await asyncio.shield(
+                        asyncio.to_thread(self._workspace_snapshots.after_run)
+                    )
                 if self._turn_signals:
                     send_turn_finished(str(self._state.id))
+
+    async def _abefore_step_snapshot(self) -> None:
+        snapshots = self._workspace_snapshots
+        if snapshots is not None and snapshots.needs_capture():
+            await asyncio.to_thread(snapshots.before_step)
 
     async def _arun(self) -> None:
         """Implement :meth:`arun` inside the active LLM context scope."""
@@ -3245,6 +3270,7 @@ class LocalConversation(BaseConversation):
                             else None
                         )
                     else:
+                        await self._abefore_step_snapshot()
                         # The state lock is held across this await. Mutations
                         # performed inside astep() (including native async
                         # Agent.astep / ACPAgent.astep that mutate on the
@@ -3424,6 +3450,7 @@ class LocalConversation(BaseConversation):
                             ),
                         }
 
+                await self._abefore_step_snapshot()
                 await self.agent.astep(
                     self,
                     on_event=self._on_event_with_state_lock,
@@ -4231,7 +4258,13 @@ class LocalConversation(BaseConversation):
         # Execute the tool
         if not tool.executor:
             raise NotImplementedError(f"Tool '{tool_name}' has no executor")
-        return tool(action, self)
+        if self._workspace_snapshots is None:
+            return tool(action, self)
+        self._workspace_snapshots.before_step()
+        try:
+            return tool(action, self)
+        finally:
+            self._workspace_snapshots.after_run()
 
     def __del__(self) -> None:
         """Ensure cleanup happens when conversation is destroyed."""

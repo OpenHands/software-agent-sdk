@@ -37,6 +37,9 @@ from openhands.agent_server.config import Config
 from openhands.agent_server.dependencies import get_config
 from openhands.agent_server.models import FileUploadResult, Success
 from openhands.agent_server.server_details_router import update_last_execution_time
+from openhands.sdk.conversation.workspace_snapshots import (
+    STORE_DIR as WORKSPACE_SNAPSHOTS_DIR,
+)
 from openhands.sdk.errors import (
     DomainError,
     Forbidden,
@@ -163,7 +166,8 @@ def _download_file(path: str) -> FileResponse:
         raise OperationFailed(f"Failed to download file: {str(e)}")
 
 
-_TRAJECTORY_EXCLUDED_TOP_DIRS = frozenset({"acp"})
+# acp holds runtime credentials; workspace snapshots hold workspace files.
+_TRAJECTORY_EXCLUDED_TOP_DIRS = frozenset({"acp", WORKSPACE_SNAPSHOTS_DIR})
 _TRAJECTORY_TEMP_ZIP_NAME = re.compile(r"\.[0-9a-f]{32}-\w+\.zip")
 _TRAJECTORY_TEMP_ZIP_MAX_AGE_SECONDS = 60 * 60
 _TRAJECTORY_ZIP_EXECUTOR = ThreadPoolExecutor(

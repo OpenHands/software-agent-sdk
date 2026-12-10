@@ -451,6 +451,27 @@ def test_download_trajectory_omits_acp_credential_dir(client, monkeypatch, tmp_p
     assert b"rt-secret-123" not in blob
 
 
+def test_download_trajectory_omits_workspace_snapshots(client, tmp_path):
+    conversations_path = tmp_path / "conversations"
+    conversation_id = uuid4()
+    conversation_dir = conversations_path / conversation_id.hex
+    blob_dir = conversation_dir / "workspace_snapshots" / "objects" / "ab"
+    blob_dir.mkdir(parents=True)
+    (conversation_dir / "meta.json").write_text("{}")
+    (blob_dir / "ab12").write_bytes(b"workspace file content")
+
+    _use_conversations_path(client, conversations_path)
+
+    response = client.get(f"/api/file/download-trajectory/{conversation_id}")
+    assert response.status_code == 200
+
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        names = archive.namelist()
+
+    assert f"{conversation_id.hex}/meta.json" in names
+    assert not any("workspace_snapshots" in n for n in names)
+
+
 def test_download_trajectory_redacts_llm_and_condenser_secrets(
     client, monkeypatch, tmp_path
 ):
