@@ -28,7 +28,7 @@ from fastapi import (
     status,
 )
 from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 from starlette.requests import HTTPConnection
 
 from openhands.agent_server.auth import authenticate
@@ -45,7 +45,11 @@ from openhands.agent_server.conversation_registry import (
 )
 from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.dependencies import get_config
-from openhands.agent_server.jwt_auth import INIT_SCOPE
+from openhands.agent_server.jwt_auth import (
+    INIT_SCOPE,
+    AuthPublicKey,
+    require_unique_kids,
+)
 from openhands.agent_server.persistence import (
     ServerStores,
     reencrypt_stale_stores,
@@ -129,6 +133,15 @@ class InitRequest(BaseModel):
             "they are re-encrypted under the current key when next saved."
         ),
     )
+    auth_public_keys: list[AuthPublicKey] | None = Field(
+        default=None,
+        description=(
+            "Public keys that verify signed bearer tokens (JWTs) on the "
+            "initialized server. If provided, they replace the keys the "
+            "dormant server booted with, so the runtime's own clients "
+            "authenticate after init and the boot-time keys stop working."
+        ),
+    )
     conversations_path: Path | None = Field(
         default=None,
         description=(
@@ -188,6 +201,13 @@ class InitRequest(BaseModel):
         ),
     )
 
+    @field_validator("auth_public_keys")
+    @classmethod
+    def _auth_key_ids_are_unique(
+        cls, value: list[AuthPublicKey] | None
+    ) -> list[AuthPublicKey] | None:
+        return None if value is None else require_unique_kids(value)
+
 
 class InitStatus(BaseModel):
     state: InitState = Field(
@@ -219,6 +239,8 @@ def _build_initialized_config(base: Config, req: InitRequest) -> Config:
         # Match the Config default: fall back to first session key when no
         # secret_key was provided.
         updates["secret_key"] = SecretStr(req.session_api_keys[0])
+    if req.auth_public_keys is not None:
+        updates["auth_public_keys"] = req.auth_public_keys
     if req.previous_secret_keys is not None:
         updates["previous_secret_keys"] = req.previous_secret_keys
     if req.conversations_path is not None:

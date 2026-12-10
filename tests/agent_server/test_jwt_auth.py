@@ -383,3 +383,71 @@ def test_init_still_accepts_secret_key_next_to_public_keys(dormant_app, es384):
         )
 
         assert response.status_code == 200
+
+
+def _init_with_keys(client, issuer, *delivered: Issuer, **keys):
+    body = {
+        "auth_public_keys": [
+            key.public_key_config(scopes=["api"]).model_dump(mode="json")
+            for key in delivered
+        ],
+        **keys,
+    }
+    return client.post(
+        "/api/init", json=body, headers=bearer(issuer.token(scope="init"))
+    )
+
+
+def test_init_delivers_public_keys_that_replace_the_boot_keys(
+    dormant_app, es384, eddsa
+):
+    with dormant_app(es384) as client:
+        assert _init_with_keys(client, es384, eddsa).status_code == 200
+
+        runtime_api = "/api/conversations/search"
+        assert client.get(runtime_api, headers=bearer(eddsa.token())).status_code == 200
+        assert client.get(runtime_api, headers=bearer(es384.token())).status_code == 401
+
+
+def test_init_keeps_boot_keys_when_none_are_delivered(dormant_app, es384):
+    with dormant_app(es384) as client:
+        client.post("/api/init", json={}, headers=bearer(es384.token(scope="init")))
+
+        response = client.get(
+            "/api/conversations/search", headers=bearer(es384.token())
+        )
+
+        assert response.status_code == 200
+
+
+def test_init_scoped_jwt_is_rejected_on_api_after_init(dormant_app, es384):
+    with dormant_app(es384) as client:
+        init_token = bearer(es384.token(scope="init"))
+        client.post("/api/init", json={}, headers=init_token)
+
+        response = client.get("/api/conversations/search", headers=init_token)
+
+        assert response.status_code == 401
+
+
+def test_init_rejects_duplicate_key_ids_and_stays_dormant(dormant_app, es384):
+    with dormant_app(es384) as client:
+        response = _init_with_keys(client, es384, es384, es384)
+
+        assert response.status_code == 422
+        assert client.get("/api/init").json()["state"] == "dormant"
+
+
+def test_init_rejects_a_private_key_as_public_key(dormant_app, es384):
+    with dormant_app(es384) as client:
+        private = es384.public_key_config().model_dump(mode="json")
+        private["public_key"] = es384.key.as_pem(private=True).decode()
+
+        response = client.post(
+            "/api/init",
+            json={"auth_public_keys": [private]},
+            headers=bearer(es384.token(scope="init")),
+        )
+
+        assert response.status_code == 422
+        assert client.get("/api/init").json()["state"] == "dormant"
