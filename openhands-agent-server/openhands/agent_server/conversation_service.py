@@ -2686,23 +2686,25 @@ class ConversationService:
             if event_services is None:
                 raise ServiceInactive()
             loaded = [
-                conversation_id
+                (conversation_id, event_service)
                 for conversation_id, event_service in event_services.items()
                 if event_service.is_open()
             ]
-            closes = [
-                asyncio.create_task(self._unload_locked(conversation_id))
-                for conversation_id in loaded
-            ]
-            unloaded = 0
-            if closes:
-                done, _ = await asyncio.wait(closes, timeout=seconds)
-                unloaded = sum(1 for close in done if close.result())
+            await asyncio.gather(
+                *[
+                    event_service.close_connections(*SERVER_SHUTDOWN_WS_CLOSE)
+                    for _, event_service in loaded
+                ],
+                return_exceptions=True,
+            )
+            closed = await asyncio.gather(
+                *[self._unload_locked(conversation_id) for conversation_id, _ in loaded]
+            )
         pending = 0
         if self._trajectory_uploader is not None:
             remaining = max(0.0, deadline - time.monotonic())
             pending = await self._trajectory_uploader.flush(remaining)
-        return unloaded, pending
+        return sum(closed), pending
 
     async def __aexit__(self, exc_type, exc_value, traceback):
         await self.projects.close()

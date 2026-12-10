@@ -9,11 +9,16 @@ import pytest
 from pydantic import SecretStr
 
 from openhands.agent_server import trajectory_upload
-from openhands.agent_server.conversation_service import ConversationService
+from openhands.agent_server.conversation_service import (
+    SERVER_SHUTDOWN_WS_CLOSE,
+    ConversationService,
+)
+from openhands.agent_server.pub_sub import Subscriber
 from openhands.agent_server.trajectory_upload import (
     CLOUD_URL_ENV,
     TrajectoryUploader,
 )
+from openhands.sdk.event import Event
 from openhands.sdk.llm import Message, TextContent
 from openhands.sdk.testing import TestLLM
 from openhands.sdk.trajectory import capture as trajectory_capture
@@ -206,6 +211,30 @@ async def test_unload_closes_and_delivers_before_the_key_is_revoked(
 
         reloaded = await svc.get_event_service(conversation_id)
         assert reloaded is not None and reloaded.is_open()
+
+
+class _Socket(Subscriber[Event]):
+    def __init__(self) -> None:
+        self.closed: list[tuple[int, str]] = []
+
+    async def __call__(self, event: Event) -> None:
+        pass
+
+    async def close_connection(self, code: int, reason: str) -> None:
+        self.closed.append((code, reason))
+
+
+async def test_unload_tells_clients_to_reconnect(tmp_path, spool, workspace, cloud):
+    async with service(tmp_path) as svc:
+        conversation_id = await start(svc, workspace, "hello")
+        event_service = await svc.get_event_service(conversation_id)
+        assert event_service is not None
+        socket = _Socket()
+        await event_service.subscribe_to_events(socket)
+
+        assert await svc.unload_conversations(5) == (1, 0)
+
+        assert socket.closed == [SERVER_SHUTDOWN_WS_CLOSE]
 
 
 async def test_unload_with_nothing_loaded(tmp_path, spool, cloud):

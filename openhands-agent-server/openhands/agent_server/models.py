@@ -704,8 +704,8 @@ class UnloadConversationsRequest(BaseModel):
         default=10.0,
         gt=0,
         le=60,
-        description="How long to wait for conversations to close and their "
-        "trajectory journals to upload.",
+        description="Deadline, from the request, for trajectory journals to "
+        "upload. Closing conversations always finishes first.",
     )
 
 
