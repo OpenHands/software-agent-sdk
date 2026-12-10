@@ -32,7 +32,9 @@ from openhands.agent_server.models import (
 )
 from openhands.agent_server.persistence import ServerStores
 from openhands.agent_server.storage import Reclaimer
+from openhands.agent_server.storage.model import Tier
 from openhands.sdk.conversation.request import ConversationContainerOptions
+from openhands.sdk.errors import Conflict
 from openhands.sdk.logger import get_logger
 from openhands.sdk.utils.cipher import Cipher
 from openhands.sdk.utils.command import execute_command, sanitized_env
@@ -141,7 +143,6 @@ class DockerConversationRegistry(ConversationRegistry):
         self._leases: dict[UUID, int] = {}
         self._lease_generations: dict[UUID, int] = {}
         self._lock = asyncio.Lock()
-        self._service: ConversationService | None = None
         self._last_access: dict[UUID, float] = {}
         self._sessions: dict[UUID, int] = {}
         self._eviction_task: asyncio.Task[None] | None = None
@@ -154,6 +155,23 @@ class DockerConversationRegistry(ConversationRegistry):
     def configure_service(self, service: ConversationService) -> None:
         self._service = service
         service.runtime_cipher_resolver = self.resolve_persisted_cipher
+
+    async def archive_conversation(self, conversation_id: UUID) -> bool:
+        """Archive the conversation's runtime now, as retention would.
+
+        Raises:
+            Conflict: If the runtime is in use.
+        """
+        runtime = await asyncio.to_thread(
+            self.reclaimer.storage.runtime, conversation_id
+        )
+        if runtime is None:
+            return self.provisioning.manifest_path(conversation_id).is_file()
+        if self.is_archived(conversation_id):
+            return True
+        if not await self.reclaimer.reclaim(runtime, Tier.RUNTIME):
+            raise Conflict("Conversation runtime is in use; stop it first")
+        return True
 
     async def refresh_conversation(self, conversation_id: UUID) -> None:
         """Re-read the conversation from disk after its runtime changed."""
@@ -196,7 +214,7 @@ class DockerConversationRegistry(ConversationRegistry):
             can_resume=True,
         )
 
-    def serves_persisted_event_reads(self, _conversation_id: UUID) -> bool:
+    def serves_persisted_event_reads(self, conversation_id: UUID) -> bool:  # noqa: ARG002
         return True
 
     async def start(self) -> None:

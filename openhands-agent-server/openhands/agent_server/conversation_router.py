@@ -433,6 +433,27 @@ async def delete_conversation(
 
 
 @conversation_router.post(
+    "/{conversation_id}/archive",
+    responses=error_responses(
+        {NotFound: "Item not found", Conflict: "The runtime is in use"}
+    ),
+)
+async def archive_conversation(
+    conversation_id: UUID,
+    registry: ConversationRegistry = Depends(get_conversation_registry),
+) -> Success:
+    """Archive a conversation: its runtime is stopped and removed, its history
+    stays readable, and it takes no new messages or runs (410).
+
+    A running host-local conversation is paused first. Archiving again is a
+    no-op.
+    """
+    if not await registry.archive_conversation(conversation_id):
+        raise NotFound()
+    return Success()
+
+
+@conversation_router.post(
     "/{conversation_id}/run",
     responses=error_responses(
         {

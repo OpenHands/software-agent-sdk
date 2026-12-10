@@ -43,7 +43,14 @@ class HybridConversationRegistry(DockerConversationRegistry):
         return ConversationRegistry.runtime_info(self, conversation_id)
 
     def serves_persisted_event_reads(self, conversation_id: UUID) -> bool:
-        return self.is_docker(conversation_id)
+        if self.is_docker(conversation_id):
+            return True
+        return ConversationRegistry.serves_persisted_event_reads(self, conversation_id)
+
+    async def archive_conversation(self, conversation_id: UUID) -> bool:
+        if self.is_docker(conversation_id):
+            return await super().archive_conversation(conversation_id)
+        return await ConversationRegistry.archive_conversation(self, conversation_id)
 
     def add_execution_routes(self, router: APIRouter) -> None:
         ConversationRegistry.add_execution_routes(self, router)

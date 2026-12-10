@@ -24,6 +24,7 @@ from openhands.agent_server.dependencies import (
     get_event_service,
     get_vscode_service,
 )
+from openhands.agent_server.exceptions import ConversationArchived
 from openhands.agent_server.file_router import file_router
 from openhands.agent_server.git_router import runtime_git_router
 from openhands.agent_server.vscode_router import (
@@ -41,6 +42,9 @@ async def bind_local_conversation_runtime(
     conversation_service: ConversationService = Depends(get_conversation_service),
     registry: ConversationRegistry = Depends(get_conversation_registry),
 ) -> None:
+    if conversation_service.is_archived(runtime_conversation_id):
+        # Its workspace is gone and nothing may run in it again.
+        raise ConversationArchived()
     event_service = await get_event_service(
         runtime_conversation_id, conversation_service, registry
     )
