@@ -88,10 +88,16 @@ class AskOracleTool(ToolDefinition[AskOracleAction, AskOracleObservation]):
     def create(
         cls,
         conv_state: "ConversationState | None" = None,  # noqa: ARG003
+        profile_name: str = ORACLE_PROFILE_NAME,
         **params,
     ) -> Sequence[Self]:
+        """``profile_name`` is the saved LLM profile to consult; the
+        conventional ``oracle`` unless the user picked another one."""
         if params:
-            raise ValueError("AskOracleTool does not accept parameters")
+            raise ValueError(
+                "AskOracleTool accepts only profile_name, got "
+                + ", ".join(sorted(params))
+            )
 
         # Import here to keep module import light and avoid any import cycles.
         from openhands.tools.ask_oracle.impl import AskOracleExecutor
@@ -101,7 +107,7 @@ class AskOracleTool(ToolDefinition[AskOracleAction, AskOracleObservation]):
                 description=_DESCRIPTION,
                 action_type=AskOracleAction,
                 observation_type=AskOracleObservation,
-                executor=AskOracleExecutor(),
+                executor=AskOracleExecutor(profile_name=profile_name),
                 annotations=ToolAnnotations(
                     readOnlyHint=True,
                     destructiveHint=False,

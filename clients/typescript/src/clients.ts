@@ -21,6 +21,18 @@ export { MCPClient } from './client/mcp-client';
 export { ProfilesClient } from './client/profiles-client';
 export { PROJECT_ATTENTION_ORDER, ProjectsClient, projectIdKey } from './client/projects-client';
 export { MetaProfilesClient } from './client/meta-profiles-client';
+export { ModelRolesClient } from './client/model-roles-client';
+export type {
+  HelperSpend,
+  ModelProfileChoice,
+  ModelRoleInfo,
+  ModelRoleName,
+  ModelRoleStatus,
+  ModelRolesClientOptions,
+  ModelRolesResponse,
+  ModelRolesUpdate,
+  SuggestedReplies,
+} from './client/model-roles-client';
 export { SettingsClient } from './client/settings-client';
 export { SkillsClient } from './client/skills-client';
 export { SubAgentsClient } from './client/sub-agents-client';

@@ -25,6 +25,7 @@ from openhands.agent_server.experimental_features import (
     feature_enabled_now,
 )
 from openhands.agent_server.launch import LaunchFailure
+from openhands.agent_server.model_roles import summarize_turn
 from openhands.agent_server.models import (
     ConversationInfo,
     StartChildConversationRequest,
@@ -353,6 +354,11 @@ class ProjectService:
                 lambda: self.stores,
                 functools.partial(conversation_context, event_service),
                 lambda: event_service._conversation,
+            ),
+            summarize=functools.partial(
+                summarize_turn,
+                lambda: self.stores,
+                functools.partial(conversation_context, event_service),
             ),
         )
         try:

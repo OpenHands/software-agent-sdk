@@ -18,7 +18,9 @@ project, so it stays open. A new
 user message removes these tags, since the conversation is open again. It also
 tells the coordinator what it needs to hear: finished turns, stops on the
 user, the user's own messages and answers to cards. Across turns it keeps the
-pull requests a member opened (``prs``).
+pull requests a member opened (``prs``). With the intelligent interface on,
+the helper model sums up where the conversation stands after each turn
+(``summary``), kept until the next turn's summary replaces it.
 
 The board reads these tags from the conversation catalog, so listing a project
 never loads conversation state or events.
@@ -77,6 +79,11 @@ def merge_pull_requests(current: str | None, refs: list[str]) -> str:
     return ",".join(merged)
 
 
+SUMMARY_TAG_KEY = "summary"
+"""One line from the helper model on where the conversation stands, written
+after each turn while the intelligent interface is on."""
+
+
 AGENT_RESOLVE_NOTE = "agent"
 """``resolvenote`` of a conversation its own agent resolved, with
 ``resolve_conversation``: nothing left, by the agent's own account. The judge
@@ -110,6 +117,10 @@ OnStopped = Callable[[str, str, str | None, str | None], Awaitable[object]]
 waiting for confirmation, paused, error or stuck (see
 :data:`~openhands.sdk.conversation.types.HELD_FOR_USER_STATUSES`). ``text``
 says what it waits on: the pending action, the error, or the last message."""
+
+Summarize = Callable[[str | None, TurnEnded], Awaitable[str | None]]
+"""``(turn, ended)``: one line on where the conversation stands after the
+turn, with ``turn`` as the board shows it; None when there is no helper."""
 
 ResolutionJudge = Callable[[ResolutionState], Awaitable[ResolutionVerdict | None]]
 """Judges whether a finished turn leaves anything for the user; ``None``
@@ -152,11 +163,13 @@ class ConversationOutcomeSubscriber(Subscriber[Event]):
     on_user_answer: OnUserAnswer | None = None
     turn_sender_lookup: TurnSenderLookup | None = None
     judge: ResolutionJudge | None = None
+    summarize: Summarize | None = None
     is_member: IsMember | None = None
     is_coordinator: IsCoordinator | None = None
     tracker: TurnTracker = field(default_factory=TurnTracker)
     _tail: asyncio.Task | None = field(default=None, init=False)
     _notify_tail: asyncio.Task | None = field(default=None, init=False)
+    _summarizing: asyncio.Task | None = field(default=None, init=False)
     _judging: "asyncio.Future[ResolutionVerdict | None] | None" = field(
         default=None, init=False
     )
@@ -202,6 +215,7 @@ class ConversationOutcomeSubscriber(Subscriber[Event]):
             self._enqueue(lambda: self._add_pull_requests(signal.refs))
         else:
             self._enqueue(lambda: self._record(project, signal))
+            self._summarize_later(signal)
 
     def _turn_started(self, by_user: bool) -> None:
         # The user moved on: the last turn's verdict no longer matters, and
@@ -373,6 +387,38 @@ class ConversationOutcomeSubscriber(Subscriber[Event]):
         if self.tags().get(RESOLVED_TAG_KEY) == "auto":
             await self.set_tag(self.conversation_id, RESOLVE_NOTE_TAG_KEY, note)
 
+    def _summarize_later(self, ended: TurnEnded) -> None:
+        """Sum the turn up once its outcome is on the board. Off the tag
+        chain: a slow helper must not hold up the board; a newer turn's
+        summary replaces one still being written."""
+        if self.summarize is None:
+            return
+        summarize, recorded = self.summarize, self._tail
+        if self._summarizing is not None:
+            self._summarizing.cancel()
+
+        async def run() -> None:
+            if recorded is not None:
+                await asyncio.gather(recorded, return_exceptions=True)
+            try:
+                if not await self._member():
+                    return
+                summary = await summarize(self.tags().get(TURN_TAG_KEY), ended)
+                if summary:
+                    await self.set_tag(
+                        self.conversation_id,
+                        SUMMARY_TAG_KEY,
+                        summary[:TAG_VALUE_MAX_LENGTH],
+                    )
+            except Exception:
+                logger.warning(
+                    "Summing up conversation %s failed",
+                    self.conversation_id,
+                    exc_info=True,
+                )
+
+        self._summarizing = asyncio.create_task(run())
+
     async def _set_turn(self, turn: TurnOutcome, ask: str | None) -> None:
         await self.set_tag(self.conversation_id, TURN_TAG_KEY, turn)
         if ask is not None or ASK_TAG_KEY in self.tags():
@@ -425,7 +471,14 @@ class ConversationOutcomeSubscriber(Subscriber[Event]):
         Cancelling a chain's last task cancels the ones it waits on.
         """
         tasks = [
-            task for task in (self._judging, self._tail, self._notify_tail) if task
+            task
+            for task in (
+                self._judging,
+                self._tail,
+                self._notify_tail,
+                self._summarizing,
+            )
+            if task
         ]
         for task in tasks:
             task.cancel()
@@ -437,3 +490,5 @@ class ConversationOutcomeSubscriber(Subscriber[Event]):
             await asyncio.gather(self._tail, return_exceptions=True)
         if self._notify_tail is not None:
             await asyncio.gather(self._notify_tail, return_exceptions=True)
+        if self._summarizing is not None:
+            await asyncio.gather(self._summarizing, return_exceptions=True)

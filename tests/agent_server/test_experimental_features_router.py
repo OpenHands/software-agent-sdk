@@ -176,7 +176,15 @@ async def test_every_feature_is_listed_and_off(client):
         ("factories", False),
         ("projects", False),
         ("marketplace", False),
+        ("intelligent_ui", False),
     ]
+
+
+def test_second_opinion_role_gives_ask_oracle_only_with_the_feature_on():
+    assert experimental_feature_tools({}, "big") == []
+    assert experimental_feature_tools({"intelligent_ui": True}) == []
+    [tool] = experimental_feature_tools({"intelligent_ui": True}, "big")
+    assert (tool.name, tool.params) == ("ask_oracle", {"profile_name": "big"})
 
 
 def test_feature_tools_follow_the_flags():

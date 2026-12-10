@@ -173,6 +173,42 @@ class MarketplaceSourceSettings(MarketplaceRegistration):
     )
 
 
+class ModelRoles(BaseModel):
+    """Side models the user picked for the intelligent interface, each the
+    name of a saved LLM profile, or ``None`` for the role's default."""
+
+    helper: str | None = Field(
+        default=None,
+        description=(
+            "Small model for interface niceties (board summaries, suggested "
+            "replies). None means the niceties stay off: they never run on the "
+            "conversation's own model."
+        ),
+    )
+    decisions: str | None = Field(
+        default=None,
+        description=(
+            "Model the Projects judge runs on. None means the "
+            "`resolution_judge` profile, created from the conversation's model."
+        ),
+    )
+    oracle: str | None = Field(
+        default=None,
+        description=(
+            "Stronger model agents may ask for a second opinion (the "
+            "`ask_oracle` tool, given to conversations started while it is set)."
+        ),
+    )
+    helper_daily_limit: float = Field(
+        default=0.25,
+        ge=0,
+        description=(
+            "US dollars the helper may spend per day; the niceties pause until "
+            "midnight (server time) once it is reached."
+        ),
+    )
+
+
 class PersistedSettings(BaseModel):
     """Persisted settings for agent server.
 
@@ -230,6 +266,14 @@ class PersistedSettings(BaseModel):
             "An absent key means off. Changed through "
             "PATCH /api/settings/experimental/{key}; see "
             "openhands.agent_server.experimental_features for the known features."
+        ),
+    )
+    model_roles: ModelRoles = Field(
+        default_factory=ModelRoles,
+        description=(
+            "Side models for the intelligent interface. Read only while the "
+            "`intelligent_ui` experimental feature is on. Changed through "
+            "/api/model-roles; additive with a default."
         ),
     )
     misc_settings: dict[str, Any] = Field(
@@ -455,7 +499,7 @@ class PersistedSettings(BaseModel):
         additive and defaults to empty. An older server ignores it and drops
         it on its next save, so after a downgrade every feature is off again.
         ``marketplaces`` was added the same way: an older server drops the
-        user's added marketplaces on its next save.
+        user's added marketplaces on its next save. So was ``model_roles``.
         """
         if not isinstance(data, dict):
             return cls.model_validate(data, context=context)

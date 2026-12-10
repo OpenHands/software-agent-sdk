@@ -354,15 +354,18 @@ def resolution_judge(
     store: LLMProfileStore,
     *,
     cipher: "Cipher | None" = None,
+    profile_name: str = RESOLUTION_JUDGE_PROFILE_NAME,
 ) -> LLMDecisionModel:
     """The decision model that judges resolution, on the saved
-    ``resolution_judge`` profile.
+    ``profile_name`` profile (``resolution_judge`` unless the user picked
+    another one).
 
-    When ``store`` has no such profile yet, a copy of ``fallback`` (the
-    conversation's own LLM) is saved under that name first, with its
-    secrets (encrypted under the cipher ``store`` is bound to). The judge
-    keeps its own timeout and retries: the profile's would nest inside the
-    judge's retry loop.
+    When ``store`` has no ``resolution_judge`` profile yet, a copy of
+    ``fallback`` (the conversation's own LLM) is saved under that name first,
+    with its secrets (encrypted under the cipher ``store`` is bound to). A
+    profile the user picked is never created: a missing one raises
+    ``FileNotFoundError``. The judge keeps its own timeout and retries: the
+    profile's would nest inside the judge's retry loop.
 
     ``cipher`` is deprecated: pass a store bound to it.
 
@@ -380,8 +383,10 @@ def resolution_judge(
         )
         store = store.with_cipher(cipher)
     try:
-        llm = store.load(RESOLUTION_JUDGE_PROFILE_NAME)
+        llm = store.load(profile_name)
     except FileNotFoundError:
+        if profile_name != RESOLUTION_JUDGE_PROFILE_NAME:
+            raise
         llm = fallback.model_copy(update={"usage_id": RESOLUTION_JUDGE_PROFILE_NAME})
         store.save(RESOLUTION_JUDGE_PROFILE_NAME, llm, include_secrets=True)
         logger.info(

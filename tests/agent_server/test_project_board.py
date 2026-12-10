@@ -1495,3 +1495,75 @@ def test_tracker_tells_the_pull_requests_the_agent_opened():
     )
 
     assert signals == [PullRequestsOpened(["acme/app#412"])]
+
+
+# Summaries from the helper model (intelligent interface)
+
+
+def _summarizing(store: _Tags, verdict: ResolutionVerdict | None, summarize):
+    return ConversationOutcomeSubscriber(
+        conversation_id=uuid4(),
+        tags=lambda: store.tags,
+        set_tag=store.set_tag,
+        judge=_judging(store, verdict, []).judge,
+        summarize=summarize,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_turn_is_summed_up_after_the_board_shows_its_outcome():
+    store = _Tags({"project": "p1"})
+    asks = verdict_from_judgments({"handled": 1, "task_done": 1, "asks_user": 0.9})
+    seen: list[tuple[str | None, str | None]] = []
+
+    async def summarize(turn, ended):
+        seen.append((turn, ended.text))
+        return "  PR #12 is green and waits for your review  "
+
+    await _feed(
+        _summarizing(store, asks, summarize),
+        _message("user", "Fix the flaky test"),
+        _status("running"),
+        _message("agent", "Opened PR #12. Can you review it?"),
+        _status("finished"),
+    )
+
+    # The summary saw the judged outcome, not the provisional one.
+    assert seen == [("asking", "Opened PR #12. Can you review it?")]
+    assert store.tags["summary"] == "  PR #12 is green and waits for your review  "
+
+
+@pytest.mark.asyncio
+async def test_no_helper_leaves_the_last_summary_and_a_new_message_keeps_it():
+    store = _Tags({"project": "p1", "summary": "Ported and merged"})
+
+    async def summarize(turn, ended):
+        return None
+
+    await _feed(
+        _summarizing(store, None, summarize),
+        _message("user", "One more thing"),
+        _status("running"),
+        _message("agent", "Done."),
+        _status("finished"),
+    )
+
+    assert store.tags["summary"] == "Ported and merged"
+
+
+@pytest.mark.asyncio
+async def test_a_failing_summary_does_not_touch_the_board():
+    store = _Tags({"project": "p1"})
+
+    async def summarize(turn, ended):
+        raise RuntimeError("helper down")
+
+    await _feed(
+        _summarizing(store, None, summarize),
+        _message("user", "Fix it"),
+        _status("running"),
+        _message("agent", "Fixed."),
+        _status("finished"),
+    )
+
+    assert store.tags == {"project": "p1", "turn": "finished"}

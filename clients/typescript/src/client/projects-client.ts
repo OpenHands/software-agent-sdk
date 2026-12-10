@@ -75,6 +75,8 @@ export interface ProjectConversation {
   ask: string | null;
   /** GitHub pull requests the agent opened, oldest first. */
   pull_requests: ProjectPullRequest[];
+  /** Where it stands, in one line from the helper model (intelligent interface). */
+  summary?: string | null;
   automation_id: string | null;
   parent_conversation_id: string | null;
   created_at: string;

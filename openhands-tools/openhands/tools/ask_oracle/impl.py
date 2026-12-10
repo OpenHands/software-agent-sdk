@@ -40,7 +40,11 @@ class AskOracleExecutor(ToolExecutor[AskOracleAction, AskOracleObservation]):
     stateless: it sends only the Oracle system prompt plus the agent's question
     and optional context, with no conversation history and no tools, and returns
     the Oracle's text. The active conversation LLM is never switched.
+    ``profile_name`` replaces ``oracle`` when the user picked another profile.
     """
+
+    def __init__(self, profile_name: str = ORACLE_PROFILE_NAME) -> None:
+        self.profile_name = profile_name
 
     def __call__(
         self,
@@ -55,14 +59,14 @@ class AskOracleExecutor(ToolExecutor[AskOracleAction, AskOracleObservation]):
 
         try:
             oracle_llm = conversation.get_or_create_profile_llm(
-                profile_name=ORACLE_PROFILE_NAME,
-                usage_id=f"{ORACLE_USAGE_PREFIX}:{ORACLE_PROFILE_NAME}",
+                profile_name=self.profile_name,
+                usage_id=f"{ORACLE_USAGE_PREFIX}:{self.profile_name}",
             )
         except FileNotFoundError:
             return AskOracleObservation.from_text(
                 text=(
                     "The Oracle is not available because no profile named "
-                    f"'{ORACLE_PROFILE_NAME}' was found. Save one to enable it."
+                    f"'{self.profile_name}' was found. Save one to enable it."
                 ),
                 is_error=True,
             )

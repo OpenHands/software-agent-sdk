@@ -38,6 +38,7 @@ import {
   ProjectsClient,
   projectIdKey,
   ServerClient,
+  ModelRolesClient,
   SettingsClient,
   SharedClient,
   SkillsClient,
@@ -2310,6 +2311,37 @@ describe('Auxiliary API clients', () => {
       expect((global.fetch as Mock).mock.calls[0][1].cache).toBe(cache);
     }
   );
+  it('ModelRolesClient reads and picks roles and asks for replies', async () => {
+    const roles = { roles: [], helper: {}, choices: [] };
+    const responses = [roles, roles, { ok: true, roles }, { replies: ['Ship it'] }];
+    global.fetch = vi.fn().mockImplementation(() =>
+      Promise.resolve(
+        new Response(JSON.stringify(responses.shift()), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      )
+    ) as typeof fetch;
+
+    const client = new ModelRolesClient({ host: 'http://example.com/' });
+
+    await client.getModelRoles();
+    await client.updateModelRoles({ helper: 'small', oracle: null });
+    await client.testHelper();
+    await expect(client.suggestedReplies('c 1')).resolves.toEqual({ replies: ['Ship it'] });
+
+    const calls = (global.fetch as Mock).mock.calls.map(([url, init]) => [url, init.method]);
+    expect(calls).toEqual([
+      ['http://example.com/api/model-roles', 'GET'],
+      ['http://example.com/api/model-roles', 'PATCH'],
+      ['http://example.com/api/model-roles/helper/test', 'POST'],
+      ['http://example.com/api/conversations/c%201/suggested-replies', 'POST'],
+    ]);
+    expect((global.fetch as Mock).mock.calls[1][1].body).toBe(
+      JSON.stringify({ helper: 'small', oracle: null })
+    );
+  });
+
   it('SettingsClient manages LLM profiles', async () => {
     const responses = [
       { profiles: [{ name: 'fast', model: 'openai/gpt-4o', base_url: null, api_key_set: true }] },

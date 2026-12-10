@@ -93,9 +93,41 @@ def test_ask_oracle_tool_description_guides_second_opinion_usage() -> None:
     assert tool.annotations.openWorldHint
 
 
-def test_ask_oracle_tool_rejects_parameters() -> None:
-    with pytest.raises(ValueError, match="does not accept parameters"):
-        AskOracleTool.create(profile_name="custom")
+def test_ask_oracle_tool_rejects_unknown_parameters() -> None:
+    with pytest.raises(ValueError, match="accepts only profile_name"):
+        AskOracleTool.create(model="custom")
+
+
+def test_ask_oracle_tool_consults_the_profile_it_was_given(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    oracle_llm = TestLLM.from_messages(
+        [_assistant_message("Use the typed field.")],
+        model="big-model",
+        usage_id="oracle",
+    )
+    asked: list[tuple[str, str]] = []
+
+    def load_profile(self: LocalConversation, profile_name: str, usage_id: str) -> LLM:
+        asked.append((profile_name, usage_id))
+        return oracle_llm
+
+    monkeypatch.setattr(LocalConversation, "get_or_create_profile_llm", load_profile)
+    conversation = LocalConversation(
+        agent=Agent(
+            llm=_make_llm("default-model", "default"),
+            tools=[Tool(name=AskOracleTool.name, params={"profile_name": "big"})],
+            include_default_tools=[],
+        ),
+        workspace=Path.cwd(),
+    )
+
+    observation = conversation.execute_tool(
+        "ask_oracle", AskOracleAction(question="One field or two?")
+    )
+
+    assert not observation.is_error
+    assert asked == [("big", "oracle:big")]
 
 
 def test_ask_oracle_tool_added_by_name() -> None:
