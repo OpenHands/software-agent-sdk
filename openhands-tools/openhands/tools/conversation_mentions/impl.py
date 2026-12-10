@@ -20,7 +20,7 @@ from openhands.sdk.tool.tool import ToolExecutor
 from openhands.tools.child_conversation.impl import (
     internal_server_url,
     response_detail,
-    session_api_key_headers,
+    server_auth_headers,
 )
 from openhands.tools.conversation_mentions.definition import (
     ConversationMentionsObservation,
@@ -42,6 +42,13 @@ SEARCH_PAGES = 5
 """Most pages ``find_conversations`` reads, newest activity first."""
 MESSAGE_TEXT_MAX = 2000
 """Longest message text ``read_conversation`` shows; longer ones are cut."""
+_MORE_HISTORY = (
+    "This leaves out earlier messages, tool calls and the rest of long texts. "
+    "If you need more, look the conversation up by its id, {hex_id}, on this "
+    "server, for example with the OpenHands SDK skill, or with the OpenHands "
+    "API if you are running in a cloud sandbox"
+)
+"""Where a read stops, and how an agent that needs more finds the rest."""
 
 _MENTION_OR_ID = re.compile(
     rf"(?:{re.escape(CONVERSATION_MENTION_SCHEME)})?"
@@ -92,9 +99,10 @@ class FindConversationsExecutor(
         self._transport = transport
 
     def _client(self) -> httpx.Client:
+        base_url = self.server_url or internal_server_url()
         return httpx.Client(
-            base_url=self.server_url or internal_server_url(),
-            headers=session_api_key_headers(),
+            base_url=base_url,
+            headers=server_auth_headers(base_url),
             timeout=self.timeout,
             transport=self._transport,
         )
@@ -169,9 +177,10 @@ class ReadConversationExecutor(
         self._transport = transport
 
     def _client(self) -> httpx.Client:
+        base_url = self.server_url or internal_server_url()
         return httpx.Client(
-            base_url=self.server_url or internal_server_url(),
-            headers=session_api_key_headers(),
+            base_url=base_url,
+            headers=server_auth_headers(base_url),
             timeout=self.timeout,
             transport=self._transport,
         )
@@ -211,7 +220,8 @@ class ReadConversationExecutor(
             )
         return ConversationMentionsObservation.from_text(
             f"Latest {len(messages)} messages of {mention} ({status}), "
-            "oldest first:\n\n" + "\n\n".join(messages)
+            f"oldest first. {_MORE_HISTORY.format(hex_id=hex_id)}:\n\n"
+            + "\n\n".join(messages)
         )
 
 

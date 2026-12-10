@@ -19,7 +19,7 @@ Examples: `examples/04_llm_specific_tools/01_gpt5_apply_patch_preset.py`, `examp
 - `S14.terminal-env`: exported variables persist in the session, the parent environment is inherited, `TerminalTool.create(..., env={...})` adds client-controlled variables, and a very large environment does not break startup. Unit: `tests/tools/terminal/test_terminal_session.py::test_environment_variable_persistence`, `::test_environment_variable_inheritance_from_parent`, `tests/tools/terminal/test_large_environment.py`. Example: none. Real-LLM: none.
 - `S14.terminal-output-truncation`: long output is truncated for the LLM with metadata kept, and the full output is written under the conversation's observation persistence directory (`full_output_save_dir`). Unit: `tests/tools/terminal/test_observation_truncation.py`, `tests/tools/terminal/test_terminal_session.py::test_session_truncates_large_command_output`, `::test_truncation_preserves_metadata_in_llm_content`. Example: none. Real-LLM: none.
 - `S14.terminal-metadata`: the PS1 marker carries cwd, exit code, username and Python interpreter into `CmdOutputMetadata`, and survives corrupted or interleaved prompts. Unit: `tests/tools/terminal/test_terminal_ps1_metadata.py`, `tests/tools/terminal/test_ps1_corruption.py`, `tests/tools/terminal/test_terminal_parsing.py`. Example: none. Real-LLM: none.
-- `S14.terminal-input-encoding`: heredocs are sent in chunks and complete correctly, and on tmux the completion-boundary echo and `__OH_COMMAND_FINISHED_<id>_<exit>__` marker of a previous command never show in the next observation, even when they reach the pane after its screen was cleared; terminal query sequences (such as the DSR cursor-position request and OSC queries) are filtered from output, other escape sequences pass through, and literal arguments that would be mangled by the shell are guarded. Unit: `tests/tools/terminal/test_heredoc_chunked_send.py`, `tests/tools/terminal/test_terminal_parsing.py`, `tests/tools/terminal/test_escape_filter.py`, `tests/tools/terminal/test_literal_arg_guard.py`. Example: none. Real-LLM: none.
+- `S14.terminal-input-encoding`: heredocs are sent in chunks and complete correctly, and on tmux the completion-boundary echo and `__OH_COMMAND_FINISHED_<id>_<exit>__` marker of a previous command never show in the next observation, even when they reach the pane after its screen was cleared; on the subprocess backend, when a heredoc command's completion marker is read before its prompt (a slow `PROMPT_COMMAND`), the following calls show neither that boundary nor the heredoc command's output again; terminal query sequences (such as the DSR cursor-position request and OSC queries) are filtered from output, other escape sequences pass through, and literal arguments that would be mangled by the shell are guarded. Unit: `tests/tools/terminal/test_heredoc_chunked_send.py`, `tests/tools/terminal/test_terminal_parsing.py`, `tests/tools/terminal/test_escape_filter.py`, `tests/tools/terminal/test_literal_arg_guard.py`. Example: none. Real-LLM: none.
 - `S14.terminal-secret-masking`: secret values registered on the conversation are masked in terminal output and in tmux debug logs. Unit: `tests/tools/terminal/test_secrets_masking.py`, `tests/tools/terminal/test_tmux_log_redaction.py`. Example: `examples/01_standalone_sdk/12_custom_secrets.py`. Real-LLM: none.
 - `S14.terminal-cleanup`: closing the conversation closes the terminal session (and tmux panes), and executor shutdown tolerates interpreter teardown. Unit: `tests/tools/terminal/test_conversation_cleanup.py`, `tests/tools/terminal/test_shutdown_handling.py`. Example: none. Real-LLM: none.
 - `S14.terminal-windows`: the PowerShell backend runs commands, sends keys and handles Ctrl+C on Windows. Unit: `tests/tools/terminal/test_windows_terminal.py`, `tests/tools/terminal/test_windows_ctrl_c.py` (both skip off Windows), `tests/tools/terminal/test_windows_terminal_send_keys.py` (runs anywhere). Example: none. Real-LLM: none.
@@ -29,9 +29,9 @@ Examples: `examples/04_llm_specific_tools/01_gpt5_apply_patch_preset.py`, `examp
 - `S14.file-editor-edit`: `create` (fails on an existing file), `str_replace` (must match exactly once), `insert` at a line, and `undo_edit` (per-file history) change files and return a diff snippet. Unit: `tests/tools/file_editor/test_basic_operations.py`, `tests/tools/file_editor/test_file_editor_tool.py`, `tests/tools/file_editor/utils/test_history.py`, `tests/tools/file_editor/test_visualize_diff.py`. Example: `examples/01_standalone_sdk/01_hello_world.py`. Real-LLM: `tests/integration/tests/t01_fix_simple_typo.py`.
 - `S14.file-editor-validation`: relative paths, missing files, binary files, oversized files and invalid parameters return error observations; paths resolve against the workspace root; non-UTF-8 files keep their encoding; memory use stays bounded on large files. Unit: `tests/tools/file_editor/test_file_validation.py`, `tests/tools/file_editor/test_error_handling.py`, `tests/tools/file_editor/test_exceptions.py`, `tests/tools/file_editor/test_workspace_root.py`, `tests/tools/file_editor/utils/test_encoding.py`, `tests/tools/file_editor/utils/test_file_cache.py`, `tests/tools/file_editor/test_memory_usage.py`. Example: none. Real-LLM: none.
 - `S14.apply-patch`: `ApplyPatchAction(patch="*** Begin Patch ... *** End Patch")` adds, updates (context-matched hunks) and deletes files relative to the workspace and reports a `DiffError` for a bad patch. Unit: `tests/tools/apply_patch/test_apply_patch_executor.py`. Example: `examples/04_llm_specific_tools/01_gpt5_apply_patch_preset.py`. Real-LLM: `tests/integration/run_infer.py --tool-preset gpt5` (t01 to t08).
-- `S14.gemini-file-tools`: `read_file` (offset and limit), `write_file`, `edit` (replace with expected occurrence count) and `list_directory` work on workspace paths, and concurrent calls on the same file are serialized by a shared file lock. Unit: `tests/tools/gemini/read_file/test_read_file.py`, `tests/tools/gemini/write_file/test_write_file.py`, `tests/tools/gemini/edit/test_edit.py`, `tests/tools/gemini/list_directory/test_list_directory.py`, `tests/tools/gemini/test_cross_tool_locking.py`. Example: `examples/04_llm_specific_tools/02_gemini_file_tools.py`. Real-LLM: `tests/integration/run_infer.py --tool-preset gemini`.
+- `S14.gemini-file-tools`: `read_file` (offset and limit), `write_file`, `edit` (replace with expected occurrence count) and `list_directory` (whose result names each entry in the text the model gets) work on workspace paths, and concurrent calls on the same file are serialized by a shared file lock. Unit: `tests/tools/gemini/read_file/test_read_file.py`, `tests/tools/gemini/write_file/test_write_file.py`, `tests/tools/gemini/edit/test_edit.py`, `tests/tools/gemini/list_directory/test_list_directory.py`, `tests/tools/gemini/test_cross_tool_locking.py`. Example: `examples/04_llm_specific_tools/02_gemini_file_tools.py`. Real-LLM: `tests/integration/run_infer.py --tool-preset gemini`.
 - `S14.glob`: `glob` matches a pattern (with or without a directory part, such as `src/**/*.ts`) under an optional path, returns paths sorted by modification time (capped), uses `rg --files` and falls back to Python `glob` with the same results (known failure #7052: with ripgrep, a pattern with a directory part finds nothing unless the process runs in the search path). Unit: `tests/tools/glob/test_glob_tool.py`, `tests/tools/glob/test_glob_executor.py`, `tests/tools/glob/test_consistency.py`. Example: `examples/01_standalone_sdk/24_planning_agent_workflow.py` (planning preset). Real-LLM: none.
-- `S14.grep`: `grep` searches file contents by regex with an `include` filter, returns matching files (capped), uses ripgrep and falls back to Python with the same results. Unit: `tests/tools/grep/test_grep_tool.py`, `tests/tools/grep/test_grep_executor.py`, `tests/tools/grep/test_consistency.py`. Example: `examples/01_standalone_sdk/24_planning_agent_workflow.py`. Real-LLM: none.
+- `S14.grep`: `grep` searches file contents by regex with an `include` filter, returns matching files (capped), uses ripgrep and falls back to Python with the same results; a file as `path` searches that file. Unit: `tests/tools/grep/test_grep_tool.py`, `tests/tools/grep/test_grep_executor.py`, `tests/tools/grep/test_consistency.py`. Example: `examples/01_standalone_sdk/24_planning_agent_workflow.py`. Real-LLM: none.
 - `S14.tool-output-masking`: file editor views, the grep pattern, glob paths and apply_patch commit content are masked through one chokepoint when the conversation has secrets; without a conversation nothing is masked. Unit: `tests/tools/test_tool_output_secret_masking.py`. Example: none. Real-LLM: none.
 - `S14.shared-working-dir`: terminal, file editor and other tools take their working directory from the conversation workspace and need no `params` for it. Unit: `tests/tools/test_working_dir_standardization.py`, `tests/cross/test_registry_directories.py`. Example: none. Real-LLM: none.
 - `S14.preset-default`: `get_default_tools(enable_browser=..., enable_sub_agents=...)` returns `terminal`, `file_editor`, `task_tracker` (plus `browser_tool_set` and `task_tool_set` when asked); `get_default_agent(llm, cli_mode=...)` adds the default condenser, drops the browser in CLI mode and, with `finish_tool_response_schema`, registers a structured finish tool; the SDK's `default_tool_specs()` matches it. Unit: `tests/tools/test_preset_default.py`, `tests/sdk/tool/test_defaults.py`, `tests/cross/test_default_tool_names.py`, `tests/integration/test_tool_presets.py::test_get_tools_for_preset_default`. Example: `examples/01_standalone_sdk/24_planning_agent_workflow.py`. Real-LLM: every `tests/integration/tests/t*.py` with the default preset.
@@ -72,6 +72,18 @@ Preconditions:
   control-sdk exec --expect-exit 1 -- test -e notes/todo.txt
   control-sdk exec --expect-exit 1 -- test -e ../outside.txt
   ```
+- **apply_patch deletes a symlink, not its target (`S14.apply-patch`).** The workspace holds `QA_AGENTS.md` and a relative link `QA_CLAUDE.md -> QA_AGENTS.md` (as repositories link `CLAUDE.md` to `AGENTS.md`); a scripted agent sends `*** Delete File: QA_CLAUDE.md`.
+  ```sh
+  export SDK_VERIFY_RUN=$(control-sdk new --field run)
+  control-sdk exec -- sh -c 'printf "project rules\n" > QA_AGENTS.md && ln -s QA_AGENTS.md QA_CLAUDE.md'
+  CID=$(control-sdk conversation new --tools apply_patch --script-json '[{"tool": "apply_patch", "args": {"patch": "*** Begin Patch\n*** Delete File: QA_CLAUDE.md\n*** End Patch"}}, {"finish": "deleted"}]' --field id)
+  control-sdk conversation send "$CID" --text "Delete QA_CLAUDE.md" --run --check execution_status eq finished
+  control-sdk conversation events "$CID" --kind ObservationEvent --check count eq 2 \
+    --check events.0.tool eq apply_patch --check events.0.text eq "Done!" --check events.0.is_error eq false
+  control-sdk exec --expect-output "project rules" -- cat QA_AGENTS.md
+  control-sdk exec --expect-exit 1 -- test -L QA_CLAUDE.md
+  ```
+  Expected: like `rm` or `git rm`, the delete removes the link and leaves `QA_AGENTS.md` with its content. Known failure (reproduced 2026-12-06, [#7312](https://github.com/OpenHands/software-agent-sdk/issues/7312)): the tool answers `Done!` but `QA_AGENTS.md` is gone (`cat` fails: No such file or directory) and `QA_CLAUDE.md` is left as a dangling link: `ApplyPatchExecutor.remove_file` unlinks `_resolve_path(path)`, which follows the link to its target. Fix proposed in [#7314](https://github.com/OpenHands/software-agent-sdk/pull/7314).
 - **The terminal on the subprocess backend (`S14.terminal-exec`, `S14.terminal-backend-select`, `S14.terminal-interactive`, `S14.terminal-timeout`, `S14.terminal-reset`, `S14.terminal-env`, `S14.terminal-output-truncation`, `S14.terminal-metadata`, `S14.terminal-input-encoding`, `S14.terminal-secret-masking`, `S14.terminal-cleanup`).** A program configures `Tool(name="terminal", params={"terminal_type": "subprocess", "shell_path": ..., "no_change_timeout_seconds": 3, "env": {...}})`, registers a conversation secret, and a scripted agent runs 27 terminal calls: `cd` and `export` that persist, a failing command, two commands at once, a 400-line heredoc, a background HTTP server, a prompt answered with `is_input`, an idle command continued with `""` and stopped with `C-c`, a hard `timeout`, a timeout above the `OH_RUNTIME_IDLE_TIMEOUT_SECONDS` cap, 40,000 characters of output, a DSR query, a fake PS1 marker, a list literal, a secret, a reset, and three calls in one response; then it closes the conversation.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)
@@ -143,7 +155,7 @@ Preconditions:
     --check steps.shell.text contains my-shell \
     --check steps.shell_after_reset.text contains my-shell --check backend_at_end eq SubprocessTerminal
   ```
-  Expected: a reset starts a fresh shell of the same kind. Known failure (reproduced 2026-11-17, [#6653](https://github.com/OpenHands/software-agent-sdk/issues/6653)): `TerminalExecutor._reset_single_session` builds the new session with `terminal_type=None`, so an executor forced to `subprocess` comes back from a reset on tmux (`backend_at_end` is `TmuxTerminal`, `$0` is `/bin/bash`), dropping `shell_path`.
+  Expected: a reset starts a fresh shell of the same kind. Before #6653, `TerminalExecutor._reset_single_session` built the new session with `terminal_type=None`, so an executor forced to `subprocess` came back from `reset=True` on tmux (`TmuxTerminal`, `$0` `/bin/bash`), losing its configured `shell_path`; the reset now passes the executor's own terminal type.
 - **A timed-out command is flagged (`S14.terminal-timeout`).** With `no_change_timeout_seconds: 2`, a scripted agent runs `sleep 5` with `timeout` 1 (the hard limit) and `sleep 30` with none (no new output for 2 s), each stopped with `C-c`; on tmux, then on the subprocess backend.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)
@@ -166,7 +178,30 @@ Preconditions:
       --check steps.comment.text contains synthetic-status-output
   done
   ```
-  Expected: the leading comment changes nothing; the call waits for the command and returns its output. Known failure (reproduced 2026-11-19, [#6972](https://github.com/OpenHands/software-agent-sdk/issues/6972)): on both backends the commented call returns exit 0 within about 0.2 s, its text holding only the echoed command lines and no `synthetic-status-output` (Bash prints a prompt after the comment line, which the session takes for completion); on the subprocess backend the missing output turns up at the start of the next call's observation.
+  Expected: the leading comment changes nothing; the call waits for the command and returns its output. Known failure (reproduced 2026-11-26, [#6972](https://github.com/OpenHands/software-agent-sdk/issues/6972)): on both backends the commented call returns exit 0 without the command's output (subprocess within about 0.1 s; tmux after about 2 s), its text holding only the echoed command lines and no `synthetic-status-output` (Bash prints a prompt after the comment line, which the session takes for completion); on the subprocess backend the missing output turns up at the start of the next call's observation.
+- **The calls after a heredoc whose prompt is slow, subprocess backend (`S14.terminal-input-encoding`).** `Tool(name="terminal", params={"terminal_type": "subprocess"})`; a scripted agent sets `PROMPT_COMMAND="$PROMPT_COMMAND; sleep 0.3"`, runs `alias oh_test=...; cat <<EOF ... EOF` then `oh_test`, then `echo next-command` and `echo third`.
+  ```sh
+  export SDK_VERIFY_RUN=$(control-sdk new --field run)
+  control-sdk program S14/terminal_heredoc --arg subprocess \
+    --check execution_status eq finished --check steps.heredoc.exit_code eq 0 \
+    --check steps.heredoc.text contains heredoc-body-line --check steps.heredoc.text contains alias-expanded \
+    --check steps.heredoc.text not-contains __OH_COMMAND_FINISHED_ \
+    --check steps.next.exit_code eq 0 --check steps.next.text contains next-command \
+    --check steps.next.text not-contains __OH_COMMAND_FINISHED_ --check steps.next.text not-contains __openhands_status \
+    --check steps.next.text not-contains heredoc-body-line \
+    --check steps.third.text contains third --check steps.third.text not-contains next-command
+  ```
+  With the slow prompt the heredoc call completes on its tty marker before the shell prints the prompt. Clearing the buffer for the next call keeps only the latest prompt block, so `next` shows only its own echo and output (no `(__openhands_status=$?; ...)` wrapper or `__OH_COMMAND_FINISHED_..._0__` marker), and `third` does not repeat `next`.
+- **Every command's output when the prompt is slow, tmux backend (`S14.terminal-exec`).** The same script on `Tool(name="terminal", params={"terminal_type": "tmux"})`: a prompt hook that takes 0.3 s, then a heredoc, `echo next-command` and `echo third`.
+  ```sh
+  export SDK_VERIFY_RUN=$(control-sdk new --field run)
+  control-sdk program S14/terminal_heredoc --arg tmux \
+    --check execution_status eq finished --check steps.heredoc.text contains heredoc-body-line \
+    --check steps.next.text contains next-command --check steps.third.text contains third \
+    --check steps.next.text not-contains 'Previous command outputs are truncated' \
+    --check steps.third.text not-contains 'Previous command outputs are truncated'
+  ```
+  Expected: each call returns its own output, as on the subprocess backend: after clearing the screen the session waits for the shell's prompt to reappear, so a late prompt from `clear` is never taken for the next command's completion and no call returns `[Previous command outputs are truncated. ...]` in place of its own output.
 - **A one-second observation wait cap and a shell that exits, subprocess backend (`S14.terminal-observation-wait-cap`, `S14.terminal-shell-exit`).** `Tool(name="terminal", params={"terminal_type": "subprocess", "max_observation_wait_seconds": 1})`; a scripted agent starts `sleep 3; echo finished` with `timeout` 600 and polls it with `""` until it finishes, then runs `printf ...; exit 7`, `echo still-here`, a reset and `echo back`. The program also creates the tool with a cap of 0 and of -1.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)
@@ -245,6 +280,14 @@ Preconditions:
     --check rg.glob_dir.count eq 2 --check rg.glob_dir_in_path.files.0 eq src/pkg/new.py
   ```
   Expected: both backends find `src/old.py` and `src/pkg/new.py` for `src/**/*.py`, and `src/pkg/new.py` for `pkg/*.py` under `src`, whatever the process working directory is. Known failure (reproduced 2026-11-22 on main@74f198d, [#7052](https://github.com/OpenHands/software-agent-sdk/issues/7052), fix in [#7053](https://github.com/OpenHands/software-agent-sdk/pull/7053)): the Python fallback finds both, but with ripgrep `pkg/*.py` under `src` reports "No files found" (not an error), because `rg --files <path> -g <pattern>` runs without `cwd` and resolves a glob that contains `/` against the process's own working directory; `src/**/*.py` works only because the program runs in the workspace (from any other directory it finds nothing too).
+- **grep with a file as `path` (`S14.grep`).** The same program also greps `def \w+` with `path` set to the file `{ws}/src/old.py`, on both backends.
+  ```sh
+  export SDK_VERIFY_RUN=$(control-sdk new --field run)
+  control-sdk program S14/search --arg 100 \
+    --check rg.grep_file.is_error eq false --check rg.grep_file.files eq '["src/old.py"]' \
+    --check python.grep_file.is_error eq false --check python.grep_file.files eq '["src/old.py"]'
+  ```
+  Expected: a file path searches that file, so both backends report `src/old.py` (as `rg <pattern> <file>` and `grep -r <pattern> <file>` do).
 - **Tool presets build working agents (`S14.preset-default`, `S14.preset-gpt5-gemini`, `S14.gemini-file-tools`, `S14.apply-patch`).** Each preset's agent does a scripted task with its own file tools; the default preset also reports the tool lists of all three and the SDK's `default_tool_specs()`, and builds a structured finish tool.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)
@@ -275,6 +318,15 @@ Preconditions:
     --check results.6.tool eq list_directory --check results.6.is_error eq false
   ```
   The two `edit` calls on `FACTS.txt` in one response (with `tool_concurrency_limit=4`) both land.
+- **What the model sees from `list_directory` (`S14.gemini-file-tools`).** The Gemini preset's scripted run above; its last tool call lists the workspace, which holds only `FACTS.txt`. The check reads the observation's model-facing text (`to_llm_content`, `results.6.text`).
+  ```sh
+  export SDK_VERIFY_RUN=$(control-sdk new --field run)
+  control-sdk program S14/presets --arg gemini \
+    --check status eq finished --check files eq '["FACTS.txt"]' \
+    --check results.6.tool eq list_directory --check results.6.is_error eq false \
+    --check results.6.text contains "(1 entries)" --check results.6.text contains FACTS.txt
+  ```
+  Expected: the text the model gets names `FACTS.txt`, so the model can use the path in its next call. Known failure (reproduced 2026-12-09, [#7375](https://github.com/OpenHands/software-agent-sdk/issues/7375)): the text is only `Listed directory: <workspace> (1 entries)`; the names are in the observation's `entries` field and in its Rich `visualize`, but `ListDirectoryExecutor` builds the observation with `from_text` of that summary line and `ListDirectoryObservation` inherits `to_llm_content`, which returns only that text.
 - **The tools with a real model (`S14.terminal-exec`, `S14.file-editor-edit`, `S14.shared-working-dir`).** Live: the model picks its own calls; check the files.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --llm deepseek-flash --field run)

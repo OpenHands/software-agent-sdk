@@ -1,10 +1,12 @@
 import os
+import time
 from collections.abc import Callable
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from joserfc import jwk, jwt
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
@@ -16,6 +18,7 @@ from openhands.agent_server.config import (
 )
 from openhands.agent_server.conversation_registry import ConversationRegistry
 from openhands.agent_server.conversation_service import ConversationService
+from openhands.agent_server.jwt_auth import AuthPublicKey
 from openhands.agent_server.persistence import ServerStores
 from openhands.agent_server.server_context import (
     ServerContext,
@@ -211,3 +214,66 @@ def _projects_feature_on(request, monkeypatch):
         return original(features, key)
 
     monkeypatch.setattr(experimental_features, "is_enabled", projects_on_unless_stored)
+
+
+ISSUER = "https://issuer.example"
+AUDIENCE = "agent-server"
+
+
+class Issuer:
+    """A token issuer holding the private key; the server only gets the public."""
+
+    def __init__(self, key: jwk.ECKey | jwk.OKPKey, alg: str, kid: str):
+        self.key = key
+        self.alg = alg
+        self.kid = kid
+
+    def public_key_config(self, **overrides) -> AuthPublicKey:
+        fields = {
+            "kid": self.kid,
+            "public_key": self.key.as_pem(private=False).decode(),
+            "issuer": ISSUER,
+            "audience": AUDIENCE,
+        }
+        return AuthPublicKey(**{**fields, **overrides})
+
+    def token(self, *, header: dict | None = None, **claims) -> str:
+        now = int(time.time())
+        payload = {
+            "iss": ISSUER,
+            "aud": AUDIENCE,
+            "sub": "orchestrator",
+            "scope": "api",
+            "nbf": now - 5,
+            "exp": now + 300,
+            **claims,
+        }
+        payload = {name: value for name, value in payload.items() if value is not None}
+        return jwt.encode(
+            {"alg": self.alg, "kid": self.kid, **(header or {})},
+            payload,
+            self.key,
+            algorithms=[self.alg],
+        )
+
+
+@pytest.fixture
+def es384() -> Issuer:
+    return Issuer(jwk.ECKey.generate_key("P-384"), "ES384", "ec-1")
+
+
+@pytest.fixture
+def eddsa() -> Issuer:
+    return Issuer(jwk.OKPKey.generate_key("Ed25519"), "EdDSA", "ed-1")
+
+
+def config_for(*issuers: Issuer, **overrides) -> Config:
+    return Config(
+        session_api_keys=[],
+        auth_public_keys=[issuer.public_key_config() for issuer in issuers],
+        **overrides,
+    )
+
+
+def bearer(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}

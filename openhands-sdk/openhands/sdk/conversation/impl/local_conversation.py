@@ -3,11 +3,13 @@ import atexit
 import contextlib
 import copy
 import json
+import os
 import threading
 import uuid
 from collections.abc import Collection, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from datetime import datetime
+from os import getenv
 from pathlib import Path, PurePath
 from typing import Any, Final, TypeGuard, cast
 
@@ -17,6 +19,7 @@ from openhands.sdk.agent.stream_context import StreamProgressCallbackType
 from openhands.sdk.context.condenser import CondenserBase, LLMSummarizingCondenser
 from openhands.sdk.context.memory import load_memory
 from openhands.sdk.context.prompts.prompt import render_template
+from openhands.sdk.context.view import View
 from openhands.sdk.conversation.base import BaseConversation
 from openhands.sdk.conversation.cancellation import CancellationToken
 from openhands.sdk.conversation.event_store import ROOT_PARENT_ID, EventLog
@@ -28,6 +31,11 @@ from openhands.sdk.conversation.state import (
 )
 from openhands.sdk.conversation.stuck_detector import StuckDetector
 from openhands.sdk.conversation.title_utils import generate_conversation_title
+from openhands.sdk.conversation.turn_pickup import (
+    SOCKET_ENV,
+    send_turn_finished,
+    send_turn_pickup,
+)
 from openhands.sdk.conversation.types import (
     ConversationCallbackType,
     ConversationID,
@@ -43,6 +51,7 @@ from openhands.sdk.credential import CredentialBindingError
 from openhands.sdk.event import (
     ActionEvent,
     AgentErrorEvent,
+    Condensation,
     CondensationRequest,
     Event,
     EventID,
@@ -142,6 +151,12 @@ from openhands.sdk.tool import ToolDefinition
 from openhands.sdk.tool.builtins import InvokeSkillTool
 from openhands.sdk.tool.client_tool import ClientToolSpec
 from openhands.sdk.tool.schema import Action, Observation
+from openhands.sdk.trajectory.capture import (
+    TrajectoryCapture,
+    capture_run,
+    captured,
+    suppress_capture,
+)
 from openhands.sdk.utils.cipher import Cipher
 from openhands.sdk.utils.pydantic_secrets import client_context
 from openhands.sdk.utils.redact import (
@@ -158,6 +173,7 @@ ACP_LAST_PROMPT_USER_MESSAGE_ID = "acp_last_prompt_user_message_id"
 ACP_INFLIGHT_PROMPT_USER_MESSAGE_ID = "acp_inflight_prompt_user_message_id"
 ACP_SUPERSEDE_INFLIGHT_PROMPT = "acp_supersede_inflight_prompt"
 _RUNTIME_MCP_TIMEOUT_SECS = 30
+_INBOX_POLL_SECS = 0.05
 
 ACP_STOP_HOOK_FEEDBACK_PREFIX = "[Stop hook feedback]"
 
@@ -321,6 +337,7 @@ class LocalConversation(BaseConversation):
         mcp_startup_budget: float | None = None,
         _parent_llm_call_context: LLMCallContext | None = None,
         _mcp_config_from_parent: bool = False,
+        _enable_turn_pickup: bool = True,
         **_: object,
     ):
         """Initialize the conversation.
@@ -403,9 +420,16 @@ class LocalConversation(BaseConversation):
         self._late_mcp_lock = threading.Lock()
         self._late_mcp_ready = []
         self._cleanup_complete = False
+        self._trajectory: TrajectoryCapture | None = None
         self._arun_task = None
         self._cancel_token = None
+        # Counts pause() calls; run()/arun() compare it with the value they saw
+        # when called (see _start_running).
+        self._pause_requests = 0
         self._step_holds_state_lock = False
+        # Messages sent while a step holds the state lock, saved when it ends.
+        self._inbox: list[tuple[Message, str | None]] = []
+        self._inbox_lock = threading.Lock()
 
         # Store plugin specs for lazy loading (no IO in constructor)
         # Plugins will be loaded on first run() or send_message() call
@@ -420,17 +444,17 @@ class LocalConversation(BaseConversation):
 
         # Create-or-resume: factory inspects BASE_STATE to decide
         desired_id = conversation_id or uuid.uuid4()
+        self._emit_native_tool_outcome_fields = str(desired_id) in {
+            entry.strip()
+            for entry in getenv(
+                "OPENHANDS_NATIVE_TOOL_OUTCOME_COMPATIBLE_IDS", ""
+            ).split(",")
+        }
         # The registry owns this conversation's LLM sessions (usage metrics and
         # telemetry per usage_id); the call context carries them to every LLM
-        # call. Agent LLMs are registered later, in _ensure_agent_ready().
+        # call, along with the cipher a fallback needs to read its profiles.
+        # Agent LLMs are registered later, in _ensure_agent_ready().
         self.llm_registry = LLMRegistry()
-        self._llm_call_context = (
-            _parent_llm_call_context or LLMCallContext()
-        ).for_conversation(
-            str(desired_id),
-            prompt_cache_key=prompt_cache_key,
-            sessions=self.llm_registry.sessions,
-        )
 
         # Resolve client-defined tools, then register them and inject the matching
         # Tool specs into the agent so the agent can call them. Execution is
@@ -497,6 +521,17 @@ class LocalConversation(BaseConversation):
             cipher=cipher,
             tags=tags,
         )
+        # Use the restored state on resume. Delegated conversations inherit
+        # the root's tags, even when they load a different LLM profile.
+        parent_context = _parent_llm_call_context or LLMCallContext(
+            tags=tuple(sorted(self._state.tags.items())),
+        )
+        self._llm_call_context = parent_context.for_conversation(
+            str(self._state.id),
+            prompt_cache_key=prompt_cache_key,
+            sessions=self.llm_registry.sessions,
+            cipher=cipher,
+        )
         # base_state.json is the source of truth for the agent. On resume with
         # ``agent=None`` the state holds the persisted agent; adopt it here so
         # ``self.agent`` and ``self._state.agent`` are the same object.
@@ -530,7 +565,12 @@ class LocalConversation(BaseConversation):
             # regions), so updating state here is thread-safe.
             # Single chokepoint: stamps parent_id (catching any event a hook
             # swapped in downstream of _tree_stamping) and advances HEAD.
-            self._state.append_event(e)
+            if self._trajectory is None:
+                self._state.append_event(e)
+            else:
+                e = self._state._stamp_parent_id(e)
+                self._state.append_event(e)
+                self._trajectory.event(e)
 
         def _track_last_user_message(e):
             # Track user MessageEvent IDs here so hook callbacks (which may
@@ -605,6 +645,9 @@ class LocalConversation(BaseConversation):
         # This runs on first run()/send_message() call and handles both
         # explicit hooks and plugin hooks in one place
         self._hook_processor = None
+        self._turn_signals = _enable_turn_pickup and bool(os.environ.get(SOCKET_ENV))
+        self._picked_up: set[EventID] = set()
+        self._pickup_checked: int | None = None
         self._on_event = self._tree_stamping(self._rules_injecting(base_callback))
         self._on_token = (
             BaseConversation.compose_callbacks(token_callbacks)
@@ -640,7 +683,7 @@ class LocalConversation(BaseConversation):
 
         # Agent initialization is deferred to _ensure_agent_ready() for lazy loading
         # This ensures plugins are loaded before agent initialization
-        self._profile_store = LLMProfileStore(profile_store_dir)
+        self._profile_store = LLMProfileStore(profile_store_dir, cipher=cipher)
         self._cipher = cipher
 
         # Seed agent_context.secrets into the registry for every agent (regular
@@ -673,6 +716,11 @@ class LocalConversation(BaseConversation):
             secret_values: dict[str, SecretValue] = {k: v for k, v in secrets.items()}
             self.update_secrets(secret_values)
 
+        self._trajectory = TrajectoryCapture.for_conversation(
+            str(self._state.id),
+            resumed=len(self._state.events) > 0,
+            delegated=_parent_llm_call_context is not None,
+        )
         atexit.register(self.close)
         self._start_observability_span(
             str(desired_id),
@@ -685,6 +733,14 @@ class LocalConversation(BaseConversation):
         )
         self.delete_on_close = delete_on_close
 
+    def _project_native_tool_outcome(self, event: Event) -> Event:
+        if (
+            isinstance(event, AgentErrorEvent)
+            and not self._emit_native_tool_outcome_fields
+        ):
+            return event._with_legacy_tool_outcome_shape()
+        return event
+
     def _tree_stamping(
         self, inner: ConversationCallbackType
     ) -> ConversationCallbackType:
@@ -696,7 +752,9 @@ class LocalConversation(BaseConversation):
         """
 
         def wrapped(event: Event) -> None:
-            inner(self._state._stamp_parent_id(event))
+            inner(
+                self._state._stamp_parent_id(self._project_native_tool_outcome(event))
+            )
 
         return cast(ConversationCallbackType, wrapped)
 
@@ -934,6 +992,50 @@ class LocalConversation(BaseConversation):
         ):
             self._stuck_detector.mark_resumed()
 
+    def _start_running(self, pause_requests_at_call: int) -> bool:
+        """Move the conversation to RUNNING as :meth:`run`/:meth:`arun` starts.
+
+        Caller holds the state lock, after the agent is ready.
+        ``pause_requests_at_call`` is ``self._pause_requests`` as the run was
+        called. Returns ``False``, changing nothing, when a :meth:`pause` (or
+        :meth:`interrupt` falling back to it) came after that: a stop that lands
+        while the agent is being made ready (plugins, MCP servers, an ACP
+        subprocess) stops this run instead of being taken for a resume, whatever
+        status it found (``IDLE``, already ``PAUSED``, ``ERROR``, ``STUCK``,
+        ``WAITING_FOR_CONFIRMATION``); the run loop returns before the first step,
+        so pending actions are not confirmed.
+        """
+        if self._pause_requests != pause_requests_at_call:
+            logger.info("Pause requested while the run was starting; not starting")
+            return False
+        self._resume_if_stuck()
+        status = self._state.execution_status
+        if status in [
+            ConversationExecutionStatus.IDLE,
+            ConversationExecutionStatus.PAUSED,
+            ConversationExecutionStatus.ERROR,
+            ConversationExecutionStatus.STUCK,
+        ]:
+            self._state.transition(ConversationExecutionStatus.RUNNING, "run started")
+        return True
+
+    def _pause_interrupted_startup(self) -> None:
+        """Pause after :meth:`interrupt` cancelled :meth:`arun` during startup.
+
+        Like :meth:`pause`, only an ``IDLE`` or ``RUNNING`` conversation moves to
+        ``PAUSED``; any other status is left as it was, as when a pause lands
+        during startup (see :meth:`_start_running`).
+        """
+        with self._state:
+            if self._state.execution_status in (
+                ConversationExecutionStatus.IDLE,
+                ConversationExecutionStatus.RUNNING,
+            ):
+                self._state.transition(
+                    ConversationExecutionStatus.PAUSED, "run interrupted"
+                )
+                self._on_event(InterruptEvent())
+
     @property
     def stuck_detector(self) -> StuckDetector | None:
         """Get the stuck detector instance if enabled."""
@@ -1017,7 +1119,7 @@ class LocalConversation(BaseConversation):
 
         # Hold the state lock while reading mutable state from the source
         # conversation to avoid torn reads if run() is executing concurrently.
-        with self._state:
+        with self._state, suppress_capture():
             # Validate before constructing the fork so an unknown branch point
             # does not leave an orphaned persistence directory behind.
             if from_event_id is not None and from_event_id not in self._state.events:
@@ -1049,7 +1151,6 @@ class LocalConversation(BaseConversation):
                 # Same cipher as the source, so the fork's base_state.json keeps
                 # secrets encrypted rather than redacted (#5465).
                 cipher=self._cipher,
-                _parent_llm_call_context=self._llm_call_context,
             )
 
             # Branch slice copies path_to_root(event) (root-first, re-rootable);
@@ -1064,9 +1165,10 @@ class LocalConversation(BaseConversation):
                 fork_leaf = self._state.leaf_event_id
 
             for event in source_events:
-                fork_conv._state.events.append(
+                copied = fork_conv._project_native_tool_outcome(
                     _copy_event_for_fork(event, self._state.events)
                 )
+                fork_conv._state.events.append(copied)
             fork_conv._state.leaf_event_id = fork_leaf
             # A full fork inherits the source's empty-HEAD state; a branch slice
             # roots HEAD at a real event (from_event_id), so it is never empty.
@@ -1118,6 +1220,11 @@ class LocalConversation(BaseConversation):
 
             event_count = len(source_events)
 
+        fork_conv._trajectory = TrajectoryCapture.for_conversation(
+            str(fork_id), resumed=False
+        )
+        if fork_conv._trajectory is not None:
+            fork_conv._trajectory.fork(str(self.id), from_event_id)
         logger.info(
             f"Forked conversation {self.id} → {fork_id} "
             f"({event_count} events copied, "
@@ -2208,7 +2315,7 @@ class LocalConversation(BaseConversation):
         try:
             llm = self.llm_registry.get(usage_id)
         except KeyError:
-            loaded = self._profile_store.load(profile_name, cipher=self._cipher)
+            loaded = self._profile_store.load(profile_name)
             llm = loaded.model_copy(update={"usage_id": usage_id})
         return self._add_model_router_route_llm(
             resolved_route_name,
@@ -2284,7 +2391,7 @@ class LocalConversation(BaseConversation):
         try:
             cached = self.llm_registry.get(usage_id)
         except KeyError:
-            loaded = self._profile_store.load(profile_name, cipher=self._cipher)
+            loaded = self._profile_store.load(profile_name)
             cached = loaded.model_copy(update={"usage_id": usage_id})
         self.switch_llm(cached)
 
@@ -2299,7 +2406,7 @@ class LocalConversation(BaseConversation):
         try:
             return self.llm_registry.get(usage_id)
         except KeyError:
-            loaded = self._profile_store.load(profile_name, cipher=self._cipher)
+            loaded = self._profile_store.load(profile_name)
             llm = loaded.model_copy(update={"usage_id": usage_id})
             llm = create_subscription_llm_from_config(llm)
             self.llm_registry.add(llm)
@@ -2434,8 +2541,12 @@ class LocalConversation(BaseConversation):
         return new_agent
 
     @observe(name="conversation.send_message")
+    @captured
     def send_message(self, message: str | Message, sender: str | None = None) -> None:
         """Send a message to the agent.
+
+        Returns without waiting for a running step. A message sent while a
+        step holds the state lock is saved when that step ends.
 
         Args:
             message: Either a string (which will be converted to a user message)
@@ -2458,6 +2569,41 @@ class LocalConversation(BaseConversation):
         assert message.role == "user", (
             "Only user messages are allowed to be sent to the agent."
         )
+        if self._park_or_lock_state(message, sender):
+            return
+        try:
+            if not self._step_holds_state_lock:
+                self._drain_inbox()
+            self._append_user_message(message, sender)
+        finally:
+            self._state.release()
+
+    def _park_or_lock_state(self, message: Message, sender: str | None) -> bool:
+        """Take the state lock, or queue the message if a step holds it.
+
+        Returns True when the message was queued; otherwise the caller holds
+        the lock and must release it.
+        """
+        if self._state.owned():
+            return not self._state.acquire()
+        while True:
+            with self._inbox_lock:
+                if self._step_holds_state_lock:
+                    self._inbox.append((message, sender))
+                    return True
+            if self._state.acquire(timeout=_INBOX_POLL_SECS):
+                return False
+
+    def _drain_inbox(self) -> None:
+        """Save the queued messages in arrival order."""
+        while True:
+            with self._inbox_lock:
+                if not self._inbox:
+                    return
+                message, sender = self._inbox.pop(0)
+            self._append_user_message(message, sender)
+
+    def _append_user_message(self, message: Message, sender: str | None) -> None:
         with self._state:
             if self._state.execution_status in (
                 ConversationExecutionStatus.FINISHED,
@@ -2643,6 +2789,34 @@ class LocalConversation(BaseConversation):
             state._save_depth = save_depth
             self._step_holds_state_lock = held_flag
 
+    def _signal_pickup(self, message_ids: Sequence[EventID]) -> None:
+        """Tell the sandbox host which user messages the agent is consuming now."""
+        new = [
+            message_id
+            for message_id in message_ids
+            if message_id not in self._picked_up
+        ]
+        if self._turn_signals and new:
+            self._picked_up.update(new)
+            send_turn_pickup(str(self._state.id), new)
+
+    def _signal_queued_messages(self) -> None:
+        if not self._turn_signals or isinstance(self.agent, ACPAgent):
+            return
+        events = self._state.events
+        checked, self._pickup_checked = self._pickup_checked, len(events)
+        queued = []
+        for event in self._state.walk_back():
+            # A message sent while the lock is released mid-step lands before
+            # that step's agent events, so only the first check stops at them.
+            if checked is None and event.source == "agent":
+                break
+            if checked is not None and events.get_index(event.id) < checked:
+                break
+            if isinstance(event, MessageEvent) and event.source == "user":
+                queued.append(event.id)
+        self._signal_pickup(queued[::-1])
+
     @observe(name="conversation.run")
     def run(self) -> None:
         """Runs the conversation until the agent finishes.
@@ -2664,27 +2838,29 @@ class LocalConversation(BaseConversation):
             ConversationRunError: If an error is raised during the run, such
                 as an LLM error.
         """
-        with llm_call_context_scope(self._llm_call_context):
-            self._run()
+        with (
+            llm_call_context_scope(self._llm_call_context),
+            capture_run(self._trajectory, self._execution_status),
+        ):
+            try:
+                self._run()
+            finally:
+                if self._turn_signals:
+                    send_turn_finished(str(self._state.id))
+
+    def _execution_status(self) -> str:
+        return self._state.execution_status.value
 
     def _run(self) -> None:
         """Implement :meth:`run` inside the active LLM context scope."""
+        pause_requests_at_call = self._pause_requests
         # Ensure agent is fully initialized (loads plugins and initializes agent)
         self._ensure_agent_ready()
         self._wait_for_late_mcp_tools()
         self._cancel_token = CancellationToken()
 
         with self._state:
-            self._resume_if_stuck()
-            if self._state.execution_status in [
-                ConversationExecutionStatus.IDLE,
-                ConversationExecutionStatus.PAUSED,
-                ConversationExecutionStatus.ERROR,
-                ConversationExecutionStatus.STUCK,
-            ]:
-                self._state.transition(
-                    ConversationExecutionStatus.RUNNING, "run started"
-                )
+            started = self._start_running(pause_requests_at_call)
 
         iteration = 0
         _run_start_event_count = len(self._state.events)
@@ -2695,7 +2871,7 @@ class LocalConversation(BaseConversation):
                     # Pause attempts to acquire the state lock
                     # Before value can be modified step can be taken
                     # Ensure step conditions are checked when lock is already acquired
-                    if self._state.execution_status in [
+                    if not started or self._state.execution_status in [
                         ConversationExecutionStatus.PAUSED,
                         ConversationExecutionStatus.STUCK,
                     ]:
@@ -2753,12 +2929,24 @@ class LocalConversation(BaseConversation):
                     # re-acquiring it instead of deadlocking (#3485).
                     self._step_holds_state_lock = True
                     try:
+                        self._signal_queued_messages()
                         self.agent.step(
                             self, on_event=self._on_event, on_token=self._on_token
                         )
                     finally:
                         self._step_holds_state_lock = False
+                    self._drain_inbox()
                     iteration += 1
+
+                    # A step that ends in ERROR without raising (an ACP prompt
+                    # that went idle past acp_prompt_timeout) ends the run, as
+                    # in arun(). Looping would send the same prompt again until
+                    # stuck detection or max_iteration_per_run (#6645).
+                    if (
+                        self._state.execution_status
+                        == ConversationExecutionStatus.ERROR
+                    ):
+                        break
 
                     # Check for non-finished terminal conditions
                     # Note: We intentionally do NOT check for FINISHED status here.
@@ -2857,6 +3045,7 @@ class LocalConversation(BaseConversation):
             ) from e
         finally:
             self._cancel_token = None
+            self._drain_inbox()
 
     @observe(name="conversation.arun")
     async def arun(self) -> None:
@@ -2877,13 +3066,21 @@ class LocalConversation(BaseConversation):
         observation is patched with a synthetic ``AgentErrorEvent`` so
         the LLM conversation history stays consistent.
         """
-        with llm_call_context_scope(self._llm_call_context):
-            await self._arun()
+        with (
+            llm_call_context_scope(self._llm_call_context),
+            capture_run(self._trajectory, self._execution_status),
+        ):
+            try:
+                await self._arun()
+            finally:
+                if self._turn_signals:
+                    send_turn_finished(str(self._state.id))
 
     async def _arun(self) -> None:
         """Implement :meth:`arun` inside the active LLM context scope."""
         self._arun_task = asyncio.current_task()
         self._cancel_token = CancellationToken()
+        pause_requests_at_call = self._pause_requests
         # Off-load lazy init to a worker thread: init_state may block the loop
         # (an ACP agent resolves credentials via a synchronous LookupSecret
         # httpx.get). When the agent-server runs arun() on its event loop and
@@ -2891,8 +3088,20 @@ class LocalConversation(BaseConversation):
         # inline freezes the loop so the lookup can never be served — a
         # self-deadlock that ReadTimeouts after 30s (agent-canvas#1072).
         # _ensure_agent_ready is thread-safe and already runs off-loop in run().
-        await asyncio.to_thread(self._ensure_agent_ready)
-        await asyncio.to_thread(self._wait_for_late_mcp_tools)
+        try:
+            await asyncio.to_thread(self._ensure_agent_ready)
+            await asyncio.to_thread(self._wait_for_late_mcp_tools)
+        except asyncio.CancelledError:
+            # interrupt() landed while the agent was starting (or waiting for
+            # late MCP servers), before the run loop's handler below is in
+            # place. Stop like that handler does (not re-raised); no action is
+            # in flight yet. The worker thread finishes the startup on its own
+            # and holds the state lock meanwhile, so wait for the lock off the
+            # loop too.
+            logger.info("arun() interrupted while the agent was starting")
+            self._arun_task = None
+            await asyncio.to_thread(self._pause_interrupted_startup)
+            return
 
         with self._state:
             if isinstance(self.agent, ACPAgent) and self._state.execution_status in (
@@ -2910,16 +3119,7 @@ class LocalConversation(BaseConversation):
                     updated_agent_state.pop(ACP_INFLIGHT_PROMPT_USER_MESSAGE_ID, None)
                     self._state.agent_state = updated_agent_state
 
-            self._resume_if_stuck()
-            if self._state.execution_status in [
-                ConversationExecutionStatus.IDLE,
-                ConversationExecutionStatus.PAUSED,
-                ConversationExecutionStatus.ERROR,
-                ConversationExecutionStatus.STUCK,
-            ]:
-                self._state.transition(
-                    ConversationExecutionStatus.RUNNING, "run started"
-                )
+            started = self._start_running(pause_requests_at_call)
             last_acp_prompt_user_message_id = self._state.agent_state.get(
                 ACP_LAST_PROMPT_USER_MESSAGE_ID
             )
@@ -2932,7 +3132,7 @@ class LocalConversation(BaseConversation):
                 acp_step_user_message_id: str | None = None
                 acp_step_user_message: MessageEvent | None = None
                 with self._state:
-                    if self._state.execution_status in [
+                    if not started or self._state.execution_status in [
                         ConversationExecutionStatus.PAUSED,
                         ConversationExecutionStatus.STUCK,
                     ]:
@@ -2944,9 +3144,27 @@ class LocalConversation(BaseConversation):
                     ):
                         if find_pending_ask_back(self._state.walk_back()) is not None:
                             break
-                        if self._hook_processor is not None:
-                            should_stop, feedback = self._hook_processor.run_stop(
-                                reason="agent_finished"
+                        hook_processor = self._hook_processor
+                        if hook_processor is not None and (
+                            hook_processor.has_stop_hooks()
+                        ):
+                            async with self._released_state_lock_during_io():
+                                (
+                                    stop_ok,
+                                    stop_results,
+                                ) = await hook_processor.arun_stop_hooks(
+                                    reason="agent_finished"
+                                )
+                            # A pause or new message may have landed while the
+                            # lock was released; re-evaluate instead of acting
+                            # on a stale FINISHED.
+                            if (
+                                self._state.execution_status
+                                != ConversationExecutionStatus.FINISHED
+                            ):
+                                continue
+                            should_stop, feedback = hook_processor.handle_stop_results(
+                                stop_ok, stop_results, reason="agent_finished"
                             )
                             if not should_stop:
                                 logger.info("Stop hook denied agent stopping")
@@ -3046,6 +3264,7 @@ class LocalConversation(BaseConversation):
                         self._step_holds_state_lock = True
                         last_user_message_id = self._state.last_user_message_id
                         try:
+                            self._signal_queued_messages()
                             await self.agent.astep(
                                 self,
                                 on_event=self._on_event,
@@ -3053,6 +3272,7 @@ class LocalConversation(BaseConversation):
                             )
                         finally:
                             self._step_holds_state_lock = False
+                        self._drain_inbox()
                         iteration += 1
 
                         # astep releases the state lock for the LLM call, so a
@@ -3403,6 +3623,7 @@ class LocalConversation(BaseConversation):
                 ),
             ) from e
         finally:
+            self._drain_inbox()
             # A cancelled token must stay observable: interrupted tool calls run
             # in worker threads that can outlive arun() and still poll it. A
             # fresh token is created on the next run().
@@ -3508,9 +3729,11 @@ class LocalConversation(BaseConversation):
                         "Tool call interrupted before completion. "
                         "The conversation was paused."
                     ),
+                    cancelled=True,
                     tool_name=ae.tool_name,
                     tool_call_id=ae.tool_call_id,
                     classification=AGENT_OUTCOME,
+                    action_id=ae.id,
                 )
             )
 
@@ -3524,11 +3747,15 @@ class LocalConversation(BaseConversation):
         Note: If called during an LLM completion, the pause will not take
         effect until the current LLM call completes.
         """
-
-        if self._state.execution_status == ConversationExecutionStatus.PAUSED:
-            return
-
         with self._state:
+            # Counted under the lock, before the early return: a pause on an
+            # already-PAUSED conversation while run()/arun() is starting must still
+            # stop that run, and _start_running() reads the count under the same
+            # lock, so the pause cannot land between that read and RUNNING.
+            self._pause_requests += 1
+            if self._state.execution_status == ConversationExecutionStatus.PAUSED:
+                return
+
             # Only pause when running or idle
             if (
                 self._state.execution_status == ConversationExecutionStatus.IDLE
@@ -3604,6 +3831,14 @@ class LocalConversation(BaseConversation):
         """Close the conversation and clean up all tool executors."""
         if self._cleanup_complete:
             return
+        try:
+            self._close()
+        finally:
+            if self._trajectory is not None:
+                self._trajectory.close()
+
+    @captured
+    def _close(self) -> None:
         first_attempt = not self._cleanup_initiated
         if first_attempt:
             with self._late_mcp_lock:
@@ -3657,6 +3892,7 @@ class LocalConversation(BaseConversation):
         name="conversation.ask_agent",
         metadata={OPERATION_METADATA_KEY: "ask_agent"},
     )
+    @captured
     def ask_agent(self, question: str) -> str:
         """Ask the agent a simple, stateless question and get a direct LLM response.
 
@@ -3745,6 +3981,7 @@ class LocalConversation(BaseConversation):
         ignore_inputs=["llm"],
         metadata={OPERATION_METADATA_KEY: "title_generation"},
     )
+    @captured
     def generate_title(self, llm: LLM | None = None, max_length: int = 50) -> str:
         """Generate a title for the conversation based on the first user message.
 
@@ -3771,6 +4008,7 @@ class LocalConversation(BaseConversation):
             call_context=self._llm_call_context,
         )
 
+    @captured
     def condense(self) -> None:
         """Synchronously force condense the conversation history.
 
@@ -3813,18 +4051,37 @@ class LocalConversation(BaseConversation):
                 ")"
             )
 
-        # Add a condensation request event
-        condensation_request = CondensationRequest()
-        self._on_event(condensation_request)
-
-        # Force the agent to take a single step to process the condensation request
-        # This will trigger the condenser if it handles condensation requests
+        # Call the condenser directly: an agent step would first run any actions
+        # still awaiting confirmation.
         with self._state:
-            # Take a single step to process the condensation request
-            self.agent.step(self, on_event=self._on_event, on_token=self._on_token)
+            self._on_event(CondensationRequest())
+            view = self._state.view
+            # Only condense history before the actions awaiting confirmation, cut at
+            # a safe boundary, so their eventual results still follow their calls.
+            pending_ids = {
+                action.id
+                for action in ConversationState.get_unmatched_actions(
+                    self._state.active_branch()
+                )
+            }
+            first_pending = next(
+                (i for i, e in enumerate(view.events) if e.id in pending_ids), None
+            )
+            if first_pending is not None:
+                cut = max(i for i in view.manipulation_indices if i <= first_pending)
+                view = View(
+                    events=view.events[:cut], unhandled_condensation_request=True
+                )
+            # Match Agent._step: resolve the routed context window before the
+            # condenser picks a token target.
+            self.agent.llm.resolve_runtime_metadata()
+            condensation = self.agent.condenser.condense(view, agent_llm=self.agent.llm)
+            if isinstance(condensation, Condensation):
+                self._on_event(condensation)
 
         logger.info("Condensation request processed")
 
+    @captured
     def rerun_actions(
         self,
         rerun_log_path: str | Path | None = None,
@@ -3932,6 +4189,7 @@ class LocalConversation(BaseConversation):
         logger.info(f"Rerun complete: {action_count} actions processed successfully")
         return True
 
+    @captured
     def execute_tool(self, tool_name: str, action: Action) -> Observation:
         """Execute a tool directly without going through the agent loop.
 

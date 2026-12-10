@@ -15,7 +15,7 @@ from openhands.agent_server.canvas_extensions_router import (
     CANVAS_EXTENSION_NAME_PATTERN,
 )
 from openhands.agent_server.config import Config
-from openhands.agent_server.dependencies import check_session_api_key, get_config
+from openhands.agent_server.dependencies import check_api_credential, get_config
 from openhands.agent_server.errors import error_responses
 from openhands.sdk.errors import Conflict, Forbidden, Unauthenticated, Unavailable
 
@@ -35,10 +35,10 @@ AppBackendNamePath = Annotated[
 @app_backend_bridge_router.post(
     "/app-backends/{extension_name}/session",
     response_model=AppBackendSessionResponse,
-    dependencies=[Depends(check_session_api_key)],
+    dependencies=[Depends(check_api_credential)],
     responses=error_responses(
         {
-            Unauthenticated: "Missing or invalid X-Session-API-Key header",
+            Unauthenticated: "Missing or invalid credential",
             Forbidden: "Origin is not allowed",
             Conflict: "Ingress does not use a separate browser origin",
             Unavailable: "Backend is unavailable or ingress is not configured",
@@ -54,8 +54,9 @@ async def create_app_backend_session_endpoint(
     """Issue a short-lived HttpOnly session for one ready app backend.
 
     Call this endpoint on the configured app ingress origin, using the normal
-    ``X-Session-API-Key`` control header and the Canvas page's ``Origin``. The
-    returned ingress URL contains no credential. The caller must retain cookies
+    control credential (``X-Session-API-Key`` or an ``api``-scope bearer JWT)
+    and the Canvas page's ``Origin``. The returned ingress URL contains no
+    credential. The caller must retain cookies
     (``credentials: include``); third-party iframe deployments require HTTPS and
     browser support for partitioned cookies.
     """
@@ -65,12 +66,12 @@ async def create_app_backend_session_endpoint(
 @app_backend_bridge_router.delete(
     "/app-backends/{extension_name}/session",
     status_code=204,
-    dependencies=[Depends(check_session_api_key)],
+    dependencies=[Depends(check_api_credential)],
     responses={
         204: {"description": "Browser session revoked and cookie cleared"},
         **error_responses(
             {
-                Unauthenticated: "Missing or invalid X-Session-API-Key header",
+                Unauthenticated: "Missing or invalid credential",
                 Forbidden: "Origin is not allowed",
             }
         ),

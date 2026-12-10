@@ -87,8 +87,9 @@ VERIFIED_MINIMAX_MODELS = [
     "minimax-m2.7",
 ]
 
-# GLM 5.3 and 5.2.
+# GLM 5.4, 5.3 and 5.2.
 VERIFIED_GLM_MODELS = [
+    "glm-5.4",
     "glm-5.3",
     "glm-5.3-flash",
     "glm-5.3-flashx",
@@ -99,6 +100,7 @@ VERIFIED_GLM_MODELS = [
 VERIFIED_NVIDIA_MODELS = [
     "nemotron-3.5-lightning-30b-a3b",
     "nemotron-3.5-super-vl-120b-a12b",
+    "nemotron-3.5-bolt-e4b",
     "nemotron-3-nano",
     "nemotron-3-nano-omni-30b-a3b-reasoning",
     "nemotron-3-super-120b-a12b",

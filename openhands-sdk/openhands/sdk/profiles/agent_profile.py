@@ -112,6 +112,7 @@ class AgentProfileInfo(BaseModel):
     agent_kind: str = "openhands"
     revision: int | None = None
     llm_profile_ref: str | None = None
+    available_llm_profile_refs: list[str] | Literal["all"] | None = None
     mcp_server_refs: list[str] | None = None
 
 
@@ -203,6 +204,19 @@ class AgentProfileBase(BaseModel):
             "default selection."
         ),
     )
+    # Host-defined and never resolved into ``AgentSettings``, like ``sandbox``.
+    # It sits beside ``sandbox`` rather than inside it: the strategy decides
+    # whether a new sandbox is started at all, so a profile can set it without
+    # naming a spec.
+    sandbox_grouping_strategy: str | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "How the host places a new conversation among the user's running "
+            "sandboxes: in a new sandbox or in an existing one. The values are "
+            "the host's own. null = the host's default strategy."
+        ),
+    )
 
 
 class OpenHandsAgentProfile(AgentProfileBase):
@@ -225,9 +239,20 @@ class OpenHandsAgentProfile(AgentProfileBase):
     llm_profile_ref: str = Field(
         min_length=1,
         description=(
-            "Name of the saved LLM profile to resolve for this agent. The "
-            "profile itself stores no LLM credential — it lives on the "
-            "referenced LLM profile."
+            "Name of the saved LLM profile to use as this agent's default "
+            "route. The profile itself stores no LLM credential — it lives on "
+            "the referenced LLM profile."
+        ),
+    )
+    available_llm_profile_refs: list[str] | Literal["all"] | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "LLM profiles this agent may use. A list scopes the agent to those "
+            "saved profiles; 'all' exposes every saved LLM profile at launch; "
+            "null preserves legacy single-LLM behavior. When more than one "
+            "route is available, launch materializes a RouterLLM with "
+            "`llm_profile_ref` selected as the default route."
         ),
     )
     agent: str = Field(
@@ -315,6 +340,18 @@ class OpenHandsAgentProfile(AgentProfileBase):
             "step. 1 = sequential (default)."
         ),
     )
+
+    @model_validator(mode="after")
+    def _normalize_available_llm_profile_refs(self) -> OpenHandsAgentProfile:
+        if (
+            self.available_llm_profile_refs is None
+            or self.available_llm_profile_refs == "all"
+        ):
+            return self
+        refs = [self.llm_profile_ref, *self.available_llm_profile_refs]
+        normalized = list(dict.fromkeys(refs))
+        self.available_llm_profile_refs = normalized
+        return self
 
     @model_validator(mode="before")
     @classmethod
