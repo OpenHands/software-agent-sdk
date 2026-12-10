@@ -1,0 +1,112 @@
+---
+name: Validate 4409 on Windows (temporary)
+
+on:
+    push:
+        branches: [validate-4409-windows]
+
+permissions:
+    contents: read
+
+jobs:
+    tree-check:
+        runs-on: windows-latest
+        timeout-minutes: 75
+        strategy:
+            fail-fast: false
+            matrix:
+                python: ['3.12', '3.13']
+        env:
+            PYTHONUTF8: '1'
+            PY: ${{ matrix.python }}
+        steps:
+            - uses: actions/checkout@v7.0.1
+              with: {fetch-depth: 0}
+
+            - uses: actions/setup-node@v7
+              with: {node-version: 24.21.0}
+
+            - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+
+            - name: Prepare base (#7412) and head (#7412 + #4409) trees
+              run: |
+                  "REPORTS=$env:RUNNER_TEMP\reports" >> $env:GITHUB_ENV
+                  $merge = git rev-parse HEAD~1
+                  $base = git rev-parse "$merge^1"
+                  "base = $base $(git log -1 --format=%s $base)"
+                  "head = $merge, adds $(git rev-parse "$merge^2") $(git log -1 --format=%s "$merge^2")"
+                  git worktree add ..\base $base
+                  uv sync --frozen --no-dev --python $env:PY
+                  uv sync --frozen --no-dev --python $env:PY --directory ..\base
+                  New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\reports" | Out-Null
+                  .\.venv\Scripts\python.exe -c "import openhands.sdk.utils.process_tree as m; print('head has', m.__name__)"
+                  ..\base\.venv\Scripts\python.exe -c "import importlib.util as u; print('base has process_tree:', u.find_spec('openhands.sdk.utils.process_tree') is not None)"
+
+            - name: Environment
+              run: |
+                  (Get-CimInstance Win32_OperatingSystem).Caption
+                  "node $(node -v), npm $(npm -v)"
+
+            - name: Close and crash through npx
+              run: |
+                  foreach ($tree in 'base', 'head') {
+                      $py = if ($tree -eq 'base') { '..\base\.venv\Scripts\python.exe' } else { '.\.venv\Scripts\python.exe' }
+                      foreach ($scenario in 'codex-preset', 'claude-preset', 'custom-npxcmd-codex') {
+                          $reps = if ($scenario -eq 'custom-npxcmd-codex') { 1 } elseif ($scenario -eq 'claude-preset') { 2 } else { 3 }
+                          foreach ($rep in 1..$reps) {
+                              "::group::$tree close $scenario #$rep"
+                              & $py .pr\windows_tree_check.py close $scenario "$env:REPORTS\$env:PY-$tree-npx-close-$scenario-$rep.json"
+                              "::endgroup::"
+                          }
+                      }
+                      foreach ($scenario in 'codex-preset', 'claude-preset') {
+                          foreach ($rep in 1..2) {
+                              $report = "$env:REPORTS\$env:PY-$tree-npx-crash-$scenario-$rep.json"
+                              "::group::$tree crash $scenario #$rep"
+                              & $py .pr\windows_tree_check.py crash $scenario $report
+                              "crash exit code: $LASTEXITCODE"
+                              & $py .pr\windows_tree_check.py survivors $report
+                              "::endgroup::"
+                          }
+                      }
+                  }
+                  exit 0
+
+            - name: Install the Codex launcher globally
+              run: |
+                  $pkg = .\.venv\Scripts\python.exe -c "from openhands.sdk.settings.acp_providers import ACP_PROVIDERS; print([a for a in ACP_PROVIDERS['codex'].default_command if a.startswith('@')][0])"
+                  npm install -g $pkg
+
+            - name: Close and crash through the installed launcher
+              run: |
+                  foreach ($tree in 'base', 'head') {
+                      $py = if ($tree -eq 'base') { '..\base\.venv\Scripts\python.exe' } else { '.\.venv\Scripts\python.exe' }
+                      foreach ($rep in 1..2) {
+                          "::group::$tree pinned close #$rep"
+                          & $py .pr\windows_tree_check.py close codex-preset "$env:REPORTS\$env:PY-$tree-pinned-close-codex-preset-$rep.json"
+                          "::endgroup::"
+                      }
+                      $report = "$env:REPORTS\$env:PY-$tree-pinned-crash-codex-preset-1.json"
+                      "::group::$tree pinned crash"
+                      & $py .pr\windows_tree_check.py crash codex-preset $report
+                      & $py .pr\windows_tree_check.py survivors $report
+                      "::endgroup::"
+                  }
+                  exit 0
+
+            - name: Summary
+              if: always()
+              run: |
+                  $out = .\.venv\Scripts\python.exe .pr\windows_tree_summary.py $env:REPORTS
+                  $code = $LASTEXITCODE
+                  $out | Out-File -Encoding utf8 "$env:REPORTS\summary.md"
+                  "### Python $env:PY" | Out-File -Encoding utf8 -Append $env:GITHUB_STEP_SUMMARY
+                  $out | Out-File -Encoding utf8 -Append $env:GITHUB_STEP_SUMMARY
+                  $out
+                  exit $code
+
+            - uses: actions/upload-artifact@v7
+              if: always()
+              with:
+                  name: tree-reports-${{ matrix.python }}
+                  path: ${{ env.REPORTS }}
