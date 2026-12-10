@@ -270,10 +270,10 @@ jobs:
                       openhands-tools/**
                       tests/tools/**
                       openhands-sdk/openhands/sdk/agent/acp_*.py
-                      openhands-sdk/openhands/sdk/utils/process_tree.py
+                      openhands-sdk/openhands/sdk/utils/windows_job.py
                       tests/sdk/agent/fake_acp_models_server.py
                       tests/sdk/agent/test_acp_windows_shutdown.py
-                      tests/sdk/utils/test_process_tree.py
+                      tests/sdk/utils/test_windows_job.py
                       pyproject.toml
                       uv.lock
                       .github/workflows/tests.yml
@@ -310,7 +310,7 @@ jobs:
                     --cov-fail-under=0 `
                     --cov-config=pyproject.toml `
                     tests/tools `
-                    tests/sdk/utils/test_process_tree.py `
+                    tests/sdk/utils/test_windows_job.py `
                     tests/sdk/agent/test_acp_windows_shutdown.py `
                     --ignore=tests/tools/browser_use/test_browser_executor_e2e.py `
                     --ignore=tests/tools/file_editor/test_memory_usage.py `

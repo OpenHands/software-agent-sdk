@@ -3496,37 +3496,37 @@ class TestACPAgentCleanup:
         # terminate/kill should only be called once
         mock_process.terminate.assert_called_once()
 
-    def test_close_reaps_process_tree_after_terminate(self):
+    def test_close_closes_the_process_job_after_terminate(self):
         """Close the job only after the server had its chance to exit."""
         agent = _make_agent()
         calls: list[str] = []
         mock_process = MagicMock()
         mock_process.terminate.side_effect = lambda: calls.append("terminate")
-        mock_guard = MagicMock()
-        mock_guard.close.side_effect = lambda: calls.append("guard")
+        mock_job = MagicMock()
+        mock_job.close.side_effect = lambda: calls.append("job")
         agent._process = mock_process
-        agent._process_tree_guard = mock_guard
+        agent._process_job = mock_job
         agent._executor = MagicMock()
         agent._conn = None
 
         agent.close()
 
-        assert calls == ["terminate", "guard"]
-        assert agent._process_tree_guard is None
+        assert calls == ["terminate", "job"]
+        assert agent._process_job is None
 
-    def test_close_survives_a_failing_process_tree_guard(self):
+    def test_close_survives_a_failing_process_job(self):
         agent = _make_agent()
-        mock_guard = MagicMock()
-        mock_guard.close.side_effect = OSError("CloseHandle failed")
+        mock_job = MagicMock()
+        mock_job.close.side_effect = OSError("CloseHandle failed")
         agent._process = MagicMock()
-        agent._process_tree_guard = mock_guard
+        agent._process_job = mock_job
         agent._executor = MagicMock()
         agent._conn = None
 
         agent.close()
 
-        mock_guard.close.assert_called_once()
-        assert agent._process_tree_guard is None
+        mock_job.close.assert_called_once()
+        assert agent._process_job is None
 
     def test_close_closes_executor(self):
         agent = _make_agent()

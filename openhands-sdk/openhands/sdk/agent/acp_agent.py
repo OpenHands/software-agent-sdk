@@ -147,9 +147,9 @@ from openhands.sdk.tool import Tool  # noqa: TC002
 from openhands.sdk.tool.builtins.finish import FinishAction, FinishObservation
 from openhands.sdk.trajectory.capture import record_gap
 from openhands.sdk.utils import maybe_truncate
-from openhands.sdk.utils.process_tree import ProcessTreeGuard
 from openhands.sdk.utils.pydantic_secrets import SecretField
 from openhands.sdk.utils.redact import redact_text_secrets
+from openhands.sdk.utils.windows_job import WindowsJob
 
 
 logger = get_logger(__name__)
@@ -2110,7 +2110,7 @@ class ACPAgent(AgentBase):
     _session_id: str | None = PrivateAttr(default=None)
     _process: Any = PrivateAttr(default=None)  # asyncio subprocess
     _process_group_id: int | None = PrivateAttr(default=None)
-    _process_tree_guard: ProcessTreeGuard | None = PrivateAttr(default=None)
+    _process_job: WindowsJob | None = PrivateAttr(default=None)
     _client: Any = PrivateAttr(default=None)  # _OpenHandsACPBridge
     _filtered_reader: Any = PrivateAttr(default=None)  # StreamReader
     _stdout_filter_task: Any = PrivateAttr(default=None)  # asyncio.Task
@@ -3331,7 +3331,11 @@ class ACPAgent(AgentBase):
             assert process.stdout is not None
             assert process.stderr is not None
 
-            self._process_tree_guard = ProcessTreeGuard.for_process(pid)
+            job = WindowsJob()
+            if job.assign_pid(pid):
+                self._process_job = job
+            else:
+                job.close()
 
             # Wrap the subprocess stdout in a filtering reader that
             # only passes lines starting with '{' (JSON-RPC messages).
@@ -5067,13 +5071,13 @@ class ACPAgent(AgentBase):
         self._stderr_log_task = None
 
         # After terminate/kill, so the server can still exit on its own first.
-        guard = self._process_tree_guard
-        if guard is not None:
-            self._process_tree_guard = None
+        job = self._process_job
+        if job is not None:
+            self._process_job = None
             try:
-                guard.close()
+                job.close()
             except Exception as e:
-                logger.debug("Error closing ACP process tree guard: %s", e)
+                logger.debug("Error closing the ACP process job: %s", e)
 
         credential_failures = self._release_file_credentials_collect()
         failures.update(credential_failures)

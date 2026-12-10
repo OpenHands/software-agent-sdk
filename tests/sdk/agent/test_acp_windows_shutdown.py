@@ -7,7 +7,7 @@ import pytest
 
 from openhands.sdk.agent.acp_model_discovery import discover_acp_models
 from openhands.sdk.settings.model import ACPAgentSettings
-from openhands.sdk.utils.process_tree import ProcessTreeGuard
+from openhands.sdk.utils.windows_job import WindowsJob
 
 
 pytestmark = pytest.mark.skipif(
@@ -29,14 +29,12 @@ def _outlives_close(pid: int) -> bool:
     return bool(alive)
 
 
-@pytest.mark.parametrize("guarded", [True, False])
+@pytest.mark.parametrize("in_job", [True, False])
 def test_closing_the_agent_reaps_the_server_tree(
-    guarded: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    in_job: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    if not guarded:
-        monkeypatch.setattr(
-            ProcessTreeGuard, "for_process", staticmethod(lambda pid: None)
-        )
+    if not in_job:
+        monkeypatch.setattr(WindowsJob, "assign_pid", lambda self, pid: False)
     pid_file = tmp_path / "child.pid"
     monkeypatch.setenv("FAKE_ACP_CHILD_PID_FILE", str(pid_file))
     settings = ACPAgentSettings(
@@ -46,4 +44,4 @@ def test_closing_the_agent_reaps_the_server_tree(
     result = discover_acp_models(settings, work_root=tmp_path)
 
     assert result.error is None
-    assert _outlives_close(int(pid_file.read_text())) is not guarded
+    assert _outlives_close(int(pid_file.read_text())) is not in_job
