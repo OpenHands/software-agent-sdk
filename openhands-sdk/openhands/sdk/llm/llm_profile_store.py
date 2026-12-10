@@ -2,6 +2,7 @@
 # so annotations like ``list[dict[str, Any]]`` would fail without deferral.
 from __future__ import annotations
 
+import copy
 import json
 import re
 import tempfile
@@ -12,11 +13,20 @@ from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 
 from filelock import FileLock, Timeout
 
+from openhands.sdk.errors import Invalid, LockTimeout
 from openhands.sdk.llm.utils.openhands_provider import (
     canonicalize_openhands_llm_payload,
 )
 from openhands.sdk.logger import get_logger
-from openhands.sdk.utils.pydantic_secrets import REDACTED_SECRET_VALUE
+from openhands.sdk.utils.cipher import FERNET_TOKEN_PREFIX
+from openhands.sdk.utils.deprecation import warn_deprecated
+from openhands.sdk.utils.path import get_user_persistence_dir
+from openhands.sdk.utils.pydantic_secrets import (
+    REDACTED_SECRET_VALUE,
+    SecretDecryptionError,
+    cipher_context,
+    client_context,
+)
 
 
 if TYPE_CHECKING:
@@ -24,7 +34,7 @@ if TYPE_CHECKING:
     from openhands.sdk.llm.provider_connection_store import ProviderConnectionStore
     from openhands.sdk.utils.cipher import Cipher
 
-_DEFAULT_PROFILE_DIR: Final[Path] = Path.home() / ".openhands" / "profiles"
+_DEFAULT_PROFILE_DIR: Final[Path] = get_user_persistence_dir() / "profiles"
 _LOCK_TIMEOUT_SECONDS: Final[float] = 30.0
 
 # Profile names: 1-64 chars, must start with alphanumeric, then alphanumerics
@@ -32,6 +42,12 @@ _LOCK_TIMEOUT_SECONDS: Final[float] = 30.0
 # (hidden files / path traversal), and shell-special characters.
 PROFILE_NAME_PATTERN: Final[str] = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
 PROFILE_NAME_REGEX: Final[re.Pattern[str]] = re.compile(PROFILE_NAME_PATTERN)
+
+
+def canonical_profile_name(name: str) -> str:
+    """Return the store key ``name`` addresses: ``foo.json`` is profile ``foo``."""
+    return name.removesuffix(".json")
+
 
 logger = get_logger(__name__)
 
@@ -51,16 +67,45 @@ def _api_key_present(llm: LLM) -> bool:
     return bool(value.strip()) and value != REDACTED_SECRET_VALUE
 
 
+def _raise_if_undecryptable(profile_path: Path, cipher: Cipher) -> None:
+    """Refuse to overwrite a profile holding secrets ``cipher`` cannot decrypt.
+
+    After a key change the stored token is still recoverable with the original
+    key; overwriting the file would replace it with whatever the caller loaded
+    under the new key (``null``). An unreadable file is left to ``save``.
+    """
+    try:
+        data = json.loads(profile_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    if not isinstance(data, dict):
+        return
+    for value in data.values():
+        if (
+            isinstance(value, str)
+            and value.startswith(FERNET_TOKEN_PREFIX)
+            and cipher.try_decrypt_str(value) is None
+        ):
+            raise SecretDecryptionError(
+                f"Profile `{profile_path.stem}` holds a secret that cannot be "
+                "decrypted with any configured key. Restore the key it was "
+                "saved under as OH_SECRET_KEY, add it to OH_PREVIOUS_SECRET_KEYS, "
+                "or delete the profile."
+            )
+
+
 @runtime_checkable
 class LLMProfileLoader(Protocol):
-    """Minimal load-only contract consumed by ``resolve_agent_profile``.
+    """Minimal load-only contract consumed by ``openhands.sdk.launch.resolve``.
 
     The resolver reads an LLM profile by name via ``load`` only, so an alternate
     backend — e.g. a cloud adapter over the ``org.llm_profiles`` column — need
     implement just this, not the full file-backed :class:`LLMProfileStore`.
+    Decrypting stored secrets is the loader's job: a file-backed store is bound
+    to its cipher at construction, so ``load`` takes no cipher.
     """
 
-    def load(self, name: str, *, cipher: Cipher | None = ...) -> LLM: ...
+    def load(self, name: str) -> LLM: ...
 
 
 @runtime_checkable
@@ -86,6 +131,7 @@ class LLMProfileStore:
         base_dir: Path | str | None = None,
         *,
         provider_store: ProviderConnectionStore | None = None,
+        cipher: Cipher | None = None,
     ) -> None:
         """Initialize the profile store.
 
@@ -102,7 +148,12 @@ class LLMProfileStore:
                 connections from the same location it reads profiles from. Pass
                 an explicit store to use an unrelated directory (e.g. the
                 agent-server's config-scoped directory) or a test double.
+            cipher: Cipher for secrets stored at rest. ``load`` decrypts with
+                it and ``save(include_secrets=True)`` encrypts with it. Every
+                read and write of this store uses the same cipher, so no call
+                site can drop it. ``None`` stores secrets in plain text.
         """
+        self._cipher = cipher
         self.base_dir = Path(base_dir) if base_dir is not None else _DEFAULT_PROFILE_DIR
         # ensure directory existence
         self.base_dir.mkdir(parents=True, exist_ok=True)
@@ -125,6 +176,32 @@ class LLMProfileStore:
         else:
             self._provider_store = provider_store
 
+    def with_cipher(self, cipher: Cipher | None) -> LLMProfileStore:
+        """Return this store bound to ``cipher``.
+
+        The returned store shares the directory, file lock and provider
+        connection store, so it is cheap to make per request.
+        """
+        if cipher is self._cipher:
+            return self
+        bound = copy.copy(self)
+        bound._cipher = cipher
+        return bound
+
+    def _call_cipher(self, method: str, cipher: Cipher | None) -> Cipher | None:
+        """The cipher a call uses: the deprecated per-call one, else the store's."""
+        if cipher is None:
+            return self._cipher
+        warn_deprecated(
+            f"LLMProfileStore.{method}(cipher=...)",
+            deprecated_in="1.65.0",
+            removed_in="1.70.0",
+            details="Bind the cipher once with LLMProfileStore(cipher=...) "
+            "or LLMProfileStore.with_cipher(cipher).",
+            stacklevel=4,
+        )
+        return cipher
+
     @contextmanager
     def _acquire_lock(self, timeout: float = _LOCK_TIMEOUT_SECONDS) -> Iterator[None]:
         """Acquire file lock for safe concurrent access.
@@ -140,8 +217,9 @@ class LLMProfileStore:
                 yield
         except Timeout:
             logger.error(f"[Profile Store] Failed to acquire lock within {timeout}s")
-            raise TimeoutError(
-                f"Profile store lock acquisition timed out after {timeout}s"
+            raise LockTimeout(
+                "Profile store is busy. Please retry.",
+                message=f"Profile store lock acquisition timed out after {timeout}s",
             )
 
     def list(self) -> list[str]:
@@ -162,9 +240,9 @@ class LLMProfileStore:
         Raises:
             ValueError: If name does not match the allowed pattern.
         """
-        clean_name = name.removesuffix(".json")
+        clean_name = canonical_profile_name(name)
         if not PROFILE_NAME_REGEX.match(clean_name):
-            raise ValueError(
+            raise Invalid(
                 f"Invalid profile name: {name!r}. "
                 "Profile names must be 1-64 characters, start with a letter "
                 "or digit, and contain only letters, digits, '.', '_', or '-'."
@@ -191,14 +269,18 @@ class LLMProfileStore:
             name: Name of the profile to save.
             llm: LLM instance to save
             include_secrets: Whether to include the profile secrets. Defaults to False.
-            cipher: Optional cipher for at-rest encryption of secrets.
-                When provided, secrets are encrypted before writing to disk.
+            cipher: Deprecated; bind the cipher on the store instead. When
+                given, it overrides the store's cipher for this call.
             max_profiles: Optional cap on the number of profiles.
 
         Raises:
             ProfileLimitExceeded: If ``max_profiles`` would be exceeded.
+            SecretDecryptionError: If the store has a cipher and the existing
+                profile holds a secret it cannot decrypt (a key change), so
+                overwriting it would lose that secret.
             TimeoutError: If the lock cannot be acquired.
         """
+        cipher = self._call_cipher("save", cipher)
         profile_path = self._get_profile_path(name)
 
         with self._acquire_lock():
@@ -216,6 +298,8 @@ class LLMProfileStore:
                     )
 
             if profile_path.exists():
+                if cipher is not None:
+                    _raise_if_undecryptable(profile_path, cipher)
                 logger.info(
                     f"[Profile Store] Profile `{name}` already exists. Overwriting."
                 )
@@ -227,13 +311,12 @@ class LLMProfileStore:
             if llm.provider_connection_id:
                 llm = llm.model_copy(update={"api_key": None, "base_url": None})
 
-            context: dict[str, Any] = {}
-            if include_secrets:
-                if cipher:
-                    context["cipher"] = cipher
-                    context["expose_secrets"] = "encrypted"
-                else:
-                    context["expose_secrets"] = True
+            if not include_secrets:
+                context = client_context("redact")
+            elif cipher:
+                context = cipher_context(cipher)
+            else:
+                context = client_context("plaintext")
 
             profile_json = json.dumps(llm.to_persisted(context=context), indent=2)
             with tempfile.NamedTemporaryFile(
@@ -255,18 +338,22 @@ class LLMProfileStore:
         *,
         cipher: Cipher | None = None,
         resolve_provider: bool = True,
+        strict: bool = False,
     ) -> LLM:
         """Load an LLM instance from the given profile name.
 
         Args:
             name: Name of the profile to load.
-            cipher: Optional cipher for decrypting secrets stored at rest.
-                When provided, encrypted secrets are decrypted during load.
+            cipher: Deprecated; bind the cipher on the store instead. When
+                given, it overrides the store's cipher for this call.
             resolve_provider: When True (default) and the profile references a
                 provider connection, its shared ``api_key`` / ``base_url`` are
                 applied to the returned LLM (read-at-use). Set False to inspect
                 the profile as stored without touching the provider store — used
                 by display paths so a dangling reference never fails a read.
+            strict: A secret the cipher cannot decrypt loads as ``None`` by
+                default. With ``strict=True`` (paths that write the loaded LLM
+                elsewhere) the load raises ``SecretDecryptionError`` instead.
 
         Returns:
             An LLM instance constructed from the profile configuration, with
@@ -275,10 +362,13 @@ class LLMProfileStore:
         Raises:
             FileNotFoundError: If the profile name does not exist.
             ValueError: If the profile file is corrupted or invalid.
+            SecretDecryptionError: With ``strict``, if a stored secret cannot
+                be decrypted with the cipher.
             ProviderConnectionNotFound: If the profile references a provider
                 connection that no longer exists and carries no inline key.
             TimeoutError: If the lock cannot be acquired.
         """
+        cipher = self._call_cipher("load", cipher)
         profile_path = self._get_profile_path(name)
 
         with self._acquire_lock():
@@ -292,12 +382,14 @@ class LLMProfileStore:
             try:
                 from openhands.sdk.llm.llm import LLM
 
-                context: dict[str, Any] | None = {"cipher": cipher} if cipher else None
+                context = cipher_context(cipher, strict=strict)
 
                 llm_instance = LLM.load_from_json(str(profile_path), context=context)
+            except SecretDecryptionError:
+                raise
             except Exception as e:
                 # Re-raise as ValueError for clearer error handling
-                raise ValueError(f"Failed to load profile `{name}`: {e}") from e
+                raise Invalid(f"Failed to load profile `{name}`: {e}") from e
 
             logger.info(f"[Profile Store] Loaded profile `{name}` from {profile_path}")
 
@@ -307,8 +399,27 @@ class LLMProfileStore:
             )
         return llm_instance
 
+    def resolve_provider_connection(
+        self, llm: LLM, *, cipher: Cipher | None = None
+    ) -> LLM:
+        """Apply a referenced provider connection's credentials to ``llm``.
+
+        Shared entry point for the read-at-use resolution that :meth:`load`
+        applies at profile-load time. Callers that install a caller-supplied
+        LLM (e.g. the ``/switch_llm`` endpoint, which receives a profile config
+        forwarded by the frontend) use this so a profile linked to a provider
+        connection runs with the connection's ``api_key`` / ``base_url`` instead
+        of a keyless config. ``profile_name`` is unknown here, so error messages
+        reference the connection id directly. The connection's key is
+        decrypted with the store's cipher; a per-call ``cipher`` is deprecated.
+
+        See :meth:`_resolve_provider_connection` for the resolution rules.
+        """
+        cipher = self._call_cipher("resolve_provider_connection", cipher)
+        return self._resolve_provider_connection(None, llm, cipher=cipher)
+
     def _resolve_provider_connection(
-        self, profile_name: str, llm: LLM, *, cipher: Cipher | None
+        self, profile_name: str | None, llm: LLM, *, cipher: Cipher | None
     ) -> LLM:
         """Apply a referenced provider connection's credentials to ``llm``.
 
@@ -344,8 +455,13 @@ class LLMProfileStore:
                     connection_id,
                 )
                 return llm
+            owner = (
+                f"Profile {profile_name!r}"
+                if profile_name is not None
+                else "LLM config"
+            )
             raise ProviderConnectionNotFound(
-                f"Profile {profile_name!r} references provider connection "
+                f"{owner} references provider connection "
                 f"{connection_id!r}, which does not exist. Update the profile or "
                 "recreate the connection."
             )

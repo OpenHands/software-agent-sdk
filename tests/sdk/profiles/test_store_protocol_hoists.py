@@ -66,6 +66,11 @@ class InMemoryAgentProfileStore:
                     "llm_profile_ref": (
                         d.get("llm_profile_ref") if kind == "openhands" else None
                     ),
+                    "available_llm_profile_refs": (
+                        d.get("available_llm_profile_refs")
+                        if kind == "openhands"
+                        else None
+                    ),
                     "mcp_server_refs": d.get("mcp_server_refs"),
                 }
             )
@@ -96,10 +101,21 @@ class InMemoryAgentProfileStore:
         p = self._profiles.pop(old_name)
         self._profiles[new_name] = p.model_copy(update={"name": new_name})
 
-    def set_llm_profile_ref(self, name, new_ref) -> None:
+    def set_llm_profile_ref(self, name, new_ref, old_ref=None) -> None:
         p = self._profiles.get(name)
-        if isinstance(p, OpenHandsAgentProfile):
-            self._profiles[name] = p.model_copy(update={"llm_profile_ref": new_ref})
+        if not isinstance(p, OpenHandsAgentProfile):
+            return
+        old_key = old_ref or p.llm_profile_ref
+        updates = {}
+        if p.llm_profile_ref == old_key:
+            updates["llm_profile_ref"] = new_ref
+        if isinstance(p.available_llm_profile_refs, list):
+            refs = [
+                new_ref if ref == old_key else ref
+                for ref in p.available_llm_profile_refs
+            ]
+            updates["available_llm_profile_refs"] = list(dict.fromkeys(refs))
+        self._profiles[name] = p.model_copy(update=updates)
 
     def name_for_id(self, profile_id) -> str | None:
         target = str(profile_id)
@@ -255,6 +271,16 @@ def test_build_seed_profile_openhands_branch():
     fallback = build_seed_profile(settings, active_llm_profile=None)
     assert isinstance(fallback, OpenHandsAgentProfile)
     assert fallback.llm_profile_ref == SEED_PROFILE_NAME
+    assert fallback.persona is None
+
+
+def test_build_seed_profile_copies_persona():
+    settings = validate_agent_settings(
+        {"agent_kind": "openhands", "persona": "You triage issues."}
+    )
+    profile = build_seed_profile(settings, active_llm_profile="my-llm")
+    assert isinstance(profile, OpenHandsAgentProfile)
+    assert profile.persona == "You triage issues."
 
 
 def test_build_seed_profile_disables_nothing_even_with_inline_global_skills():
@@ -262,7 +288,7 @@ def test_build_seed_profile_disables_nothing_even_with_inline_global_skills():
     deny-list, so the migrated default profile launches with all discovered
     skills. Freezing by name was the #4017 launch-break: an inline global skill
     absent from the launch catalog would have dangled. See the seed->resolve
-    regression in test_resolver.py."""
+    regression in test_resolve_legacy_parity.py."""
     settings = validate_agent_settings(
         {
             "agent_kind": "openhands",

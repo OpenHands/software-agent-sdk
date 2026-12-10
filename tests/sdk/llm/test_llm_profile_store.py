@@ -154,7 +154,7 @@ def test_load_migrates_legacy_openhands_proxy_profile(
         json.dumps(
             {
                 "schema_version": 1,
-                "model": "litellm_proxy/claude-opus-4-8",
+                "model": "litellm_proxy/claude-opus-5",
                 "base_url": "https://llm-proxy.app.all-hands.dev/",
             }
         )
@@ -162,7 +162,7 @@ def test_load_migrates_legacy_openhands_proxy_profile(
 
     loaded = profile_store.load("legacy")
 
-    assert loaded.model == "openhands/claude-opus-4-8"
+    assert loaded.model == "openhands/claude-opus-5"
     assert loaded.base_url is None
 
 
@@ -174,7 +174,7 @@ def test_list_summaries_migrates_legacy_openhands_proxy_profile(
         json.dumps(
             {
                 "schema_version": 1,
-                "model": "litellm_proxy/claude-opus-4-8",
+                "model": "litellm_proxy/claude-opus-5",
                 "base_url": "https://llm-proxy.app.all-hands.dev/",
             }
         )
@@ -185,7 +185,7 @@ def test_list_summaries_migrates_legacy_openhands_proxy_profile(
     assert summaries == [
         {
             "name": "legacy",
-            "model": "openhands/claude-opus-4-8",
+            "model": "openhands/claude-opus-5",
             "base_url": None,
             "provider_connection_id": None,
             "provider_connection_broken": False,
@@ -787,3 +787,117 @@ def test_default_provider_store_is_sibling_of_base_dir(tmp_path: Path) -> None:
     resolved = store.load("linked")
     assert isinstance(resolved.api_key, SecretStr)
     assert resolved.api_key.get_secret_value() == "sk-shared"
+
+
+# ── Cipher key mismatch (#5317) ─────────────────────────────────────────────
+
+
+def _save_under_key_a(store: LLMProfileStore, name: str) -> bytes:
+    from openhands.sdk.utils.cipher import Cipher
+
+    llm = LLM(usage_id="rotate", model="openai/qa-rotate", api_key=SecretStr("sk-a"))
+    store.save(name, llm, include_secrets=True, cipher=Cipher("qa-key-a"))
+    return (store.base_dir / f"{name}.json").read_bytes()
+
+
+def test_load_wrong_cipher_is_lenient_by_default(profile_store: LLMProfileStore):
+    from openhands.sdk.utils.cipher import Cipher
+
+    _save_under_key_a(profile_store, "rotate")
+    llm = profile_store.load("rotate", cipher=Cipher("qa-key-b"))
+    assert llm.api_key is None
+
+
+def test_load_wrong_cipher_strict_raises(profile_store: LLMProfileStore):
+    from openhands.sdk.utils.cipher import Cipher
+    from openhands.sdk.utils.pydantic_secrets import SecretDecryptionError
+
+    _save_under_key_a(profile_store, "rotate")
+    with pytest.raises(SecretDecryptionError):
+        profile_store.load("rotate", cipher=Cipher("qa-key-b"), strict=True)
+    llm = profile_store.load("rotate", cipher=Cipher("qa-key-a"), strict=True)
+    assert isinstance(llm.api_key, SecretStr)
+    assert llm.api_key.get_secret_value() == "sk-a"
+
+
+def test_save_over_undecryptable_profile_refused(profile_store: LLMProfileStore):
+    """Overwriting a profile whose stored key the cipher cannot read is refused."""
+    from openhands.sdk.utils.cipher import Cipher
+    from openhands.sdk.utils.pydantic_secrets import SecretDecryptionError
+
+    before = _save_under_key_a(profile_store, "rotate")
+    cipher_b = Cipher("qa-key-b")
+    keyless = profile_store.load("rotate", cipher=cipher_b)
+    with pytest.raises(SecretDecryptionError):
+        profile_store.save("rotate", keyless, include_secrets=True, cipher=cipher_b)
+    assert (profile_store.base_dir / "rotate.json").read_bytes() == before
+
+    # The original key still reads the stored value.
+    llm = profile_store.load("rotate", cipher=Cipher("qa-key-a"))
+    assert isinstance(llm.api_key, SecretStr)
+    assert llm.api_key.get_secret_value() == "sk-a"
+
+    # Other profiles and deletes are unaffected.
+    profile_store.save("other", keyless, include_secrets=True, cipher=cipher_b)
+    profile_store.delete("rotate")
+    assert not (profile_store.base_dir / "rotate.json").exists()
+
+
+# ── Cipher bound to the store (#4558) ───────────────────────────────────────
+
+
+def test_bound_cipher_encrypts_on_save_and_decrypts_on_load(tmp_path: Path):
+    from openhands.sdk.utils.cipher import Cipher
+
+    store = LLMProfileStore(base_dir=tmp_path, cipher=Cipher("bound-key"))
+    llm = LLM(usage_id="bound", model="openai/gpt-4o", api_key=SecretStr("sk-b"))
+    store.save("bound", llm, include_secrets=True)
+
+    assert "sk-b" not in (tmp_path / "bound.json").read_text()
+    loaded = store.load("bound")
+    assert isinstance(loaded.api_key, SecretStr)
+    assert loaded.api_key.get_secret_value() == "sk-b"
+
+
+def test_with_cipher_is_a_bound_view_of_the_same_store(tmp_path: Path):
+    from openhands.sdk.utils.cipher import Cipher
+
+    cipher = Cipher("bound-key")
+    unbound = LLMProfileStore(base_dir=tmp_path)
+    bound = unbound.with_cipher(cipher)
+    llm = LLM(usage_id="view", model="openai/gpt-4o", api_key=SecretStr("sk-v"))
+    bound.save("view", llm, include_secrets=True)
+
+    assert bound._cipher is cipher
+    assert unbound._cipher is None
+    assert bound.base_dir == unbound.base_dir
+    assert unbound.with_cipher(None) is unbound
+    assert unbound.list() == ["view.json"]
+    loaded = bound.load("view")
+    assert isinstance(loaded.api_key, SecretStr)
+    assert loaded.api_key.get_secret_value() == "sk-v"
+    ciphertext = unbound.load("view").api_key
+    assert isinstance(ciphertext, SecretStr)
+    assert ciphertext.get_secret_value() != "sk-v"
+
+
+def test_per_call_cipher_still_overrides_the_bound_one(tmp_path: Path):
+    from openhands.sdk.utils.cipher import Cipher
+
+    store = LLMProfileStore(base_dir=tmp_path, cipher=Cipher("bound-key"))
+    _save_under_key_a(store, "rotate")
+    llm = store.load("rotate", cipher=Cipher("qa-key-a"))
+    assert isinstance(llm.api_key, SecretStr)
+    assert llm.api_key.get_secret_value() == "sk-a"
+
+
+def test_per_call_cipher_is_deprecated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from openhands.sdk.utils import deprecation
+    from openhands.sdk.utils.cipher import Cipher
+
+    monkeypatch.setattr(deprecation, "_current_version", lambda: "1.65.0")
+    store = LLMProfileStore(base_dir=tmp_path)
+    store.save("plain", LLM(usage_id="plain", model="openai/gpt-4o"))
+
+    with pytest.warns(deprecation.DeprecatedWarning, match=r"load\(cipher="):
+        store.load("plain", cipher=Cipher("key"))

@@ -1,18 +1,6 @@
 # OpenHands Agent Server TypeScript Client
 
-> ⚠️ **ALPHA SOFTWARE WARNING** ⚠️
->
-> This TypeScript SDK is currently in **alpha** and is **not stable**. The API may change significantly between versions without notice. This software is intended for early testing and development purposes only.
->
-> - Breaking changes may occur in any release
-> - Features may be incomplete or contain bugs
-> - Documentation may be outdated or incomplete
-> - Not recommended for production use
->
-> Please use with caution and expect frequent updates.
-
-A TypeScript client library for the OpenHands Agent Server API. Mirrors the structure and functionality of the Python [OpenHands Software Agent SDK](https://github.com/OpenHands/software-agent-sdk),
-but only supports remote conversations.
+The OpenHands Software Agent SDK provides Python, TypeScript, and REST APIs for **building agents that work with code**. This package is the browser-compatible TypeScript client for the Agent Server API, shipped and versioned as part of the Software Agent SDK. It mirrors the structure and functionality of the Python [OpenHands Software Agent SDK](https://github.com/OpenHands/software-agent-sdk), and controls remote Agent Server conversations: it connects to an Agent Server running the agent runtime and does not bundle a local agent implementation.
 
 ## ✨ Browser Compatible
 
@@ -82,7 +70,6 @@ You'll need an AgentServer running somewhere for the client to connect to. You c
 
 ```bash
 docker run -p 127.0.0.1:8000:8000 -p 127.0.0.1:8001:8001 \
-  -e OH_ENABLE_VNC=false \
   -e SESSION_API_KEY="$SESSION_API_KEY" \
   -e OH_ALLOW_CORS_ORIGINS='["*"]' \
   ghcr.io/openhands/agent-server:71b070d-python
@@ -165,11 +152,11 @@ const uploadResult = await conversation.workspace.fileUpload(
   '/remote/path/file.txt'
 );
 
-// Download a file
-const downloadResult = await conversation.workspace.fileDownload(
-  '/remote/path/file.txt',
-  './downloaded-file.txt'
-);
+// Download the raw bytes: content is a Blob and file_size is its byte length
+const downloadResult = await conversation.workspace.fileDownload('/remote/path/file.txt');
+
+// Read UTF-8 text explicitly
+const text = await conversation.workspace.downloadAsText('/remote/path/file.txt');
 ```
 
 ### Server-wide Operations
@@ -300,6 +287,35 @@ await conversation.updateSecrets({
 });
 ```
 
+### Displaying a Conversation Budget
+
+Set `maxBudgetPerRun` when creating a remote conversation, using an Agent Server
+that supports `max_budget_per_run`. Omit it or pass `null` for no limit.
+
+```typescript
+const conversation = await manager.createConversation(agent, { maxBudgetPerRun: 5 });
+const info = await manager.getConversation(conversation.id);
+const spent = Object.values(info.stats?.usage_to_metrics ?? {}).reduce(
+  (total, metrics) => total + (metrics.accumulated_cost ?? 0),
+  0
+);
+console.log({ spent, limit: info.max_budget_per_run });
+```
+
+Both amounts are in USD. Despite its legacy name, the limit applies to the
+conversation's accumulated cost, including earlier runs. The server checks the
+limit after each completed agent step, so a step may overshoot it. The same
+`stats.usage_to_metrics` costs arrive in WebSocket state updates while running;
+use those updates to refresh a live display. The configured limit remains
+available from the conversation's REST response after reconnecting.
+
+To change the limit later, send `max_budget_per_run` in a conversation update.
+Omit it to keep the current limit, or pass `null` to remove it:
+
+```typescript
+await manager.updateConversation(conversation.id, { max_budget_per_run: 10 });
+```
+
 ## API Reference
 
 ### Conversation
@@ -339,10 +355,35 @@ Handles remote command execution and file operations.
 
 - `executeCommand(command, cwd?, timeout?)` - Execute a bash command
 - `fileUpload(sourcePath, destinationPath)` - Upload a file
-- `fileDownload(sourcePath, destinationPath)` - Download a file
+- `fileDownload(sourcePath)` - Download raw bytes in `result.content` as a `Blob`
+- `downloadAsBlob(sourcePath)` - Download raw bytes as a `Blob`
+- `downloadAsText(sourcePath)` - Download and decode UTF-8 text
 - `gitChanges(path)` - Get git changes for a path
 - `gitDiff(path)` - Get git diff for a path
 - `close()` - Clean up resources
+
+#### Download compatibility
+
+Successful `RemoteWorkspace.fileDownload()` calls return a `Blob` in `content`
+for every file, including text files. `file_size` is the number of downloaded
+bytes. This preserves binary data that earlier versions could corrupt by
+decoding it as UTF-8.
+
+If you previously treated `result.content` as a string, use `downloadAsText()`
+or decode the returned Blob explicitly. The declared result type still allows
+`string | Blob`, so narrow it before calling Blob methods:
+
+```typescript
+const result = await workspace.fileDownload('/remote/path/file.txt');
+if (result.content instanceof Blob) {
+  const text = await result.content.text();
+  console.log(text);
+}
+```
+
+`fileDownload()` takes only the remote source path and returns the content; it
+does not write a local file. To trigger a browser download, use
+`workspace.downloadAndSave(sourcePath, saveAsFileName)`.
 
 ### RemoteState
 
@@ -378,7 +419,10 @@ Manages conversation events with caching and synchronization.
 
 ### WebSocketCallbackClient
 
-Handles real-time event streaming via WebSocket.
+Handles real-time event streaming via WebSocket. It and `BashWebSocketClient`
+use the runtime's global `WebSocket` (browsers, Node 22+), looked up when a
+socket opens; on an older Node, assign a constructor such as the `ws` package to
+`globalThis.WebSocket` first.
 
 #### Methods
 
@@ -401,22 +445,45 @@ The library includes comprehensive TypeScript type definitions:
 
 ## Error Handling
 
-The client includes proper error handling with custom error types:
+When the server answers with an error status, the client throws an `HttpError`:
 
 ```typescript
-import { HttpError } from '@openhands/typescript-client';
+import { isHttpError } from '@openhands/typescript-client';
 
 try {
   await conversation.sendMessage('Hello');
 } catch (error) {
-  if (error instanceof HttpError) {
+  if (isHttpError(error)) {
     console.error(`HTTP Error ${error.status}: ${error.statusText}`);
+    // The server's own message, e.g. "Profile 'missing' not found".
+    console.error('Detail:', error.detail ?? 'none');
     console.error('Response:', error.response);
   } else {
     console.error('Unexpected error:', error);
   }
 }
 ```
+
+- `status`, `statusText`: the HTTP status.
+- `response`: the error body: parsed JSON when the server sent JSON, otherwise the text, or
+  `null` when the body could not be read.
+- `message`: transport text for logs, `HTTP request failed (<status> <text>): <body>`.
+- `detail`: the server's readable message, or `undefined` when the body has none:
+  - `{"detail": "..."}` gives the string.
+  - A validation error body (`{"detail": [{"loc", "msg", "type"}, ...]}`, usually a 422)
+    gives the `msg` of a single entry. Several entries are joined with `"; "`, each
+    prefixed with its field name (the last string in `loc`), e.g.
+    `name: Field required; model: Field required`.
+  - `{"detail": {"message": "...", ...}}` gives the `message`.
+  - Any other body, such as a proxy's HTML error page, gives `undefined`.
+- `validationErrors`: the `{ loc, msg, type }` entries of a validation error body, or
+  `undefined`. Use it to point each message at its form field.
+
+`isHttpError(error)` also recognizes an `HttpError` thrown by another copy of this package
+(for example when an app and a library each bundle their own), where
+`error instanceof HttpError` is false, as long as that copy is a version that
+includes `isHttpError` (older copies do not brand their errors). `instanceof` still
+works within one copy.
 
 ## Development
 
@@ -479,6 +546,7 @@ Integration tests require a running agent-server in Docker with a mounted worksp
      --name agent-server \
      -p 127.0.0.1:8010:8000 \
      -v /tmp/agent-workspace:/workspace \
+     -e OH_AUTH_DISABLED=true \
      ghcr.io/openhands/agent-server:1.44.0-python --host 0.0.0.0
    ```
 
@@ -493,7 +561,7 @@ Integration tests require a running agent-server in Docker with a mounted worksp
 
    ```bash
    export LLM_API_KEY="your-api-key"
-   export LLM_MODEL="anthropic/claude-sonnet-4-5-20250929"
+   export LLM_MODEL="anthropic/claude-sonnet-5-5"
    npm run test:integration
    ```
 
@@ -507,7 +575,7 @@ Integration tests require a running agent-server in Docker with a mounted worksp
 | Variable              | Required | Default                 | Description                                                   |
 | --------------------- | -------- | ----------------------- | ------------------------------------------------------------- |
 | `LLM_API_KEY`         | Yes      | -                       | API key for the LLM provider                                  |
-| `LLM_MODEL`           | Yes      | -                       | LLM model name (e.g., `anthropic/claude-sonnet-4-5-20250929`) |
+| `LLM_MODEL`           | Yes      | -                       | LLM model name (e.g., `anthropic/claude-sonnet-5-5`) |
 | `LLM_BASE_URL`        | No       | -                       | Custom base URL for LLM API                                   |
 | `AGENT_SERVER_URL`    | No       | `http://localhost:8010` | URL of the agent server                                       |
 | `HOST_WORKSPACE_DIR`  | No       | `/tmp/agent-workspace`  | Path to workspace on host                                     |
@@ -550,3 +618,41 @@ MIT
 ## Contributing
 
 Contributions are welcome! Please feel free to submit a Pull Request.
+
+### Browser conversation event streams
+
+`ConversationEventStream` from `@openhands/typescript-client/clients` owns the
+Agent Server event socket transport. Use it when an application already manages
+conversation state and needs raw event frames and connection lifecycle callbacks.
+It authenticates with the first frame, preserves replay parameters, reconnects
+with exponential backoff and jitter when enabled, and aborts stalled handshakes
+after 10 seconds. It does not retain message history.
+
+```typescript
+import {
+  ConversationEventStream,
+  buildConversationEventStreamUrl,
+} from '@openhands/typescript-client/clients';
+
+const stream = new ConversationEventStream({
+  url: buildConversationEventStreamUrl(agentServerUrl, conversationId),
+  sessionApiKey,
+  queryParams: { resend_mode: 'all' },
+  reconnect: { enabled: true },
+  onMessage: (frame) => handleEvent(JSON.parse(frame.data)),
+  onStateChange: (state) => renderConnectionState(state),
+});
+stream.start();
+// When the stream is open:
+stream.send(JSON.stringify({ role: 'user', content: [{ type: 'text', text: 'Hello' }], run: true }));
+// When the owner is disposed:
+stream.stop();
+```
+
+`updateOptions` refreshes callbacks and credentials without reconnecting; new
+credentials take effect on the next handshake. `reconnect()` replaces the active
+socket and resets the retry budget. `send()` throws while disconnected, allowing
+the application to use `ConversationClient.sendEvent` as a REST fallback.
+The client requires a Web-standard global `WebSocket` only when started and has
+no Node-specific imports. Pass credentials through `sessionApiKey`; credentials
+in the socket URL or query parameters are rejected.

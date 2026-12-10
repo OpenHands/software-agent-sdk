@@ -4,6 +4,8 @@
 
 import type { HookConfig } from '../hooks';
 import type { LLM } from '../types/base';
+import type { InstalledCanvasExtensionResponse } from '../generated/agent-server-schema';
+import type { MCPServer as McpSettingsServer } from './mcp-settings';
 
 export interface AliveStatus {
   status: string;
@@ -84,7 +86,6 @@ export interface SkillsRequest {
   load_org?: boolean;
   marketplace_path?: string | null;
   project_dir?: string | null;
-  org_config?: OrgConfig | null;
   sandbox_config?: SandboxConfig | null;
 }
 
@@ -93,6 +94,7 @@ export interface SkillInfo {
   type: 'repo' | 'knowledge' | 'agentskills';
   content: string;
   triggers: string[];
+  paths?: string[];
   source?: string | null;
   description?: string | null;
   is_agentskills_format?: boolean;
@@ -226,6 +228,117 @@ export interface MarketplaceCatalogResponse {
   plugins: MarketplacePlugin[];
 }
 
+/** Who registered a marketplace; narrower scopes only add names. */
+export type MarketplaceScope = 'instance' | 'personal';
+
+export type MarketplaceCatalogKind = 'skill' | 'plugin' | 'mcp' | 'app' | 'automation';
+
+/** A marketplace as `GET /api/marketplaces` lists it. */
+export interface MarketplaceSource {
+  name: string;
+  source: string;
+  ref: string | null;
+  repo_path: string | null;
+  scope: MarketplaceScope;
+  /** Entries that run code may only be installed from a trusted source. */
+  trusted: boolean;
+  auto_load: boolean | string[];
+  /** Name of the secret holding the repository token; never its value. */
+  token_secret: string | null;
+  is_default: boolean;
+  resolved_ref: string | null;
+  last_refreshed_at: string | null;
+  error_count: number;
+}
+
+export interface MarketplaceInstallSource {
+  source: string;
+  ref: string | null;
+  repo_path: string | null;
+}
+
+export interface MarketplaceCatalogEntry {
+  /** `kind:name@marketplace` */
+  id: string;
+  kind: MarketplaceCatalogKind;
+  name: string;
+  marketplace: string;
+  title: string;
+  description: string | null;
+  tags: string[];
+  version: string | null;
+  /** Installing or loading it brings content that runs on the host. */
+  runs_code: boolean;
+  install_source: MarketplaceInstallSource | null;
+  /** Automation templates: integration ids they need connected. */
+  requires: string[];
+  /** MCP servers, Apps and templates: their catalog JSON, unchanged. */
+  manifest: Record<string, unknown> | null;
+  /**
+   * Whether it is installed on this server. `other_source`: something of the
+   * same kind and name was installed from another repository. `null` for
+   * automation templates, which the automation service sets up.
+   */
+  install_state: MarketplaceInstallState | null;
+  /** Source of the installed copy when `install_state` is `other_source`. */
+  installed_from: string | null;
+}
+
+export type MarketplaceInstallState = 'installed' | 'other_source' | 'not_installed';
+
+export interface MarketplaceCatalogError {
+  marketplace: string;
+  /** Any kind the repository declares, including ones this server does not read. */
+  kind: string | null;
+  /** Entry name or file; null when the whole marketplace failed. */
+  entry: string | null;
+  message: string;
+}
+
+export interface CombinedMarketplaceCatalog {
+  marketplaces: MarketplaceSource[];
+  entries: MarketplaceCatalogEntry[];
+  errors: MarketplaceCatalogError[];
+}
+
+export interface AddMarketplaceRequest {
+  name?: string;
+  source: string;
+  ref?: string | null;
+  repo_path?: string | null;
+  trusted?: boolean;
+  auto_load?: boolean | string[];
+  token_secret?: string | null;
+}
+
+export interface UpdateMarketplaceRequest {
+  trusted?: boolean;
+  auto_load?: boolean | string[];
+}
+
+/** Automation templates are set up through the automation service instead. */
+export type MarketplaceInstallKind = 'skill' | 'plugin' | 'app' | 'mcp';
+
+export interface InstallMarketplaceEntryRequest {
+  kind: MarketplaceInstallKind;
+  name: string;
+  /** Replace a skill, plugin or App installed under the same name. */
+  force?: boolean;
+  /** MCP only: the key to store the server under. */
+  settings_key?: string;
+  /** MCP only: the server configured from the entry's connection options. */
+  mcp_server?: McpSettingsServer;
+}
+
+/** The field matching `kind` is set: `settings_key` for an MCP server. */
+export interface InstallMarketplaceEntryResponse {
+  kind: MarketplaceInstallKind;
+  skill: InstalledSkillInfo | null;
+  plugin: InstalledPluginInfo | null;
+  app: InstalledCanvasExtensionResponse | null;
+  settings_key: string | null;
+}
+
 export interface PluginsRequest {
   load_user?: boolean;
   load_project?: boolean;
@@ -277,10 +390,6 @@ export interface PluginActionResponse {
 export interface RefreshPluginResponse {
   message: string;
   plugin: InstalledPluginInfo;
-}
-
-export interface DesktopUrlResponse {
-  url: string | null;
 }
 
 export interface VSCodeUrlResponse {
@@ -355,11 +464,13 @@ export interface RenameProfileRequest {
 
 /**
  * Meta-profiles: declarative model-routing configurations consumed by the
- * ``classify_and_switch_llm`` tool (agent-server ``/api/meta-profiles``).
+ * ``route_task_to_model`` tool (agent-server ``/api/meta-profiles``).
  *
- * Every model reference (``classifier_model``, ``default_model`` and each
- * class's ``model``) is the name of a saved LLM profile, not a raw model
- * string.
+ * Every model reference (``classifier_model`` and each class's ``model``) is
+ * the name of a saved LLM profile, not a raw model string. Direct-routing
+ * meta-profiles set ``prompt_template`` (rendered with ``{{ instance_text }}``
+ * and optional ``{{ model_table }}``) instead of ``classes``; the two modes are
+ * mutually exclusive.
  */
 export interface MetaProfileClass {
   description: string;
@@ -370,15 +481,17 @@ export interface MetaProfileClass {
 export interface MetaProfile {
   /** Name of the saved LLM profile used to classify the task. */
   classifier_model: string;
-  /** Name of the saved LLM profile to use when no class matches. */
-  default_model: string;
-  classes: MetaProfileClass[];
+  /** Ordered list of task classes and their target profiles (structured mode). */
+  classes?: MetaProfileClass[];
+  /** Direct-routing prompt template; must include ``{{ instance_text }}``. */
+  prompt_template?: string | null;
+  /** Text inserted into ``{{ model_table }}`` for direct-routing prompts. */
+  model_table?: string | null;
 }
 
 export interface MetaProfileInfo {
   name: string;
   classifier_model: string | null;
-  default_model: string | null;
   num_classes: number;
 }
 
@@ -400,6 +513,8 @@ export interface MetaProfileMutationResponse {
 export interface ActivateMetaProfileResponse {
   name: string;
   message: string;
+  /** False when the agent settings cannot route (e.g. ACP), so nothing was activated. */
+  applied?: boolean;
 }
 
 export type ExposeSecretsMode = 'encrypted' | 'plaintext';
@@ -422,6 +537,8 @@ export interface SettingsUpdateRequest {
 export interface SecretInfo {
   name: string;
   description?: string;
+  scope?: string | null;
+  scope_description?: string | null;
 }
 
 export interface SecretsListResponse {
@@ -441,6 +558,22 @@ export interface UpsertSecretResponse {
 
 export interface DeleteSecretResponse {
   deleted: boolean;
+}
+
+export interface GitProviderRepository {
+  id: string;
+  full_name: string;
+  git_provider: string;
+  is_public: boolean;
+  stargazers_count?: number | null;
+  pushed_at?: string | null;
+  main_branch?: string | null;
+}
+
+export interface GitProviderRepositoryPage {
+  items: GitProviderRepository[];
+  next_page_id: string | null;
+  missing_token: boolean;
 }
 
 export type SecretValueResponse = string;
@@ -480,6 +613,10 @@ export interface FileSearchSubdirsOptions {
 
 export interface HooksRequest {
   project_dir?: string | null;
+  /** Read `<project_dir>/.openhands/hooks.json` (default true). */
+  load_project_hooks?: boolean;
+  /** Read the user's `~/.openhands/hooks.json` (default true). */
+  load_user_hooks?: boolean;
 }
 
 export interface HooksResponse {
