@@ -1473,6 +1473,52 @@ class TestRemoteConversation:
 
         assert conversation.state.execution_status.value == "waiting_for_confirmation"
 
+    @pytest.mark.parametrize("reports_run_active", [True, False])
+    @patch(
+        "openhands.sdk.conversation.impl.remote_conversation.WebSocketCallbackClient"
+    )
+    def test_delayed_confirmation_snapshot_during_approval(
+        self, mock_ws_client, reports_run_active
+    ):
+        conversation_id = str(uuid.uuid4())
+        client = self.setup_mock_client(conversation_id)
+        conversation = RemoteConversation(agent=self.agent, workspace=self.workspace)
+        deliver = mock_ws_client.call_args.kwargs["callback"]
+        original_request = client.request.side_effect
+        approval_started = False
+        approval_polls = 0
+        elapsed_seconds = 0
+
+        def request(method, url, **kwargs):
+            nonlocal approval_polls, elapsed_seconds
+            response = original_request(method, url, **kwargs)
+            if method == "GET" and url == f"/api/conversations/{conversation_id}":
+                elapsed_seconds += 5 if approval_started else 10
+                if approval_started:
+                    approval_polls += 1
+                leaf = "second-batch" if approval_polls >= 3 else "first-batch"
+                response.json.return_value.update(
+                    execution_status="waiting_for_confirmation", leaf_event_id=leaf
+                )
+                if reports_run_active:
+                    response.json.return_value["run_active"] = 0 < approval_polls < 3
+                if approval_polls in (1, 3):
+                    deliver(
+                        self.full_state_event(
+                            "waiting_for_confirmation", leaf_event_id=leaf
+                        )
+                    )
+            return response
+
+        client.request.side_effect = request
+        with patch.object(time, "monotonic", side_effect=lambda: elapsed_seconds):
+            conversation.run(poll_interval=0.01, timeout=100)
+            approval_started = True
+            conversation.run(poll_interval=0.01, timeout=25)
+
+        assert 3 <= approval_polls <= 4
+        assert conversation.state.execution_status.value == "waiting_for_confirmation"
+
     @patch(
         "openhands.sdk.conversation.impl.remote_conversation.WebSocketCallbackClient"
     )

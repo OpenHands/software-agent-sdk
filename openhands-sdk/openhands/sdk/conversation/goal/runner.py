@@ -77,6 +77,9 @@ def run_goal(
     """
     controller = GoalController(objective, judge_llm, max_iterations=max_iterations)
     if _waiting_for_confirmation(conversation):
+        state = conversation.state
+        if isinstance(state, RemoteState):
+            state.events.reconcile()
         return GoalWaitingForConfirmation(iterations=0)
     pending = find_pending_ask(conversation.state.events)
     if pending is not None:

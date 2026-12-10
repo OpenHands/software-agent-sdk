@@ -17,6 +17,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Generator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass, field
 from functools import partial
@@ -41,6 +42,7 @@ from openhands.sdk.event import (
     UserRejectObservation,
 )
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
+from openhands.sdk.event.conversation_state import FULL_STATE_KEY
 from openhands.sdk.llm import MessageToolCall
 from openhands.sdk.llm.exceptions import (
     LLMBadRequestError,
@@ -674,6 +676,40 @@ def _agent() -> Agent:
     return Agent(llm=llm, tools=[Tool(name="ParityEchoTool")])
 
 
+def test_remote_goal_preflight_syncs_pending_actions(server, scripted_llm):
+    workspace = RemoteWorkspace(
+        host=server["host"], working_dir=str(server["workspace_path"])
+    )
+    scripted_llm.replies.append(_echo_call("pending"))
+    judge = TestLLM.from_messages([])
+    with closing(
+        Conversation(agent=_agent(), workspace=workspace, visualizer=None)
+    ) as conversation:
+        conversation.set_confirmation_policy(AlwaysConfirm())
+        assert conversation._ws_client is not None
+        conversation._ws_client.stop()
+        conversation.send_message("Propose the check")
+        conversation.run(blocking=False)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            info = conversation.state.refresh_from_server()
+            if info["execution_status"] == "waiting_for_confirmation":
+                break
+            time.sleep(0.05)
+        else:
+            pytest.fail("Server did not request confirmation")
+
+        assert run_goal(
+            conversation, "Check the change", judge
+        ) == GoalWaitingForConfirmation(iterations=0)
+        assert judge.call_count == 0
+        assert [
+            event.tool_call_id
+            for event in conversation.state.events
+            if isinstance(event, ActionEvent)
+        ] == ["pending"]
+
+
 def test_remote_goal_retries_after_rejection_before_socket_update(
     server, scripted_llm, monkeypatch
 ):
@@ -736,6 +772,57 @@ def test_remote_goal_waits_for_confirmation_without_websocket(
             "first",
             "second",
         ]
+
+
+def test_approval_run_waits_past_previous_confirmation_snapshot(server, scripted_llm):
+    workspace = RemoteWorkspace(
+        host=server["host"], working_dir=str(server["workspace_path"])
+    )
+    scripted_llm.replies.extend([_echo_call("pending", BLOCK_TEXT), _reply("Finished")])
+    snapshot_held = threading.Event()
+    deliver_snapshot = threading.Event()
+
+    def delay_waiting_snapshot(event: Event) -> None:
+        if (
+            isinstance(event, ConversationStateUpdateEvent)
+            and event.key == FULL_STATE_KEY
+            and event.value.get("execution_status") == "waiting_for_confirmation"
+        ):
+            snapshot_held.set()
+            deliver_snapshot.wait(timeout=10)
+
+    TOOL_ENTERED.clear()
+    TOOL_RELEASED.clear()
+    with (
+        closing(
+            Conversation(
+                agent=_agent(),
+                workspace=workspace,
+                callbacks=[delay_waiting_snapshot],
+                visualizer=None,
+            )
+        ) as conversation,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        conversation.set_confirmation_policy(AlwaysConfirm())
+        conversation.send_message("Echo slowly")
+        try:
+            conversation.run(poll_interval=0.1, timeout=5)
+            assert snapshot_held.wait(timeout=5)
+            approval = pool.submit(conversation.run, timeout=10)
+            assert TOOL_ENTERED.wait(timeout=5)
+            assert conversation._run_armed.wait(timeout=5)
+            deliver_snapshot.set()
+            with pytest.raises(TimeoutError):
+                approval.result(timeout=0.5)
+        finally:
+            deliver_snapshot.set()
+            TOOL_RELEASED.set()
+        approval.result(timeout=10)
+        assert any(
+            isinstance(event, ObservationEvent) and event.tool_call_id == "pending"
+            for event in conversation.state.events
+        )
 
 
 def _same_for_callers(local: Any, remote: Any) -> bool:
