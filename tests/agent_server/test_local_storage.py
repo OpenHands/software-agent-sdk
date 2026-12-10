@@ -193,3 +193,23 @@ def test_a_fork_keeps_the_shared_worktree_until_it_is_deleted(
     assert not worktree.exists()
     assert worktrees(repo) == [str(repo.resolve())]
     assert git(repo, "rev-parse", "--verify", f"openhands/{source}")
+
+
+def test_an_archive_that_cannot_remove_the_worktree_fails_and_retries(
+    client, tmp_path, monkeypatch
+):
+    import openhands.agent_server.local_storage as local_storage
+
+    repo = make_repo(tmp_path / "repo")
+    conversation_id, worktree = start(client, repo)
+
+    with monkeypatch.context() as failing:
+        failing.setattr(local_storage, "safe_rmtree", lambda path, description: False)
+        failed = client.post(f"/api/conversations/{conversation_id}/archive")
+    assert failed.status_code == 500
+    assert worktree.exists()
+
+    retried = client.post(f"/api/conversations/{conversation_id}/archive")
+    assert retried.status_code == 200
+    assert not worktree.exists()
+    assert worktrees(repo) == [str(repo.resolve())]

@@ -118,7 +118,7 @@ from openhands.sdk.credential import (
     CredentialBindingError,
     VersionedCredentialBinding,
 )
-from openhands.sdk.errors import Conflict, NotFound
+from openhands.sdk.errors import Conflict, NotFound, OperationFailed
 from openhands.sdk.event import MessageEvent
 from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.git.exceptions import GitCommandError, GitRepositoryError
@@ -2082,14 +2082,19 @@ class ConversationService:
                 json.dumps({"archived_at": utc_now().isoformat()}),
             )
 
-    async def _remove_unused_worktree(self, stored: StoredConversation) -> None:
+    async def _remove_unused_worktree(self, stored: StoredConversation) -> bool:
+        """Remove the conversation's worktree unless another live conversation
+        uses it. Returns False when the removal failed."""
         worktree_dir = self._worktree_dir(stored)
         if worktree_dir is not None and not any(
             self._worktree_dir(other.stored) == worktree_dir
             and not self.is_archived(other_id)
             for other_id, other in self._conversation_records.items()
         ):
-            await self._run_worktree_git(remove_conversation_worktree, worktree_dir)
+            return await self._run_worktree_git(
+                remove_conversation_worktree, worktree_dir
+            )
+        return True
 
     async def archive_conversation(self, conversation_id: UUID) -> bool:
         """Archive a host-local conversation: stop and close its runtime, remove
@@ -2123,7 +2128,9 @@ class ConversationService:
                 await asyncio.to_thread(self._mark_archived, conversation_id)
                 self._credential_bindings.pop(conversation_id, None)
                 record.cached_info = None
-            await self._remove_unused_worktree(record.stored)
+            # Archiving again retries a removal that failed.
+            if not await self._remove_unused_worktree(record.stored):
+                raise OperationFailed("Failed to remove the conversation's worktree")
             logger.info("Archived conversation %s", conversation_id)
             return True
 
