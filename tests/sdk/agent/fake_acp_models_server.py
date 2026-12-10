@@ -6,10 +6,13 @@ configOptions select) or ``legacy`` (the UNSTABLE ``models`` block). A
 ``FAKE_ACP_REQUIRE_KEY`` set, ``session/new`` fails without it. With
 ``FAKE_ACP_EFFORT`` set, ``m1`` also offers a ``thought_level`` select (id
 ``thinking``) that a model switch resets; ``m2`` offers no effort.
+``FAKE_ACP_CHILD_PID_FILE`` makes the server start a long-lived child and
+write its pid there.
 """
 
 import json
 import os
+import subprocess
 import sys
 from typing import Any
 
@@ -86,6 +89,15 @@ def new_session():
 
 
 def main():
+    if pid_file := os.environ.get("FAKE_ACP_CHILD_PID_FILE"):
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(600)"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        with open(pid_file, "w") as f:
+            f.write(str(child.pid))
     for line in sys.stdin:
         message = json.loads(line)
         request_id = message.get("id")
