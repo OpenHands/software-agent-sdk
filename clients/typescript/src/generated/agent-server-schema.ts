@@ -26238,6 +26238,46 @@ export type GetConversationAgentFinalResponseApiConversationsConversationIdAgent
 export type GetConversationAgentFinalResponseApiConversationsConversationIdAgentFinalResponseGetResponse =
   GetConversationAgentFinalResponseApiConversationsConversationIdAgentFinalResponseGetResponses[keyof GetConversationAgentFinalResponseApiConversationsConversationIdAgentFinalResponseGetResponses];
 
+export type ArchiveConversationApiConversationsConversationIdArchivePostData = {
+  body?: never;
+  path: {
+    /**
+     * Conversation Id
+     */
+    conversation_id: string;
+  };
+  query?: never;
+  url: '/api/conversations/{conversation_id}/archive';
+};
+
+export type ArchiveConversationApiConversationsConversationIdArchivePostErrors = {
+  /**
+   * Item not found
+   */
+  404: unknown;
+  /**
+   * The runtime is in use
+   */
+  409: unknown;
+  /**
+   * Validation Error
+   */
+  422: HttpValidationError;
+};
+
+export type ArchiveConversationApiConversationsConversationIdArchivePostError =
+  ArchiveConversationApiConversationsConversationIdArchivePostErrors[keyof ArchiveConversationApiConversationsConversationIdArchivePostErrors];
+
+export type ArchiveConversationApiConversationsConversationIdArchivePostResponses = {
+  /**
+   * Successful Response
+   */
+  200: Success;
+};
+
+export type ArchiveConversationApiConversationsConversationIdArchivePostResponse =
+  ArchiveConversationApiConversationsConversationIdArchivePostResponses[keyof ArchiveConversationApiConversationsConversationIdArchivePostResponses];
+
 export type AskAgentApiConversationsConversationIdAskAgentPostData = {
   body: AskAgentRequest;
   path: {
