@@ -3756,8 +3756,9 @@ class LocalConversation(BaseConversation):
 
         Takes effect between agent steps. If a step is running, the call
         returns at once and the conversation pauses when the step ends; until
-        then ``execution_status`` stays ``RUNNING``. During an LLM call the
-        status becomes ``PAUSED`` immediately, but the call itself completes.
+        then ``execution_status`` stays ``RUNNING``. While ``arun()`` awaits an
+        LLM call the status becomes ``PAUSED`` immediately, but the call itself
+        completes.
         """
         if self._park_or_lock_state(self._request_pause_at_step_end):
             return
