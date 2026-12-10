@@ -228,6 +228,12 @@ _MODEL_CAPABILITIES: tuple[tuple[str, dict[str, bool | str]], ...] = (
     ("claude-haiku-4-5*", {"thinking_mode": "manual", "supports_prompt_cache": True}),
     ("claude-haiku-5-5*", {"supports_prompt_cache": True}),
     ("claude-opus-5*", {"supports_prompt_cache": True}),
+    # Claude Sonnet 5.5 runs adaptive thinking by default; treat it as adaptive
+    # so the SDK does not force the manual extended-thinking path on it.
+    (
+        "claude-sonnet-5-5*",
+        {"thinking_mode": "adaptive", "supports_prompt_cache": True},
+    ),
     ("claude-sonnet-5*", {"supports_prompt_cache": True}),
     ("claude-fable-5*", {"supports_prompt_cache": True}),
     (
@@ -294,6 +300,10 @@ def _owned_capabilities(model: str | None) -> dict[str, bool | str]:
         "",
         identity,
     )
+    # OpenRouter spells Claude versions with dots (``claude-sonnet-4.6``) where
+    # Anthropic, Bedrock and Vertex use hyphens (``claude-sonnet-4-6``).
+    if identity.startswith("claude-"):
+        identity = re.sub(r"(?<=\d)\.(?=\d)", "-", identity)
     values: dict[str, bool | str] = {}
     for pattern, capabilities in _MODEL_CAPABILITIES:
         candidate = route if "/" in pattern else identity

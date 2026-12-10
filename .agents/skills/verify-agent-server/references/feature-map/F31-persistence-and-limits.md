@@ -26,6 +26,7 @@ Routes: none
 - `F31.lease-dead-owner-takeover`: after a SIGKILL the lease still names the dead pid; the restarted server takes it over on first load with generation 2 and logs the takeover.
 - `F31.lease-zombie-owner-takeover`: a restarted server serves its own conversation at once and takes the lease over as generation 2 also when the SIGKILLed owner's pid is still in the process table as a zombie (killed, not reaped); the lease records the owner's process start time (`owner_started_at`).
 - `F31.crash-tool-call`: a conversation SIGKILLed during a tool call is loaded again at startup, comes back `error` with one `AgentErrorEvent` (`recovery_reason: server_restart`) answering the interrupted call and no observation, and the resumed run hands that error to the model.
+- `F31.crash-parallel-tool-calls`: a conversation SIGKILLed while the second of two parallel tool calls (one model response) runs comes back `error` with one recovery `AgentErrorEvent` per call of the batch, in call order, on the active branch, so the next model request pairs both calls with a result.
 - `F31.state-survives-restarts`: a conversation's title, tags and events, the settings, a stored secret and the LLM profiles read back unchanged after a graceful restart and after a SIGKILL.
 - `F31.no-plaintext-at-rest`: after a real model run, the provider key, a stored secret and a conversation secret appear nowhere in the run's persisted files or the server log, while the server still hands out the provider key and the stored secret and keeps the conversation secret encrypted in its registry.
 - `F31.second-instance-catalog`: a second server sharing the conversations directory lists, counts and reads conversations that existed when it started, without claiming their leases.
@@ -268,6 +269,57 @@ Preconditions:
   "server_restart"` (`null` on errors not synthesized by recovery)
   and `classification` `{"kind": "internal", "retryable": false}`. The resumed model request carries that error as the tool
   result, and `T` finishes.
+- **Crash during a parallel tool-call batch (`F31.crash-parallel-tool-calls`), known bug #7221.**
+  A stub model answers with two `terminal` calls in one response: `A`
+  touches `a-done`, `B` touches `b-started` and sleeps 300 s. The server is
+  SIGKILLed while `B` runs (both calls are unmatched then: a batch's
+  observations are emitted only once every call finishes), then the stub is
+  rewritten to call `finish` and the run resumes. The SDK has no twin:
+  `LocalConversation` does not add restart-recovery errors when it reopens a
+  persisted conversation.
+  ```sh
+  QA_BATCH_DIR="$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f31-batch"
+  mkdir -p "$QA_BATCH_DIR"
+  BATCH_STEP=$(jq -rn --arg a "touch $QA_BATCH_DIR/a-done" --arg b "touch $QA_BATCH_DIR/b-started; sleep 300" \
+    '"tools:" + ([{tool: "terminal", args: {command: $a}}, {tool: "terminal", args: {command: $b}}] | tojson)')
+  BATCH=$(control-agent-server fixture llm-stub --name qa-f31-batch --step "$BATCH_STEP" --print-path)
+  BATCH_AGENT="{\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key\", \"base_url\": \"$BATCH/v1\", \"num_retries\": 0}, \"tools\": [{\"name\": \"terminal\"}]}"
+  PB=$(control-agent-server conversation start --body-json "{\"agent\": $BATCH_AGENT}" --no-autotitle --print-id)
+  control-agent-server conversation send "$PB" --text 'Deploy a and b.' --no-run
+  control-agent-server api POST "/api/conversations/$PB/run" --expect 200 --check success eq true
+  for i in $(seq 1 120); do test -f "$QA_BATCH_DIR/b-started" && break; sleep 0.5; done
+  test -f "$QA_BATCH_DIR/a-done"
+  test -f "$QA_BATCH_DIR/b-started"
+  control-agent-server api GET "/api/conversations/$PB/events/search" --query kind=$ACTION_KIND --check items len-eq 2 \
+    --save F31.crash-parallel-tool-calls/actions
+  CA=$(control-agent-server api GET "/api/conversations/$PB/events/search" --query kind=$ACTION_KIND --field items.0.tool_call_id)
+  CB=$(control-agent-server api GET "/api/conversations/$PB/events/search" --query kind=$ACTION_KIND --field items.1.tool_call_id)
+  control-agent-server api GET "/api/conversations/$PB/events/count" --query kind=$OBSERVATION_KIND --check . eq 0
+  control-agent-server restart --hard
+  control-agent-server api GET "/api/conversations/$PB" --check execution_status eq error --quiet
+  control-agent-server api GET "/api/conversations/$PB/events/search" --query kind=$AGENT_ERROR_KIND --check items.0.tool_call_id eq "$CA" \
+    --check items len-eq 2 --check items.1.tool_call_id eq "$CB" --check items.0.recovery_reason eq server_restart \
+    --check items.1.recovery_reason eq server_restart --save F31.crash-parallel-tool-calls/agent-errors  # bug: checks.0.ok eq true && response.body.items len-eq 1 && response.body.items.0.recovery_reason eq server_restart
+  control-agent-server api GET "/api/conversations/$PB/events/count" --query kind=$OBSERVATION_KIND --check . eq 0
+  control-agent-server fixture llm-stub --name qa-f31-batch --step 'tool:finish:{"message":"QA_F31_BATCH_RESUMED"}'
+  control-agent-server api POST "/api/conversations/$PB/run" --expect 200 --check success eq true
+  control-agent-server conversation wait "$PB" --until finished --timeout 60
+  control-agent-server api GET "/api/conversations/$PB/agent_final_response" --check response eq QA_F31_BATCH_RESUMED
+  control-agent-server sink read --name qa-f31-batch --contains "\"tool_call_id\": \"$CA\"" --expect-min 1
+  control-agent-server sink read --name qa-f31-batch --contains "\"tool_call_id\": \"$CB\"" --expect-min 1 \
+    --save F31.crash-parallel-tool-calls/resumed-request
+  ```
+  Both calls are recorded as `ActionEvent`s and neither has an observation
+  when the server dies. After the restart `PB` is `error` and must hold two
+  recovery `AgentErrorEvent`s (`recovery_reason: server_restart`), the first
+  for `A` and the second for `B`, both on the active branch, so the resumed
+  model request carries a tool result for each `tool_call_id` and `PB`
+  finishes. Known bug
+  [#7221](https://github.com/OpenHands/software-agent-sdk/issues/7221):
+  `EventService.start()` answers only `unmatched_actions[0]`, so there is one
+  `AgentErrorEvent`, for `A` (which had finished), parented to `A`'s action;
+  `B`'s action is left off the active branch and the next model request
+  never sees `B`.
 - **State survives restarts (`F31.state-survives-restarts`).** One
   conversation, a settings field, a stored secret and the two DeepSeek
   profiles, read back after a graceful restart and again after a SIGKILL.

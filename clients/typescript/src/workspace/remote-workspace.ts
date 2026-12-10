@@ -75,6 +75,11 @@ export class RemoteWorkspace implements IWorkspace {
    * attach the custom `X-Session-API-Key` header — which they cannot do on
    * those request types.
    *
+   * The cookie holds a random server-side session token, not the API key. It
+   * does not expire on its own but does not survive an agent-server restart, so
+   * call this again when workspace requests start answering `401`.
+   * `deleteWorkspaceSession` clears the cookie in the browser.
+   *
    * The fetch is made with `credentials: 'include'` so the browser persists
    * the `Set-Cookie` response even when the agent server lives on a different
    * origin from the embedding page (e.g. canvas + `agent-{id}.example.com`).
@@ -189,6 +194,8 @@ export class RemoteWorkspace implements IWorkspace {
     const response = await this.client.get('/api/file/download', {
       params: { path: sourcePath },
       timeout: 60000,
+      // Keep the raw bytes: 'auto' would decode the octet-stream body as UTF-8 text.
+      responseType: 'blob',
       cache: 'no-store',
     });
 
