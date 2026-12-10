@@ -9,6 +9,7 @@ import pytest
 from openhands.agent_server.config import Config
 from openhands.agent_server.conversation_registry import ConversationRegistry
 from openhands.agent_server.conversation_service import ConversationService
+from openhands.agent_server.event_router import refuse_archived
 from openhands.agent_server.exceptions import ConversationArchived
 from openhands.agent_server.models import (
     ConversationRuntimeStatus,
@@ -112,3 +113,17 @@ async def test_archived_conversation_refuses_runtime_routes(tmp_path):
             await bind_local_conversation_runtime(
                 info.id, MagicMock(), service, _registry(service)
             )
+
+
+@pytest.mark.asyncio
+async def test_archived_conversation_refuses_writes(tmp_path):
+    async with ConversationService(conversations_dir=tmp_path / "c") as service:
+        info, _ = await service.start_conversation(_request(tmp_path / "ws"))
+        registry = _registry(service)
+        await refuse_archived(info.id, registry)
+        assert await service.archive_conversation(info.id)
+
+        # Send, confirm, react and answer: a 410, not a 500 from the
+        # read-only event service.
+        with pytest.raises(ConversationArchived):
+            await refuse_archived(info.id, registry)

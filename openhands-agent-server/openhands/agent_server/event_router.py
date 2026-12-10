@@ -26,7 +26,7 @@ from openhands.agent_server.dependencies import (
 )
 from openhands.agent_server.errors import GatewayTimeout, error_responses
 from openhands.agent_server.event_service import EventService
-from openhands.agent_server.exceptions import ServiceInactive
+from openhands.agent_server.exceptions import ConversationArchived, ServiceInactive
 from openhands.agent_server.experimental_features import (
     host_experimental_features,
     is_enabled,
@@ -63,11 +63,22 @@ from openhands.sdk.event import Event, ReactionEvent
 from openhands.sdk.event.ask_user import AskUserAnswerEvent
 
 
+async def refuse_archived(
+    conversation_id: UUID,
+    registry: ConversationRegistry = Depends(get_conversation_registry),
+) -> None:
+    """Refuse a write to an archived conversation: its history is read-only."""
+    if registry.is_archived(conversation_id):
+        raise ConversationArchived()
+
+
 event_read_router = APIRouter(
     prefix="/conversations/{conversation_id}/events", tags=["Events"]
 )
 event_write_router = APIRouter(
-    prefix="/conversations/{conversation_id}/events", tags=["Events"]
+    prefix="/conversations/{conversation_id}/events",
+    tags=["Events"],
+    dependencies=[Depends(refuse_archived)],
 )
 logger = logging.getLogger(__name__)
 _GATEWAY_RUN_TIMEOUT_SECONDS = 120.0
@@ -453,7 +464,9 @@ async def respond_to_confirmation(
 
 
 reaction_router = APIRouter(
-    prefix="/conversations/{conversation_id}/reactions", tags=["Events"]
+    prefix="/conversations/{conversation_id}/reactions",
+    tags=["Events"],
+    dependencies=[Depends(refuse_archived)],
 )
 
 
@@ -516,7 +529,9 @@ async def react_to_message(
 
 
 ask_user_router = APIRouter(
-    prefix="/conversations/{conversation_id}/ask_user", tags=["Events"]
+    prefix="/conversations/{conversation_id}/ask_user",
+    tags=["Events"],
+    dependencies=[Depends(refuse_archived)],
 )
 
 

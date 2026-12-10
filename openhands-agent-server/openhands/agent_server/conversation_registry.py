@@ -32,12 +32,13 @@ class ConversationRegistry:
         """Connect runtime-specific persistence to the shared catalog."""
         self._service = service
 
-    def _archived(self, conversation_id: UUID) -> bool:
+    def is_archived(self, conversation_id: UUID) -> bool:
+        """Whether this server archived the conversation (read-only history)."""
         return self._service is not None and self._service.is_archived(conversation_id)
 
     def runtime_info(self, conversation_id: UUID) -> ConversationRuntimeInfo:
         """Describe whether a catalog conversation has an executable runtime."""
-        if self._archived(conversation_id):
+        if self.is_archived(conversation_id):
             return ConversationRuntimeInfo(
                 runtime_status=ConversationRuntimeStatus.MISSING,
                 can_resume=False,
@@ -49,7 +50,7 @@ class ConversationRegistry:
 
     def serves_persisted_event_reads(self, conversation_id: UUID) -> bool:
         """Whether read-only event routes should use shared persisted storage."""
-        return self._archived(conversation_id)
+        return self.is_archived(conversation_id)
 
     async def archive_conversation(self, conversation_id: UUID) -> bool:
         """Archive a conversation: no runtime, history read-only.
