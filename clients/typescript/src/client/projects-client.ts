@@ -34,6 +34,21 @@ export interface ProjectsListResponse {
   projects: Project[];
 }
 
+/** What a project needs from the user, counted over its conversations. */
+export interface ProjectSummary {
+  project_id: string;
+  /** Conversations, the coordinator included, that need the user or ask something. */
+  needs_you: number;
+  /** Conversations that are running. */
+  working: number;
+  /** The latest of the project's and its conversations' `updated_at`. */
+  last_active_at: string;
+}
+
+export interface ProjectSummariesResponse {
+  summaries: ProjectSummary[];
+}
+
 /** What a conversation needs from the user, most urgent first. */
 export const PROJECT_ATTENTION_ORDER = [
   'needs_you',
@@ -92,6 +107,12 @@ export interface NewProjectCoordinator {
   confirmation_policy?: StartConversationRequest['confirmation_policy'];
   security_analyzer?: StartConversationRequest['security_analyzer'];
   max_iterations?: number;
+  /**
+   * A conversation outside any project that the user starts this project from.
+   * The coordinator runs at once on a note from the server (a user message with
+   * sender `system`) naming it. Unset, the coordinator waits for the user.
+   */
+  source_conversation_id?: string;
 }
 
 export interface CreateProjectRequest {
@@ -186,6 +207,15 @@ export class ProjectsClient {
   async listProjects(): Promise<Project[]> {
     const response = await this.client.get<ProjectsListResponse>('/api/projects');
     return response.data.projects ?? [];
+  }
+
+  /**
+   * Every project's counts in one request, oldest project first: for a list
+   * of projects, instead of reading each project's conversations.
+   */
+  async listSummaries(): Promise<ProjectSummary[]> {
+    const response = await this.client.get<ProjectSummariesResponse>('/api/projects/summaries');
+    return response.data.summaries ?? [];
   }
 
   /**

@@ -1005,3 +1005,13 @@ Preconditions:
   is back, later messages still run without its plugins' hooks and skills
   until the conversation is loaded anew (a restart)
   ([#7100](https://github.com/OpenHands/software-agent-sdk/issues/7100)).
+- A refresh, install or uninstall whose `.installed.json` save fails (a full
+  disk) has already changed the plugin folder: `POST
+  /api/plugins/installed/{plugin_name}/refresh` answers 500 with the save's
+  `OSError` while the new code is live, the previous copy is gone and the list
+  still reports the old version; a failed fresh install leaves an untracked
+  folder that the next list adopts as `source: "local"`. The same order holds
+  for skill refresh (F25) and Canvas extension apply (F28). Reproduced
+  in-process with a one-shot save failure (`S08.installation-manager`); a
+  server cannot be made to fail that save without patching it
+  ([#7193](https://github.com/OpenHands/software-agent-sdk/issues/7193)).
