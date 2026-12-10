@@ -2910,7 +2910,11 @@ def parse_stub_step(text: str) -> dict[str, Any]:
             step["body"] = json.loads(body)
         return step
     if kind == "hang":
-        return {"hang": float(rest)}
+        seconds, sep, reply = rest.partition(":")
+        step = {"hang": float(seconds)}
+        if sep:
+            step["reply"] = reply
+        return step
     usage_error(
         f"Unknown stub step {text!r}",
         example='--step reply:hello --step \'tool:finish:{"message":"done"}\' --step \'tools:[{"tool":"terminal","args":{"command":"ls"}},{"tool":"terminal","args":{"command":"pwd"}}]\' --step status:500 --step hang:60',
@@ -6151,6 +6155,7 @@ Without --body-json agent fields, the agent comes from GET /api/settings
   {CLI} fixture http-sink --name creds --body '{{"token": "qa"}}' --status 200
   {CLI} fixture llm-stub --name qa-stub --step 'tool:finish:{{"message":"done"}}'
   {CLI} fixture llm-stub --name qa-stub --step status:500      # rewrites the script of a running stub
+  {CLI} fixture llm-stub --name qa-slow --step 'hang:20:Slow title'   # replies 'Slow title' after 20 s
   {CLI} fixture llm-stub --name qa-batch --step 'tools:[{{"tool":"terminal","args":{{"command":"true"}}}},{{"tool":"terminal","args":{{"command":"sleep 300"}}}}]'   # two parallel calls in one response
   {CLI} fixture llm-stub --name qa-quota --step 'status:429:{{"error":{{"message":"Quota exceeded","type":"insufficient_quota","code":"insufficient_quota"}}}}'
   {CLI} fixture list
@@ -6182,7 +6187,7 @@ path, body and headers (`Authorization` and API-key headers left out).""",
         "--step",
         action="append",
         metavar="STEP",
-        help="llm-stub script step: reply:TEXT[@usage=P,C] | tool:NAME:JSON | tools:JSON_LIST (parallel calls) | status:CODE[:JSON] | hang:SECONDS",
+        help="llm-stub script step: reply:TEXT[@usage=P,C] | tool:NAME:JSON | tools:JSON_LIST (parallel calls) | status:CODE[:JSON] | hang:SECONDS[:TEXT] (then reply TEXT)",
     )
 
     hp = commands.add_parser(
