@@ -24,11 +24,13 @@ Routes: none
 - `F31.lease-renewed`: while the server lives, the lease's `expires_at` moves forward within 15 s, with the same owner and generation.
 - `F31.lease-released-graceful`: a graceful restart deletes the lease of every loaded conversation, catalog reads do not claim it again, and the next load claims generation 1 under the new pid.
 - `F31.lease-dead-owner-takeover`: after a SIGKILL the lease still names the dead pid; the restarted server takes it over on first load with generation 2 and logs the takeover.
-- `F31.crash-tool-call`: a conversation SIGKILLed during a tool call is loaded again at startup, comes back `error` with one `AgentErrorEvent` answering the interrupted call and no observation, and the resumed run hands that error to the model.
+- `F31.lease-zombie-owner-takeover`: a restarted server serves its own conversation at once and takes the lease over as generation 2 also when the SIGKILLed owner's pid is still in the process table as a zombie (killed, not reaped); the lease records the owner's process start time (`owner_started_at`).
+- `F31.crash-tool-call`: a conversation SIGKILLed during a tool call is loaded again at startup, comes back `error` with one `AgentErrorEvent` (`recovery_reason: server_restart`) answering the interrupted call and no observation, and the resumed run hands that error to the model.
+- `F31.crash-parallel-tool-calls`: a conversation SIGKILLed while the second of two parallel tool calls (one model response) runs comes back `error` with one recovery `AgentErrorEvent` per call of the batch, in call order, on the active branch, so the next model request pairs both calls with a result.
 - `F31.state-survives-restarts`: a conversation's title, tags and events, the settings, a stored secret and the LLM profiles read back unchanged after a graceful restart and after a SIGKILL.
 - `F31.no-plaintext-at-rest`: after a real model run, the provider key, a stored secret and a conversation secret appear nowhere in the run's persisted files or the server log, while the server still hands out the provider key and the stored secret and keeps the conversation secret encrypted in its registry.
 - `F31.second-instance-catalog`: a second server sharing the conversations directory lists, counts and reads conversations that existed when it started, without claiming their leases.
-- `F31.second-instance-lease-held`: while the owner lives, the second server cannot load the conversation: event reads, sending a message, `/run` and `agent_final_response` are 404, PATCH is `success: false`, pause, interrupt and DELETE are 400, its events socket closes 4004, and nothing changes.
+- `F31.second-instance-lease-held`: while the owner lives, the second server cannot load the conversation: event reads, sending a message, `/run`, `agent_final_response`, PATCH, pause, interrupt and DELETE are all 404, its events socket closes 4004, and nothing changes.
 - `F31.second-instance-takeover`: once the owner is SIGKILLed, the second server takes the conversation over at once (generation 2, its pid) with the same events, and the restarted owner is now the one refused.
 - `F31.takeover-keeps-metadata`: a title the owner stored after the second server started survives the second server's takeover, in its GET and in `meta.json`.
 - `F31.lease-expiry-fencing`: an owner that stops renewing (frozen, pid alive) loses the lease once it expires, and after it resumes its writes are refused and never reach disk.
@@ -42,7 +44,8 @@ Routes: none
 - `F31.config-invalid-fails-fast`: a non-numeric `OH_MAX_CONCURRENT_RUNS` or an out-of-range limit in the configuration file stops the server during startup instead of serving with a default.
 - `F31.config-silent-env`: an `OH_*` boolean other than `1`/`true` is read as false (it overrides a `true` in the configuration file) and a `Literal` variable outside its choices falls back to the default; the server starts either way, while the same invalid choice in the file stops startup.
 - `F31.tmux-dir-cleanup`: a server that defaulted its own per-process `TMUX_TMPDIR` removes that directory when it stops.
-- `F31.storage-retention`: with the Docker runtime, `conversation_storage_retention_days` archives a stopped conversation inactive past the limit (events readable, resume and proxied routes 410, runtime directory gone), and `conversation_storage_disk_budget` sheds a stopped workspace's gitignored directories while keeping its files (blocked here: no Docker daemon).
+- `F31.storage-retention`: with the Docker runtime, `conversation_storage_retention_days` archives a stopped conversation inactive past the limit (events readable, resume and proxied routes 410, runtime directory gone), and `conversation_storage_disk_budget` sheds a stopped workspace's gitignored directories while keeping its files, ignored individual files and nested Git checkouts; the runtime remains resumable.
+- `F31.search-unreadable-record`: with one conversation's `base_state.json` failing validation and another's `meta.json` not parsing (both damaged on disk while the server was serving), search answers 200 after a restart with every readable conversation in `items` and each damaged one in `broken_items` (`reason` `state` with its stored title and tags, or `metadata` with no title), count includes them, and DELETE removes each damaged conversation's directory while the fork source and the workspace stay.
 
 ## How to get to it (agent POV)
 
@@ -188,6 +191,51 @@ Preconditions:
   first load on the restarted server takes it over at once (same host, pid
   gone) as generation 2 and logs `Taking over conversation lease ... from
   dead owner`.
+- **Zombie owner takeover (`F31.lease-zombie-owner-takeover`).**
+  The same crash, seen where nothing reaps the dead server (a container whose
+  PID 1 does not): its pid stays in the process table as a zombie. To get
+  that state on any machine, a helper makes itself a child subreaper
+  (`prctl(PR_SET_CHILD_SUBREAPER)`, Linux), launches a second server `Z`,
+  which is thereby its child, and never waits on it.
+  ```sh
+  ZLOG="$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f31-zombie-parent.log"
+  control-agent-server helper start --name qa-f31-zombie-parent --log "$ZLOG" -- python3 -c \
+    'import ctypes, subprocess, sys, time; ctypes.CDLL(None).prctl(36, 1, 0, 0, 0); subprocess.run(sys.argv[1:], check=True); time.sleep(900)' \
+    control-agent-server launch --new --name f31-zombie --print-run
+  for i in $(seq 1 240); do test -s "$ZLOG" && break; sleep 0.5; done
+  Z=$(head -n 1 "$ZLOG")
+  test -f "$Z/run.json"
+  stop_zombie_run() {
+    control-agent-server stop --run "$Z" >/dev/null 2>&1 || true
+    control-agent-server helper stop qa-f31-zombie-parent >/dev/null 2>&1 || true
+  }
+  trap stop_zombie_run EXIT
+  ZPID=$(jq -r .pid "$Z/run.json")
+  ZC=$(control-agent-server conversation start --run "$Z" --tools none --no-autotitle --prompt 'qa-f31-zombie-marker' --no-run --print-id)
+  ZN=$(control-agent-server api GET "/api/conversations/$ZC/events/count" --run "$Z" --expect 200 --field .)
+  control-agent-server state cat owner_lease.json --run "$Z" --conversation "$ZC" --check owner_pid eq "$ZPID" --check generation eq 1 \
+    --check owner_started_at exists
+  control-agent-server restart --hard --run "$Z"
+  test "$(ps -o state= -p "$ZPID")" = Z
+  ZPID2=$(jq -r .pid "$Z/run.json")
+  test "$ZPID2" != "$ZPID"
+  control-agent-server state cat owner_lease.json --run "$Z" --conversation "$ZC" --check owner_pid eq "$ZPID" --check generation eq 1 \
+    --check expires_at gt "$(date +%s)"
+  control-agent-server api GET "/api/conversations/$ZC" --run "$Z" --expect 200 --check id eq "$ZC" --quiet
+  control-agent-server api GET "/api/conversations/$ZC/events/count" --run "$Z" --expect 200 --check . eq "$ZN" --save F31.lease-zombie-owner-takeover/first-load
+  control-agent-server state cat owner_lease.json --run "$Z" --conversation "$ZC" --check owner_pid eq "$ZPID2" --check generation eq 2
+  control-agent-server stop --run "$Z"
+  control-agent-server helper stop qa-f31-zombie-parent
+  trap - EXIT
+  ```
+  After the SIGKILL the old pid is in state `Z` (a zombie, its parent the
+  helper) and the leftover lease still names it, generation 1, not yet
+  expired. The restarted server lists the conversation (GET is a catalog
+  read) and must load it on the first request with the events it had before
+  the crash, taking the lease over as generation 2, as it does when the pid
+  is gone
+  (`F31.lease-dead-owner-takeover`): a pid in state `Z` (or `X`) counts as
+  dead. Evidence lands in `Z`'s `evidence/`.
 - **Crash during a tool call (`F31.crash-tool-call`).** `T`'s model asks for
   `terminal` `sleep 300`; the server is SIGKILLed while it runs, then the
   stub is rewritten to call `finish` and the run resumes.
@@ -203,7 +251,8 @@ Preconditions:
   control-agent-server api GET "/api/conversations/$T" --check execution_status eq error --quiet --save F31.crash-tool-call/get
   control-agent-server api GET "/api/conversations/$T/events/search" --query kind=$AGENT_ERROR_KIND --check items len-eq 1 \
     --check items.0.tool_call_id eq "$TCALL" --check items.0.error contains 'A restart occurred while this tool was in progress' \
-    --save F31.crash-tool-call/agent-error
+    --check items.0.recovery_reason eq server_restart --check items.0.classification.kind eq internal \
+    --check items.0.classification.retryable eq false --save F31.crash-tool-call/agent-error
   control-agent-server api GET "/api/conversations/$T/events/count" --query kind=$OBSERVATION_KIND --check . eq 0
   control-agent-server fixture llm-stub --name qa-f31-tool --step 'tool:finish:{"message":"QA_F31_RESUMED"}'
   control-agent-server api POST "/api/conversations/$T/run" --expect 200 --check success eq true
@@ -216,8 +265,61 @@ Preconditions:
   startup loaded `T` (its lease already names the new pid), marked it
   `error` and appended one `AgentErrorEvent` for the open `tool_call_id`
   ("A restart occurred while this tool was in progress ..."), with no
-  observation. The resumed model request carries that error as the tool
+  observation. The error says where it came from: `recovery_reason:
+  "server_restart"` (`null` on errors not synthesized by recovery)
+  and `classification` `{"kind": "internal", "retryable": false}`. The resumed model request carries that error as the tool
   result, and `T` finishes.
+- **Crash during a parallel tool-call batch (`F31.crash-parallel-tool-calls`), known bug #7221.**
+  A stub model answers with two `terminal` calls in one response: `A`
+  touches `a-done`, `B` touches `b-started` and sleeps 300 s. The server is
+  SIGKILLed while `B` runs (both calls are unmatched then: a batch's
+  observations are emitted only once every call finishes), then the stub is
+  rewritten to call `finish` and the run resumes. The SDK has no twin:
+  `LocalConversation` does not add restart-recovery errors when it reopens a
+  persisted conversation.
+  ```sh
+  QA_BATCH_DIR="$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f31-batch"
+  mkdir -p "$QA_BATCH_DIR"
+  BATCH_STEP=$(jq -rn --arg a "touch $QA_BATCH_DIR/a-done" --arg b "touch $QA_BATCH_DIR/b-started; sleep 300" \
+    '"tools:" + ([{tool: "terminal", args: {command: $a}}, {tool: "terminal", args: {command: $b}}] | tojson)')
+  BATCH=$(control-agent-server fixture llm-stub --name qa-f31-batch --step "$BATCH_STEP" --print-path)
+  BATCH_AGENT="{\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key\", \"base_url\": \"$BATCH/v1\", \"num_retries\": 0}, \"tools\": [{\"name\": \"terminal\"}]}"
+  PB=$(control-agent-server conversation start --body-json "{\"agent\": $BATCH_AGENT}" --no-autotitle --print-id)
+  control-agent-server conversation send "$PB" --text 'Deploy a and b.' --no-run
+  control-agent-server api POST "/api/conversations/$PB/run" --expect 200 --check success eq true
+  for i in $(seq 1 120); do test -f "$QA_BATCH_DIR/b-started" && break; sleep 0.5; done
+  test -f "$QA_BATCH_DIR/a-done"
+  test -f "$QA_BATCH_DIR/b-started"
+  control-agent-server api GET "/api/conversations/$PB/events/search" --query kind=$ACTION_KIND --check items len-eq 2 \
+    --save F31.crash-parallel-tool-calls/actions
+  CA=$(control-agent-server api GET "/api/conversations/$PB/events/search" --query kind=$ACTION_KIND --field items.0.tool_call_id)
+  CB=$(control-agent-server api GET "/api/conversations/$PB/events/search" --query kind=$ACTION_KIND --field items.1.tool_call_id)
+  control-agent-server api GET "/api/conversations/$PB/events/count" --query kind=$OBSERVATION_KIND --check . eq 0
+  control-agent-server restart --hard
+  control-agent-server api GET "/api/conversations/$PB" --check execution_status eq error --quiet
+  control-agent-server api GET "/api/conversations/$PB/events/search" --query kind=$AGENT_ERROR_KIND --check items.0.tool_call_id eq "$CA" \
+    --check items len-eq 2 --check items.1.tool_call_id eq "$CB" --check items.0.recovery_reason eq server_restart \
+    --check items.1.recovery_reason eq server_restart --save F31.crash-parallel-tool-calls/agent-errors  # bug: checks.0.ok eq true && response.body.items len-eq 1 && response.body.items.0.recovery_reason eq server_restart
+  control-agent-server api GET "/api/conversations/$PB/events/count" --query kind=$OBSERVATION_KIND --check . eq 0
+  control-agent-server fixture llm-stub --name qa-f31-batch --step 'tool:finish:{"message":"QA_F31_BATCH_RESUMED"}'
+  control-agent-server api POST "/api/conversations/$PB/run" --expect 200 --check success eq true
+  control-agent-server conversation wait "$PB" --until finished --timeout 60
+  control-agent-server api GET "/api/conversations/$PB/agent_final_response" --check response eq QA_F31_BATCH_RESUMED
+  control-agent-server sink read --name qa-f31-batch --contains "\"tool_call_id\": \"$CA\"" --expect-min 1
+  control-agent-server sink read --name qa-f31-batch --contains "\"tool_call_id\": \"$CB\"" --expect-min 1 \
+    --save F31.crash-parallel-tool-calls/resumed-request
+  ```
+  Both calls are recorded as `ActionEvent`s and neither has an observation
+  when the server dies. After the restart `PB` is `error` and must hold two
+  recovery `AgentErrorEvent`s (`recovery_reason: server_restart`), the first
+  for `A` and the second for `B`, both on the active branch, so the resumed
+  model request carries a tool result for each `tool_call_id` and `PB`
+  finishes. Known bug
+  [#7221](https://github.com/OpenHands/software-agent-sdk/issues/7221):
+  `EventService.start()` answers only `unmatched_actions[0]`, so there is one
+  `AgentErrorEvent`, for `A` (which had finished), parented to `A`'s action;
+  `B`'s action is left off the active branch and the next model request
+  never sees `B`.
 - **State survives restarts (`F31.state-survives-restarts`).** One
   conversation, a settings field, a stored secret and the two DeepSeek
   profiles, read back after a graceful restart and again after a SIGKILL.
@@ -308,11 +410,11 @@ Preconditions:
   control-agent-server api POST "/api/conversations/$X/events" --run "$B" --json '{"role": "user", "content": [{"type": "text", "text": "qa-f31-from-b"}], "run": false}' --expect 404
   control-agent-server api POST "/api/conversations/$X/run" --run "$B" --expect 404 --save F31.second-instance-lease-held/run
   control-agent-server api GET "/api/conversations/$X/agent_final_response" --run "$B" --expect 404
-  control-agent-server api PATCH "/api/conversations/$X" --run "$B" --json '{"title": "QA F31 from B"}' --expect 200 --check success eq false \
+  control-agent-server api PATCH "/api/conversations/$X" --run "$B" --json '{"title": "QA F31 from B"}' --expect 404 \
     --save F31.second-instance-lease-held/patch
-  control-agent-server api POST "/api/conversations/$X/pause" --run "$B" --expect 400
-  control-agent-server api POST "/api/conversations/$X/interrupt" --run "$B" --expect 400
-  control-agent-server api DELETE "/api/conversations/$X" --run "$B" --expect 400 --save F31.second-instance-lease-held/delete
+  control-agent-server api POST "/api/conversations/$X/pause" --run "$B" --expect 404
+  control-agent-server api POST "/api/conversations/$X/interrupt" --run "$B" --expect 404
+  control-agent-server api DELETE "/api/conversations/$X" --run "$B" --expect 404 --save F31.second-instance-lease-held/delete
   control-agent-server ws listen "/sockets/events/$X" --run "$B" --expect-close 4004 --duration 10 --save F31.second-instance-lease-held/socket
   control-agent-server api GET "/api/conversations/$X" --run "$B" --expect 200 --check title eq 'QA F31 shared' --quiet
   control-agent-server state cat owner_lease.json --conversation "$X" --check owner_instance_id eq "$OWNER" --check generation eq 1
@@ -323,8 +425,7 @@ Preconditions:
   control-agent-server stop --run "$B"
   trap - EXIT
   ```
-  Every loading call on `B` reports the conversation as missing (404, 400 or
-  `success: false`, socket close 4004 `Conversation not found`), the same
+  Every loading call on `B` reports the conversation as missing (404; socket close 4004 `Conversation not found`), the same
   answers an unknown id gets, although `B`'s GET still reads it from the
   catalog. The lease, the title, the event count and the event log on the
   owner are unchanged, and `X` was not deleted.
@@ -680,43 +781,181 @@ Preconditions:
   (`api_lifespan`) restores the variable and removes that directory. A
   `TMUX_TMPDIR` the user provided is kept and never removed. The `trap`
   removes a leftover if the assertion fails.
-- **Storage retention and disk budget (`F31.storage-retention`), blocked.**
-  Needs a Docker daemon and the `conversation_image` pulled
-  (`control-agent-server capabilities` reports `docker`): the storage
-  reclaimer exists only in the Docker runtime (`DockerConversationRegistry`
-  builds it; the local runtime has none), and its pass runs every 300 s
-  (`MAINTENANCE_INTERVAL` in `storage/reclaimer.py`), first 300 s after
-  startup. It would prove that with `conversation_storage_retention_days`
-  set, a stopped conversation inactive past the limit is archived: its
-  events stay readable, while `/run`, a message and every route proxied into
-  its container answer 410 `Conversation runtime was archived; its history
-  is read-only`, `GET .../runtime` reports `missing` with `can_resume`
-  false, an `<id>.archived.json` marker appears under
-  `home/.openhands/runtime-control/` and its `runtime-data/<id>/` directory
-  (sandbox home and the workspace the server created) is gone. A second
-  server with only `conversation_storage_disk_budget` below the
-  filesystem's usage (for example 0.01) would show a stopped runtime's
-  workspace losing its gitignored directories (`node_modules`, `.venv`)
-  while tracked and untracked files stay, and `Conversation storage: freed`
-  in the log.
+- **Storage retention and disk budget (`F31.storage-retention`).**
+  Needs: `docker`
+
+  Pull the selected image first. This uses the same pinned minimal image and
+  `AGENT_SERVER_VERIFY_DOCKER_IMAGE` override as F12. Two isolated Docker
+  servers exercise separate policies concurrently, without invoking an LLM.
+  The outer server uses this checkout and the child image may be a release.
+  The real 300-second maintenance timer is left unchanged.
   ```sh
-  DK=$(control-agent-server launch --new --name f31-storage --print-run \
-    --config-json '{"conversation_runtime": "docker", "conversation_storage_retention_days": 0.0001}')
-  CID=$(control-agent-server api POST /api/conversations --run "$DK" \
-    --json '{"agent": {"llm": {"model": "openai/qa-stub", "api_key": "qa"}, "tools": []}}' --expect 200,201 --field id)
-  RT="/api/conversations/$CID/runtime"
-  NE=$(control-agent-server api GET "/api/conversations/$CID/events/count" --run "$DK" --field .)
-  control-agent-server api DELETE "$RT" --run "$DK" --expect 204
-  control-agent-server api GET "$RT" --run "$DK" --until-ok 330 --check runtime_status eq missing --check can_resume eq false
-  control-agent-server state ls --run "$DK" "home/.openhands/runtime-control/${CID//-/}.archived.json" --expect-count 1
-  control-agent-server state ls --run "$DK" "home/.openhands/runtime-data/${CID//-/}/**/*" --expect-count 0
-  control-agent-server api GET "/api/conversations/$CID/events/count" --run "$DK" --expect 200 --check . eq "$NE"
-  control-agent-server api POST "/api/conversations/$CID/run" --run "$DK" --expect 410 \
+  IMAGE=${AGENT_SERVER_VERIFY_DOCKER_IMAGE:-ghcr.io/openhands/agent-server:1.55.1-python-minimal}
+  docker image inspect "$IMAGE" >/dev/null
+  RET=
+  BUD=
+  trap 'for R in "$RET" "$BUD"; do if [ -n "$R" ]; then control-agent-server stop --run "$R" >/dev/null 2>&1 || true; fi; done' EXIT
+  RET=$(control-agent-server launch --new --name f31-retention --print-run \
+    --config-json "$(jq -nc --arg image "$IMAGE" '{conversation_runtime:"docker",conversation_image:$image,enable_browser:false,conversation_container_memory:"1g",conversation_storage_retention_days:0.00001}')")
+  BUD=$(control-agent-server launch --new --name f31-disk-budget --print-run \
+    --config-json "$(jq -nc --arg image "$IMAGE" '{conversation_runtime:"docker",conversation_image:$image,enable_browser:false,conversation_container_memory:"1g",conversation_storage_disk_budget:0.01}')")
+  for R in "$RET" "$BUD"; do control-agent-server doctor --run "$R"; done
+  control-agent-server exec --run "$RET" --save F31.storage-retention/image -- \
+    docker image inspect --format '{{.Id}} {{json .RepoDigests}}' "$IMAGE"
+  CREATE='{"agent":{"llm":{"model":"openai/qa-no-call","api_key":"qa-placeholder"},"tools":[]},"autotitle":false}'
+  RCID=$(control-agent-server api POST /api/conversations --run "$RET" --json "$CREATE" \
+    --expect 201 --timeout 180 --field id --save F31.storage-retention/retention-create)
+  BCID=$(control-agent-server api POST /api/conversations --run "$BUD" --json "$CREATE" \
+    --expect 201 --timeout 180 --field id --save F31.storage-retention/budget-create)
+  control-agent-server api POST "/api/conversations/$RCID/events" --run "$RET" --expect 200 --check success eq true \
+    --json '{"role":"user","content":[{"type":"text","text":"QA_F31_RETAINED_HISTORY"}],"run":false}'
+  control-agent-server api GET "/api/conversations/$RCID/events/search" --run "$RET" --expect 200 \
+    --check items.1.llm_message.content.0.text eq QA_F31_RETAINED_HISTORY --save F31.storage-retention/history-before
+  FILL=$(cat <<'SH'
+  set -e
+  cd /workspace
+  git init -q
+  printf 'node_modules/\n.venv/\nbuild/\n.env\nvendor/\n' > .gitignore
+  printf 'tracked\n' > main.txt
+  git add .gitignore main.txt
+  git -c user.name=qa -c user.email=qa@example.invalid commit -qm initial
+  printf 'untracked\n' > notes.txt
+  printf 'ignored file\n' > .env
+  mkdir -p node_modules/dep .venv/lib build vendor/lib
+  printf 'rebuild\n' > node_modules/dep/index.js
+  printf 'rebuild\n' > .venv/lib/site.py
+  printf 'rebuild\n' > build/out.o
+  git -C vendor/lib init -q
+  printf 'nested checkout\n' > vendor/lib/lib.txt
+  SH
+  )
+  control-agent-server api POST "/api/conversations/$BCID/bash/execute_bash_command" --run "$BUD" \
+    --json "$(jq -nc --arg command "$FILL" '{command:$command}')" --expect 200 --check exit_code eq 0 --save F31.storage-retention/budget-fill
+  BROOT="$BUD/home/.openhands/runtime-data/${BCID//-/}/workspace"
+  control-agent-server exec --run "$BUD" --env ROOT="$BROOT" --save F31.storage-retention/budget-before -- .venv/bin/python - <<'PY'
+  import json, os, shutil
+  from pathlib import Path
+  root = Path(os.environ["ROOT"])
+  usage = shutil.disk_usage(root)
+  fraction = usage.used / (usage.used + usage.free)
+  assert fraction > 0.01, "Filesystem must exceed the configured 1% budget"
+  for name in ("node_modules/dep/index.js", ".venv/lib/site.py", "build/out.o", "main.txt", "notes.txt", ".env", "vendor/lib/lib.txt"):
+      assert (root / name).is_file(), name
+  print(json.dumps(dict(over_budget=True, disk_usage_fraction=fraction, all_fixture_files_present=True)))
+  PY
+  control-agent-server api DELETE "/api/conversations/$RCID/runtime" --run "$RET" --expect 204
+  control-agent-server api DELETE "/api/conversations/$BCID/runtime" --run "$BUD" --expect 204
+  control-agent-server api GET "/api/conversations/$RCID/runtime" --run "$RET" --expect 200 \
+    --until-ok 330 --check runtime_status eq missing --check can_resume eq false --save F31.storage-retention/archived
+  control-agent-server state ls --run "$RET" "home/.openhands/runtime-control/${RCID//-/}.archived.json" --expect-count 1
+  control-agent-server exec --run "$RET" --env ROOT="$RET/home/.openhands/runtime-data/${RCID//-/}" \
+    --save F31.storage-retention/runtime-directory-gone -- .venv/bin/python - <<'PY'
+  import json, os
+  from pathlib import Path
+  assert not Path(os.environ["ROOT"]).exists()
+  print(json.dumps(dict(runtime_directory_exists=False)))
+  PY
+  control-agent-server api GET "/api/conversations/$RCID/events/search" --run "$RET" --expect 200 \
+    --check items.1.llm_message.content.0.text eq QA_F31_RETAINED_HISTORY --save F31.storage-retention/history-after
+  control-agent-server api POST "/api/conversations/$RCID/run" --run "$RET" --expect 410 \
     --check detail eq 'Conversation runtime was archived; its history is read-only' --save F31.storage-retention/run-410
-  control-agent-server api POST "$RT/reprovision" --run "$DK" --expect 410
-  control-agent-server logs --run "$DK" --grep 'Conversation storage: freed' --expect-min 1
-  control-agent-server stop --run "$DK"
+  control-agent-server api POST "/api/conversations/$RCID/events" --run "$RET" --expect 410 \
+    --json '{"role":"user","content":[{"type":"text","text":"must not persist"}],"run":false}' --save F31.storage-retention/message-410
+  control-agent-server api GET "/api/conversations/$RCID/file/download" --run "$RET" --query path=/workspace/main.txt \
+    --expect 410 --save F31.storage-retention/proxy-410
+  control-agent-server api POST "/api/conversations/$RCID/runtime/reprovision" --run "$RET" --expect 410
+  control-agent-server logs --run "$RET" --grep 'Conversation storage: freed' --expect-min 1
+  control-agent-server exec --run "$BUD" --env ROOT="$BROOT" --timeout 350 \
+    --save F31.storage-retention/budget-after -- .venv/bin/python - <<'PY'
+  import json, os, time
+  from pathlib import Path
+  root = Path(os.environ["ROOT"])
+  shed = ("node_modules", ".venv", "build")
+  deadline = time.monotonic() + 330
+  while any((root / name).exists() for name in shed) and time.monotonic() < deadline:
+      time.sleep(1)
+  for name in shed:
+      assert not (root / name).exists(), name
+  kept = {"main.txt": "tracked\n", "notes.txt": "untracked\n", ".env": "ignored file\n", "vendor/lib/lib.txt": "nested checkout\n"}
+  for name, contents in kept.items():
+      assert (root / name).read_text() == contents, name
+  assert (root / ".git/HEAD").is_file() and (root / "vendor/lib/.git/HEAD").is_file()
+  print(json.dumps(dict(shed=list(shed), kept_exact_contents=list(kept), git_checkouts_preserved=True)))
+  PY
+  control-agent-server logs --run "$BUD" --grep 'Conversation storage: freed' --expect-min 1
+  control-agent-server api GET "/api/conversations/$BCID/runtime" --run "$BUD" --expect 200 \
+    --check runtime_status eq missing --check can_resume eq true --save F31.storage-retention/budget-still-resumable
+  control-agent-server api POST "/api/conversations/$BCID/runtime/reprovision" --run "$BUD" --expect 200 \
+    --check runtime_status eq available --timeout 180 --save F31.storage-retention/budget-reprovision
+  control-agent-server api POST "/api/conversations/$BCID/bash/execute_bash_command" --run "$BUD" --expect 200 --check exit_code eq 0 \
+    --json '{"command":"cd /workspace && test ! -e node_modules && test ! -e .venv && test ! -e build && test -f vendor/lib/.git/HEAD && cat main.txt notes.txt .env vendor/lib/lib.txt"}' \
+    --check stdout eq $'tracked\nuntracked\nignored file\nnested checkout\n' --save F31.storage-retention/resumed-content
+  control-agent-server api DELETE "/api/conversations/$RCID" --run "$RET" --expect 200
+  control-agent-server api DELETE "/api/conversations/$BCID" --run "$BUD" --expect 200
+  for R in "$RET" "$BUD"; do control-agent-server stop --run "$R"; done
   ```
+  Retention removes the runtime directory and leaves an archive marker and
+  readable event history; writes, resume and proxied workspace access are
+  410. The separate disk-budget policy removes only the stopped workspace's
+  gitignored dependency directories. Tracked and untracked files, ignored
+  individual files and a nested checkout keep their exact content; the
+  conversation remains resumable and those files are readable after resume.
+  The budget is checked against actual filesystem usage before the test.
+- **Unreadable persisted record (`F31.search-unreadable-record`).**
+  Two forks of a readable source, one (titled and tagged) with a `base_state.json` that fails
+  validation (`agent` null) and one with a `meta.json` that is not JSON,
+  written while the three conversations are cold (not loaded, so the
+  graceful restart does not rewrite them).
+  ```sh
+  QA_DMG_WS="$QA_WS/qa-f31-damaged"
+  mkdir -p "$QA_DMG_WS" && echo keep > "$QA_DMG_WS/qa-f31-keep.txt"
+  DP=$(control-agent-server conversation start --tools none --no-autotitle --title 'QA F31 damaged source' --workspace "$QA_DMG_WS" \
+    --prompt qa-f31-damaged --no-run --print-id)
+  DB=$(control-agent-server api POST "/api/conversations/$DP/fork" --json '{"title": "QA F31 bad state", "tags": {"qaf31": "badstate"}}' --expect 201 --field id)
+  DM=$(control-agent-server api POST "/api/conversations/$DP/fork" --expect 201 --field id)
+  control-agent-server api GET /api/conversations/search --query limit=100 --check items contains "$DB" --check items contains "$DM" --quiet
+  control-agent-server restart
+  CONV_DIR="$AGENT_SERVER_VERIFY_RUN/server/workspace/conversations"
+  control-agent-server state ls --conversation "$DB" owner_lease.json --expect-count 0
+  control-agent-server state ls --conversation "$DM" owner_lease.json --expect-count 0
+  printf '{"execution_status":"idle","agent":null}\n' > "$CONV_DIR/${DB//-/}/base_state.json"
+  printf '{not json\n' > "$CONV_DIR/${DM//-/}/meta.json"
+  control-agent-server restart
+  N=$(control-agent-server api GET /api/conversations/count --expect 200 --check . ge 3 --field .)
+  control-agent-server api GET /api/conversations/search --query limit=100 --expect 200 --check items contains "$DP" \
+    --check items not-contains "$DB" --check items not-contains "$DM" --check broken_items len-eq 2 \
+    --check broken_items.0.id eq "$DM" --check broken_items.0.reason eq metadata --check broken_items.0.title eq null \
+    --check broken_items.0.created_at exists \
+    --check broken_items.1.id eq "$DB" --check broken_items.1.reason eq state --check broken_items.1.title eq 'QA F31 bad state' \
+    --check broken_items.1.tags.qaf31 eq badstate --save F31.search-unreadable-record/search
+  control-agent-server api GET /api/conversations/search --query limit=1 --expect 200 --check items len-eq 0 \
+    --check broken_items len-eq 1 --check broken_items.0.id eq "$DM" --check next_page_id exists --quiet
+  control-agent-server api GET /api/conversations/search --query limit=100 --query status=idle --expect 200 \
+    --check items contains "$DP" --check broken_items len-eq 0 --quiet
+  control-agent-server api DELETE "/api/conversations/$DB" --expect 200 --check success eq true \
+    --save F31.search-unreadable-record/delete-bad-state
+  test ! -e "$CONV_DIR/${DB//-/}"
+  control-agent-server api DELETE "/api/conversations/$DM" --expect 200 --check success eq true \
+    --save F31.search-unreadable-record/delete-bad-meta
+  test ! -e "$CONV_DIR/${DM//-/}"
+  control-agent-server api GET /api/conversations/search --query limit=100 --expect 200 --check items contains "$DP" \
+    --check items not-contains "$DB" --check items not-contains "$DM" --check broken_items len-eq 0 --quiet
+  control-agent-server api GET /api/conversations/count --expect 200 --check . eq $((N - 2)) --quiet
+  control-agent-server api GET "/api/conversations/$DP" --expect 200 --check id eq "$DP" --quiet
+  test -f "$QA_DMG_WS/qa-f31-keep.txt"
+  ```
+  Expected: a damaged record costs only itself. Search answers 200 with the
+  readable source (and every other readable conversation) in `items` and
+  the two damaged forks only in `broken_items`, newest first like `items`:
+  the unparseable `meta.json` fork as `reason: metadata` with a null title
+  and `created_at` taken from the file's modification time, the fork whose
+  `base_state.json` fails validation as `reason: state` with the title and
+  tags its `meta.json` still holds. A damaged record fills a page slot
+  (`limit=1` returns only the newest one, with a `next_page_id`), a search
+  filtered by `status` leaves them out, and the unfiltered count
+  includes both. The normal DELETE
+  answers 200 for each and removes its directory; the source, its GET and
+  the shared workspace file stay, and search and count no longer list them.
 
 ## Gotchas
 
@@ -735,13 +974,19 @@ Preconditions:
   conversation (takeover or not) it writes that stale copy to `meta.json`
   (`F31.takeover-keeps-metadata`).
 - A conversation whose lease is held elsewhere looks exactly like an unknown
-  id on the second server (404, 400, `success: false`, close 4004), while its
+  id on the second server (404, close 4004), while its
   GET is 200 from the catalog. Only the lease file tells the two apart.
 - Takeover before expiry needs the recorded owner on the same host with a
   dead pid. A frozen or hung owner (pid alive), an owner on another host, or
   a lease file from an older server without `owner_host`/`owner_pid` is taken
   over only after `expires_at`. A TTL below the 15 s renewal interval expires
-  between renewals.
+  between renewals. A zombie pid (a killed server nobody reaped, as under a
+  PID 1 that does not reap) counts as dead (`F31.lease-zombie-owner-takeover`).
+  On Linux the lease also records the owner's process start time
+  (`owner_started_at`, from `/proc/<pid>/stat`), so a live pid whose start
+  time differs (a pid reused by a restarted server in a container) counts as
+  dead too; a lease without that field, or a host without `/proc`, falls back
+  to the pid check alone.
 - An owner that lost its lease keeps the conversation loaded and answers
   every write with 409 until idle eviction or a restart closes it, and its
   reads serve the stale in-memory state; each attempt counts as activity,
@@ -771,7 +1016,28 @@ Preconditions:
   `stop`; `--env TMUX_TMPDIR=` (empty) makes the server choose its own.
   Startup kills tmux sessions on the `openhands` sockets of whatever
   `TMUX_TMPDIR` it gets, so never share one between servers.
+- Startup never removes a dead tmux socket file: an `openhands-<32 hex>`
+  socket under `$TMUX_TMPDIR/tmux-<uid>/` whose tmux server was SIGKILLed, or
+  a socket file with no listener, is still there after the next start and
+  every restart, and startup probes each socket file by starting a `tmux`
+  client. A persistent `TMUX_TMPDIR` the user provides (not the per-process
+  default that `F31.tmux-dir-cleanup` removes) therefore grows without bound
+  and slows startup
+  ([#7130](https://github.com/OpenHands/software-agent-sdk/issues/7130)).
 - A second run launched with `--share-conversations-from` has its own
   `OH_SECRET_KEY`, settings, secrets and profiles: it does not share the
   owner's cipher, so the bullets above take over only conversations without
   secrets (a takeover of one with encrypted secrets is not mapped).
+- An unreadable conversation directory (a `meta.json` that does not parse,
+  or a `base_state.json` that fails validation) is reported in search's
+  `broken_items`, never in `items`, and only when no `status` filter is
+  given; it still takes a slot of `limit` and is in the
+  unfiltered count. Remove one with the normal DELETE
+  (`F31.search-unreadable-record`).
+- When the conversations disk fills during a run (`ENOSPC`), the run ends
+  without reaching `error`: no `ConversationErrorEvent` is stored or pushed,
+  the events socket sends nothing after `running`, and `GET` keeps
+  `execution_status` `running`, also after space is freed. The log shows
+  `State change callback failed for field execution_status` and `Failed to
+  publish backstop ConversationErrorEvent`
+  ([#7102](https://github.com/OpenHands/software-agent-sdk/issues/7102)).

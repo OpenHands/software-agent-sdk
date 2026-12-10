@@ -8,7 +8,7 @@ from litellm.types.utils import (
     ModelResponse,
     Usage,
 )
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
 
 from openhands.sdk.context.condenser.base import (
     CondensationRequirement,
@@ -79,6 +79,7 @@ def mock_llm() -> LLM:
     mock_llm.metrics = None
     mock_llm.model = "test-model"
     mock_llm.log_completions = False
+    mock_llm.log_completions_to_file = False
     mock_llm.log_completions_folder = None
     mock_llm.custom_tokenizer = None
     mock_llm.base_url = None
@@ -93,8 +94,7 @@ def mock_llm() -> LLM:
     mock_llm.input_cost_per_token = None
     mock_llm.output_cost_per_token = None
 
-    mock_llm._metrics = None
-    mock_llm._telemetry = None
+    mock_llm._session = None
 
     # Helper method to set mock response content
     def set_mock_response_content(content: str):
@@ -1070,6 +1070,60 @@ def _system_prompt_event(
     return SystemPromptEvent(system_prompt=TextContent(text=text), tools=[])
 
 
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_token_condensation_resets_when_only_a_summary_can_be_forgotten(
+    mock_llm: LLM, asynchronous: bool
+) -> None:
+    condenser = LLMSummarizingCondenser(
+        llm=mock_llm, max_size=1000, max_tokens=100, keep_first=2
+    )
+    cast(Any, mock_llm).set_mock_response_content("S" * 40)
+    agent_llm = MagicMock(spec=LLM)
+    agent_llm.effective_max_input_tokens = None
+
+    def count_tokens(messages, **_kwargs):
+        return (
+            sum(
+                len(content.text)
+                for message in messages
+                for content in message.content
+                if isinstance(content, TextContent)
+            )
+            // 4
+        )
+
+    agent_llm.get_token_count.side_effect = count_tokens
+
+    async def condense(view: View) -> View | Condensation:
+        if asynchronous:
+            return await condenser.acondense(view, agent_llm=agent_llm)
+        return condenser.condense(view, agent_llm=agent_llm)
+
+    # The protected prefix fits by itself, but the inserted summary pushes it
+    # back over the token limit after the first condensation.
+    prompt = _system_prompt_event("sys")
+    first_user_message = message_event("U" * 396)
+    history: list[Event] = [
+        prompt,
+        first_user_message,
+        *[message_event("x" * 40) for _ in range(6)],
+    ]
+    first = await condense(View.from_events(history))
+    assert isinstance(first, Condensation)
+    assert first.summary_offset == 2
+    history.append(first)
+
+    reset = await condense(View.from_events(history))
+    assert isinstance(reset, Condensation)
+    assert reset.summary_offset == 1
+    assert first_user_message.id in reset.forgotten_event_ids
+    assert prompt.id not in reset.forgotten_event_ids
+    history.append(reset)
+
+    settled_view = View.from_events(history)
+    assert await condense(settled_view) is settled_view
+
+
 def _applied_messages(condensation: Condensation, view: View) -> list[Message]:
     """Apply a condensation to a view and project the result to LLM messages."""
     applied = condensation.apply(list(view.events))
@@ -1158,3 +1212,26 @@ def test_condensation_with_keep_first_zero_keeps_system_first(mock_llm: LLM) -> 
     assert messages[0].role == "system"
     # The forgotten set must not include the leading system prompt event.
     assert events[0].id not in result.forgotten_event_ids
+
+
+def test_llm_summarizing_condenser_get_llm() -> None:
+    """LLMSummarizingCondenser requires llm and exposes get_llm()."""
+    assert LLMSummarizingCondenser.model_fields["llm"].is_required()
+
+    my_llm = LLM(model="test-condenser-model")
+    summarizing = LLMSummarizingCondenser(llm=my_llm)
+    assert summarizing.llm is not None
+    assert summarizing.llm.model == "test-condenser-model"
+    assert summarizing.get_llm() is summarizing.llm
+
+    summarizing.llm = my_llm.model_copy(update={"model": "updated-model"})
+    assert summarizing.llm.model == "updated-model"
+    updated_llm = summarizing.get_llm()
+    assert updated_llm is not None
+    assert updated_llm.model == "updated-model"
+
+
+def test_llm_summarizing_condenser_requires_llm() -> None:
+    """LLMSummarizingCondenser raises ValidationError when llm is missing."""
+    with pytest.raises(ValidationError):
+        LLMSummarizingCondenser()  # type: ignore[call-arg]

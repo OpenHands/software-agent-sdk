@@ -1,5 +1,6 @@
 """Tests for SecretsManager class."""
 
+import pytest
 from pydantic import SecretStr
 
 from openhands.sdk.conversation.secret_registry import (
@@ -382,6 +383,39 @@ def test_mask_secrets_in_output_ignores_empty_value():
     secret_registry._exported_values["EMPTY"] = ""
 
     assert secret_registry.mask_secrets_in_output("hello") == "hello"
+
+
+def test_mask_secrets_in_output_masks_the_longest_overlapping_value():
+    """Same contract as compile_stream_mask: no fragment of a secret survives."""
+    secret_registry = SecretRegistry()
+    secret_registry.update_secrets({"SHORT": "abc", "LONG": "abc123"})
+
+    assert secret_registry.mask_secrets_in_output("leak: abc123") == (
+        "leak: <secret-hidden>"
+    )
+
+
+@pytest.mark.parametrize(
+    ("secrets", "text", "expected"),
+    [
+        # Two values that overlap without one containing the other.
+        ({"A": "abcd", "B": "cdef"}, "token=abcdef", "token=<secret-hidden>"),
+        ({"A": "ab", "B": "bc"}, "-abc-", "-<secret-hidden>-"),
+        # One value whose occurrences overlap each other.
+        ({"A": "00"}, "-000-", "-<secret-hidden>-"),
+        ({"A": "000", "B": "00000", "C": "00"}, "-0000-", "-<secret-hidden>-"),
+        # Occurrences that only touch keep one placeholder each.
+        ({"A": "abc"}, "abcabc", "<secret-hidden><secret-hidden>"),
+    ],
+)
+def test_mask_secrets_in_output_hides_every_overlapping_occurrence(
+    secrets: dict[str, str], text: str, expected: str
+):
+    """No character inside any occurrence of a secret survives (#7338)."""
+    secret_registry = SecretRegistry()
+    secret_registry.update_secrets(secrets)
+
+    assert secret_registry.mask_secrets_in_output(text) == expected
 
 
 def test_mask_secrets_without_name_reference_in_command():
