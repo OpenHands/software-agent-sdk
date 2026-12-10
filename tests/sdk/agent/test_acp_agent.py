@@ -3497,9 +3497,7 @@ class TestACPAgentCleanup:
         mock_process.terminate.assert_called_once()
 
     def test_close_reaps_process_tree_after_terminate(self):
-        """terminate() is single-PID on Windows; the job object is what takes
-        the descendants. It must close after the graceful path, so a
-        well-behaved server still gets to exit on its own."""
+        """Close the job only after the server had its chance to exit."""
         agent = _make_agent()
         calls: list[str] = []
         mock_process = MagicMock()
@@ -3517,7 +3515,6 @@ class TestACPAgentCleanup:
         assert agent._process_tree_guard is None
 
     def test_close_survives_a_failing_process_tree_guard(self):
-        """Teardown is best-effort: a Win32 failure must not propagate."""
         agent = _make_agent()
         mock_guard = MagicMock()
         mock_guard.close.side_effect = OSError("CloseHandle failed")

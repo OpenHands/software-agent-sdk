@@ -2110,9 +2110,7 @@ class ACPAgent(AgentBase):
     _session_id: str | None = PrivateAttr(default=None)
     _process: Any = PrivateAttr(default=None)  # asyncio subprocess
     _process_group_id: int | None = PrivateAttr(default=None)
-    # Windows Job Object holding _process and its descendants, so teardown reaps
-    # the whole tree instead of just the PID we spawned. None off Windows.
-    _process_tree_guard: Any = PrivateAttr(default=None)
+    _process_tree_guard: ProcessTreeGuard | None = PrivateAttr(default=None)
     _client: Any = PrivateAttr(default=None)  # _OpenHandsACPBridge
     _filtered_reader: Any = PrivateAttr(default=None)  # StreamReader
     _stdout_filter_task: Any = PrivateAttr(default=None)  # asyncio.Task
@@ -3333,12 +3331,7 @@ class ACPAgent(AgentBase):
             assert process.stdout is not None
             assert process.stderr is not None
 
-            # Hold the subprocess in a kill-on-close Job Object so shutdown
-            # reaps its descendants too (see _shutdown_runtime). No-op off
-            # Windows, where terminate() on a dead stdio pipe is enough.
-            self._process_tree_guard = ProcessTreeGuard.for_process(
-                getattr(process, "pid", None)
-            )
+            self._process_tree_guard = ProcessTreeGuard.for_process(pid)
 
             # Wrap the subprocess stdout in a filtering reader that
             # only passes lines starting with '{' (JSON-RPC messages).
@@ -5073,11 +5066,7 @@ class ACPAgent(AgentBase):
         self._stdout_filter_task = None
         self._stderr_log_task = None
 
-        # Closing the job terminates anything the server spawned that outlived
-        # the terminate/kill above — on Windows those are single-PID
-        # TerminateProcess calls, so descendants are otherwise orphaned. Done
-        # after the graceful path so a well-behaved server still exits on its
-        # own. Best-effort and idempotent; None when no job was created.
+        # After terminate/kill, so the server can still exit on its own first.
         guard = self._process_tree_guard
         if guard is not None:
             self._process_tree_guard = None
