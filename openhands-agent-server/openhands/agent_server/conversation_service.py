@@ -1998,8 +1998,8 @@ class ConversationService:
     async def interrupt_conversation(self, conversation_id: UUID) -> bool:
         """Immediately cancel an in-flight LLM call for a conversation.
 
-        Unlike :meth:`pause_conversation`, which waits for the current
-        LLM request to finish, this cancels the running ``arun()`` task
+        Unlike :meth:`pause_conversation`, which lets the current step
+        finish, this cancels the running ``arun()`` task
         so the interruption takes effect mid-stream.
         """
         event_service = await self._get_or_load_event_service(conversation_id)

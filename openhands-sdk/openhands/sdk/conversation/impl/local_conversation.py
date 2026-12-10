@@ -6,7 +6,7 @@ import json
 import os
 import threading
 import uuid
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from datetime import datetime
 from os import getenv
@@ -286,6 +286,7 @@ class LocalConversation(BaseConversation):
     # it must skip re-acquiring the lock the run loop holds while blocked
     # awaiting that tool (#3485).
     _step_holds_state_lock: bool
+    _pause_pending: bool
     # Plugin lazy loading state
     _plugin_specs: list[PluginSource] | None
     _resolved_plugins: list[ResolvedPluginSource] | None
@@ -430,6 +431,7 @@ class LocalConversation(BaseConversation):
         # Messages sent while a step holds the state lock, saved when it ends.
         self._inbox: list[tuple[Message, str | None]] = []
         self._inbox_lock = threading.Lock()
+        self._pause_pending = False
 
         # Store plugin specs for lazy loading (no IO in constructor)
         # Plugins will be loaded on first run() or send_message() call
@@ -2569,7 +2571,9 @@ class LocalConversation(BaseConversation):
         assert message.role == "user", (
             "Only user messages are allowed to be sent to the agent."
         )
-        if self._park_or_lock_state(message, sender):
+        if self._park_or_lock_state(
+            lambda: self._inbox.append((message, sender)),
+        ):
             return
         try:
             if not self._step_holds_state_lock:
@@ -2578,18 +2582,18 @@ class LocalConversation(BaseConversation):
         finally:
             self._state.release()
 
-    def _park_or_lock_state(self, message: Message, sender: str | None) -> bool:
-        """Take the state lock, or queue the message if a step holds it.
+    def _park_or_lock_state(self, park: Callable[[], None]) -> bool:
+        """Take the state lock, or run ``park`` if a step holds it.
 
-        Returns True when the message was queued; otherwise the caller holds
-        the lock and must release it.
+        ``park`` runs under the inbox lock. Returns True when it ran; otherwise
+        the caller holds the lock and must release it.
         """
         if self._state.owned():
             return not self._state.acquire()
         while True:
             with self._inbox_lock:
                 if self._step_holds_state_lock:
-                    self._inbox.append((message, sender))
+                    park()
                     return True
             if self._state.acquire(timeout=_INBOX_POLL_SECS):
                 return False
@@ -2602,6 +2606,30 @@ class LocalConversation(BaseConversation):
                     return
                 message, sender = self._inbox.pop(0)
             self._append_user_message(message, sender)
+
+    def _apply_pending_pause(self) -> None:
+        """Pause now if a pause was requested while the step held the lock."""
+        with self._inbox_lock:
+            pending, self._pause_pending = self._pause_pending, False
+        if pending:
+            with self._state:
+                self._pause_now()
+
+    def _pause_now(self) -> None:
+        if self._state.execution_status in (
+            ConversationExecutionStatus.IDLE,
+            ConversationExecutionStatus.RUNNING,
+        ):
+            self._state.transition(
+                ConversationExecutionStatus.PAUSED, "pause requested"
+            )
+            self._on_event(PauseEvent())
+            logger.info("Agent execution pause requested")
+
+    @property
+    def pause_pending(self) -> bool:
+        """Whether a pause is waiting for the running step to end."""
+        return self._pause_pending
 
     def _append_user_message(self, message: Message, sender: str | None) -> None:
         with self._state:
@@ -2936,6 +2964,7 @@ class LocalConversation(BaseConversation):
                     finally:
                         self._step_holds_state_lock = False
                     self._drain_inbox()
+                    self._apply_pending_pause()
                     iteration += 1
 
                     # A step that ends in ERROR without raising (an ACP prompt
@@ -3046,6 +3075,7 @@ class LocalConversation(BaseConversation):
         finally:
             self._cancel_token = None
             self._drain_inbox()
+            self._apply_pending_pause()
 
     @observe(name="conversation.arun")
     async def arun(self) -> None:
@@ -3273,6 +3303,7 @@ class LocalConversation(BaseConversation):
                         finally:
                             self._step_holds_state_lock = False
                         self._drain_inbox()
+                        self._apply_pending_pause()
                         iteration += 1
 
                         # astep releases the state lock for the LLM call, so a
@@ -3624,6 +3655,7 @@ class LocalConversation(BaseConversation):
             ) from e
         finally:
             self._drain_inbox()
+            self._apply_pending_pause()
             # A cancelled token must stay observable: interrupted tool calls run
             # in worker threads that can outlive arun() and still poll it. A
             # fresh token is created on the next run().
@@ -3740,33 +3772,26 @@ class LocalConversation(BaseConversation):
     def pause(self) -> None:
         """Pause agent execution.
 
-        This method can be called from any thread to request that the agent
-        pause execution. The pause will take effect at the next iteration
-        of the run loop (between agent steps).
-
-        Note: If called during an LLM completion, the pause will not take
-        effect until the current LLM call completes.
+        Takes effect between agent steps. If a step is running, the call
+        returns at once and the conversation pauses when the step ends; until
+        then ``execution_status`` stays ``RUNNING``. While ``arun()`` awaits an
+        LLM call the status becomes ``PAUSED`` immediately, but the call itself
+        completes.
         """
-        with self._state:
+        if self._park_or_lock_state(self._request_pause_at_step_end):
+            return
+        try:
             # Counted under the lock, before the early return: a pause on an
             # already-PAUSED conversation while run()/arun() is starting must still
             # stop that run, and _start_running() reads the count under the same
             # lock, so the pause cannot land between that read and RUNNING.
             self._pause_requests += 1
-            if self._state.execution_status == ConversationExecutionStatus.PAUSED:
-                return
+            self._pause_now()
+        finally:
+            self._state.release()
 
-            # Only pause when running or idle
-            if (
-                self._state.execution_status == ConversationExecutionStatus.IDLE
-                or self._state.execution_status == ConversationExecutionStatus.RUNNING
-            ):
-                self._state.transition(
-                    ConversationExecutionStatus.PAUSED, "pause requested"
-                )
-                pause_event = PauseEvent()
-                self._on_event(pause_event)
-                logger.info("Agent execution pause requested")
+    def _request_pause_at_step_end(self) -> None:
+        self._pause_pending = True
 
     def interrupt(self) -> None:
         """Immediately cancel an in-flight ``arun()``, including mid-LLM-call.

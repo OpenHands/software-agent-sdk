@@ -408,8 +408,8 @@ async def interrupt_conversation(
 ) -> Success:
     """Immediately interrupt a running conversation.
 
-    Unlike ``/pause``, which waits for the current LLM call to finish,
-    ``/interrupt`` cancels the in-flight request so the effect is instant.
+    Unlike ``/pause``, which lets the current step finish, ``/interrupt``
+    cancels the in-flight request so the effect is instant.
     The conversation transitions to *paused* and can be resumed later.
     """
     interrupted = await conversation_service.interrupt_conversation(conversation_id)
