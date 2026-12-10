@@ -134,6 +134,31 @@ deprecated in favor of first-frame auth, because browsers cannot set headers on 
 WebSocket and a URL ends up in access logs. A socket authenticated with a JWT is
 not closed when the JWT expires; it stays open until the client disconnects.
 
+#### Warm pools: bootstrap key, then a key bound to one server
+
+Dormant (`deferred_init`) servers of a pool can share one configuration: a single
+public key whose `audience` is pool-wide (for example `dormant`) and whose
+`scopes` are `["init"]`. The runtime API signs an `init`-scope JWT for that
+audience and sends it to `POST /api/init`. The body delivers the credentials of
+the initialized server, which replace the pool's key:
+
+```json
+{
+  "auth_public_keys": [
+    {"kid": "orchestrator-1", "public_key": "<PEM or JWK>",
+     "issuer": "https://runtime-api.example", "audience": "server-42"}
+  ]
+}
+```
+
+Each delivered key has its own `issuer` and `audience`, so giving the server a
+unique audience (such as its ID) makes it reject tokens intended for any other
+server or for the pool. When `auth_public_keys` or `session_api_keys` is
+delivered, the pool's keys are dropped; an init that would leave a server with
+public keys without any credential is rejected with `422`. An init that delivers
+neither keeps the dormant keys. A pool token stays valid for every dormant server
+that shares the key until it expires, so keep its lifetime short.
+
 ### Telemetry
 
 The agent server can emit a small set of **product-analytics** events to PostHog.

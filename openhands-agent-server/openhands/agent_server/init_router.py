@@ -137,9 +137,13 @@ class InitRequest(BaseModel):
         default=None,
         description=(
             "Public keys that verify signed bearer tokens (JWTs) on the "
-            "initialized server. If provided, they replace the keys the "
-            "dormant server booted with, so the runtime's own clients "
-            "authenticate after init and the boot-time keys stop working."
+            "initialized server, each with its own required issuer and "
+            "audience. They replace the keys the dormant server booted with, "
+            "which only bootstrap the init call: a pool can share one key and "
+            "an audience such as ``dormant``, while the keys delivered here "
+            "require an audience unique to this server. The boot-time keys are "
+            "also dropped when ``session_api_keys`` is provided; if neither is "
+            "provided they are kept."
         ),
     )
     conversations_path: Path | None = Field(
@@ -239,8 +243,8 @@ def _build_initialized_config(base: Config, req: InitRequest) -> Config:
         # Match the Config default: fall back to first session key when no
         # secret_key was provided.
         updates["secret_key"] = SecretStr(req.session_api_keys[0])
-    if req.auth_public_keys is not None:
-        updates["auth_public_keys"] = req.auth_public_keys
+    if req.auth_public_keys is not None or req.session_api_keys is not None:
+        updates["auth_public_keys"] = req.auth_public_keys or []
     if req.previous_secret_keys is not None:
         updates["previous_secret_keys"] = req.previous_secret_keys
     if req.conversations_path is not None:
@@ -319,6 +323,17 @@ class InitService:
                 not key for key in req.session_api_keys
             ):
                 raise Unprocessable("session_api_keys cannot contain empty keys")
+            if (
+                self._base_config.auth_public_keys
+                and (
+                    req.auth_public_keys is not None or req.session_api_keys is not None
+                )
+                and not (req.auth_public_keys or req.session_api_keys)
+            ):
+                raise Unprocessable(
+                    "init would drop the dormant server's public keys and leave "
+                    "it without any credential"
+                )
             self._state = "initializing"
             self._error = None
         try:

@@ -451,3 +451,57 @@ def test_init_rejects_a_private_key_as_public_key(dormant_app, es384):
 
         assert response.status_code == 422
         assert client.get("/api/init").json()["state"] == "dormant"
+
+
+def test_init_binds_the_server_to_an_audience_unique_to_it(dormant_app, es384, eddsa):
+    server_key = eddsa.public_key_config(audience="server-42", issuer="https://other")
+    with dormant_app(es384) as client:
+        response = client.post(
+            "/api/init",
+            json={"auth_public_keys": [server_key.model_dump(mode="json")]},
+            headers=bearer(es384.token(scope="init")),
+        )
+        assert response.status_code == 200
+
+        def status(token: str) -> int:
+            return client.get(
+                "/api/conversations/count", headers=bearer(token)
+            ).status_code
+
+        assert status(eddsa.token(aud="server-42", iss="https://other")) == 200
+        assert status(eddsa.token(aud="server-43", iss="https://other")) == 401
+        assert status(eddsa.token(aud="agent-server", iss="https://other")) == 401
+
+
+def test_init_with_session_keys_drops_the_boot_keys(dormant_app, es384):
+    with dormant_app(es384) as client:
+        response = client.post(
+            "/api/init",
+            json={"session_api_keys": ["user-key"]},
+            headers=bearer(es384.token(scope="init")),
+        )
+        assert response.status_code == 200
+
+        count = "/api/conversations/count"
+        assert (
+            client.get(count, headers={"X-Session-API-Key": "user-key"}).status_code
+            == 200
+        )
+        assert client.get(count, headers=bearer(es384.token())).status_code == 401
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param({"auth_public_keys": []}, id="empty-public-keys"),
+        pytest.param({"session_api_keys": []}, id="empty-session-keys"),
+    ],
+)
+def test_init_cannot_leave_the_server_without_a_credential(dormant_app, es384, body):
+    with dormant_app(es384) as client:
+        response = client.post(
+            "/api/init", json=body, headers=bearer(es384.token(scope="init"))
+        )
+
+        assert response.status_code == 422
+        assert client.get("/api/init").json()["state"] == "dormant"
