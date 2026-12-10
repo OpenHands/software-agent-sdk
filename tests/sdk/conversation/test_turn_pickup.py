@@ -7,7 +7,7 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import ClassVar
+from typing import ClassVar, cast
 from unittest.mock import MagicMock
 
 import pytest
@@ -199,6 +199,9 @@ def test_only_messages_after_the_agents_last_event_are_signalled_once(
 class InterruptedLLM(TestLLM):
     _during_first_call: Callable[[], None] | None = PrivateAttr(default=None)
 
+    def on_first_call(self, callback: Callable[[], None]) -> None:
+        self._during_first_call = callback
+
     def completion(self, *args, **kwargs):
         if self.call_count == 0 and self._during_first_call:
             self._during_first_call()
@@ -209,7 +212,9 @@ class InterruptedLLM(TestLLM):
 def test_a_message_sent_during_an_llm_call_is_signalled_at_the_next_step(
     tmp_path, listener, mode
 ):
-    llm = InterruptedLLM.from_messages([_tool_call(), _reply("done")])
+    llm = cast(
+        InterruptedLLM, InterruptedLLM.from_messages([_tool_call(), _reply("done")])
+    )
     conversation = LocalConversation(
         agent=Agent(
             llm=llm, tools=[Tool(name=SignalTool.name)], include_default_tools=[]
@@ -219,7 +224,7 @@ def test_a_message_sent_during_an_llm_call_is_signalled_at_the_next_step(
         visualizer=None,
         delete_on_close=True,
     )
-    llm._during_first_call = lambda: conversation.send_message("sent mid-call")
+    llm.on_first_call(lambda: conversation.send_message("sent mid-call"))
     try:
         conversation.send_message("first")
         _run(conversation, mode)
