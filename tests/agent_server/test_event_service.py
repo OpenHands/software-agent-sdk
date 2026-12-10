@@ -33,7 +33,11 @@ from openhands.agent_server.event_service import (
     RunSlot,
     _log_emit_failure,
 )
-from openhands.agent_server.exceptions import CondensationUnavailable, ServiceInactive
+from openhands.agent_server.exceptions import (
+    CondensationUnavailable,
+    ConversationRunLimitExceeded,
+    ServiceInactive,
+)
 from openhands.agent_server.file_router import _create_zip_from_directory
 from openhands.agent_server.models import (
     ConfirmationResponseRequest,
@@ -62,7 +66,7 @@ from openhands.sdk.conversation.state import (
 )
 from openhands.sdk.credential import CredentialSyncError
 from openhands.sdk.errors import DomainError
-from openhands.sdk.event import AgentErrorEvent, Event
+from openhands.sdk.event import AgentErrorEvent, Event, UserRejectObservation
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.event.llm_convertible import (
@@ -87,6 +91,13 @@ from tests.agent_server.stress.scripts import (
     SlowTestLLM,
     start_conversation_with_test_llm,
     text_message,
+)
+from tests.sdk.conversation.confirmation_batch import (
+    decisions,
+    finish_call,
+    make_agent,
+    park_batch,
+    think_call,
 )
 
 
@@ -1780,7 +1791,7 @@ class TestEventServiceRespondToConfirmation:
 
         await event_service.respond_to_confirmation(request)
 
-        event_service.run.assert_awaited_once_with()
+        event_service.run.assert_awaited_once_with(approve_pending_actions=True)
         event_service.reject_pending_actions.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -1824,7 +1835,7 @@ class TestEventServiceRespondToConfirmation:
             await event_service.reject_pending_actions("custom reason")
 
             mock_loop.run_in_executor.assert_called_once_with(
-                None, conversation.reject_pending_actions, "custom reason"
+                None, conversation.decide_pending_actions, False, "custom reason"
             )
 
 
@@ -4535,3 +4546,124 @@ class TestEmitEventFromThreadFailures:
         )
         scheduled = mock_loop.call_soon_threadsafe.call_args.args
         assert scheduled[0] == finished.add_done_callback
+
+
+@pytest.mark.asyncio
+async def test_confirmation_accept_records_an_approval_only_for_an_admitted_run(
+    event_service, tmp_path
+):
+    conversation = LocalConversation(
+        agent=make_agent(), workspace=str(tmp_path), visualizer=None
+    )
+    [call] = park_batch(conversation, finish_call("call_a"))
+    event_service._conversation = conversation
+    accept = ConfirmationResponseRequest(accept=True)
+
+    # A click while a run is active is a no-op success, not another approval.
+    event_service._run_task = asyncio.create_task(asyncio.Event().wait())
+    await event_service.respond_to_confirmation(accept)
+    event_service._run_task.cancel()
+    with suppress(asyncio.CancelledError):
+        await event_service._run_task
+    event_service._run_task = None
+    # A click refused for capacity (429) is not an approval either.
+    event_service._run_semaphore = asyncio.Semaphore(1)
+    held = await RunSlot.acquire(event_service._run_semaphore)
+    with pytest.raises(ConversationRunLimitExceeded):
+        await event_service.respond_to_confirmation(accept)
+    assert decisions(conversation) == []
+    held.release()
+
+    await event_service.respond_to_confirmation(accept)
+    assert event_service._run_task is not None
+    await asyncio.wait_for(event_service._run_task, timeout=30)
+
+    assert [(d.decision, d.action_ids) for d in decisions(conversation)] == [
+        ("approved", [call.id])
+    ]
+    assert [
+        e.action_id
+        for e in conversation.state.events
+        if isinstance(e, ObservationEvent)
+    ] == [call.id]
+
+
+@pytest.mark.asyncio
+async def test_confirmation_reject_records_the_rejection_with_its_reason(
+    event_service, tmp_path
+):
+    conversation = LocalConversation(
+        agent=make_agent(), workspace=str(tmp_path), visualizer=None
+    )
+    [call] = park_batch(conversation, think_call("call_a"))
+    event_service._conversation = conversation
+
+    await event_service.respond_to_confirmation(
+        ConfirmationResponseRequest(accept=False, reason="Not safe")
+    )
+
+    assert [(d.decision, d.action_ids) for d in decisions(conversation)] == [
+        ("rejected", [call.id])
+    ]
+    assert [
+        (e.action_id, e.rejection_reason)
+        for e in conversation.state.events
+        if isinstance(e, UserRejectObservation)
+    ] == [(call.id, "Not safe")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["pause", "close"])
+@pytest.mark.parametrize(
+    ("when", "recorded"), [("acquiring", False), ("recording", True)]
+)
+async def test_confirmation_accept_stopped_before_its_run_runs_nothing(
+    event_service, tmp_path, monkeypatch, stop, when, recorded
+):
+    conversation = LocalConversation(
+        agent=make_agent(), workspace=str(tmp_path), visualizer=None
+    )
+    [call] = park_batch(conversation, finish_call("call_a"))
+    event_service._conversation = conversation
+    event_service._run_semaphore = asyncio.Semaphore(1)
+
+    def stop_service():
+        if stop == "pause":
+            event_service._explicit_interrupt_generation += 1
+        else:
+            event_service._closing = True
+
+    if when == "acquiring":
+        acquire = RunSlot.acquire
+
+        async def acquire_then_stop(cls, *args, **kwargs):
+            slot = await acquire(*args, **kwargs)
+            stop_service()
+            return slot
+
+        monkeypatch.setattr(RunSlot, "acquire", classmethod(acquire_then_stop))
+    else:
+        record = conversation.decide_pending_actions
+
+        def record_then_stop(*args, **kwargs):
+            decision = record(*args, **kwargs)
+            stop_service()
+            return decision
+
+        monkeypatch.setattr(conversation, "decide_pending_actions", record_then_stop)
+
+    await event_service.respond_to_confirmation(
+        ConfirmationResponseRequest(accept=True)
+    )
+
+    assert event_service._run_task is None
+    assert event_service._run_session_slot is None
+    assert not event_service._run_semaphore.locked()
+    assert [(d.decision, d.action_ids) for d in decisions(conversation)] == (
+        [("approved", [call.id])] if recorded else []
+    )
+    assert not any(isinstance(e, ObservationEvent) for e in conversation.state.events)
+    assert (
+        conversation.state.execution_status
+        == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+    )
