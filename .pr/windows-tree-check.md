@@ -1,11 +1,15 @@
 # Windows live check: ACP processes left after shutdown
 
-Run: https://github.com/OpenHands/software-agent-sdk/actions/runs/48613942598
+Runs:
+- https://github.com/OpenHands/software-agent-sdk/actions/runs/48626926594 tested 67d66dcaf, where the ACP agent and the PowerShell terminal share `openhands.sdk.utils.windows_job.WindowsJob`.
+- https://github.com/OpenHands/software-agent-sdk/actions/runs/48613942598 tested 22b1159ed, before the two Job Objects were merged into one.
+
+Both runs gave the same counts, cell for cell.
 
 ## Setup
 
 - GitHub `windows-latest` runner (Windows Server 2025 Datacenter), Node 24.21.0 with npm 11.19.0, Python 3.12 and 3.13 (one job each).
-- `base` is #7412 alone. `head` is #7412 merged with this PR. #7412 is needed in both, because without it the presets do not launch on Windows at all. The base tree has no `openhands.sdk.utils.process_tree`; the job log checks this.
+- `base` is #7412 alone. `head` is #7412 merged with this PR. #7412 is needed in both, because without it the presets do not launch on Windows at all. The base tree has no `openhands.sdk.utils.windows_job`; the job log checks this.
 - Both trees run the same script, `windows_tree_check.py`, with no credentials.
 - **close**: `discover_acp_models()` starts the server through `ACPAgent` and then closes the agent. The script counts the `node.exe`, `codex.exe`, `claude.exe` and `cmd.exe` processes started since the scenario began, 0, 5 and 30 seconds after close. Afterwards it kills whatever is left, so scenarios do not affect each other.
 - **crash**: the same launch, but `ACPAgent.close` is replaced by `os._exit(3)`, which also skips `atexit` cleanup. A fresh Python process then counts what survived.

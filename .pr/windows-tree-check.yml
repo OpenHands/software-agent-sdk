@@ -39,8 +39,8 @@ jobs:
                   uv sync --frozen --no-dev --python $env:PY
                   uv sync --frozen --no-dev --python $env:PY --directory ..\base
                   New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\reports" | Out-Null
-                  .\.venv\Scripts\python.exe -c "import openhands.sdk.utils.process_tree as m; print('head has', m.__name__)"
-                  ..\base\.venv\Scripts\python.exe -c "import importlib.util as u; print('base has process_tree:', u.find_spec('openhands.sdk.utils.process_tree') is not None)"
+                  .\.venv\Scripts\python.exe -c "import openhands.sdk.utils.windows_job as m; print('head has', m.__name__)"
+                  ..\base\.venv\Scripts\python.exe -c "import importlib.util as u; print('base has windows_job:', u.find_spec('openhands.sdk.utils.windows_job') is not None)"
 
             - name: Environment
               run: |
