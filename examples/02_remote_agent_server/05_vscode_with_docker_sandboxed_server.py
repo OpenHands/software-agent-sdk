@@ -51,7 +51,7 @@ with DockerWorkspace(
     server_image=server_image,
     host_port=18010,
     platform=detect_platform(),
-    extra_ports=True,  # Expose extra ports for VSCode and VNC
+    extra_ports=True,  # Expose the additional VSCode port
 ) as workspace:
     """Extra ports allows you to access VSCode at localhost:18011"""
 
@@ -86,10 +86,12 @@ with DockerWorkspace(
 
     # Get VSCode URL with token
     vscode_port = (workspace.host_port or 8010) + 1
+    assert workspace.api_key is not None
     try:
         response = httpx.get(
             f"{workspace.host}/api/vscode/url",
             params={"workspace_dir": workspace.working_dir},
+            headers={"X-Session-API-Key": workspace.api_key},
         )
         vscode_data = response.json()
         vscode_url = vscode_data.get("url", "").replace(

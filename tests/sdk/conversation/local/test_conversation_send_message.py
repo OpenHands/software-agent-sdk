@@ -1,11 +1,12 @@
 import asyncio
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 from pydantic import SecretStr
 
 from openhands.sdk.agent.acp_agent import ACPAgent
 from openhands.sdk.agent.base import AgentBase
+from openhands.sdk.context.agent_context import AgentContext
 from openhands.sdk.conversation import Conversation, LocalConversation
 from openhands.sdk.conversation.impl.local_conversation import (
     ACP_INFLIGHT_PROMPT_USER_MESSAGE_ID,
@@ -19,16 +20,20 @@ from openhands.sdk.conversation.types import (
     ConversationCallbackType,
     ConversationTokenCallbackType,
 )
+from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.event.llm_convertible import MessageEvent, SystemPromptEvent
+from openhands.sdk.hooks.config import HookConfig
 from openhands.sdk.llm import LLM, Message, TextContent
+from openhands.sdk.skills import KeywordTrigger, Skill
+from tests.command_utils import python_command
 
 
 class SendMessageDummyAgent(AgentBase):
-    def __init__(self):
+    def __init__(self, agent_context: AgentContext | None = None):
         llm = LLM(
             model="gpt-4o-mini", api_key=SecretStr("test-key"), usage_id="test-llm"
         )
-        super().__init__(llm=llm, tools=[])
+        super().__init__(llm=llm, tools=[], agent_context=agent_context)
 
     def init_state(
         self, state: ConversationState, on_event: ConversationCallbackType
@@ -514,18 +519,32 @@ async def test_acp_arun_recovers_when_persisted_cursor_is_missing(tmp_path):
 async def test_acp_arun_sends_stop_hook_feedback_to_acp(tmp_path):
     """ACP stop-hook feedback should be queued as the next prompt."""
 
+    stop_calls = tmp_path / "stop_calls"
+    stop_calls.write_text("0")
+    deny_first = python_command(
+        "import json, sys; from pathlib import Path; "
+        f"p = Path({str(stop_calls)!r}); n = int(p.read_text()); "
+        "p.write_text(str(n + 1)); "
+        "print(json.dumps({'decision': 'deny', "
+        "'additionalContext': 'please continue'} if n == 0 "
+        "else {'decision': 'allow'})); "
+        "sys.exit(2 if n == 0 else 0)"
+    )
     agent = ACPAgent(acp_command=["echo", "test"])
     conversation = LocalConversation(
         agent=agent,
         workspace=str(tmp_path),
         max_iteration_per_run=3,
         stuck_detection=False,
+        hook_config=HookConfig.from_dict(
+            {
+                "hooks": {
+                    "Stop": [{"hooks": [{"type": "command", "command": deny_first}]}]
+                }
+            }
+        ),
     )
     conversation.send_message("initial request")
-
-    hook = MagicMock()
-    hook.run_stop.side_effect = [(False, "please continue"), (True, None)]
-    conversation._hook_processor = hook
     prompts_seen: list[str] = []
 
     def user_text(event: MessageEvent | None) -> str:
@@ -550,7 +569,7 @@ async def test_acp_arun_sends_stop_hook_feedback_to_acp(tmp_path):
     ):
         await asyncio.wait_for(conversation.arun(), timeout=1.0)
 
-    assert hook.run_stop.call_count == 2
+    assert stop_calls.read_text() == "2"
     assert prompts_seen == [
         "initial request",
         "[Stop hook feedback] please continue",
@@ -849,3 +868,193 @@ async def test_acp_arun_leaves_queued_message_idle_at_iteration_cap(tmp_path):
 
     assert prompts_seen == ["initial request"]
     assert conversation.state.execution_status == ConversationExecutionStatus.IDLE
+
+
+# --- Skill activation wiring -------------------------------------------------
+# Characterization tests for the skill-activation block in
+# LocalConversation.send_message(). AgentContext.get_user_message_suffix() has
+# its own unit tests; these pin the conversation-level contract: which fields
+# of the MessageEvent carry the activation, what happens to the user's own
+# text, and how ConversationState remembers activations across turns.
+
+
+def _python_tips_skill() -> Skill:
+    return Skill(
+        name="python_tips",
+        content="Use list comprehensions for better performance.",
+        source="python-tips.md",
+        trigger=KeywordTrigger(keywords=["python", "performance"]),
+    )
+
+
+def test_send_message_activates_skill_on_trigger_match():
+    """A keyword match wires the skill into the event and conversation state."""
+    agent = SendMessageDummyAgent(
+        agent_context=AgentContext(skills=[_python_tips_skill()])
+    )
+    conversation = Conversation(agent=agent)
+
+    user_text = "How can I improve my Python code performance?"
+    conversation.send_message(user_text)
+
+    user_event = conversation.state.events[-1]
+    assert isinstance(user_event, MessageEvent)
+
+    # The user's own message is not rewritten ...
+    assert len(user_event.llm_message.content) == 1
+    assert isinstance(user_event.llm_message.content[0], TextContent)
+    assert user_event.llm_message.content[0].text == user_text
+
+    # ... the recalled knowledge rides alongside it in extended_content.
+    assert len(user_event.extended_content) == 1
+    assert "Use list comprehensions" in user_event.extended_content[0].text
+    assert user_event.activated_skills == ["python_tips"]
+
+    # The state records the activation so later turns can skip the skill.
+    assert conversation.state.activated_knowledge_skills == ["python_tips"]
+
+    # The fold into the LLM payload happens at to_llm_message() time.
+    llm_message = user_event.to_llm_message()
+    assert len(llm_message.content) == 2
+    assert isinstance(llm_message.content[0], TextContent)
+    assert llm_message.content[0].text == user_text
+    assert isinstance(llm_message.content[1], TextContent)
+    assert llm_message.content[1].text == user_event.extended_content[0].text
+
+
+def test_send_message_skips_already_activated_skill():
+    """A skill fires once per conversation, not once per matching message."""
+    agent = SendMessageDummyAgent(
+        agent_context=AgentContext(skills=[_python_tips_skill()])
+    )
+    conversation = Conversation(agent=agent)
+
+    conversation.send_message("Tell me about python performance")
+    conversation.send_message("More python tips please")
+
+    user_events = [
+        e
+        for e in conversation.state.events
+        if isinstance(e, MessageEvent) and e.source == "user"
+    ]
+    first_event, second_event = user_events
+
+    assert first_event.activated_skills == ["python_tips"]
+    assert len(first_event.extended_content) == 1
+
+    assert second_event.activated_skills == []
+    assert second_event.extended_content == []
+
+    # Recorded once, not duplicated.
+    assert conversation.state.activated_knowledge_skills == ["python_tips"]
+
+
+def test_send_message_without_trigger_match_leaves_event_plain():
+    """No keyword match: the event carries no activation and state stays empty."""
+    agent = SendMessageDummyAgent(
+        agent_context=AgentContext(skills=[_python_tips_skill()])
+    )
+    conversation = Conversation(agent=agent)
+
+    conversation.send_message("How do I write JavaScript code?")
+
+    user_event = conversation.state.events[-1]
+    assert isinstance(user_event, MessageEvent)
+    assert user_event.activated_skills == []
+    assert user_event.extended_content == []
+    assert conversation.state.activated_knowledge_skills == []
+
+
+def test_send_message_without_agent_context_leaves_event_plain():
+    """No agent_context: the activation block is a no-op."""
+    agent = SendMessageDummyAgent()
+    conversation = Conversation(agent=agent)
+
+    conversation.send_message("Tell me about python performance")
+
+    user_event = conversation.state.events[-1]
+    assert isinstance(user_event, MessageEvent)
+    assert user_event.activated_skills == []
+    assert user_event.extended_content == []
+    assert conversation.state.activated_knowledge_skills == []
+
+
+def test_send_message_activates_all_matching_skills():
+    """Every matching skill activates on the same message."""
+    testing_skill = Skill(
+        name="testing_framework",
+        content="Use pytest for comprehensive testing with fixtures.",
+        source="testing-framework.md",
+        trigger=KeywordTrigger(keywords=["testing", "pytest"]),
+    )
+    agent = SendMessageDummyAgent(
+        agent_context=AgentContext(skills=[_python_tips_skill(), testing_skill])
+    )
+    conversation = Conversation(agent=agent)
+
+    conversation.send_message("I need help with python testing using pytest")
+
+    user_event = conversation.state.events[-1]
+    assert isinstance(user_event, MessageEvent)
+    # Activation order is deterministic: AgentContext.skills declaration order.
+    assert user_event.activated_skills == ["python_tips", "testing_framework"]
+    # All matched skills are merged into a single extended_content block.
+    assert len(user_event.extended_content) == 1
+    assert "Use list comprehensions" in user_event.extended_content[0].text
+    assert "Use pytest" in user_event.extended_content[0].text
+    assert conversation.state.activated_knowledge_skills == [
+        "python_tips",
+        "testing_framework",
+    ]
+
+
+def test_send_message_user_message_suffix_without_skill_match():
+    """A static user_message_suffix reaches extended_content with no activation."""
+    agent = SendMessageDummyAgent(
+        agent_context=AgentContext(user_message_suffix="Always cite your sources.")
+    )
+    conversation = Conversation(agent=agent)
+
+    conversation.send_message("How do I write JavaScript code?")
+
+    user_event = conversation.state.events[-1]
+    assert isinstance(user_event, MessageEvent)
+    assert user_event.activated_skills == []
+    assert [c.text for c in user_event.extended_content] == [
+        "Always cite your sources."
+    ]
+    assert conversation.state.activated_knowledge_skills == []
+
+
+def test_user_message_reaches_callbacks_before_its_state_update(tmp_path):
+    """Callbacks see a user message before the last_user_message_id update.
+
+    The agent server wires on_state_change to the conversation's own callback
+    chain, so the update is appended (and published) as an event too. Callbacks
+    must observe events in the order they were persisted.
+    """
+    seen: list = []
+    conversation = LocalConversation(
+        agent=SendMessageDummyAgent(),
+        workspace=str(tmp_path),
+        persistence_dir=str(tmp_path / "conv"),
+        callbacks=[seen.append],
+        visualizer=None,
+    )
+    conversation._state.set_on_state_change(conversation._on_event)
+    seen.clear()
+
+    conversation.send_message("hello")
+
+    persisted_ids = [e.id for e in conversation.state.events]
+    seen_ids = [e.id for e in seen]
+    assert seen_ids == persisted_ids[-len(seen_ids) :]
+    kinds = [
+        (type(e).__name__, getattr(e, "key", None))
+        for e in seen
+        if isinstance(e, (MessageEvent, ConversationStateUpdateEvent))
+    ]
+    assert kinds[:2] == [
+        ("MessageEvent", None),
+        ("ConversationStateUpdateEvent", "last_user_message_id"),
+    ]

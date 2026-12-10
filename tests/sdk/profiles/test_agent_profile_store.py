@@ -140,6 +140,29 @@ def test_load_migrates_untouched_v1_default_tools(
     assert profile.tools is None
 
 
+def test_load_migrates_v1_default_embedded_skills(
+    agent_store: AgentProfileStore,
+) -> None:
+    """The legacy profile shape that Agent Canvas must be able to edit."""
+    (agent_store.base_dir / "default.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "name": "default",
+                "revision": 0,
+                "llm_profile_ref": "default",
+                "skills": [],
+            }
+        )
+    )
+
+    profile = agent_store.load("default")
+
+    assert profile.schema_version == AGENT_PROFILE_SCHEMA_VERSION
+    assert isinstance(profile, OpenHandsAgentProfile)
+    assert profile.disabled_skills == []
+
+
 def test_save_persists_id_inside_file(
     agent_store: AgentProfileStore, openhands_profile: OpenHandsAgentProfile
 ) -> None:
@@ -333,6 +356,17 @@ def test_rename_same_name_missing_raises(agent_store: AgentProfileStore) -> None
         agent_store.rename("ghost", "ghost")
 
 
+def test_rename_case_only_change(
+    agent_store: AgentProfileStore, openhands_profile: OpenHandsAgentProfile
+) -> None:
+    agent_store.save(openhands_profile)
+
+    agent_store.rename("oh", "OH")
+
+    assert agent_store.list() == ["OH.json"]
+    assert agent_store.load("OH").name == "OH"
+
+
 def test_rename_invalid_name_raises(
     agent_store: AgentProfileStore, openhands_profile: OpenHandsAgentProfile
 ) -> None:
@@ -384,6 +418,7 @@ def test_list_summaries_projects_only_fk_fields(
         "agent_kind",
         "revision",
         "llm_profile_ref",
+        "available_llm_profile_refs",
         "mcp_server_refs",
     }
 
@@ -414,6 +449,24 @@ def test_list_summaries_skips_invalid_filename(
     (agent_store.base_dir / "bad@name.json").write_text('{"name": "x"}')
 
     assert [s["name"] for s in agent_store.list_summaries()] == ["oh"]
+
+
+def test_list_summaries_skips_undecodable_file(
+    agent_store: AgentProfileStore, openhands_profile: OpenHandsAgentProfile
+) -> None:
+    agent_store.save(openhands_profile)
+    (agent_store.base_dir / "binary.json").write_bytes(b"\xff\xfe\x00garbage")
+
+    assert [s["name"] for s in agent_store.list_summaries()] == ["oh"]
+
+
+def test_set_llm_profile_ref_skips_undecodable_file(
+    agent_store: AgentProfileStore,
+) -> None:
+    (agent_store.base_dir / "binary.json").write_bytes(b"\xff\xfe\x00garbage")
+
+    # A corrupt file must not abort the cascade for the profiles that are fine.
+    agent_store.set_llm_profile_ref("binary", "new")
 
 
 # ── max_profiles ────────────────────────────────────────────────────────────

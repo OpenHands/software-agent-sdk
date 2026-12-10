@@ -3,6 +3,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from litellm.exceptions import (
     APIConnectionError,
+    APIError,
     ContextWindowExceededError,
     RateLimitError,
 )
@@ -15,12 +16,22 @@ from litellm.types.utils import (
 )
 from pydantic import SecretStr
 
-from openhands.sdk.llm import LLM, FallbackStrategy, Message, TextContent
+from openhands.sdk.agent import Agent
+from openhands.sdk.conversation.impl.local_conversation import LocalConversation
+from openhands.sdk.llm import (
+    LLM,
+    FallbackStrategy,
+    LLMCallContext,
+    Message,
+    TextContent,
+)
 from openhands.sdk.llm.exceptions import (
     LLMContextWindowExceedError,
+    LLMRateLimitError,
     LLMServiceUnavailableError,
 )
-from openhands.sdk.llm.llm import LLMCallContext
+from openhands.sdk.llm.llm_profile_store import LLMProfileStore
+from openhands.sdk.utils.cipher import Cipher
 
 
 def _get_mock_response(content: str = "ok", model: str = "gpt-4o") -> ModelResponse:
@@ -58,7 +69,7 @@ _MSGS = [Message(role="user", content=[TextContent(text="hi")])]
 def _patch_resolve(primary: LLM, fallback_instances: list[LLM]):
     """Pre-populate the resolved fallback cache, bypassing LLMProfileStore."""
     assert primary.fallback_strategy is not None
-    primary.fallback_strategy._resolved = fallback_instances
+    primary.fallback_strategy._resolved = {None: fallback_instances}
 
 
 @patch("openhands.sdk.llm.llm.litellm_completion")
@@ -118,6 +129,167 @@ def test_all_fallbacks_fail_raises_primary_error(mock_comp):
     # LLMServiceUnavailableError by map_provider_exception
     with pytest.raises(LLMServiceUnavailableError):
         _ = primary.completion(_MSGS)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("quota_code", ["usage_limit_reached", "insufficient_quota"])
+@patch("openhands.sdk.llm.llm.litellm_acompletion", new_callable=AsyncMock)
+@patch("openhands.sdk.llm.llm.litellm_completion")
+async def test_quota_exhaustion_fails_over_without_retries(
+    mock_comp, mock_acomp, use_async, quota_code
+):
+    """A hard quota error must fail over immediately, not retry the primary.
+
+    ``usage_limit_reached`` is deterministic (won't recover until the limit
+    resets/raises), so the retry loop should skip retries and hand control to
+    the FallbackStrategy on the first attempt.
+    """
+    primary_error = RateLimitError(
+        message=(
+            f'RateLimitError: OpenAIException - {{"error":{{"type":"{quota_code}",'
+            '"message":"The usage limit has been reached","plan_type":"team"}}'
+        ),
+        llm_provider="openai",
+        model="gpt-5.6-sol",
+    )
+
+    def side_effect(**kwargs):
+        if kwargs.get("model") == "gpt-5.6-sol":
+            raise primary_error
+        return _get_mock_response("fallback ok", model="fallback-model")
+
+    mock_comp.side_effect = side_effect
+    mock_acomp.side_effect = side_effect
+
+    fb = _get_llm("fallback-model")
+    strategy = FallbackStrategy(fallback_llms=["fallback-profile"])
+    # num_retries > 0 proves the quota error is not retried before fallback.
+    primary = LLM(
+        model="gpt-5.6-sol",
+        api_key=SecretStr("k"),
+        usage_id="test-gpt-5.6-sol",
+        fallback_strategy=strategy,
+        num_retries=3,
+        retry_min_wait=0,
+        retry_max_wait=0,
+    )
+    _patch_resolve(primary, [fb])
+
+    resp = await primary.acompletion(_MSGS) if use_async else primary.completion(_MSGS)
+    content = resp.message.content[0]
+    assert isinstance(content, TextContent)
+    assert content.text == "fallback ok"
+    # Primary was attempted exactly once (no retries), then the fallback.
+    assert mock_comp.call_count + mock_acomp.await_count == 2
+    assert mock_comp.call_args.kwargs["model"] == "fallback-model"
+    if use_async:
+        assert mock_acomp.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@patch("openhands.sdk.llm.llm.litellm_acompletion", new_callable=AsyncMock)
+@patch("openhands.sdk.llm.llm.litellm_completion")
+async def test_transient_quota_rate_limit_still_retries(
+    mock_comp, mock_acomp, use_async
+):
+    """A transient provider quota is still retried before any fallback."""
+    transient = RateLimitError(
+        message=(
+            "Quota exceeded for quota metric Generate Content API requests per minute"
+        ),
+        llm_provider="vertex_ai",
+        model="gemini-test",
+    )
+    mock_comp.side_effect = transient
+    mock_acomp.side_effect = transient
+
+    fb = _get_llm("fallback-model")
+    strategy = FallbackStrategy(fallback_llms=["fallback-profile"])
+    primary = LLM(
+        model="gemini-test",
+        api_key=SecretStr("k"),
+        usage_id="test-gemini",
+        fallback_strategy=strategy,
+        num_retries=2,
+        retry_min_wait=0,
+        retry_max_wait=0,
+        retry_multiplier=0,
+    )
+    _patch_resolve(primary, [fb])
+
+    with pytest.raises(LLMRateLimitError):
+        if use_async:
+            await primary.acompletion(_MSGS)
+        else:
+            primary.completion(_MSGS)
+    # num_retries=2 → 2 primary attempts, then 1 fallback attempt (which also
+    # fails). This proves the transient 429 was retried before fallback.
+    assert mock_comp.call_count + mock_acomp.await_count == 3
+    assert mock_comp.call_args.kwargs["model"] == "fallback-model"
+    if use_async:
+        assert mock_acomp.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("denied_model", ["gpt-4o", "fallback-model"])
+@pytest.mark.parametrize(
+    "message",
+    [
+        '{"error":{"type":"budget_exceeded","message":"Team limit reached"}}',
+        "Budget has been exceeded! User=u, Team=t. Current cost: 2, Max budget: 1",
+    ],
+)
+@patch("openhands.sdk.llm.llm.litellm_acompletion", new_callable=AsyncMock)
+@patch("openhands.sdk.llm.llm.litellm_completion")
+async def test_budget_denial_stops_retries_and_fallbacks(
+    mock_comp, mock_acomp, use_async, denied_model, message
+):
+    attempted_models = []
+
+    def complete(**kwargs):
+        model = kwargs["model"]
+        attempted_models.append(model)
+        if model == denied_model:
+            raise RateLimitError(message=message, llm_provider="openai", model=model)
+        if model == "gpt-4o":
+            raise APIConnectionError(message="down", llm_provider="openai", model=model)
+        return _get_mock_response("must not bypass the budget", model=model)
+
+    mock_comp.side_effect = complete
+    mock_acomp.side_effect = complete
+    primary = LLM(
+        model="gpt-4o",
+        api_key=SecretStr("k"),
+        usage_id="test-budget",
+        fallback_strategy=FallbackStrategy(fallback_llms=["first", "second"]),
+        num_retries=3 if denied_model == "gpt-4o" else 1,
+        retry_min_wait=0,
+        retry_max_wait=0,
+        retry_multiplier=0,
+    )
+    first_fallback = LLM(
+        model="fallback-model",
+        api_key=SecretStr("k"),
+        usage_id="test-budget-fallback",
+        num_retries=3,
+        retry_min_wait=0,
+        retry_max_wait=0,
+        retry_multiplier=0,
+    )
+    _patch_resolve(primary, [first_fallback, _get_llm("second-fallback")])
+
+    with pytest.raises(LLMRateLimitError, match="budget|Budget"):
+        if use_async:
+            await primary.acompletion(_MSGS)
+        else:
+            primary.completion(_MSGS)
+
+    assert attempted_models == (
+        ["gpt-4o"] if denied_model == "gpt-4o" else ["gpt-4o", "fallback-model"]
+    )
 
 
 @patch("openhands.sdk.llm.llm.litellm_completion")
@@ -313,6 +485,153 @@ def test_fallback_profiles_resolved_via_store(mock_comp, tmp_path):
     assert content.text == "from store"
 
 
+_FALLBACK_KEY = "sk-fallback-plaintext"
+
+
+def _encrypted_fallback_strategy(profile_dir, cipher: Cipher) -> FallbackStrategy:
+    LLMProfileStore(base_dir=profile_dir, cipher=cipher).save(
+        "encrypted-fallback",
+        _get_llm("claude-sonnet-4-20250514").model_copy(
+            update={"api_key": SecretStr(_FALLBACK_KEY)}
+        ),
+        include_secrets=True,
+    )
+    stored = (profile_dir / "encrypted-fallback.json").read_text()
+    assert _FALLBACK_KEY not in stored
+    return FallbackStrategy(
+        fallback_llms=["encrypted-fallback"], profile_store_dir=profile_dir
+    )
+
+
+def _primary_down_fallback_key(mock_comp) -> list[str | None]:
+    """Fail the primary model and record the API key each fallback call sent."""
+    keys: list[str | None] = []
+
+    def side_effect(**kwargs):
+        if kwargs.get("model") == "gpt-4o":
+            raise APIConnectionError(
+                message="down", llm_provider="openai", model="gpt-4o"
+            )
+        keys.append(kwargs.get("api_key"))
+        return _get_mock_response("from fallback", model="claude-sonnet-4-20250514")
+
+    mock_comp.side_effect = side_effect
+    return keys
+
+
+@patch("openhands.sdk.llm.llm.litellm_completion")
+def test_call_context_cipher_decrypts_encrypted_fallback_profile(mock_comp, tmp_path):
+    """#4558: the fallback gets the profile's plaintext key, not its ciphertext."""
+    cipher = Cipher("server-secret-key")
+    strategy = _encrypted_fallback_strategy(tmp_path, cipher)
+    primary = _get_llm("gpt-4o", fallback_strategy=strategy)
+    keys = _primary_down_fallback_key(mock_comp)
+
+    primary.completion(_MSGS, call_context=LLMCallContext(cipher=cipher))
+
+    assert keys == [_FALLBACK_KEY]
+
+
+@patch("openhands.sdk.llm.llm.litellm_completion")
+def test_conversation_cipher_reaches_fallback_profiles(mock_comp, tmp_path):
+    """A conversation's run decrypts its agent LLM's fallback profiles."""
+    cipher = Cipher("server-secret-key")
+    strategy = _encrypted_fallback_strategy(tmp_path / "profiles", cipher)
+    keys = _primary_down_fallback_key(mock_comp)
+    conversation = LocalConversation(
+        agent=Agent(llm=_get_llm("gpt-4o", fallback_strategy=strategy), tools=[]),
+        workspace=tmp_path / "workspace",
+        cipher=cipher,
+    )
+    try:
+        conversation.send_message("hi")
+        conversation.run()
+    finally:
+        conversation.close()
+
+    assert keys == [_FALLBACK_KEY]
+
+
+@patch("openhands.sdk.llm.llm.litellm_completion")
+def test_conversations_sharing_an_llm_keep_their_own_cipher(mock_comp, tmp_path):
+    """Two conversations can share an agent's LLM. The second one must not
+    replace the cipher the first decrypts its fallback profiles with."""
+    cipher = Cipher("first-conversation-key")
+    strategy = _encrypted_fallback_strategy(tmp_path / "profiles", cipher)
+    agent = Agent(llm=_get_llm("gpt-4o", fallback_strategy=strategy), tools=[])
+    keys = _primary_down_fallback_key(mock_comp)
+    first = LocalConversation(agent=agent, workspace=tmp_path / "a", cipher=cipher)
+    second = LocalConversation(
+        agent=agent,
+        workspace=tmp_path / "b",
+        cipher=Cipher("second-conversation-key"),
+    )
+    try:
+        for conversation in (first, second, first):
+            agent.llm.completion(
+                _MSGS, call_context=conversation.get_llm_call_context()
+            )
+    finally:
+        first.close()
+        second.close()
+
+    # The second conversation's key cannot decrypt the profile; the first's
+    # still can afterwards.
+    assert keys == [_FALLBACK_KEY, None, _FALLBACK_KEY]
+
+
+@patch("openhands.sdk.llm.llm.litellm_completion")
+def test_a_sub_agent_conversation_inherits_the_parents_cipher(mock_comp, tmp_path):
+    """TaskManager and delegate build the child conversation without a cipher
+    and hand it the parent's call context."""
+    cipher = Cipher("server-secret-key")
+    strategy = _encrypted_fallback_strategy(tmp_path / "profiles", cipher)
+    parent_llm = _get_llm("gpt-4o", fallback_strategy=strategy)
+    keys = _primary_down_fallback_key(mock_comp)
+    parent = LocalConversation(
+        agent=Agent(llm=parent_llm, tools=[]),
+        workspace=tmp_path / "parent",
+        cipher=cipher,
+    )
+    child_llm = parent_llm.model_copy(update={"usage_id": "sub-agent"})
+    child = LocalConversation(
+        agent=Agent(llm=child_llm, tools=[]),
+        workspace=tmp_path / "child",
+        _parent_llm_call_context=parent.get_llm_call_context(),
+    )
+    try:
+        child_llm.completion(_MSGS, call_context=child.get_llm_call_context())
+    finally:
+        child.close()
+        parent.close()
+
+    assert keys == [_FALLBACK_KEY]
+
+
+def test_a_child_context_keeps_its_parents_cipher_unless_given_its_own():
+    parent_cipher, own_cipher = Cipher("parent-key"), Cipher("own-key")
+    parent = LLMCallContext(cipher=parent_cipher)
+
+    assert parent.for_conversation("child").cipher is parent_cipher
+    assert parent.for_conversation("child", cipher=own_cipher).cipher is own_cipher
+
+
+def test_fallbacks_are_resolved_per_cipher(tmp_path):
+    cipher = Cipher("server-secret-key")
+    strategy = _encrypted_fallback_strategy(tmp_path, cipher)
+
+    decrypted = next(strategy._iter_fallbacks(cipher))
+
+    assert decrypted.api_key is not None
+    assert decrypted.api_key.get_secret_value() == _FALLBACK_KEY
+    assert next(strategy._iter_fallbacks(cipher)) is decrypted
+    # A caller without the cipher never gets what the cipher decrypted.
+    without_cipher = next(strategy._iter_fallbacks())
+    assert without_cipher is not decrypted
+    assert without_cipher.api_key is not None
+    assert without_cipher.api_key.get_secret_value() != _FALLBACK_KEY
+
+
 # =========================================================================
 # Async error-handling parity tests (acompletion / aresponses)
 # =========================================================================
@@ -490,11 +809,12 @@ def test_completion_fallback_receives_call_context(mock_comp):
     def side_effect(**kwargs):
         if kwargs.get("model") == "gpt-4o":
             raise primary_error
-        return _get_mock_response("fb ok", model="fb")
+        return _get_mock_response("fb ok", model="gpt-4o-mini")
 
     mock_comp.side_effect = side_effect
 
-    fb = _get_llm("fb")
+    # OpenAI fallback so prompt_cache_key is supported and forwarded.
+    fb = _get_llm("gpt-4o-mini")
     strategy = FallbackStrategy(fallback_llms=["fb-profile"])
     primary = _get_llm("gpt-4o", fallback_strategy=strategy)
     _patch_resolve(primary, [fb])
@@ -517,7 +837,7 @@ def test_responses_fallback_receives_call_context(mock_resp):
     fallback_response = ResponsesAPIResponse(
         id="resp-fb",
         created_at=1,
-        model="fb",
+        model="gpt-4o-mini",
         object="response",
         output=[
             {
@@ -542,7 +862,8 @@ def test_responses_fallback_receives_call_context(mock_resp):
 
     mock_resp.side_effect = side_effect
 
-    fb = _get_llm("fb")
+    # OpenAI fallback so prompt_cache_key is supported and forwarded.
+    fb = _get_llm("gpt-4o-mini")
     strategy = FallbackStrategy(fallback_llms=["fb-profile"])
     primary = _get_llm("gpt-4o", fallback_strategy=strategy)
     _patch_resolve(primary, [fb])
@@ -563,9 +884,10 @@ async def test_acompletion_fallback_receives_call_context(mock_acomp, mock_comp)
     mock_acomp.side_effect = APIConnectionError(
         message="down", llm_provider="openai", model="gpt-4o"
     )
-    mock_comp.return_value = _get_mock_response("fb ok", model="fb")
+    mock_comp.return_value = _get_mock_response("fb ok", model="gpt-4o-mini")
 
-    fb = _get_llm("fb")
+    # OpenAI fallback so prompt_cache_key is supported and forwarded.
+    fb = _get_llm("gpt-4o-mini")
     strategy = FallbackStrategy(fallback_llms=["fb-profile"])
     primary = _get_llm("gpt-4o", fallback_strategy=strategy)
     _patch_resolve(primary, [fb])
@@ -589,7 +911,7 @@ async def test_aresponses_fallback_receives_call_context(mock_aresp, mock_resp):
     fallback_response = ResponsesAPIResponse(
         id="resp-fb",
         created_at=1,
-        model="fb",
+        model="gpt-4o-mini",
         object="response",
         output=[
             {
@@ -608,7 +930,8 @@ async def test_aresponses_fallback_receives_call_context(mock_aresp, mock_resp):
     )
     mock_resp.return_value = fallback_response
 
-    fb = _get_llm("fb")
+    # OpenAI fallback so prompt_cache_key is supported and forwarded.
+    fb = _get_llm("gpt-4o-mini")
     strategy = FallbackStrategy(fallback_llms=["fb-profile"])
     primary = _get_llm("gpt-4o", fallback_strategy=strategy)
     _patch_resolve(primary, [fb])
@@ -619,3 +942,19 @@ async def test_aresponses_fallback_receives_call_context(mock_aresp, mock_resp):
     fb_call_kwargs = mock_resp.call_args_list[-1].kwargs
     assert fb_call_kwargs.get("prompt_cache_key") == "cache-abc"
     assert fb_call_kwargs["extra_headers"]["x-litellm-session-id"] == "sess-xyz"
+
+
+@pytest.mark.parametrize(
+    "status", [408, 409, 429, 501, 505, 520, 522, 524, 599, 402, 403, 405, 406, 410]
+)
+def test_fallback_respects_provider_http_status(status):
+    strategy = FallbackStrategy(fallback_llms=["backup"])
+    error = APIError(
+        status_code=status,
+        message="Provider request failed",
+        llm_provider="openai",
+        model="gpt-4o",
+    )
+    assert strategy.should_fallback(error) is (
+        status in (408, 409, 429) or status >= 500
+    )

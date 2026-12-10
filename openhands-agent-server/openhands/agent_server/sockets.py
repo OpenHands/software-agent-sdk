@@ -5,40 +5,45 @@ These endpoints are separate from the main API routes to handle WebSocket-specif
 authentication.  Three auth methods are supported (highest to lowest precedence):
 
 1. **First-message auth** (recommended): The client sends
+   ``{"type": "auth", "token": "<jwt>"}`` (a signed JWT with the ``api`` scope) or
    ``{"type": "auth", "session_api_key": "..."}`` as the very first WebSocket
    frame after the connection opens.  This keeps tokens out of URLs and
    therefore out of reverse-proxy / load-balancer access logs.
-2. Query parameter ``session_api_key`` — deprecated, kept for backwards compat.
-3. ``X-Session-API-Key`` header — for non-browser clients.
+2. Credentials on the upgrade request — deprecated, kept for backwards compat:
+   the ``session_api_key`` query parameter, the ``X-Session-API-Key`` header or
+   the ``Authorization: Bearer <jwt>`` header. Browsers cannot set headers on a
+   WebSocket, so only non-browser clients can use the headers; first-message
+   auth works for every client.
 """
 
 import asyncio
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import (
     APIRouter,
+    Depends,
     Query,
     WebSocket,
     WebSocketDisconnect,
 )
 from starlette.websockets import WebSocketState
 
-from openhands.agent_server.bash_service import (
-    BashEventService,
-    get_default_bash_event_service,
-)
-from openhands.agent_server.config import Config, get_default_config
-from openhands.agent_server.conversation_service import (
-    ConversationService,
-    CredentialBindingActivationRequired,
-    get_default_conversation_service,
+from openhands.agent_server.auth import authenticate
+from openhands.agent_server.bash_service import BashEventService
+from openhands.agent_server.config import Config
+from openhands.agent_server.conversation_service import ConversationService
+from openhands.agent_server.dependencies import (
+    get_config,
+    get_conversation_service,
+    get_server_bash_event_service,
 )
 from openhands.agent_server.event_router import normalize_datetime_to_server_timezone
+from openhands.agent_server.exceptions import CredentialBindingActivationRequired
 from openhands.agent_server.models import (
     BashError,
     BashEventBase,
@@ -48,58 +53,24 @@ from openhands.agent_server.models import (
 )
 from openhands.agent_server.pub_sub import MaxSubscribersError, Subscriber
 from openhands.sdk import Event, Message
+from openhands.sdk.event import StreamingDeltaEvent
+from openhands.sdk.event.conversation_state import (
+    FULL_STATE_KEY,
+    ConversationStateUpdateEvent,
+)
 from openhands.sdk.utils.paging import page_iterator
 
 
-sockets_router = APIRouter(prefix="/sockets", tags=["WebSockets"])
-conversation_service = get_default_conversation_service()
-bash_event_service = get_default_bash_event_service()
+conversation_sockets_router = APIRouter(prefix="/sockets", tags=["WebSockets"])
+bash_sockets_router = APIRouter(prefix="/sockets", tags=["WebSockets"])
 logger = logging.getLogger(__name__)
 
 
-def _get_config(websocket: WebSocket) -> Config:
-    """Return the Config associated with this FastAPI app instance.
-
-    This ensures WebSocket auth follows the same configuration as the REST API
-    when the agent server is used as a library (e.g., tests or when mounted into
-    another FastAPI app), rather than always reading environment defaults.
-    """
-    config = getattr(websocket.app.state, "config", None)
-    if isinstance(config, Config):
-        return config
-    return get_default_config()
-
-
-def _get_conversation_service(websocket: WebSocket) -> ConversationService:
-    """Return the ConversationService for this FastAPI app instance.
-
-    Looks up ``app.state.conversation_service`` at request time so that the
-    service delivered via ``POST /api/init`` (deferred-init / dormant mode)
-    is used instead of the module-level default captured at import. When
-    ``app.state`` is not configured (e.g. when sockets.py is imported as a
-    library without a lifespan), falls back to the module-level singleton,
-    which keeps the behaviour of existing tests that patch the module-level
-    variable.
-    """
-    service = getattr(websocket.app.state, "conversation_service", None)
-    if isinstance(service, ConversationService):
-        return service
-    return conversation_service
-
-
-def _get_bash_event_service(websocket: WebSocket) -> BashEventService:
-    """Return the BashEventService for this FastAPI app instance.
-
-    Looks up ``app.state.bash_event_service`` at request time so that the
-    service delivered via ``POST /api/init`` (deferred-init / dormant mode)
-    is used instead of the module-level default captured at import. When
-    ``app.state`` is not configured (e.g. when sockets.py is imported as a
-    library without a lifespan), falls back to the module-level singleton.
-    """
-    service = getattr(websocket.app.state, "bash_event_service", None)
-    if isinstance(service, BashEventService):
-        return service
-    return bash_event_service
+def _websocket_bearer_token(websocket: WebSocket) -> str | None:
+    scheme, _, credentials = websocket.headers.get("authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not credentials.strip():
+        return None
+    return credentials.strip()
 
 
 def _resolve_websocket_session_api_key(
@@ -133,36 +104,38 @@ _FIRST_MESSAGE_AUTH_TIMEOUT_SECONDS = 10
 async def _accept_authenticated_websocket(
     websocket: WebSocket,
     session_api_key: str | None,
+    config: Config,
 ) -> bool:
     """Authenticate and accept the socket, or close with an auth error.
 
     Authentication is attempted in the following order:
 
-    1. Query parameter / header (legacy, deprecated).
-    2. First-message auth — the client sends
-       ``{"type": "auth", "session_api_key": "..."}`` as the first frame.
+    1. Query parameter / ``X-Session-API-Key`` / ``Authorization: Bearer``
+       (all deprecated).
+    2. First-message auth — the client sends ``{"type": "auth", "token": "<jwt>"}``
+       or ``{"type": "auth", "session_api_key": "..."}`` as the first frame.
 
     The WebSocket is always *accepted* before first-message auth is attempted
     because raw WebSocket requires ``accept()`` before any frames can be read.
     """
-    config = _get_config(websocket)
-    resolved_key = _resolve_websocket_session_api_key(websocket, session_api_key)
-
-    # No auth configured — accept unconditionally.
-    if not config.session_api_keys:
+    # Nothing presented: only a server that requires no credential passes.
+    if authenticate(config) is not None:
         await websocket.accept()
         return True
 
-    # Legacy path: key supplied via query param or header.
-    if resolved_key is not None:
-        if resolved_key in config.session_api_keys:
+    resolved_key = _resolve_websocket_session_api_key(websocket, session_api_key)
+    bearer_token = _websocket_bearer_token(websocket)
+
+    # Credential supplied on the upgrade request (query param or headers).
+    if resolved_key is not None or bearer_token is not None:
+        if authenticate(config, resolved_key, bearer_token=bearer_token) is not None:
             logger.warning(
-                "session_api_key passed via query param or header is deprecated. "
-                "Use first-message auth instead."
+                "Credentials passed on the WebSocket upgrade request (query "
+                "param or headers) are deprecated. Use first-message auth instead."
             )
             await websocket.accept()
             return True
-        logger.warning("WebSocket authentication failed: invalid API key")
+        logger.warning("WebSocket authentication failed: invalid credential")
         await websocket.close(code=4001, reason="Authentication failed")
         return False
 
@@ -212,8 +185,17 @@ async def _accept_authenticated_websocket(
             websocket, code=4001, reason="Authentication failed"
         )
         return False
-    if data.get("session_api_key") not in config.session_api_keys:
-        logger.warning("WebSocket first-message auth failed: invalid API key")
+    presented_key = data.get("session_api_key")
+    presented_token = data.get("token")
+    if (
+        authenticate(
+            config,
+            presented_key if isinstance(presented_key, str) else None,
+            bearer_token=presented_token if isinstance(presented_token, str) else None,
+        )
+        is None
+    ):
+        logger.warning("WebSocket first-message auth failed: invalid credential")
         await _safe_close_websocket(
             websocket, code=4001, reason="Authentication failed"
         )
@@ -223,7 +205,7 @@ async def _accept_authenticated_websocket(
     return True
 
 
-@sockets_router.websocket("/events/{conversation_id}")
+@conversation_sockets_router.websocket("/events/{conversation_id}")
 async def events_socket(
     conversation_id: UUID,
     websocket: WebSocket,
@@ -256,6 +238,8 @@ async def events_socket(
             deprecated=True,
         ),
     ] = False,
+    config: Config = Depends(get_config),
+    conv_service: ConversationService = Depends(get_conversation_service),
 ):
     """WebSocket endpoint for conversation events.
 
@@ -276,11 +260,10 @@ async def events_socket(
             backward compatibility - if True and resend_mode is None, behaves
             as resend_mode='all'.
     """
-    if not await _accept_authenticated_websocket(websocket, session_api_key):
+    if not await _accept_authenticated_websocket(websocket, session_api_key, config):
         return
 
     logger.info(f"Event Websocket Connected: {conversation_id}")
-    conv_service = _get_conversation_service(websocket)
     try:
         event_service = await conv_service.get_event_service(conversation_id)
     except CredentialBindingActivationRequired:
@@ -294,10 +277,11 @@ async def events_socket(
         await websocket.close(code=4004, reason="Conversation not found")
         return
 
+    subscriber = _WebSocketSubscriber(
+        websocket, buffering=resend_mode is not None or resend_all
+    )
     try:
-        subscriber_id = await event_service.subscribe_to_events(
-            _WebSocketSubscriber(websocket)
-        )
+        subscriber_id = await event_service.subscribe_to_events(subscriber)
     except MaxSubscribersError:
         logger.warning(f"Subscriber limit reached for conversation {conversation_id}")
         await websocket.close(
@@ -326,7 +310,7 @@ async def events_socket(
         if effective_mode == "all":
             logger.info(f"Resending all events: {conversation_id}")
             async for event in page_iterator(event_service.search_events):
-                await _send_event(event, websocket)
+                await subscriber.send_replayed(event)
         elif effective_mode == "since":
             if not normalized_after_timestamp:
                 logger.warning(
@@ -342,7 +326,8 @@ async def events_socket(
                     event_service.search_events,
                     timestamp__gte=normalized_after_timestamp,
                 ):
-                    await _send_event(event, websocket)
+                    await subscriber.send_replayed(event)
+        await subscriber.go_live()
 
         # Listen for messages over the socket
         while True:
@@ -372,18 +357,18 @@ async def events_socket(
                     await websocket.send_json(dumped)
                     # Log after - if send event raises an error logging is handled
                     # in the except block
-                    logger.exception("error_in_subscription", stack_info=True)
+                    logger.exception("error_in_subscription")
                 except Exception:
                     # Sending the error event failed - likely a closed socket
                     logger.info("Event websocket disconnected")
-                    logger.debug("error_sending_error", exc_info=True, stack_info=True)
+                    logger.debug("error_sending_error")
                     await _safe_close_websocket(websocket)
                     return
     finally:
         await event_service.unsubscribe_from_events(subscriber_id)
 
 
-@sockets_router.websocket("/bash-events")
+@bash_sockets_router.websocket("/bash-events")
 async def bash_events_socket(
     websocket: WebSocket,
     session_api_key: Annotated[str | None, Query(alias="session_api_key")] = None,
@@ -404,6 +389,8 @@ async def bash_events_socket(
             deprecated=True,
         ),
     ] = False,
+    config: Config = Depends(get_config),
+    bash_service: BashEventService = Depends(get_server_bash_event_service),
 ):
     """WebSocket endpoint for bash events.
 
@@ -415,10 +402,9 @@ async def bash_events_socket(
             - None: Don't resend, just subscribe to new events
         resend_all: DEPRECATED. Use resend_mode='all' instead.
     """
-    if not await _accept_authenticated_websocket(websocket, session_api_key):
+    if not await _accept_authenticated_websocket(websocket, session_api_key, config):
         return
 
-    bash_service = _get_bash_event_service(websocket)
     logger.info("Bash Websocket Connected")
     try:
         subscriber_id = await bash_service.subscribe_to_events(
@@ -499,7 +485,7 @@ def _is_auth_control_message(data: object) -> bool:
     return (
         isinstance(data, dict)
         and data.get("type") == "auth"
-        and set(data) <= {"type", "session_api_key"}
+        and set(data) <= {"type", "session_api_key", "token"}
     )
 
 
@@ -513,6 +499,22 @@ async def _safe_close_websocket(
     except Exception:
         # WebSocket may already be closed or in inconsistent state
         logger.debug("WebSocket close failed (may already be closed)")
+
+
+# A peer that stopped reading must not hold up the DELETE or the shutdown.
+SUBSCRIBER_CLOSE_TIMEOUT_SECONDS = 5.0
+
+
+async def _close_subscribed_websocket(
+    websocket: WebSocket, code: int, reason: str
+) -> None:
+    try:
+        await asyncio.wait_for(
+            _safe_close_websocket(websocket, code=code, reason=reason),
+            timeout=SUBSCRIBER_CLOSE_TIMEOUT_SECONDS,
+        )
+    except TimeoutError:
+        logger.info("WebSocket close timed out; peer is not reading")
 
 
 def _is_websocket_connected(websocket: WebSocket) -> bool:
@@ -539,10 +541,45 @@ def _is_websocket_connected(websocket: WebSocket) -> bool:
 class _WebSocketSubscriber(Subscriber):
     """WebSocket subscriber for conversation events."""
 
+    # The live socket is what token streaming is for.
+    receives_streaming_deltas = True
+
     websocket: WebSocket
+    buffering: bool = False
+    _buffer: list[Event] = field(default_factory=list)
+    _replayed_ids: set[str] = field(default_factory=set)
 
     async def __call__(self, event: Event):
+        if self.buffering and not (
+            isinstance(event, StreamingDeltaEvent)
+            or (
+                isinstance(event, ConversationStateUpdateEvent)
+                and event.key == FULL_STATE_KEY
+            )
+        ):
+            self._buffer.append(event)
+            return
+        if event.id in self._replayed_ids:
+            return
         await _send_event(event, self.websocket)
+
+    async def close_connection(self, code: int, reason: str) -> None:
+        # The handler is parked in receive_json(); closing ends it too.
+        await _close_subscribed_websocket(self.websocket, code, reason)
+
+    async def on_initial_state(self, event: Event, log_length: int | None) -> None:  # noqa: ARG002
+        await _send_event(event, self.websocket)
+
+    async def send_replayed(self, event: Event) -> None:
+        self._replayed_ids.add(event.id)
+        await _send_event(event, self.websocket)
+
+    async def go_live(self) -> None:
+        while self._buffer:
+            event = self._buffer.pop(0)
+            if event.id not in self._replayed_ids:
+                await _send_event(event, self.websocket)
+        self.buffering = False
 
 
 async def _send_bash_event(event: BashEventBase, websocket: WebSocket):

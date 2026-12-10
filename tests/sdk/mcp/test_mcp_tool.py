@@ -33,7 +33,7 @@ class TestMCPToolObservation:
         result.content = [
             mcp.types.TextContent(type="text", text="Operation completed successfully")
         ]
-        result.isError = False
+        result.is_error = False
 
         observation = MCPToolObservation.from_call_tool_result(
             tool_name="test_tool", result=result
@@ -53,7 +53,7 @@ class TestMCPToolObservation:
         # Create mock MCP result
         result = MagicMock(spec=mcp.types.CallToolResult)
         result.content = [mcp.types.TextContent(type="text", text="Operation failed")]
-        result.isError = True
+        result.is_error = True
 
         observation = MCPToolObservation.from_call_tool_result(
             tool_name="test_tool", result=result
@@ -74,10 +74,10 @@ class TestMCPToolObservation:
         result.content = [
             mcp.types.TextContent(type="text", text="Here's the image:"),
             mcp.types.ImageContent(
-                type="image", data="base64data", mimeType="image/png"
+                type="image", data="base64data", mime_type="image/png"
             ),
         ]
-        result.isError = False
+        result.is_error = False
 
         observation = MCPToolObservation.from_call_tool_result(
             tool_name="test_tool", result=result
@@ -150,7 +150,7 @@ class TestMCPToolExecutor:
         mock_result.content = [
             mcp.types.TextContent(type="text", text="Success result")
         ]
-        mock_result.isError = False
+        mock_result.is_error = False
 
         # Mock action
         mock_action = MagicMock()
@@ -177,7 +177,7 @@ class TestMCPToolExecutor:
         mock_result.content = [
             mcp.types.TextContent(type="text", text="Error occurred")
         ]
-        mock_result.isError = True
+        mock_result.is_error = True
 
         # Mock action
         mock_action = MagicMock()
@@ -255,7 +255,7 @@ class TestMCPToolExecutor:
         mock_result.content = [
             mcp.types.TextContent(type="text", text="Success after reconnect")
         ]
-        mock_result.isError = False
+        mock_result.is_error = False
 
         mock_action = MagicMock()
         mock_action.model_dump.return_value = {"param": "value"}
@@ -364,7 +364,7 @@ class TestMCPTool:
         self.mock_mcp_tool: Mock = MagicMock(spec=mcp.types.Tool)
         self.mock_mcp_tool.name = "test_tool"
         self.mock_mcp_tool.description = "A test tool"
-        self.mock_mcp_tool.inputSchema = {
+        self.mock_mcp_tool.input_schema = {
             "type": "object",
             "properties": {"param": {"type": "string"}},
         }
@@ -404,7 +404,7 @@ class TestMCPTool:
         mock_tool_with_annotations = MagicMock(spec=mcp.types.Tool)
         mock_tool_with_annotations.name = "annotated_tool"
         mock_tool_with_annotations.description = "Tool with annotations"
-        mock_tool_with_annotations.inputSchema = {"type": "object"}
+        mock_tool_with_annotations.input_schema = {"type": "object"}
         mock_tool_with_annotations.annotations = ToolAnnotations(title="Annotated Tool")
         mock_tool_with_annotations.meta = {"version": "1.0"}
 
@@ -423,7 +423,7 @@ class TestMCPTool:
         mock_tool_no_desc = MagicMock(spec=mcp.types.Tool)
         mock_tool_no_desc.name = "no_desc_tool"
         mock_tool_no_desc.description = None
-        mock_tool_no_desc.inputSchema = {"type": "object"}
+        mock_tool_no_desc.input_schema = {"type": "object"}
         mock_tool_no_desc.annotations = None
         mock_tool_no_desc.meta = None
 
@@ -440,3 +440,85 @@ class TestMCPTool:
         assert isinstance(self.tool.executor, MCPToolExecutor)
         assert self.tool.executor.tool_name == "test_tool"
         assert self.tool.executor.client == self.mock_client
+
+
+def test_action_type_cache_is_bounded():
+    """A tool whose schema keeps changing must not grow the cache forever."""
+    from openhands.sdk.mcp.tool import (
+        _MCP_ACTION_TYPE_CACHE_MAX,
+        _create_mcp_action_type,
+        _mcp_dynamic_action_type,
+    )
+
+    for i in range(_MCP_ACTION_TYPE_CACHE_MAX + 50):
+        tool = mcp.types.Tool(
+            name="churning_tool",
+            description="d",
+            input_schema={
+                "type": "object",
+                "properties": {f"field_{i}": {"type": "string"}},
+            },
+        )
+        _create_mcp_action_type(tool)
+
+    assert len(_mcp_dynamic_action_type) <= _MCP_ACTION_TYPE_CACHE_MAX
+
+
+def test_action_type_cache_serializes_get_and_evict(monkeypatch):
+    """A cache hit must not observe a concurrent eviction of the same key.
+
+    Forces the exact interleaving a real race could produce: pause inside
+    the cache-hit path (after `.get()`, before `.move_to_end()`) and let a
+    second thread try to evict that same entry. Without the lock this
+    raises KeyError from `move_to_end`; with it, the second thread blocks
+    until the first thread's critical section completes.
+    """
+    import threading
+    import time
+    from collections import OrderedDict
+
+    import openhands.sdk.mcp.tool as tool_module
+
+    paused = threading.Event()
+
+    class PausingDict(OrderedDict):
+        def get(self, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003
+            result = super().get(*args, **kwargs)
+            if result is not None and not paused.is_set():
+                paused.set()
+                time.sleep(0.3)
+            return result
+
+    monkeypatch.setattr(tool_module, "_MCP_ACTION_TYPE_CACHE_MAX", 1)
+    monkeypatch.setattr(tool_module, "_mcp_dynamic_action_type", PausingDict())
+
+    shared_tool = mcp.types.Tool(
+        name="shared", description="d", input_schema={"type": "object"}
+    )
+    other_tool = mcp.types.Tool(
+        name="other", description="d", input_schema={"type": "object"}
+    )
+    tool_module._create_mcp_action_type(shared_tool)  # seed the cache
+
+    errors: list[Exception] = []
+
+    def hit():
+        try:
+            tool_module._create_mcp_action_type(shared_tool)
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+
+    def evict():
+        paused.wait(2.0)
+        try:
+            tool_module._create_mcp_action_type(other_tool)
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+
+    threads = [threading.Thread(target=hit), threading.Thread(target=evict)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(5.0)
+
+    assert not errors

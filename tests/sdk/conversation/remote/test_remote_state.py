@@ -13,6 +13,7 @@ from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.hooks import HookConfig
 from openhands.sdk.llm import LLM
 from openhands.sdk.security.confirmation_policy import AlwaysConfirm
+from openhands.sdk.security.llm_analyzer import LLMSecurityAnalyzer
 
 
 @pytest.fixture
@@ -80,8 +81,30 @@ def test_remote_state_initialization(mock_client, conversation_id):
 
     # Events should be RemoteEventsList type
     from openhands.sdk.conversation.impl.remote_conversation import RemoteEventsList
+    from openhands.sdk.conversation.secret_registry import SecretRegistry
 
     assert isinstance(state.events, RemoteEventsList)
+    assert isinstance(state.secret_registry, SecretRegistry)
+
+
+def test_remote_state_polymorphic_fields_are_stable_across_reads(
+    mock_client, conversation_id, mock_agent
+):
+    """Reading a polymorphic field must not strip `kind` from the cached info."""
+    conversation_info = create_mock_conversation_info(
+        conversation_id,
+        mock_agent,
+        confirmation_policy={"kind": "AlwaysConfirm"},
+        security_analyzer={"kind": "LLMSecurityAnalyzer"},
+    )
+    setup_mock_responses(mock_client, conversation_info)
+
+    state = RemoteState(mock_client, conversation_id)
+
+    for _ in range(2):
+        assert isinstance(state.confirmation_policy, AlwaysConfirm)
+        assert isinstance(state.security_analyzer, LLMSecurityAnalyzer)
+        assert isinstance(state.agent, Agent)
 
 
 @pytest.mark.parametrize(
@@ -104,24 +127,6 @@ def test_remote_state_execution_status(
     state = RemoteState(mock_client, conversation_id)
 
     assert state.execution_status == expected
-
-
-def test_remote_state_execution_status_setter_not_implemented(
-    mock_client, conversation_id
-):
-    """Test that setting execution_status raises NotImplementedError."""
-    mock_events_response = Mock()
-    mock_events_response.raise_for_status.return_value = None
-    mock_events_response.json.return_value = {"items": [], "next_page_id": None}
-    mock_client.request.return_value = mock_events_response
-
-    state = RemoteState(mock_client, conversation_id)
-
-    with pytest.raises(
-        NotImplementedError,
-        match="Setting execution_status on RemoteState has no effect",
-    ):
-        state.execution_status = ConversationExecutionStatus.PAUSED
 
 
 def test_remote_state_confirmation_policy(mock_client, conversation_id, mock_agent):

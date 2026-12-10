@@ -6,11 +6,29 @@ import warnings
 from unittest.mock import MagicMock, patch
 
 import pytest
+from litellm.types.llms.openai import (
+    InputTokensDetails,
+    OutputTokensDetails,
+    ResponseAPIUsage,
+    ResponsesAPIResponse,
+)
 from litellm.types.utils import ModelResponse, Usage
 from pydantic import BaseModel, Field, ValidationError
 
 from openhands.sdk.llm.utils.metrics import Metrics
-from openhands.sdk.llm.utils.telemetry import Telemetry, _safe_json
+from openhands.sdk.llm.utils.telemetry import (
+    Telemetry,
+    UsageSnapshot,
+    _safe_json,
+    normalize_usage,
+)
+
+
+def _snapshot(usage: Usage) -> UsageSnapshot:
+    """Normalize provider usage the way Telemetry does before recording it."""
+    snapshot = normalize_usage(usage)
+    assert snapshot is not None
+    return snapshot
 
 
 @pytest.fixture
@@ -22,7 +40,9 @@ def mock_metrics():
 @pytest.fixture
 def basic_telemetry(mock_metrics):
     """Create a basic Telemetry instance for testing."""
-    return Telemetry(model_name="gpt-4o", log_enabled=False, metrics=mock_metrics)
+    return Telemetry(
+        model_name="gpt-4o", completion_logging_enabled=False, metrics=mock_metrics
+    )
 
 
 @pytest.fixture
@@ -46,7 +66,7 @@ class TestTelemetryInitialization:
         telemetry = Telemetry(metrics=mock_metrics)
 
         assert telemetry.model_name == "unknown"
-        assert telemetry.log_enabled is False
+        assert telemetry.completion_logging_enabled is False
         assert telemetry.log_dir is None
         assert telemetry.input_cost_per_token is None
         assert telemetry.output_cost_per_token is None
@@ -56,7 +76,7 @@ class TestTelemetryInitialization:
         """Test Telemetry initialization with custom values."""
         telemetry = Telemetry(
             model_name="custom-model",
-            log_enabled=True,
+            completion_logging_enabled=True,
             log_dir="/tmp/logs",
             input_cost_per_token=0.001,
             output_cost_per_token=0.002,
@@ -64,7 +84,7 @@ class TestTelemetryInitialization:
         )
 
         assert telemetry.model_name == "custom-model"
-        assert telemetry.log_enabled is True
+        assert telemetry.completion_logging_enabled is True
         assert telemetry.log_dir == "/tmp/logs"
         assert telemetry.input_cost_per_token == 0.001
         assert telemetry.output_cost_per_token == 0.002
@@ -153,7 +173,7 @@ class TestTelemetryTokenUsage:
         """Test basic token usage recording."""
         usage = Usage(prompt_tokens=100, completion_tokens=50, total_tokens=150)
 
-        basic_telemetry._record_usage(usage, "test-id", 4096)
+        basic_telemetry._record_usage(_snapshot(usage), "test-id", 4096)
 
         assert len(basic_telemetry.metrics.token_usages) == 1
         token_usage = basic_telemetry.metrics.token_usages[0]
@@ -174,7 +194,7 @@ class TestTelemetryTokenUsage:
         mock_details.cached_tokens = 25
         usage.prompt_tokens_details = mock_details
 
-        basic_telemetry._record_usage(usage, "test-id", 4096)
+        basic_telemetry._record_usage(_snapshot(usage), "test-id", 4096)
 
         token_usage = basic_telemetry.metrics.token_usages[0]
         assert token_usage.cache_read_tokens == 25
@@ -183,16 +203,14 @@ class TestTelemetryTokenUsage:
         """Test token usage recording with cache write tokens."""
         from litellm import Usage
 
-        usage = Usage.model_construct(
+        usage = Usage(
             prompt_tokens=100,
             completion_tokens=50,
             total_tokens=150,
-            model_extra={"cache_creation_input_tokens": 30},
+            cache_creation_input_tokens=30,
         )
-        # Set the attribute that telemetry code expects
-        usage._cache_creation_input_tokens = 30
 
-        basic_telemetry._record_usage(usage, "test-id", 4096)
+        basic_telemetry._record_usage(_snapshot(usage), "test-id", 4096)
 
         token_usage = basic_telemetry.metrics.token_usages[0]
         assert token_usage.cache_write_tokens == 30
@@ -201,7 +219,7 @@ class TestTelemetryTokenUsage:
         """Test token usage recording with missing token counts."""
         usage = Usage()  # Empty usage
 
-        basic_telemetry._record_usage(usage, "test-id", 4096)
+        basic_telemetry._record_usage(_snapshot(usage), "test-id", 4096)
 
         token_usage = basic_telemetry.metrics.token_usages[0]
         assert token_usage.prompt_tokens == 0
@@ -220,7 +238,125 @@ class TestTelemetryTokenUsage:
         # This should raise a validation error at the telemetry level
         # The fix is applied at the LLM level before calling _record_usage
         with pytest.raises(ValidationError, match="Input should be a valid integer"):
-            basic_telemetry._record_usage(usage, "test-id", None)  # type: ignore[arg-type]
+            basic_telemetry._record_usage(  # type: ignore[arg-type]
+                _snapshot(usage), "test-id", None
+            )
+
+
+class TestUsageNormalization:
+    """The typed boundary that both provider usage shapes funnel through."""
+
+    def test_chat_completions_shape_is_normalized(self):
+        snapshot = normalize_usage(
+            Usage(prompt_tokens=100, completion_tokens=50, total_tokens=150)
+        )
+
+        assert snapshot == UsageSnapshot(prompt_tokens=100, completion_tokens=50)
+
+    def test_responses_api_shape_is_normalized(self):
+        snapshot = normalize_usage(
+            ResponseAPIUsage(
+                input_tokens=100,
+                output_tokens=50,
+                total_tokens=150,
+                input_tokens_details=InputTokensDetails(cached_tokens=25),
+                output_tokens_details=OutputTokensDetails(reasoning_tokens=7),
+            )
+        )
+
+        assert snapshot == UsageSnapshot(
+            prompt_tokens=100,
+            completion_tokens=50,
+            reasoning_tokens=7,
+            cache_read_tokens=25,
+            cache_write_tokens=0,
+        )
+
+    def test_responses_api_cache_writes_are_kept(self):
+        details = {"cached_tokens": 25, "cache_write_tokens": 2399}
+        typed = ResponseAPIUsage(
+            input_tokens=3000,
+            output_tokens=50,
+            total_tokens=3050,
+            input_tokens_details=InputTokensDetails.model_validate(details),
+        )
+        raw = {
+            "input_tokens": 3000,
+            "output_tokens": 50,
+            "input_tokens_details": details,
+        }
+
+        expected = UsageSnapshot(
+            prompt_tokens=3000,
+            completion_tokens=50,
+            cache_read_tokens=25,
+            cache_write_tokens=2399,
+        )
+        assert normalize_usage(typed) == expected
+        assert normalize_usage(raw) == expected
+
+    def test_absent_usage_normalizes_to_none(self):
+        assert normalize_usage(None) is None
+
+    def test_on_response_records_responses_api_usage(self, basic_telemetry):
+        """A Responses API response reaches metrics through the same boundary."""
+        response = ResponsesAPIResponse(
+            id="responses-id",
+            status="completed",
+            created_at=1234567890,
+            output=[],
+            usage=ResponseAPIUsage(
+                input_tokens=30,
+                output_tokens=9,
+                total_tokens=39,
+                input_tokens_details=InputTokensDetails(cached_tokens=4),
+                output_tokens_details=OutputTokensDetails(reasoning_tokens=3),
+            ),
+        )
+        basic_telemetry.on_request({"context_window": 8192})
+
+        basic_telemetry.on_response(response)
+
+        assert len(basic_telemetry.metrics.token_usages) == 1
+        token_usage = basic_telemetry.metrics.token_usages[0]
+        assert token_usage.prompt_tokens == 30
+        assert token_usage.completion_tokens == 9
+        assert token_usage.reasoning_tokens == 3
+        assert token_usage.cache_read_tokens == 4
+        assert token_usage.cache_write_tokens == 0
+
+    def test_log_usage_summary_comes_from_the_same_snapshot(self, mock_metrics):
+        """The logged usage summary and metrics cannot disagree."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            telemetry = Telemetry(
+                model_name="gpt-4o",
+                completion_logging_enabled=True,
+                log_dir=temp_dir,
+                metrics=mock_metrics,
+            )
+            response = ModelResponse(
+                id="log-id",
+                usage=Usage(
+                    prompt_tokens=11,
+                    completion_tokens=5,
+                    total_tokens=16,
+                    completion_tokens_details={"reasoning_tokens": 2},
+                ),
+            )
+            telemetry.on_request({"context_window": 4096})
+
+            telemetry.on_response(response)
+
+            [filename] = os.listdir(temp_dir)
+            with open(os.path.join(temp_dir, filename)) as f:
+                data = json.loads(f.read())
+
+        assert data["usage_summary"] == {
+            "prompt_tokens": 11,
+            "completion_tokens": 5,
+            "reasoning_tokens": 2,
+            "cache_read_tokens": 0,
+        }
 
 
 class TestTelemetryCostCalculation:
@@ -396,7 +532,7 @@ class TestTelemetryLogging:
         """Test that logging is skipped when disabled."""
         basic_telemetry.on_request({"test": "context"})
 
-        # Should not create any files when log_enabled is False
+        # Should not create any files when completion_logging_enabled is False
         with tempfile.TemporaryDirectory() as temp_dir:
             basic_telemetry.log_dir = temp_dir
             # Use on_response instead of _log_completion directly to test the full flow
@@ -408,7 +544,10 @@ class TestTelemetryLogging:
     def test_log_completion_no_directory(self, mock_metrics, mock_response):
         """Test logging when no log directory is set."""
         telemetry = Telemetry(
-            model_name="gpt-4o", log_enabled=True, log_dir=None, metrics=mock_metrics
+            model_name="gpt-4o",
+            completion_logging_enabled=True,
+            log_dir=None,
+            metrics=mock_metrics,
         )
 
         # Should return early without error
@@ -419,7 +558,7 @@ class TestTelemetryLogging:
         with tempfile.TemporaryDirectory() as temp_dir:
             telemetry = Telemetry(
                 model_name="gpt-4o",
-                log_enabled=True,
+                completion_logging_enabled=True,
                 log_dir=temp_dir,
                 metrics=mock_metrics,
             )
@@ -450,7 +589,7 @@ class TestTelemetryLogging:
         with tempfile.TemporaryDirectory() as temp_dir:
             telemetry = Telemetry(
                 model_name="gpt-4o",
-                log_enabled=True,
+                completion_logging_enabled=True,
                 log_dir=temp_dir,
                 metrics=mock_metrics,
             )
@@ -468,7 +607,11 @@ class TestTelemetryLogging:
                             "content": [{"type": "output_text", "text": "hi"}],
                         },
                     ],
-                    "kwargs": {"foo": "bar"},
+                    "kwargs": {
+                        "temperature": 1,
+                        "client": MagicMock(),
+                        "shared_session": MagicMock(),
+                    },
                 }
             )
 
@@ -485,6 +628,7 @@ class TestTelemetryLogging:
             assert data["context_window"] == 4096
             assert data["instructions"] == "test instructions"
             assert data["input"][0]["type"] == "reasoning"
+            assert data["kwargs"] == {"temperature": 1}
             assert "error" in data
             assert data["error"]["type"] == "ValueError"
             assert data["error"]["message"] == "boom"
@@ -498,7 +642,7 @@ class TestTelemetryLogging:
         with tempfile.TemporaryDirectory() as temp_dir:
             telemetry = Telemetry(
                 model_name="gpt-4o",
-                log_enabled=True,
+                completion_logging_enabled=True,
                 log_dir=temp_dir,
                 metrics=mock_metrics,
             )
@@ -539,7 +683,7 @@ class TestTelemetryLogging:
         with tempfile.TemporaryDirectory() as temp_dir:
             telemetry = Telemetry(
                 model_name="gpt-4o",
-                log_enabled=True,
+                completion_logging_enabled=True,
                 log_dir=temp_dir,
                 metrics=mock_metrics,
             )
@@ -569,7 +713,7 @@ class TestTelemetryLogging:
         with tempfile.TemporaryDirectory() as temp_dir:
             telemetry = Telemetry(
                 model_name="provider/gpt-4o",
-                log_enabled=True,
+                completion_logging_enabled=True,
                 log_dir=temp_dir,
                 metrics=mock_metrics,
             )
@@ -592,7 +736,7 @@ class TestTelemetryLogging:
             bogus_path = tmp.name
             telemetry = Telemetry(
                 model_name="gpt-4o",
-                log_enabled=True,
+                completion_logging_enabled=True,
                 log_dir=bogus_path,
                 metrics=mock_metrics,
             )
@@ -625,7 +769,7 @@ class TestTelemetryIntegration:
         with tempfile.TemporaryDirectory() as temp_dir:
             telemetry = Telemetry(
                 model_name="gpt-4o",
-                log_enabled=True,
+                completion_logging_enabled=True,
                 log_dir=temp_dir,
                 input_cost_per_token=0.001,
                 output_cost_per_token=0.002,
@@ -749,7 +893,7 @@ class TestTelemetryEdgeCases:
         with tempfile.TemporaryDirectory() as temp_dir:
             telemetry = Telemetry(
                 model_name="gpt-4o",
-                log_enabled=True,
+                completion_logging_enabled=True,
                 log_dir=temp_dir,
                 metrics=mock_metrics,
             )
@@ -870,19 +1014,20 @@ class TestTelemetryEdgeCases:
 
     def test_cost_calculation_with_zero_cost(self, basic_telemetry, mock_response):
         """Test cost calculation when cost is zero or None."""
-        with patch.object(basic_telemetry, "_compute_cost", return_value=None):
+        with patch.object(basic_telemetry, "_select_cost", return_value=(None, False)):
             metrics = basic_telemetry.on_response(mock_response)
 
             assert metrics.accumulated_cost == 0.0
             # Should not add to costs list when cost is None
             assert len(basic_telemetry.metrics.costs) == 0
 
-        with patch.object(basic_telemetry, "_compute_cost", return_value=0.0):
+        with patch.object(basic_telemetry, "_select_cost", return_value=(0.0, False)):
             metrics = basic_telemetry.on_response(mock_response)
 
             assert metrics.accumulated_cost == 0.0
-            # Should NOT add zero cost to costs list (0.0 is falsy)
-            assert len(basic_telemetry.metrics.costs) == 0
+            # Keep confirmed zero separate from unavailable pricing.
+            assert len(basic_telemetry.metrics.costs) == 1
+            assert basic_telemetry.metrics.costs[0].cost == 0.0
 
 
 class TestTelemetryCallbacks:

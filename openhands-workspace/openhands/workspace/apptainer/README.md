@@ -98,11 +98,37 @@ available inside the workspace when the host has a working NVIDIA runtime.
 | `mount_dir` | `str \| None` | `None` | Host directory to mount into container |
 | `cache_dir` | `str \| None` | `~/.apptainer_cache` | Directory for caching SIF files |
 | `forward_env` | `list[str]` | `["DEBUG"]` | Environment variables to forward |
+| `public` | `bool` | `False` | Bind the agent server to all host interfaces instead of loopback |
+| `api_key` | `str \| None` | `None` | Session key for the agent server (see below) |
 | `detach_logs` | `bool` | `True` | Stream logs in background |
 | `platform` | `PlatformType` | `"linux/amd64"` | Platform architecture |
-| `extra_ports` | `bool` | `False` | Expose additional ports (VSCode, VNC) |
+| `extra_ports` | `bool` | `False` | Expose the additional VSCode port |
 | `enable_gpu` | `bool` | `False` | Enable NVIDIA GPU passthrough with `--nv` |
 | `use_fakeroot` | `bool` | `True` | Use --fakeroot for consistent file ownership |
+
+## Network Access and Authentication
+
+Apptainer uses host networking, so the agent server listens directly on the
+host. By default it binds `127.0.0.1`. Set `public=True` to bind `0.0.0.0`.
+
+The server always requires a session key, in both modes. The workspace uses
+`api_key`, then `OH_SESSION_API_KEYS_0`, then `SESSION_API_KEY`, and generates
+a key when none is set. Read it from `workspace.api_key` and send it as the
+`X-Session-API-Key` header. Other session-key variables are not forwarded,
+even when `forward_env` lists them.
+
+After the health check the workspace sends one request without the key and
+one with it. Startup fails if the server answers the first or rejects the
+second.
+
+Forwarded variables reach the container as `APPTAINERENV_` variables in the
+environment of the `apptainer` process, not through `--env`. Their values do
+not appear on the command line, they are not shell-evaluated, and they take
+precedence over the image's own `ENV`.
+
+The server encrypts stored secrets with `OH_SECRET_KEY`, or with the session
+key when that variable is unset. Set `OH_SECRET_KEY` if a bound directory
+keeps server state between launches. The workspace forwards it.
 
 ## How It Works
 

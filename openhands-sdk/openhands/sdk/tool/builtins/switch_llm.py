@@ -1,5 +1,5 @@
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, ClassVar, Self
 
 from pydantic import Field
 from rich.text import Text
@@ -85,7 +85,9 @@ _DESCRIPTION_TEMPLATE = (
 
 def get_llm_profile_names() -> list[str]:
     """Return saved LLM profile names that can be shown to the agent."""
-    return [summary["name"] for summary in LLMProfileStore().list_summaries()]
+    # Summaries carry names only, never a secret, so no cipher is needed.
+    store = LLMProfileStore(cipher=None)
+    return [summary["name"] for summary in store.list_summaries()]
 
 
 def _format_profiles(profile_names: Sequence[str]) -> str:
@@ -150,6 +152,10 @@ class SwitchLLMExecutor(ToolExecutor):
 
 class SwitchLLMTool(ToolDefinition[SwitchLLMAction, SwitchLLMObservation]):
     """Tool for switching a conversation to a saved LLM profile."""
+
+    catalog_description: ClassVar[str] = (
+        "Let the agent switch the conversation to another saved LLM profile."
+    )
 
     @classmethod
     def create(

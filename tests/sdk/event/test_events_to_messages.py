@@ -7,6 +7,7 @@ from typing import cast
 import pytest
 
 from openhands.sdk.event.base import LLMConvertibleEvent
+from openhands.sdk.event.condenser import CondensationSummaryEvent
 from openhands.sdk.event.llm_convertible import (
     ActionEvent,
     AgentErrorEvent,
@@ -18,7 +19,9 @@ from openhands.sdk.llm import (
     ImageContent,
     Message,
     MessageToolCall,
+    ReasoningItemModel,
     TextContent,
+    ThinkingBlock,
 )
 from openhands.sdk.tool import Action, Observation
 
@@ -136,6 +139,85 @@ class TestEventsToMessages:
             "Implement the feature",
             "Relevant project context",
         ]
+
+    def test_user_message_merge_cascades_across_three_events(self):
+        """A merged message stays a plain user turn, so the merge cascades."""
+        first = MessageEvent(
+            source="user",
+            llm_message=Message(role="user", content=[TextContent(text="one")]),
+        )
+        second = MessageEvent(
+            source="user",
+            llm_message=Message(role="user", content=[TextContent(text="two")]),
+        )
+        third = MessageEvent(
+            source="user",
+            llm_message=Message(role="user", content=[TextContent(text="three")]),
+        )
+
+        events = cast(list[LLMConvertibleEvent], [first, second, third])
+        messages = LLMConvertibleEvent.events_to_messages(events)
+
+        assert [message.role for message in messages] == ["user"]
+        assert [
+            content.text
+            for content in messages[0].content
+            if isinstance(content, TextContent)
+        ] == ["one", "two", "three"]
+
+    def test_user_message_merge_preserves_mixed_content_order(self):
+        """Merged content concatenates in log order, text and images alike."""
+        text_first = MessageEvent(
+            source="user",
+            llm_message=Message(
+                role="user", content=[TextContent(text="what is in this image?")]
+            ),
+        )
+        image_second = MessageEvent(
+            source="user",
+            llm_message=Message(
+                role="user",
+                content=[ImageContent(image_urls=["http://example.com/a.png"])],
+            ),
+        )
+
+        events = cast(list[LLMConvertibleEvent], [text_first, image_second])
+        messages = LLMConvertibleEvent.events_to_messages(events)
+
+        assert len(messages) == 1
+        assert [type(content) for content in messages[0].content] == [
+            TextContent,
+            ImageContent,
+        ]
+
+    def test_condensation_summary_merges_with_adjacent_user_message(self):
+        """A summary event converts to a plain user message, so it coalesces.
+
+        The summarizing condenser inserts the summary where the forgotten
+        block began (summary_offset == forgetting_start), and the kept suffix
+        can legally begin with a user message — so this adjacency is
+        reachable, and the fusion erases the summary's structural boundary.
+        """
+        summary_event = CondensationSummaryEvent(
+            summary="Earlier we refactored the module."
+        )
+        user_after = MessageEvent(
+            source="user",
+            llm_message=Message(
+                role="user", content=[TextContent(text="Now continue.")]
+            ),
+        )
+
+        events = cast(list[LLMConvertibleEvent], [summary_event, user_after])
+        messages = LLMConvertibleEvent.events_to_messages(events)
+
+        assert len(messages) == 1
+        assert messages[0].role == "user"
+        assert [
+            content.text
+            for content in messages[0].content
+            if isinstance(content, TextContent)
+        ] == ["Earlier we refactored the module.", "Now continue."]
 
     def test_user_messages_with_tool_call_id_not_merged(self):
         """Tool-result user messages must not be coalesced."""
@@ -320,14 +402,83 @@ class TestEventsToMessages:
         assert len(tool_calls) == 3
 
         # Verify tool call details
-        tool_call_ids = [tc.id for tc in tool_calls]
-        assert "call_SF" in tool_call_ids
-        assert "call_Tokyo" in tool_call_ids
-        assert "call_Paris" in tool_call_ids
+        # Exact sequence, not membership: order within the batch is log order.
+        assert [tc.id for tc in tool_calls] == ["call_SF", "call_Tokyo", "call_Paris"]
 
         # All should be weather function calls
         for tool_call in tool_calls:
             assert tool_call.name == "get_current_weather"
+
+    def test_parallel_batch_preserves_first_event_reasoning(self):
+        """The combined message keeps the first event's reasoning state.
+
+        ThinkingBlock's own docstring requires these blocks be preserved and
+        passed back to the API for tool use scenarios — so a batched message
+        must carry them exactly like a singleton does.
+        """
+        first = ActionEvent(
+            source="agent",
+            thought=[TextContent(text="batching two calls")],
+            reasoning_content="step-by-step reasoning",
+            thinking_blocks=[ThinkingBlock(thinking="let me think", signature="sig-1")],
+            action=EventsToMessagesMockAction(command="one"),
+            tool_name="terminal",
+            tool_call_id="call_1",
+            tool_call=create_tool_call("call_1", "terminal", {"command": "one"}),
+            llm_response_id="response_reasoning",
+        )
+        second = ActionEvent(
+            source="agent",
+            thought=[],
+            action=EventsToMessagesMockAction(command="two"),
+            tool_name="terminal",
+            tool_call_id="call_2",
+            tool_call=create_tool_call("call_2", "terminal", {"command": "two"}),
+            llm_response_id="response_reasoning",
+        )
+
+        events = [first, second]
+        messages = LLMConvertibleEvent.events_to_messages(events)  # type: ignore
+
+        assert len(messages) == 1
+        combined = messages[0]
+        assert combined.reasoning_content == "step-by-step reasoning"
+        assert len(combined.thinking_blocks) == 1
+        assert combined.thinking_blocks[0].thinking == "let me think"  # type: ignore
+
+    def test_parallel_batch_preserves_responses_reasoning_item(self):
+        """A singleton keeps its responses reasoning item; a batch must too."""
+        first = ActionEvent(
+            source="agent",
+            thought=[TextContent(text="batching two calls")],
+            responses_reasoning_item=ReasoningItemModel(
+                id="rs_1", summary=["reasoned about the batch"]
+            ),
+            action=EventsToMessagesMockAction(command="one"),
+            tool_name="terminal",
+            tool_call_id="call_1",
+            tool_call=create_tool_call("call_1", "terminal", {"command": "one"}),
+            llm_response_id="response_reasoning_item",
+        )
+        second = ActionEvent(
+            source="agent",
+            thought=[],
+            action=EventsToMessagesMockAction(command="two"),
+            tool_name="terminal",
+            tool_call_id="call_2",
+            tool_call=create_tool_call("call_2", "terminal", {"command": "two"}),
+            llm_response_id="response_reasoning_item",
+        )
+
+        events = [first, second]
+        messages = LLMConvertibleEvent.events_to_messages(events)  # type: ignore
+
+        assert len(messages) == 1
+        combined = messages[0]
+        # Whole-item equality, not just the id — future field loss fails here.
+        assert combined.responses_reasoning_item == ReasoningItemModel(
+            id="rs_1", summary=["reasoned about the batch"]
+        )
 
     def test_multiple_separate_action_events(self):
         """Test multiple ActionEvents with different response_ids (separate calls)."""
@@ -586,3 +737,104 @@ class TestEventsToMessages:
         assert msgs[0].role == "assistant"
         assert msgs[1].role == "tool"
         assert msgs[1].tool_call_id == "call_ne"
+
+
+def _rejected_call(tool_call_id: str, llm_response_id: str) -> ActionEvent:
+    """The ActionEvent(action=None) persisted for a call that failed validation."""
+    return ActionEvent(
+        source="agent",
+        thought=[],
+        action=None,
+        tool_name="terminal",
+        tool_call_id=tool_call_id,
+        tool_call=create_tool_call(tool_call_id, "terminal", {"bogus": 1}),
+        llm_response_id=llm_response_id,
+    )
+
+
+def _validation_error(tool_call_id: str) -> AgentErrorEvent:
+    return AgentErrorEvent(
+        error=f"Error validating tool 'terminal' for {tool_call_id}",
+        tool_name="terminal",
+        tool_call_id=tool_call_id,
+    )
+
+
+def _observation(action: ActionEvent, result: str) -> ObservationEvent:
+    return ObservationEvent(
+        source="environment",
+        observation=EventsToMessagesMockObservation(result=result),
+        action_id=action.id,
+        tool_name=action.tool_name,
+        tool_call_id=action.tool_call_id,
+    )
+
+
+def test_validation_error_between_batch_actions_keeps_one_assistant_message():
+    action_a = create_action_event(
+        "Shared thought", "terminal", "call_A", "response_1", {"command": "a"}
+    ).model_copy(
+        update={
+            "reasoning_content": "shared reasoning",
+            "thinking_blocks": [ThinkingBlock(thinking="think", signature="sig")],
+            "responses_reasoning_item": ReasoningItemModel(id="rs_1"),
+        }
+    )
+    action_c = create_action_event(
+        "", "terminal", "call_C", "response_1", {"command": "c"}
+    ).model_copy(update={"thought": []})
+    events: list[LLMConvertibleEvent] = [
+        action_a,
+        _rejected_call("call_B", "response_1"),
+        _validation_error("call_B"),
+        action_c,
+        _observation(action_a, "A real result"),
+        _observation(action_c, "C real result"),
+        MessageEvent(
+            source="user",
+            llm_message=Message(role="user", content=[TextContent(text="next")]),
+        ),
+    ]
+
+    messages = LLMConvertibleEvent.events_to_messages(events)
+
+    assert [m.role for m in messages] == ["assistant", "tool", "tool", "tool", "user"]
+    assistant = messages[0]
+    assert [c.id for c in assistant.tool_calls or []] == ["call_A", "call_B", "call_C"]
+    assert assistant.content == [TextContent(text="Shared thought")]
+    assert assistant.reasoning_content == "shared reasoning"
+    assert assistant.thinking_blocks == action_a.thinking_blocks
+    assert assistant.responses_reasoning_item == ReasoningItemModel(id="rs_1")
+    results = {
+        m.tool_call_id: cast(TextContent, m.content[0]).text for m in messages[1:4]
+    }
+    assert results == {
+        "call_B": "Error validating tool 'terminal' for call_B",
+        "call_A": "A real result",
+        "call_C": "C real result",
+    }
+
+
+def test_validation_error_does_not_join_batches_with_reused_tool_call_id():
+    retry = create_action_event(
+        "retry", "terminal", "call_1", "response_2", {"command": "ok"}
+    )
+    events: list[LLMConvertibleEvent] = [
+        _rejected_call("call_1", "response_1"),
+        _validation_error("call_1"),
+        retry,
+        _observation(retry, "ok"),
+    ]
+
+    messages = LLMConvertibleEvent.events_to_messages(events)
+
+    assert [(m.role, m.tool_call_id) for m in messages] == [
+        ("assistant", None),
+        ("tool", "call_1"),
+        ("assistant", None),
+        ("tool", "call_1"),
+    ]
+    assert [[c.id for c in m.tool_calls or []] for m in messages[::2]] == [
+        ["call_1"],
+        ["call_1"],
+    ]

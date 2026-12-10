@@ -6,6 +6,7 @@ The property ensures unmatched actions and observations are filtered out.
 
 from unittest.mock import create_autospec
 
+from openhands.sdk.context.view import View
 from openhands.sdk.context.view.manipulation_indices import ManipulationIndices
 from openhands.sdk.context.view.properties.tool_call_matching import (
     ToolCallMatchingProperty,
@@ -16,6 +17,10 @@ from openhands.sdk.event.llm_convertible import (
     AgentErrorEvent,
     ObservationEvent,
     UserRejectObservation,
+)
+from tests.sdk.context.view.conftest import (
+    create_action_event,
+    create_observation_event,
 )
 from tests.sdk.context.view.properties.conftest import (
     create_action_event_with_none_action,
@@ -63,6 +68,7 @@ class TestToolCallMatchingPropertyEnforcement(TestToolCallMatchingBase):
         observation_event_1 = create_autospec(ObservationEvent, instance=True)
         observation_event_1.tool_call_id = "call_1"
         observation_event_1.id = "obs_1"
+        observation_event_1.action_id = action_event_1.id
 
         # Matched pair 2
         action_event_2 = create_autospec(ActionEvent, instance=True)
@@ -73,6 +79,7 @@ class TestToolCallMatchingPropertyEnforcement(TestToolCallMatchingBase):
         observation_event_2 = create_autospec(ObservationEvent, instance=True)
         observation_event_2.tool_call_id = "call_2"
         observation_event_2.id = "obs_2"
+        observation_event_2.action_id = action_event_2.id
 
         events: list[LLMConvertibleEvent] = [
             message,
@@ -102,6 +109,7 @@ class TestToolCallMatchingPropertyEnforcement(TestToolCallMatchingBase):
         observation_event_matched = create_autospec(ObservationEvent, instance=True)
         observation_event_matched.tool_call_id = "call_1"
         observation_event_matched.id = "obs_1"
+        observation_event_matched.action_id = action_event_matched.id
 
         # Unmatched ActionEvent
         action_event_unmatched = create_autospec(ActionEvent, instance=True)
@@ -135,11 +143,13 @@ class TestToolCallMatchingPropertyEnforcement(TestToolCallMatchingBase):
         observation_event_matched = create_autospec(ObservationEvent, instance=True)
         observation_event_matched.tool_call_id = "call_1"
         observation_event_matched.id = "obs_1"
+        observation_event_matched.action_id = action_event_matched.id
 
         # Unmatched ObservationEvent
         observation_event_unmatched = create_autospec(ObservationEvent, instance=True)
         observation_event_unmatched.tool_call_id = "call_2"
         observation_event_unmatched.id = "obs_2"
+        observation_event_unmatched.action_id = "missing_action"
 
         events: list[LLMConvertibleEvent] = [
             message,
@@ -168,6 +178,7 @@ class TestToolCallMatchingPropertyEnforcement(TestToolCallMatchingBase):
         observation_event_1 = create_autospec(ObservationEvent, instance=True)
         observation_event_1.tool_call_id = "call_1"
         observation_event_1.id = "obs_1"
+        observation_event_1.action_id = action_event_1.id
 
         # Unmatched ActionEvent
         action_event_unmatched = create_autospec(ActionEvent, instance=True)
@@ -179,6 +190,7 @@ class TestToolCallMatchingPropertyEnforcement(TestToolCallMatchingBase):
         observation_event_unmatched = create_autospec(ObservationEvent, instance=True)
         observation_event_unmatched.tool_call_id = "call_3"
         observation_event_unmatched.id = "obs_unmatched"
+        observation_event_unmatched.action_id = "missing_action"
 
         # Matched pair 2
         action_event_2 = create_autospec(ActionEvent, instance=True)
@@ -189,6 +201,7 @@ class TestToolCallMatchingPropertyEnforcement(TestToolCallMatchingBase):
         observation_event_2 = create_autospec(ObservationEvent, instance=True)
         observation_event_2.tool_call_id = "call_4"
         observation_event_2.id = "obs_2"
+        observation_event_2.action_id = action_event_2.id
 
         events: list[LLMConvertibleEvent] = [
             message_event_1,
@@ -242,10 +255,7 @@ class TestToolCallMatchingPropertyEnforcement(TestToolCallMatchingBase):
 
     def test_with_agent_error_event(self) -> None:
         """Test that ActionEvent paired with AgentErrorEvent is not filtered out."""
-        action_event = create_autospec(ActionEvent, instance=True)
-        action_event.tool_call_id = "call_1"
-        action_event.id = "action_1"
-        action_event.llm_response_id = "response_1"
+        action_event = create_action_event("response_1", "call_1", "TerminalTool")
 
         agent_error = AgentErrorEvent(
             error="Tool execution failed",
@@ -281,15 +291,13 @@ class TestToolCallMatchingPropertyEnforcement(TestToolCallMatchingBase):
         action_event_2.id = "action_2"
         action_event_2.llm_response_id = "response_2"
 
-        action_event_3 = create_autospec(ActionEvent, instance=True)
-        action_event_3.tool_call_id = "call_3"
-        action_event_3.id = "action_3"
-        action_event_3.llm_response_id = "response_3"
+        action_event_3 = create_action_event("response_3", "call_3", "TerminalTool")
 
         # Normal observation
         observation_event = create_autospec(ObservationEvent, instance=True)
         observation_event.tool_call_id = "call_1"
         observation_event.id = "obs_1"
+        observation_event.action_id = action_event_1.id
 
         # User rejection
         user_reject_obs = UserRejectObservation(
@@ -379,6 +387,7 @@ class TestToolCallMatchingPropertyManipulationIndices(TestToolCallMatchingBase):
         observation = create_autospec(ObservationEvent, instance=True)
         observation.tool_call_id = "call_1"
         observation.id = "obs_1"
+        observation.action_id = action.id
 
         events: list[LLMConvertibleEvent] = [action, observation]
 
@@ -398,6 +407,7 @@ class TestToolCallMatchingPropertyManipulationIndices(TestToolCallMatchingBase):
         observation1 = create_autospec(ObservationEvent, instance=True)
         observation1.tool_call_id = "call_1"
         observation1.id = "obs_1"
+        observation1.action_id = action1.id
 
         # Second pair
         action2 = create_autospec(ActionEvent, instance=True)
@@ -408,6 +418,7 @@ class TestToolCallMatchingPropertyManipulationIndices(TestToolCallMatchingBase):
         observation2 = create_autospec(ObservationEvent, instance=True)
         observation2.tool_call_id = "call_2"
         observation2.id = "obs_2"
+        observation2.action_id = action2.id
 
         events: list[LLMConvertibleEvent] = [
             action1,
@@ -429,3 +440,54 @@ class TestToolCallMatchingPropertyManipulationIndices(TestToolCallMatchingBase):
 
         result = self.property.manipulation_indices(events)
         assert result == ManipulationIndices.complete(events)
+
+    def test_view_tolerates_orphaned_agent_error(self) -> None:
+        """A recovery error without its action cannot brick View consumers."""
+        orphan = AgentErrorEvent(
+            error="Tool execution was interrupted by a restart",
+            tool_name="TerminalTool",
+            tool_call_id="orphaned_call",
+        )
+        message = message_event("Continue")
+        events: list[LLMConvertibleEvent] = [orphan, message]
+
+        assert View(events=events).manipulation_indices == ManipulationIndices.complete(
+            events
+        )
+
+    def test_orphan_does_not_resolve_another_pending_action(self) -> None:
+        """An unrelated orphan leaves a valid action interval protected."""
+        action = create_action_event("response", "pending_call")
+        orphan = AgentErrorEvent(
+            error="Tool execution was interrupted by a restart",
+            tool_name="TerminalTool",
+            tool_call_id="orphaned_call",
+        )
+        observation = create_observation_event(action)
+        events: list[LLMConvertibleEvent] = [action, orphan, observation]
+
+        result = View(events=events).manipulation_indices
+
+        assert result == {0, 3}
+
+    def test_duplicate_observation_does_not_crash_manipulation_indices(self) -> None:
+        """Duplicate cleanup belongs to property enforcement, not boundary lookup."""
+        action = create_action_event("response", "call")
+        first = create_observation_event(action)
+        duplicate = create_observation_event(action)
+        events: list[LLMConvertibleEvent] = [action, first, duplicate]
+
+        assert View(events=events).manipulation_indices == {0, 2, 3}
+        assert [event.id for event in View.from_events(events).events] == [
+            action.id,
+            first.id,
+        ]
+
+
+def test_matching_provider_id_does_not_override_observation_owner() -> None:
+    action = create_action_event("response", "shared_call")
+    observation = create_observation_event(action).model_copy(
+        update={"action_id": "missing_action"}
+    )
+
+    assert View.from_events([action, observation]).events == []

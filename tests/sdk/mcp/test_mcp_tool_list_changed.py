@@ -17,18 +17,23 @@ depend on transport timing.
 
 import asyncio
 import socket
+import sys
 import threading
 import time
+from collections.abc import Callable
+from pathlib import Path
 from typing import cast
 
 import mcp.types as mcp_types
 import pytest
 from fastmcp import FastMCP
 from fastmcp.server.dependencies import get_context
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 
+from openhands.sdk.agent import Agent
 from openhands.sdk.agent.base import AgentBase
-from openhands.sdk.llm import TextContent
+from openhands.sdk.conversation.impl.local_conversation import LocalConversation
+from openhands.sdk.llm import LLM, TextContent
 from openhands.sdk.mcp import MCPClient, create_mcp_tools
 from openhands.sdk.mcp.config import coerce_mcp_config
 from openhands.sdk.mcp.tool import MCPToolDefinition
@@ -53,7 +58,7 @@ def _wait_for_port(port: int, timeout: float = 10.0) -> None:
     import httpx
 
     deadline = time.time() + timeout
-    url = f"http://127.0.0.1:{port}/mcp"
+    url = f"http://127.0.0.1:{port}/"
     last_error: Exception | None = None
     while time.time() < deadline:
         try:
@@ -70,7 +75,7 @@ def _make_mcp_tool(name: str) -> mcp_types.Tool:
     return mcp_types.Tool(
         name=name,
         description=f"tool {name}",
-        inputSchema={"type": "object", "properties": {}},
+        input_schema={"type": "object", "properties": {}},
     )
 
 
@@ -155,7 +160,7 @@ def test_refresh_tools_reconciles_updates_and_removals():
     old_tool = mcp_types.Tool(
         name="changing",
         description="old schema",
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {"old": {"type": "string"}},
             "required": ["old"],
@@ -164,7 +169,7 @@ def test_refresh_tools_reconciles_updates_and_removals():
     new_tool = mcp_types.Tool(
         name="changing",
         description="new schema",
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {"new": {"type": "integer"}},
             "required": ["new"],
@@ -263,14 +268,19 @@ def progressive_server():
 
     Calling ``register_extra_tool`` adds a second tool and sends a
     ``notifications/tools/list_changed`` notification to the current session,
-    mimicking Datadog's progressive-disclosure behavior.
+    mimicking Datadog's progressive-disclosure behavior. Legacy-only SSE makes
+    auto negotiation retain the notification stream for this test.
     """
     mcp = FastMCP("progressive-test-server")
 
     async def notify_list_changed() -> None:
         notification = mcp_types.ToolListChangedNotification()
+        # Context.send_notification is bound to the in-flight request, and
+        # mcp 2 drops it once that request has answered. Sending on the
+        # session without a related request uses the standalone stream.
+        session = get_context().session
         loop = asyncio.get_running_loop()
-        loop.create_task(get_context().send_notification(notification))
+        loop.create_task(session.send_notification(notification))
 
     @mcp.tool()
     async def gateway() -> str:
@@ -308,9 +318,9 @@ def progressive_server():
             mcp.run_http_async(
                 host="127.0.0.1",
                 port=port,
-                transport="http",
+                transport="sse",
                 show_banner=False,
-                path="/mcp",
+                path="/sse",
             )
         )
 
@@ -327,8 +337,8 @@ def test_no_callback_still_connects(progressive_server: int):
         {
             "mcpServers": {
                 "progressive": {
-                    "transport": "http",
-                    "url": f"http://127.0.0.1:{port}/mcp",
+                    "transport": "sse",
+                    "url": f"http://127.0.0.1:{port}/sse",
                 }
             }
         }
@@ -337,6 +347,40 @@ def test_no_callback_still_connects(progressive_server: int):
         names = {t.name for t in client}
         assert "gateway" in names
         assert "register_extra_tool" in names
+
+
+def test_default_provider_wires_on_tools_reconciled_before_connect(
+    progressive_server: int,
+):
+    """DefaultMCPToolProvider must forward on_tools_reconciled to
+    create_mcp_tools() so it's attached before the client connects, instead
+    of being set on the client after create_tools() already returned (which
+    would drop any notification that arrives during the initial connect).
+    """
+    from openhands.sdk.mcp.utils import DefaultMCPToolProvider
+
+    port = progressive_server
+    config = _native_config(
+        {
+            "mcpServers": {
+                "progressive": {
+                    "transport": "sse",
+                    "url": f"http://127.0.0.1:{port}/sse",
+                }
+            }
+        }
+    )
+
+    def on_tools_reconciled(client, tools):  # noqa: ANN001
+        pass
+
+    client = DefaultMCPToolProvider().create_tools(
+        config, timeout=10.0, on_tools_reconciled=on_tools_reconciled
+    )
+    try:
+        assert client._tools_reconciled_callback is on_tools_reconciled
+    finally:
+        client.sync_close()
 
 
 def test_list_changed_notification_reconciles_readded_agent_tool(
@@ -348,8 +392,8 @@ def test_list_changed_notification_reconciles_readded_agent_tool(
         {
             "mcpServers": {
                 "progressive": {
-                    "transport": "http",
-                    "url": f"http://127.0.0.1:{port}/mcp",
+                    "transport": "sse",
+                    "url": f"http://127.0.0.1:{port}/sse",
                 }
             }
         }
@@ -432,6 +476,71 @@ def test_list_changed_notification_reconciles_readded_agent_tool(
         assert not readded_observation.is_error
 
 
+def _wait_until(condition: Callable[[], bool], timeout: float = 10.0) -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline and not condition():
+        time.sleep(0.1)
+    assert condition()
+
+
+def test_list_changed_in_multi_server_conversation_keeps_server_prefix(
+    progressive_server: int, tmp_path: Path
+):
+    """A tool one server adds later reaches the agent as ``{server}_{tool}``,
+    and its removal leaves the other server's tools in place."""
+    repo_root = Path(__file__).resolve().parents[3]
+    conversation = LocalConversation(
+        agent=Agent(
+            llm=LLM(model="test-model", api_key=SecretStr("test-key")),
+            tools=[],
+            include_default_tools=[],
+            mcp_config=_native_config(
+                {
+                    "progressive": {
+                        "transport": "sse",
+                        "url": f"http://127.0.0.1:{progressive_server}/sse",
+                    },
+                    "docs": {
+                        "command": sys.executable,
+                        "args": ["-m", "tests.sdk.mcp.stdio_test_server"],
+                        "cwd": str(repo_root),
+                    },
+                }
+            ),
+        ),
+        workspace=str(tmp_path),
+        visualizer=None,
+    )
+    conversation._ensure_agent_ready()
+
+    def tool_names() -> set[str]:
+        return set(conversation.agent.tools_map)
+
+    assert {
+        "progressive_gateway",
+        "progressive_register_extra_tool",
+        "progressive_remove_extra_tool",
+        "docs_fetch",
+    } <= tool_names()
+
+    register = conversation.agent.tools_map["progressive_register_extra_tool"]
+    assert not register(register.action_from_arguments({})).is_error
+    _wait_until(lambda: "progressive_extra" in tool_names())
+
+    extra = conversation.agent.tools_map["progressive_extra"]
+    observation = extra(extra.action_from_arguments({"value": 21}))
+    assert not observation.is_error
+    assert "42" in "\n".join(
+        block.text for block in observation.content if isinstance(block, TextContent)
+    )
+
+    remove = conversation.agent.tools_map["progressive_remove_extra_tool"]
+    assert not remove(remove.action_from_arguments({})).is_error
+    _wait_until(lambda: "progressive_extra" not in tool_names())
+    assert "docs_fetch" in tool_names()
+    conversation.close()
+
+
 def test_on_mcp_tools_changed_registers_runtime_tools():
     """``AgentBase._on_mcp_tools_changed`` forwards to ``add_runtime_tools``."""
     agent = _ConcreteAgent(_initialized=True, _tools={})
@@ -444,6 +553,57 @@ def test_on_mcp_tools_changed_registers_runtime_tools():
     agent._on_mcp_tools_changed([tool])
 
     assert agent.tools_map["dynamic"] is tool
+
+
+def test_add_runtime_tools_does_not_leak_into_model_copy():
+    """Registering a tool on a copied Agent must not mutate the original.
+
+    Agent.model_copy() shares private-attr objects (e.g. _tools) by
+    reference, so mutating the tool map in place would leak across copies.
+    """
+    original = Agent(llm=LLM(model="test-model", api_key=SecretStr("k")), tools=[])
+    original._initialized = True
+    copy = original.model_copy()
+    client = _FakeClient([])
+    tool = MCPToolDefinition.create(
+        mcp_tool=_make_mcp_tool("dynamic"),
+        mcp_client=cast(MCPClient, client),
+    )[0]
+
+    copy.add_runtime_tools([tool])
+
+    assert "dynamic" in copy.tools_map
+    assert "dynamic" not in original.tools_map
+
+
+def test_add_runtime_tools_tolerates_notification_installed_before_return():
+    """A tool installed mid-connect by the reconciliation callback must not
+    collide with the caller's own add_runtime_tools() call.
+
+    If notifications/tools/list_changed arrives while the initial
+    tools/list request is still in flight, on_tools_changed can install the
+    tool via this same MCPClient before create_tools() returns. The caller
+    (e.g. LocalConversation._ensure_agent_ready()) then calls
+    add_runtime_tools() again with the client's returned snapshot, which
+    already contains that tool; this must be treated as a refresh rather
+    than a duplicate-tool conflict.
+    """
+    agent = _ConcreteAgent(_initialized=True, _tools={})
+    client = _FakeClient([])
+    tool = MCPToolDefinition.create(
+        mcp_tool=_make_mcp_tool("only_tool"),
+        mcp_client=cast(MCPClient, client),
+    )[0]
+
+    # Simulates the mid-flight on_tools_changed callback installing the tool
+    # before create_tools() returns.
+    agent._on_mcp_tools_changed([tool])
+
+    # Simulates the caller's add_runtime_tools() call using the client's
+    # returned snapshot, which already includes the same tool.
+    agent.add_runtime_tools([tool])
+
+    assert agent.tools_map["only_tool"] is tool
 
 
 def test_on_mcp_tools_changed_skips_when_not_initialized():
