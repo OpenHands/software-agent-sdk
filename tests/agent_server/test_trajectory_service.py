@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 from pathlib import Path
 from uuid import UUID
 
@@ -290,6 +291,20 @@ async def test_a_slow_close_does_not_hold_back_other_uploads(
         finally:
             release.set()
         assert await unload == (2, 0)
+
+
+async def test_loads_do_not_wait_for_unload_uploads(tmp_path, spool, workspace, cloud):
+    async with service(tmp_path) as svc:
+        conversation_id = await start(svc, workspace, "hello")
+        cloud.hang = True
+        unload = asyncio.create_task(svc.unload_conversations(3))
+        await asyncio.sleep(0.5)
+
+        started = time.monotonic()
+        assert await svc.get_event_service(conversation_id) is not None
+        assert time.monotonic() - started < 1
+        unloaded, _ = await unload
+        assert unloaded == 1
 
 
 async def test_pending_counts_rows_written_after_the_last_upload(

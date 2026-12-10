@@ -2683,16 +2683,15 @@ class ConversationService:
         """
         deadline = time.monotonic() + seconds
         uploader = self._trajectory_uploader
+        sends: list[asyncio.Task[int]] = []
 
         async def close_and_send(conversation_id: UUID) -> bool:
             closed = await self._unload_locked(conversation_id)
             if uploader is not None:
-                try:
-                    await uploader.flush(
-                        max(0.0, deadline - time.monotonic()), conversation_id.hex
-                    )
-                except Exception:
-                    logger.exception("Trajectory upload failed after unload")
+                remaining = max(0.0, deadline - time.monotonic())
+                sends.append(
+                    asyncio.create_task(uploader.flush(remaining, conversation_id.hex))
+                )
             return closed
 
         async with self._exclusive_lifecycle():
@@ -2714,6 +2713,10 @@ class ConversationService:
             closed = await asyncio.gather(
                 *[close_and_send(conversation_id) for conversation_id, _ in loaded]
             )
+        # Awaited outside the lock: loads must not wait for uploads.
+        for send in await asyncio.gather(*sends, return_exceptions=True):
+            if isinstance(send, Exception):
+                logger.error("Trajectory upload failed after unload", exc_info=send)
         pending = 0
         if uploader is not None:
             pending = await uploader.flush(max(0.0, deadline - time.monotonic()))
