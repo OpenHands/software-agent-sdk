@@ -5,7 +5,7 @@ from unittest.mock import patch
 import pytest
 from fastapi.testclient import TestClient
 
-from openhands.agent_server import plugins_service, skills_service
+from openhands.agent_server import marketplace_snapshot, plugins_service, skills_service
 from openhands.agent_server.api import create_app
 from openhands.agent_server.config import Config
 from openhands.agent_server.skills_service import load_all_skills
@@ -165,35 +165,27 @@ class TestMarketplaceLoadingSwitch:
 
 class TestPublicCatalogSwitch:
     @pytest.fixture(autouse=True)
-    def _clear_catalog_caches(self, monkeypatch):
-        monkeypatch.setattr(skills_service, "_catalog_cache", None)
-        monkeypatch.setattr(plugins_service, "_plugin_catalog_cache", None)
+    def _clear_catalog_caches(self):
+        marketplace_snapshot.invalidate_marketplace_cache()
+        yield
+        marketplace_snapshot.invalidate_marketplace_cache()
 
     def test_disabled_never_fetches_cold(self, monkeypatch):
         monkeypatch.setenv(PUBLIC_CATALOG_ENABLED_ENV, "false")
-        with (
-            patch.object(plugins_service, "_fetch_plugin_catalog_entries") as plugins,
-            patch.object(skills_service, "_fetch_catalog_entries") as skills,
-        ):
+        with patch.object(marketplace_snapshot, "update_skills_repository") as fetch:
             assert plugins_service.service_get_plugins_marketplace_catalog() == []
             assert skills_service.service_get_marketplace_catalog() == []
-        plugins.assert_not_called()
-        skills.assert_not_called()
+        fetch.assert_not_called()
 
     def test_disabled_does_not_serve_warm_cache(self, monkeypatch, tmp_path):
-        entry = plugins_service.MarketplacePluginInfo(
-            name="public-plugin", description=None, source="github:o/r", installed=False
-        )
+        repo = _plugin(tmp_path)
         with patch.object(
-            plugins_service, "_fetch_plugin_catalog_entries", return_value=[entry]
+            marketplace_snapshot, "update_skills_repository", return_value=repo
         ):
             warm = plugins_service.service_get_plugins_marketplace_catalog(
                 installed_dir=tmp_path
             )
-        assert [p.name for p in warm] == ["public-plugin"]
-        monkeypatch.setattr(
-            skills_service, "_catalog_cache", (float("inf"), [("s", None, "x")])
-        )
+        assert [p.name for p in warm] == ["org-tools"]
         monkeypatch.setenv(PUBLIC_CATALOG_ENABLED_ENV, "false")
         assert plugins_service.service_get_plugins_marketplace_catalog() == []
         assert skills_service.service_get_marketplace_catalog() == []
