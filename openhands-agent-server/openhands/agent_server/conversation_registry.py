@@ -8,7 +8,6 @@ from uuid import UUID
 from fastapi import APIRouter
 
 from openhands.agent_server.config import Config
-from openhands.agent_server.exceptions import ServiceInactive
 from openhands.agent_server.models import (
     ConversationRuntimeInfo,
     ConversationRuntimeStatus,
@@ -51,16 +50,6 @@ class ConversationRegistry:
     def serves_persisted_event_reads(self, conversation_id: UUID) -> bool:
         """Whether read-only event routes should use shared persisted storage."""
         return self.is_archived(conversation_id)
-
-    async def archive_conversation(self, conversation_id: UUID) -> bool:
-        """Archive a conversation: no runtime, history read-only.
-
-        Returns:
-            Whether the conversation exists.
-        """
-        if self._service is None:
-            raise ServiceInactive()
-        return await self._service.archive_conversation(conversation_id)
 
     async def start(self) -> None:
         """Start resources owned by this registry."""

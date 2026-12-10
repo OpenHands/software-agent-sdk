@@ -16,6 +16,7 @@ Needs: `llm`, `git`
 Routes: `GET /api/conversations/search`, `GET /api/conversations/count`,
 `GET /api/conversations/{conversation_id}`,
 `GET /api/conversations/{conversation_id}/agent_final_response`,
+`POST /api/conversations/{conversation_id}/archive`,
 `POST /api/conversations/{conversation_id}/children`,
 `GET /api/conversations`, `POST /api/conversations`,
 `DELETE /api/conversations/{conversation_id}`,
@@ -54,6 +55,7 @@ Routes: `GET /api/conversations/search`, `GET /api/conversations/count`,
 - `F04.patch-errors`: an empty or 201-character title, a bad tag key and a malformed id are 422; no key is 401; the stored values are untouched.
 - `F04.patch-whitespace-title`: a whitespace-only title is rejected instead of erasing the stored title.
 - `F04.patch-unknown-id`: PATCH on an unknown id answers the 404 the OpenAPI document declares, not 200 `{"success": false}`.
+- `F04.archive`: archiving a host-local conversation keeps its history readable across restart and permanently refuses starts, messages and runs with 410.
 - `F04.delete`: DELETE closes the conversation's open sockets with 4004, stops a running conversation, removes its state, keeps the workspace, removes a worktree conversation's worktree but keeps its branch, orphans children, and later reads are 404 (socket close 4004); a malformed id is 422 and no key is 401.
 - `F04.delete-unknown-id`: DELETE on an unknown or already deleted id answers the 404 the OpenAPI document declares, not 400.
 - `F04.restart-persist`: after a restart the catalog, statuses, titles, tags, final responses and event replay are unchanged, and deleted conversations stay deleted.
@@ -89,6 +91,7 @@ Routes: `GET /api/conversations/search`, `GET /api/conversations/count`,
   `next_page_id` and `broken_items`), `GET /api/conversations/count` (`status`),
   `GET /api/conversations/{conversation_id}/agent_final_response`.
 - REST writes: `PATCH /api/conversations/{conversation_id}` (`title`, `tags`),
+  `POST /api/conversations/{conversation_id}/archive` (host-local),
   `DELETE /api/conversations/{conversation_id}`.
 - WebSocket (owned by the events family, used here as a second view):
   `/sockets/events/{conversation_id}` replays the initial message and run,
@@ -1088,6 +1091,27 @@ EOF
   listing that went O(N) per page, a cursor that rescans from the start, a
   duplicate or missing page, an ignored `sort_order` or a listing that
   materializes the whole store per call fails here.
+
+- **Archive a host-local conversation (`F04.archive`).** Save a user message without running the agent, archive twice, then read the history after a server restart.
+  ```sh
+  ARCH=$(python3 -c 'import uuid; print(uuid.uuid4())')
+  ARCH_BODY="{\"conversation_id\":\"$ARCH\",\"workspace\":{\"working_dir\":\"$W\"},\"agent\":$OFFLINE_AGENT,\"autotitle\":false}"
+  ARCH_MSG='{"content":[{"type":"text","text":"QA_F04_ARCHIVE"}],"run":false}'
+  control-agent-server api POST /api/conversations --json "$ARCH_BODY" --expect 201 --check id eq "$ARCH"
+  control-agent-server api POST "/api/conversations/$ARCH/events" --json "$ARCH_MSG" --expect 200
+  control-agent-server api POST "/api/conversations/$ARCH/archive" --expect 200 --check success eq true --save F04.archive/archive
+  control-agent-server api POST "/api/conversations/$ARCH/archive" --expect 200 --check success eq true
+  control-agent-server restart
+  control-agent-server api GET "/api/conversations/$ARCH" --expect 200 --check runtime_info.can_resume eq false --check runtime_info.runtime_status eq missing --save F04.archive/catalog
+  control-agent-server api POST /api/conversations --json "$ARCH_BODY" --expect 410 --save F04.archive/start
+  control-agent-server api POST "/api/conversations/$ARCH/run" --expect 410 --save F04.archive/run
+  control-agent-server api POST "/api/conversations/$ARCH/events" --json "$ARCH_MSG" --expect 410 --save F04.archive/send
+  control-agent-server api POST "/api/conversations/$ARCH/events/respond_to_confirmation" --json '{"accept":false}' --expect 410 --save F04.archive/confirm
+  control-agent-server api GET "/api/conversations/$ARCH/events/search" --query kind=MessageEvent --query source=user \
+    --expect 200 --check items len-eq 1 --check items.0.llm_message.content.0.text eq QA_F04_ARCHIVE --save F04.archive/history
+  control-agent-server api GET "/api/conversations/$ARCH/agent_final_response" --expect 200 --check response eq '' --save F04.archive/final-response
+  control-agent-server api DELETE "/api/conversations/$ARCH" --expect 200
+  ```
 
 ## Gotchas
 

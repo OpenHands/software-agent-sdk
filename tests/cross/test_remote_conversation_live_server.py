@@ -649,6 +649,22 @@ def test_delete_closes_open_conversation_sockets(server_env, socket_kind):
 
 
 @pytest.mark.parametrize("socket_kind", ["events", "session"])
+def test_archive_closes_current_and_reconnecting_sockets(server_env, socket_kind):
+    ws_host = server_env["host"].replace("http://", "ws://")
+    with httpx.Client(base_url=server_env["host"]) as client:
+        conversation_id = _start_idle_conversation(client)
+        url = f"{ws_host}/sockets/{socket_kind}/{conversation_id}"
+        with connect(url) as ws:
+            ws.recv(timeout=10)
+            client.post(
+                f"/api/conversations/{conversation_id}/archive"
+            ).raise_for_status()
+            assert _assert_closed_by_server(ws) == 4010
+        with connect(url) as ws:
+            assert _assert_closed_by_server(ws) == 4010
+
+
+@pytest.mark.parametrize("socket_kind", ["events", "session"])
 def test_sandbox_pause_leaves_open_sockets_attached(server_env, socket_kind):
     """A pause does not close sockets: today's clients reconnect on any close,
     and the reconnect would load the conversation again before the freeze."""

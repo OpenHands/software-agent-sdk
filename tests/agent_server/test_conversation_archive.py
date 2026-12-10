@@ -8,6 +8,9 @@ import pytest
 
 from openhands.agent_server.config import Config
 from openhands.agent_server.conversation_registry import ConversationRegistry
+from openhands.agent_server.conversation_router import (
+    get_conversation_agent_final_response,
+)
 from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.event_router import refuse_archived
 from openhands.agent_server.exceptions import ConversationArchived
@@ -62,6 +65,12 @@ async def test_archived_conversation_is_read_only_and_survives_restart(tmp_path)
         assert registry.serves_persisted_event_reads(conv_id) is True
         with pytest.raises(ConversationArchived):
             await service.get_event_service(conv_id)
+        with pytest.raises(ConversationArchived):
+            await service.start_conversation(
+                _request(tmp_path / "ws").model_copy(
+                    update={"conversation_id": conv_id}
+                )
+            )
 
         # The history stays readable.
         persisted = await service.get_persisted_event_service(conv_id)
@@ -127,3 +136,27 @@ async def test_archived_conversation_refuses_writes(tmp_path):
         # read-only event service.
         with pytest.raises(ConversationArchived):
             await refuse_archived(info.id, registry)
+
+
+@pytest.mark.asyncio
+async def test_archive_preserves_final_response_on_selected_branch(tmp_path):
+    async with ConversationService(conversations_dir=tmp_path / "c") as service:
+        info, _ = await service.start_conversation(_request(tmp_path / "ws"))
+        runtime = await service.get_event_service(info.id)
+        assert runtime is not None
+        conversation = runtime.get_conversation()
+        answers = [
+            MessageEvent(
+                source="agent",
+                llm_message=Message(role="assistant", content=[TextContent(text=text)]),
+            )
+            for text in ("selected answer", "later answer")
+        ]
+        for answer in answers:
+            await runtime.run_state_op(conversation._on_event, answer)
+        await runtime.navigate_to(answers[0].id)
+        assert await service.archive_conversation(info.id)
+
+    async with ConversationService(conversations_dir=tmp_path / "c") as service:
+        result = await get_conversation_agent_final_response(info.id, service)
+        assert result.response == "selected answer"

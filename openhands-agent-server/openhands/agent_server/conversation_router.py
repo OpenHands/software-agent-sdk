@@ -30,6 +30,7 @@ from openhands.agent_server.errors import error_responses
 from openhands.agent_server.exceptions import (
     CondensationUnavailable,
     ConversationAlreadyRunning,
+    ConversationArchived,
     GoalAlreadyRunning,
     InvalidParentConversation,
     UnavailableAgentTool,
@@ -73,6 +74,7 @@ from openhands.sdk.errors import (
     Conflict,
     Invalid,
     NotFound,
+    NotSupported,
     RateLimited,
     Unprocessable,
     UpstreamTimeout,
@@ -301,10 +303,16 @@ async def get_conversation_agent_final_response(
     the last agent text response (MessageEvent). Returns an empty string
     if the agent has not produced a final response yet.
     """
-    event_service = await conversation_service.get_event_service(conversation_id)
-    if event_service is None:
-        raise NotFound()
-    response = await event_service.get_agent_final_response()
+    try:
+        event_service = await conversation_service.get_event_service(conversation_id)
+    except ConversationArchived:
+        response = await run_store(
+            conversation_service.archived_final_response, conversation_id
+        )
+    else:
+        if event_service is None:
+            raise NotFound()
+        response = await event_service.get_agent_final_response()
     return AgentResponseResult(response=response)
 
 
@@ -435,20 +443,24 @@ async def delete_conversation(
 @conversation_router.post(
     "/{conversation_id}/archive",
     responses=error_responses(
-        {NotFound: "Item not found", Conflict: "The runtime is in use"}
+        {
+            NotFound: "Conversation not found",
+            Conflict: "Another server owns the conversation",
+            NotSupported: "Manual archive is unavailable in Docker runtime mode",
+        }
     ),
 )
 async def archive_conversation(
     conversation_id: UUID,
-    registry: ConversationRegistry = Depends(get_conversation_registry),
+    conversation_service: ConversationService = Depends(get_conversation_service),
 ) -> Success:
-    """Archive a conversation: its runtime is stopped and removed, its history
-    stays readable, and it takes no new messages or runs (410).
+    """Archive a host-local conversation and keep its history readable.
 
-    A running host-local conversation is paused first. Archiving again is a
-    no-op.
+    A running conversation is paused before its runtime closes. Further messages
+    and runs return 410. Archiving the same conversation again succeeds.
+    Docker conversation archiving is managed by storage retention.
     """
-    if not await registry.archive_conversation(conversation_id):
+    if not await conversation_service.archive_conversation(conversation_id):
         raise NotFound()
     return Success()
 

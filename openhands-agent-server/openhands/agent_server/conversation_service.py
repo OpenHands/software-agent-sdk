@@ -6,7 +6,7 @@ import logging
 import os
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager, suppress
+from contextlib import ExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
@@ -49,6 +49,7 @@ from openhands.agent_server.launch import (
     server_launch_stores,
 )
 from openhands.agent_server.local_storage import (
+    ARCHIVED_MARKER,
     conversation_worktree_dir,
     remove_conversation_worktree,
 )
@@ -94,9 +95,11 @@ from openhands.sdk.agent.acp_file_credentials import CODEX_AUTH_SECRET_NAME
 from openhands.sdk.agent.base import (
     AgentBase,
 )
+from openhands.sdk.conversation.event_store import EventLog
 from openhands.sdk.conversation.impl.local_conversation import LocalConversation
-from openhands.sdk.conversation.persistence_const import BASE_STATE
+from openhands.sdk.conversation.persistence_const import BASE_STATE, EVENTS_DIR
 from openhands.sdk.conversation.request import ConversationWorktreeOptions
+from openhands.sdk.conversation.response_utils import get_agent_final_response
 from openhands.sdk.conversation.state import (
     ConversationExecutionStatus,
     ConversationState,
@@ -115,10 +118,12 @@ from openhands.sdk.credential import (
     CredentialBindingError,
     VersionedCredentialBinding,
 )
+from openhands.sdk.errors import Conflict, NotFound
 from openhands.sdk.event import MessageEvent
 from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.git.exceptions import GitCommandError, GitRepositoryError
 from openhands.sdk.git.utils import run_git_command, validate_git_repository
+from openhands.sdk.io.local import LocalFileStore
 from openhands.sdk.launch import LaunchedAgent, LaunchStoreError, LaunchStores, finalize
 from openhands.sdk.launch.finalize import ProjectRole
 from openhands.sdk.llm.call_context import LLMCallContext
@@ -135,6 +140,7 @@ from openhands.sdk.trajectory.capture import (
     suppress_capture,
 )
 from openhands.sdk.utils.cipher import Cipher
+from openhands.sdk.utils.files import atomic_write_text
 from openhands.sdk.utils.pydantic_secrets import cipher_context, client_context
 from openhands.sdk.workspace import LocalWorkspace
 
@@ -149,9 +155,6 @@ _AUTOMATION_TAG_KEYS = ("automationtrigger", "automationid", "automationrunid")
 # before the sandbox freezes.
 CONVERSATION_DELETED_WS_CLOSE = (4004, "Conversation deleted")
 CONVERSATION_ARCHIVED_WS_CLOSE = (4010, "Conversation archived")
-# Beside ``meta.json``: an archived conversation keeps its history but has no
-# runtime. Its presence alone is the state; the content is informational.
-ARCHIVED_MARKER = "archived.json"
 SERVER_SHUTDOWN_WS_CLOSE = (1012, "Server shutting down")
 
 
@@ -1514,6 +1517,8 @@ class ConversationService:
         """
         if self._event_services is None:
             raise ServiceInactive()
+        if self.is_archived(conversation_id):
+            raise ConversationArchived()
         existing_record = self._conversation_records.get(conversation_id)
         existing_event_service = self._event_services.get(conversation_id)
         stored = (
@@ -2057,6 +2062,35 @@ class ConversationService:
         """Whether the conversation is archived: read-only, without a runtime."""
         return (self.conversations_dir / conversation_id.hex / ARCHIVED_MARKER).exists()
 
+    def _mark_archived(self, conversation_id: UUID) -> None:
+        directory = self.conversations_dir / conversation_id.hex
+        with ExitStack() as stack:
+            if self.lease_ttl_seconds > 0:
+                lease = ConversationLease(
+                    conversation_dir=directory,
+                    owner_instance_id=self.owner_instance_id,
+                    ttl_seconds=self.lease_ttl_seconds,
+                )
+                try:
+                    generation = lease.claim().generation
+                except ConversationLeaseHeldError as exc:
+                    raise Conflict("Another server owns this conversation") from exc
+                stack.callback(lease.release, generation)
+                stack.enter_context(lease.guarded_write(generation))
+            atomic_write_text(
+                directory / ARCHIVED_MARKER,
+                json.dumps({"archived_at": utc_now().isoformat()}),
+            )
+
+    async def _remove_unused_worktree(self, stored: StoredConversation) -> None:
+        worktree_dir = self._worktree_dir(stored)
+        if worktree_dir is not None and not any(
+            self._worktree_dir(other.stored) == worktree_dir
+            and not self.is_archived(other_id)
+            for other_id, other in self._conversation_records.items()
+        ):
+            await self._run_worktree_git(remove_conversation_worktree, worktree_dir)
+
     async def archive_conversation(self, conversation_id: UUID) -> bool:
         """Archive a host-local conversation: stop and close its runtime, remove
         the worktree the server made for it, and keep its history read-only.
@@ -2075,45 +2109,21 @@ class ConversationService:
             record = self._conversation_records.get(conversation_id)
             if record is None:
                 return False
-            if self.is_archived(conversation_id):
-                return True
-            event_service = event_services.pop(conversation_id, None)
-            if event_service is not None and event_service.is_open():
-                try:
+            if not self.is_archived(conversation_id):
+                event_service = event_services.get(conversation_id)
+                if event_service is not None:
                     await event_service.pause()
-                except Exception:
-                    logger.warning(
-                        "Failed to pause conversation %s before archiving",
-                        conversation_id,
-                        exc_info=True,
+                    await event_service.save_meta()
+                    await event_service.close_connections(
+                        *CONVERSATION_ARCHIVED_WS_CLOSE
                     )
-                record.stored = event_service.stored
-                await event_service.close_connections(*CONVERSATION_ARCHIVED_WS_CLOSE)
-                try:
                     await event_service.close()
-                except CredentialBindingError:
-                    raise
-                except Exception:
-                    logger.warning(
-                        "Failed to close conversation %s while archiving",
-                        conversation_id,
-                        exc_info=True,
-                    )
-            self._credential_bindings.pop(conversation_id, None)
-            marker = self.conversations_dir / conversation_id.hex / ARCHIVED_MARKER
-            await asyncio.to_thread(
-                marker.write_text,
-                json.dumps({"archived_at": utc_now().isoformat()}),
-            )
-            record.cached_info = None
-            worktree_dir = self._worktree_dir(record.stored)
-            # Forks share their source's worktree; it goes with the last user.
-            if worktree_dir is not None and not any(
-                self._worktree_dir(other.stored) == worktree_dir
-                and not self.is_archived(other_id)
-                for other_id, other in self._conversation_records.items()
-            ):
-                await asyncio.to_thread(remove_conversation_worktree, worktree_dir)
+                    record.stored = event_service.stored
+                    event_services.pop(conversation_id)
+                await asyncio.to_thread(self._mark_archived, conversation_id)
+                self._credential_bindings.pop(conversation_id, None)
+                record.cached_info = None
+            await self._remove_unused_worktree(record.stored)
             logger.info("Archived conversation %s", conversation_id)
             return True
 
@@ -2196,13 +2206,7 @@ class ConversationService:
                 f"conversation directory for {conversation_id}",
             )
             await _delete_journals(conversation_id)
-            worktree_dir = self._worktree_dir(event_service.stored)
-            # Forks share their source's worktree; the last one deleted removes it.
-            if worktree_dir is not None and not any(
-                self._worktree_dir(record.stored) == worktree_dir
-                for record in self._conversation_records.values()
-            ):
-                await asyncio.to_thread(remove_conversation_worktree, worktree_dir)
+            await self._remove_unused_worktree(event_service.stored)
 
             logger.info(f"Successfully deleted conversation {conversation_id}")
             return True
@@ -2301,6 +2305,15 @@ class ConversationService:
 
     async def get_event_service(self, conversation_id: UUID) -> EventService | None:
         return await self._get_or_load_event_service(conversation_id)
+
+    def archived_final_response(self, conversation_id: UUID) -> str:
+        """Read the selected branch without opening the archived runtime."""
+        state = self._load_persisted_state_sync(conversation_id)
+        if state is None:
+            raise NotFound()
+        store = LocalFileStore(str(self.conversations_dir / conversation_id.hex))
+        state._events = EventLog(store, dir_path=EVENTS_DIR)
+        return get_agent_final_response(state.active_branch())
 
     async def get_persisted_event_service(
         self, conversation_id: UUID

@@ -37,7 +37,11 @@ from openhands.agent_server.conversation_service import (
 from openhands.agent_server.dependencies import get_conversation_service
 from openhands.agent_server.event_router import event_router
 from openhands.agent_server.event_service import EventService
-from openhands.agent_server.exceptions import ServiceInactive, UnavailableAgentTool
+from openhands.agent_server.exceptions import (
+    ConversationArchived,
+    ServiceInactive,
+    UnavailableAgentTool,
+)
 from openhands.agent_server.models import (
     ConversationInfo,
     ConversationPage,
@@ -57,6 +61,7 @@ from openhands.sdk.conversation.state import (
 )
 from openhands.sdk.credential import CredentialSyncError
 from openhands.sdk.critic.impl.api import APIBasedCritic
+from openhands.sdk.errors import Conflict
 from openhands.sdk.event import ActionEvent, AgentErrorEvent, ObservationEvent
 from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.event.llm_convertible import MessageEvent
@@ -745,6 +750,72 @@ async def test_start_conversation_decrypts_encrypted_agent_settings_mcp_env(
         ]
         == "ghp-plaintext"
     )
+
+
+@pytest.mark.asyncio
+async def test_archive_refuses_another_owners_conversation(persisted_conversation):
+    directory, cid = persisted_conversation
+    async with (
+        ConversationService(conversations_dir=directory) as owner,
+        ConversationService(conversations_dir=directory) as peer,
+    ):
+        runtime = await owner.get_event_service(cid)
+        assert runtime is not None
+        with pytest.raises(Conflict):
+            await peer.archive_conversation(cid)
+        assert not peer.is_archived(cid)
+        assert await owner.get_event_service(cid) is runtime
+
+
+@pytest.mark.asyncio
+async def test_archive_while_peer_is_about_to_resume(
+    persisted_conversation, monkeypatch
+):
+    directory, cid = persisted_conversation
+    async with (
+        ConversationService(conversations_dir=directory) as peer,
+        ConversationService(conversations_dir=directory) as archiver,
+    ):
+        start = EventService.start
+
+        async def archive_before_claim(runtime: EventService) -> None:
+            assert await archiver.archive_conversation(cid)
+            await start(runtime)
+
+        monkeypatch.setattr(EventService, "start", archive_before_claim)
+        with pytest.raises(ConversationArchived):
+            await peer.get_event_service(cid)
+        assert not (directory / cid.hex / LEASE_FILE_NAME).exists()
+
+
+@pytest.mark.asyncio
+async def test_archive_retries_failed_close_and_persists_metadata(
+    persisted_conversation, monkeypatch
+):
+    directory, cid = persisted_conversation
+    async with ConversationService(conversations_dir=directory) as service:
+        runtime = await service.get_event_service(cid)
+        assert runtime is not None
+        await runtime.send_message(
+            Message(role="user", content=[TextContent(text="archive my work")]),
+            run=False,
+        )
+        with monkeypatch.context() as patcher:
+            patcher.setattr(
+                runtime, "close", AsyncMock(side_effect=CredentialSyncError("offline"))
+            )
+            with pytest.raises(CredentialSyncError, match="offline"):
+                await service.archive_conversation(cid)
+        assert not service.is_archived(cid)
+        assert await service.get_event_service(cid) is runtime
+
+        assert await service.archive_conversation(cid)
+        archived = await service.get_conversation(cid)
+        assert archived is not None
+    async with ConversationService(conversations_dir=directory) as restarted:
+        restored = await restarted.get_conversation(cid)
+        assert restored is not None
+        assert restored.updated_at == archived.updated_at
 
 
 @pytest.mark.asyncio

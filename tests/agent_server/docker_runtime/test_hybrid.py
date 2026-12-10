@@ -2,6 +2,7 @@ import json
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -9,14 +10,16 @@ from pydantic import SecretStr
 
 from openhands.agent_server.api import create_app
 from openhands.agent_server.config import Config
+from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.dependencies import get_conversation_service
 from openhands.agent_server.docker_runtime.hybrid import (
     HybridConversationRegistry,
     RuntimeDispatchMiddleware,
 )
+from openhands.agent_server.docker_runtime.registry import DockerConversationRegistry
 from openhands.agent_server.persistence import ServerStores
 from openhands.agent_server.server_context import server_context_of
-from tests.agent_server.conftest import install_test_context
+from tests.agent_server.conftest import install_test_context, update_test_context
 
 
 def _app_with(registry: HybridConversationRegistry) -> FastAPI:
@@ -53,6 +56,61 @@ def test_selectable_mode_serves_both_runtimes(config):
 
     info = TestClient(app).get("/server_info").json()
     assert info["available_conversation_runtimes"] == ["local", "docker"]
+
+
+@pytest.mark.parametrize("selectable", [False, True])
+def test_manual_archive_refuses_docker_conversations(config, selectable, monkeypatch):
+    config = config.model_copy(
+        update={
+            "conversation_runtime": "docker",
+            "conversation_runtime_selectable": selectable,
+        }
+    )
+    app = create_app(config)
+    registry = server_context_of(app).conversation_registry
+    assert isinstance(registry, DockerConversationRegistry)
+    conversation_id = uuid4()
+    registry.provisioning.create(conversation_id)
+    app.dependency_overrides[get_conversation_service] = lambda: AsyncMock()
+    get_or_create = AsyncMock(side_effect=AssertionError("Archive reached Docker"))
+    monkeypatch.setattr(registry, "get_or_create", get_or_create)
+
+    response = TestClient(app).post(f"/api/conversations/{conversation_id}/archive")
+
+    get_or_create.assert_not_awaited()
+    assert response.status_code == 501
+    assert registry.runtime_info(conversation_id).can_resume
+
+
+@pytest.mark.asyncio
+async def test_manual_archive_of_local_conversation_in_selectable_mode(config):
+    app = create_app(config)
+    async with ConversationService(
+        conversations_dir=config.conversations_path, enable_browser=False
+    ) as service:
+        context = update_test_context(app, conversation_service=service)
+        context.conversation_registry.configure_service(service)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            response = await client.post(
+                "/api/conversations",
+                json={
+                    "conversation_runtime": "local",
+                    "workspace": {"working_dir": str(config.workspace_path)},
+                    "agent": {"kind": "Agent", "llm": {"model": "openai/test"}},
+                },
+            )
+            assert response.status_code == 201, response.text
+            prefix = f"/api/conversations/{response.json()['id']}"
+            assert (await client.post(f"{prefix}/archive")).status_code == 200
+            assert (await client.get(f"{prefix}/runtime")).json()["can_resume"] is False
+            assert (await client.get(f"{prefix}/events/search")).status_code == 200
+            send = await client.post(
+                f"{prefix}/events",
+                json={"role": "user", "content": [{"type": "text", "text": "hello"}]},
+            )
+            assert send.status_code == 410
 
 
 async def _dispatch(registry, scope, body=b""):

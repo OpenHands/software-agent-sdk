@@ -1,4 +1,4 @@
-"""Storage of host-local conversations: their git worktrees."""
+"""Storage of host-local conversation runtimes."""
 
 import subprocess
 from pathlib import Path
@@ -9,6 +9,8 @@ from openhands.sdk.utils.command import sanitized_env
 
 
 logger = get_logger(__name__)
+
+ARCHIVED_MARKER = "archived.json"
 
 
 def conversation_worktree_dir(root: Path, working_dir: str) -> Path | None:

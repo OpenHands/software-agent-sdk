@@ -86,7 +86,7 @@ from openhands.sdk.workspace import LocalWorkspace, RemoteWorkspace
 logger = get_logger(__name__)
 
 CONVERSATIONS_PATH = "/api/conversations"
-FATAL_WS_CLOSE_CODES = frozenset({4001, 4004})
+FATAL_WS_CLOSE_CODES = frozenset({4001, 4004, 4010})
 _WEBSOCKET_AUTH_TYPE: Final = "auth"
 _WEBSOCKET_SESSION_API_KEY_FIELD: Final = "session_api_key"
 _WEBSOCKET_MAX_MESSAGE_SIZE: Final = 16 * 1024 * 1024

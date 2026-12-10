@@ -37,20 +37,20 @@ class HybridConversationRegistry(DockerConversationRegistry):
     def is_docker(self, conversation_id: UUID) -> bool:
         return self.provisioning.manifest_path(conversation_id).is_file()
 
+    def is_archived(self, conversation_id: UUID) -> bool:
+        if self.is_docker(conversation_id):
+            return super().is_archived(conversation_id)
+        return ConversationRegistry.is_archived(self, conversation_id)
+
     def runtime_info(self, conversation_id: UUID) -> ConversationRuntimeInfo:
         if self.is_docker(conversation_id):
             return super().runtime_info(conversation_id)
         return ConversationRegistry.runtime_info(self, conversation_id)
 
     def serves_persisted_event_reads(self, conversation_id: UUID) -> bool:
-        if self.is_docker(conversation_id):
-            return True
-        return ConversationRegistry.serves_persisted_event_reads(self, conversation_id)
-
-    async def archive_conversation(self, conversation_id: UUID) -> bool:
-        if self.is_docker(conversation_id):
-            return await super().archive_conversation(conversation_id)
-        return await ConversationRegistry.archive_conversation(self, conversation_id)
+        return self.is_docker(conversation_id) or ConversationRegistry.is_archived(
+            self, conversation_id
+        )
 
     def add_execution_routes(self, router: APIRouter) -> None:
         ConversationRegistry.add_execution_routes(self, router)

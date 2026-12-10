@@ -167,7 +167,10 @@ def test_a_conversation_without_a_worktree_leaves_the_repository_alone(
     assert worktrees(repo) == [str(repo.resolve())]
 
 
-def test_a_fork_keeps_the_shared_worktree_until_it_is_deleted(client, tmp_path):
+@pytest.mark.parametrize("archive_source", [False, True])
+def test_a_fork_keeps_the_shared_worktree_until_it_is_deleted(
+    client, tmp_path, archive_source
+):
     repo = make_repo(tmp_path / "repo")
     source, worktree = start(client, repo)
     response = client.post(f"/api/conversations/{source}/fork", json={})
@@ -176,7 +179,10 @@ def test_a_fork_keeps_the_shared_worktree_until_it_is_deleted(client, tmp_path):
     assert Path(response.json()["workspace"]["working_dir"]) == worktree
     (worktree / "wip.py").write_text("in progress")
 
-    delete(client, source)
+    if archive_source:
+        assert client.post(f"/api/conversations/{source}/archive").status_code == 200
+    else:
+        delete(client, source)
 
     # The fork works in its source's worktree, so it survives the source.
     assert (worktree / "wip.py").read_text() == "in progress"

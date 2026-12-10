@@ -473,6 +473,7 @@ async def proxy_conversation(
     conversation_service: ConversationService = Depends(get_conversation_service),
 ) -> StreamingResponse:
     if tail.split("/", 1)[0] in {
+        "archive",
         "credential-bindings",
         "fork",
         "switch_llm",
