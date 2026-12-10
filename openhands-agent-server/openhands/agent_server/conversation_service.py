@@ -2675,12 +2675,26 @@ class ConversationService:
         return closed
 
     async def unload_conversations(self, seconds: float) -> tuple[int, int]:
-        """Close every loaded conversation, then upload its trajectory journals.
+        """Close every loaded conversation and upload its trajectory journals.
 
-        Returns how many conversations closed and how many journals still hold
-        rows Cloud has not acknowledged. Conversations re-hydrate on access.
+        Each conversation's journals are sent as soon as it closes. Returns how
+        many conversations closed and how many journals still hold rows Cloud
+        has not acknowledged. Conversations re-hydrate on access.
         """
         deadline = time.monotonic() + seconds
+        uploader = self._trajectory_uploader
+
+        async def close_and_send(conversation_id: UUID) -> bool:
+            closed = await self._unload_locked(conversation_id)
+            if uploader is not None:
+                try:
+                    await uploader.flush(
+                        max(0.0, deadline - time.monotonic()), conversation_id.hex
+                    )
+                except Exception:
+                    logger.exception("Trajectory upload failed after unload")
+            return closed
+
         async with self._exclusive_lifecycle():
             event_services = self._event_services
             if event_services is None:
@@ -2698,12 +2712,11 @@ class ConversationService:
                 return_exceptions=True,
             )
             closed = await asyncio.gather(
-                *[self._unload_locked(conversation_id) for conversation_id, _ in loaded]
+                *[close_and_send(conversation_id) for conversation_id, _ in loaded]
             )
         pending = 0
-        if self._trajectory_uploader is not None:
-            remaining = max(0.0, deadline - time.monotonic())
-            pending = await self._trajectory_uploader.flush(remaining)
+        if uploader is not None:
+            pending = await uploader.flush(max(0.0, deadline - time.monotonic()))
         return sum(closed), pending
 
     async def __aexit__(self, exc_type, exc_value, traceback):

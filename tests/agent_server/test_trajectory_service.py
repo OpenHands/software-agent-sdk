@@ -1,5 +1,6 @@
 """Trajectory capture and upload as the agent-server runs them."""
 
+import asyncio
 import json
 from pathlib import Path
 from uuid import UUID
@@ -13,6 +14,7 @@ from openhands.agent_server.conversation_service import (
     SERVER_SHUTDOWN_WS_CLOSE,
     ConversationService,
 )
+from openhands.agent_server.event_service import EventService
 from openhands.agent_server.pub_sub import Subscriber
 from openhands.agent_server.trajectory_upload import (
     CLOUD_URL_ENV,
@@ -235,6 +237,82 @@ async def test_unload_tells_clients_to_reconnect(tmp_path, spool, workspace, clo
         assert await svc.unload_conversations(5) == (1, 0)
 
         assert socket.closed == [SERVER_SHUTDOWN_WS_CLOSE]
+
+
+async def test_unload_retries_a_busy_receiver(tmp_path, spool, workspace, cloud):
+    async with service(tmp_path) as svc:
+        conversation_id = await start(svc, workspace, "hello")
+        journal = started_journal(spool, conversation_id)
+        cloud.faults.append(httpx.Response(503, headers={"Retry-After": "1"}))
+
+        assert await svc.unload_conversations(5) == (1, 0)
+
+        assert delivered(cloud, conversation_id, journal)[-1]["kind"] == "capture_end"
+
+
+async def test_unload_counts_a_journal_cloud_rejected(
+    tmp_path, spool, workspace, cloud
+):
+    async with service(tmp_path) as svc:
+        await start(svc, workspace, "hello")
+        cloud.faults.extend([httpx.Response(422, json={"detail": "bad"})] * 50)
+        assert await svc.unload_conversations(2) == (1, 1)
+        cloud.faults.clear()
+
+        assert await svc.unload_conversations(2) == (0, 1)
+
+
+async def test_a_slow_close_does_not_hold_back_other_uploads(
+    tmp_path, spool, workspace, cloud, monkeypatch
+):
+    async with service(tmp_path) as svc:
+        slow_id = await start(svc, workspace, "slow")
+        fast_id = await start(svc, workspace, "fast")
+        fast_journal = started_journal(spool, fast_id)
+        release = asyncio.Event()
+        close = EventService.close
+
+        async def gated_close(self):
+            if self.stored.id == slow_id:
+                await release.wait()
+            await close(self)
+
+        monkeypatch.setattr(EventService, "close", gated_close)
+        unload = asyncio.create_task(svc.unload_conversations(10))
+        try:
+            for _ in range(100):
+                if f"{fast_id.hex}/{fast_journal.stem}" in cloud.captures:
+                    break
+                await asyncio.sleep(0.05)
+
+            assert delivered(cloud, fast_id, fast_journal)[-1]["kind"] == "capture_end"
+            assert not unload.done()
+        finally:
+            release.set()
+        assert await unload == (2, 0)
+
+
+async def test_pending_counts_rows_written_after_the_last_upload(
+    tmp_path, spool, workspace, cloud
+):
+    async with service(tmp_path) as svc:
+        conversation_id = await start(svc, workspace, "hello")
+        uploader = svc._trajectory_uploader
+        assert uploader is not None
+        assert await uploader.flush(5) == 0
+        journal = started_journal(spool, conversation_id)
+        written = len(rows(journal))
+        event_service = await svc.get_event_service(conversation_id)
+        assert event_service is not None
+        await event_service.send_message(
+            Message(role="user", content=[TextContent(text="more")]), run=False
+        )
+        for _ in range(100):
+            if len(rows(journal)) > written:
+                break
+            await asyncio.sleep(0.05)
+
+        assert await uploader.flush(0) == 1
 
 
 async def test_unload_with_nothing_loaded(tmp_path, spool, cloud):
