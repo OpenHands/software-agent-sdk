@@ -1,4 +1,7 @@
-"""Tools of the ``conversation_mentions`` experimental feature.
+"""Tools that read the user's other conversations on an agent server.
+
+Neither is in the standard tool set: a user picks them for an agent profile,
+and Projects give ``read_conversation`` to their coordinator and workers.
 
 ``find_conversations`` lists the user's conversations with a mention link for
 each, and ``read_conversation`` reads one of them. A mention is a markdown link
