@@ -30,6 +30,7 @@ import openhands.agent_server
 from openhands.agent_server import init_router as init_router_module
 from openhands.agent_server.api import create_app
 from openhands.agent_server.config import Config
+from openhands.agent_server.conversation_registry import ConversationRegistry
 from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.init_router import InitRequest, InitService
 from openhands.agent_server.server_context import (
@@ -40,7 +41,6 @@ from openhands.agent_server.server_context import (
     server_context_of,
 )
 from openhands.agent_server.telemetry import NoOpTelemetrySink, get_telemetry_sink
-from openhands.agent_server.vscode_service import VSCodeService
 from openhands.sdk.utils.cipher import Cipher
 
 
@@ -63,17 +63,6 @@ def dormant(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestCli
     )
     with TestClient(create_app(config)) as client:
         yield client
-
-
-class _RefusingVSCode(VSCodeService):
-    """An editor whose token switch fails: the last step of /api/init, after the
-    new stores, registry and services are all up."""
-
-    refuses = True
-
-    async def set_connection_token(self, connection_token: str) -> None:
-        if self.refuses:
-            raise RuntimeError("vscode refused the token")
 
 
 def _app(client: TestClient) -> FastAPI:
@@ -154,10 +143,6 @@ def test_a_failed_init_leaves_the_dormant_context_in_place(
     dormant: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app = _app(dormant)
-    vscode = _RefusingVSCode()
-    install_server_context(
-        app, dataclasses.replace(server_context_of(app), vscode_service=vscode)
-    )
     before = server_context_of(app)
     started: list[ConversationService] = []
     real_get_instance = ConversationService.get_instance
@@ -170,6 +155,15 @@ def test_a_failed_init_leaves_the_dormant_context_in_place(
     monkeypatch.setattr(
         init_router_module.ConversationService, "get_instance", recording_get_instance
     )
+    real_registry_start = ConversationRegistry.start
+    registry_refuses = True
+
+    async def refusing_registry_start(registry):
+        if registry_refuses:
+            raise RuntimeError("registry refused to start")
+        await real_registry_start(registry)
+
+    monkeypatch.setattr(ConversationRegistry, "start", refusing_registry_start)
 
     monkeypatch.delenv("OH_SESSION_API_KEYS_0", raising=False)
     delivered_telemetry = {
@@ -197,7 +191,7 @@ def test_a_failed_init_leaves_the_dormant_context_in_place(
     # The dormant key still guards /api/init, so the orchestrator can retry.
     assert dormant.post("/api/init", json={}).status_code == 401
 
-    vscode.refuses = False
+    registry_refuses = False
     assert _init(dormant, tmp_path).status_code == 200
     retried = server_context_of(app)
     assert retried is not before

@@ -6,6 +6,7 @@ import pytest
 
 from openhands.sdk import LLM, Agent
 from openhands.sdk.conversation.state import ConversationState
+from openhands.sdk.utils.internal_credential import is_internal_credential
 from openhands.sdk.workspace import LocalWorkspace
 from openhands.tools.child_conversation import (
     StartChildConversationAction,
@@ -94,7 +95,7 @@ def test_executor_posts_launch_request_to_own_agent_server(monkeypatch):
     assert seen["url"] == (
         f"http://agent-server:9000/api/conversations/{parent_id}/children"
     )
-    assert seen["headers"]["x-session-api-key"] == "session-secret"
+    assert is_internal_credential(seen["headers"]["x-session-api-key"])
     assert seen["body"] == {
         "task": "Write the docs",
         "title": "Docs",
@@ -122,7 +123,8 @@ def test_executor_maps_launch_response_into_observation():
     assert str(child_id) in observation.text
 
 
-def test_executor_uses_launch_url_override():
+def test_executor_uses_launch_url_override(monkeypatch):
+    monkeypatch.setenv("OH_SESSION_API_KEYS_0", "session-secret")
     parent_id, child_id = uuid4(), uuid4()
     launch_url = (
         f"https://cloud.example/api/v1/webhooks/conversations/{parent_id}/children"
@@ -137,6 +139,7 @@ def test_executor_uses_launch_url_override():
     executor(StartChildConversationAction(task="Write the docs"))
 
     assert seen["url"] == launch_url
+    assert seen["headers"]["x-session-api-key"] == "session-secret"
 
 
 def test_executor_omits_session_key_header_when_unset(monkeypatch):
@@ -145,7 +148,9 @@ def test_executor_omits_session_key_header_when_unset(monkeypatch):
     parent_id, child_id = uuid4(), uuid4()
     seen: dict = {}
     executor = _executor(
-        parent_id, _recording_handler(seen, _launch_payload(parent_id, child_id))
+        parent_id,
+        _recording_handler(seen, _launch_payload(parent_id, child_id)),
+        launch_url="https://cloud.example/children",
     )
 
     executor(StartChildConversationAction(task="Write the docs"))

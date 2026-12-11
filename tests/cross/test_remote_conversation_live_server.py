@@ -4,6 +4,7 @@ This validates RemoteConversation against actual REST + WebSocket endpoints,
 while keeping the LLM deterministic via monkeypatching.
 """
 
+import asyncio
 import io
 import json
 import os
@@ -15,24 +16,31 @@ import time
 import zipfile
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from queue import Queue
 from typing import cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
 from fastapi import WebSocket
 from filelock import FileLock
 from litellm.types.utils import Choices, Message as LiteLLMMessage, ModelResponse
+from openai import InternalServerError, OpenAI
 from openai.types.responses import ResponseInputItemParam
 from pydantic import SecretStr
+from uvicorn import Server
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 from websockets.sync.client import connect
 
 from openhands.agent_server.config import Config, load_config
+from openhands.agent_server.session_protocol import MAX_FRAME_BYTES
 from openhands.sdk import LLM, Agent, AgentContext, Conversation, Message, TextContent
 from openhands.sdk.conversation import RemoteConversation
+from openhands.sdk.conversation.conversation_stats import ConversationStats
 from openhands.sdk.conversation.event_store import EventLog
 from openhands.sdk.conversation.exceptions import WebSocketConnectionError
 from openhands.sdk.event import (
@@ -49,12 +57,14 @@ from openhands.sdk.event import (
     SecurityAnalysisEvent,
     SystemPromptEvent,
 )
+from openhands.sdk.event.ask_user import find_pending_ask
 from openhands.sdk.event.error_classification import ErrorClassification, FailureKind
 from openhands.sdk.git.exceptions import GitCommandError
 from openhands.sdk.git.utils import run_git_command
 from openhands.sdk.hooks import HookConfig, HookDefinition, HookMatcher
 from openhands.sdk.io.local import LocalFileStore
 from openhands.sdk.llm import MessageToolCall
+from openhands.sdk.llm.utils.metrics import Metrics
 from openhands.sdk.security.llm_analyzer import LLMSecurityAnalyzer
 from openhands.sdk.skills import Skill
 from openhands.sdk.subagent import AgentDefinition
@@ -70,8 +80,11 @@ from openhands.sdk.tool import Tool
 from openhands.sdk.utils.cipher import Cipher
 from openhands.sdk.utils.pydantic_secrets import REDACTED_SECRET_VALUE
 from openhands.sdk.workspace import RemoteWorkspace
+from openhands.tools.ask_user import AskUserTool
 from openhands.tools.file_editor import FileEditorTool
+from tests.command_utils import python_command
 from tests.cross.conftest import live_server_env
+from tests.tools.ask_user.test_ask_user import QUESTION
 
 
 def _assert_secret(value: "str | SecretStr", expected: str) -> None:
@@ -82,16 +95,15 @@ def _assert_secret(value: "str | SecretStr", expected: str) -> None:
         assert value == expected
 
 
-@pytest.mark.parametrize("skill_mib", [2, 17])
-def test_attach_receives_large_initial_state(tmp_path: Path, monkeypatch, skill_mib):
+@pytest.mark.parametrize("context_mib", [2, 17])
+def test_attach_receives_large_initial_state(tmp_path: Path, monkeypatch, context_mib):
     monkeypatch.setenv("OPENHANDS_REMOTE_WS_READY_TIMEOUT", "5")
+    # Skill bodies are left out of the snapshot, so grow a field that is sent.
     agent = Agent(
         llm=LLM(model="gpt-4o-mini", api_key=SecretStr("test")),
         tools=[],
         agent_context=AgentContext(
-            skills=[
-                Skill(name="large-context", content="x" * (skill_mib * 1024 * 1024))
-            ]
+            system_message_suffix="x" * (context_mib * 1024 * 1024)
         ),
     )
     received = []
@@ -118,7 +130,7 @@ def test_attach_receives_large_initial_state(tmp_path: Path, monkeypatch, skill_
         response.raise_for_status()
         conversation_id = UUID(response.json()["id"])
         try:
-            if skill_mib == 17:
+            if context_mib == 17:
                 with pytest.raises(
                     WebSocketConnectionError, match="message too big.*1009"
                 ):
@@ -328,6 +340,97 @@ def test_health_endpoints_return_ok_json(server_env):
             assert response.json() == {"status": "ok"}
 
 
+def test_pending_question_blocks_goal_resume_over_http(
+    server_env, monkeypatch, tmp_path
+):
+    scripted_agent = TestLLM.from_messages(
+        [
+            Message(
+                role="assistant",
+                tool_calls=[
+                    MessageToolCall(
+                        id="ask",
+                        name="ask_user",
+                        arguments=json.dumps(QUESTION),
+                        origin="completion",
+                    )
+                ],
+            ),
+            Message(role="assistant", content=[TextContent(text="Shipped")]),
+            Message(role="assistant", content=[TextContent(text="Checked")]),
+        ]
+    )
+
+    def complete(self, messages, tools=None, **kwargs):
+        if tools:
+            return scripted_agent.completion(messages, tools, **kwargs)
+        return TestLLM.from_messages(
+            [
+                Message(
+                    role="assistant",
+                    content=[
+                        TextContent(text='{"score":1,"complete":true,"missing":""}')
+                    ],
+                )
+            ]
+        ).completion(messages, **kwargs)
+
+    async def acomplete(self, messages, tools=None, **kwargs):
+        return complete(self, messages, tools, **kwargs)
+
+    monkeypatch.setattr(LLM, "completion", complete)
+    monkeypatch.setattr(LLM, "acompletion", acomplete)
+    interrupted = threading.Event()
+    completed = threading.Event()
+
+    def on_event(event):
+        if isinstance(event, ConversationStateUpdateEvent) and event.key == "goal":
+            if event.value["status"] == "interrupted":
+                interrupted.set()
+            if event.value["status"] == "complete":
+                completed.set()
+
+    marker = tmp_path / "stop-ran"
+    command = python_command(
+        "from pathlib import Path; import sys; "
+        f"marker = Path({str(marker)!r}); existed = marker.exists(); "
+        "marker.touch(); print('Keep working', file=sys.stderr); "
+        "sys.exit(0 if existed else 2)"
+    )
+    workspace = RemoteWorkspace(
+        host=server_env["host"], working_dir=str(server_env["workspace_path"])
+    )
+    conversation = Conversation(
+        agent=Agent(
+            llm=LLM(model="gpt-4o-mini", api_key=SecretStr("test")),
+            tools=[Tool(name=AskUserTool.name)],
+        ),
+        workspace=workspace,
+        callbacks=[on_event],
+        visualizer=None,
+        hook_config=HookConfig(
+            stop=[HookMatcher(hooks=[HookDefinition(command=command)])]
+        ),
+    )
+    try:
+        path = f"/api/conversations/{conversation.id}/goal"
+        with httpx.Client(base_url=server_env["host"], timeout=15) as client:
+            client.post(path, json={"objective": "Ship the fix"}).raise_for_status()
+            assert interrupted.wait(15)
+            assert find_pending_ask(conversation.state.events) is not None
+            assert not marker.exists()
+            response = client.post(f"{path}/resume")
+            assert response.status_code == 400
+            assert "pending_ask" in response.text
+            conversation.send_message("Use the flag")
+            client.post(f"{path}/resume").raise_for_status()
+            assert completed.wait(15)
+            assert find_pending_ask(conversation.state.events) is None
+            assert marker.exists()
+    finally:
+        conversation.close()
+
+
 def test_recovery_provenance_served_over_http_and_websocket(server_env):
     recovery = AgentErrorEvent(
         error="Interrupted execution",
@@ -379,6 +482,24 @@ def test_recovery_provenance_served_over_http_and_websocket(server_env):
         conversation.close()
 
 
+def _wait_for_no_trajectory_temp_zips(
+    conversations_path: Path, timeout: float = 10.0
+) -> None:
+    """Wait for the downloads' temp zips to be unlinked.
+
+    Each download removes its temp zip after sending the body, so the last
+    request's cleanup can still be pending once the client has read every
+    byte. A zip that never disappears is still a leak, so this keeps the
+    assertion meaningful while not racing the server's cleanup.
+    """
+    deadline = time.monotonic() + timeout
+    while leftover := list(conversations_path.glob("*.zip*")):
+        assert time.monotonic() < deadline, (
+            f"trajectory temp zips were not removed: {[p.name for p in leftover]}"
+        )
+        time.sleep(0.01)
+
+
 def test_trajectory_downloads_are_independent(tmp_path, monkeypatch):
     with live_server_env(tmp_path, monkeypatch) as server_env:
         agent = Agent(
@@ -406,8 +527,8 @@ def test_trajectory_downloads_are_independent(tmp_path, monkeypatch):
                     assert (
                         f"{conversation_id.hex}/base_state.json" in archive.namelist()
                     )
-            assert not list(
-                (server_env["workspace_path"].parent / "conversations").glob("*.zip*")
+            _wait_for_no_trajectory_temp_zips(
+                server_env["workspace_path"].parent / "conversations"
             )
 
 
@@ -467,6 +588,35 @@ def _start_idle_conversation(client: httpx.Client) -> str:
     start = client.post("/api/conversations", json=payload, timeout=10.0)
     start.raise_for_status()
     return start.json()["id"]
+
+
+def test_add_mcp_server_that_fails_to_start_is_invalid(server_env):
+    """A server that exits at once is refused with 400 and not added (#6926)."""
+    with httpx.Client(base_url=server_env["host"]) as client:
+        conversation_id = _start_idle_conversation(client)
+        # A message readies the agent, so the add starts the server.
+        message = client.post(
+            f"/api/conversations/{conversation_id}/events",
+            json={"content": [{"type": "text", "text": "Never run."}], "run": False},
+            timeout=10.0,
+        )
+        message.raise_for_status()
+
+        response = client.post(
+            f"/api/conversations/{conversation_id}/mcp",
+            json={
+                "mcp_servers": {
+                    "qa-dies": {"command": sys.executable, "args": ["-c", "pass"]}
+                }
+            },
+            timeout=60.0,
+        )
+        info = client.get(f"/api/conversations/{conversation_id}", timeout=10.0)
+
+    assert response.status_code == 400
+    assert response.json()["detail"].startswith("Could not start MCP server qa-dies: ")
+    info.raise_for_status()
+    assert "qa-dies" not in (info.json()["agent"].get("mcp_config") or {})
 
 
 def _assert_closed_by_server(websocket) -> int:
@@ -805,6 +955,221 @@ def test_preloaded_custom_tool_resolves_in_live_server(
         tool_registry._USABILITY_REG.update(usability_snapshot)
         tool_registry._TOOL_CLASSES.clear()
         tool_registry._TOOL_CLASSES.update(tool_class_snapshot)
+
+
+def test_slow_auto_title_does_not_block_creation_or_websocket(tmp_path, monkeypatch):
+    title_started = threading.Event()
+    release_title = threading.Event()
+    run_completed = threading.Event()
+    serve = Server.serve
+
+    async def serve_with_one_default_worker(server, sockets=None):
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(1))
+        await serve(server, sockets)
+
+    def completion(model: str, content: str) -> ModelResponse:
+        return ModelResponse(
+            id="test-response",
+            model=model,
+            choices=[
+                Choices(
+                    index=0,
+                    finish_reason="stop",
+                    message=LiteLLMMessage(role="assistant", content=content),
+                )
+            ],
+        )
+
+    def complete_title(**kwargs):
+        title_started.set()
+        assert release_title.wait(10)
+        return completion(kwargs["model"], "Generated title")
+
+    async def complete_run(**kwargs):
+        run_completed.set()
+        return completion(kwargs["model"], "Agent response")
+
+    monkeypatch.setattr(Server, "serve", serve_with_one_default_worker)
+    monkeypatch.setattr("openhands.sdk.llm.llm.litellm_completion", complete_title)
+    monkeypatch.setattr("openhands.sdk.llm.llm.litellm_acompletion", complete_run)
+    agent = Agent(llm=LLM(model="gpt-4o-mini", api_key=SecretStr("test")), tools=[])
+    with (
+        live_server_env(tmp_path, monkeypatch) as env,
+        httpx.Client(base_url=env["host"], timeout=3) as client,
+    ):
+        request = {
+            "agent": agent.model_dump(mode="json", context={"expose_secrets": True}),
+            "workspace": {"working_dir": str(env["workspace_path"])},
+        }
+        first = client.post("/api/conversations", json=request)
+        assert first.status_code == 201, first.text
+        message = {"role": "user", "content": [{"type": "text", "text": "Title me"}]}
+        try:
+            response = client.post(
+                f"/api/conversations/{first.json()['id']}/events",
+                json={**message, "run": False},
+            )
+            response.raise_for_status()
+            assert title_started.wait(3)
+
+            second = client.post("/api/conversations", json=request)
+            assert second.status_code == 201, second.text
+            second_id = second.json()["id"]
+            ws_host = env["host"].replace("http://", "ws://")
+            with connect(f"{ws_host}/sockets/events/{second_id}") as socket:
+                event = json.loads(socket.recv(timeout=3))
+                assert event["kind"] == "ConversationStateUpdateEvent"
+                client.post(
+                    f"/api/conversations/{second_id}/events",
+                    json={**message, "run": False},
+                ).raise_for_status()
+                client.post(f"/api/conversations/{second_id}/run").raise_for_status()
+                assert run_completed.wait(3)
+        finally:
+            release_title.set()
+
+
+def test_slow_and_queued_auto_titles_are_saved(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "openhands.agent_server.title_executor.process_cpu_count", lambda: 6
+    )
+    calls = Queue()
+    release_slow_titles = threading.Event()
+    retry_attempts: list[float] = []
+
+    class TitleProvider(BaseHTTPRequestHandler):
+        def do_POST(self):
+            payload = self.rfile.read(int(self.headers["Content-Length"])).decode()
+            slow = "Slow title" in payload
+            calls.put(slow)
+            if "Retry title" in payload:
+                retry_attempts.append(time.monotonic())
+                if len(retry_attempts) <= 2:
+                    self.send_error(500)
+                    return
+            if slow:
+                assert release_slow_titles.wait(45)
+            title = (
+                "Duplicate title chosen"
+                if "Duplicate title" in payload
+                else "Generated title"
+            )
+            body = json.dumps(
+                {
+                    "id": "test-title",
+                    "model": "gpt-4o-mini",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": title,
+                            },
+                        }
+                    ],
+                }
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            with suppress(BrokenPipeError, ConnectionResetError):
+                self.wfile.write(body)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), TitleProvider) as provider:
+        thread = threading.Thread(target=provider.serve_forever)
+        thread.start()
+        try:
+            llm = LLM(
+                model="gpt-4o-mini",
+                api_key=SecretStr("test"),
+                base_url=f"http://127.0.0.1:{provider.server_port}/v1",
+                num_retries=3,
+                retry_min_wait=1,
+                retry_max_wait=1,
+            )
+            agent = Agent(llm=llm, tools=[])
+            with (
+                live_server_env(tmp_path, monkeypatch) as env,
+                httpx.Client(base_url=env["host"], timeout=10) as client,
+            ):
+
+                def create_conversation():
+                    conversation = client.post(
+                        "/api/conversations",
+                        json={
+                            "agent": agent.model_dump(
+                                mode="json", context={"expose_secrets": True}
+                            ),
+                            "workspace": {"working_dir": str(env["workspace_path"])},
+                        },
+                    ).raise_for_status()
+                    return f"/api/conversations/{conversation.json()['id']}"
+
+                def send_title(path, message):
+                    client.post(
+                        f"{path}/events",
+                        json={
+                            "role": "user",
+                            "content": [{"type": "text", "text": message}],
+                            "run": False,
+                        },
+                    ).raise_for_status()
+
+                def get_title(path):
+                    return client.get(path).raise_for_status().json()["title"]
+
+                def check_title(path, deadline):
+                    while (title := get_title(path)) is None:
+                        assert time.monotonic() < deadline, path
+                        time.sleep(0.1)
+                    assert title == "Generated title", path
+
+                slow = [create_conversation() for _ in range(10)]
+                ninth = create_conversation()
+                queued = [create_conversation() for _ in range(15)]
+
+                def start_slow_titles(indices):
+                    for index in indices:
+                        send_title(slow[index], f"Slow title {index}")
+                        assert calls.get(timeout=10)
+
+                start_slow_titles(range(8))
+                release_after = time.monotonic() + 12.5
+                send_title(ninth, "Retry title")
+                check_title(ninth, time.monotonic() + 8)
+                for _ in range(llm.num_retries):
+                    assert calls.get(timeout=1) is False
+                assert len(retry_attempts) == 3
+                assert all(
+                    after - before >= 1
+                    for before, after in zip(
+                        retry_attempts, retry_attempts[1:], strict=False
+                    )
+                )
+
+                start_slow_titles(range(8, 10))
+                for index, path in enumerate(queued):
+                    send_title(path, f"Queued title {index}")
+                send_title(queued[0], "Duplicate title")
+                assert all(get_title(path) is None for path in queued)
+                client.patch(slow[0], json={"title": "Manual title"}).raise_for_status()
+
+                time.sleep(max(0, release_after - time.monotonic()))
+                release_slow_titles.set()
+                deadline = time.monotonic() + 10
+                for path in [*slow[1:], *queued]:
+                    check_title(path, deadline)
+
+                for _ in queued:
+                    assert calls.get(timeout=1) is False
+                assert calls.empty()
+                assert get_title(slow[0]) == "Manual title"
+        finally:
+            release_slow_titles.set()
+            provider.shutdown()
+            thread.join()
 
 
 def test_websocket_attach_wait_does_not_block_ready_endpoint(server_env):
@@ -1438,6 +1803,352 @@ def test_openai_chat_completions_gateway_over_real_server(
             )
 
 
+@pytest.mark.parametrize(
+    ("endpoint", "continued"),
+    [("chat", False), ("chat", True), ("responses", False)],
+)
+def test_openai_gateway_post_send_timeout_does_not_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_llm: list[list[Message]],
+    endpoint: str,
+    continued: bool,
+) -> None:
+    from openhands.agent_server import event_router as event_router_module
+    from openhands.agent_server.openai import service as gateway_service
+    from openhands.sdk.llm.llm_profile_store import LLMProfileStore
+
+    monkeypatch.delenv("OH_WEBHOOKS_0_BASE_URL", raising=False)
+
+    profiles_dir = tmp_path / ".openhands" / "profiles"
+    store = LLMProfileStore(base_dir=profiles_dir)
+    store.save(
+        "smoke",
+        LLM(model="gpt-4o-mini", api_key=SecretStr("test")),
+        include_secrets=True,
+    )
+
+    original_acompletion = LLM.acompletion
+    slow_turn = {"enabled": not continued}
+
+    async def slow_acompletion(self, messages, tools=None, **kwargs):  # type: ignore[no-untyped-def]
+        if slow_turn["enabled"]:
+            await asyncio.sleep(0.6)
+        return await original_acompletion(self, messages, tools, **kwargs)
+
+    monkeypatch.setattr(LLM, "acompletion", slow_acompletion)
+
+    with live_server_env(tmp_path, monkeypatch) as env:
+        conversation_id = None
+        if continued:
+            seed = httpx.post(
+                f"{env['host']}/v1/chat/completions",
+                json={
+                    "model": "openhands_smoke",
+                    "messages": [{"role": "user", "content": "Start conversation."}],
+                },
+                timeout=10.0,
+            )
+            assert seed.status_code == 200, seed.text
+            conversation_id = seed.headers["X-OpenHands-ServerConversation-ID"]
+            slow_turn["enabled"] = True
+
+        monkeypatch.setattr(gateway_service, "_GATEWAY_TIMEOUT_SECONDS", 0.03)
+        monkeypatch.setattr(gateway_service, "_POLL_INTERVAL_SECONDS", 0.01)
+        monkeypatch.setattr(event_router_module, "_GATEWAY_RUN_TIMEOUT_SECONDS", 0.03)
+
+        attempts: list[httpx.Request] = []
+        with httpx.Client(
+            trust_env=False, event_hooks={"request": [attempts.append]}
+        ) as http_client:
+            with OpenAI(
+                api_key="test",
+                base_url=f"{env['host']}/v1",
+                http_client=http_client,
+            ) as openai_client:
+                with pytest.raises(InternalServerError) as error:
+                    if endpoint == "chat":
+                        openai_client.chat.completions.create(
+                            model="openhands_smoke",
+                            messages=[{"role": "user", "content": "Slow turn."}],
+                            extra_headers=(
+                                {"X-OpenHands-ServerConversation-ID": conversation_id}
+                                if conversation_id
+                                else None
+                            ),
+                        )
+                    else:
+                        openai_client.responses.create(
+                            model="openhands_smoke",
+                            input="Slow turn.",
+                            store=False,
+                        )
+
+        assert len(attempts) == 1
+        response = error.value.response
+        assert response.status_code == 504
+        assert response.headers["x-should-retry"] == "false"
+        timed_out_id = response.headers["X-OpenHands-ServerConversation-ID"]
+        UUID(timed_out_id)
+        if conversation_id:
+            assert timed_out_id == conversation_id
+        assert response.json() == {"detail": "Agent run timed out"}
+
+        with httpx.Client(trust_env=False) as client:
+            if endpoint == "chat" and not continued:
+                pre_send = client.post(
+                    f"{env['host']}/api/conversations/{timed_out_id}/events/_gateway/run",
+                    json={
+                        "content": [{"type": "text", "text": "Do not save this."}],
+                        "run": True,
+                    },
+                )
+                assert pre_send.status_code == 504
+                assert pre_send.headers["x-should-retry"] == "true"
+            deadline = time.monotonic() + 5
+            while True:
+                state = client.get(f"{env['host']}/api/conversations/{timed_out_id}")
+                assert state.status_code == 200
+                if state.json()["execution_status"] == "finished":
+                    break
+                assert time.monotonic() < deadline, state.text
+                time.sleep(0.05)
+            user_events = client.get(
+                f"{env['host']}/api/conversations/{timed_out_id}/events/count",
+                params={"source": "user"},
+            )
+            assert user_events.status_code == 200
+            assert user_events.json() == (2 if continued else 1)
+        assert len(patched_llm) == (2 if continued else 1)
+
+
+@pytest.mark.parametrize("mode", ["new", "reused", "docker-inner"])
+def test_openai_gateway_rejects_direct_event_during_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, patched_llm, mode: str
+) -> None:
+    from openhands.sdk.llm.llm_profile_store import LLMProfileStore
+
+    monkeypatch.delenv("OH_WEBHOOKS_0_BASE_URL", raising=False)
+
+    profiles_dir = tmp_path / ".openhands" / "profiles"
+    store = LLMProfileStore(base_dir=profiles_dir)
+    store.save(
+        "smoke",
+        LLM(model="gpt-4o-mini", api_key=SecretStr("test")),
+        include_secrets=True,
+    )
+
+    original_acompletion = LLM.acompletion
+    gateway_started = threading.Event()
+    release_gateway = threading.Event()
+    hold_gateway = {"enabled": False}
+
+    async def gated_acompletion(self, messages, tools=None, **kwargs):  # type: ignore[no-untyped-def]
+        user_text = "\n".join(
+            part.text
+            for message in messages
+            if message.role == "user"
+            for part in message.content
+            if isinstance(part, TextContent)
+        )
+        if hold_gateway["enabled"] and "Direct turn." not in user_text:
+            gateway_started.set()
+            assert await asyncio.to_thread(release_gateway.wait, 5)
+        result = await original_acompletion(self, messages, tools, **kwargs)
+        reply = "Direct reply" if "Direct turn." in user_text else "Gateway reply"
+        return result.model_copy(
+            update={
+                "message": Message(role="assistant", content=[TextContent(text=reply)])
+            }
+        )
+
+    monkeypatch.setattr(LLM, "acompletion", gated_acompletion)
+
+    with (
+        live_server_env(tmp_path, monkeypatch) as env,
+        httpx.Client(trust_env=False) as client,
+    ):
+        gateway_url = f"{env['host']}/v1/chat/completions"
+        if mode != "new":
+            seed = client.post(
+                gateway_url,
+                json={
+                    "model": "openhands_smoke",
+                    "messages": [{"role": "user", "content": "Start conversation."}],
+                },
+                timeout=10,
+            )
+            assert seed.status_code == 200, seed.text
+            conversation_id = seed.headers["X-OpenHands-ServerConversation-ID"]
+        else:
+            conversation_id = str(uuid4())
+        event_url = f"{env['host']}/api/conversations/{conversation_id}/events"
+
+        hold_gateway["enabled"] = True
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            gateway_endpoint = (
+                f"{event_url}/_gateway/run" if mode == "docker-inner" else gateway_url
+            )
+            gateway_body = (
+                {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "Gateway turn."}],
+                    "run": True,
+                }
+                if mode == "docker-inner"
+                else {
+                    "model": "openhands_smoke",
+                    "messages": [{"role": "user", "content": "Gateway turn."}],
+                }
+            )
+            gateway_future = pool.submit(
+                client.post,
+                gateway_endpoint,
+                headers={"X-OpenHands-ServerConversation-ID": conversation_id},
+                json=gateway_body,
+                timeout=10,
+            )
+            try:
+                assert gateway_started.wait(5)
+                direct = pool.submit(
+                    client.post,
+                    event_url,
+                    json={
+                        "content": [{"type": "text", "text": "Direct turn."}],
+                        "run": True,
+                    },
+                    timeout=5,
+                ).result(timeout=5)
+            finally:
+                release_gateway.set()
+            gateway = gateway_future.result(timeout=10)
+
+        assert gateway.status_code == 200, gateway.text
+        assert direct.status_code == 409, direct.text
+        assert direct.json()["detail"] == "Gateway run in progress; message not saved"
+        if mode == "docker-inner":
+            assert gateway.json()["final_response"] == "Gateway reply"
+            assert gateway.json()["usage"]["prompt_tokens"] == 7
+            assert gateway.json()["usage"]["completion_tokens"] == 5
+        else:
+            assert gateway.json()["choices"][0]["message"]["content"] == (
+                "Gateway reply"
+            )
+        user_events = client.get(event_url + "/count", params={"source": "user"})
+        assert user_events.status_code == 200
+        expected_count = 1 + (mode != "new")
+        assert user_events.json() == expected_count
+        assert len(patched_llm) == expected_count
+
+        later = client.post(
+            event_url,
+            json={"content": [{"type": "text", "text": "Later turn."}], "run": False},
+        )
+        assert later.status_code == 200, later.text
+        user_events = client.get(event_url + "/count", params={"source": "user"})
+        assert user_events.status_code == 200
+        assert user_events.json() == expected_count + 1
+
+
+def test_openai_gateway_continues_an_interrupted_conversation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, patched_llm
+) -> None:
+    from openhands.sdk.llm.llm_profile_store import LLMProfileStore
+
+    monkeypatch.delenv("OH_WEBHOOKS_0_BASE_URL", raising=False)
+
+    profiles_dir = tmp_path / ".openhands" / "profiles"
+    store = LLMProfileStore(base_dir=profiles_dir)
+    store.save(
+        "smoke",
+        LLM(model="gpt-4o-mini", api_key=SecretStr("test")),
+        include_secrets=True,
+    )
+
+    original_acompletion = LLM.acompletion
+    direct_started = threading.Event()
+    release_direct = threading.Event()
+
+    async def gated_acompletion(self, messages, tools=None, **kwargs):  # type: ignore[no-untyped-def]
+        last_user_text = [
+            part.text
+            for message in messages
+            if message.role == "user"
+            for part in message.content
+            if isinstance(part, TextContent)
+        ][-1]
+        if last_user_text == "Direct turn.":
+            direct_started.set()
+            await asyncio.to_thread(release_direct.wait, 5)
+        result = await original_acompletion(self, messages, tools, **kwargs)
+        return result.model_copy(
+            update={
+                "message": Message(
+                    role="assistant",
+                    content=[TextContent(text=f"Reply to: {last_user_text}")],
+                )
+            }
+        )
+
+    monkeypatch.setattr(LLM, "acompletion", gated_acompletion)
+
+    with (
+        live_server_env(tmp_path, monkeypatch) as env,
+        httpx.Client(trust_env=False) as client,
+    ):
+        gateway_url = f"{env['host']}/v1/chat/completions"
+        seed = client.post(
+            gateway_url,
+            json={
+                "model": "openhands_smoke",
+                "messages": [{"role": "user", "content": "Start conversation."}],
+            },
+            timeout=10,
+        )
+        assert seed.status_code == 200, seed.text
+        conversation_id = seed.headers["X-OpenHands-ServerConversation-ID"]
+        conversation_url = f"{env['host']}/api/conversations/{conversation_id}"
+
+        direct = client.post(
+            f"{conversation_url}/events",
+            json={"content": [{"type": "text", "text": "Direct turn."}], "run": True},
+            timeout=5,
+        )
+        assert direct.status_code == 200, direct.text
+        try:
+            assert direct_started.wait(5)
+            interrupted = client.post(f"{conversation_url}/interrupt", timeout=10)
+        finally:
+            release_direct.set()
+        assert interrupted.status_code == 200, interrupted.text
+        deadline = time.monotonic() + 5
+        while client.get(conversation_url).json()["execution_status"] != "paused":
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+
+        gateway = client.post(
+            gateway_url,
+            headers={"X-OpenHands-ServerConversation-ID": conversation_id},
+            json={
+                "model": "openhands_smoke",
+                "messages": [{"role": "user", "content": "Gateway turn."}],
+            },
+            timeout=15,
+        )
+
+        assert gateway.status_code == 200, gateway.text
+        assert gateway.json()["choices"][0]["message"]["content"] == (
+            "Reply to: Gateway turn."
+        )
+        assert gateway.headers["X-OpenHands-ServerConversation-ID"] == conversation_id
+        gateway_turns = client.get(
+            f"{conversation_url}/events/search",
+            params={"source": "user", "body": "Gateway turn."},
+        )
+        assert len(gateway_turns.json()["items"]) == 1
+        assert client.get(conversation_url).json()["execution_status"] == "finished"
+
+
 def test_openai_gateway_replays_frozen_llm_fixtures(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -1785,6 +2496,100 @@ def test_conversation_stats_with_live_server(
     assert stats_from_field, "Expected non-empty stats in the 'stats' field after run()"
 
     conv.close()
+
+
+def _metrics_exceeding_frame_limit() -> Metrics:
+    metrics = Metrics(model_name="gpt-4o-mini")
+    calls = 0
+    while len(metrics.model_dump_json()) <= MAX_FRAME_BYTES:
+        for _ in range(500):
+            response_id = f"chatcmpl-{calls:06d}-{uuid4().hex}"
+            metrics.add_cost(0.0123)
+            metrics.add_token_usage(
+                prompt_tokens=120_000,
+                completion_tokens=512,
+                cache_read_tokens=110_000,
+                cache_write_tokens=2_048,
+                context_window=200_000,
+                response_id=response_id,
+                reasoning_tokens=256,
+            )
+            metrics.add_response_latency(3.21, response_id)
+            calls += 1
+    return metrics
+
+
+def test_long_conversation_full_state_fits_session_frame(server_env):
+    """Per-call metrics over 4 MiB must not break reconnects (#6741)."""
+    ws_host = server_env["host"].replace("http://", "ws://")
+    with httpx.Client(base_url=server_env["host"]) as client:
+        conversation_id = _start_idle_conversation(client)
+        event_service = server_env["conversation_service"]._event_services[
+            UUID(conversation_id)
+        ]
+        state = event_service.get_conversation()._state
+        metrics = _metrics_exceeding_frame_limit()
+        with state:
+            state.stats = ConversationStats(usage_to_metrics={"agent": metrics})
+        assert len(state.model_dump_json()) > MAX_FRAME_BYTES
+
+        full_state = None
+        with connect(
+            f"{ws_host}/sockets/session/{conversation_id}", max_size=None
+        ) as ws:
+            while full_state is None:
+                frame = json.loads(ws.recv(timeout=10))
+                event = frame.get("event") or {}
+                if event.get("key") == "full_state":
+                    full_state = event["value"]
+
+        served = full_state["stats"]["usage_to_metrics"]["agent"]
+        assert "costs" not in served
+        assert "response_latencies" not in served
+        assert "token_usages" not in served
+        assert served["accumulated_cost"] == pytest.approx(metrics.accumulated_cost)
+        assert metrics.accumulated_token_usage is not None
+        assert (
+            served["accumulated_token_usage"]
+            == metrics.accumulated_token_usage.model_dump()
+        )
+
+        for response in (
+            client.get(f"/api/conversations/{conversation_id}"),
+            client.get("/api/conversations/search"),
+        ):
+            response.raise_for_status()
+            assert len(response.content) < 100_000
+        # Persistence still keeps every call.
+        persisted = json.loads(
+            (Path(event_service.conversation_dir) / "base_state.json").read_text()
+        )
+        assert len(persisted["stats"]["usage_to_metrics"]["agent"]["costs"]) == len(
+            metrics.costs
+        )
+
+
+def test_ask_agent_usage_is_in_conversation_info_at_once(server_env, patched_llm):
+    """GET /api/conversations/{id} counts a side question's usage as soon as
+    ask_agent returns, with no run or other state change after it.
+    """
+    agent = Agent(llm=LLM(model="gpt-4o-mini", api_key=SecretStr("test")), tools=[])
+    workspace = RemoteWorkspace(
+        host=server_env["host"], working_dir="/tmp/workspace/project"
+    )
+    conv: RemoteConversation = Conversation(agent=agent, workspace=workspace)
+    try:
+        conv.ask_agent("How's the progress?")
+
+        with httpx.Client(base_url=server_env["host"]) as client:
+            response = client.get(f"/api/conversations/{conv.id}")
+        response.raise_for_status()
+        usage_to_metrics = response.json()["stats"]["usage_to_metrics"]
+        assert "ask-agent-llm" in usage_to_metrics
+        token_usage = usage_to_metrics["ask-agent-llm"]["accumulated_token_usage"]
+        assert token_usage["prompt_tokens"] == 7  # one patched_llm call
+    finally:
+        conv.close()
 
 
 def test_events_not_lost_during_client_disconnection(
@@ -3469,3 +4274,140 @@ def test_max_budget_per_run_set_updated_and_cleared_over_live_server(
             assert llm_calls == 18
     finally:
         conv.close()
+
+
+def test_runtime_added_mcp_tools_keep_their_names_after_server_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Issue #6927: a server added with POST /mcp keeps `<server>_<tool>`."""
+    from openhands.sdk.llm.llm_response import LLMResponse
+
+    offered: list[list[str]] = []
+
+    def scripted_completion(self, messages, tools=None, **kwargs):  # type: ignore[no-untyped-def]
+        offered.append(
+            sorted(
+                tool["function"]["name"] if isinstance(tool, dict) else tool.name
+                for tool in tools or []
+            )
+        )
+        if messages[-1].role == "tool":
+            message = Message(role="assistant", content=[TextContent(text="done")])
+        else:
+            user_text = [
+                part.text
+                for item in messages
+                if item.role == "user"
+                for part in item.content
+                if isinstance(part, TextContent)
+            ][-1]
+            message = Message(
+                role="assistant",
+                content=[TextContent(text="")],
+                tool_calls=[
+                    MessageToolCall(
+                        id=f"call-{len(offered)}",
+                        name="docs_fetch",
+                        arguments=json.dumps({"url": user_text}),
+                        origin="completion",
+                    )
+                ],
+            )
+        return LLMResponse(
+            message=message,
+            metrics=self.metrics.get_snapshot(),
+            raw_response=ModelResponse(
+                id=f"resp-{len(offered)}", created=int(time.time()), model="test"
+            ),
+        )
+
+    async def scripted_acompletion(self, messages, tools=None, **kwargs):  # type: ignore[no-untyped-def]
+        return scripted_completion(self, messages, tools, **kwargs)
+
+    monkeypatch.setattr(LLM, "completion", scripted_completion)
+    monkeypatch.setattr(LLM, "acompletion", scripted_acompletion)
+    repo_root = Path(__file__).resolve().parents[2]
+    docs_server = {
+        "command": sys.executable,
+        "args": ["-m", "tests.sdk.mcp.stdio_test_server"],
+        "cwd": str(repo_root),
+    }
+    # Both servers read the same conversations directory, like one server
+    # process restarted.
+    kept: dict[str, object] = {
+        "conversations_path": str(tmp_path / "kept-conversations")
+    }
+
+    def events_of(client: httpx.Client, url: str, kind: str) -> list[dict]:
+        response = client.get(
+            f"{url}/events/search", params={"kind": kind, "limit": 100}
+        )
+        response.raise_for_status()
+        return response.json()["items"]
+
+    def wait_for_turn(client: httpx.Client, url: str, turn: int) -> None:
+        # A turn ends with the scripted "done" reply after the tool result.
+        deadline = time.monotonic() + 30
+        while (
+            len(events_of(client, url, "MessageEvent")) < 2 * turn
+            or client.get(url).json()["execution_status"] != "finished"
+        ):
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+
+    with (
+        live_server_env(tmp_path, monkeypatch, config_overrides=kept) as env,
+        httpx.Client(base_url=env["host"], timeout=30, trust_env=False) as client,
+    ):
+        start = client.post(
+            "/api/conversations",
+            json={
+                "agent": {
+                    "llm": {"model": "gpt-4o-mini", "api_key": "test"},
+                    "tools": [],
+                    "include_default_tools": [],
+                },
+                "workspace": {"working_dir": str(env["workspace_path"])},
+                "autotitle": False,
+            },
+        )
+        assert start.status_code == 201, start.text
+        url = f"/api/conversations/{start.json()['id']}"
+        # A first message starts the agent, so the server is added to a
+        # conversation whose tools are already in use.
+        sent = client.post(
+            f"{url}/events",
+            json={
+                "content": [{"type": "text", "text": "https://one.example"}],
+                "run": False,
+            },
+        )
+        assert sent.status_code == 200, sent.text
+        added = client.post(f"{url}/mcp", json={"mcp_servers": {"docs": docs_server}})
+        assert added.status_code == 200, added.text
+        assert client.post(f"{url}/run").status_code == 200
+        wait_for_turn(client, url, 1)
+        assert "docs_fetch" in offered[0]
+
+    calls_before_restart = len(offered)
+    with (
+        live_server_env(tmp_path, monkeypatch, config_overrides=kept) as env,
+        httpx.Client(base_url=env["host"], timeout=30, trust_env=False) as client,
+    ):
+        sent = client.post(
+            f"{url}/events",
+            json={
+                "content": [{"type": "text", "text": "https://two.example"}],
+                "run": True,
+            },
+        )
+        assert sent.status_code == 200, sent.text
+        wait_for_turn(client, url, 2)
+        observations = events_of(client, url, "ObservationEvent")
+        errors = events_of(client, url, "AgentErrorEvent")
+
+    assert offered[calls_before_restart] == offered[0]
+    assert errors == []
+    assert [
+        (event["tool_name"], event["observation"]["is_error"]) for event in observations
+    ] == [("docs_fetch", False), ("docs_fetch", False)]

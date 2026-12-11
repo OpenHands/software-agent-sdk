@@ -1,3 +1,4 @@
+from dataclasses import replace
 from uuid import uuid4
 
 import pytest
@@ -10,13 +11,22 @@ from openhands.sdk.launch import (
     UnresolvedProfileReferences,
     resolve,
 )
+from openhands.sdk.llm.llm_profile_store import LLMProfileStore
 from openhands.sdk.llm.meta_profile_store import MetaProfile, MetaProfileClass
 from openhands.sdk.llm.provider_connection_store import ProviderConnectionNotFound
+from openhands.sdk.llm.router import RouterLLM
+from openhands.sdk.marketplace import MarketplaceRegistration
 from openhands.sdk.mcp.config import MCPServer
-from openhands.sdk.profiles.agent_profile import ACPAgentProfile, OpenHandsAgentProfile
+from openhands.sdk.profiles.agent_profile import (
+    ACPAgentProfile,
+    OpenHandsAgentProfile,
+    ProfileSandboxSettings,
+)
 from openhands.sdk.profiles.resolver import ProfileNotFound
 from openhands.sdk.settings.model import ACPAgentSettings, OpenHandsAgentSettings
 from openhands.sdk.skills import Skill
+from openhands.sdk.utils import deprecation
+from openhands.sdk.utils.cipher import Cipher
 from tests.sdk.launch import fakes
 
 
@@ -45,6 +55,45 @@ def test_a_stored_profile_resolves_with_its_provenance():
     assert resolved.profile.revision == 4
     assert resolved.profile.secret_refs == ["GITHUB_TOKEN"]
     assert resolved.allowed_secrets == frozenset({"GITHUB_TOKEN"})
+
+
+def test_sandbox_metadata_does_not_change_the_resolved_settings():
+    plain = _profile(name="plain")
+    with_sandbox = _profile(
+        name="plain", sandbox=ProfileSandboxSettings(spec_id="image:custom")
+    )
+
+    def dump(profile: OpenHandsAgentProfile) -> dict:
+        settings = resolve(profile, fakes.stores()).settings.model_dump(mode="json")
+        settings["agent_context"].pop("current_datetime")
+        return settings
+
+    assert dump(with_sandbox) == dump(plain)
+
+
+def test_registered_marketplaces_reach_an_openhands_profile_context():
+    marketplace = MarketplaceRegistration(
+        name="mine", source="github:me/skills", auto_load=True
+    )
+    stores = replace(fakes.stores(), registered_marketplaces=[marketplace])
+
+    with_marketplaces = _openhands(resolve(_profile(), stores))
+    without = _openhands(resolve(_profile(), fakes.stores()))
+
+    assert with_marketplaces.agent_context.registered_marketplaces == [marketplace]
+    assert without.agent_context.registered_marketplaces == []
+
+
+def test_sandbox_grouping_strategy_does_not_change_the_resolved_settings():
+    plain = _profile(name="plain")
+    grouped = _profile(name="plain", sandbox_grouping_strategy="GROUP_BY_NEWEST")
+
+    def dump(profile: OpenHandsAgentProfile) -> dict:
+        settings = resolve(profile, fakes.stores()).settings.model_dump(mode="json")
+        settings["agent_context"].pop("current_datetime")
+        return settings
+
+    assert dump(grouped) == dump(plain)
 
 
 def test_an_unknown_profile_id_is_not_found():
@@ -79,8 +128,83 @@ def test_every_dangling_reference_is_reported_together():
     detail = exc_info.value.to_detail()
     assert detail["code"] == "unresolved_profile_references"
     assert detail["dangling_llm_profile_ref"] == "missing-llm"
+    assert detail["dangling_llm_profile_refs"] == ["missing-llm"]
     assert detail["dangling_mcp_server_refs"] == ["missing-mcp"]
     assert detail["dangling_meta_profile_ref"] == "missing-meta"
+
+
+def test_multi_llm_profile_materializes_router_with_default_route():
+    llms = {
+        "slow": fakes.llm("slow-model"),
+        "fast": fakes.llm("fast-model"),
+    }
+    profile = OpenHandsAgentProfile(
+        name="p", llm_profile_ref="slow", available_llm_profile_refs=["fast"]
+    )
+
+    settings = _openhands(resolve(profile, fakes.stores(llms=llms)))
+
+    assert isinstance(settings.llm, RouterLLM)
+    assert settings.llm.active_route_name == "slow"
+    assert settings.llm.available_routes() == ("slow", "fast")
+    assert settings.llm.active_llm is not None
+    assert settings.llm.active_llm.model == "slow-model"
+
+
+def test_multi_llm_profile_honors_launch_override_as_default_route():
+    llms = {
+        "slow": fakes.llm("slow-model"),
+        "fast": fakes.llm("fast-model"),
+    }
+    profile = OpenHandsAgentProfile(
+        name="p", llm_profile_ref="slow", available_llm_profile_refs=["fast"]
+    )
+
+    resolved = resolve(
+        profile, fakes.stores(llms=llms), selected_llm_profile_ref="fast"
+    )
+    settings = _openhands(resolved)
+
+    assert isinstance(settings.llm, RouterLLM)
+    assert settings.llm.active_route_name == "fast"
+    assert settings.llm.available_routes() == ("fast", "slow")
+    assert resolved.profile is not None
+    assert resolved.profile.llm_profile_ref == "fast"
+
+
+def test_multi_llm_profile_reports_missing_additional_route():
+    profile = OpenHandsAgentProfile(
+        name="p", llm_profile_ref="default", available_llm_profile_refs=["missing"]
+    )
+
+    with pytest.raises(UnresolvedProfileReferences) as exc_info:
+        resolve(profile, fakes.stores())
+
+    detail = exc_info.value.to_detail()
+    assert detail["dangling_llm_profile_ref"] == "missing"
+    assert detail["dangling_llm_profile_refs"] == ["missing"]
+
+
+def test_multi_llm_profile_reports_every_missing_route():
+    profile = OpenHandsAgentProfile(
+        name="p",
+        llm_profile_ref="missing-default",
+        available_llm_profile_refs=["missing-fast", "missing-default", "missing-slow"],
+    )
+
+    with pytest.raises(UnresolvedProfileReferences) as exc_info:
+        resolve(profile, fakes.stores(llms={}))
+
+    detail = exc_info.value.to_detail()
+    assert detail["dangling_llm_profile_ref"] == "missing-default"
+    assert detail["dangling_llm_profile_refs"] == [
+        "missing-default",
+        "missing-fast",
+        "missing-slow",
+    ]
+    assert exc_info.value.problems == [
+        "LLM profile(s) not found: missing-default, missing-fast, missing-slow"
+    ]
 
 
 def test_the_profile_llm_streams_without_changing_the_stored_llm():
@@ -93,19 +217,77 @@ def test_the_profile_llm_streams_without_changing_the_stored_llm():
     assert stored_llm.stream is False
 
 
-def test_a_per_launch_llm_override_is_used_and_recorded():
+def test_a_per_launch_selected_llm_override_is_used_and_recorded():
     llms = {"default": fakes.llm("default-model"), "fast": fakes.llm("fast-model")}
+    profile = _profile(available_llm_profile_refs=["fast"])
 
-    resolved = resolve(_profile(), fakes.stores(llms=llms), llm_profile_ref="fast")
+    resolved = resolve(
+        profile, fakes.stores(llms=llms), selected_llm_profile_ref="fast"
+    )
 
-    assert _openhands(resolved).llm.model == "fast-model"
+    llm = _openhands(resolved).llm
+    assert isinstance(llm, RouterLLM)
+    assert llm.active_route_name == "fast"
     assert resolved.profile is not None
     assert resolved.profile.llm_profile_ref == "fast"
 
 
+def test_legacy_per_launch_llm_override_alias_still_works():
+    llms = {"default": fakes.llm("default-model"), "fast": fakes.llm("fast-model")}
+    profile = _profile(available_llm_profile_refs=["fast"])
+
+    resolved = resolve(profile, fakes.stores(llms=llms), llm_profile_ref="fast")
+
+    llm = _openhands(resolved).llm
+    assert isinstance(llm, RouterLLM)
+    assert llm.active_route_name == "fast"
+    assert resolved.profile is not None
+    assert resolved.profile.llm_profile_ref == "fast"
+
+
+def test_per_launch_llm_override_must_be_available_to_the_profile_when_scoped():
+    llms = {"default": fakes.llm("default-model"), "fast": fakes.llm("fast-model")}
+    profile = _profile(available_llm_profile_refs=["default"])
+
+    with pytest.raises(AgentLaunchError, match="not available"):
+        resolve(profile, fakes.stores(llms=llms), selected_llm_profile_ref="fast")
+
+
+def test_unscoped_profile_keeps_legacy_per_launch_llm_override_behavior():
+    llms = {"default": fakes.llm("default-model"), "fast": fakes.llm("fast-model")}
+
+    resolved = resolve(
+        _profile(), fakes.stores(llms=llms), selected_llm_profile_ref="fast"
+    )
+
+    assert _openhands(resolved).llm.model == "fast-model"
+
+
+def test_all_available_llm_profiles_materializes_every_saved_route():
+    llms = {
+        "default": fakes.llm("default-model"),
+        "fast": fakes.llm("fast-model"),
+        "slow": fakes.llm("slow-model"),
+    }
+    profile = _profile(available_llm_profile_refs="all")
+
+    resolved = resolve(
+        profile, fakes.stores(llms=llms), selected_llm_profile_ref="fast"
+    )
+    settings = _openhands(resolved)
+
+    assert isinstance(settings.llm, RouterLLM)
+    assert settings.llm.active_route_name == "fast"
+    assert settings.llm.available_routes() == ("fast", "default", "slow")
+
+
 def test_an_llm_override_for_an_acp_profile_is_rejected():
     with pytest.raises(AgentLaunchError, match="OpenHands"):
-        resolve(ACPAgentProfile(name="a"), fakes.stores(), llm_profile_ref="fast")
+        resolve(
+            ACPAgentProfile(name="a"),
+            fakes.stores(),
+            selected_llm_profile_ref="fast",
+        )
 
 
 @pytest.mark.parametrize(
@@ -347,3 +529,55 @@ def test_a_failing_skill_discovery_is_a_store_error():
 def test_a_custom_acp_profile_without_a_command_is_rejected():
     with pytest.raises(AgentLaunchError, match="acp_command"):
         resolve(ACPAgentProfile(name="a", acp_server="custom"), fakes.stores())
+
+
+@pytest.fixture
+def deprecation_active(monkeypatch):
+    monkeypatch.setattr(deprecation, "_current_version", lambda: "1.65.0")
+
+
+def test_the_deprecated_stores_cipher_still_decrypts_llm_profiles(
+    tmp_path, deprecation_active
+):
+    """``LaunchStores(cipher=...)`` was the published way to decrypt profiles."""
+    cipher = Cipher("server-key")
+    LLMProfileStore(base_dir=tmp_path, cipher=cipher).save(
+        "default", fakes.llm(api_key=SecretStr("sk-real")), include_secrets=True
+    )
+
+    with pytest.warns(deprecation.DeprecatedWarning, match=r"LaunchStores\(cipher="):
+        stores = LaunchStores(
+            llm_profiles=LLMProfileStore(base_dir=tmp_path),
+            mcp_config={},
+            skills=lambda: [],
+            cipher=cipher,
+        )
+    with pytest.warns(deprecation.DeprecatedWarning):
+        api_key = _openhands(resolve(_profile(), stores)).llm.api_key
+
+    assert isinstance(api_key, SecretStr)
+    assert api_key.get_secret_value() == "sk-real"
+
+
+def test_the_deprecated_stores_cipher_is_handed_to_a_custom_loader(
+    deprecation_active,
+):
+    received = []
+
+    class PerCallCipherLoader(fakes.LLMProfiles):
+        def load(self, name, *, cipher=None):
+            received.append(cipher)
+            return super().load(name)
+
+    cipher = Cipher("server-key")
+    with pytest.warns(deprecation.DeprecatedWarning):
+        stores = LaunchStores(
+            llm_profiles=PerCallCipherLoader({"default": fakes.llm()}),
+            mcp_config={},
+            skills=lambda: [],
+            cipher=cipher,
+        )
+
+    resolve(_profile(), stores)
+
+    assert received == [cipher]

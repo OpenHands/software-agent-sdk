@@ -41,6 +41,7 @@ from pydantic import BaseModel, Field, SecretStr
 
 from openhands.sdk.context.agent_context import AgentContext
 from openhands.sdk.llm.meta_profile_store import MetaProfile
+from openhands.sdk.marketplace import MarketplaceRegistration
 from openhands.sdk.mcp.config import MCPServer
 from openhands.sdk.profiles.agent_profile import (
     ACPAgentProfile,
@@ -94,6 +95,7 @@ class AgentProfileDiagnostics(BaseModel):
 
     # OpenHands LLM reference.
     llm_profile_ref: str | None = None
+    dangling_llm_profile_refs: list[str] = Field(default_factory=list)
     llm_profile_resolved: bool = False
     llm_api_key_set: bool = False
 
@@ -261,6 +263,7 @@ def _build_openhands_settings(
     meta_profile: MetaProfile | None = None,
     meta_profile_llms: Mapping[str, LLM] | None = None,
     critic_api_key: SecretStr | None = None,
+    registered_marketplaces: Sequence[MarketplaceRegistration] = (),
 ) -> AgentSettingsConfig:
     """Compose the resolved ``OpenHandsAgentSettings`` from a profile + LLM.
 
@@ -271,7 +274,9 @@ def _build_openhands_settings(
     ``disabled_skills`` is carried onto the context so that lazy load applies the
     same deny-list. ``load_user_skills`` / ``load_public_skills`` stay False on
     purpose: user/public skills already arrive via ``filtered_skills``, so
-    enabling the flags would double-load them.
+    enabling the flags would double-load them. ``registered_marketplaces`` are
+    the user's own marketplaces whose ``auto_load`` plugins and skills
+    ``LocalConversation`` loads at start.
     """
     payload = {
         "schema_version": AGENT_SETTINGS_SCHEMA_VERSION,
@@ -291,6 +296,7 @@ def _build_openhands_settings(
             system_message_suffix=profile.system_message_suffix,
             load_project_skills=True,
             disabled_skills=profile.disabled_skills,
+            registered_marketplaces=list(registered_marketplaces),
         ),
         "condenser": profile.condenser,
         "verification": {

@@ -3,10 +3,13 @@
  */
 
 import { HttpClient } from '../client/http-client';
+import type { CredentialOptions } from '../client/credentials';
 import { ConversationClient } from '../client/conversation-client';
 import { AgentProfilesClient } from '../client/agent-profiles-client';
 import { FileClient } from '../client/file-client';
+import { GitClient } from '../client/git-client';
 import { HooksClient } from '../client/hooks-client';
+import { InitClient } from '../client/init-client';
 import { LLMMetadataClient } from '../client/llm-client';
 import { MCPClient } from '../client/mcp-client';
 import { ProfilesClient } from '../client/profiles-client';
@@ -31,7 +34,14 @@ import {
   CreateACPConversationRequest,
   UpdateConversationRequest,
 } from '../models/conversation';
-import { AgentBase, ConversationExecutionStatus, ConversationID, Success } from '../types/base';
+import {
+  AgentBase,
+  ConversationExecutionStatus,
+  ConversationID,
+  ModelRouterSelection,
+  ModelRouterStatus,
+  Success,
+} from '../types/base';
 
 export class ACPConversationNamespace {
   constructor(private readonly manager: ConversationManager) {}
@@ -72,15 +82,15 @@ export class ACPConversationNamespace {
   }
 }
 
-export interface ConversationManagerOptions {
+export interface ConversationManagerOptions extends CredentialOptions {
   host: string;
-  apiKey?: string;
 }
 
 export class ConversationManager {
   private readonly client: HttpClient;
   public readonly host: string;
   public readonly apiKey?: string;
+  private readonly credentials: CredentialOptions;
   public readonly server: ServerClient;
   public readonly llm: LLMMetadataClient;
   public readonly profiles: ProfilesClient;
@@ -96,21 +106,28 @@ export class ConversationManager {
   public readonly shared: SharedClient;
   public readonly hooks: HooksClient;
   public readonly mcp: MCPClient;
+  public readonly git: GitClient;
+  public readonly init: InitClient;
   public readonly acp: ACPConversationNamespace;
 
   constructor(options: ConversationManagerOptions) {
     this.host = options.host.replace(/\/$/, '');
     this.apiKey = options.apiKey;
+    this.credentials = {
+      ...(this.apiKey ? { apiKey: this.apiKey } : {}),
+      apiKeyProvider: options.apiKeyProvider,
+      authScheme: options.authScheme,
+    };
 
     this.client = new HttpClient({
       baseUrl: this.host,
-      apiKey: this.apiKey,
+      ...this.credentials,
       timeout: 60000,
     });
 
     const clientOptions = {
       host: this.host,
-      ...(this.apiKey ? { apiKey: this.apiKey } : {}),
+      ...this.credentials,
     };
 
     this.server = new ServerClient(clientOptions);
@@ -128,6 +145,8 @@ export class ConversationManager {
     this.shared = new SharedClient(clientOptions);
     this.hooks = new HooksClient(clientOptions);
     this.mcp = new MCPClient(clientOptions);
+    this.git = new GitClient(clientOptions);
+    this.init = new InitClient(clientOptions);
     this.acp = new ACPConversationNamespace(this);
   }
 
@@ -164,7 +183,7 @@ export class ConversationManager {
   async getConversations(
     conversationIds: ConversationID[]
   ): Promise<Array<ConversationInfo | null>> {
-    return new ConversationClient({ host: this.host, apiKey: this.apiKey }).getConversations(
+    return new ConversationClient({ host: this.host, ...this.credentials }).getConversations(
       conversationIds
     );
   }
@@ -217,7 +236,7 @@ export class ConversationManager {
     const workspace = new RemoteWorkspace({
       host: this.host,
       workingDir: options.workingDir || '/tmp',
-      apiKey: this.apiKey,
+      ...this.credentials,
     });
 
     const conversation = new RemoteConversation(agent, workspace, {
@@ -251,7 +270,7 @@ export class ConversationManager {
       host: this.host,
       workingDir,
       conversationId,
-      apiKey: this.apiKey,
+      ...this.credentials,
     });
 
     const conversation = new RemoteConversation(conversationInfo.agent, workspace, {
@@ -295,7 +314,7 @@ export class ConversationManager {
   async getACPConversations(
     conversationIds: ConversationID[]
   ): Promise<Array<ACPConversationInfo | null>> {
-    return new ConversationClient({ host: this.host, apiKey: this.apiKey }).getConversations(
+    return new ConversationClient({ host: this.host, ...this.credentials }).getConversations(
       conversationIds
     );
   }
@@ -373,6 +392,66 @@ export class ConversationManager {
     await this.client.post<Success>(`/api/conversations/${conversationId}/switch_profile`, {
       profile_name: profileName,
     });
+  }
+
+  /**
+   * Return model-router state for a conversation.
+   */
+  async getModelRouter(conversationId: ConversationID): Promise<ModelRouterStatus> {
+    const response = await this.client.get<ModelRouterStatus>(
+      `/api/conversations/${conversationId}/model_router`
+    );
+    return response.data;
+  }
+
+  /**
+   * Add a saved LLM profile as a route to the conversation's model router.
+   */
+  async addModelRouterRoute(
+    conversationId: ConversationID,
+    profileName: string,
+    routeName?: string,
+    baseRouteName = 'default'
+  ): Promise<ModelRouterStatus> {
+    const response = await this.client.post<ModelRouterStatus>(
+      `/api/conversations/${conversationId}/model_router/routes`,
+      { profile_name: profileName, route_name: routeName, base_route_name: baseRouteName }
+    );
+    return response.data;
+  }
+
+  /**
+   * Update route selection for a RouterLLM-backed conversation.
+   */
+  async updateModelRouter(
+    conversationId: ConversationID,
+    selection: ModelRouterSelection
+  ): Promise<ModelRouterStatus> {
+    const response = await this.client.patch<ModelRouterStatus>(
+      `/api/conversations/${conversationId}/model_router`,
+      { selection }
+    );
+    return response.data;
+  }
+
+  /**
+   * Switch a RouterLLM-backed conversation to a manual route.
+   */
+  async switchModelRouter(
+    conversationId: ConversationID,
+    routeName: string
+  ): Promise<ModelRouterStatus> {
+    return this.updateModelRouter(conversationId, {
+      mode: 'manual',
+      manual_route_name: routeName,
+    });
+  }
+
+  /**
+   * Return a RouterLLM-backed conversation to automatic routing.
+   */
+  async resumeAutoModelRouting(conversationId: ConversationID): Promise<ModelRouterStatus> {
+    return this.updateModelRouter(conversationId, { mode: 'auto' });
   }
 
   /**

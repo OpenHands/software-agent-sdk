@@ -1,7 +1,8 @@
 from collections.abc import Iterable
 from dataclasses import dataclass
 
-from openhands.sdk.event import Event, EventID, ObservationBaseEvent, ToolCallID
+from openhands.sdk.event import Event, EventID, ToolCallID
+from openhands.sdk.event.tool_outcomes import ToolOutcome, iter_tool_outcome_candidates
 
 
 @dataclass(frozen=True)
@@ -14,17 +15,17 @@ class ObservationDisposition:
 def get_observation_dispositions(
     events: Iterable[Event],
 ) -> tuple[ObservationDisposition, ...]:
-    """Select the first observation-like outcome per tool call in input order."""
-    outcomes: dict[ToolCallID, list[EventID]] = {}
-    for event in events:
-        if isinstance(event, ObservationBaseEvent):
-            outcomes.setdefault(event.tool_call_id, []).append(event.id)
+    """Select the first observation-like outcome per native action."""
+    outcomes: dict[tuple[ToolCallID, EventID], list[ToolOutcome]] = {}
+    for event, candidates in iter_tool_outcome_candidates(events):
+        owner = candidates[0] if len(candidates) == 1 else event.id
+        outcomes.setdefault((event.tool_call_id, owner), []).append(event)
 
     return tuple(
         ObservationDisposition(
             tool_call_id=tool_call_id,
-            canonical_event_id=event_ids[0],
-            out_of_view_event_ids=tuple(event_ids[1:]),
+            canonical_event_id=events[0].id,
+            out_of_view_event_ids=tuple(event.id for event in events[1:]),
         )
-        for tool_call_id, event_ids in outcomes.items()
+        for (tool_call_id, _), events in outcomes.items()
     )

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from uuid import UUID, uuid4
 
 import httpx
+from httpx import ConnectTimeout, PoolTimeout
 from pydantic import ValidationError
 
 from openhands.agent_server.agent_profiles_router import active_agent_profile
@@ -19,7 +20,7 @@ from openhands.agent_server.docker_runtime.routers import (
     _container,
     start_docker_conversation,
 )
-from openhands.agent_server.errors import ForwardedStatus
+from openhands.agent_server.errors import ForwardedStatus, GatewayTimeout
 from openhands.agent_server.event_service import EventService
 from openhands.agent_server.launch import launch_error
 from openhands.agent_server.openai.models import (
@@ -43,7 +44,11 @@ from openhands.agent_server.openai.models import (
     OpenAIResponseUsage,
     OpenAIUsage,
 )
-from openhands.agent_server.persistence import PersistedSettings, ServerStores
+from openhands.agent_server.persistence import (
+    PersistedSettings,
+    ServerStores,
+    run_store,
+)
 from openhands.sdk import Message
 from openhands.sdk.conversation.request import (
     AgentLaunchAdditions,
@@ -63,12 +68,12 @@ from openhands.sdk.errors import (
     UpstreamTimeout,
 )
 from openhands.sdk.launch import AgentLaunchError, LaunchStoreError
-from openhands.sdk.llm import Metrics
 from openhands.sdk.llm.message import ImageContent, TextContent
 from openhands.sdk.llm.utils.metrics import TokenUsage
 from openhands.sdk.profiles import OpenHandsAgentProfile
 from openhands.sdk.profiles.resolver import ProfileNotFound
 from openhands.sdk.utils.cipher import Cipher
+from openhands.sdk.utils.pydantic_secrets import client_context
 from openhands.sdk.workspace import LocalWorkspace
 
 
@@ -99,6 +104,12 @@ class OpenAIAgentRunResult:
     usage: TokenUsage | None
 
 
+class GatewayConflict(Conflict):
+    """The gateway refused the request before saving its message."""
+
+    retry_safe = True
+
+
 def _profile_name_from_model(model: str) -> str:
     if model.startswith(_MODEL_PREFIX) and len(model) > len(_MODEL_PREFIX):
         return model[len(_MODEL_PREFIX) :]
@@ -109,7 +120,7 @@ def _require_llm_profile(
     profile_name: str, stores: ServerStores, cipher: Cipher | None
 ) -> None:
     try:
-        stores.llm_profiles.load(profile_name, cipher=cipher)
+        stores.llm_profiles.with_cipher(cipher).load(profile_name)
     except FileNotFoundError:
         raise NotFound(f"Profile '{profile_name}' not found")
     except TimeoutError:
@@ -255,7 +266,7 @@ def _create_conversation_request(
     profile = active_agent_profile(stores, config.cipher)
     if profile is None:
         raise Conflict("No active Agent Profile; activate one to use the gateway")
-    settings = stores.settings.load() or PersistedSettings()
+    settings = stores.settings.load_existing() or PersistedSettings()
     try:
         additions = AgentLaunchAdditions(
             # An ACP server runs its own model.
@@ -348,7 +359,12 @@ async def _wait_for_reused_conversation_completion(
         state = await event_service.get_state()
         last_status = state.execution_status
         enough_new_events = len(state.events) > min_event_count
-        if last_status == ConversationExecutionStatus.RUNNING:
+        run_task = event_service._run_task
+        # A run that was just scheduled has not replaced the status the
+        # previous run left behind (paused, error) yet.
+        if last_status == ConversationExecutionStatus.RUNNING or (
+            run_task is not None and not run_task.done()
+        ):
             observed_run = True
         elif (last_status.is_terminal() or last_status in _STOPPED_RUN_STATUSES) and (
             observed_run or enough_new_events
@@ -497,7 +513,7 @@ def iter_openai_chat_completion_sse(
 
 async def list_openai_models(stores: ServerStores) -> OpenAIModelListResponse:
     try:
-        profiles = await asyncio.to_thread(stores.llm_profiles.list_summaries)
+        profiles = await run_store(stores.llm_profiles.list_summaries)
     except TimeoutError:
         raise Unavailable("Profile store is busy. Please retry.")
     data = [
@@ -512,6 +528,59 @@ async def list_openai_models(stores: ServerStores) -> OpenAIModelListResponse:
     ]
     data.sort(key=lambda model: model.id)
     return OpenAIModelListResponse(data=data)
+
+
+async def _run_reused_local_agent(
+    event_service: EventService,
+    conversation_id: UUID,
+    user_content: list[TextContent | ImageContent],
+) -> OpenAIAgentRunResult:
+    async with event_service._gateway_run_lock:
+        run_task = event_service._run_task
+        if (
+            event_service._active_gateway_runs == 0
+            and run_task is not None
+            and not run_task.done()
+        ):
+            raise GatewayConflict("Conversation run in progress; message not saved")
+        event_service._active_gateway_runs += 1
+    try:
+        state_before = await event_service.get_state()
+        min_event_count = len(state_before.events) + 1
+        usage_baseline = state_before.stats.get_combined_metrics().deep_copy()
+        # Claim capacity before saving the message: a 429 must leave nothing
+        # behind so an OpenAI client can retry the same request.
+        run_slot = await event_service.reserve_run_slot()
+        try:
+            await event_service.send_message(
+                Message(role="user", content=user_content),
+                run=True,
+                run_slot=run_slot,
+            )
+        finally:
+            if run_slot is not None:
+                run_slot.release()
+        try:
+            status_value = await _wait_for_reused_conversation_completion(
+                event_service,
+                min_event_count=min_event_count,
+                timeout_seconds=_GATEWAY_TIMEOUT_SECONDS,
+            )
+        except UpstreamTimeout as exc:
+            raise GatewayTimeout(
+                retry_safe=False, conversation_id=conversation_id
+            ) from exc
+        _raise_for_terminal_error(status_value)
+        state = await event_service.get_state()
+        final_response = await event_service.get_agent_final_response()
+        metrics = state.stats.get_combined_metrics()
+        return OpenAIAgentRunResult(
+            conversation_id=conversation_id,
+            final_response=final_response,
+            usage=metrics.diff(usage_baseline).accumulated_token_usage,
+        )
+    finally:
+        event_service._active_gateway_runs -= 1
 
 
 async def _run_agent(
@@ -552,69 +621,59 @@ async def _run_agent(
         raise Unavailable("Docker conversation runtime is unavailable")
     event_service = None
     conversation_id = reusable_conversation_id
-    min_event_count: int | None = None
-    usage_baseline = Metrics()
-
     if reusable_conversation_id is not None:
         event_service = await conversation_service.get_event_service(
             reusable_conversation_id
         )
         if event_service is not None:
-            state_before = await event_service.get_state()
-            min_event_count = len(state_before.events) + 1
-            usage_baseline = state_before.stats.get_combined_metrics().deep_copy()
-            # Claim capacity before saving the message: a 429 must leave
-            # nothing behind so an OpenAI client can retry the same request.
-            run_slot = await event_service.reserve_run_slot()
-            try:
-                await event_service.send_message(
-                    Message(role="user", content=user_content),
-                    run=True,
-                    run_slot=run_slot,
-                )
-            finally:
-                if run_slot is not None:
-                    run_slot.release()
-    started_new_conversation = event_service is None
-
-    if event_service is None:
-        try:
-            conversation_info, _ = await conversation_service.start_conversation(
-                start_request
+            return await _run_reused_local_agent(
+                event_service, reusable_conversation_id, user_content
             )
-        except (ProfileNotFound, AgentLaunchError, LaunchStoreError) as exc:
-            raise launch_error(exc) from exc
-        conversation_id = conversation_info.id
-        event_service = await conversation_service.get_event_service(
-            conversation_info.id
+
+    try:
+        conversation_info, created = await conversation_service.start_conversation(
+            start_request, gateway_run=True
         )
+    except (ProfileNotFound, AgentLaunchError, LaunchStoreError) as exc:
+        raise launch_error(exc) from exc
+    conversation_id = conversation_info.id
+    created_event_service = None
+    if created:
+        # Capture the registration before the lookup can wait on a lifecycle lock.
+        event_services = conversation_service._event_services
+        if event_services is None or conversation_id not in event_services:
+            raise OperationFailed("Conversation did not start")
+        created_event_service = event_services[conversation_id]
+
+    try:
+        event_service = await conversation_service.get_event_service(conversation_id)
         if event_service is None:
             raise OperationFailed("Conversation did not start")
-
-    if started_new_conversation:
+        if not created:
+            return await _run_reused_local_agent(
+                event_service, conversation_id, user_content
+            )
         try:
             status_value = await event_service.wait_for_run_completion(
                 timeout=_GATEWAY_TIMEOUT_SECONDS
             )
         except TimeoutError:
-            raise UpstreamTimeout("Agent run timed out") from None
-    else:
-        assert min_event_count is not None
-        status_value = await _wait_for_reused_conversation_completion(
-            event_service,
-            min_event_count=min_event_count,
+            raise GatewayTimeout(
+                retry_safe=False, conversation_id=conversation_id
+            ) from None
+        _raise_for_terminal_error(status_value)
+        state = await event_service.get_state()
+        final_response = await event_service.get_agent_final_response()
+        usage = state.stats.get_combined_metrics().accumulated_token_usage
+        assert conversation_id is not None
+        return OpenAIAgentRunResult(
+            conversation_id=conversation_id,
+            final_response=final_response,
+            usage=usage,
         )
-    _raise_for_terminal_error(status_value)
-    state = await event_service.get_state()
-    final_response = await event_service.get_agent_final_response()
-    metrics = state.stats.get_combined_metrics()
-    usage = metrics.diff(usage_baseline).accumulated_token_usage
-    assert conversation_id is not None
-    return OpenAIAgentRunResult(
-        conversation_id=conversation_id,
-        final_response=final_response,
-        usage=usage,
-    )
+    finally:
+        if created_event_service is not None:
+            created_event_service._active_gateway_runs -= 1
 
 
 async def _run_docker_agent(
@@ -644,7 +703,7 @@ async def _run_docker_agent(
             }
         )
         status_code, _, conversation_id = await start_docker_conversation(
-            docker_request.model_dump(mode="json", context={"expose_secrets": True}),
+            docker_request.model_dump(mode="json", context=client_context("plaintext")),
             registry,
         )
         if status_code >= 400:
@@ -668,6 +727,12 @@ async def _run_docker_agent(
                 ).model_dump(mode="json"),
             )
         if response.is_error:
+            if response.status_code == 504:
+                if response.headers.get("x-should-retry") != "true":
+                    raise GatewayTimeout(
+                        retry_safe=False, conversation_id=conversation_id
+                    )
+                raise GatewayTimeout(retry_safe=True)
             if response.status_code == 404:
                 try:
                     detail = response.json().get("detail")
@@ -694,7 +759,12 @@ async def _run_docker_agent(
             ),
         )
     except httpx.TimeoutException as exc:
-        raise UpstreamTimeout("Conversation runtime timed out") from exc
+        if isinstance(exc, (ConnectTimeout, PoolTimeout)):
+            raise UpstreamTimeout("Conversation runtime timed out") from exc
+        raise GatewayTimeout(
+            retry_safe=False, conversation_id=conversation_id, runtime_timeout=True
+        ) from exc
+
     except httpx.HTTPError as exc:
         raise UpstreamFailed("Conversation container unreachable") from exc
     finally:
@@ -715,7 +785,9 @@ async def run_chat_completion(
         # SSE streaming needs incremental agent-event forwarding; add it separately.
         raise Invalid("Streaming chat completions are not supported yet")
 
-    start_request = _conversation_request(
+    # Reads the profile and settings stores.
+    start_request = await run_store(
+        _conversation_request,
         request=request,
         config=config,
         stores=stores,
@@ -779,7 +851,9 @@ async def run_response(
         )
 
     user_content = _response_user_content(request)
-    start_request = _response_conversation_request(
+    # Reads the profile and settings stores.
+    start_request = await run_store(
+        _response_conversation_request,
         request=request,
         user_content=user_content,
         config=config,

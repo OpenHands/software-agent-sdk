@@ -14,6 +14,7 @@ from openhands.sdk.git.models import GitChange, GitDiff
 from openhands.sdk.logger import get_logger
 from openhands.sdk.mcp.config import MCPServer
 from openhands.sdk.settings import SecretsListResponse, SettingsResponse
+from openhands.sdk.utils.pydantic_secrets import client_context
 from openhands.sdk.workspace.base import BaseWorkspace
 from openhands.sdk.workspace.models import CommandResult, FileOperationResult
 from openhands.sdk.workspace.remote.remote_workspace_mixin import RemoteWorkspaceMixin
@@ -100,8 +101,8 @@ class RemoteWorkspace(RemoteWorkspaceMixin, BaseWorkspace):
             client = httpx.Client(
                 base_url=self.host,
                 timeout=timeout,
-                headers=self._headers,
                 limits=httpx.Limits(max_connections=self.max_connections),
+                **self._client_options,
             )
             self._client = client
         return client
@@ -452,7 +453,7 @@ class RemoteWorkspace(RemoteWorkspaceMixin, BaseWorkspace):
                 if not llm_kwargs:
                     return agent_settings.llm
                 llm_data = agent_settings.llm.model_dump(
-                    context={"expose_secrets": "plaintext"}
+                    context=client_context("plaintext")
                 )
             else:
                 llm_data = self._fetch_llm_profile_config(resolved_profile_name)
@@ -485,6 +486,12 @@ class RemoteWorkspace(RemoteWorkspaceMixin, BaseWorkspace):
         the SDK client.
 
         The returned dict is compatible with ``conversation.update_secrets()``.
+
+        Each ``LookupSecret`` copies the credential header this workspace is
+        presenting *now* and is persisted with the conversation. With an
+        ``api_key_provider`` issuing short-lived tokens (for example JWTs) that
+        copy expires, so the orchestrator must replace these secrets (for
+        example on resume) with ``POST /api/conversations/{id}/secrets``.
 
         Args:
             names: Optional list of secret names to include. If ``None``,

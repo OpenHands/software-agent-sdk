@@ -135,6 +135,8 @@ JWKS_CACHE_TTL_SECONDS = 3600  # 1 hour
 # Models available via ChatGPT subscription (not API).
 OPENAI_CODEX_MODELS = frozenset(
     {
+        "gpt-6.2-sol",
+        "gpt-6.2-astra",
         "gpt-6.1-sol",
         "gpt-6-sol",
         "gpt-6-luna",
@@ -816,6 +818,7 @@ class OpenAISubscriptionAuth:
         if account_id:
             extra_headers["chatgpt-account-id"] = account_id
 
+        llm_kwargs.setdefault("reasoning_effort", None)
         # Codex API requires streaming and doesn't support temperature/max_output_tokens
         llm = LLM(
             model=f"openai/{model}",
@@ -940,6 +943,8 @@ def create_subscription_llm_from_config(llm: LLM) -> LLM:
         },
     )
     llm_kwargs["usage_id"] = llm.usage_id
+    if "reasoning_effort" in llm.model_fields_set:
+        llm_kwargs["reasoning_effort"] = llm.reasoning_effort
 
     return auth.create_llm(
         model=model,

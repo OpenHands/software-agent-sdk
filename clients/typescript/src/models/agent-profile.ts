@@ -29,6 +29,12 @@ export interface ProfileVerificationSettings {
   critic_model_name: string | null;
 }
 
+/** Sandbox launch metadata read by the host that provisions sandboxes. */
+export interface ProfileSandboxSettings {
+  /** Id of a sandbox spec advertised by the host. */
+  spec_id: string;
+}
+
 /** A tool selected by name, with optional `create()` params. */
 export interface ProfileToolSpec {
   name: string;
@@ -62,13 +68,23 @@ interface AgentProfileBase {
    * `[]` = none; a non-null list = filter to the named integrations.
    */
   integration_refs?: string[] | null;
+  /** `null` or absent leaves image selection to the host's defaults. */
+  sandbox?: ProfileSandboxSettings | null;
+  /**
+   * How the host places a new conversation among the user's running
+   * sandboxes. The values are the host's own; `null` or absent = the host's
+   * default strategy.
+   */
+  sandbox_grouping_strategy?: string | null;
 }
 
 /** `agent_kind="openhands"` variant — references an LLM profile by name. */
 export interface OpenHandsAgentProfile extends AgentProfileBase {
   agent_kind: 'openhands';
-  /** Name of the LLM profile to resolve. */
+  /** Name of the default LLM route to resolve. */
   llm_profile_ref: string;
+  /** LLM routes available to this profile; 'all' exposes every saved route at launch. */
+  available_llm_profile_refs?: string[] | 'all' | null;
   agent: string;
   /**
    * Names of server-discovered skills to exclude (a deny-list over the
@@ -138,6 +154,7 @@ export interface AgentProfileSummary {
   agent_kind: AgentKind;
   revision: number | null;
   llm_profile_ref: string | null;
+  available_llm_profile_refs?: string[] | 'all' | null;
   mcp_server_refs: string[] | null;
 }
 
@@ -161,6 +178,7 @@ export interface AgentProfileDiagnostics {
 
   // OpenHands LLM reference.
   llm_profile_ref: string | null;
+  dangling_llm_profile_refs?: string[];
   llm_profile_resolved: boolean;
   llm_api_key_set: boolean;
 
