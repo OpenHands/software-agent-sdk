@@ -4124,10 +4124,14 @@ async def test_run_false_message_in_cleanup_tail_is_not_run(
         Message(role="user", content=[TextContent(text="just append")]), run=False
     )
     assert es._rerun_requested is False
+    during_cleanup = await real_conversation_service.get_conversation(info.id)
+    assert during_cleanup is not None and during_cleanup.run_active is True
 
     # Release the tail and let the run task settle; nothing should re-run.
     release_tail.set()
     await first_run_task
+    after_cleanup = await real_conversation_service.get_conversation(info.id)
+    assert after_cleanup is not None and after_cleanup.run_active is False
     await asyncio.sleep(0.3)  # give any erroneous re-arm a chance to fire
 
     assert parent_llm._call_count == 1, (

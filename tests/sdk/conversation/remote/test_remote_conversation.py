@@ -1473,6 +1473,52 @@ class TestRemoteConversation:
 
         assert conversation.state.execution_status.value == "waiting_for_confirmation"
 
+    @pytest.mark.parametrize("reports_run_active", [True, False])
+    @patch(
+        "openhands.sdk.conversation.impl.remote_conversation.WebSocketCallbackClient"
+    )
+    def test_delayed_confirmation_snapshot_during_approval(
+        self, mock_ws_client, reports_run_active
+    ):
+        conversation_id = str(uuid.uuid4())
+        client = self.setup_mock_client(conversation_id)
+        conversation = RemoteConversation(agent=self.agent, workspace=self.workspace)
+        deliver = mock_ws_client.call_args.kwargs["callback"]
+        original_request = client.request.side_effect
+        approval_started = False
+        approval_polls = 0
+        elapsed_seconds = 0
+
+        def request(method, url, **kwargs):
+            nonlocal approval_polls, elapsed_seconds
+            response = original_request(method, url, **kwargs)
+            if method == "GET" and url == f"/api/conversations/{conversation_id}":
+                elapsed_seconds += 5 if approval_started else 10
+                if approval_started:
+                    approval_polls += 1
+                leaf = "second-batch" if approval_polls >= 3 else "first-batch"
+                response.json.return_value.update(
+                    execution_status="waiting_for_confirmation", leaf_event_id=leaf
+                )
+                if reports_run_active:
+                    response.json.return_value["run_active"] = 0 < approval_polls < 3
+                if approval_polls in (1, 3):
+                    deliver(
+                        self.full_state_event(
+                            "waiting_for_confirmation", leaf_event_id=leaf
+                        )
+                    )
+            return response
+
+        client.request.side_effect = request
+        with patch.object(time, "monotonic", side_effect=lambda: elapsed_seconds):
+            conversation.run(poll_interval=0.01, timeout=100)
+            approval_started = True
+            conversation.run(poll_interval=0.01, timeout=25)
+
+        assert 3 <= approval_polls <= 4
+        assert conversation.state.execution_status.value == "waiting_for_confirmation"
+
     @patch(
         "openhands.sdk.conversation.impl.remote_conversation.WebSocketCallbackClient"
     )
@@ -1751,55 +1797,46 @@ class TestRemoteConversation:
         conversation.run(blocking=True, poll_interval=0.01)
         assert poll_count[0] >= 1
 
+    @pytest.mark.parametrize(
+        ("initial_status", "status", "reports_run_active"),
+        [
+            ("waiting_for_confirmation", "finished", False),
+            ("finished", "waiting_for_confirmation", False),
+            ("waiting_for_confirmation", "waiting_for_confirmation", True),
+        ],
+    )
     @patch(
         "openhands.sdk.conversation.impl.remote_conversation.WebSocketCallbackClient"
     )
-    def test_remote_conversation_run_rest_hard_fallback_when_ws_silent(
-        self, mock_ws_client
+    def test_remote_conversation_run_rest_fallback_when_ws_silent(
+        self, mock_ws_client, initial_status, status, reports_run_active
     ):
-        """run() completes via REST hard-fallback when WS snapshot never arrives.
-
-        When the post-run WS full-state snapshot is never delivered (e.g. socket
-        dropped after the run finished), the client should not hang until the
-        overall timeout. After TERMINAL_HARD_FALLBACK_SECS of consecutive REST
-        terminal polls it must accept the status and return.
-
-        time.monotonic is patched to advance 10 s per call so the 30 s threshold
-        is crossed after ~3 REST polls (real wall time ~poll_interval * 3).
-        """
         conversation_id = str(uuid.uuid4())
-        mock_client_instance = self.setup_mock_client(conversation_id=conversation_id)
-        poll_count = [0]
-        original_side_effect = mock_client_instance.request.side_effect
-
-        def custom_side_effect(method, url, **kwargs):
-            resp = original_side_effect(method, url, **kwargs)
-            if method == "GET" and url == f"/api/conversations/{conversation_id}":
-                poll_count[0] += 1
-                # Never fire the post-run WS snapshot — simulate silent socket.
-            return resp
-
-        mock_client_instance.request.side_effect = custom_side_effect
+        client = self.setup_mock_client(conversation_id=conversation_id)
         mock_ws_client.return_value = Mock()
-
         conversation = RemoteConversation(agent=self.agent, workspace=self.workspace)
+        original_request = client.request.side_effect
+        elapsed_seconds = 0
 
-        # Patch time.monotonic to advance 10 s per call so the 30 s hard-fallback
-        # threshold is crossed after ~3 REST polls.
-        call_counter = [0]
-        base = time.monotonic()
+        def request(method, url, **kwargs):
+            nonlocal elapsed_seconds
+            response = original_request(method, url, **kwargs)
+            if method == "GET" and url == f"/api/conversations/{conversation_id}":
+                elapsed_seconds += 10
+                response.json.return_value["execution_status"] = (
+                    initial_status if elapsed_seconds <= 30 else status
+                )
+                if reports_run_active:
+                    # Approval can start while the previous batch still shows WAITING.
+                    response.json.return_value["run_active"] = elapsed_seconds < 60
+            return response
 
-        def fast_monotonic() -> float:
-            call_counter[0] += 1
-            return base + call_counter[0] * 10.0
+        client.request.side_effect = request
+        with patch.object(time, "monotonic", side_effect=lambda: elapsed_seconds):
+            conversation.run(blocking=True, poll_interval=0.01, timeout=100)
 
-        with patch(
-            "openhands.sdk.conversation.impl.remote_conversation.time.monotonic",
-            side_effect=fast_monotonic,
-        ):
-            conversation.run(blocking=True, poll_interval=0.01)
-
-        assert poll_count[0] >= 1, f"Expected at least 1 REST poll, got {poll_count[0]}"
+        assert conversation.state.execution_status.value == status
+        assert elapsed_seconds == (60 if reports_run_active else 70)
 
     @patch(
         "openhands.sdk.conversation.impl.remote_conversation.WebSocketCallbackClient"

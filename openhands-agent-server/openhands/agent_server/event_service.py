@@ -2059,7 +2059,7 @@ class EventService:
         Raises:
             ServiceInactive: If the service is inactive.
             ValueError: If a goal loop is already running, no judge LLM is
-                available, or the objective is empty.
+                available, the objective is empty, or user input is pending.
         """
         if not self._conversation or self._closing:
             raise ServiceInactive()
@@ -2096,12 +2096,17 @@ class EventService:
     ) -> None:
         conversation = self.get_conversation()
 
-        def _require_answered() -> None:
+        def _require_user_input_resolved() -> None:
             with conversation._state:
+                if (
+                    conversation._state.execution_status
+                    == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+                ):
+                    raise ValueError("pending_confirmation")
                 if find_pending_ask_back(conversation._state.walk_back()) is not None:
                     raise ValueError("pending_ask")
 
-        await self.run_state_op(_require_answered)
+        await self.run_state_op(_require_user_input_resolved)
         if self._closing:
             raise ServiceInactive()
         # Reserve capacity before spawning the loop so a full server refuses
@@ -2189,6 +2194,7 @@ class EventService:
                     await asyncio.wait({run_task})
                 status = await self._get_execution_status()
                 if status in (
+                    ConversationExecutionStatus.WAITING_FOR_CONFIRMATION,
                     ConversationExecutionStatus.PAUSED,
                     ConversationExecutionStatus.ERROR,
                 ):
@@ -2202,8 +2208,7 @@ class EventService:
                     # audits completion each round, so a STUCK run is not a
                     # reason to halt the whole goal -- proceed to the judge and
                     # let it decide continue-vs-stop (sending a followup nudge
-                    # that breaks the agent out of any genuine loop). Only
-                    # PAUSED/ERROR (real stop signals) terminate the goal.
+                    # that breaks the agent out of any genuine loop).
                     logger.info("Goal loop continuing past stuck run")
                 step = await self.run_state_op(_snapshot_and_judge)
                 if isinstance(step, GoalAsked):
@@ -2323,8 +2328,8 @@ class EventService:
             ServiceInactive: If the service is inactive.
             ValueError: If a goal loop is already running, no judge LLM is
                 available, there is no resumable goal loop because none was
-                started or it already completed/capped, or an ask_user
-                question still awaits the user's answer.
+                started or it already completed/capped, or the user still
+                needs to answer a question or confirm tool calls.
         """
         if not self._conversation or self._closing:
             raise ServiceInactive()
@@ -2933,6 +2938,9 @@ class EventService:
     def is_open(self) -> bool:
         return bool(self._conversation)
 
+    def is_run_active(self) -> bool:
+        return self._run_task is not None and not self._run_task.done()
+
     def touch(self) -> None:
         """Record activity so idle-eviction defers this conversation."""
         self._last_active_monotonic = time.monotonic()
@@ -2961,13 +2969,12 @@ class EventService:
 
         In-flight work includes running conversation-scoped bash commands.
         """
-        run_active = self._run_task is not None and not self._run_task.done()
         goal_active = (
             self._goal_loop_task is not None and not self._goal_loop_task.done()
         )
         if (
             self._closing
-            or run_active
+            or self.is_run_active()
             or goal_active
             or self._rerun_requested
             or self._acp_internal_rerun_requested

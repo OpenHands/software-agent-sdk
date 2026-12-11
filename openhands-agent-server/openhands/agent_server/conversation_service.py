@@ -1263,9 +1263,16 @@ class ConversationService:
     async def get_conversation(self, conversation_id: UUID) -> ConversationInfo | None:
         if self._event_services is None:
             raise ServiceInactive()
+        event_service = self._event_services.get(conversation_id)
+        # A run can finish while the catalog snapshot is being read. Sample its
+        # activity first so a status from that run cannot look settled too early.
+        run_active = (
+            event_service.is_run_active()
+            if event_service is not None and event_service.is_open()
+            else None
+        )
         record = self._conversation_records.get(conversation_id)
         if record is None:
-            event_service = self._event_services.get(conversation_id)
             if event_service is None:
                 return None
             state = await event_service.get_state()
@@ -1274,11 +1281,14 @@ class ConversationService:
                 execution_status=state.execution_status,
             )
             self._conversation_records[conversation_id] = record
-            return _compose_conversation_info(
+            info = _compose_conversation_info(
                 event_service.stored, state, self._children_of(conversation_id)
             )
-        item = await self._catalog_item(conversation_id, record)
-        return item if isinstance(item, ConversationInfo) else None
+        else:
+            info = await self._catalog_item(conversation_id, record)
+            if not isinstance(info, ConversationInfo):
+                return None
+        return info.model_copy(update={"run_active": run_active})
 
     async def _catalog_item(
         self,
