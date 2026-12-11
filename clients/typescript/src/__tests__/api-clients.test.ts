@@ -282,6 +282,51 @@ describe('Auxiliary API clients', () => {
       });
     });
 
+    it('CloudClient.updateConversationTags sends an org-scoped tag merge patch', async () => {
+      global.fetch = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ id: 'c1', tags: { team: 'core', other: 'kept' } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      ) as typeof fetch;
+
+      const client = new CloudClient({
+        host: 'https://app.all-hands.dev',
+        apiKey: 'cloud-key',
+        orgId: 'org-1',
+      });
+      const result = await client.updateConversationTags('c1', { team: 'core', stale: null });
+
+      expect(result.tags).toEqual({ team: 'core', other: 'kept' });
+      expect(global.fetch).toHaveBeenCalledWith(
+        'https://app.all-hands.dev/api/v1/app-conversations/c1',
+        expect.objectContaining({
+          method: 'PATCH',
+          headers: expect.objectContaining({
+            Authorization: 'Bearer cloud-key',
+            'X-Org-Id': 'org-1',
+          }),
+        })
+      );
+      const body = JSON.parse((global.fetch as Mock).mock.calls[0][1].body as string);
+      expect(body).toEqual({ tags: { team: 'core', stale: null } });
+    });
+
+    it('CloudClient.updateConversationTags rejects with the server status on a refused key', async () => {
+      global.fetch = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ detail: 'Tag key acpserver is managed by the server' }), {
+          status: 422,
+          headers: { 'content-type': 'application/json' },
+        })
+      ) as typeof fetch;
+
+      const client = new CloudClient({ host: 'https://app.all-hands.dev', apiKey: 'cloud-key' });
+
+      await expect(client.updateConversationTags('c1', { acpserver: 'x' })).rejects.toMatchObject({
+        status: 422,
+      });
+    });
+
     it('exports cloud device-flow helpers from the clients entrypoint', () => {
       expect(isOpenHandsCloudHost('https://app.all-hands.dev')).toBe(true);
       expect(isOpenHandsCloudHost('https://all-hands.dev.evil.example')).toBe(false);

@@ -225,9 +225,21 @@ export interface CloudAppConversation {
   sandbox_id: string | null;
   workspace?: { working_dir: string | null } | null;
   public?: boolean;
+  /** Durable user and server-managed tags stored on the app conversation. */
+  tags?: Record<string, string> | null;
   sub_conversation_ids: string[];
   [key: string]: unknown;
 }
+
+/**
+ * Merge patch for an app conversation's tags. A string sets the key, `null`
+ * deletes it, and keys left out are not changed, so tags written by others
+ * since the caller last read the conversation are kept. The app server
+ * rejects keys it manages (`acpserver`, `archiveworkspacepath`,
+ * `agentprofileid`, `agentprofilerevision`) even when unchanged, so callers
+ * send only keys they own.
+ */
+export type CloudConversationTagPatch = Record<string, string | null>;
 
 export type CloudConversationPage = CloudPage<CloudAppConversation>;
 
@@ -558,6 +570,21 @@ export class CloudClient extends OpenHandsClient {
     return this.patch<CloudAppConversation>(`/api/v1/app-conversations/${conversationId}`, {
       public: isPublic,
     });
+  }
+
+  /**
+   * Apply a tag merge patch (see {@link CloudConversationTagPatch}) to an app
+   * conversation and return the stored conversation. A rejected key fails the
+   * whole patch with an `HttpError`; nothing is written.
+   */
+  updateConversationTags(
+    conversationId: string,
+    patch: CloudConversationTagPatch
+  ): Promise<CloudAppConversation> {
+    return this.patch<CloudAppConversation>(
+      `/api/v1/app-conversations/${encodeURIComponent(conversationId)}`,
+      { tags: patch }
+    );
   }
 
   async pauseSandbox(sandboxId: string): Promise<void> {

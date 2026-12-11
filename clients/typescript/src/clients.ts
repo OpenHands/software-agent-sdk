@@ -205,6 +205,7 @@ export type {
   CloudConversationPage,
   CloudConversationStartRequest,
   CloudConversationStartTask,
+  CloudConversationTagPatch,
   CloudGitBranch,
   CloudGitRepository,
   CloudInstallationPage,
