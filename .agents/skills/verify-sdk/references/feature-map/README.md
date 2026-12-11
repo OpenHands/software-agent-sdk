@@ -12,7 +12,7 @@ that map's `Fnn`.
 
 Maintenance baseline: main@9bab95ec68656eb0601771cb2aad18df17ad46c9 (2026-12-09). The next maintenance pass starts from this commit, a pass proposes the next baseline in its PR, and merging that PR accepts it.
 
-The map has **516 sub-features**, **33 of them untested** (no unit or cross
+The map has **520 sub-features**, **33 of them untested** (no unit or cross
 test exercises the behavior; most of those have an example script).
 
 ## What each sub-feature links
@@ -94,7 +94,7 @@ an interactive login are labeled **blocked**.
 | S17 | [Custom tools, client-defined tools and the tool registry](S17-custom-and-client-tools.md) | custom tool classes and tool sets, registration and naming, tool schemas, injected fields, catalog seal, module qualnames, client tools, `execute_tool` | `register_tool`, `Tool(name, params)`, `Conversation(client_tools=)`, `execute_tool` | llm | 24 | 1 |
 | S18 | [Workspaces and sandbox backends](S18-workspace-backends.md) | the `Workspace` factory, `LocalWorkspace`, `RemoteWorkspace`, and the Docker, API-remote, Cloud, Apptainer and agent-sandbox backends (start, health, commands, files, pause, cleanup) | `Workspace(...)`, `LocalWorkspace`, `openhands.workspace.*Workspace` | docker, apptainer, cloud, k8s, network, llm, git | 24 | 2 |
 | S19 | [Agent settings, persisted schema migrations and agent profiles](S19-settings.md) | `OpenHandsAgentSettings`, ACP settings, schema migrations v0 to v8, settings diffs and export, the persisted-settings compatibility gate, agent profiles (sandbox spec, grouping strategy and multi-LLM routes) and their store | `openhands.sdk.settings`, `openhands.sdk.profiles`, `~/.openhands/agent-profiles/` | llm, tmux, network | 28 | 0 |
-| S20 | [Observability, tracing and logging](S20-observability.md) | enabling tracing, Laminar and OTLP backends, conversation, step, tool and LLM spans, sub-agent trace links, automation helpers, the logger, LLM gateway attribution headers | `LMNR_*`/`OTEL_*` env vars, `OH_LLM_GATEWAY_ATTRIBUTION`, `Conversation(observability_*=)`, `get_logger` | llm, network | 23 | 5 |
+| S20 | [Observability, tracing and logging](S20-observability.md) | enabling tracing, Laminar and OTLP backends, conversation, step, tool and LLM spans, sub-agent trace links, automation helpers, the logger, LLM gateway attribution headers, durable trajectory capture and export | `LMNR_*`/`OTEL_*` env vars, `OH_LLM_GATEWAY_ATTRIBUTION`, `Conversation(observability_*=)`, `get_logger`, `OPENHANDS_TRAJECTORY_SPOOL`, `python -m openhands.sdk.trajectory` | llm, network | 27 | 5 |
 | S21 | [ACP agent (in-process)](S21-acp-agent.md) | construction, provider registry, handshake, turns and tool-call events, permission auto-approval, timeouts and cancel, session resume, model switching, usage, MCP forwarding, secrets, cleanup | `ACPAgent(acp_command=...)`, `switch_acp_model`, `ACPAgentSettings` | node, network, llm | 27 | 2 |
 
 ## Not mapped
