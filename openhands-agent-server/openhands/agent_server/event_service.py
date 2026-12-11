@@ -2455,8 +2455,9 @@ class EventService:
             self._rerun_requested = False
             self._acp_internal_rerun_requested = False
             await self.run_state_op(self._conversation.pause)
-            # Publish state update after pause to ensure stats are updated
-            await self._publish_state_update()
+            # A pending pause changes no state yet; publishing would wait for the step.
+            if not self._conversation.pause_pending:
+                await self._publish_state_update()
 
     async def interrupt(self, *, internal_acp_rerun: bool = False):
         """Immediately cancel an in-flight async LLM call.

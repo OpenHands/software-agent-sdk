@@ -10,6 +10,7 @@ from enum import StrEnum
 
 from openhands.agent_server.config import Config
 from openhands.agent_server.jwt_auth import API_SCOPE, verify_token
+from openhands.agent_server.session_key_hash import matches_session_api_key_hash
 from openhands.sdk.utils.internal_credential import is_internal_credential
 
 
@@ -26,9 +27,19 @@ class Principal:
 
     kind: CredentialKind
     subject: str | None = None
+    expires_at: float | None = None
+    """Epoch seconds at which the credential stops being valid (JWTs only)."""
 
 
 ANONYMOUS = Principal(CredentialKind.ANONYMOUS)
+
+
+def has_configured_credential(config: Config) -> bool:
+    return bool(
+        config.session_api_keys
+        or config.session_api_key_hashes
+        or config.auth_public_keys
+    )
 
 
 def auth_enabled(config: Config) -> bool:
@@ -37,7 +48,7 @@ def auth_enabled(config: Config) -> bool:
     A dormant ``deferred_init`` server counts once it has a ``secret_key``,
     which guards ``POST /api/init`` until the runtime config arrives.
     """
-    if config.session_api_keys or config.auth_public_keys:
+    if has_configured_credential(config):
         return True
     return config.deferred_init and config.secret_key is not None
 
@@ -59,7 +70,7 @@ def authenticate(
     """
     if any(is_internal_credential(candidate) for candidate in presented):
         return Principal(CredentialKind.INTERNAL)
-    if not config.session_api_keys and not config.auth_public_keys:
+    if not has_configured_credential(config):
         return ANONYMOUS
     if bearer_token and config.auth_public_keys:
         verified = verify_token(
@@ -69,9 +80,16 @@ def authenticate(
             leeway_seconds=config.auth_token_leeway_seconds,
         )
         if verified is not None and scope in verified.scopes:
-            return Principal(CredentialKind.JWT, subject=verified.subject)
+            return Principal(
+                CredentialKind.JWT,
+                subject=verified.subject,
+                expires_at=verified.expires_at,
+            )
     for candidate in presented:
-        if candidate and candidate in config.session_api_keys:
+        if candidate and (
+            candidate in config.session_api_keys
+            or matches_session_api_key_hash(candidate, config.session_api_key_hashes)
+        ):
             return Principal(CredentialKind.SESSION_API_KEY)
     return None
 

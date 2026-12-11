@@ -25119,7 +25119,7 @@ export type CreateWorkspaceSessionApiAuthWorkspaceSessionPostData = {
 
 export type CreateWorkspaceSessionApiAuthWorkspaceSessionPostErrors = {
   /**
-   * Missing or invalid X-Session-API-Key header
+   * Missing or invalid credential
    */
   401: unknown;
 };

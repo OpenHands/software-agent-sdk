@@ -23,7 +23,8 @@ from openhands.agent_server.env_parser import (
     get_env_parser,
     merge,
 )
-from openhands.agent_server.jwt_auth import AuthPublicKey
+from openhands.agent_server.jwt_auth import AuthPublicKey, require_unique_kids
+from openhands.agent_server.session_key_hash import validate_session_api_key_hashes
 from openhands.agent_server.telemetry_types import DeploymentKind
 from openhands.sdk.marketplace.registration import MarketplaceRegistration
 from openhands.sdk.utils.cipher import Cipher
@@ -253,6 +254,17 @@ class Config(BaseModel):
             "enable key rotation without service disruption - new keys can be added "
             "to the list, then clients are updated with the new key, and finally the "
             "old key is removed from the list. "
+        ),
+    )
+    session_api_key_hashes: list[str] = Field(
+        default_factory=list,
+        description=(
+            "SHA-256 digests of valid session API keys, each written "
+            "``sha256:<64 hex characters>``. A request whose session key hashes "
+            "to one of them is authenticated everywhere a plaintext session key "
+            "is, so the server never has to hold the key. Set with "
+            "OH_SESSION_API_KEY_HASHES_0, OH_SESSION_API_KEY_HASHES_1, and so on. "
+            "A malformed entry is a configuration error."
         ),
     )
     auth_public_keys: list[AuthPublicKey] = Field(
@@ -572,15 +584,17 @@ class Config(BaseModel):
         # credential; keeping it would make an empty string authenticate.
         return [key for key in value if key]
 
+    @field_validator("session_api_key_hashes")
+    @classmethod
+    def _session_api_key_hashes_are_well_formed(cls, value: list[str]) -> list[str]:
+        return validate_session_api_key_hashes(value)
+
     @field_validator("auth_public_keys")
     @classmethod
     def _auth_key_ids_are_unique(
         cls, value: list[AuthPublicKey]
     ) -> list[AuthPublicKey]:
-        kids = [key.kid for key in value]
-        if len(kids) != len(set(kids)):
-            raise ValueError("auth_public_keys must have unique kid values")
-        return value
+        return require_unique_kids(value)
 
     @field_validator("secret_key")
     @classmethod

@@ -122,6 +122,8 @@ export class RemoteConversation implements IConversation {
     this.client = new HttpClient({
       baseUrl: workspace.host,
       apiKey: workspace.apiKey,
+      apiKeyProvider: workspace.apiKeyProvider,
+      authScheme: workspace.authScheme,
       timeout: 60000,
     });
   }
@@ -214,6 +216,8 @@ export class RemoteConversation implements IConversation {
       host: this.workspace.host,
       workingDir: this.getConversationWorkingDir(conversationInfo),
       apiKey: this.workspace.apiKey,
+      apiKeyProvider: this.workspace.apiKeyProvider,
+      authScheme: this.workspace.authScheme,
       conversationId: conversationInfo.id,
     });
   }
@@ -474,6 +478,8 @@ export class RemoteConversation implements IConversation {
       host: this.workspace.host,
       workingDir: this.getConversationWorkingDir(response.data),
       apiKey: this.workspace.apiKey,
+      apiKeyProvider: this.workspace.apiKeyProvider,
+      authScheme: this.workspace.authScheme,
       conversationId: response.data.id,
     });
 
@@ -577,6 +583,8 @@ export class RemoteConversation implements IConversation {
       conversationId: this.id,
       callback: combinedCallback,
       apiKey: this.workspace.apiKey,
+      apiKeyProvider: this.workspace.apiKeyProvider,
+      authScheme: this.workspace.authScheme,
       onError: this.onError,
     });
 

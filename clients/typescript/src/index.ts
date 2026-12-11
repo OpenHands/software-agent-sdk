@@ -154,6 +154,8 @@ export type { BashWebSocketClientOptions } from './events/bash-websocket-client'
 
 // HTTP client
 export { HttpClient, HttpError, isHttpError } from './client/http-client';
+export { CredentialRefreshError } from './client/credentials';
+export type { ApiKeyProvider, AuthScheme, CredentialOptions } from './client/credentials';
 export { HooksClient } from './client/hooks-client';
 export { MCPClient } from './client/mcp-client';
 export { WorkspacesClient } from './client/workspaces-client';

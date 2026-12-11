@@ -53,7 +53,7 @@ async def test_fallback_preserves_caller_accounting(
         num_retries=0,
         input_cost_per_token=0.01,
         output_cost_per_token=0.02,
-        log_completions=True,
+        log_completions_to_file=True,
         log_completions_folder=str(tmp_path / "logs"),
     )
     LLMProfileStore(base_dir=tmp_path / "profiles").save(
@@ -66,7 +66,7 @@ async def test_fallback_preserves_caller_accounting(
         num_retries=0,
         input_cost_per_token=0.1,
         output_cost_per_token=0.2,
-        log_completions=True,
+        log_completions_to_file=True,
         log_completions_folder=str(tmp_path / "logs"),
         fallback_strategy=FallbackStrategy(
             fallback_llms=["backup"], profile_store_dir=tmp_path / "profiles"

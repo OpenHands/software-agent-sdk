@@ -1,10 +1,10 @@
+import type { CredentialOptions } from './credentials';
 import { HttpClient, HttpError } from './http-client';
 import type { HttpResponse, RequestOptions } from './http-client';
 import { clearAgentServerInfoCache, getCachedAgentServerInfo } from './agent-server-compatibility';
 
-export interface RuntimeServiceClientOptions {
+export interface RuntimeServiceClientOptions extends CredentialOptions {
   host: string;
-  apiKey?: string;
   timeout?: number;
   /** Owning conversation. Omit for host-level use before a conversation exists. */
   conversationId?: string;
@@ -58,6 +58,8 @@ export function createRuntimeHttpClients(options: RuntimeServiceClientOptions): 
   const serverClient = new HttpClient({
     baseUrl: options.host,
     apiKey: options.apiKey,
+    apiKeyProvider: options.apiKeyProvider,
+    authScheme: options.authScheme,
     timeout: options.timeout,
   });
   return {

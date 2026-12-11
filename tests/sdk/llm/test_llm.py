@@ -1679,7 +1679,7 @@ def test_unmapped_model_with_logging_enabled(mock_transport):
             model="openai/UnmappedTestModel",
             api_key=SecretStr("test-key"),
             base_url="https://test.example.com/v1",
-            log_completions=True,
+            log_completions_to_file=True,
             log_completions_folder=tmpdir,
         )
 
