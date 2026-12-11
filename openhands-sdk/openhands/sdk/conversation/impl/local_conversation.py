@@ -1075,6 +1075,7 @@ class LocalConversation(BaseConversation):
         tags: dict[str, str] | None = None,
         reset_metrics: bool = True,
         from_event_id: EventID | None = None,
+        prompt_cache_key: str | None = None,
     ) -> "LocalConversation":
         """Deep-copy this conversation with a new ID.
 
@@ -1097,6 +1098,9 @@ class LocalConversation(BaseConversation):
             from_event_id: If set, copy only the branch up to this event
                 (``path_to_root``) and set the fork's HEAD there. If ``None``
                 (default), copy the whole log and keep the source's HEAD.
+            prompt_cache_key: Override for the fork's prompt-cache shard key.
+                Defaults to the fork's own conversation ID. Pass the source's
+                call-context key to opt into sharing its cache shard.
 
         Returns:
             A new ``LocalConversation`` that shares the same event history
@@ -1153,6 +1157,7 @@ class LocalConversation(BaseConversation):
                 # Same cipher as the source, so the fork's base_state.json keeps
                 # secrets encrypted rather than redacted (#5465).
                 cipher=self._cipher,
+                prompt_cache_key=prompt_cache_key,
             )
 
             # Branch slice copies path_to_root(event) (root-first, re-rootable);
