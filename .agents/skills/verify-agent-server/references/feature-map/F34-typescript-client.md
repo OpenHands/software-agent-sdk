@@ -1610,7 +1610,7 @@ Preconditions:
   with the delivered session key reads `ready` through `init` and counts
   zero conversations, and a second `initialize` is a 400 `already in state:
   ready`. REST agrees, and the delivered key opens `/api/settings`.
-- **Endpoint audit against this checkout (`F34.endpoint-audit`).** The
+- **Endpoint audit against this checkout (`F34.endpoint-audit`), known bug #7442.** The
   client's own drift tooling, offline, in a fixture directory (nothing is
   written into `clients/typescript`).
   ```sh
@@ -1624,7 +1624,7 @@ Preconditions:
     clients/typescript/endpoint-audit.config.json > "$A/endpoint-audit.config.json"
   control-agent-server exec --cwd "$A" --env AGENT_SERVER_OPENAPI_PATH="$A/openapi.json" --timeout 120 \
     --expect-output 'endpoint audit passed' --save F34.endpoint-audit/audit -- node "$PWD/clients/typescript/scripts/endpoint-audit.mjs"
-  jq -e '.clientOnly == [] and .client > 100' "$A/.audit/endpoint-audit.json"
+  jq -e '.clientOnly == [] and .client > 100' "$A/.audit/endpoint-audit.json"  # bug: exit 1
   jq -e '[.allowedClientOnly[].endpoint | select(test(" /api/projects($|/)") | not)] == ["GET /", "GET /alive", "GET /health", "GET /ready", "GET /server_info"]' "$A/.audit/endpoint-audit.json"
   jq -e '.allowedClientOnly | map(.endpoint) | index("GET /api/projects") != null and index("POST /api/projects") != null' "$A/.audit/endpoint-audit.json"
   jq -r '.serverOnly[]' "$A/.audit/endpoint-audit.json" > "$A/server-only.txt"
@@ -1645,8 +1645,13 @@ Preconditions:
   experimental; F36 drives them), so its other client-ahead exceptions
   (meta-profiles, profile validation) are checked too; the report-only
   gate never fails on client-only calls, which is why the recipe asserts
-  `clientOnly == []` on the JSON itself. It reports no client-only call
-  (every handwritten call exists on this checkout);
+  `clientOnly == []` on the JSON itself. Expected: no client-only call
+  (every handwritten call exists on this checkout or is allowed). Known bug
+  [#7442](https://github.com/OpenHands/software-agent-sdk/issues/7442), fix
+  proposed in [#7444](https://github.com/OpenHands/software-agent-sdk/pull/7444):
+  `clientOnly` is `["GET /api/projects/summaries"]`, because the client
+  calls it but the experimental Projects group of `allowClientOnly` does
+  not list it.
   `server-only.txt` lists the operations without a literal client
   call (42 on this checkout: the conversation-scoped bash, file, git and VS
   Code aliases the client reaches by rewriting paths at runtime, the canvas

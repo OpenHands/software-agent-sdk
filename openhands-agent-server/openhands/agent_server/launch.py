@@ -76,7 +76,7 @@ def server_launch_stores(
     cipher: Cipher | None,
     registered_marketplaces: Sequence[MarketplaceRegistration],
 ) -> LaunchStores:
-    llm_store = stores.llm_profiles
+    llm_store = stores.llm_profiles.with_cipher(cipher)
     verification = getattr(settings.agent_settings, "verification", None)
     return LaunchStores(
         llm_profiles=llm_store,
@@ -87,7 +87,6 @@ def server_launch_stores(
         critic_api_key=verification.critic_api_key if verification else None,
         agent_profiles=stores.agent_profiles,
         meta_profiles=MetaProfileStore(base_dir=default_meta_profile_dir()),
-        cipher=cipher,
         registered_marketplaces=conversation_marketplaces(
             settings, registered_marketplaces
         ),
@@ -157,10 +156,14 @@ def launch_source(
     """Turn the request's agent source into a launch source (blocking)."""
     context = _decryption_context(request, cipher)
     additions = request.agent_launch_additions
-    llm_profile_ref = additions.llm_profile_ref if additions else None
+    selected_llm_profile_ref = (
+        additions.effective_selected_llm_profile_ref if additions else None
+    )
     if request.agent_profile_id is not None:
         return resolve(
-            request.agent_profile_id, stores(), llm_profile_ref=llm_profile_ref
+            request.agent_profile_id,
+            stores(),
+            selected_llm_profile_ref=selected_llm_profile_ref,
         )
     agent: AgentBase | None = request.agent
     if agent is not None:
@@ -272,6 +275,7 @@ def forward_to_runtime(
     ).model_dump(mode="json", context=cipher_context(cipher))
     additions = dict(payload.get("agent_launch_additions") or {})
     # Already applied by resolve; without a profile source it is invalid.
+    additions.pop("selected_llm_profile_ref", None)
     additions.pop("llm_profile_ref", None)
     payload["agent_launch_additions"] = additions or None
     return payload

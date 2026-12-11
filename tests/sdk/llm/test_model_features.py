@@ -157,6 +157,22 @@ def test_extended_thinking_support(model, expected_extended_thinking):
 
 
 @pytest.mark.parametrize(
+    "model,thinking_mode,prompt_cache",
+    [
+        ("openrouter/anthropic/claude-sonnet-4.6", "manual", True),
+        ("openrouter/anthropic/claude-haiku-4.5", "manual", True),
+        ("openrouter/anthropic/claude-sonnet-5.5", "adaptive", True),
+        ("openrouter/anthropic/claude-haiku-5.5", "none", True),
+    ],
+)
+def test_openrouter_dotted_claude_versions(model, thinking_mode, prompt_cache):
+    """OpenRouter ids spell Claude versions with dots; match the hyphenated rules."""
+    features = get_features(model)
+    assert features.thinking_mode == thinking_mode
+    assert features.supports_prompt_cache == prompt_cache
+
+
+@pytest.mark.parametrize(
     "model,expected_cache",
     [
         ("claude-3-5-sonnet", True),

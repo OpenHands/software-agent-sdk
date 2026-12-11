@@ -28,7 +28,7 @@ from fastapi import (
     status,
 )
 from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 from starlette.requests import HTTPConnection
 
 from openhands.agent_server.auth import authenticate
@@ -45,7 +45,11 @@ from openhands.agent_server.conversation_registry import (
 )
 from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.dependencies import get_config
-from openhands.agent_server.jwt_auth import INIT_SCOPE
+from openhands.agent_server.jwt_auth import (
+    INIT_SCOPE,
+    AuthPublicKey,
+    require_unique_kids,
+)
 from openhands.agent_server.persistence import (
     ServerStores,
     reencrypt_stale_stores,
@@ -57,6 +61,10 @@ from openhands.agent_server.server_context import (
     server_context_of,
 )
 from openhands.agent_server.server_details_router import mark_initialization_complete
+from openhands.agent_server.session_key_hash import (
+    matches_session_api_key_hash,
+    validate_session_api_key_hashes,
+)
 from openhands.agent_server.telemetry import (
     build_telemetry_sink,
     emit_server_started,
@@ -110,7 +118,23 @@ class InitRequest(BaseModel):
         description=(
             "Per-user session API keys. If provided, all subsequent /api/* "
             "requests must authenticate with one of these keys via the "
-            "X-Session-API-Key header."
+            "X-Session-API-Key header. Supplying this or "
+            "``session_api_key_hashes`` replaces both lists the server booted "
+            "with."
+        ),
+    )
+    session_api_key_hashes: list[str] | None = Field(
+        default=None,
+        description=(
+            "SHA-256 digests of per-user session API keys, each written "
+            "``sha256:<64 hex characters>``, so the server can verify a key "
+            "without holding it. Accepted wherever ``session_api_keys`` is. "
+            "Supplying this or ``session_api_keys`` replaces both lists the "
+            "server booted with. A digest is never used as an encryption key: "
+            "without ``secret_key`` it provides none. A malformed or empty "
+            "entry is rejected with 422. A server that predates this field "
+            "rejects the whole request with 422, which tells the caller it "
+            "does not support hashed keys."
         ),
     )
     secret_key: SecretStr | None = Field(
@@ -127,6 +151,19 @@ class InitRequest(BaseModel):
             "Earlier values of secret_key (or of the first session_api_key it "
             "falls back to), used only to decrypt values saved under them; "
             "they are re-encrypted under the current key when next saved."
+        ),
+    )
+    auth_public_keys: list[AuthPublicKey] | None = Field(
+        default=None,
+        description=(
+            "Public keys that verify signed bearer tokens (JWTs) on the "
+            "initialized server, each with its own required issuer and "
+            "audience. They replace the keys the dormant server booted with, "
+            "which only bootstrap the init call: a pool can share one key and "
+            "an audience such as ``dormant``, while the keys delivered here "
+            "require an audience unique to this server. The boot-time keys are "
+            "also dropped when ``session_api_keys`` is provided; if neither is "
+            "provided they are kept."
         ),
     )
     conversations_path: Path | None = Field(
@@ -188,6 +225,20 @@ class InitRequest(BaseModel):
         ),
     )
 
+    @field_validator("session_api_key_hashes")
+    @classmethod
+    def _session_api_key_hashes_are_well_formed(
+        cls, value: list[str] | None
+    ) -> list[str] | None:
+        return None if value is None else validate_session_api_key_hashes(value)
+
+    @field_validator("auth_public_keys")
+    @classmethod
+    def _auth_key_ids_are_unique(
+        cls, value: list[AuthPublicKey] | None
+    ) -> list[AuthPublicKey] | None:
+        return None if value is None else require_unique_kids(value)
+
 
 class InitStatus(BaseModel):
     state: InitState = Field(
@@ -207,11 +258,16 @@ class InitStatus(BaseModel):
     )
 
 
+def _replaces_session_credentials(req: InitRequest) -> bool:
+    return req.session_api_keys is not None or req.session_api_key_hashes is not None
+
+
 def _build_initialized_config(base: Config, req: InitRequest) -> Config:
     """Merge dormant ``base`` config with ``req`` and clear ``deferred_init``."""
     updates: dict[str, Any] = {"deferred_init": False}
-    if req.session_api_keys is not None:
-        updates["session_api_keys"] = req.session_api_keys
+    if _replaces_session_credentials(req):
+        updates["session_api_keys"] = req.session_api_keys or []
+        updates["session_api_key_hashes"] = req.session_api_key_hashes or []
     # A blank secret_key is treated as unset, like a blank OH_SECRET_KEY.
     if req.secret_key is not None and req.secret_key.get_secret_value().strip():
         updates["secret_key"] = req.secret_key
@@ -219,6 +275,8 @@ def _build_initialized_config(base: Config, req: InitRequest) -> Config:
         # Match the Config default: fall back to first session key when no
         # secret_key was provided.
         updates["secret_key"] = SecretStr(req.session_api_keys[0])
+    if req.auth_public_keys is not None or _replaces_session_credentials(req):
+        updates["auth_public_keys"] = req.auth_public_keys or []
     if req.previous_secret_keys is not None:
         updates["previous_secret_keys"] = req.previous_secret_keys
     if req.conversations_path is not None:
@@ -297,6 +355,22 @@ class InitService:
                 not key for key in req.session_api_keys
             ):
                 raise Unprocessable("session_api_keys cannot contain empty keys")
+            if (
+                self._base_config.auth_public_keys
+                and (
+                    req.auth_public_keys is not None
+                    or _replaces_session_credentials(req)
+                )
+                and not (
+                    req.auth_public_keys
+                    or req.session_api_keys
+                    or req.session_api_key_hashes
+                )
+            ):
+                raise Unprocessable(
+                    "init would drop the dormant server's public keys and leave "
+                    "it without any credential"
+                )
             self._state = "initializing"
             self._error = None
         try:
@@ -399,7 +473,7 @@ class InitService:
         """Replace the telemetry sink with the one ``config`` asks for."""
         await shutdown_telemetry_sink()
         self._app.state.telemetry_sink = await build_telemetry_sink(
-            config, stores.settings
+            config, stores.settings, deferred_init=self._base_config.deferred_init
         )
 
     async def teardown(self) -> None:
@@ -431,20 +505,27 @@ def check_init_api_key(
     bearer: HTTPAuthorizationCredentials | None = Depends(_INIT_BEARER_TOKEN),
 ) -> None:
     """Auth gate for /api/init: a signed JWT with the ``init`` scope in
-    ``Authorization: Bearer``, or the dormant server's ``secret_key`` in
-    ``X-Init-API-Key``. The orchestrator already holds the ``secret_key``
-    because it is required for encryption; it is replaced when /api/init
-    delivers the per-user runtime config."""
+    ``Authorization: Bearer``, or the dormant server's ``secret_key`` (or a key
+    whose configured hash it matches) in ``X-Init-API-Key``. The orchestrator
+    already holds the ``secret_key`` because it is required for encryption; it
+    is replaced when /api/init delivers the per-user runtime config."""
     if bearer and config.auth_public_keys:
         principal = authenticate(
             config, bearer_token=bearer.credentials, scope=INIT_SCOPE
         )
         if principal is not None:
             return
+    if matches_session_api_key_hash(init_api_key, config.session_api_key_hashes):
+        return
     if config.secret_key is None:
-        if config.secret_key_was_blank or config.auth_public_keys:
-            # No client can present a blank key, and configured public keys mean
-            # the server must not be open to unauthenticated initialisation.
+        if (
+            config.secret_key_was_blank
+            or config.auth_public_keys
+            or config.session_api_key_hashes
+        ):
+            # No client can present a blank key, and configured public keys or
+            # key hashes mean the server must not be open to unauthenticated
+            # initialisation.
             raise Unauthenticated()
         # No credential configured → endpoint is open. Acceptable for dev.
         return
