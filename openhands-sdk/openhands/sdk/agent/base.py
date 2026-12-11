@@ -935,6 +935,10 @@ class AgentBase(DiscriminatedUnionMixin, ABC):
             }
             raise ValueError(f"Duplicate MCP tool names found: {duplicates}")
 
+        if self.filter_tools_regex:
+            pattern = re.compile(self.filter_tools_regex)
+            tools = [tool for tool in tools if pattern.match(tool.name)]
+
         with self._tools_lock:
             additions: list[ToolDefinition] = []
             replacements: list[ToolDefinition] = []
