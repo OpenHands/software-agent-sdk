@@ -63,6 +63,10 @@ class LLMSummarizingCondenser(RollingCondenser):
     llm: LLM
     max_size: int = Field(default=240, gt=0)
     max_tokens: int | None = None
+    max_tokens_percent: float | None = None
+    """If set, condense when total tokens exceed this percentage of the
+    agent LLM effective input limit. E.g. 0.80 = condense at 80% of context.
+    Takes precedence over max_tokens when both are set."""
 
     keep_first: int = Field(default=2, ge=0)
     """Minimum number of events to preserve at the start of the view. The first
@@ -119,19 +123,25 @@ class LLMSummarizingCondenser(RollingCondenser):
     def _effective_max_tokens(self, agent_llm: LLM | None) -> int | None:
         """Return the effective token cap that triggers token-based condensation.
 
-        Takes the stricter (i.e. smaller) of the condenser's configured
-        ``max_tokens`` and the agent LLM's effective input limit. ``agent_llm``
-        is optional throughout the public API -- callers that only assess
-        request/event-count pressure may pass ``None`` -- in which case only the
-        condenser's own ``max_tokens`` applies.
+        Resolution order:
+        1. max_tokens_percent - if set and agent_llm is available, returns
+           int(agent_llm.effective_max_input_tokens * max_tokens_percent).
+           This scales proportionally to each model context window.
+        2. max_tokens - absolute token cap.
+        3. Falls back to the stricter of the above and the agent LLM limit.
 
-        Returns ``None`` when no limit is configured.
+        Returns None when no limit is configured.
         """
+        agent_limit = agent_llm.effective_max_input_tokens if agent_llm is not None else None
+
+        if self.max_tokens_percent is not None and agent_limit is not None:
+            return int(agent_limit * self.max_tokens_percent)
+
         limits = [
             limit
             for limit in (
                 self.max_tokens,
-                agent_llm.effective_max_input_tokens if agent_llm is not None else None,
+                agent_limit,
             )
             if limit is not None
         ]
