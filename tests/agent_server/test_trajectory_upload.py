@@ -20,6 +20,7 @@ from openhands.sdk.trajectory.journal import (
     iter_rows,
     last_row,
 )
+from tests.agent_server import trajectory_receiver
 from tests.agent_server.trajectory_receiver import Receiver
 from tests.sdk.trajectory.support import (
     journals,
@@ -251,6 +252,40 @@ async def test_cloud_ahead_sets_the_journal_aside_for_good(
     assert kinds(rows(new)) == ["capture_start", "capture_end"]
 
 
+async def test_cloud_ahead_moves_a_live_writer_to_a_new_capture(
+    spool, receiver, caplog
+):
+    conversation_id = uuid4()
+    live = capture(conversation_id, 2, close=False)
+    path = journal(spool, conversation_id)
+    wait_for(lambda: last_row(path)[0] == 3)
+    key = f"{conversation_id.hex}/{path.stem}"
+    receiver.captures[key].acked_through = 9
+    held = path.with_name(f"{path.name}.held")
+
+    uploader = start(receiver)
+    try:
+        await until(held.exists)
+        live.event(message_event("after"))
+        live.close()
+        await until(lambda: not list(spool.glob("*/*.sqlite3")))
+    finally:
+        await uploader.close()
+
+    assert "Cloud holds rows 1..9" in caplog.text
+    assert held.exists()
+    (new_key,) = receiver.captures.keys() - {key}
+    stored = [json.loads(row) for row in receiver.captures[new_key].rows()]
+    assert kinds(stored) == [
+        "capture_start",
+        "capture_gap:journal_lost",
+        "event",
+        "capture_end",
+    ]
+    assert stored[1]["data"]["lost_capture_id"] == path.stem
+    assert not path.with_suffix(".lock").exists()
+
+
 async def test_uploader_leaves_corrupt_journals_to_the_writer(spool, receiver):
     conversation_id = uuid4()
     folder = spool / conversation_id.hex
@@ -304,24 +339,91 @@ async def test_failed_scan_does_not_stop_uploads(spool, receiver, monkeypatch):
     assert len(calls) > 1
 
 
+@pytest.mark.parametrize("refusal", ["waf", "too_large"])
+async def test_refused_row_is_sent_as_a_gap_and_the_rest_delivered(
+    spool, receiver, monkeypatch, refusal
+):
+    marker = "blocked-by-the-edge"
+    if refusal == "waf":
+        receiver.waf_marker = marker.encode()
+        refused, status = f"payload {marker} payload", 403
+    else:
+        monkeypatch.setattr(trajectory_receiver, "MAX_ROW_BYTES", 64 * 1024)
+        refused, status = "x" * 100_000, 413
+    conversation_id = uuid4()
+    opened = TrajectoryCapture.for_conversation(str(conversation_id), resumed=False)
+    assert opened is not None
+    for text in ("before", refused, "after"):
+        opened.event(message_event(text))
+    opened.close()
+    path = journal(spool, conversation_id)
+    written = [row + b"\n" for row in iter_rows(path)]
+    key = f"{conversation_id.hex}/{path.stem}"
+
+    uploader = start(receiver)
+    try:
+        await until(lambda: not path.exists())
+    finally:
+        await uploader.close()
+
+    stored = receiver.captures[key].rows()
+    assert [json.loads(row)["seq"] for row in stored] == [1, 2, 3, 4, 5]
+    assert stored[:2] + stored[3:] == written[:2] + written[3:]
+    gap = json.loads(stored[2])
+    assert (gap["kind"], gap["payloads"]) == ("capture_gap", {})
+    assert gap["data"] == {
+        "kind": "row_rejected",
+        "error_type": None,
+        "row_kind": "event",
+        "status": status,
+    }
+    assert len(stored[2]) < 1024
+    assert all(marker.encode() not in row for row in stored)
+
+
 @pytest.mark.parametrize("status", [413, 422])
-async def test_rejected_batch_backs_off(spool, receiver, status):
+async def test_refused_gap_backs_off(spool, receiver, status):
     conversation_id = uuid4()
     capture(conversation_id, 1)
     path = journal(spool, conversation_id)
     receiver.faults.extend(
-        [httpx.Response(200, json={"acked_through": 0}), httpx.Response(status)]
+        [httpx.Response(200, json={"acked_through": 0}), *[httpx.Response(status)] * 3]
     )
 
     uploader = start(receiver)
     try:
-        await until(lambda: len(receiver.requests) == 2)
+        await until(lambda: len(receiver.requests) == 4)
         await asyncio.sleep(0.5)
     finally:
         await uploader.close()
 
-    assert len(receiver.requests) == 2
+    assert receiver.requests[1:] == [("POST", receiver.requests[0][1], 1)] * 3
     assert path.exists()
+
+
+@pytest.mark.parametrize("status", [401, 429])
+async def test_unauthorized_or_throttled_batch_is_retried_whole(
+    spool, receiver, status
+):
+    conversation_id = uuid4()
+    capture(conversation_id, 1)
+    path = journal(spool, conversation_id)
+    written = [row + b"\n" for row in iter_rows(path)]
+    receiver.faults.extend(
+        [
+            httpx.Response(200, json={"acked_through": 0}),
+            httpx.Response(status, headers={"Retry-After": "0"}),
+        ]
+    )
+
+    uploader = start(receiver)
+    try:
+        await until(lambda: not path.exists())
+    finally:
+        await uploader.close()
+
+    assert [first for method, _, first in receiver.requests] == [None, 1, 1]
+    assert receiver.captures[f"{conversation_id.hex}/{path.stem}"].rows() == written
 
 
 async def test_transient_errors_retry_and_honor_retry_after(spool, receiver):
@@ -332,6 +434,7 @@ async def test_transient_errors_retry_and_honor_retry_after(spool, receiver):
         [
             httpx.Response(503, headers={"Retry-After": "0"}),
             httpx.Response(429, headers={"Retry-After": "0"}),
+            httpx.Response(403, headers={"Retry-After": "0"}),
         ]
     )
 
@@ -342,6 +445,7 @@ async def test_transient_errors_retry_and_honor_retry_after(spool, receiver):
         await uploader.close()
 
     assert [method for method, _, _ in receiver.requests] == [
+        "GET",
         "GET",
         "GET",
         "GET",

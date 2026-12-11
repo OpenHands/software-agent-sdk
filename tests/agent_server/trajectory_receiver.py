@@ -33,6 +33,7 @@ class Receiver:
         self.captures: dict[str, Stored] = defaultdict(Stored)
         self.requests: list[tuple[str, str, int | None]] = []
         self.faults: deque[httpx.Response | str] = deque()
+        self.waf_marker: bytes | None = None
         self.hang = False
         self.transport = httpx.MockTransport(self.handle)
 
@@ -43,6 +44,8 @@ class Receiver:
         self.requests.append((request.method, key, int(first) if first else None))
         if self.hang:
             await asyncio.sleep(3600)
+        if self.waf_marker is not None and self.waf_marker in request.content:
+            return httpx.Response(403, text="<html>Forbidden</html>")
         if self.faults:
             fault = self.faults.popleft()
             if fault == "lose_ack":
