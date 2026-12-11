@@ -1,7 +1,6 @@
 """Archiving a host-local conversation: read-only history, no runtime."""
 
 from pathlib import Path
-from unittest.mock import MagicMock
 from uuid import uuid4
 
 import pytest
@@ -12,14 +11,15 @@ from openhands.agent_server.conversation_router import (
     get_conversation_agent_final_response,
 )
 from openhands.agent_server.conversation_service import ConversationService
-from openhands.agent_server.event_router import refuse_archived
+from openhands.agent_server.dependencies import get_event_reader
 from openhands.agent_server.exceptions import ConversationArchived
 from openhands.agent_server.models import (
     ConversationRuntimeStatus,
     StartConversationRequest,
 )
-from openhands.agent_server.runtime_router import bind_local_conversation_runtime
+from openhands.agent_server.persistence import ServerStores
 from openhands.sdk import LLM, Agent, Message
+from openhands.sdk.credential import HttpVersionedCredentialBinding
 from openhands.sdk.event.llm_convertible import MessageEvent
 from openhands.sdk.llm import TextContent
 from openhands.sdk.security.confirmation_policy import NeverConfirm
@@ -36,9 +36,8 @@ def _request(workspace: Path) -> StartConversationRequest:
 
 
 def _registry(service: ConversationService) -> ConversationRegistry:
-    registry = ConversationRegistry(Config(), stores=None)  # type: ignore[arg-type]
-    registry.configure_service(service)
-    return registry
+    config = Config(conversations_path=service.conversations_dir)
+    return ConversationRegistry(config, ServerStores.from_config(config))
 
 
 @pytest.mark.asyncio
@@ -62,7 +61,6 @@ async def test_archived_conversation_is_read_only_and_survives_restart(tmp_path)
             ConversationRuntimeStatus.MISSING
         )
         assert registry.runtime_info(conv_id).can_resume is False
-        assert registry.serves_persisted_event_reads(conv_id) is True
         with pytest.raises(ConversationArchived):
             await service.get_event_service(conv_id)
         with pytest.raises(ConversationArchived):
@@ -72,9 +70,15 @@ async def test_archived_conversation_is_read_only_and_survives_restart(tmp_path)
                 )
             )
 
+        with pytest.raises(ConversationArchived):
+            await service.activate_credential_binding(
+                conv_id,
+                "CODEX_AUTH_JSON",
+                HttpVersionedCredentialBinding("https://example.test/credential", {}),
+            )
+
         # The history stays readable.
-        persisted = await service.get_persisted_event_service(conv_id)
-        assert persisted is not None
+        persisted = await get_event_reader(conv_id, service, registry)
         page = await persisted.search_events()
         texts = [
             c.text
@@ -109,33 +113,6 @@ async def test_archived_conversation_can_be_deleted(tmp_path):
 async def test_archive_unknown_conversation(tmp_path):
     async with ConversationService(conversations_dir=tmp_path / "c") as service:
         assert await service.archive_conversation(uuid4()) is False
-
-
-@pytest.mark.asyncio
-async def test_archived_conversation_refuses_runtime_routes(tmp_path):
-    async with ConversationService(conversations_dir=tmp_path / "c") as service:
-        info, _ = await service.start_conversation(_request(tmp_path / "ws"))
-        assert await service.archive_conversation(info.id)
-
-        # Bash, files, git and VS Code: their workspace is gone.
-        with pytest.raises(ConversationArchived):
-            await bind_local_conversation_runtime(
-                info.id, MagicMock(), service, _registry(service)
-            )
-
-
-@pytest.mark.asyncio
-async def test_archived_conversation_refuses_writes(tmp_path):
-    async with ConversationService(conversations_dir=tmp_path / "c") as service:
-        info, _ = await service.start_conversation(_request(tmp_path / "ws"))
-        registry = _registry(service)
-        await refuse_archived(info.id, registry)
-        assert await service.archive_conversation(info.id)
-
-        # Send, confirm, react and answer: a 410, not a 500 from the
-        # read-only event service.
-        with pytest.raises(ConversationArchived):
-            await refuse_archived(info.id, registry)
 
 
 @pytest.mark.asyncio

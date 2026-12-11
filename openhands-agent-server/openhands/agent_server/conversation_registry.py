@@ -8,6 +8,7 @@ from uuid import UUID
 from fastapi import APIRouter
 
 from openhands.agent_server.config import Config
+from openhands.agent_server.local_storage import ARCHIVED_MARKER
 from openhands.agent_server.models import (
     ConversationRuntimeInfo,
     ConversationRuntimeStatus,
@@ -25,15 +26,15 @@ class ConversationRegistry:
     def __init__(self, config: Config, stores: ServerStores) -> None:
         self.config = config
         self.stores = stores
-        self._service: ConversationService | None = None
 
     def configure_service(self, service: ConversationService) -> None:
         """Connect runtime-specific persistence to the shared catalog."""
-        self._service = service
 
     def is_archived(self, conversation_id: UUID) -> bool:
         """Whether this server archived the conversation (read-only history)."""
-        return self._service is not None and self._service.is_archived(conversation_id)
+        return (
+            self.config.conversations_path / conversation_id.hex / ARCHIVED_MARKER
+        ).exists()
 
     def runtime_info(self, conversation_id: UUID) -> ConversationRuntimeInfo:
         """Describe whether a catalog conversation has an executable runtime."""
@@ -47,9 +48,9 @@ class ConversationRegistry:
             can_resume=True,
         )
 
-    def serves_persisted_event_reads(self, conversation_id: UUID) -> bool:
+    def serves_persisted_event_reads(self, _conversation_id: UUID) -> bool:
         """Whether read-only event routes should use shared persisted storage."""
-        return self.is_archived(conversation_id)
+        return False
 
     async def start(self) -> None:
         """Start resources owned by this registry."""

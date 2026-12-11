@@ -1,6 +1,6 @@
 import json
 from unittest.mock import AsyncMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -84,6 +84,7 @@ def test_manual_archive_refuses_docker_conversations(config, selectable, monkeyp
 
 @pytest.mark.asyncio
 async def test_manual_archive_of_local_conversation_in_selectable_mode(config):
+    config = config.model_copy(update={"conversation_runtime": "docker"})
     app = create_app(config)
     async with ConversationService(
         conversations_dir=config.conversations_path, enable_browser=False
@@ -93,16 +94,16 @@ async def test_manual_archive_of_local_conversation_in_selectable_mode(config):
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://test"
         ) as client:
+            request = {
+                "workspace": {"working_dir": str(config.workspace_path)},
+                "agent": {"kind": "Agent", "llm": {"model": "openai/test"}},
+            }
             response = await client.post(
-                "/api/conversations",
-                json={
-                    "conversation_runtime": "local",
-                    "workspace": {"working_dir": str(config.workspace_path)},
-                    "agent": {"kind": "Agent", "llm": {"model": "openai/test"}},
-                },
+                "/api/conversations", json={**request, "conversation_runtime": "local"}
             )
             assert response.status_code == 201, response.text
-            prefix = f"/api/conversations/{response.json()['id']}"
+            conversation_id = response.json()["id"]
+            prefix = f"/api/conversations/{conversation_id}"
             assert (await client.post(f"{prefix}/archive")).status_code == 200
             assert (await client.get(f"{prefix}/runtime")).json()["can_resume"] is False
             assert (await client.get(f"{prefix}/events/search")).status_code == 200
@@ -111,6 +112,15 @@ async def test_manual_archive_of_local_conversation_in_selectable_mode(config):
                 json={"role": "user", "content": [{"type": "text", "text": "hello"}]},
             )
             assert send.status_code == 410
+            for selection in ({}, {"conversation_runtime": "docker"}):
+                resumed = await client.post(
+                    "/api/conversations",
+                    json={**request, "conversation_id": conversation_id, **selection},
+                )
+                assert resumed.status_code == 410, resumed.text
+            registry = context.conversation_registry
+            assert isinstance(registry, HybridConversationRegistry)
+            assert not registry.is_docker(UUID(conversation_id))
 
 
 async def _dispatch(registry, scope, body=b""):

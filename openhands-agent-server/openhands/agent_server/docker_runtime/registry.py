@@ -141,6 +141,7 @@ class DockerConversationRegistry(ConversationRegistry):
         self._leases: dict[UUID, int] = {}
         self._lease_generations: dict[UUID, int] = {}
         self._lock = asyncio.Lock()
+        self._service: ConversationService | None = None
         self._last_access: dict[UUID, float] = {}
         self._sessions: dict[UUID, int] = {}
         self._eviction_task: asyncio.Task[None] | None = None
@@ -175,7 +176,9 @@ class DockerConversationRegistry(ConversationRegistry):
         return self.provisioning.control_root / f"{conversation_id.hex}.archived.json"
 
     def is_archived(self, conversation_id: UUID) -> bool:
-        return self.archived_marker(conversation_id).exists()
+        return self.archived_marker(conversation_id).exists() or super().is_archived(
+            conversation_id
+        )
 
     def runtime_info(self, conversation_id: UUID) -> ConversationRuntimeInfo:
         identity = self.provisioning.load_optional(conversation_id)
@@ -195,7 +198,7 @@ class DockerConversationRegistry(ConversationRegistry):
             can_resume=True,
         )
 
-    def serves_persisted_event_reads(self, conversation_id: UUID) -> bool:  # noqa: ARG002
+    def serves_persisted_event_reads(self, _conversation_id: UUID) -> bool:
         return True
 
     async def start(self) -> None:

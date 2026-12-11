@@ -807,6 +807,7 @@ class ConversationService:
         binding: VersionedCredentialBinding,
     ) -> None:
         async with self._conversation_lifecycle(conversation_id):
+            self._require_writable(conversation_id)
             event_services = self._event_services
             event_service = (
                 event_services.get(conversation_id)
@@ -1246,8 +1247,7 @@ class ConversationService:
         record = self._conversation_records.get(conversation_id)
         if record is None:
             return None
-        if self.is_archived(conversation_id):
-            raise ConversationArchived()
+        self._require_writable(conversation_id)
 
         pending_bindings = self._credential_bindings.get(conversation_id, {})
         missing_bindings = (
@@ -1518,8 +1518,7 @@ class ConversationService:
         """
         if self._event_services is None:
             raise ServiceInactive()
-        if self.is_archived(conversation_id):
-            raise ConversationArchived()
+        self._require_writable(conversation_id)
         existing_record = self._conversation_records.get(conversation_id)
         existing_event_service = self._event_services.get(conversation_id)
         stored = (
@@ -2063,6 +2062,10 @@ class ConversationService:
         """Whether the conversation is archived: read-only, without a runtime."""
         return (self.conversations_dir / conversation_id.hex / ARCHIVED_MARKER).exists()
 
+    def _require_writable(self, conversation_id: UUID) -> None:
+        if self.is_archived(conversation_id):
+            raise ConversationArchived()
+
     def _mark_archived(self, conversation_id: UUID) -> None:
         directory = self.conversations_dir / conversation_id.hex
         with ExitStack() as stack:
@@ -2083,19 +2086,20 @@ class ConversationService:
                 json.dumps({"archived_at": utc_now().isoformat()}),
             )
 
-    async def _remove_unused_worktree(self, stored: StoredConversation) -> bool:
-        """Remove the conversation's worktree unless another live conversation
-        uses it. Returns False when the removal failed."""
+    async def _remove_unused_worktree(
+        self, stored: StoredConversation, *, require_removal: bool = False
+    ) -> None:
         worktree_dir = self._worktree_dir(stored)
         if worktree_dir is not None and not any(
             self._worktree_dir(other.stored) == worktree_dir
             and not self.is_archived(other_id)
             for other_id, other in self._conversation_records.items()
         ):
-            return await self._run_worktree_git(
+            removed = await self._run_worktree_git(
                 remove_conversation_worktree, worktree_dir
             )
-        return True
+            if require_removal and not removed:
+                raise OperationFailed("Failed to remove the conversation's worktree")
 
     async def archive_conversation(self, conversation_id: UUID) -> bool:
         """Archive a host-local conversation: stop and close its runtime, remove
@@ -2103,7 +2107,7 @@ class ConversationService:
 
         A running conversation is paused first. Later loads raise
         :class:`ConversationArchived`; reads go through the persisted history.
-        Archiving again is a no-op.
+        Repeating archive retries any unfinished worktree cleanup.
 
         Returns:
             Whether the conversation exists.
@@ -2129,9 +2133,7 @@ class ConversationService:
                 await asyncio.to_thread(self._mark_archived, conversation_id)
                 self._credential_bindings.pop(conversation_id, None)
                 record.cached_info = None
-            # Archiving again retries a removal that failed.
-            if not await self._remove_unused_worktree(record.stored):
-                raise OperationFailed("Failed to remove the conversation's worktree")
+            await self._remove_unused_worktree(record.stored, require_removal=True)
             logger.info("Archived conversation %s", conversation_id)
             return True
 
@@ -2143,12 +2145,16 @@ class ConversationService:
             event_service = event_services.get(conversation_id)
             record = self._conversation_records.get(conversation_id)
             if event_service is None or not event_service.is_open():
-                broken = conversation_id in self._broken_metadata
-                if record is not None:
+                delete_persisted = conversation_id in self._broken_metadata
+                if record is not None and self.is_archived(conversation_id):
+                    await self._remove_unused_worktree(
+                        record.stored, require_removal=True
+                    )
+                    delete_persisted = True
+                elif record is not None:
                     item = await self._catalog_item(conversation_id, record)
-                    broken = isinstance(item, BrokenConversationInfo)
-                archived = record is not None and self.is_archived(conversation_id)
-                if broken or archived:
+                    delete_persisted = isinstance(item, BrokenConversationInfo)
+                if delete_persisted:
                     if not await asyncio.to_thread(
                         self._delete_broken_conversation_dir, conversation_id
                     ):

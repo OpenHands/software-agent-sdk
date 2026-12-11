@@ -16,15 +16,12 @@ from fastapi.responses import FileResponse
 from fastapi.routing import APIRoute
 
 from openhands.agent_server.bash_router import bash_router
-from openhands.agent_server.conversation_registry import ConversationRegistry
 from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.dependencies import (
-    get_conversation_registry,
     get_conversation_service,
     get_event_service,
     get_vscode_service,
 )
-from openhands.agent_server.exceptions import ConversationArchived
 from openhands.agent_server.file_router import file_router
 from openhands.agent_server.git_router import runtime_git_router
 from openhands.agent_server.vscode_router import (
@@ -33,23 +30,17 @@ from openhands.agent_server.vscode_router import (
     vscode_router,
 )
 from openhands.agent_server.vscode_service import VSCodeService
-from openhands.sdk.errors import NotFound, Unprocessable
+from openhands.sdk.errors import Unprocessable
 
 
 async def bind_local_conversation_runtime(
     runtime_conversation_id: UUID,
     request: Request,
     conversation_service: ConversationService = Depends(get_conversation_service),
-    registry: ConversationRegistry = Depends(get_conversation_registry),
 ) -> None:
-    if conversation_service.is_archived(runtime_conversation_id):
-        # Its workspace is gone and nothing may run in it again.
-        raise ConversationArchived()
     event_service = await get_event_service(
-        runtime_conversation_id, conversation_service, registry
+        runtime_conversation_id, conversation_service
     )
-    if event_service is None:
-        raise NotFound("Conversation not found")
     request.state.runtime_event_service = event_service
     workspace_dir = event_service.get_conversation().workspace.working_dir
     for name in ("path", "workspace_dir"):
