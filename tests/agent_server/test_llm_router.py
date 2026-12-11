@@ -502,3 +502,135 @@ def test_openai_subscription_logout_endpoint(client, monkeypatch):
     assert response.json()["connected"] is False
     assert FakeAuth.logged_out is True
     assert llm_router._PENDING_OPENAI_DEVICE_LOGINS == {}
+
+
+def test_normalize_ollama_tags_url():
+    """Ollama base URLs normalize cleanly across raw, trailing slash, and /v1."""
+    from openhands.agent_server.llm_router import _normalize_ollama_tags_url
+
+    assert (
+        _normalize_ollama_tags_url("http://127.0.0.1:11434")
+        == "http://127.0.0.1:11434/api/tags"
+    )
+    assert (
+        _normalize_ollama_tags_url("http://127.0.0.1:11434/")
+        == "http://127.0.0.1:11434/api/tags"
+    )
+    assert (
+        _normalize_ollama_tags_url("http://127.0.0.1:11434/v1")
+        == "http://127.0.0.1:11434/api/tags"
+    )
+    assert (
+        _normalize_ollama_tags_url("https://ollama.example.com/proxy/api/")
+        == "https://ollama.example.com/proxy/api/tags"
+    )
+    assert _normalize_ollama_tags_url(None) == "http://127.0.0.1:11434/api/tags"
+    assert _normalize_ollama_tags_url("ftp://127.0.0.1:11434") is None
+
+
+def test_models_endpoint_discovers_ollama_from_provider_connection(
+    tmp_path, monkeypatch
+):
+    """Configured Ollama connections surface custom local models via /api/llm/models."""
+    from openhands.agent_server import llm_router
+
+    monkeypatch.setenv("OH_PERSISTENCE_DIR", str(tmp_path))
+    monkeypatch.delenv("OLLAMA_API_BASE", raising=False)
+    monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
+
+    requested_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+        return httpx.Response(
+            200,
+            json={
+                "models": [
+                    {"name": "ornith-quality:latest"},
+                    {"name": "hf.co/bartowski/UI-Venus-2-9B-GGUF:Q4_K_M"},
+                    {"model": "ollama/qwen2.5-coder:7b"},
+                ]
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    orig_async_client = llm_router.httpx.AsyncClient
+    monkeypatch.setattr(
+        llm_router.httpx,
+        "AsyncClient",
+        lambda **kwargs: orig_async_client(**{**kwargs, "transport": transport}),
+    )
+
+    app = create_app(
+        Config(static_files_path=None, session_api_keys=[], secret_key=None)
+    )
+    test_client = TestClient(app)
+
+    create_resp = test_client.post(
+        "/api/llm/provider-connections",
+        json={
+            "display_name": "Local Ollama",
+            "provider": "ollama",
+            "api_key": "ollama",
+            "base_url": "http://127.0.0.1:11434/v1",
+        },
+    )
+    assert create_resp.status_code == 201
+
+    unfiltered = test_client.get("/api/llm/models")
+    assert unfiltered.status_code == 200
+    all_models = unfiltered.json()["models"]
+    assert "ollama/ornith-quality:latest" in all_models
+    assert "ollama/hf.co/bartowski/UI-Venus-2-9B-GGUF:Q4_K_M" in all_models
+    assert "ollama/qwen2.5-coder:7b" in all_models
+
+    filtered = test_client.get("/api/llm/models?provider=ollama")
+    assert filtered.status_code == 200
+    ollama_models = filtered.json()["models"]
+    assert "ollama/ornith-quality:latest" in ollama_models
+    assert "ollama/hf.co/bartowski/UI-Venus-2-9B-GGUF:Q4_K_M" in ollama_models
+    assert requested_urls == [
+        "http://127.0.0.1:11434/api/tags",
+        "http://127.0.0.1:11434/api/tags",
+    ]
+
+    # Filtering for another provider must not probe Ollama endpoints.
+    other = test_client.get("/api/llm/models?provider=openai")
+    assert other.status_code == 200
+    assert len(requested_urls) == 2
+
+
+def test_models_endpoint_degrades_gracefully_when_ollama_unreachable_or_corrupt(
+    tmp_path, monkeypatch
+):
+    """Offline Ollama or unreadable provider_connections.json never breaks /models."""
+    from openhands.agent_server import llm_router
+
+    monkeypatch.setenv("OH_PERSISTENCE_DIR", str(tmp_path))
+    conn_dir = tmp_path / "provider-connections"
+    conn_dir.mkdir(parents=True, exist_ok=True)
+    (conn_dir / "provider_connections.json").write_text("{not valid json")
+
+    def fail_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("Connection refused", request=request)
+
+    transport = httpx.MockTransport(fail_handler)
+    orig_async_client = llm_router.httpx.AsyncClient
+    monkeypatch.setattr(
+        llm_router.httpx,
+        "AsyncClient",
+        lambda **kwargs: orig_async_client(**{**kwargs, "transport": transport}),
+    )
+
+    app = create_app(
+        Config(static_files_path=None, session_api_keys=[], secret_key=None)
+    )
+    test_client = TestClient(app)
+
+    response = test_client.get("/api/llm/models?provider=ollama")
+    assert response.status_code == 200
+    assert isinstance(response.json()["models"], list)
+
+    unfiltered = test_client.get("/api/llm/models")
+    assert unfiltered.status_code == 200
+    assert len(unfiltered.json()["models"]) > 0
