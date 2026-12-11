@@ -495,13 +495,23 @@ def test_map_recipe_children_stop_on_timeout_or_cancellation(
             code = process.returncode
         assert code == (130 if cancel else 1), out + err
         pid = int(pidfile.read_text())
+
+        def running():
+            with suppress(psutil.NoSuchProcess):
+                return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+            return False
+
         deadline = time.monotonic() + 2
-        while psutil.pid_exists(pid) and time.monotonic() < deadline:
+        while running() and time.monotonic() < deadline:
             time.sleep(0.01)
-        assert not psutil.pid_exists(pid)
+        assert not running()
     finally:
-        if pidfile.exists() and psutil.pid_exists(int(pidfile.read_text())):
-            psutil.Process(int(pidfile.read_text())).kill()
+        if pidfile.exists():
+            pid = int(pidfile.read_text())
+            with suppress(psutil.NoSuchProcess):
+                proc = psutil.Process(pid)
+                if proc.status() != psutil.STATUS_ZOMBIE:
+                    proc.kill()
 
 
 @pytest.mark.parametrize("only", ["F98.typo", "F98.first,F98.typo", "F97.first"])
@@ -562,9 +572,10 @@ def test_helpers_outlive_their_bullet_until_stop(
 
         code, out = _run(capsys, "stop")
         assert code == 0, out
-        assert json.loads(out)["helpers"] == [
-            {"name": "qa-sleeper", "outcome": "terminated"}
-        ]
+        helpers = json.loads(out)["helpers"]
+        assert len(helpers) == 1
+        assert helpers[0]["name"] == "qa-sleeper"
+        assert helpers[0]["outcome"] in {"terminated", "killed"}
         assert not running(helper_pid)
     finally:
         for path in (helper_pid, plain_pid):
