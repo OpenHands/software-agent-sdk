@@ -31,6 +31,7 @@ _UNREADABLE_SECONDS = 5.0
 _MAX_BACKOFF_SECONDS = 300.0
 _REJECTED_SECONDS = 3600.0
 _SHUTDOWN_SECONDS = 3.0
+_FLUSH_RETRY_SECONDS = 0.2
 _CONCURRENCY = 4
 _MAX_ROWS = 1000
 _MAX_BYTES = 4 * 1024 * 1024
@@ -110,6 +111,54 @@ class TrajectoryUploader:
             for step in list(self._steps.values()):
                 step.cancel()
             await self._client.aclose()
+
+    async def flush(self, seconds: float, conversation: str | None = None) -> int:
+        """Send what is pending, retrying for ``seconds``; return how many
+        journals still hold rows Cloud has not acknowledged."""
+        found = await asyncio.to_thread(_journals, self._spool)
+        rejected_until = time.monotonic() + _MAX_BACKOFF_SECONDS
+        captures = []
+        for path, stamp in found.items():
+            if conversation is not None and path.parent.name != conversation:
+                continue
+            capture = self._captures.setdefault(path, _Capture(path))
+            capture.stamp = stamp
+            captures.append(capture)
+        flushes = [
+            asyncio.create_task(self._flush(capture))
+            for capture in captures
+            if capture.retry_at <= rejected_until
+        ]
+        if flushes:
+            _, late = await asyncio.wait(flushes, timeout=seconds)
+            for flush in late:
+                flush.cancel()
+        unacked = [
+            asyncio.to_thread(_unacked, capture)
+            for capture in captures
+            if self._captures.get(capture.path) is capture and not capture.gone
+        ]
+        return sum(await asyncio.gather(*unacked))
+
+    async def _flush(self, capture: _Capture) -> None:
+        while True:
+            while (step := self._steps.get(capture.path)) is not None:
+                await asyncio.wait([step])
+            if self._captures.get(capture.path) is not capture:
+                return
+            step = asyncio.create_task(self._step(capture, final=True))
+            self._steps[capture.path] = step
+            await step
+            if (
+                self._captures.get(capture.path) is not capture
+                or not capture.pending
+                or capture.held
+                or capture.retry_at - time.monotonic() > _MAX_BACKOFF_SECONDS
+            ):
+                return
+            await asyncio.sleep(
+                max(_FLUSH_RETRY_SECONDS, capture.retry_at - time.monotonic())
+            )
 
     async def _run(self) -> None:
         while True:
@@ -285,6 +334,14 @@ def _journals(spool: Path) -> dict[Path, tuple[int, ...]]:
                 stamp.append(path.with_name(f"{path.name}-wal").stat().st_mtime_ns)
             found[path] = tuple(stamp)
     return found
+
+
+def _unacked(capture: _Capture) -> bool:
+    try:
+        last_seq, _, _ = progress(capture.path, capture.acked or 0)
+    except (OSError, sqlite3.Error):
+        return capture.path.exists()
+    return capture.acked is None or last_seq > capture.acked
 
 
 def _batch(path: Path, first: int) -> bytes:
