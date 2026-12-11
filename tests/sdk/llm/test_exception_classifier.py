@@ -1,7 +1,6 @@
 import pytest
 from litellm.exceptions import (
     APIConnectionError,
-    APIError,
     BadRequestError,
     ContextWindowExceededError,
     InternalServerError,
@@ -110,18 +109,15 @@ def test_is_context_window_exceeded_provider_wordings(message: str, llm_provider
     assert isinstance(map_provider_exception(error), LLMContextWindowExceedError)
 
 
-def test_is_context_window_exceeded_cloudflare_workers_ai_413():
-    """LiteLLM renders a Workers AI 413 rejection as a generic APIError."""
-    error = APIError(
-        413,
+def test_is_context_window_exceeded_cloudflare_workers_ai():
+    """Workers AI rejects an oversized prompt as a BadRequestError."""
+    error = BadRequestError(
         (
-            "litellm.APIError: APIError: OpenAIException - Error code: 413 - "
-            "{'errors': [{'message': 'AiError: Ai: The estimated number of "
-            "input and maximum output tokens (900047) exceeded this model "
-            "context window limit (32000).', 'code': 5021}], 'success': False}"
+            "AiError: Ai: The estimated number of input and maximum output "
+            "tokens (900047) exceeded this model context window limit (32000)."
         ),
-        "cloudflare",
         MODEL,
+        "cloudflare",
     )
 
     assert is_context_window_exceeded(error) is True

@@ -117,13 +117,7 @@ def is_context_window_exceeded(exception: Exception) -> bool:
     # context window messages in their error text.
     if not isinstance(
         exception,
-        (
-            BadRequestError,
-            OpenAIError,
-            APIConnectionError,
-            APIError,
-            InternalServerError,
-        ),
+        (BadRequestError, OpenAIError, APIConnectionError, InternalServerError),
     ):
         return False
 
