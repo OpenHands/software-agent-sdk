@@ -69,6 +69,8 @@ _EXCLUDED_EXAMPLES = {
     "examples/02_remote_agent_server/05_vscode_with_docker_sandboxed_server.py",
     # Requires a Kubernetes cluster with agent-sandbox and the agent-sandbox extra
     "examples/02_remote_agent_server/17_convo_with_agent_sandbox_server.py",
+    # Requires a floo sandbox account and an agent-server image
+    "examples/02_remote_agent_server/20_convo_with_floo_sandbox.py",
 }
 
 
