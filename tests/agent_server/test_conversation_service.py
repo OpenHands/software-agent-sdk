@@ -4914,6 +4914,90 @@ class TestConversationTreeForkAndNavigate:
             assert len(fork_events) == len(events)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("source_title", "fork_title", "expected_autotitle"),
+        [
+            ("Original conversation", None, True),
+            ("Original conversation", "Explicit fork title", False),
+            (None, None, True),
+            (None, "Explicit fork title", False),
+        ],
+        ids=[
+            "titled-source-no-fork-title",
+            "titled-source-explicit-fork-title",
+            "untitled-source-no-fork-title",
+            "untitled-source-explicit-fork-title",
+        ],
+    )
+    async def test_fork_autotitle_behavior_survives_restart(
+        self, tmp_path, source_title, fork_title, expected_autotitle
+    ):
+        """Fork auto-title behavior follows its own title and survives restart."""
+        conversations_dir = tmp_path / "conversations"
+        workspace_dir = tmp_path / "workspace"
+        workspace_dir.mkdir()
+
+        request = StartConversationRequest(
+            agent=_sample_agent(),
+            workspace=LocalWorkspace(working_dir=str(workspace_dir)),
+            confirmation_policy=NeverConfirm(),
+            title=source_title,
+        )
+
+        async with ConversationService(conversations_dir=conversations_dir) as service:
+            source, _ = await service.start_conversation(request)
+
+            fork = await service.fork_conversation(source.id, title=fork_title)
+            assert fork is not None
+            fork_id = fork.id
+
+            assert fork.title == fork_title
+
+        # Reopen the service to verify persisted fork metadata.
+        async with ConversationService(
+            conversations_dir=conversations_dir
+        ) as restarted:
+            fork_service = await restarted.get_event_service(fork_id)
+            assert fork_service is not None
+
+            assert fork_service.stored.title == fork_title
+            assert fork_service.stored.autotitle is expected_autotitle
+
+            with patch(
+                "openhands.agent_server.conversation_service.generate_title_from_message",
+                return_value="Generated Fork Title",
+            ):
+                await fork_service.send_message(
+                    Message(
+                        role="user",
+                        content=[TextContent(text="Explore another implementation")],
+                    ),
+                    run=False,
+                )
+
+                # Wait for the asynchronous event-publishing callback.
+                callback_wrapper = fork_service._callback_wrapper
+                assert callback_wrapper is not None
+
+                await asyncio.get_running_loop().run_in_executor(
+                    None,
+                    callback_wrapper.wait_for_pending,
+                    30.0,
+                )
+
+                if expected_autotitle:
+                    # The task may already have completed by this point.
+                    task = fork_service._auto_title_task
+                    if task is not None:
+                        await task
+
+                    assert fork_service.stored.title == "Generated Fork Title"
+
+                else:
+                    assert fork_service.stored.title == fork_title
+                    assert fork_service._auto_title_task is None
+
+    @pytest.mark.asyncio
     async def test_fork_unknown_event_raises_without_leaking_dir(self, tmp_path):
         """fork(from_event_id) with an unknown id raises and leaves no orphan dir."""
         workspace_dir = tmp_path / "workspace"
