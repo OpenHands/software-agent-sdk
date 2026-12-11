@@ -13,6 +13,13 @@ from os import getenv
 from pathlib import Path, PurePath
 from typing import Any, Final, TypeGuard, cast
 
+from tenacity import (
+    retry,
+    retry_if_exception_type,
+    stop_after_attempt,
+    wait_exponential_jitter,
+)
+
 from openhands.sdk.agent.acp_agent import ACPAgent
 from openhands.sdk.agent.base import AgentBase
 from openhands.sdk.agent.stream_context import StreamProgressCallbackType
@@ -98,7 +105,9 @@ from openhands.sdk.llm.exceptions import LLMAuthenticationError
 from openhands.sdk.llm.llm_profile_store import LLMProfileStore
 from openhands.sdk.llm.llm_registry import LLMRegistry
 from openhands.sdk.logger import get_logger
+from openhands.sdk.marketplace.registration import MarketplaceRegistration
 from openhands.sdk.marketplace.registry import MarketplaceRegistry
+from openhands.sdk.marketplace.types import Marketplace
 from openhands.sdk.mcp.client import MCPClient
 from openhands.sdk.mcp.config import (
     MCPServer,
@@ -126,6 +135,7 @@ from openhands.sdk.plugin import (
     fetch_plugin_with_resolution,
     load_available_plugins,
 )
+from openhands.sdk.plugin.fetch import TransientPluginFetchError
 from openhands.sdk.plugin.strict_fetch import expand_plugin_source
 from openhands.sdk.secret import StaticSecret
 from openhands.sdk.security.analyzer import SecurityAnalyzerBase
@@ -437,7 +447,11 @@ class LocalConversation(BaseConversation):
         # Plugins will be loaded on first run() or send_message() call
         self._plugin_specs = plugins
         self._resolved_plugins = None
+        self._resolved_marketplace_plugin_count = 0
         self._plugins_loaded = False
+        self._pending_marketplace_retries: set[str] = set()
+        self._explicit_plugin_skills: set[str] = set()
+        self._explicit_plugin_mcp_servers: set[str] = set()
         self._pending_hook_config = hook_config  # Will be combined with plugin hooks
         self._agent_ready = False  # Agent initialized lazily after plugins loaded
         self._mcp_tool_provider = mcp_tool_provider or DefaultMCPToolProvider()
@@ -1336,66 +1350,14 @@ class LocalConversation(BaseConversation):
 
         plugins_to_load: list[tuple[PluginSource, bool]] = []
         if merged_context is not None and merged_context.registered_marketplaces:
-            registrations = [
-                registration.model_copy(
-                    update={
-                        "source": self._expand_plugin_source(registration.source),
-                        "ref": self._expand_plugin_source_ref(registration.ref)
-                        if registration.ref
-                        else None,
-                    }
-                )
-                for registration in merged_context.registered_marketplaces
-            ]
-            registry = MarketplaceRegistry(registrations)
+            registry = self._marketplace_registry_from_context()
             marketplace_skills: list[Skill] = []
             for registration in registry.get_auto_load_registrations():
-                try:
-                    marketplace, marketplace_path = registry.get_marketplace(
-                        registration.name
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        "Failed to load marketplace '%s'; continuing without it",
-                        registration.name,
-                        exc_info=True,
-                    )
-                    self._emit_auto_load_error(
-                        "MarketplaceLoadError",
-                        f"Marketplace '{registration.name}' "
-                        f"({redact_url_credentials(registration.source)}) could "
-                        "not be loaded, so its plugin skills, agents and hooks "
-                        f"are unavailable: {exc}",
-                    )
-                    continue
-                for entry in marketplace.plugins:
-                    if not registration.auto_loads_plugin(entry.name):
-                        continue
-                    try:
-                        source, ref, repo_path = marketplace.resolve_plugin_source(
-                            entry
-                        )
-                        plugin_source = PluginSource(
-                            source=source, ref=ref, repo_path=repo_path
-                        )
-                    except ValueError:
-                        logger.warning(
-                            "Failed to load plugin '%s' from marketplace '%s'; "
-                            "continuing without it",
-                            entry.name,
-                            registration.name,
-                            exc_info=True,
-                        )
-                        continue
-                    plugins_to_load.append((plugin_source, True))
-                # Standalone skills. Merged below as low precedence; plugins
-                # loaded afterwards override same-named skills, matching the
-                # catalog.
-                marketplace_skills.extend(
-                    load_marketplace_standalone_skills(
-                        marketplace, marketplace_path, registration
-                    )
-                )
+                contributions = self._load_auto_marketplace(registry, registration)
+                if contributions is not None:
+                    specs, skills = contributions
+                    plugins_to_load.extend((spec, True) for spec in specs)
+                    marketplace_skills.extend(skills)
             if marketplace_skills:
                 merged_context = merged_context.model_copy(
                     update={
@@ -1413,44 +1375,28 @@ class LocalConversation(BaseConversation):
         if plugins_to_load:
             logger.info(f"Loading {len(plugins_to_load)} plugin(s)...")
             self._resolved_plugins = []
+            self._resolved_marketplace_plugin_count = 0
+            self._explicit_plugin_skills.clear()
+            self._explicit_plugin_mcp_servers.clear()
 
             for spec, auto_loaded in plugins_to_load:
                 if auto_loaded:
-                    fetch_source = spec.source
-                    fetch_ref = spec.ref
+                    loaded = self._fetch_auto_marketplace_plugin(spec)
+                    if loaded is None:
+                        continue
+                    plugin, resolved_ref = loaded
                 else:
-                    fetch_source = self._expand_plugin_source(spec.source)
-                    fetch_ref = (
-                        self._expand_plugin_source_ref(spec.ref)
-                        if spec.ref
-                        else spec.ref
-                    )
-
-                try:
                     path, resolved_ref = fetch_plugin_with_resolution(
-                        source=fetch_source,
-                        ref=fetch_ref,
+                        source=self._expand_plugin_source(spec.source),
+                        ref=(
+                            self._expand_plugin_source_ref(spec.ref)
+                            if spec.ref
+                            else None
+                        ),
                         repo_path=spec.repo_path,
                     )
                     plugin = Plugin.load(path)
-                except Exception as exc:
-                    # Attaching a plugin that cannot load is an error, but an
-                    # auto-loaded one must not prevent the conversation from
-                    # starting.
-                    if not auto_loaded:
-                        raise
-                    logger.warning(
-                        "Failed to load plugin '%s'; continuing without it",
-                        redact_url_credentials(spec.source),
-                        exc_info=True,
-                    )
-                    self._emit_auto_load_error(
-                        "PluginLoadError",
-                        f"Plugin {redact_url_credentials(spec.source)} could not "
-                        "be loaded, so its skills, agents and hooks are "
-                        f"unavailable: {exc}",
-                    )
-                    continue
+                    self._record_explicit_plugin_contributions(plugin)
 
                 # Store resolved ref for persistence. Build this from the
                 # ORIGINAL spec (not the expanded values) so the persisted
@@ -1459,6 +1405,8 @@ class LocalConversation(BaseConversation):
                 # credentials. Resume re-fetches via the resolved commit SHA.
                 resolved = ResolvedPluginSource.from_plugin_source(spec, resolved_ref)
                 self._resolved_plugins.append(resolved)
+                if auto_loaded:
+                    self._resolved_marketplace_plugin_count += 1
                 logger.debug(
                     f"Loaded plugin '{plugin.manifest.name}'"
                     + (f" @ {resolved_ref[:8]}" if resolved_ref else "")
@@ -1675,6 +1623,165 @@ class LocalConversation(BaseConversation):
             self._hook_processor.run_session_start()
 
         self._plugins_loaded = True
+
+    @retry(
+        retry=retry_if_exception_type(TransientPluginFetchError),
+        stop=stop_after_attempt(3),
+        wait=wait_exponential_jitter(initial=0.2, max=1, jitter=0.2),
+        reraise=True,
+    )
+    def _fetch_auto_marketplace(
+        self, registry: MarketplaceRegistry, name: str
+    ) -> tuple[Marketplace, Path]:
+        return registry.get_marketplace(name)
+
+    def _load_auto_marketplace(
+        self, registry: MarketplaceRegistry, registration: MarketplaceRegistration
+    ) -> tuple[list[PluginSource], list[Skill]] | None:
+        name = registration.name
+        was_pending = name in self._pending_marketplace_retries
+        try:
+            marketplace, path = self._fetch_auto_marketplace(registry, name)
+        except Exception as exc:
+            transient = isinstance(exc, TransientPluginFetchError)
+            logger.warning(
+                "Failed to load marketplace '%s'; continuing without it: %s",
+                name,
+                exc,
+            )
+            if transient:
+                self._pending_marketplace_retries.add(name)
+            else:
+                self._pending_marketplace_retries.discard(name)
+
+            if not was_pending or not transient:
+                source = redact_url_credentials(registration.source)
+                detail = (
+                    f"Marketplace '{name}' ({source}) could not be loaded, "
+                    f"so its plugin skills, agents and hooks are unavailable: {exc}"
+                )
+                if transient:
+                    detail += ". The conversation will retry on a later message or run."
+                self._emit_auto_load_error(
+                    "MarketplaceLoadError",
+                    redact_text_secrets(
+                        self._state.secret_registry.mask_secrets_in_output(detail)
+                    ),
+                )
+            return None
+
+        self._pending_marketplace_retries.discard(name)
+        specs: list[PluginSource] = []
+        for entry in marketplace.plugins:
+            if not registration.auto_loads_plugin(entry.name):
+                continue
+            try:
+                source, ref, repo_path = marketplace.resolve_plugin_source(entry)
+                specs.append(PluginSource(source=source, ref=ref, repo_path=repo_path))
+            except ValueError:
+                logger.warning(
+                    "Failed to load plugin '%s' from marketplace '%s'; "
+                    "continuing without it",
+                    entry.name,
+                    name,
+                    exc_info=True,
+                )
+        return specs, load_marketplace_standalone_skills(
+            marketplace, path, registration
+        )
+
+    def _fetch_auto_marketplace_plugin(
+        self, spec: PluginSource
+    ) -> tuple[Plugin, str | None] | None:
+        try:
+            path, resolved_ref = fetch_plugin_with_resolution(
+                source=spec.source,
+                ref=spec.ref,
+                repo_path=spec.repo_path,
+            )
+            return Plugin.load(path), resolved_ref
+        except Exception as exc:
+            logger.warning(
+                "Failed to load plugin '%s'; continuing without it",
+                redact_url_credentials(spec.source),
+                exc_info=True,
+            )
+            self._emit_auto_load_error(
+                "PluginLoadError",
+                f"Plugin {redact_url_credentials(spec.source)} could not "
+                "be loaded, so its skills, agents and hooks are "
+                f"unavailable: {exc}",
+            )
+            return None
+
+    def _retry_auto_marketplaces(self) -> None:
+        # A send can arrive during an active run. Attach plugins before a
+        # subsequent turn, when the agent is no longer executing a step.
+        if (
+            not self._pending_marketplace_retries
+            or self._state.execution_status == ConversationExecutionStatus.RUNNING
+        ):
+            return
+        with self._state:
+            if (
+                not self._pending_marketplace_retries
+                or self._state.execution_status == ConversationExecutionStatus.RUNNING
+            ):
+                return
+            registry = self._marketplace_registry_from_context()
+            for registration in registry.get_auto_load_registrations():
+                if registration.name in self._pending_marketplace_retries:
+                    self._recover_auto_marketplace(registry, registration)
+
+    def _recover_auto_marketplace(
+        self, registry: MarketplaceRegistry, registration: MarketplaceRegistration
+    ) -> None:
+        contributions = self._load_auto_marketplace(registry, registration)
+        if contributions is None:
+            return
+        specs, skills = contributions
+        if skills:
+            context = self.agent.agent_context
+            assert context is not None
+            context = context.model_copy(
+                update={"skills": merge_skills_by_name(context.skills, skills)}
+            )
+            self.agent = self.agent.model_copy(update={"agent_context": context})
+            self._state.agent = self.agent
+            self.agent.add_runtime_tools(self._runtime_skill_tools_for_agent())
+        for spec in specs:
+            loaded = self._fetch_auto_marketplace_plugin(spec)
+            if loaded is not None:
+                plugin, resolved_ref = loaded
+                # Explicit plugins are merged after marketplace plugins at startup.
+                plugin = plugin.model_copy(
+                    update={
+                        "skills": [
+                            skill
+                            for skill in plugin.get_all_skills()
+                            if skill.name not in self._explicit_plugin_skills
+                        ],
+                        "commands": [],
+                        "mcp_config": {
+                            name: server
+                            for name, server in plugin.mcp_config.items()
+                            if name not in self._explicit_plugin_mcp_servers
+                        },
+                    }
+                )
+                self._attach_runtime_plugin(spec, plugin, resolved_ref, explicit=False)
+
+    def _record_explicit_plugin_contributions(self, plugin: Plugin) -> None:
+        self._explicit_plugin_skills.update(
+            skill.name for skill in plugin.get_all_skills()
+        )
+        self._explicit_plugin_mcp_servers.update(plugin.mcp_config)
+
+    def _prepare_agent_for_turn(self) -> None:
+        if self._agent_ready:
+            self._retry_auto_marketplaces()
+        else:
+            self._ensure_agent_ready()
 
     def _previous_ambient_contributions(self) -> tuple[set[str], set[str]]:
         # Legacy conversations have no ownership record. Matching names alone
@@ -2054,6 +2161,16 @@ class LocalConversation(BaseConversation):
             repo_path=spec.repo_path,
         )
         plugin = Plugin.load(path)
+        self._attach_runtime_plugin(spec, plugin, resolved_ref)
+
+    def _attach_runtime_plugin(
+        self,
+        spec: PluginSource,
+        plugin: Plugin,
+        resolved_ref: str | None,
+        *,
+        explicit: bool = True,
+    ) -> None:
         logger.info(
             f"Loaded plugin '{plugin.manifest.name}'"
             + (f" @ {resolved_ref[:8]}" if resolved_ref else "")
@@ -2099,7 +2216,14 @@ class LocalConversation(BaseConversation):
             resolved = ResolvedPluginSource.from_plugin_source(spec, resolved_ref)
             if self._resolved_plugins is None:
                 self._resolved_plugins = []
-            self._resolved_plugins.append(resolved)
+            if explicit:
+                self._resolved_plugins.append(resolved)
+            else:
+                # Reusing the resolved list must preserve explicit merge precedence.
+                self._resolved_plugins.insert(
+                    self._resolved_marketplace_plugin_count, resolved
+                )
+                self._resolved_marketplace_plugin_count += 1
 
             self._state.agent = self.agent
             if self._agent_ready:
@@ -2112,6 +2236,9 @@ class LocalConversation(BaseConversation):
                 except Exception:
                     self._close_runtime_tools(runtime_mcp_tools)
                     raise
+
+            if explicit:
+                self._record_explicit_plugin_contributions(plugin)
 
     def _register_file_based_agents(self) -> None:
         """Discover and register file-based agents into the agent registry.
@@ -2563,7 +2690,7 @@ class LocalConversation(BaseConversation):
         # session. Defer that work to run() so enqueueing the user message
         # remains fast for remote callers.
         if self._should_initialize_agent_on_send_message():
-            self._ensure_agent_ready()
+            self._prepare_agent_for_turn()
 
         if isinstance(message, str):
             message = Message(role="user", content=[TextContent(text=message)])
@@ -2883,7 +3010,7 @@ class LocalConversation(BaseConversation):
         """Implement :meth:`run` inside the active LLM context scope."""
         pause_requests_at_call = self._pause_requests
         # Ensure agent is fully initialized (loads plugins and initializes agent)
-        self._ensure_agent_ready()
+        self._prepare_agent_for_turn()
         self._wait_for_late_mcp_tools()
         self._cancel_token = CancellationToken()
 
@@ -3117,9 +3244,8 @@ class LocalConversation(BaseConversation):
         # that lookup points back at the same single-process server, doing it
         # inline freezes the loop so the lookup can never be served — a
         # self-deadlock that ReadTimeouts after 30s (agent-canvas#1072).
-        # _ensure_agent_ready is thread-safe and already runs off-loop in run().
         try:
-            await asyncio.to_thread(self._ensure_agent_ready)
+            await asyncio.to_thread(self._prepare_agent_for_turn)
             await asyncio.to_thread(self._wait_for_late_mcp_tools)
         except asyncio.CancelledError:
             # interrupt() landed while the agent was starting (or waiting for
