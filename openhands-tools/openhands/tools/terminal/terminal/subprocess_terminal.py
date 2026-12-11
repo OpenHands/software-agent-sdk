@@ -80,6 +80,7 @@ class SubprocessTerminal(TerminalInterface):
     and prompt detection instead of blind sleeps.
     """
 
+    interrupt_signal = signal.SIGINT.name
     PS1: str
     process: subprocess.Popen | None
     _pty_master_fd: int | None
