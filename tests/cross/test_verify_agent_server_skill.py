@@ -1382,3 +1382,22 @@ def test_trajectory_sink_acknowledges_in_order_like_the_receiver(run_dir, capsys
         "1",
     )
     assert code == 0, out
+
+
+def test_parent_run_redacts_child_keys_and_its_jwt_secrets(run_dir, tmp_path, capsys):
+    _run(capsys, "jwt", "key", "qa-ec")
+    key = json.loads((run_dir / "private" / "jwt" / "qa-ec.json").read_text())
+    token = _print_value(capsys, "jwt", "token", "qa-ec", "--print")
+    child = tmp_path / "runs" / "child"
+    (child / "private").mkdir(parents=True)
+    (child / "private" / "session_api_key").write_text("qa-child-session-key-123")
+    data = json.loads((run_dir / "run.json").read_text())
+    data["children"] = [str(child)]
+    (run_dir / "run.json").write_text(json.dumps(data))
+    cas.resolve_run(str(run_dir), require_alive=False)
+    text = cas.REDACT.text(
+        f"{key['private_jwk']['d']} {token} qa-child-session-key-123"
+    )
+    assert text == (
+        "<redacted:jwt-private-key> <redacted:jwt> <redacted:child-session-api-key>"
+    )

@@ -243,16 +243,21 @@ class Run:
             path = self.private / name
             if path.exists():
                 REDACT.add(path.read_text().strip(), name.replace("_", "-"))
-        minted = self.private / "jwt" / "minted.txt"
-        if minted.exists():
-            for token in minted.read_text().split():
-                REDACT.add(token, "jwt")
-        for key_file in (self.private / "jwt").glob("*.json"):
-            with contextlib.suppress(OSError, ValueError, KeyError):
-                REDACT.add(
-                    json.loads(key_file.read_text())["private_jwk"]["d"],
-                    "jwt-private-key",
-                )
+        register_jwt_secrets(self.private)
+        # A recipe drives child runs (`launch --new`) with --run while the
+        # parent stays exported: the parent's JWT keys and tokens, and the
+        # children's session keys (seen by the parent's sinks), are secrets
+        # in either process.
+        parent = os.environ.get(RUN_ENV)
+        if parent and Path(parent) != self.dir:
+            register_jwt_secrets(Path(parent) / "private")
+        for child in self.data.get("children", []):
+            for name in ("session_api_key", "secret_key"):
+                path = Path(child) / "private" / name
+                with contextlib.suppress(OSError):
+                    REDACT.add(
+                        path.read_text().strip(), "child-" + name.replace("_", "-")
+                    )
 
     def alive(self) -> bool:
         if self.mode == "attach":
@@ -268,6 +273,19 @@ class Run:
 
     def processes(self) -> list[dict[str, Any]]:
         return list(self.data.setdefault("processes", []))
+
+
+def register_jwt_secrets(private: Path) -> None:
+    """Minted tokens and private key material made by `jwt` under PRIVATE."""
+    folder = private / "jwt"
+    with contextlib.suppress(OSError):
+        for token in (folder / "minted.txt").read_text().split():
+            REDACT.add(token, "jwt")
+    for key_file in folder.glob("*.json"):
+        with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+            REDACT.add(
+                json.loads(key_file.read_text())["private_jwk"]["d"], "jwt-private-key"
+            )
 
 
 def load_run(path: Path) -> Run:
@@ -724,6 +742,11 @@ def cmd_launch(args: argparse.Namespace) -> dict[str, Any]:
     if not args.no_secret_key:
         (run.private / "secret_key").write_text(secrets.token_urlsafe(32))
     run.register_secrets()
+    parent = parent_run()
+    if parent is not None and parent.dir != run.dir:
+        # The parent's sinks see this run's key; its output must redact it.
+        parent.data.setdefault("children", []).append(str(run.dir))
+        parent.save()
     write_git_identity(run.dir / "home")
     overrides = json.loads(args.config_json) if args.config_json else {}
     if args.share_conversations_from:
