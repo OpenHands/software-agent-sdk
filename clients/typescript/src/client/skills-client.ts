@@ -1,4 +1,5 @@
 import { HttpClient } from './http-client';
+import type { ApiKeyProvider, AuthScheme } from './credentials';
 import type {
   InstallSkillRequest,
   InstalledSkillInfo,
@@ -15,6 +16,8 @@ import type {
 export interface SkillsClientOptions {
   host: string;
   apiKey?: string;
+  apiKeyProvider?: ApiKeyProvider;
+  authScheme?: AuthScheme;
   timeout?: number;
 }
 
@@ -29,6 +32,8 @@ export class SkillsClient {
     this.client = new HttpClient({
       baseUrl: this.host,
       apiKey: this.apiKey,
+      apiKeyProvider: options.apiKeyProvider,
+      authScheme: options.authScheme,
       timeout: options.timeout || 60000,
     });
   }

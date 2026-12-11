@@ -134,6 +134,36 @@ deprecated in favor of first-frame auth, because browsers cannot set headers on 
 WebSocket and a URL ends up in access logs. A socket authenticated with a JWT is
 not closed when the JWT expires; it stays open until the client disconnects.
 
+#### Short-lived tokens in clients
+
+JWTs expire, so a long session cannot hand the SDK a fixed `api_key`. Pass a
+callable that returns the current token instead; it is called for every HTTP
+request and every WebSocket (re)connect:
+
+```python
+workspace = RemoteWorkspace(
+    host="https://agent.example.com",
+    working_dir="/workspace",
+    api_key_provider=lambda: token_source.current(),  # e.g. a cached, auto-refreshing JWT
+    auth_scheme="bearer",  # or "session_api_key" (the default)
+)
+```
+
+`api_key_provider` takes precedence over `api_key` and is accepted by
+`RemoteWorkspace`, `AsyncRemoteWorkspace`, `Workspace(host=...)`, and the
+Docker, Apptainer, remote API and Cloud workspaces, which pass it to
+`RemoteConversation`. A provider that raises or returns an empty value fails the
+request with `CredentialProviderError`; the WebSocket client logs the error and
+retries with backoff. The TypeScript client exposes the same options as
+`apiKeyProvider` and `authScheme` (`'session-api-key' | 'bearer'`) on its HTTP
+and WebSocket clients, and throws `CredentialRefreshError`.
+
+`RemoteWorkspace.get_secrets()` copies the credential header in use at that moment
+into each persisted `LookupSecret`. With short-lived tokens that copy expires, so
+the orchestrator must replace those secrets (for example on resume) with
+`POST /api/conversations/{id}/secrets`. `LookupSecret` header semantics are
+unchanged.
+
 #### Warm pools: bootstrap key, then a key bound to one server
 
 Dormant (`deferred_init`) servers of a pool can share one configuration: a single

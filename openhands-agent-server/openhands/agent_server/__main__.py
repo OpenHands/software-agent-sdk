@@ -331,7 +331,8 @@ def main() -> None:
             sys.exit(
                 f"Refusing to start on {host} without a credential: the agent "
                 "server would be unauthenticated and reachable from the network. "
-                "Set SESSION_API_KEY (or OH_SESSION_API_KEYS_0), bind to a "
+                "Set SESSION_API_KEY (or OH_SESSION_API_KEYS_0, or "
+                "OH_SESSION_API_KEY_HASHES_0), bind to a "
                 "loopback address with --host, or set OH_AUTH_DISABLED=true to "
                 "run unauthenticated deliberately."
             )

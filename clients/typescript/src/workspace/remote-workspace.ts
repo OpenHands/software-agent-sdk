@@ -6,6 +6,7 @@
  */
 
 import { BashClient } from '../client/bash-client';
+import type { ApiKeyProvider, AuthScheme, CredentialOptions } from '../client/credentials';
 import type { HttpClient } from '../client/http-client';
 import { createRuntimeHttpClients } from '../client/runtime-transport';
 import {
@@ -21,13 +22,11 @@ import { IWorkspace, BaseWorkspaceOptions, GitQueryOptions } from './base';
 /**
  * Options for creating a RemoteWorkspace instance.
  */
-export interface RemoteWorkspaceOptions extends BaseWorkspaceOptions {
+export interface RemoteWorkspaceOptions extends BaseWorkspaceOptions, CredentialOptions {
   /** The remote host URL for the workspace (e.g., 'http://localhost:8000') */
   host: string;
   /** Owning conversation. Omit for standalone use before a conversation exists. */
   conversationId?: string;
-  /** API key for authenticating with the remote host (optional) */
-  apiKey?: string;
 }
 
 /**
@@ -41,6 +40,9 @@ export class RemoteWorkspace implements IWorkspace {
   public readonly host: string;
   public readonly workingDir: string;
   public readonly apiKey?: string;
+  /** Called for every request and WebSocket (re)connect; overrides `apiKey`. */
+  public readonly apiKeyProvider?: ApiKeyProvider;
+  public readonly authScheme?: AuthScheme;
   public readonly client: HttpClient;
   public readonly conversationId?: string;
   private readonly serverClient: HttpClient;
@@ -50,6 +52,8 @@ export class RemoteWorkspace implements IWorkspace {
     this.host = options.host.replace(/\/$/, '');
     this.workingDir = options.workingDir;
     this.apiKey = options.apiKey;
+    this.apiKeyProvider = options.apiKeyProvider;
+    this.authScheme = options.authScheme;
     this.conversationId = options.conversationId;
 
     const { serverClient, runtimeClient } = createRuntimeHttpClients(options);
@@ -60,6 +64,8 @@ export class RemoteWorkspace implements IWorkspace {
       host: this.host,
       conversationId: this.conversationId,
       ...(this.apiKey ? { apiKey: this.apiKey } : {}),
+      apiKeyProvider: this.apiKeyProvider,
+      authScheme: this.authScheme,
     });
   }
 
