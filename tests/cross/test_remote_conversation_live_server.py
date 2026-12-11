@@ -16,7 +16,7 @@ import time
 import zipfile
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import closing, suppress
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -64,6 +64,7 @@ from openhands.sdk.git.utils import run_git_command
 from openhands.sdk.hooks import HookConfig, HookDefinition, HookMatcher
 from openhands.sdk.io.local import LocalFileStore
 from openhands.sdk.llm import MessageToolCall
+from openhands.sdk.llm.router import RouterLLM
 from openhands.sdk.llm.utils.metrics import Metrics
 from openhands.sdk.security.llm_analyzer import LLMSecurityAnalyzer
 from openhands.sdk.skills import Skill
@@ -1508,6 +1509,59 @@ def test_remote_conversation_created_from_agent_settings(server_env):
 
     assert conversation.agent.llm.model == "settings-model"
     conversation.close()
+
+
+def test_reasoning_effort_switch_on_pinned_route_over_http(server_env):
+    router = RouterLLM(
+        llms_for_routing={
+            "reasoning": LLM(
+                model="reasoning-model",
+                usage_id="reasoning",
+                capability_overrides={"supports_reasoning_effort": True},
+                reasoning_effort="medium",
+            ),
+            "other": LLM(
+                model="other-model",
+                usage_id="other",
+                capability_overrides={"supports_reasoning_effort": False},
+            ),
+        },
+        last_selected_route_name="reasoning",
+    ).with_manual_route("reasoning")
+    conversation = Conversation(
+        agent=Agent(llm=router, tools=[]),
+        workspace=RemoteWorkspace(
+            host=server_env["host"], working_dir=str(server_env["workspace_path"])
+        ),
+        visualizer=None,
+    )
+    with closing(conversation):
+        assert isinstance(conversation, RemoteConversation)
+        url = f"{server_env['host']}/api/conversations/{conversation.id}"
+
+        def effort_info():
+            response = httpx.get(url).raise_for_status().json()
+            return response["current_effort"], {
+                option["value"] for option in response["available_efforts"]
+            }
+
+        current, options = effort_info()
+        assert current == "medium"
+        assert {"low", "high"} <= options
+        effort_url = f"{url}/switch_reasoning_effort"
+        httpx.post(effort_url, json={"effort": "high"}).raise_for_status()
+        assert effort_info()[0] == "high"
+
+        conversation.switch_routed_llm("other")
+        assert effort_info() == (None, set())
+        assert httpx.post(effort_url, json={"effort": "low"}).status_code == 400
+
+        conversation.resume_auto_llm_routing()
+        assert effort_info() == (None, set())
+        assert httpx.post(effort_url, json={"effort": "low"}).status_code == 400
+
+        conversation.switch_routed_llm("reasoning")
+        assert effort_info()[0] == "high"
 
 
 def test_openai_chat_completions_gateway_over_real_server(

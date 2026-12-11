@@ -123,6 +123,7 @@ from openhands.sdk.launch import LaunchedAgent, LaunchStoreError, LaunchStores, 
 from openhands.sdk.launch.finalize import ProjectRole
 from openhands.sdk.llm.call_context import LLMCallContext
 from openhands.sdk.llm.llm_profile_store import LLMProfileStore
+from openhands.sdk.llm.router import RouterLLM
 from openhands.sdk.marketplace import MarketplaceRegistration
 from openhands.sdk.mcp.utils import MCPToolProvider
 from openhands.sdk.observability import OPERATION_METADATA_KEY, observe
@@ -432,8 +433,17 @@ def _compose_conversation_info(
             or []
         )
     else:
-        available_values = agent.llm.available_reasoning_efforts()
-        current_effort = agent.llm.reasoning_effort if available_values else None
+        llm: LLM | None = agent.llm
+        if isinstance(llm, RouterLLM):
+            llm = llm.active_llm if llm.selection.mode == "manual" else None
+        available_values = (
+            llm.available_reasoning_efforts()
+            if llm is not None and not isinstance(llm, RouterLLM)
+            else ()
+        )
+        current_effort = (
+            llm.reasoning_effort if llm is not None and available_values else None
+        )
         available_efforts = [ACPEffortOption(value=value) for value in available_values]
     # Static provider capability. Unlike the fields above it has no
     # meaningful live-vs-persisted distinction — it's derived from the stable

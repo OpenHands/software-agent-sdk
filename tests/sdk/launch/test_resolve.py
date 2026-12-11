@@ -277,6 +277,25 @@ def test_per_launch_reasoning_effort_overrides_resolved_llm_only():
     assert stored_llm.reasoning_effort == "low"
 
 
+def test_per_launch_reasoning_effort_overrides_only_the_selected_route():
+    default = fakes.llm("default-model", reasoning_effort="medium")
+    selected = fakes.llm("selected-model", reasoning_effort="low")
+
+    resolved = resolve(
+        _profile(available_llm_profile_refs=["default", "selected"]),
+        fakes.stores(llms={"default": default, "selected": selected}),
+        selected_llm_profile_ref="selected",
+        selected_reasoning_effort="high",
+    )
+
+    router = _openhands(resolved).llm
+    assert isinstance(router, RouterLLM)
+    assert router.active_route_name == "selected"
+    assert router.llms_for_routing["selected"].reasoning_effort == "high"
+    assert router.llms_for_routing["default"].reasoning_effort == "medium"
+    assert selected.reasoning_effort == "low"
+
+
 def test_all_available_llm_profiles_materializes_every_saved_route():
     llms = {
         "default": fakes.llm("default-model"),

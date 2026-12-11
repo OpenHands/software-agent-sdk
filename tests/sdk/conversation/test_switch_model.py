@@ -984,6 +984,40 @@ def test_resume_auto_llm_routing_updates_agent_and_state(tmp_path):
     assert conv.state.agent.llm is conv.agent.llm
 
 
+def test_switch_reasoning_effort_updates_only_the_pinned_route(tmp_path):
+    primary = LLM(
+        model="primary-model",
+        usage_id="primary",
+        capability_overrides={"supports_reasoning_effort": True},
+        reasoning_effort="high",
+    )
+    secondary = LLM(model="secondary-model", usage_id="secondary")
+    router = MultimodalRouter(
+        llms_for_routing={"primary": primary, "secondary": secondary}
+    ).with_manual_route("primary")
+    conv = LocalConversation(agent=Agent(llm=router, tools=[]), workspace=tmp_path)
+    try:
+        conv.send_message("Hello")  # Register the routes before switching.
+        session = conv.llm_registry.sessions["primary"]
+        conv.switch_reasoning_effort("low")
+
+        updated = conv.agent.llm
+        assert isinstance(updated, MultimodalRouter)
+        assert updated.selection == router.selection
+        assert updated.llms_for_routing["primary"].reasoning_effort == "low"
+        assert updated.llms_for_routing["secondary"] is secondary
+        assert primary.reasoning_effort == "high"
+        assert conv.state.agent.llm is updated
+        assert conv.llm_registry.get("primary") is updated.llms_for_routing["primary"]
+        assert conv.llm_registry.sessions["primary"] is session
+
+        conv.switch_reasoning_effort(None)
+        assert isinstance(conv.agent.llm, MultimodalRouter)
+        assert conv.agent.llm.llms_for_routing["primary"].reasoning_effort is None
+    finally:
+        conv.close()
+
+
 def test_switch_routed_llm_survives_state_roundtrip(tmp_path):
     router = _make_router()
     conv = LocalConversation(agent=Agent(llm=router, tools=[]), workspace=tmp_path)

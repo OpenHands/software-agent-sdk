@@ -2265,12 +2265,14 @@ class LocalConversation(BaseConversation):
             self.llm_registry.add(llm)
             registered.add(llm.usage_id)
 
-    def _replace_agent_llm(self, new_llm: LLM) -> None:
+    def _llm_switch_lock(self) -> contextlib.AbstractContextManager[object]:
         # Tool-triggered switches may run on a worker while the run loop holds
         # the state lock awaiting that tool; re-acquiring would deadlock (#3485).
         skip_lock = self._step_holds_state_lock and not self._state.owned()
-        lock = contextlib.nullcontext() if skip_lock else self._state
-        with lock:
+        return contextlib.nullcontext() if skip_lock else self._state
+
+    def _replace_agent_llm(self, new_llm: LLM) -> None:
+        with self._llm_switch_lock():
             update: dict[str, object] = {"llm": new_llm}
             update["condenser"] = self._condenser_for_switched_llm(
                 self.agent.llm,
@@ -2374,34 +2376,60 @@ class LocalConversation(BaseConversation):
     def switch_reasoning_effort(self, effort: str | None) -> None:
         """Switch a native OpenHands conversation's reasoning effort.
 
-        The value is stored on the conversation's active LLM, so subsequent
-        requests in this conversation use it without changing the saved LLM
-        profile or other conversations. ``None`` clears the per-conversation
-        value and lets the provider/default request shape omit the parameter.
+        The change is scoped to this conversation. For a :class:`RouterLLM`,
+        pin a route first; only that route's LLM is updated. ``None`` clears
+        the configured value so the provider can use its default.
 
         Raises:
-            ValueError: If the conversation's agent is an :class:`ACPAgent`, the
-                active model does not support reasoning effort, or the requested
-                effort is not one of the SDK-reported native levels.
+            ValueError: If the conversation uses ACP or automatic routing, the
+                target model does not support effort, or the level is unsupported.
         """
         self._reject_llm_switch_on_acp()
-        if isinstance(self.agent.llm, RouterLLM):
-            raise ValueError(
-                "switch_reasoning_effort is not supported for RouterLLM "
-                "conversations; switch the active route instead."
+        with self._llm_switch_lock():
+            agent_llm = self.agent.llm
+            router = agent_llm if isinstance(agent_llm, RouterLLM) else None
+            route_name = router.selection.manual_route_name if router else None
+            if router is not None and route_name is None:
+                raise ValueError("Pin a model route before switching reasoning effort.")
+            llm = (
+                router.llms_for_routing[route_name]
+                if router is not None and route_name is not None
+                else agent_llm
             )
-        available = self.agent.llm.available_reasoning_efforts()
-        if not available:
-            raise ValueError(
-                "The current model does not support configurable reasoning effort."
+            available = (
+                () if isinstance(llm, RouterLLM) else llm.available_reasoning_efforts()
             )
-        if effort is not None and effort not in available:
-            levels = ", ".join(available)
-            raise ValueError(
-                f"Reasoning effort {effort!r} is not supported for the current "
-                f"model. Available efforts: {levels}"
+            if not available:
+                raise ValueError(
+                    "The current model does not support configurable reasoning effort."
+                )
+            if effort is not None and effort not in available:
+                levels = ", ".join(available)
+                raise ValueError(
+                    f"Reasoning effort {effort!r} is not supported for the current "
+                    f"model. Available efforts: {levels}"
+                )
+
+            updated = llm.model_copy(update={"reasoning_effort": effort})
+            if router is None or route_name is None:
+                self.switch_llm(updated)
+                return
+
+            # Usage IDs can be shared; don't replace a slot owned by another LLM.
+            registered = self.llm_registry.usage_to_llm.get(llm.usage_id)
+            if registered is None or registered is llm:
+                self.llm_registry.remove(llm.usage_id)
+                self.llm_registry.add(updated)
+            self._replace_agent_llm(
+                router.model_copy(
+                    update={
+                        "llms_for_routing": {
+                            **router.llms_for_routing,
+                            route_name: updated,
+                        }
+                    }
+                )
             )
-        self.switch_llm(self.agent.llm.model_copy(update={"reasoning_effort": effort}))
 
     def switch_profile(self, profile_name: str) -> None:
         """Switch the agent's LLM to a profile loaded from disk.
