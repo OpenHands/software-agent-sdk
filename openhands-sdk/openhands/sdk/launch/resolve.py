@@ -99,6 +99,11 @@ class ResolvedLaunch:
     settings: OpenHandsAgentSettings | ACPAgentSettings
     profile: LaunchedAgentProfile | None = None
 
+    load_memory: bool | None = None
+
+    def effective_load_memory(self, default: bool) -> bool:
+        return default if self.load_memory is None else self.load_memory
+
     @property
     def allowed_secrets(self) -> frozenset[str] | None:
         if self.profile is None or self.profile.secret_refs is None:
@@ -157,6 +162,7 @@ def resolve(
         raise AgentLaunchError(f"Unsupported agent kind {settings.agent_kind!r}")
     return ResolvedLaunch(
         settings=settings,
+        load_memory=profile.load_memory,
         profile=LaunchedAgentProfile(
             agent_profile_id=profile.id,
             revision=profile.revision,
