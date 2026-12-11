@@ -82,10 +82,26 @@ def test_release_pr_uses_source_contract(tmp_path, urlopen):
     ]
 
 
-def test_published_release_uses_release_contract(tmp_path, urlopen):
+def test_published_release_uses_release_contract_on_non_pr_events(
+    tmp_path, urlopen, monkeypatch
+):
+    monkeypatch.delenv("GITHUB_EVENT_NAME", raising=False)
     client, pyproject = _fixture(tmp_path, "1.53.0", "1.53.0")
 
     assert _prod.resolve(client, pyproject)["use_source_contract"] == "false"
+
+
+def test_published_release_uses_source_contract_on_prs(tmp_path, urlopen, monkeypatch):
+    calls, _ = urlopen
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    client, pyproject = _fixture(tmp_path, "1.53.0", "1.53.0")
+
+    assert _prod.resolve(client, pyproject) == {
+        "pinned_version": "1.53.0",
+        "pinned_is_source": "true",
+        "use_source_contract": "true",
+    }
+    assert calls == []
 
 
 def test_pin_behind_source_never_uses_source_contract(tmp_path, urlopen):
