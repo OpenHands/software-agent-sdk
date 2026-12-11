@@ -4951,7 +4951,7 @@ export type ConversationInfo = {
   /**
    * Available Efforts
    *
-   * Reasoning-effort levels the current conversation model offers. For ACP agents these are verbatim from the ACP server; pass a ``value`` to ``switch_acp_effort``. For native OpenHands agents these are the SDK-reported levels accepted by ``switch_reasoning_effort``. Empty when the model offers none.
+   * Reasoning-effort levels the current conversation model offers. For ACP agents these come from the ACP server; for native OpenHands agents the SDK reports them. Pass a ``value`` to ``switch_reasoning_effort``. Empty when the model offers none.
    */
   available_efforts?: Array<AcpEffortOption>;
   /**
@@ -20283,7 +20283,7 @@ export type ConversationInfoWritable = {
   /**
    * Available Efforts
    *
-   * Reasoning-effort levels the current conversation model offers. For ACP agents these are verbatim from the ACP server; pass a ``value`` to ``switch_acp_effort``. For native OpenHands agents these are the SDK-reported levels accepted by ``switch_reasoning_effort``. Empty when the model offers none.
+   * Reasoning-effort levels the current conversation model offers. For ACP agents these come from the ACP server; for native OpenHands agents the SDK reports them. Pass a ``value`` to ``switch_reasoning_effort``. Empty when the model offers none.
    */
   available_efforts?: Array<AcpEffortOption>;
   /**
@@ -27687,7 +27687,7 @@ export type SwitchConversationReasoningEffortApiConversationsConversationIdSwitc
 export type SwitchConversationReasoningEffortApiConversationsConversationIdSwitchReasoningEffortPostErrors =
   {
     /**
-     * Agent is ACP, model does not support effort, or invalid effort
+     * Model does not support effort, or invalid effort
      */
     400: unknown;
     /**
@@ -27698,6 +27698,10 @@ export type SwitchConversationReasoningEffortApiConversationsConversationIdSwitc
      * Validation Error
      */
     422: HttpValidationError;
+    /**
+     * ACP server did not answer the switch in time
+     */
+    504: unknown;
   };
 
 export type SwitchConversationReasoningEffortApiConversationsConversationIdSwitchReasoningEffortPostError =

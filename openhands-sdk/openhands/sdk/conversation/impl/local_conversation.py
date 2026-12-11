@@ -2374,17 +2374,22 @@ class LocalConversation(BaseConversation):
         self._replace_agent_llm(new_llm)
 
     def switch_reasoning_effort(self, effort: str | None) -> None:
-        """Switch a native OpenHands conversation's reasoning effort.
+        """Switch this conversation's reasoning effort.
 
-        The change is scoped to this conversation. For a :class:`RouterLLM`,
-        pin a route first; only that route's LLM is updated. ``None`` clears
-        the configured value so the provider can use its default.
+        ACP uses the session's effort options and requires a concrete value.
+        For native LLMs, ``None`` clears the configured effort. A
+        :class:`RouterLLM` must be pinned; onl        :class:`RM is updated.
 
         Raises:
-            ValueError: If the conversation uses ACP or automatic routing, the
-                target model does not support effort, or the level is unsupported.
+            ValueError: If there is no switchable model, the level is unsupported,
+                or an ACP conversation was given no effort.
+            TimeoutError: If a live ACP switch exceeds ``acp_prompt_timeout``.
         """
-        self._reject_llm_switch_on_acp()
+        if isinstance(self.agent, ACPAgent):
+            if effort is None:
+                raise ValueError("ACP reasoning effort requires a non-empty value.")
+            self.switch_acp_effort(effort)
+            return
         with self._llm_switch_lock():
             agent_llm = self.agent.llm
             router = agent_llm if isinstance(agent_llm, RouterLLM) else None

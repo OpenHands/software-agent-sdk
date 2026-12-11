@@ -112,6 +112,8 @@ def main():
         elif method == "session/set_config_option":
             result, error = set_config_option(params)
             respond(request_id, result, error)
+        elif method == "session/prompt":
+            respond(request_id, {"stopReason": "end_turn"})
         else:
             respond(request_id, error={"code": -32601, "message": "Method not found"})
 

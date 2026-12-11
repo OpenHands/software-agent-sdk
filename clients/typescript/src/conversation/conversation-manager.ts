@@ -449,8 +449,8 @@ export class ConversationManager {
   }
 
   /**
-   * Switch reasoning effort for a native OpenHands conversation. Pass null to
-   * clear the conversation-scoped effort.
+   * Switch reasoning effort for a native or ACP conversation. Pass null to
+   * clear a native override; ACP requires a non-empty effort value.
    */
   async switchReasoningEffort(
     conversationId: ConversationID,

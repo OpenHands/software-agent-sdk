@@ -346,9 +346,8 @@ class _ConversationInfoBase(BaseModel):
         default_factory=list,
         description=(
             "Reasoning-effort levels the current conversation model offers. "
-            "For ACP agents these are verbatim from the ACP server; pass a "
-            "``value`` to ``switch_acp_effort``. For native OpenHands agents "
-            "these are the SDK-reported levels accepted by "
+            "For ACP agents these come from the ACP server; for native "
+            "OpenHands agents the SDK reports them. Pass a ``value`` to "
             "``switch_reasoning_effort``. Empty when the model offers none."
         ),
     )

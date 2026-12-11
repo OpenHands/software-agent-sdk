@@ -88,7 +88,7 @@
     },
     {
       "endpoints": ["POST /api/conversations/{}/switch_reasoning_effort"],
-      "reason": "Client-ahead API for the native reasoning-effort switch, until the pinned Agent Server release includes it.",
+      "reason": "Client-ahead API for the unified reasoning-effort switch, until the pinned Agent Server release includes it.",
       "owner": "OpenHands SDK maintainers"
     },
     {
