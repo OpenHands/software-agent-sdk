@@ -555,9 +555,12 @@ export class ConversationClient {
    * clear a native override; ACP requires a non-empty effort value.
    */
   async switchReasoningEffort(conversationId: string, effort: string | null): Promise<void> {
-    await this.client.post<Success>(`/api/conversations/${conversationId}/switch_reasoning_effort`, {
-      effort,
-    });
+    await this.client.post<Success>(
+      `/api/conversations/${conversationId}/switch_reasoning_effort`,
+      {
+        effort,
+      }
+    );
   }
 
   /**
