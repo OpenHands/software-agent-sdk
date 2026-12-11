@@ -72,6 +72,16 @@ _DEFAULT_STDIN_TIMEOUT_SECONDS = 5.0
 # Screen buffer budget in characters (the tmux backend keeps 10k lines).
 _OUTPUT_BUFFER_MAX_CHARS = 1_000_000
 
+# Windows PowerShell opens stdin and stdout with the console's OEM code page
+# (437 on en-US Windows) before it runs any statement received over stdin, so
+# changing the encodings from the init script is too late: typed non-ASCII text
+# arrived mangled and cmdlet output was written in the OEM code page.  Passing
+# the statements as a startup argument runs them before the streams are used.
+_STARTUP_ENCODING_COMMAND = (
+    "$oh_utf8 = New-Object System.Text.UTF8Encoding($false); "
+    "[Console]::InputEncoding = $oh_utf8; [Console]::OutputEncoding = $oh_utf8"
+)
+
 _PS1_BEGIN_MARKER = CMD_OUTPUT_PS1_BEGIN.strip()
 _PS1_END_MARKER = CMD_OUTPUT_PS1_END.strip()
 # What the prompt function writes at the end of every metadata block.  The
@@ -235,7 +245,14 @@ class WindowsTerminal(TerminalInterface):
                 creationflags |= getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
 
         self.process = subprocess.Popen(
-            [self.shell_path, "-NoLogo", "-NoProfile"],
+            [
+                self.shell_path,
+                "-NoLogo",
+                "-NoProfile",
+                "-NoExit",
+                "-Command",
+                _STARTUP_ENCODING_COMMAND,
+            ],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
