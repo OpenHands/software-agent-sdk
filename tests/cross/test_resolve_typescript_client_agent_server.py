@@ -66,7 +66,8 @@ def urlopen(monkeypatch):
     return calls, outcome
 
 
-def test_release_pr_uses_source_contract(tmp_path, urlopen):
+def test_release_pr_uses_source_contract(tmp_path, urlopen, monkeypatch):
+    monkeypatch.delenv("GITHUB_EVENT_NAME", raising=False)
     calls, outcome = urlopen
     outcome["result"] = _http_error(404)
     client, pyproject = _fixture(tmp_path, "1.53.0", "1.53.0")
@@ -115,7 +116,8 @@ def test_pin_behind_source_never_uses_source_contract(tmp_path, urlopen):
     assert calls == []
 
 
-def test_gateway_http_error_means_release_exists(tmp_path, urlopen):
+def test_gateway_http_error_means_release_exists(tmp_path, urlopen, monkeypatch):
+    monkeypatch.delenv("GITHUB_EVENT_NAME", raising=False)
     _, outcome = urlopen
     outcome["result"] = _http_error(504)
     client, pyproject = _fixture(tmp_path, "1.53.0", "1.53.0")
@@ -123,7 +125,8 @@ def test_gateway_http_error_means_release_exists(tmp_path, urlopen):
     assert _prod.resolve(client, pyproject)["use_source_contract"] == "false"
 
 
-def test_non_gateway_http_error_still_fails(tmp_path, urlopen):
+def test_non_gateway_http_error_still_fails(tmp_path, urlopen, monkeypatch):
+    monkeypatch.delenv("GITHUB_EVENT_NAME", raising=False)
     _, outcome = urlopen
     outcome["result"] = _http_error(500)
     client, pyproject = _fixture(tmp_path, "1.53.0", "1.53.0")
