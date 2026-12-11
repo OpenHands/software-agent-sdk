@@ -188,6 +188,7 @@ export type {
   StdioMCPServer,
 } from './models/mcp-settings';
 export type {
+  AgentServerClientOptions,
   OpenHandsClientKind,
   OpenHandsClientOptions,
   OpenHandsRequestAuthMode,
