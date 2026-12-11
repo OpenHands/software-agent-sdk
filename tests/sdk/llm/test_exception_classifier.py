@@ -8,11 +8,13 @@ from litellm.exceptions import (
 )
 
 from openhands.sdk.llm.exceptions import (
+    LLMContextWindowExceedError,
     is_context_window_exceeded,
     is_prompt_cache_too_small,
     is_quota_exhaustion_error,
     looks_like_auth_error,
     looks_like_malformed_conversation_history_error,
+    map_provider_exception,
 )
 
 
@@ -68,6 +70,58 @@ def test_is_context_window_exceeded_minimax_api_connection_error():
         llm_provider=PROVIDER,
     )
     assert is_context_window_exceeded(minimax_error) is True
+
+
+@pytest.mark.parametrize(
+    ("message", "llm_provider"),
+    [
+        pytest.param(
+            "Range of input length should be [1, 129024]",
+            "dashscope",
+            id="dashscope-input-length-range",
+        ),
+        pytest.param(
+            "Prompt exceeds max length",
+            "zai",
+            id="zai-code-1261",
+        ),
+        pytest.param(
+            "tokens in request more than max tokens allowed",
+            "zai",
+            id="zai-glm",
+        ),
+        pytest.param(
+            "Requested input length 600010 exceeds maximum input length 131071",
+            "deepinfra",
+            id="deepinfra-input-length",
+        ),
+        pytest.param(
+            ("Input Tokens Exceeded: Number of input tokens exceeds maximum length."),
+            "bedrock",
+            id="bedrock-nova-input-tokens",
+        ),
+    ],
+)
+def test_is_context_window_exceeded_provider_wordings(message: str, llm_provider: str):
+    error = BadRequestError(message, MODEL, llm_provider)
+
+    assert is_context_window_exceeded(error) is True
+    assert isinstance(map_provider_exception(error), LLMContextWindowExceedError)
+
+
+def test_is_context_window_exceeded_cloudflare_workers_ai():
+    """Workers AI rejects an oversized prompt as a BadRequestError."""
+    error = BadRequestError(
+        (
+            "AiError: Ai: The estimated number of input and maximum output "
+            "tokens (900047) exceeded this model context window limit (32000)."
+        ),
+        MODEL,
+        "cloudflare",
+    )
+
+    assert is_context_window_exceeded(error) is True
+    assert isinstance(map_provider_exception(error), LLMContextWindowExceedError)
 
 
 def test_looks_like_malformed_conversation_history_error_positive():
@@ -149,10 +203,15 @@ def test_looks_like_malformed_conversation_history_error_anthropic_first_sentenc
 
 
 def test_is_context_window_exceeded_negative():
-    assert (
-        is_context_window_exceeded(BadRequestError("irrelevant", MODEL, PROVIDER))
-        is False
-    )
+    for message in (
+        "irrelevant",
+        "Invalid input length parameter",
+        "Requested output tokens exceeded the maximum output length",
+    ):
+        assert (
+            is_context_window_exceeded(BadRequestError(message, MODEL, PROVIDER))
+            is False
+        )
 
 
 @pytest.mark.parametrize(
