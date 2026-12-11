@@ -33,6 +33,11 @@ class GlobAction(Action):
             "Defaults to the current working directory."
         ),
     )
+    offset: int = Field(
+        default=0,
+        ge=0,
+        description="Start at this match. Use next_offset from the preceding page.",
+    )
 
 
 class GlobObservation(Observation):
@@ -46,13 +51,16 @@ class GlobObservation(Observation):
     truncated: bool = Field(
         default=False, description="Whether results were truncated to 100 files"
     )
+    next_offset: int | None = Field(
+        default=None, description="Offset of the next page, if any matches remain"
+    )
 
 
 TOOL_DESCRIPTION = """Fast file pattern matching tool.
 * Supports glob patterns like "**/*.js" or "src/**/*.ts"
 * Use this tool when you need to find files by name patterns
 * Returns matching file paths sorted by modification time
-* Only the first 100 results are returned. Consider narrowing your search with stricter glob patterns or provide path parameter if you need more results.
+* Returns up to 100 results per page. Use next_offset as offset with the same pattern and path to continue.
 
 Examples:
 - Find all JavaScript files: "**/*.js"
