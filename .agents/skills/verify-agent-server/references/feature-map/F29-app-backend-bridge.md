@@ -962,58 +962,35 @@ control-agent-server api POST /api/canvas-extensions/installed/qa-headers/backen
   After the restart both backends are `stopped` and the bridge answers 503;
   they start again without a new prepare, the pre-restart cookie gets 401
   and a new session works.
-- **Signed bearer tokens (`F29.session-jwt`).** Restart with one EC P-384
-  public key (F02's JWT setup, cut down to the variants this bullet needs);
-  `jwt.py`, run with the checkout's Python and its `joserfc`, mints an
-  ES384 token with `kid: qa-ec`, `scope: api` and a five-minute lifetime,
-  and variants that change one claim. The restart stops the backends, so
-  the bullet starts them again.
+- **Signed bearer tokens (`F29.session-jwt`).** Restart trusting one EC
+  P-384 key made with `jwt key` (`qa-f29`, the same kind of key as
+  `F02.jwt-bearer`); `jwt token` mints an ES384 token with `scope: api` and
+  a five-minute lifetime, and variants that change one claim. The restart
+  stops the backends, so the bullet starts them again.
   ```sh
-  F29J="$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f29-jwt"
-  mkdir -p "$F29J"
-  cat > "$F29J/jwt.py" <<'EOF'
-  # jwt.py keygen DIR | jwt.py token DIR VARIANT  (ok, expired, wrong-aud, init-scope)
-  import json, sys, time
-  from pathlib import Path
-  from joserfc import jwk, jwt
-  cmd, d = sys.argv[1], Path(sys.argv[2])
-  if cmd == "keygen":
-      d.mkdir(parents=True, exist_ok=True)
-      key = jwk.ECKey.generate_key("P-384")
-      (d / "ec.private.json").write_text(json.dumps(key.as_dict(private=True)))
-      (d / "ec.public.pem").write_bytes(key.as_pem(private=False))
-      sys.exit(0)
-  now = int(time.time())
-  claims = {"iss": "https://qa-issuer.example", "aud": "qa-agent-server", "sub": "qa-user", "scope": "api", "nbf": now - 5, "exp": now + 300}
-  claims.update({"ok": {}, "expired": {"nbf": now - 600, "exp": now - 300}, "wrong-aud": {"aud": "qa-other-audience"}, "init-scope": {"scope": "init"}}[sys.argv[3]])
-  key = jwk.import_key(json.loads((d / "ec.private.json").read_text()))
-  print(jwt.encode({"alg": "ES384", "kid": "qa-ec"}, claims, key, algorithms=["ES384"]))
-  EOF
-  QA_F29_PYTHON="$(jq -r .checkout "$AGENT_SERVER_VERIFY_RUN/run.json")/.venv/bin/python"
-  "$QA_F29_PYTHON" -I -W ignore "$F29J/jwt.py" keygen "$F29J/keys"
-  jwt() { "$QA_F29_PYTHON" -I -W ignore "$F29J/jwt.py" token "$F29J/keys" "$1"; }
-  control-agent-server restart --env OH_AUTH_PUBLIC_KEYS_0_KID=qa-ec --env "OH_AUTH_PUBLIC_KEYS_0_PUBLIC_KEY=$(cat "$F29J/keys/ec.public.pem")" \
-    --env OH_AUTH_PUBLIC_KEYS_0_ISSUER=https://qa-issuer.example --env OH_AUTH_PUBLIC_KEYS_0_AUDIENCE=qa-agent-server
+  control-agent-server jwt key qa-f29
+  control-agent-server restart --jwt-key qa-f29
   control-agent-server api POST /api/canvas-extensions/installed/qa-backend/backend/start --json "{\"revision\": \"$REV\"}" \
     --expect 200 --check state eq ready --quiet
   control-agent-server api POST /api/canvas-extensions/installed/qa-headers/backend/start --json "{\"revision\": \"$REV2\"}" \
     --expect 200 --check state eq ready --quiet
-  JC=$(control-agent-server api POST /app-backends/qa-backend/session --auth none --header "Authorization: Bearer $(jwt ok)" \
+  JC=$(control-agent-server api POST /app-backends/qa-backend/session --jwt "$(control-agent-server jwt token qa-f29 --print)" \
     --header 'Origin: http://localhost:3000' --expect 200 --check ingress_url eq "$S/app-backends/qa-backend/" \
     --check-header set-cookie contains 'Max-Age=300;' --check-header set-cookie contains 'Path=/app-backends/qa-backend;' \
     --save F29.session-jwt/mint --print-header set-cookie | sed -n 's/^oh_app_backend_session=\([^;]*\);.*/\1/p')
   test -n "$JC"
   control-agent-server api GET /app-backends/qa-backend/echo --auth none --cookie "oh_app_backend_session=$JC" --expect 200 \
     --check app eq qa-backend --save F29.session-jwt/proxy
-  for V in expired wrong-aud init-scope; do
-    control-agent-server api POST /app-backends/qa-backend/session --auth none --header "Authorization: Bearer $(jwt "$V")" \
-      --header 'Origin: http://localhost:3000' --expect 401 --check detail eq Unauthorized --check-header set-cookie missing \
-      --save "F29.session-jwt/$V"
-  done
-  control-agent-server api DELETE /app-backends/qa-backend/session --auth none --header "Authorization: Bearer $(jwt expired)" \
+  control-agent-server api POST /app-backends/qa-backend/session --jwt "$(control-agent-server jwt token qa-f29 --expired --print)" \
+    --header 'Origin: http://localhost:3000' --expect 401 --check detail eq Unauthorized --check-header set-cookie missing --save F29.session-jwt/expired
+  control-agent-server api POST /app-backends/qa-backend/session --jwt "$(control-agent-server jwt token qa-f29 --audience qa-other-audience --print)" \
+    --header 'Origin: http://localhost:3000' --expect 401 --check detail eq Unauthorized --check-header set-cookie missing --save F29.session-jwt/wrong-aud
+  control-agent-server api POST /app-backends/qa-backend/session --jwt "$(control-agent-server jwt token qa-f29 --scope init --print)" \
+    --header 'Origin: http://localhost:3000' --expect 401 --check detail eq Unauthorized --check-header set-cookie missing --save F29.session-jwt/init-scope
+  control-agent-server api DELETE /app-backends/qa-backend/session --jwt "$(control-agent-server jwt token qa-f29 --expired --print)" \
     --header 'Origin: http://localhost:3000' --cookie "oh_app_backend_session=$JC" --expect 401
   control-agent-server api GET /app-backends/qa-backend/echo --auth none --cookie "oh_app_backend_session=$JC" --expect 200
-  control-agent-server api DELETE /app-backends/qa-backend/session --auth none --header "Authorization: Bearer $(jwt ok)" \
+  control-agent-server api DELETE /app-backends/qa-backend/session --jwt "$(control-agent-server jwt token qa-f29 --print)" \
     --header 'Origin: http://localhost:3000' --cookie "oh_app_backend_session=$JC" --expect 204 \
     --check-header set-cookie contains 'Max-Age=0;' --save F29.session-jwt/revoke
   control-agent-server api GET /app-backends/qa-backend/echo --auth none --cookie "oh_app_backend_session=$JC" --expect 401
@@ -1025,7 +1002,7 @@ control-agent-server api POST /api/canvas-extensions/installed/qa-headers/backen
   token for another audience and an `init`-scope token are 401 with no
   cookie, and a revoke with the expired token leaves the session working.
   The session key keeps working beside the public key. The run keeps the
-  public key for later restarts (it remembers `--env`).
+  public key for later restarts (it remembers `--jwt-key`).
 - **Session expiry (`F29.session-ttl`).** The server's own 300 s timer is the
   thing under test, so this bullet waits for it (about five minutes).
   ```sh

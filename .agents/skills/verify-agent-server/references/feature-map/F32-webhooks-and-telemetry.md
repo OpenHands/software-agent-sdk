@@ -119,7 +119,7 @@ Routes: `POST /api/conversations/unload`
   `OPENHANDS_TRAJECTORY_CLOUD_URL` (receiver base URL) in the server's
   environment (`launch --env`); the protocol is
   `openhands-sdk/openhands/sdk/trajectory/README.md`. The recipe's receiver
-  is an `http-sink`.
+  is a `fixture trajectory-sink`.
 
 ## Driving it with control-agent-server
 
@@ -347,41 +347,46 @@ Preconditions:
   closes it again and posts it.
 - **Trajectory journals reach the receiver (`F32.trajectory-upload`).**
   A second server with a trajectory spool in its run directory and the
-  upload URL pointing at an `http-sink` that answers every request
-  `409 {"acked_through": 0}`: the protocol's "the receiver holds nothing
-  yet" reply, so the server keeps sending from row 1 and the journal stays
-  pending (no local receiver here acknowledges rows; see Gotchas).
+  upload URL pointing at a `trajectory-sink`, a local receiver that speaks
+  the Cloud protocol: it stores rows `N..L` when `first` is one past what it
+  holds and answers `{"acked_through": L}`.
   ```sh
-  TRJ=$(control-agent-server fixture http-sink --name qa-f32-trajectories --status 409 --body '{"acked_through": 0}' --print-path)
-  T=$(control-agent-server launch --new --name f32-trajectory --env "OPENHANDS_TRAJECTORY_SPOOL=$AGENT_SERVER_VERIFY_RUN/qa-f32-spool" --env "OPENHANDS_TRAJECTORY_CLOUD_URL=$TRJ" --print-run)
+  TRJ=$(control-agent-server fixture trajectory-sink --name qa-f32-trajectories --print-path)
+  SPOOL="$AGENT_SERVER_VERIFY_RUN/qa-f32-spool"
+  T=$(control-agent-server launch --new --name f32-trajectory --env "OPENHANDS_TRAJECTORY_SPOOL=$SPOOL" --env "OPENHANDS_TRAJECTORY_CLOUD_URL=$TRJ" --print-run)
   trap 'control-agent-server stop --run "$T" >/dev/null' EXIT
   TC=$(control-agent-server conversation start --run "$T" --placeholder-agent --no-run --prompt QA_F32_TRAJECTORY --no-autotitle --print-id)
-  ls "$AGENT_SERVER_VERIFY_RUN/qa-f32-spool/${TC//-/}/"*.sqlite3
+  ls "$SPOOL/${TC//-/}/"*.sqlite3
   control-agent-server sink read --name qa-f32-trajectories --path "/trajectories/${TC//-/}/" --contains '"method": "GET"' --expect-min 1 --wait 20
   control-agent-server sink read --name qa-f32-trajectories --path "/trajectories/${TC//-/}/" --contains capture_end --expect-max 0
-  control-agent-server api POST /api/conversations/unload --run "$T" --json '{"timeout_seconds": 2}' --expect 200 --check unloaded eq 1 --check trajectories_pending eq 1 --save F32.trajectory-upload/unload
+  control-agent-server api POST /api/conversations/unload --run "$T" --json '{"timeout_seconds": 10}' --expect 200 --check unloaded eq 1 --check trajectories_pending eq 0 --save F32.trajectory-upload/unload
   control-agent-server sink read --name qa-f32-trajectories --path "/trajectories/${TC//-/}/" --contains capture_end --expect-min 1 --save F32.trajectory-upload/after-unload
-  control-agent-server sink read --name qa-f32-trajectories --path "/trajectories/${TC//-/}/" --contains 'first=1' --expect-min 1
+  control-agent-server sink read --name qa-f32-trajectories --path "/trajectories/${TC//-/}/" --contains '"first": 1,' --expect-min 1
   control-agent-server sink read --name qa-f32-trajectories --path "/trajectories/${TC//-/}/" --contains QA_F32_TRAJECTORY --expect-min 1
   control-agent-server sink read --name qa-f32-trajectories --path "/trajectories/${TC//-/}/" --contains application/x-ndjson --expect-min 1
-  NT=$(control-agent-server sink read --name qa-f32-trajectories | jq .requests)
-  control-agent-server sink read --name qa-f32-trajectories --contains "\"X-Session-API-Key\": \"$(cat "$T/private/session_api_key")\"" --expect-min "$NT"
+  for _ in $(seq 20); do ls "$SPOOL/${TC//-/}/"*.sqlite3 >/dev/null 2>&1 || break; sleep 1; done
+  test -z "$(ls "$SPOOL/${TC//-/}/"*.sqlite3 2>/dev/null)"
   DC=$(control-agent-server conversation start --run "$T" --placeholder-agent --no-run --prompt QA_F32_TRAJ_DELETE --no-autotitle --print-id)
-  ls "$AGENT_SERVER_VERIFY_RUN/qa-f32-spool/${DC//-/}/"*.sqlite3
+  ls "$SPOOL/${DC//-/}/"*.sqlite3
   control-agent-server sink read --name qa-f32-trajectories --path "/trajectories/${DC//-/}/" --contains capture_end --expect-max 0
   control-agent-server api DELETE "/api/conversations/$DC" --run "$T" --expect 200
   control-agent-server sink read --name qa-f32-trajectories --path "/trajectories/${DC//-/}/" --contains capture_end --expect-min 1 --save F32.trajectory-upload/after-delete
-  test ! -e "$AGENT_SERVER_VERIFY_RUN/qa-f32-spool/${DC//-/}"
+  test ! -e "$SPOOL/${DC//-/}"
+  NT=$(control-agent-server sink read --name qa-f32-trajectories | jq .requests)
+  control-agent-server sink read --name qa-f32-trajectories --contains "\"X-Session-API-Key\": \"$(cat "$T/private/session_api_key")\"" --expect-min "$NT"
+  control-agent-server sink read --name qa-f32-trajectories --contains '"status": 409' --expect-max 0
   control-agent-server stop --run "$T"
   ```
   The journal exists as soon as the conversation loads and the uploader
   asks the receiver what it holds (`GET`) within seconds, but `capture_end`
-  is sent only once the conversation closes. Unload closed it, sent the
+  is sent only once the conversation closes. Unload closed it and sent the
   rows from `?first=1` through `capture_end` (the prompt among them) as
-  `application/x-ndjson` with the server's session key before returning,
-  and reports `trajectories_pending: 1` because the receiver acknowledged
-  nothing. `DELETE` sent the deleted conversation's journal through
-  `capture_end` before it answered, then removed its spool directory.
+  `application/x-ndjson` before returning; the receiver acknowledged them,
+  so unload reports `trajectories_pending: 0`, and the uploader then
+  deleted the acknowledged journal from the spool. `DELETE` sent the deleted
+  conversation's journal through `capture_end` before it answered, then
+  removed its spool directory. Every request carried the server's session
+  key, and every batch started where the receiver's acknowledgement ended.
 - **Flush timer from the first event (`F32.flush-delay`).** Restart with a
   6 s timer and a large buffer. The second event arrives 3 s after the first;
   a timer reset by it would post at about 9 s, a timer from the first event
@@ -867,14 +872,11 @@ Preconditions:
   always finishes first, so a slow webhook receiver can make unload take
   longer than the timeout. Without `OPENHANDS_TRAJECTORY_CLOUD_URL` and
   `OPENHANDS_TRAJECTORY_SPOOL` there is no uploader and
-  `trajectories_pending` is always 0. The `http-sink` stand-in cannot
-  acknowledge rows (it replies with one fixed body), so the recipe proves
-  delivery and the pending count, not the receiver-acknowledged path
-  (`trajectories_pending: 0`, journal deleted after `capture_end` is
-  acknowledged): that needs a receiver that answers `acked_through` with
-  the last stored `seq`, such as Cloud's `trajectory_router`. Replying
-  `200 {"acked_through": 0}` instead of 409 makes the uploader resend
-  without pause; do not use it.
+  `trajectories_pending` is always 0. A journal the receiver has not
+  acknowledged through its last row (a receiver that is down, slow or
+  answers an error) is counted in `trajectories_pending` and stays in the
+  spool. `fixture trajectory-sink` keeps what it acknowledged in memory, so
+  restarting it makes it answer `acked_through: 0` again.
 - **Events during an in-flight POST (`F32.buffer-stranded`).** When the
   buffer fills, the batch is posted by a background task while `_post_lock` is held; an
   event published during that POST only starts the flush timer and returns.

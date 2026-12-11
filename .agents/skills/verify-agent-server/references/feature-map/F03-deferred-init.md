@@ -131,13 +131,13 @@ Preconditions:
   every call hangs for 300 s (`$F03_HANG`) and a recording HTTP sink for the
   delivered webhook (`$F03_HOOKS`). (`api --auth init` would send the
   same header, but it sends nothing on a `--no-auth` run; see Gotchas.)
-  For the public-key bullets it also writes `jwt.py` (run with the
-  checkout's Python and its `joserfc`; the CLI has no verb that mints a
-  JWT) under `$F03_JWT`, generates two EC P-384 keys there (`pool`, the
-  key a warm pool boots with, and `srv`, the key init delivers), and writes
-  three init bodies: `deliver.json` (the `srv` public key as `qa-srv`,
-  audience `qa-f03-server-42`), `dup-kid.json` (two keys sharing `qa-srv`)
-  and `private-key.json` (the `srv` private JWK as the public key).
+  For the public-key bullets it makes two EC P-384 keys with `jwt key`
+  (`qa-pool`, the key a warm pool boots with, allowed the `api` and `init`
+  scopes for audience `qa-f03-pool`, and `qa-srv`, the key init delivers,
+  for audience `qa-f03-server-42`) and writes three init bodies under
+  `$F03_JWT` from `jwt public`: `deliver.json` (the `qa-srv` public key),
+  `dup-kid.json` (two keys sharing the `kid` `qa-srv`) and
+  `private-key.json` (the `qa-srv` private JWK as the public key).
   ```sh
   SK="$(cat "$AGENT_SERVER_VERIFY_RUN/private/secret_key")"
   test -n "$SK"
@@ -148,35 +148,15 @@ Preconditions:
   F03_HOOKS=$(control-agent-server fixture http-sink --name qa-f03-hooks --print-path)
   F03_JWT="$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f03-jwt"
   mkdir -p "$F03_JWT"
-  cat > "$F03_JWT/jwt.py" <<'EOF'
-  # jwt.py keygen DIR NAME... | jwt.py token DIR NAME KID AUDIENCE SCOPE
-  import json, sys, time
-  from pathlib import Path
-  from joserfc import jwk, jwt
-  cmd, d = sys.argv[1], Path(sys.argv[2])
-  if cmd == "keygen":
-      for name in sys.argv[3:]:
-          key = jwk.ECKey.generate_key("P-384")
-          (d / f"{name}.private.json").write_text(json.dumps(key.as_dict(private=True)))
-          (d / f"{name}.public.pem").write_bytes(key.as_pem(private=False))
-      sys.exit(0)
-  name, kid, aud, scope = sys.argv[3:7]
-  now = int(time.time())
-  claims = {"iss": "https://qa-f03-issuer.example", "aud": aud, "sub": "qa-f03", "scope": scope, "nbf": now - 5, "exp": now + 300}
-  key = jwk.import_key(json.loads((d / f"{name}.private.json").read_text()))
-  print(jwt.encode({"alg": "ES384", "kid": kid}, claims, key, algorithms=["ES384"]))
-  EOF
-  QA_F03_PYTHON="$(jq -r .checkout "$AGENT_SERVER_VERIFY_RUN/run.json")/.venv/bin/python"
-  "$QA_F03_PYTHON" -I -W ignore "$F03_JWT/jwt.py" keygen "$F03_JWT" pool srv
-  python3 - "$F03_JWT" <<'EOF'
-  import json, sys
-  d = sys.argv[1]
-  def key(kid, f): return {"kid": kid, "public_key": open(f"{d}/{f}").read(), "issuer": "https://qa-f03-issuer.example", "audience": "qa-f03-server-42"}
-  for name, keys in (("deliver", [key("qa-srv", "srv.public.pem")]),
-                     ("dup-kid", [key("qa-srv", "srv.public.pem"), key("qa-srv", "pool.public.pem")]),
-                     ("private-key", [key("qa-srv", "srv.private.json")])):
-      open(f"{d}/{name}.json", "w").write(json.dumps({"auth_public_keys": keys}))
-  EOF
+  control-agent-server jwt key qa-pool --issuer https://qa-f03-issuer.example --audience qa-f03-pool --scope api --scope init
+  control-agent-server jwt key qa-srv --issuer https://qa-f03-issuer.example --audience qa-f03-server-42
+  SRV_KEY=$(control-agent-server jwt public qa-srv --print)
+  POOL_AS_SRV=$(control-agent-server jwt public qa-pool --kid qa-srv --print)
+  SRV_PRIVATE=$(control-agent-server jwt public qa-srv --format init-key-with-private-material --print)
+  jq -n --argjson a "$SRV_KEY" '{auth_public_keys: [$a]}' > "$F03_JWT/deliver.json"
+  jq -n --argjson a "$SRV_KEY" --argjson b "$POOL_AS_SRV" '{auth_public_keys: [$a, $b]}' > "$F03_JWT/dup-kid.json"
+  jq -n --argjson a "$SRV_PRIVATE" '{auth_public_keys: [$a]}' > "$F03_JWT/private-key.json"
+  unset SRV_PRIVATE
   ```
 - Bullets run top to bottom on this one run. The dormant-state bullets come
   first; `F03.init-success` is the one-way transition to `ready` and delivers
@@ -506,16 +486,14 @@ Preconditions:
   retry with `qa-open-key` reaches the one-shot 400.
 - **Delivered public keys are validated (`F03.init-public-keys-validation`).** A second dormant pod booted with the pool key (`kid` `qa-pool`, audience `qa-f03-pool`, scopes `api` and `init`), initialized with an `init`-scope pool token as an orchestrator would; stopped at the end of the bullet.
   ```sh
-  POOL=$(control-agent-server launch --new --no-auth --deferred-init --name f03-pool-check --env OH_AUTH_PUBLIC_KEYS_0_KID=qa-pool \
-    --env "OH_AUTH_PUBLIC_KEYS_0_PUBLIC_KEY=$(cat "$F03_JWT/pool.public.pem")" --env OH_AUTH_PUBLIC_KEYS_0_ISSUER=https://qa-f03-issuer.example \
-    --env OH_AUTH_PUBLIC_KEYS_0_AUDIENCE=qa-f03-pool --env OH_AUTH_PUBLIC_KEYS_0_SCOPES_0=api --env OH_AUTH_PUBLIC_KEYS_0_SCOPES_1=init --print-run)
+  POOL=$(control-agent-server launch --new --no-auth --deferred-init --name f03-pool-check --jwt-key qa-pool --print-run)
   trap 'control-agent-server stop --run "$POOL" >/dev/null' EXIT
-  INIT_TOK=$("$QA_F03_PYTHON" -I -W ignore "$F03_JWT/jwt.py" token "$F03_JWT" pool qa-pool qa-f03-pool init)
-  control-agent-server api POST /api/init --run "$POOL" --auth none --header "Authorization: Bearer $INIT_TOK" --json-file "$F03_JWT/dup-kid.json" \
+  INIT_TOK=$(control-agent-server jwt token qa-pool --scope init --print)
+  control-agent-server api POST /api/init --run "$POOL" --jwt "$INIT_TOK" --json-file "$F03_JWT/dup-kid.json" \
     --expect 422 --check detail.0.msg contains 'unique kid values' --save F03.init-public-keys-validation/duplicate-kid
-  control-agent-server api POST /api/init --run "$POOL" --auth none --header "Authorization: Bearer $INIT_TOK" --json-file "$F03_JWT/private-key.json" \
+  control-agent-server api POST /api/init --run "$POOL" --jwt "$INIT_TOK" --json-file "$F03_JWT/private-key.json" \
     --expect 422 --check detail.0.msg contains 'must not contain private key material' --save F03.init-public-keys-validation/private-key
-  control-agent-server api POST /api/init --run "$POOL" --auth none --header "Authorization: Bearer $INIT_TOK" --json '{"auth_public_keys":[]}' \
+  control-agent-server api POST /api/init --run "$POOL" --jwt "$INIT_TOK" --json '{"auth_public_keys":[]}' \
     --expect 422 --check detail contains 'without any credential' --save F03.init-public-keys-validation/empty-keys
   control-agent-server api GET /api/init --run "$POOL" --auth none --check state eq dormant --check error missing
   control-agent-server api GET /api/conversations/count --run "$POOL" --auth none --expect 503
@@ -531,18 +509,16 @@ Preconditions:
   and the gate still answers 503.
 - **Delivered public keys replace the boot keys (`F03.init-delivered-public-keys`).** Another pool pod, initialized with `deliver.json`; stopped at the end of the bullet.
   ```sh
-  POOL=$(control-agent-server launch --new --no-auth --deferred-init --name f03-pool-deliver --env OH_AUTH_PUBLIC_KEYS_0_KID=qa-pool \
-    --env "OH_AUTH_PUBLIC_KEYS_0_PUBLIC_KEY=$(cat "$F03_JWT/pool.public.pem")" --env OH_AUTH_PUBLIC_KEYS_0_ISSUER=https://qa-f03-issuer.example \
-    --env OH_AUTH_PUBLIC_KEYS_0_AUDIENCE=qa-f03-pool --env OH_AUTH_PUBLIC_KEYS_0_SCOPES_0=api --env OH_AUTH_PUBLIC_KEYS_0_SCOPES_1=init --print-run)
+  POOL=$(control-agent-server launch --new --no-auth --deferred-init --name f03-pool-deliver --jwt-key qa-pool --print-run)
   trap 'control-agent-server stop --run "$POOL" >/dev/null' EXIT
-  INIT_TOK=$("$QA_F03_PYTHON" -I -W ignore "$F03_JWT/jwt.py" token "$F03_JWT" pool qa-pool qa-f03-pool init)
-  POOL_TOK=$("$QA_F03_PYTHON" -I -W ignore "$F03_JWT/jwt.py" token "$F03_JWT" pool qa-pool qa-f03-pool api)
-  SRV_TOK=$("$QA_F03_PYTHON" -I -W ignore "$F03_JWT/jwt.py" token "$F03_JWT" srv qa-srv qa-f03-server-42 api)
-  control-agent-server api POST /api/init --run "$POOL" --auth none --header "Authorization: Bearer $INIT_TOK" --json-file "$F03_JWT/deliver.json" \
+  INIT_TOK=$(control-agent-server jwt token qa-pool --scope init --print)
+  POOL_TOK=$(control-agent-server jwt token qa-pool --scope api --print)
+  SRV_TOK=$(control-agent-server jwt token qa-srv --print)
+  control-agent-server api POST /api/init --run "$POOL" --jwt "$INIT_TOK" --json-file "$F03_JWT/deliver.json" \
     --expect 200 --check state eq ready --save F03.init-delivered-public-keys/init
-  control-agent-server api GET /api/conversations/count --run "$POOL" --auth none --header "Authorization: Bearer $SRV_TOK" --expect 200 \
+  control-agent-server api GET /api/conversations/count --run "$POOL" --jwt "$SRV_TOK" --expect 200 \
     --save F03.init-delivered-public-keys/delivered-token
-  control-agent-server api GET /api/conversations/count --run "$POOL" --auth none --header "Authorization: Bearer $POOL_TOK" --expect 401 \
+  control-agent-server api GET /api/conversations/count --run "$POOL" --jwt "$POOL_TOK" --expect 401 \
     --save F03.init-delivered-public-keys/boot-token
   control-agent-server api GET /api/conversations/count --run "$POOL" --auth none --expect 401
   control-agent-server stop --run "$POOL"
@@ -554,17 +530,15 @@ Preconditions:
   no credential.
 - **No delivered keys keeps the boot keys (`F03.init-keeps-boot-public-keys`).** A third pool pod, initialized with an empty body; stopped at the end of the bullet.
   ```sh
-  POOL=$(control-agent-server launch --new --no-auth --deferred-init --name f03-pool-keep --env OH_AUTH_PUBLIC_KEYS_0_KID=qa-pool \
-    --env "OH_AUTH_PUBLIC_KEYS_0_PUBLIC_KEY=$(cat "$F03_JWT/pool.public.pem")" --env OH_AUTH_PUBLIC_KEYS_0_ISSUER=https://qa-f03-issuer.example \
-    --env OH_AUTH_PUBLIC_KEYS_0_AUDIENCE=qa-f03-pool --env OH_AUTH_PUBLIC_KEYS_0_SCOPES_0=api --env OH_AUTH_PUBLIC_KEYS_0_SCOPES_1=init --print-run)
+  POOL=$(control-agent-server launch --new --no-auth --deferred-init --name f03-pool-keep --jwt-key qa-pool --print-run)
   trap 'control-agent-server stop --run "$POOL" >/dev/null' EXIT
-  INIT_TOK=$("$QA_F03_PYTHON" -I -W ignore "$F03_JWT/jwt.py" token "$F03_JWT" pool qa-pool qa-f03-pool init)
-  POOL_TOK=$("$QA_F03_PYTHON" -I -W ignore "$F03_JWT/jwt.py" token "$F03_JWT" pool qa-pool qa-f03-pool api)
-  SRV_TOK=$("$QA_F03_PYTHON" -I -W ignore "$F03_JWT/jwt.py" token "$F03_JWT" srv qa-srv qa-f03-server-42 api)
-  control-agent-server api POST /api/init --run "$POOL" --auth none --header "Authorization: Bearer $INIT_TOK" --json '{}' --expect 200 --check state eq ready
-  control-agent-server api GET /api/conversations/count --run "$POOL" --auth none --header "Authorization: Bearer $POOL_TOK" --expect 200 \
+  INIT_TOK=$(control-agent-server jwt token qa-pool --scope init --print)
+  POOL_TOK=$(control-agent-server jwt token qa-pool --scope api --print)
+  SRV_TOK=$(control-agent-server jwt token qa-srv --print)
+  control-agent-server api POST /api/init --run "$POOL" --jwt "$INIT_TOK" --json '{}' --expect 200 --check state eq ready
+  control-agent-server api GET /api/conversations/count --run "$POOL" --jwt "$POOL_TOK" --expect 200 \
     --save F03.init-keeps-boot-public-keys/boot-token
-  control-agent-server api GET /api/conversations/count --run "$POOL" --auth none --header "Authorization: Bearer $SRV_TOK" --expect 401
+  control-agent-server api GET /api/conversations/count --run "$POOL" --jwt "$SRV_TOK" --expect 401
   control-agent-server api GET /api/conversations/count --run "$POOL" --auth none --expect 401
   control-agent-server stop --run "$POOL"
   unset INIT_TOK POOL_TOK SRV_TOK
@@ -574,16 +548,14 @@ Preconditions:
   given (`qa-srv`) does not, and no credential is 401.
 - **Delivered session keys drop the boot keys (`F03.init-session-keys-drop-boot-public-keys`).** A fourth pool pod, initialized with only a session key; stopped at the end of the bullet.
   ```sh
-  POOL=$(control-agent-server launch --new --no-auth --deferred-init --name f03-pool-session --env OH_AUTH_PUBLIC_KEYS_0_KID=qa-pool \
-    --env "OH_AUTH_PUBLIC_KEYS_0_PUBLIC_KEY=$(cat "$F03_JWT/pool.public.pem")" --env OH_AUTH_PUBLIC_KEYS_0_ISSUER=https://qa-f03-issuer.example \
-    --env OH_AUTH_PUBLIC_KEYS_0_AUDIENCE=qa-f03-pool --env OH_AUTH_PUBLIC_KEYS_0_SCOPES_0=api --env OH_AUTH_PUBLIC_KEYS_0_SCOPES_1=init --print-run)
+  POOL=$(control-agent-server launch --new --no-auth --deferred-init --name f03-pool-session --jwt-key qa-pool --print-run)
   trap 'control-agent-server stop --run "$POOL" >/dev/null' EXIT
-  INIT_TOK=$("$QA_F03_PYTHON" -I -W ignore "$F03_JWT/jwt.py" token "$F03_JWT" pool qa-pool qa-f03-pool init)
-  POOL_TOK=$("$QA_F03_PYTHON" -I -W ignore "$F03_JWT/jwt.py" token "$F03_JWT" pool qa-pool qa-f03-pool api)
-  control-agent-server api POST /api/init --run "$POOL" --auth none --header "Authorization: Bearer $INIT_TOK" \
+  INIT_TOK=$(control-agent-server jwt token qa-pool --scope init --print)
+  POOL_TOK=$(control-agent-server jwt token qa-pool --scope api --print)
+  control-agent-server api POST /api/init --run "$POOL" --jwt "$INIT_TOK" \
     --json '{"session_api_keys":["qa-f03-pool-session-key"]}' --expect 200 --check state eq ready
   control-agent-server api GET /api/conversations/count --run "$POOL" --auth none --header 'X-Session-API-Key: qa-f03-pool-session-key' --expect 200
-  control-agent-server api GET /api/conversations/count --run "$POOL" --auth none --header "Authorization: Bearer $POOL_TOK" --expect 401 \
+  control-agent-server api GET /api/conversations/count --run "$POOL" --jwt "$POOL_TOK" --expect 401 \
     --save F03.init-session-keys-drop-boot-public-keys/boot-token
   control-agent-server stop --run "$POOL"
   unset INIT_TOK POOL_TOK

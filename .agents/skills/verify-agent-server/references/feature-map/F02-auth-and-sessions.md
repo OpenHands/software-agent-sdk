@@ -203,7 +203,7 @@ Preconditions:
   KEY=$(cat "$AGENT_SERVER_VERIFY_RUN/private/session_api_key")
   control-agent-server api GET "/api/conversations/$CID" --auth none --cookie "oh_workspace_session_key=$KEY" --expect 401 --save F02.http-header-only/cookie
   control-agent-server api GET /api/conversations/count --auth none --query "session_api_key=$KEY" --expect 401 --save F02.http-header-only/query
-  control-agent-server api GET /api/conversations/count --auth none --header "Authorization: Bearer $KEY" --expect 401 --save F02.http-header-only/bearer
+  control-agent-server api GET /api/conversations/count --jwt "$KEY" --expect 401 --save F02.http-header-only/bearer
   control-agent-server api GET "/api/conversations/$CID" --expect 200 --check id eq "$CID"
   unset KEY
   ```
@@ -573,80 +573,35 @@ Preconditions:
   https`) gets `SameSite=none; Secure; Partitioned`, like loopback.
 
 - **Signed bearer tokens (`F02.jwt-bearer`).** An issuer holds the private
-  keys; the server gets only the public ones. `jwt.py` (written here, run
-  with the checkout's Python and its `joserfc`) generates an EC P-384 key, an
-  Ed25519 key and an unrelated P-384 key under `$F02/jwt-keys`, and mints one
-  token per variant: `ok` is ES384 with `kid: qa-ec`, `iss:
-  https://qa-issuer.example`, `aud: qa-agent-server`, `scope: api`,
-  `nbf` now and `exp` in five minutes; `ed` is the same claims as EdDSA with
-  `kid: qa-ed`; every other variant changes exactly one thing. The run
-  restarts with both public keys (the EC one as PEM, the Ed25519 one as a
-  JWK) and keeps its session key; a second server gets only the EC key.
+  keys; the server gets only the public ones. `jwt key` generates an EC
+  P-384 key (`qa-ec`), an Ed25519 key (`qa-ed`) and an unrelated P-384 key
+  (`qa-other`), all with issuer `https://qa-issuer.example` and audience
+  `qa-agent-server`, and `jwt token` mints a token per check: by default
+  ES384 (EdDSA for `qa-ed`) with the key's `kid`, `scope: api`, `nbf` now
+  and `exp` in five minutes; each rejection token changes exactly one thing.
+  The run restarts trusting both public keys (`--jwt-key`: the EC one as
+  PEM, the Ed25519 one as a JWK) and keeps its session key; a second server
+  trusts only the EC key.
   ```sh
-  cat > "$F02/jwt.py" <<'EOF'
-  # jwt.py keygen DIR | jwt.py token DIR VARIANT
-  import base64, hashlib, hmac, json, sys, time
-  from pathlib import Path
-  from joserfc import jwk, jwt
-  cmd, d = sys.argv[1], Path(sys.argv[2])
-  if cmd == "keygen":
-      d.mkdir(parents=True, exist_ok=True)
-      for name, key in (("ec", jwk.ECKey.generate_key("P-384")), ("ed", jwk.OKPKey.generate_key("Ed25519")), ("other", jwk.ECKey.generate_key("P-384"))):
-          (d / f"{name}.private.json").write_text(json.dumps(key.as_dict(private=True)))
-          (d / f"{name}.public.pem").write_bytes(key.as_pem(private=False))
-          (d / f"{name}.public.json").write_text(json.dumps(key.as_dict(private=False)))
-      sys.exit(0)
-  v = sys.argv[3]
-  now = int(time.time())
-  claims = {"iss": "https://qa-issuer.example", "aud": "qa-agent-server", "sub": "qa-f02-user", "scope": "api", "nbf": now - 5, "exp": now + 300}
-  keyname, alg, kid = "ec", "ES384", "qa-ec"
-  if v == "ed": keyname, alg, kid = "ed", "EdDSA", "qa-ed"
-  elif v == "expired": claims.update(nbf=now - 600, exp=now - 300)
-  elif v == "not-yet": claims.update(nbf=now + 600, exp=now + 900)
-  elif v == "wrong-iss": claims["iss"] = "https://qa-other-issuer.example"
-  elif v == "wrong-aud": claims["aud"] = "qa-other-audience"
-  elif v == "unknown-kid": kid = "qa-unknown"
-  elif v == "wrong-key": keyname = "other"
-  elif v == "no-scope": del claims["scope"]
-  elif v == "init-scope": claims["scope"] = "init"
-  elif v == "api-init-scope": claims["scope"] = "api init"
-  elif v == "too-long": claims["exp"] = now + 7200
-  elif v == "no-exp": del claims["exp"]
-  elif v not in ("ok", "none", "hs256"): sys.exit(f"unknown variant {v}")
-  seg = lambda o: base64.urlsafe_b64encode(json.dumps(o).encode()).rstrip(b"=").decode()
-  if v == "none":
-      print(f"{seg({'alg': 'none', 'kid': kid})}.{seg(claims)}.")
-  elif v == "hs256":  # forged with the public key as the HMAC secret
-      signing = f"{seg({'alg': 'HS256', 'kid': kid, 'typ': 'JWT'})}.{seg(claims)}"
-      mac = hmac.new((d / "ec.public.pem").read_bytes(), signing.encode(), hashlib.sha256).digest()
-      print(f"{signing}.{base64.urlsafe_b64encode(mac).rstrip(b'=').decode()}")
-  else:
-      key = jwk.import_key(json.loads((d / f"{keyname}.private.json").read_text()))
-      print(jwt.encode({"alg": alg, "kid": kid}, claims, key, algorithms=[alg]))
-  EOF
-  QA_F02_PYTHON="$(jq -r .checkout "$AGENT_SERVER_VERIFY_RUN/run.json")/.venv/bin/python"
-  "$QA_F02_PYTHON" -I -W ignore "$F02/jwt.py" keygen "$F02/jwt-keys"
-  control-agent-server restart --env OH_AUTH_PUBLIC_KEYS_0_KID=qa-ec --env "OH_AUTH_PUBLIC_KEYS_0_PUBLIC_KEY=$(cat "$F02/jwt-keys/ec.public.pem")" \
-    --env OH_AUTH_PUBLIC_KEYS_0_ISSUER=https://qa-issuer.example --env OH_AUTH_PUBLIC_KEYS_0_AUDIENCE=qa-agent-server \
-    --env OH_AUTH_PUBLIC_KEYS_1_KID=qa-ed --env "OH_AUTH_PUBLIC_KEYS_1_PUBLIC_KEY=$(cat "$F02/jwt-keys/ed.public.json")" \
-    --env OH_AUTH_PUBLIC_KEYS_1_ISSUER=https://qa-issuer.example --env OH_AUTH_PUBLIC_KEYS_1_AUDIENCE=qa-agent-server
-  TOK=$("$QA_F02_PYTHON" -I -W ignore "$F02/jwt.py" token "$F02/jwt-keys" ok)
-  control-agent-server api GET "/api/conversations/$CID" --auth none --header "Authorization: Bearer $TOK" --expect 200 --check id eq "$CID" --save F02.jwt-bearer/es384
-  control-agent-server api GET /api/conversations/search --auth none --header "Authorization: Bearer $TOK" --expect 200 --check items len-ge 1
-  TOK=$("$QA_F02_PYTHON" -I -W ignore "$F02/jwt.py" token "$F02/jwt-keys" ed)
-  control-agent-server api GET /api/conversations/count --auth none --header "Authorization: Bearer $TOK" --expect 200 --check . ge 1 --save F02.jwt-bearer/eddsa
+  control-agent-server jwt key qa-ec
+  control-agent-server jwt key qa-ed --alg EdDSA
+  control-agent-server jwt key qa-other
+  control-agent-server restart --jwt-key qa-ec --jwt-key qa-ed
+  TOK=$(control-agent-server jwt token qa-ec --print)
+  control-agent-server api GET "/api/conversations/$CID" --jwt "$TOK" --expect 200 --check id eq "$CID" --save F02.jwt-bearer/es384
+  control-agent-server api GET /api/conversations/search --jwt "$TOK" --expect 200 --check items len-ge 1
+  TOK=$(control-agent-server jwt token qa-ed --print)
+  control-agent-server api GET /api/conversations/count --jwt "$TOK" --expect 200 --check . ge 1 --save F02.jwt-bearer/eddsa
   control-agent-server api GET /api/conversations/count --auth none --expect 401
   control-agent-server api GET /api/conversations/count --expect 200
   control-agent-server api GET /openapi.json --auth none --max-chars 200 --check components.securitySchemes.HTTPBearer.scheme eq bearer \
     --check components.securitySchemes.APIKeyHeader.name eq X-Session-API-Key
-  JWTONLY=$(control-agent-server launch --new --no-auth --name f02-jwt-only --env OH_AUTH_PUBLIC_KEYS_0_KID=qa-ec \
-    --env "OH_AUTH_PUBLIC_KEYS_0_PUBLIC_KEY=$(cat "$F02/jwt-keys/ec.public.pem")" \
-    --env OH_AUTH_PUBLIC_KEYS_0_ISSUER=https://qa-issuer.example --env OH_AUTH_PUBLIC_KEYS_0_AUDIENCE=qa-agent-server --print-run)
+  JWTONLY=$(control-agent-server launch --new --no-auth --name f02-jwt-only --jwt-key qa-ec --print-run)
   trap 'control-agent-server stop --run "$JWTONLY" >/dev/null' EXIT
   control-agent-server api GET /api/conversations/count --run "$JWTONLY" --auth none --expect 401 --check detail eq Unauthorized --save F02.jwt-bearer/jwt-only-no-credential
-  TOK=$("$QA_F02_PYTHON" -I -W ignore "$F02/jwt.py" token "$F02/jwt-keys" ok)
-  control-agent-server api GET /api/conversations/count --run "$JWTONLY" --auth none --header "Authorization: Bearer $TOK" --expect 200 --save F02.jwt-bearer/jwt-only-token
-  control-agent-server api GET /api/settings --run "$JWTONLY" --auth none --header "Authorization: Bearer $TOK" --expect 200
+  TOK=$(control-agent-server jwt token qa-ec --print)
+  control-agent-server api GET /api/conversations/count --run "$JWTONLY" --jwt "$TOK" --expect 200 --save F02.jwt-bearer/jwt-only-token
+  control-agent-server api GET /api/settings --run "$JWTONLY" --jwt "$TOK" --expect 200
   control-agent-server stop --run "$JWTONLY"
   unset TOK
   ```
@@ -661,21 +616,20 @@ Preconditions:
 
   Requires: `F02.jwt-bearer`
   ```sh
-  jwt_status() { control-agent-server api GET /api/conversations/count --auth none --header "Authorization: Bearer $("$QA_F02_PYTHON" -I -W ignore "$F02/jwt.py" token "$F02/jwt-keys" "$1")" --expect "$2" --check-header set-cookie missing "${@:3}"; }
-  jwt_status ok 200
-  jwt_status expired 401 --check detail eq Unauthorized --save F02.jwt-reject/expired
-  jwt_status not-yet 401
-  jwt_status wrong-iss 401 --save F02.jwt-reject/wrong-iss
-  jwt_status wrong-aud 401 --save F02.jwt-reject/wrong-aud
-  jwt_status unknown-kid 401 --save F02.jwt-reject/unknown-kid
-  jwt_status wrong-key 401 --save F02.jwt-reject/wrong-signing-key
-  jwt_status none 401 --save F02.jwt-reject/alg-none
-  jwt_status hs256 401 --save F02.jwt-reject/hs256-public-key
-  jwt_status no-scope 401 --save F02.jwt-reject/no-scope
-  jwt_status init-scope 401 --save F02.jwt-reject/init-scope
-  jwt_status api-init-scope 401 --save F02.jwt-reject/scope-not-allowed-by-key
-  jwt_status too-long 401 --save F02.jwt-reject/lifetime-over-max
-  jwt_status no-exp 401
+  control-agent-server api GET /api/conversations/count --jwt "$(control-agent-server jwt token qa-ec --print)" --expect 200 --check-header set-cookie missing
+  control-agent-server api GET /api/conversations/count --jwt "$(control-agent-server jwt token qa-ec --expired --print)" --expect 401 --check-header set-cookie missing --check detail eq Unauthorized --save F02.jwt-reject/expired
+  control-agent-server api GET /api/conversations/count --jwt "$(control-agent-server jwt token qa-ec --not-yet --print)" --expect 401 --check-header set-cookie missing
+  control-agent-server api GET /api/conversations/count --jwt "$(control-agent-server jwt token qa-ec --issuer https://qa-other-issuer.example --print)" --expect 401 --check-header set-cookie missing --save F02.jwt-reject/wrong-iss
+  control-agent-server api GET /api/conversations/count --jwt "$(control-agent-server jwt token qa-ec --audience qa-other-audience --print)" --expect 401 --check-header set-cookie missing --save F02.jwt-reject/wrong-aud
+  control-agent-server api GET /api/conversations/count --jwt "$(control-agent-server jwt token qa-ec --kid qa-unknown --print)" --expect 401 --check-header set-cookie missing --save F02.jwt-reject/unknown-kid
+  control-agent-server api GET /api/conversations/count --jwt "$(control-agent-server jwt token qa-ec --sign-with qa-other --print)" --expect 401 --check-header set-cookie missing --save F02.jwt-reject/wrong-signing-key
+  control-agent-server api GET /api/conversations/count --jwt "$(control-agent-server jwt token qa-ec --forge none --print)" --expect 401 --check-header set-cookie missing --save F02.jwt-reject/alg-none
+  control-agent-server api GET /api/conversations/count --jwt "$(control-agent-server jwt token qa-ec --forge hs256-public-key --print)" --expect 401 --check-header set-cookie missing --save F02.jwt-reject/hs256-public-key
+  control-agent-server api GET /api/conversations/count --jwt "$(control-agent-server jwt token qa-ec --no-scope --print)" --expect 401 --check-header set-cookie missing --save F02.jwt-reject/no-scope
+  control-agent-server api GET /api/conversations/count --jwt "$(control-agent-server jwt token qa-ec --scope init --print)" --expect 401 --check-header set-cookie missing --save F02.jwt-reject/init-scope
+  control-agent-server api GET /api/conversations/count --jwt "$(control-agent-server jwt token qa-ec --scope api --scope init --print)" --expect 401 --check-header set-cookie missing --save F02.jwt-reject/scope-not-allowed-by-key
+  control-agent-server api GET /api/conversations/count --jwt "$(control-agent-server jwt token qa-ec --ttl 7200 --print)" --expect 401 --check-header set-cookie missing --save F02.jwt-reject/lifetime-over-max
+  control-agent-server api GET /api/conversations/count --jwt "$(control-agent-server jwt token qa-ec --no-exp --print)" --expect 401 --check-header set-cookie missing
   control-agent-server api GET /api/conversations/count --auth none --header 'Authorization: Bearer qa-f02-not-a-jwt' --expect 401
   control-agent-server logs --grep 'Bearer token rejected' --expect-min 5
   ```
@@ -697,23 +651,23 @@ Preconditions:
   Requires: `F02.jwt-bearer`
   Needs: `tmux`
   ```sh
-  TOK=$("$QA_F02_PYTHON" -I -W ignore "$F02/jwt.py" token "$F02/jwt-keys" ok)
-  EXP=$("$QA_F02_PYTHON" -I -W ignore "$F02/jwt.py" token "$F02/jwt-keys" expired)
-  INIT=$("$QA_F02_PYTHON" -I -W ignore "$F02/jwt.py" token "$F02/jwt-keys" init-scope)
-  control-agent-server ws listen "/sockets/events/$CID" --auth none --send '{"type":"auth","token":"'"$TOK"'"}' \
+  TOK=$(control-agent-server jwt token qa-ec --print)
+  EXP=$(control-agent-server jwt token qa-ec --expired --print)
+  INIT=$(control-agent-server jwt token qa-ec --scope init --print)
+  control-agent-server ws listen "/sockets/events/$CID" --jwt "$TOK" \
     --until-kind ConversationStateUpdateEvent --duration 15 --expect-kind ConversationStateUpdateEvent --save F02.jwt-websockets/events-first-frame
-  control-agent-server ws listen "/sockets/session/$CID" --auth none --send '{"type":"auth","token":"'"$TOK"'"}' \
+  control-agent-server ws listen "/sockets/session/$CID" --jwt "$TOK" \
     --count 1 --expect-kind sync --expect-open --save F02.jwt-websockets/session-first-frame
-  control-agent-server ws listen /sockets/bash-events --auth none --send '{"type":"auth","token":"'"$TOK"'"}' \
+  control-agent-server ws listen /sockets/bash-events --jwt "$TOK" \
     --send '{"command":"echo qa-f02-jwt-bash"}' --until-kind BashOutput --duration 20 --expect-kind BashCommand --save F02.jwt-websockets/bash-first-frame
-  control-agent-server ws listen "/sockets/events/$CID" --auth none --header "Authorization: Bearer $TOK" \
+  control-agent-server ws listen "/sockets/events/$CID" --jwt "$TOK" --auth header \
     --until-kind ConversationStateUpdateEvent --duration 15 --expect-kind ConversationStateUpdateEvent --save F02.jwt-websockets/events-bearer-header
-  control-agent-server ws listen "/sockets/session/$CID" --auth none --send '{"type":"auth","token":"'"$EXP"'"}' --duration 10 \
+  control-agent-server ws listen "/sockets/session/$CID" --jwt "$EXP" --duration 10 \
     --expect-close 4001 --expect-frames 0 --save F02.jwt-websockets/expired-first-frame
-  control-agent-server ws listen "/sockets/events/$CID" --auth none --send '{"type":"auth","token":"'"$INIT"'"}' --duration 10 --expect-close 4001
+  control-agent-server ws listen "/sockets/events/$CID" --jwt "$INIT" --duration 10 --expect-close 4001
   control-agent-server ws listen "/sockets/events/$CID" --auth none --send '{"type":"auth","session_api_key":"'"$TOK"'"}' --duration 10 \
     --expect-close 4001 --save F02.jwt-websockets/token-as-session-key
-  control-agent-server ws listen "/sockets/events/$CID" --auth none --header "Authorization: Bearer $EXP" --duration 5 --expect-reject 403
+  control-agent-server ws listen "/sockets/events/$CID" --jwt "$EXP" --auth header --duration 5 --expect-reject 403
   control-agent-server ws listen "/sockets/events/$CID" --auth none --query "session_api_key=$TOK" --duration 5 --expect-reject 403 \
     --save F02.jwt-websockets/token-in-query
   unset TOK EXP INIT
@@ -733,14 +687,14 @@ Preconditions:
 
   Requires: `F02.jwt-bearer`
   ```sh
-  TOK=$("$QA_F02_PYTHON" -I -W ignore "$F02/jwt.py" token "$F02/jwt-keys" ok)
-  EXP=$("$QA_F02_PYTHON" -I -W ignore "$F02/jwt.py" token "$F02/jwt-keys" expired)
-  control-agent-server api GET "/api/conversations/$CID/workspace/qa-f02.html" --auth none --header "Authorization: Bearer $TOK" --expect 200 \
+  TOK=$(control-agent-server jwt token qa-ec --print)
+  EXP=$(control-agent-server jwt token qa-ec --expired --print)
+  control-agent-server api GET "/api/conversations/$CID/workspace/qa-f02.html" --jwt "$TOK" --expect 200 \
     --save F02.jwt-workspace-session/file-bearer
-  control-agent-server api POST /api/auth/workspace-session --auth none --header "Authorization: Bearer $EXP" --expect 401 \
+  control-agent-server api POST /api/auth/workspace-session --jwt "$EXP" --expect 401 \
     --check-header set-cookie missing --save F02.jwt-workspace-session/expired-mint
   control-agent-server api GET "/api/conversations/$CID/workspace/qa-f02.html" --auth none --jar qa-f02-jwt --expect 401
-  control-agent-server api POST /api/auth/workspace-session --auth none --header "Authorization: Bearer $TOK" --jar qa-f02-jwt --expect 204 \
+  control-agent-server api POST /api/auth/workspace-session --jwt "$TOK" --jar qa-f02-jwt --expect 204 \
     --check-header set-cookie contains oh_workspace_session_key= --check-header set-cookie matches 'Max-Age=([1-9][0-9]|[12][0-9][0-9]|300);' \
     --save F02.jwt-workspace-session/mint
   control-agent-server api GET "/api/conversations/$CID/workspace/qa-f02.html" --auth none --jar qa-f02-jwt --expect 200 \
@@ -757,13 +711,13 @@ Preconditions:
 
   Requires: `F02.jwt-bearer`
   ```sh
-  TOK=$("$QA_F02_PYTHON" -I -W ignore "$F02/jwt.py" token "$F02/jwt-keys" ok)
-  control-agent-server api GET /v1/models --auth none --header "Authorization: Bearer $TOK" --expect 200 --check object eq list \
+  TOK=$(control-agent-server jwt token qa-ec --print)
+  control-agent-server api GET /v1/models --jwt "$TOK" --expect 200 --check object eq list \
     --save F02.jwt-v1-gateway/models
   control-agent-server api GET /v1/models --auth bearer --expect 200
-  control-agent-server api GET /v1/models --auth none --header "Authorization: Bearer $("$QA_F02_PYTHON" -I -W ignore "$F02/jwt.py" token "$F02/jwt-keys" expired)" \
+  control-agent-server api GET /v1/models --jwt "$(control-agent-server jwt token qa-ec --expired --print)" \
     --expect 401 --save F02.jwt-v1-gateway/expired
-  control-agent-server api GET /v1/models --auth none --header "Authorization: Bearer $("$QA_F02_PYTHON" -I -W ignore "$F02/jwt.py" token "$F02/jwt-keys" init-scope)" --expect 401
+  control-agent-server api GET /v1/models --jwt "$(control-agent-server jwt token qa-ec --scope init --print)" --expect 401
   control-agent-server api GET /v1/models --auth none --expect 401
   unset TOK
   ```
@@ -771,26 +725,25 @@ Preconditions:
   JWT: the `ok` token and the session key both list the models, while an
   expired token, an `init`-scope token and no credential are 401.
 - **The `init` scope opens `POST /api/init` (`F02.jwt-init-scope`).** A
-  second, dormant server whose EC key allows both scopes.
+  second, dormant server trusting `qa-ec-init`, an EC key allowed both
+  scopes.
 
   Requires: `F02.jwt-bearer`
   ```sh
-  DORMANT=$(control-agent-server launch --new --no-auth --deferred-init --name f02-jwt-init --env OH_AUTH_PUBLIC_KEYS_0_KID=qa-ec \
-    --env "OH_AUTH_PUBLIC_KEYS_0_PUBLIC_KEY=$(cat "$F02/jwt-keys/ec.public.pem")" \
-    --env OH_AUTH_PUBLIC_KEYS_0_ISSUER=https://qa-issuer.example --env OH_AUTH_PUBLIC_KEYS_0_AUDIENCE=qa-agent-server \
-    --env OH_AUTH_PUBLIC_KEYS_0_SCOPES_0=api --env OH_AUTH_PUBLIC_KEYS_0_SCOPES_1=init --print-run)
+  control-agent-server jwt key qa-ec-init --scope api --scope init
+  DORMANT=$(control-agent-server launch --new --no-auth --deferred-init --name f02-jwt-init --jwt-key qa-ec-init --print-run)
   trap 'control-agent-server stop --run "$DORMANT" >/dev/null' EXIT
-  API_TOK=$("$QA_F02_PYTHON" -I -W ignore "$F02/jwt.py" token "$F02/jwt-keys" ok)
-  INIT_TOK=$("$QA_F02_PYTHON" -I -W ignore "$F02/jwt.py" token "$F02/jwt-keys" init-scope)
+  API_TOK=$(control-agent-server jwt token qa-ec-init --scope api --print)
+  INIT_TOK=$(control-agent-server jwt token qa-ec-init --scope init --print)
   control-agent-server api GET /api/init --run "$DORMANT" --auth none --check state eq dormant
   control-agent-server api POST /api/init --run "$DORMANT" --auth none --json '{}' --expect 401
-  control-agent-server api POST /api/init --run "$DORMANT" --auth none --header "Authorization: Bearer $API_TOK" --json '{}' --expect 401 --save F02.jwt-init-scope/api-scope
-  control-agent-server api POST /api/init --run "$DORMANT" --auth none --header "Authorization: Bearer $INIT_TOK" --json '{"bogus":1}' --expect 422 --check 'detail.0.type' eq extra_forbidden
+  control-agent-server api POST /api/init --run "$DORMANT" --jwt "$API_TOK" --json '{}' --expect 401 --save F02.jwt-init-scope/api-scope
+  control-agent-server api POST /api/init --run "$DORMANT" --jwt "$INIT_TOK" --json '{"bogus":1}' --expect 422 --check 'detail.0.type' eq extra_forbidden
   control-agent-server api GET /api/init --run "$DORMANT" --auth none --check state eq dormant
-  control-agent-server api POST /api/init --run "$DORMANT" --auth none --header "Authorization: Bearer $INIT_TOK" --json '{}' --expect 200 --save F02.jwt-init-scope/init-scope
+  control-agent-server api POST /api/init --run "$DORMANT" --jwt "$INIT_TOK" --json '{}' --expect 200 --save F02.jwt-init-scope/init-scope
   control-agent-server api GET /api/init --run "$DORMANT" --auth none --check state eq ready --until-ok 60
-  control-agent-server api GET /api/conversations/count --run "$DORMANT" --auth none --header "Authorization: Bearer $API_TOK" --expect 200
-  control-agent-server api GET /api/conversations/count --run "$DORMANT" --auth none --header "Authorization: Bearer $INIT_TOK" --expect 401
+  control-agent-server api GET /api/conversations/count --run "$DORMANT" --jwt "$API_TOK" --expect 200
+  control-agent-server api GET /api/conversations/count --run "$DORMANT" --jwt "$INIT_TOK" --expect 401
   control-agent-server api GET /api/conversations/count --run "$DORMANT" --auth none --expect 401
   control-agent-server stop --run "$DORMANT"
   unset API_TOK INIT_TOK

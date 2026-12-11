@@ -25,7 +25,7 @@ Routes: `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/responses`, `PO
 
 - `F30.models-list`: `GET /v1/models` lists one `{"id": "openhands_<profile>", "object": "model", "created": 0, "owned_by": "openhands"}` per saved LLM profile, sorted by id, and follows renames and deletes of profiles at once.
 - `F30.auth-bearer-or-header`: with session keys configured, all three routes accept the key as `Authorization: Bearer` or as `X-Session-API-Key`, and answer 401 `Unauthorized` to a missing or wrong key before the body is validated, while `/api/*` still refuses Bearer.
-- `F30.auth-jwt`: on a server with public keys configured (`OH_AUTH_PUBLIC_KEYS_N_*`), all three routes accept a signed `api`-scope JWT as `Authorization: Bearer`, beside the session key; an expired token, a wrong audience or an `init`-scope token gets 401 `Unauthorized` on `GET /v1/models`, and an expired token gets 401 on chat completions before the body is validated.
+- `F30.auth-jwt`: on a server with public keys configured (`OH_AUTH_PUBLIC_KEYS_N_*`), all three routes accept a signed `api`-scope JWT as `Authorization: Bearer`, beside the session key; an expired token, a wrong audience or an `init`-scope token gets 401 `Unauthorized` on all three, before the body is validated.
 - `F30.auth-open-without-keys`: a server with no session keys serves `/v1` without any credential and with any Bearer value.
 - `F30.chat-basic`: `POST /v1/chat/completions` on a real model returns a `chat.completion` whose single choice carries the agent's final answer with `finish_reason` `stop`, echoes the model, reports usage, and names a new finished conversation in `X-OpenHands-ServerConversation-ID`.
 - `F30.inner-gateway-run`: the inner gateway route runs a new user turn on an existing conversation and returns its final text and token use.
@@ -198,60 +198,46 @@ control-agent-server api GET /api/settings --check conversation_settings.confirm
   Every call gets past auth (the chat and responses calls reach the profile
   lookup and 404); the new server has no profiles, so the list is empty. The
   trap stops the second server even when a check fails.
-- **Signed bearer tokens (`F30.auth-jwt`).** A second server launched with
-  one EC P-384 public key (F02's JWT setup, cut down to the variants this
-  bullet needs); `jwt.py`, run with the checkout's Python and its
-  `joserfc`, mints an ES384 token with `kid: qa-ec`, `scope: api` and a
-  five-minute lifetime, and variants that change one claim.
+- **Signed bearer tokens (`F30.auth-jwt`).** A second server launched
+  trusting one EC P-384 key made with `jwt key` (`qa-f30`, the same kind of
+  key as `F02.jwt-bearer`); `jwt token` mints an ES384 token with
+  `scope: api` and a five-minute lifetime, and variants that change one
+  claim.
   ```sh
-  cat > "$F30/jwt.py" <<'EOF'
-  # jwt.py keygen DIR | jwt.py token DIR VARIANT  (ok, expired, wrong-aud, init-scope)
-  import json, sys, time
-  from pathlib import Path
-  from joserfc import jwk, jwt
-  cmd, d = sys.argv[1], Path(sys.argv[2])
-  if cmd == "keygen":
-      d.mkdir(parents=True, exist_ok=True)
-      key = jwk.ECKey.generate_key("P-384")
-      (d / "ec.private.json").write_text(json.dumps(key.as_dict(private=True)))
-      (d / "ec.public.pem").write_bytes(key.as_pem(private=False))
-      sys.exit(0)
-  now = int(time.time())
-  claims = {"iss": "https://qa-issuer.example", "aud": "qa-agent-server", "sub": "qa-user", "scope": "api", "nbf": now - 5, "exp": now + 300}
-  claims.update({"ok": {}, "expired": {"nbf": now - 600, "exp": now - 300}, "wrong-aud": {"aud": "qa-other-audience"}, "init-scope": {"scope": "init"}}[sys.argv[3]])
-  key = jwk.import_key(json.loads((d / "ec.private.json").read_text()))
-  print(jwt.encode({"alg": "ES384", "kid": "qa-ec"}, claims, key, algorithms=["ES384"]))
-  EOF
-  QA_F30_PYTHON="$(jq -r .checkout "$AGENT_SERVER_VERIFY_RUN/run.json")/.venv/bin/python"
-  "$QA_F30_PYTHON" -I -W ignore "$F30/jwt.py" keygen "$F30/jwt-keys"
-  jwt() { "$QA_F30_PYTHON" -I -W ignore "$F30/jwt.py" token "$F30/jwt-keys" "$1"; }
-  J=$(control-agent-server launch --new --name f30-jwt --env OH_AUTH_PUBLIC_KEYS_0_KID=qa-ec \
-    --env "OH_AUTH_PUBLIC_KEYS_0_PUBLIC_KEY=$(cat "$F30/jwt-keys/ec.public.pem")" \
-    --env OH_AUTH_PUBLIC_KEYS_0_ISSUER=https://qa-issuer.example --env OH_AUTH_PUBLIC_KEYS_0_AUDIENCE=qa-agent-server --print-run)
+  control-agent-server jwt key qa-f30
+  J=$(control-agent-server launch --new --name f30-jwt --jwt-key qa-f30 --print-run)
   trap 'control-agent-server stop --run "$J" >/dev/null || true' EXIT
-  control-agent-server api GET /v1/models --run "$J" --auth none --header "Authorization: Bearer $(jwt ok)" --expect 200 \
+  TOK=$(control-agent-server jwt token qa-f30 --print)
+  control-agent-server api GET /v1/models --run "$J" --jwt "$TOK" --expect 200 \
     --check object eq list --check data len-eq 0 --save F30.auth-jwt/models
-  control-agent-server api POST /v1/chat/completions --run "$J" --auth none --header "Authorization: Bearer $(jwt ok)" \
+  control-agent-server api POST /v1/chat/completions --run "$J" --jwt "$TOK" \
     --json '{"model": "openhands_qa-f30-missing", "messages": [{"role": "user", "content": "x"}]}' \
     --expect 404 --check detail eq "Profile 'qa-f30-missing' not found" --save F30.auth-jwt/chat
-  control-agent-server api POST /v1/responses --run "$J" --auth none --header "Authorization: Bearer $(jwt ok)" \
+  control-agent-server api POST /v1/responses --run "$J" --jwt "$TOK" \
     --json '{"model": "openhands_qa-f30-missing", "input": "x"}' --expect 404
-  for V in expired wrong-aud init-scope; do
-    control-agent-server api GET /v1/models --run "$J" --auth none --header "Authorization: Bearer $(jwt "$V")" --expect 401 \
-      --check detail eq Unauthorized --save "F30.auth-jwt/$V"
-  done
-  control-agent-server api POST /v1/chat/completions --run "$J" --auth none --header "Authorization: Bearer $(jwt expired)" \
-    --json '{}' --expect 401 --check detail eq Unauthorized
+  BAD=$(control-agent-server jwt token qa-f30 --expired --print)
+  control-agent-server api GET /v1/models --run "$J" --jwt "$BAD" --expect 401 --check detail eq Unauthorized --save F30.auth-jwt/expired
+  control-agent-server api POST /v1/chat/completions --run "$J" --jwt "$BAD" --json '{}' --expect 401 --check detail eq Unauthorized
+  control-agent-server api POST /v1/responses --run "$J" --jwt "$BAD" --json '{}' --expect 401 --check detail eq Unauthorized
+  BAD=$(control-agent-server jwt token qa-f30 --audience qa-other-audience --print)
+  control-agent-server api GET /v1/models --run "$J" --jwt "$BAD" --expect 401 --check detail eq Unauthorized --save F30.auth-jwt/wrong-aud
+  control-agent-server api POST /v1/chat/completions --run "$J" --jwt "$BAD" --json '{}' --expect 401 --check detail eq Unauthorized
+  control-agent-server api POST /v1/responses --run "$J" --jwt "$BAD" --json '{}' --expect 401 --check detail eq Unauthorized
+  BAD=$(control-agent-server jwt token qa-f30 --scope init --print)
+  control-agent-server api GET /v1/models --run "$J" --jwt "$BAD" --expect 401 --check detail eq Unauthorized --save F30.auth-jwt/init-scope
+  control-agent-server api POST /v1/chat/completions --run "$J" --jwt "$BAD" --json '{}' --expect 401 --check detail eq Unauthorized
+  control-agent-server api POST /v1/responses --run "$J" --jwt "$BAD" --json '{}' --expect 401 --check detail eq Unauthorized
   control-agent-server api GET /v1/models --run "$J" --auth bearer --expect 200
   control-agent-server api GET /v1/models --run "$J" --auth none --expect 401
   control-agent-server stop --run "$J"
+  unset TOK BAD
   ```
   The `api`-scope token gets past auth on every route (the model list is
   empty because the new server has no profiles; chat and responses reach
   the profile lookup and 404), and the session key keeps working as Bearer
   beside it. An expired token, a token for another audience and an
-  `init`-scope token are 401 `{"detail": "Unauthorized"}`, before the body
-  is validated.
+  `init`-scope token are 401 `{"detail": "Unauthorized"}` on all three
+  routes, before the body is validated (an empty body is not a 422).
 - **Chat completion (`F30.chat-basic`).** One real-model call carrying a
   system and a developer message, an old exchange and a new user turn, plus
   OpenAI fields the gateway ignores. `CID` names its conversation for the
