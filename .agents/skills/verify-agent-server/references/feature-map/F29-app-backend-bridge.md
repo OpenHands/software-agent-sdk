@@ -1024,8 +1024,8 @@ control-agent-server api POST /api/canvas-extensions/installed/qa-headers/backen
   it again (204, `Max-Age=0`, the cookie then 401). An expired token, a
   token for another audience and an `init`-scope token are 401 with no
   cookie, and a revoke with the expired token leaves the session working.
-  The session key keeps working beside the public key. Both backends end
-  ready; later restarts keep the public key (the run remembers `--env`).
+  The session key keeps working beside the public key. The run keeps the
+  public key for later restarts (it remembers `--env`).
 - **Session expiry (`F29.session-ttl`).** The server's own 300 s timer is the
   thing under test, so this bullet waits for it (about five minutes).
   ```sh

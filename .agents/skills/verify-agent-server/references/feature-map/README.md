@@ -8,7 +8,7 @@ consumers). Read this
 index before driving the server, then use the matching family file as the
 recipe.
 
-Maintenance baseline: main@9bab95ec68656eb0601771cb2aad18df17ad46c9 (2026-12-09). The next maintenance pass starts from this commit, a pass proposes the next baseline in its PR, and merging that PR accepts it.
+Maintenance baseline: main@943ad3798485fcea4b45de93c39a170717a0f4b5 (2026-12-11). The next maintenance pass starts from this commit, a pass proposes the next baseline in its PR, and merging that PR accepts it.
 
 The map has **1166 sub-features**.
 
