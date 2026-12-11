@@ -1495,6 +1495,7 @@ ACPServerKind = Literal[
     "kimi-code",
     "pi",
     "opencode",
+    "atomcode",
     "custom",
 ]
 """Known ACP backend servers the GUI can pick from.

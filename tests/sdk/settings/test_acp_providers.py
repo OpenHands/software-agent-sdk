@@ -32,6 +32,16 @@ def test_antigravity_settings_preserve_native_command(command: list[str]) -> Non
     assert agent.acp_command == (command or ["agy", "acp"])
 
 
+@pytest.mark.parametrize("command", [[], ["/opt/atomcode/bin/atomcode", "acp"]])
+def test_atomcode_settings_preserve_native_command(command: list[str]) -> None:
+    settings = ACPAgentSettings(acp_server="atomcode", acp_command=command)
+    restored = ACPAgentSettings.model_validate_json(settings.model_dump_json())
+    agent = restored.create_agent()
+
+    assert agent.acp_server == "atomcode"
+    assert agent.acp_command == (command or ["atomcode", "acp"])
+
+
 class TestACPProviderInfo:
     def test_known_providers_are_registered(self):
         # A registry addition cannot be silent, but the guard that makes it so
@@ -48,10 +58,16 @@ class TestACPProviderInfo:
             assert isinstance(info, ACPProviderInfo)
 
     def test_default_commands_prefer_offline_cache(self):
+        native_commands = {
+            "antigravity": ("agy", "acp"),
+            "atomcode": ("atomcode", "acp"),
+        }
         for key, info in ACP_PROVIDERS.items():
-            if key == "antigravity":
-                # Google's standalone CLI ships its own native ACP server.
-                assert info.default_command == ("agy", "acp")
+            if key in native_commands:
+                # Standalone CLIs ship their own native ACP servers.
+                assert info.default_command == native_commands[key], (
+                    f"{key}: native launcher command mismatch"
+                )
             else:
                 assert info.default_command[:3] == ("npx", "-y", "--prefer-offline")
 
@@ -214,6 +230,25 @@ class TestACPProviderInfo:
         # credential file to materialise.
         assert info.file_secrets == ()
 
+    def test_atomcode_metadata(self):
+        info = ACP_PROVIDERS["atomcode"]
+        assert info.key == "atomcode"
+        assert info.display_name == "AtomCode"
+        # Native binary, not an npx wrapper.
+        assert info.default_command == ("atomcode", "acp")
+        assert info.api_key_env_var == "ATOMCODE_API_KEY"
+        # AtomCode 5.2.10 resolves endpoint from config.toml, not env var.
+        assert info.base_url_env_var is None
+        # No permission-suppressing mode; the ACP bridge auto-approves.
+        assert info.default_session_mode is None
+        assert info.agent_name_patterns == ("atomcode",)
+        assert info.supports_set_session_model is True
+        assert info.supports_runtime_model_switch is True
+        assert info.session_meta_key is None
+        assert info.binary_name == "atomcode"
+        assert info.data_dir_env_var == "ATOMCODE_HOME"
+        assert info.file_secrets == ()
+
     def test_provider_info_is_frozen(self):
         info = ACP_PROVIDERS["claude-code"]
         with pytest.raises((AttributeError, TypeError)):
@@ -260,6 +295,8 @@ class TestDetectACPProviderByAgentName:
             pytest.param("Kimi Code CLI", "kimi-code", id="kimi_code"),
             # ``opencode acp`` reports agentInfo.name "OpenCode".
             pytest.param("OpenCode", "opencode", id="opencode"),
+            # ``atomcode acp`` reports agentInfo.name "atomcode".
+            pytest.param("atomcode", "atomcode", id="atomcode"),
         ],
     )
     def test_detects_provider_by_agent_name(self, agent_name, expected_key):
@@ -295,6 +332,60 @@ class TestDetectACPProviderByCommand:
         assert info is ACP_PROVIDERS["antigravity"]
         assert detect_acp_provider_by_command(["/usr/bin/my-agy-wrapper"]) is None
         assert detect_acp_provider_by_agent_name("some-random-agy-utility") is None
+
+    def test_detects_native_atomcode_launcher(self):
+        info = detect_acp_provider_by_command(["/usr/local/bin/atomcode", "acp"])
+        assert info is ACP_PROVIDERS["atomcode"]
+        assert detect_acp_provider_by_command(["my-atomcode-wrapper"]) is None
+
+    def test_native_launcher_handles_windows_paths_and_exe_suffix(self):
+        # (a) Windows path with backslashes and .exe suffix
+        info = detect_acp_provider_by_command(
+            ["C:\\Tools\\AtomCode\\atomcode.exe", "acp"]
+        )
+        assert info is ACP_PROVIDERS["atomcode"]
+        # Antigravity Windows variant
+        info = detect_acp_provider_by_command(["C:\\agy\\agy.exe", "acp"])
+        assert info is ACP_PROVIDERS["antigravity"]
+
+    def test_native_launcher_rejects_wrapper_names(self):
+        # (b) Wrapper name containing provider name should NOT match
+        # (was false positive before: "atomcode-wrapper" contains "atomcode")
+        assert detect_acp_provider_by_command(["atomcode-wrapper", "acp"]) is None
+        assert detect_acp_provider_by_command(["agy-wrapper", "acp"]) is None
+
+    def test_atomcode_launcher_rejects_provider_as_argument_only(self):
+        # (c) AtomCode is argv0-only: its binary name as a non-argv0 argument
+        # must NOT match (was a false positive before).
+        assert detect_acp_provider_by_command(["some-program", "atomcode"]) is None
+
+    def test_detects_legacy_antigravity_bash_launcher(self):
+        # Antigravity keeps the pre-tightening contract: a wrapper such as bash
+        # launching the native binary still resolves to antigravity, so its
+        # HOME-based data isolation is not skipped.
+        for command in (
+            ["bash", "/usr/local/bin/agy", "acp"],
+            ["bash", "agy"],
+        ):
+            info = detect_acp_provider_by_command(command)
+            assert info is ACP_PROVIDERS["antigravity"], command
+
+    def test_detects_legacy_antigravity_name_pattern_launcher(self):
+        # Before the native-binary tightening, an ``antigravity``-prefixed
+        # basename also resolved to antigravity. Keep that so a launcher not
+        # named after the short ``agy`` binary still relocates HOME.
+        for command in (
+            ["antigravity", "acp"],
+            ["/usr/local/bin/antigravity", "acp"],
+            ["bash", "/opt/antigravity/bin/antigravity", "acp"],
+            ["C:\\Tools\\Antigravity\\antigravity.exe", "acp"],
+            # A basename that merely *starts with* the pattern must also match,
+            # not only the exact ``antigravity`` basename.
+            ["antigravity-launcher", "acp"],
+            ["/opt/bin/antigravity-custom", "acp"],
+        ):
+            info = detect_acp_provider_by_command(command)
+            assert info is ACP_PROVIDERS["antigravity"], command
 
     def test_tolerates_version_pin(self):
         info = detect_acp_provider_by_command(
