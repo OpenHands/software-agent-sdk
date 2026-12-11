@@ -5,7 +5,7 @@ import json
 import logging
 import os
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
@@ -654,6 +654,8 @@ class ConversationService:
     )
     _lease_renewal_task: asyncio.Task | None = field(default=None, init=False)
     _eviction_task: asyncio.Task | None = field(default=None, init=False)
+    # Tasks nobody awaits, held until they finish: see _spawn_background.
+    _background_tasks: set[asyncio.Task] = field(default_factory=set, init=False)
     _trajectory_uploader: TrajectoryUploader | None = field(default=None, init=False)
     # Set by get_instance(), once the projects store has its config: catch up
     # on coordinator updates a restart left undelivered.
@@ -668,6 +670,21 @@ class ConversationService:
 
     def __post_init__(self) -> None:
         self.projects = ProjectService(self)
+
+    def _spawn_background(self, coro: Coroutine[Any, Any, None]) -> None:
+        """Run ``coro`` in the background and keep a reference until it finishes.
+
+        ``asyncio`` holds only a weak reference to a task, and a task nobody
+        awaits can be collected mid-flight or still be pending when the loop or
+        the process goes away. Neither raises and neither logs: the work just
+        never happens. The reference lives in ``_background_tasks`` until the
+        task is done, and :meth:`__aexit__` waits for what is left, so
+        fire-and-forget work -- a webhook notification whose caller has already
+        been answered -- still reaches its destination.
+        """
+        task = asyncio.create_task(coro)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
 
     def ensure_active(self) -> None:
         """Raise :class:`ServiceInactive` unless the service is running."""
@@ -1476,7 +1493,7 @@ class ConversationService:
                     )
 
         # Create task to run in background without awaiting
-        asyncio.create_task(_notify_and_log_errors())
+        self._spawn_background(_notify_and_log_errors())
 
     # Write Methods
 
@@ -2735,6 +2752,15 @@ class ConversationService:
             with suppress(asyncio.CancelledError):
                 await self._lease_renewal_task
             self._lease_renewal_task = None
+
+        # Work that was handed off rather than awaited -- a webhook
+        # notification -- is still owed to whoever asked for it. Swap the set
+        # before awaiting: the done callback that drops a finished task only
+        # runs on a later loop tick, so gathering the live set can be handed an
+        # already-done task, return without ever yielding, and spin.
+        while self._background_tasks:
+            pending, self._background_tasks = self._background_tasks, set()
+            await asyncio.gather(*pending, return_exceptions=True)
 
         async with self._exclusive_lifecycle():
             event_services = self._event_services
