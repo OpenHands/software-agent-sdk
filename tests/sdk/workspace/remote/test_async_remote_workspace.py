@@ -31,6 +31,34 @@ def test_async_remote_workspace_initialization_without_api_key():
     assert workspace.api_key is None
 
 
+@pytest.mark.asyncio
+async def test_async_get_server_info_error_includes_server_reason():
+    body = {
+        "detail": "Internal Server Error",
+        "exception": "Server configuration could not be loaded",
+        "error_id": "correlation-id",
+    }
+    client = httpx.AsyncClient(
+        base_url="http://localhost:8000",
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(500, json=body, request=request)
+        ),
+    )
+    workspace = AsyncRemoteWorkspace(
+        host="http://localhost:8000", working_dir="workspace"
+    )
+    workspace._client = client
+
+    try:
+        with pytest.raises(httpx.HTTPStatusError) as raised:
+            await workspace.get_server_info()
+    finally:
+        await client.aclose()
+
+    assert "Server configuration could not be loaded" in str(raised.value)
+    assert "correlation-id" not in str(raised.value)
+
+
 def test_async_remote_workspace_host_normalization():
     """Test that host URL is normalized by removing trailing slash."""
     workspace = AsyncRemoteWorkspace(
