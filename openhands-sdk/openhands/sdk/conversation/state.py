@@ -547,8 +547,14 @@ class ConversationState(OpenHandsModel):
     def enforced_view_snapshot(self) -> View:
         """Return an isolated view with incomplete tool-call batches removed."""
         with self._view_lock:
-            events = list(self.view.events)
-            return View.from_events(events)
+            view = self.view
+            events = list(view.events)
+            snapshot = View(
+                events=events,
+                prefix_modified_event_ids=set(view.prefix_modified_event_ids),
+            )
+            snapshot.enforce_properties(events)
+            return snapshot
 
     def rebuild_view(self) -> None:
         """Re-derive the cached view from the active branch, with full enforcement.

@@ -26,11 +26,14 @@ from openhands.sdk.context.condenser.base import CondenserBase
 from openhands.sdk.context.view import View
 from openhands.sdk.event.base import LLMConvertibleEvent
 from openhands.sdk.event.condenser import Condensation
+from openhands.sdk.event.llm_convertible import ActionEvent, MessageEvent
+from openhands.sdk.event.types import EventID
 from openhands.sdk.llm import LLM, Message, TextContent
 from openhands.sdk.llm.mixins.fn_call_converter import (
     TERMINAL_COMMAND_PREFIX_ALIASES,
     TOOL_NAME_ALIASES,
 )
+from openhands.sdk.llm.router import RouterLLM
 
 
 # Regex matching raw ASCII control characters (U+0000–U+001F) that are
@@ -597,6 +600,89 @@ def prepare_llm_messages(
 ) -> list[Message] | Condensation: ...
 
 
+def _should_strip_bound_thinking_blocks(llm: LLM | None) -> bool:
+    """Return whether ``llm`` enforces prefix-bound thinking block signatures.
+
+    Adaptive-thinking Anthropic models bind ``thinking`` and
+    ``redacted_thinking`` signatures to the exact preceding conversation prefix
+    and reject replayed blocks after condensation rewrites earlier history.
+    Manual extended-thinking models instead require thinking blocks on active
+    tool-use turns and do not enforce prefix binding.
+    """
+    if llm is None:
+        return False
+    if isinstance(llm, RouterLLM):
+        if llm.selection.mode == "manual" and llm.active_llm is not None:
+            return _should_strip_bound_thinking_blocks(llm.active_llm)
+        return any(
+            _should_strip_bound_thinking_blocks(route_llm)
+            for route_llm in llm.llms_for_routing.values()
+        )
+    return llm._model_features().thinking_mode == "adaptive"
+
+
+def _bound_thinking_model_label(llm: LLM) -> str:
+    """Return a human-readable model identifier for thinking-drop diagnostics."""
+    if isinstance(llm, RouterLLM):
+        if llm.selection.mode == "manual" and llm.active_llm is not None:
+            return _bound_thinking_model_label(llm.active_llm)
+        adaptive_models = [
+            _bound_thinking_model_label(route_llm)
+            for route_llm in llm.llms_for_routing.values()
+            if _should_strip_bound_thinking_blocks(route_llm)
+        ]
+        if adaptive_models:
+            return ", ".join(adaptive_models)
+    return llm.model
+
+
+def _strip_invalidated_thinking_blocks(
+    events: list[LLMConvertibleEvent],
+    invalidated_ids: set[EventID],
+    llm: LLM | None,
+) -> list[LLMConvertibleEvent]:
+    """Drop stale thinking blocks on request-only copies of post-condensation events."""
+    if not invalidated_ids or not _should_strip_bound_thinking_blocks(llm):
+        return events
+
+    stripped_events = 0
+    stripped_blocks = 0
+    projected: list[LLMConvertibleEvent] = []
+    for event in events:
+        if event.id in invalidated_ids:
+            if isinstance(event, ActionEvent) and event.thinking_blocks:
+                stripped_events += 1
+                stripped_blocks += len(event.thinking_blocks)
+                projected.append(event.model_copy(update={"thinking_blocks": []}))
+                continue
+            if isinstance(event, MessageEvent) and event.thinking_blocks:
+                stripped_events += 1
+                stripped_blocks += len(event.thinking_blocks)
+                projected.append(
+                    event.model_copy(
+                        update={
+                            "llm_message": event.llm_message.model_copy(
+                                update={"thinking_blocks": []}
+                            )
+                        }
+                    )
+                )
+                continue
+        projected.append(event)
+
+    if stripped_blocks > 0:
+        assert llm is not None
+        logger.warning(
+            "Dropped %d thinking block(s) across %d post-condensation event(s) for "
+            "model %s to satisfy prefix-bound thinking signature validation.",
+            stripped_blocks,
+            stripped_events,
+            _bound_thinking_model_label(llm),
+        )
+        return projected
+    return events
+
+
 def prepare_llm_messages(
     view: View,
     condenser: CondenserBase | None = None,
@@ -626,7 +712,7 @@ def prepare_llm_messages(
         List of messages ready for LLM completion, or a Condensation event
         if condensation is needed
     """
-    llm_convertible_events: list[LLMConvertibleEvent] = view.events
+    active_view: View = view
 
     # If a condenser is registered, we need to give it an
     # opportunity to transform the events. This will either
@@ -637,10 +723,16 @@ def prepare_llm_messages(
 
         match condensation_result:
             case View():
-                llm_convertible_events = condensation_result.events
+                active_view = condensation_result
 
             case Condensation():
                 return condensation_result
+
+    llm_convertible_events = _strip_invalidated_thinking_blocks(
+        active_view.events,
+        active_view.prefix_modified_event_ids,
+        llm,
+    )
 
     # Convert events to messages
     messages = LLMConvertibleEvent.events_to_messages(llm_convertible_events)
@@ -669,17 +761,22 @@ async def aprepare_llm_messages(
     Calls ``condenser.acondense()`` so that condensers backed by an LLM can
     use async completions without blocking the event loop.
     """
-    llm_convertible_events: list[LLMConvertibleEvent] = view.events
+    active_view: View = view
 
     if condenser is not None:
         condensation_result = await condenser.acondense(view, agent_llm=llm)
 
         match condensation_result:
             case View():
-                llm_convertible_events = condensation_result.events
+                active_view = condensation_result
             case Condensation():
                 return condensation_result
 
+    llm_convertible_events = _strip_invalidated_thinking_blocks(
+        active_view.events,
+        active_view.prefix_modified_event_ids,
+        llm,
+    )
     messages = LLMConvertibleEvent.events_to_messages(llm_convertible_events)
 
     if additional_messages:
