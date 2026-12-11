@@ -78,7 +78,7 @@ first. Each line gives the conversation's mention link, its status and when it
 was last active. Use it when the user talks about another conversation ("the
 one that fixed the export button") and you need to know which one, or to link
 to it in your answer. It only reads titles; to see what a conversation said,
-use read_conversation."""
+use read_conversation if you have it."""
 
 _READ_DESCRIPTION = """\
 Read the latest messages of another conversation: what the user and its agent
