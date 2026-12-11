@@ -34,7 +34,6 @@ from pydantic import (
     Field,
     PrivateAttr,
     SecretStr,
-    TypeAdapter,
     computed_field,
     model_validator,
 )
@@ -563,13 +562,6 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         "is disabled.",
         json_schema_extra=field_meta(),
     )
-    log_completions: bool = Field(
-        default=False,
-        description="Deprecated alias for log_completions_to_file. "
-        "Deprecated since v1.63.0 and scheduled for removal in v1.68.0.",
-        deprecated=True,
-        json_schema_extra=field_meta(),
-    )
     log_completions_folder: str = Field(
         default=os.path.join(ENV_LOG_DIR, "completions"),
         description="The folder to log LLM completions to. "
@@ -782,29 +774,10 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         if "stream_idle_timeout" not in d:
             d["stream_idle_timeout"] = d.get("timeout", 300)
 
-        if "log_completions" in d:
-            old_val = TypeAdapter(bool).validate_python(d.pop("log_completions"))
-            if "log_completions_to_file" in d:
-                new_val = TypeAdapter(bool).validate_python(
-                    d["log_completions_to_file"]
-                )
-                if new_val != old_val:
-                    raise ValueError(
-                        "Conflicting values for log_completions (deprecated) and "
-                        "log_completions_to_file: pass only log_completions_to_file."
-                    )
-            else:
-                d["log_completions_to_file"] = old_val
-                warn_deprecated(
-                    "LLM(log_completions=...)",
-                    deprecated_in="1.63.0",
-                    removed_in="1.68.0",
-                    details="Use log_completions_to_file instead.",
-                    stacklevel=4,
-                )
-
-        if "log_completions_to_file" in d:
-            d["log_completions"] = d["log_completions_to_file"]
+        # Payloads from before v1.63 carry only the old key.
+        legacy_log_completions = d.pop("log_completions", None)
+        if legacy_log_completions is not None:
+            d.setdefault("log_completions_to_file", legacy_log_completions)
 
         # Azure default version
         if model_val.startswith("azure") and not d.get("api_version"):
@@ -869,21 +842,6 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         )
         self._init_model_info_and_caps()
 
-    def __setattr__(self, name: str, value: Any) -> None:
-        if name in ("log_completions", "log_completions_to_file"):
-            if name == "log_completions":
-                warn_deprecated(
-                    "LLM.log_completions assignment",
-                    deprecated_in="1.63.0",
-                    removed_in="1.68.0",
-                    details="Use log_completions_to_file instead.",
-                    stacklevel=3,
-                )
-            super().__setattr__("log_completions_to_file", value)
-            super().__setattr__("log_completions", value)
-            return
-        super().__setattr__(name, value)
-
     def model_copy(
         self,
         *,
@@ -892,30 +850,6 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
     ) -> Self:
         # Pydantic copies private attrs without re-running validators, even for
         # deep copies, so routing-field updates must rebuild derived metadata.
-        if update is not None and "log_completions" in update:
-            update = dict(update)
-            old_val = TypeAdapter(bool).validate_python(update.pop("log_completions"))
-            if "log_completions_to_file" in update:
-                new_val = TypeAdapter(bool).validate_python(
-                    update["log_completions_to_file"]
-                )
-                if new_val != old_val:
-                    raise ValueError(
-                        "Conflicting values for log_completions (deprecated) and "
-                        "log_completions_to_file: pass only log_completions_to_file."
-                    )
-            else:
-                update["log_completions_to_file"] = old_val
-                warn_deprecated(
-                    "LLM.model_copy(update={'log_completions': ...})",
-                    deprecated_in="1.63.0",
-                    removed_in="1.68.0",
-                    details="Use log_completions_to_file instead.",
-                    stacklevel=3,
-                )
-        if update is not None and "log_completions_to_file" in update:
-            update = dict(update)
-            update["log_completions"] = update["log_completions_to_file"]
         copied = super().model_copy(update=update, deep=deep)
         route_changed = update is not None and any(
             k in update for k in ("model", "base_url", "litellm_extra_body")

@@ -23,7 +23,7 @@ from openhands.agent_server.env_parser import (
     get_env_parser,
     merge,
 )
-from openhands.agent_server.jwt_auth import AuthPublicKey
+from openhands.agent_server.jwt_auth import AuthPublicKey, require_unique_kids
 from openhands.agent_server.telemetry_types import DeploymentKind
 from openhands.sdk.marketplace.registration import MarketplaceRegistration
 from openhands.sdk.utils.cipher import Cipher
@@ -577,10 +577,7 @@ class Config(BaseModel):
     def _auth_key_ids_are_unique(
         cls, value: list[AuthPublicKey]
     ) -> list[AuthPublicKey]:
-        kids = [key.kid for key in value]
-        if len(kids) != len(set(kids)):
-            raise ValueError("auth_public_keys must have unique kid values")
-        return value
+        return require_unique_kids(value)
 
     @field_validator("secret_key")
     @classmethod

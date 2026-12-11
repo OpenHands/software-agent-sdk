@@ -172,7 +172,7 @@ Preconditions:
     --check cases.hang.prompts_sent eq 1 --check cases.hang.cancel_sent eq 1 --check cases.hang.status eq error \
     --check cases.hang.seconds lt 5
   ```
-  Expected: one prompt, one cancel, status `error`. Before #6645, `run()` kept looping after `ACPAgent._step` set ERROR without raising, so the same prompt was sent again until stuck detection or `max_iteration_per_run`; `run()` now stops on ERROR, as `arun()` already did.
+  Expected: one prompt, one cancel, status `error`: `run()` stops when `ACPAgent._step` sets ERROR, as `arun()` does, so the prompt is not sent again. The synchronous step sends `session/cancel` without waiting for it, so the server can receive it just after `run()` returns; the program waits up to 3 s for it.
 - **Cancel a running turn (`S21.cancel-pause`).** `arun()` runs as a task. The server starts a long tool call and waits, and the program cancels the task. Then it runs another turn.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)

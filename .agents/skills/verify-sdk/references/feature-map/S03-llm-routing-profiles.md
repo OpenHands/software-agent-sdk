@@ -39,7 +39,7 @@ Examples: `examples/01_standalone_sdk/05_use_llm_registry.py`, `examples/01_stan
 - `S03.route-task-to-model`: with `OpenHandsAgentSettings(enable_classify_and_switch_llm_tool=True, meta_profile=..., active_meta_profile=...)` the agent gets `route_task_to_model`; calling it sends recent conversation text to the classifier profile, which returns a class index (structured `classes`) or a model name (`prompt_template` with `{{ instance_text }}` and `{{ model_table }}`), and the conversation switches to that profile. When the agent LLM is a `RouterLLM`, the classifier is shown the router's route names (with each route's label, model and matching class description) instead of profiles, may answer a route name or a model that only one route uses, and the tool pins that route with `switch_routed_llm`, keeping the router as the agent LLM; an answer that names no route is an error observation and leaves the selection unchanged. Classifier cost lands in the conversation stats under one usage bucket; unknown classes, missing classifier or target profiles produce error observations. Unit: `tests/sdk/tool/test_classify_and_switch_llm.py`. Example: `examples/01_standalone_sdk/59_route_task_to_model.py`. Real-LLM: none.
 - `S03.meta-profile-store`: `MetaProfileStore` saves, lists, loads and deletes meta-profiles under `OH_PERSISTENCE_DIR` (or `~/.openhands`), validates direct-prompt templates (requires `{{ instance_text }}`, no `classes`), and enforces `max_profiles`. Unit: `tests/sdk/llm/test_meta_profile_store.py`. Example: none. Real-LLM: none.
 - `S03.subscription-login`: `LLM.subscription_login(vendor="openai", model=..., auth_method="browser"|"device_code", force_login=False, open_browser=True)` runs an OAuth PKCE browser flow or a device-code flow, caches credentials under `~/.openhands/auth/`, refreshes expired tokens, asks for consent once, and returns an `LLM` pointed at the Codex Responses endpoint; models outside the supported set are rejected. Unit: `tests/sdk/llm/auth/test_openai.py`, `tests/sdk/llm/auth/test_credentials.py`. Example: `examples/01_standalone_sdk/35_subscription_login.py`. Real-LLM: none.
-- `S03.subscription-requests`: a subscription `LLM` omits parameters the Codex endpoint rejects or mishandles (`prompt_cache_retention`, `include`, `reasoning`, `temperature`, `max_output_tokens`), adds no temperature on retry, keeps `is_subscription` across serialization, and rehydrates from `LLM.load_from_env`. Unit: `tests/sdk/llm/test_subscription_mode.py`, `tests/sdk/test_settings.py::test_llm_load_from_env_rehydrates_subscription_runtime`. Example: none. Real-LLM: none.
+- `S03.subscription-requests`: a subscription `LLM` omits parameters the Codex endpoint rejects or mishandles (`prompt_cache_retention`, `include`, `temperature`, `max_output_tokens`), adds no temperature on retry, keeps `is_subscription` across serialization, and rehydrates from `LLM.load_from_env`. It has no `reasoning_effort` unless one is configured, so by default no `reasoning` is sent; a configured `reasoning_effort` (`subscription_login(..., reasoning_effort=...)`, or set on a saved subscription config that `create_subscription_llm_from_config` rebuilds) is sent as `reasoning: {"effort": ...}`, without a `summary` even when `reasoning_summary` is set. Unit: `tests/sdk/llm/test_subscription_mode.py`, `tests/sdk/llm/auth/test_openai.py::test_subscription_config_restores_credentials`, `tests/sdk/test_settings.py::test_llm_load_from_env_rehydrates_subscription_runtime`. Example: none. Real-LLM: none.
 
 ## How to get to it (agent POV)
 
@@ -318,7 +318,7 @@ Every model in the scripted bullets is a real `LLM` answering from its own local
   control-sdk program S03/profiles --arg default-dir \
     --check profile_dir matches '/openhands/profiles$' --check meta_profile_dir matches '/openhands/meta-profiles$'
   ```
-- **Subscription access without a fresh login (`S03.subscription-login`, `S03.subscription-requests`).** Cached, unexpired credentials in `$OH_PERSISTENCE_DIR/auth`; the returned LLM's requests go to a local Responses endpoint.
+- **Subscription access without a fresh login (`S03.subscription-login`, `S03.subscription-requests`).** Cached, unexpired credentials in `$OH_PERSISTENCE_DIR/auth`; the returned LLM's requests go to a local Responses endpoint. A second login sets `reasoning_effort="high"` and `reasoning_summary="detailed"`, and two saved subscription configs, one with `reasoning_effort="xhigh"` and one without, are rebuilt with `create_subscription_llm_from_config`.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)
   control-sdk program S03/subscription \
@@ -327,12 +327,16 @@ Every model in the scripted bullets is a real `LLM` answering from its own local
     --check unsupported_model_error contains "not supported for subscription access" \
     --check forced_login_error contains "consent has not been previously acknowledged" \
     --check requests.text eq "codex reply" --check requests.count eq 2 \
+    --check reasoning_effort eq null \
     --check requests.omitted_everywhere len-eq 5 --check requests.store eq false \
     --check requests.authorization_uses_cached_token eq true --check requests.originator eq codex_cli_rs \
     --check serialized.is_subscription eq true --check serialized.token_in_dump eq false \
-    --check from_env.is_subscription eq true --check from_env.model eq openai/gpt-5.5
+    --check from_env.is_subscription eq true --check from_env.model eq openai/gpt-5.5 \
+    --check effort.login_error missing --check effort.configured eq high --check effort.error missing \
+    --check effort.reasoning.effort eq high --check effort.reasoning.summary missing --check effort.include_sent eq false \
+    --check restored_effort.set eq xhigh --check restored_effort.unset eq null
   ```
-  `temperature`, `max_output_tokens`, `include`, `reasoning` and `prompt_cache_retention` stay off every request, the retry after a 429 included.
+  Expected: with no effort configured, `temperature`, `max_output_tokens`, `include`, `reasoning` and `prompt_cache_retention` stay off every request, the retry after a 429 included; with `reasoning_effort="high"` the request carries `reasoning: {"effort": "high"}` and no `summary` or `include`; a saved config keeps its `xhigh` and one without stays without.
 - **Switching models live (`S03.switch-profile`, `S03.registry-stats-wiring`).** Live: DeepSeek flash, then the `deepseek-pro` profile.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --llm deepseek-flash --field run)
