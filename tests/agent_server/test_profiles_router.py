@@ -589,6 +589,31 @@ def test_save_profile_creates_new(client, store):
     assert loaded.model == "gpt-4o"
 
 
+def test_custom_subscription_profile_round_trip(client):
+    url = "/api/profiles/custom-subscription"
+    model = "codex-custom-preview"
+    saved = client.post(
+        url, json={"llm": {"model": model, "auth_type": "subscription"}}
+    )
+    assert saved.status_code == 201
+    credentials = OAuthCredentials(
+        vendor="openai",
+        access_token="test",
+        refresh_token="test",
+        expires_at=int(time.time() * 1000) + 3600_000,
+    )
+    with patch(
+        "openhands.sdk.llm.auth.credentials.CredentialStore.get",
+        return_value=credentials,
+    ):
+        loaded = client.get(url)
+    assert loaded.status_code == 200
+    config = loaded.json()["config"]
+    assert config["model"] == f"openai/{model}"
+    assert config["auth_type"] == "subscription"
+    assert config["api_key"] is None
+
+
 def test_save_profile_overwrites_existing(client, store):
     """POST /api/profiles/{name} overwrites existing profile."""
     # Save initial profile

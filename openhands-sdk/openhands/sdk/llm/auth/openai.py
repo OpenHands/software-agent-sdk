@@ -132,7 +132,7 @@ DEVICE_CODE_TIMEOUT_SECONDS = 900  # 15 minutes
 JWKS_CACHE_TTL_SECONDS = 3600  # 1 hour
 
 
-# Models available via ChatGPT subscription (not API).
+# Suggested ChatGPT subscription models; OpenAI determines account access.
 OPENAI_CODEX_MODELS = frozenset(
     {
         "gpt-6.2-sol",
@@ -770,7 +770,7 @@ class OpenAISubscriptionAuth:
         """Create an LLM instance configured for Codex subscription access.
 
         Args:
-            model: The model to use (must be in OPENAI_CODEX_MODELS).
+            model: The OpenAI model ID to request from the Codex endpoint.
             credentials: OAuth credentials to use. If None, uses stored credentials.
             instructions: Optional instructions for the Codex model.
             **llm_kwargs: Additional arguments to pass to LLM constructor.
@@ -779,14 +779,14 @@ class OpenAISubscriptionAuth:
             An LLM instance configured for Codex access.
 
         Raises:
-            ValueError: If the model is not supported or no credentials available.
+            ValueError: If the model ID is invalid or no credentials are available.
         """
         from openhands.sdk.llm.llm import LLM
 
-        if model not in OPENAI_CODEX_MODELS:
+        model = model.strip().removeprefix("openai/")
+        if not model or "/" in model or any(c.isspace() for c in model):
             raise ValueError(
-                f"Model '{model}' is not supported for subscription access. "
-                f"Supported models: {', '.join(sorted(OPENAI_CODEX_MODELS))}"
+                "Expected a non-empty OpenAI model ID without spaces or slashes"
             )
 
         creds = credentials or self.get_credentials()
@@ -818,6 +818,9 @@ class OpenAISubscriptionAuth:
         if account_id:
             extra_headers["chatgpt-account-id"] = account_id
 
+        # The Codex endpoint speaks Responses even for IDs unknown to LiteLLM.
+        if llm_kwargs.get("api_mode", "auto") == "auto":
+            llm_kwargs["api_mode"] = "responses"
         llm_kwargs.setdefault("reasoning_effort", None)
         # Codex API requires streaming and doesn't support temperature/max_output_tokens
         llm = LLM(
@@ -917,10 +920,6 @@ def create_subscription_llm_from_config(llm: LLM) -> LLM:
     if vendor != "openai":
         raise ValueError(f"Unsupported subscription vendor: {vendor}")
 
-    model = llm.model
-    if model.startswith("openai/"):
-        model = model.removeprefix("openai/")
-
     auth = OpenAISubscriptionAuth()
     credentials = auth.refresh_if_needed_sync()
     if credentials is None:
@@ -947,7 +946,7 @@ def create_subscription_llm_from_config(llm: LLM) -> LLM:
         llm_kwargs["reasoning_effort"] = llm.reasoning_effort
 
     return auth.create_llm(
-        model=model,
+        model=llm.model,
         credentials=credentials,
         **llm_kwargs,
     )
