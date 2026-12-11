@@ -184,7 +184,7 @@ Preconditions:
   control-sdk program S13/secret_overlap --check status eq finished --check observations eq 1 \
     --check observation contains "<secret-hidden>" --check unmasked eq "a= b="
   ```
-  Expected: every character inside an occurrence of a registered value is hidden, overlapping occurrences included, and the rest of the line is unchanged (`unmasked` is `a= b=`). Known failure (reproduced 2026-12-06, [#7338](https://github.com/OpenHands/software-agent-sdk/issues/7338)): the observation is `a=<secret-hidden>ovlB b=<secret-hidden>9zz`. `SecretRegistry.mask_secrets_in_output` replaces each value with `str.replace`, longest first; replacing `ovlA1234` consumes the `1234` that `1234ovlB` needed, and `str.replace` finds only non-overlapping occurrences of `zz9zz`. Fix proposed in [#7340](https://github.com/OpenHands/software-agent-sdk/pull/7340).
+  Expected: every character inside an occurrence of a registered value is hidden, overlapping occurrences included, and the rest of the line is unchanged (`unmasked` is `a= b=`).
 - **Masking in `arun()` with a lookup the running loop serves (`S13.mask-async`).** The event loop that runs `arun()` also answers the `LookupSecret`, and while answering it registers `NESTED` on the conversation. In the first case the lookup first happens while an agent message is being masked; in the second, while a terminal observation is being masked.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)
