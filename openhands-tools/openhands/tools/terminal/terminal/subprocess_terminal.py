@@ -1,5 +1,6 @@
 """PTY-based terminal backend implementation (replaces pipe-based subprocess)."""
 
+import codecs
 import errno
 import os
 import platform
@@ -284,6 +285,7 @@ class SubprocessTerminal(TerminalInterface):
         if fd is None:
             return
 
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
         try:
             while True:
                 # Use select to avoid busy spin
@@ -298,10 +300,11 @@ class SubprocessTerminal(TerminalInterface):
                     if not chunk:
                         break  # EOF
                     # Normalize newlines; PTY typically uses \n already
-                    text = chunk.decode("utf-8", errors="replace")
-                    with self.output_lock:
-                        # Store one line per buffer item to make deque truncation work
-                        self._add_text_to_buffer(text)
+                    text = decoder.decode(chunk)
+                    if text:
+                        with self.output_lock:
+                            # Store one line per item so deque truncation works
+                            self._add_text_to_buffer(text)
                 except OSError as error:
                     if error.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
                         continue
@@ -313,6 +316,13 @@ class SubprocessTerminal(TerminalInterface):
         except Exception as e:
             logger.error(f"PTY reader thread error: {e}", exc_info=True)
         finally:
+            try:
+                text = decoder.decode(b"", final=True)
+                if text:
+                    with self.output_lock:
+                        self._add_text_to_buffer(text)
+            except Exception as e:
+                logger.debug(f"Error flushing PTY decoder: {e}")
             self._reader_finished.set()
 
     def _add_text_to_buffer(self, text: str) -> None:
