@@ -130,3 +130,7 @@ class CondensationSummaryEvent(LLMConvertibleEvent):
             role="user",
             content=[TextContent(text=self.summary)],
         )
+
+    def to_condensation_text(self) -> str:
+        """Return the full summary text without display-preview truncation."""
+        return f"{self.__class__.__name__} ({self.source})\n  user: {self.summary}"

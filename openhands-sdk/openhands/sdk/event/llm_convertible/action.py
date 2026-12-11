@@ -192,3 +192,25 @@ class ActionEvent(LLMConvertibleEvent):
                 f"{base_str}\n  Thought: {thought_preview}\n  Action: (not executed)"
                 f"\n  Call: {call}"
             )
+
+    def to_condensation_text(self) -> str:
+        """Plain text representation for condensation, including tool arguments."""
+        base_str = f"{self.__class__.__name__} ({self.source})"
+        thought_text = " ".join([t.text for t in self.thought])
+        tool_name = self.tool_call.name or self.tool_name
+        arguments = self.tool_call.arguments
+        if self.action:
+            action_name = self.action.__class__.__name__
+            return (
+                f"{base_str}\n  Thought: {thought_text}"
+                f"\n  Action: {action_name}"
+                f"\n  Tool: {tool_name}"
+                f"\n  Arguments: {arguments}"
+            )
+        call = f"{tool_name}:{self.tool_call.id}"
+        return (
+            f"{base_str}\n  Thought: {thought_text}"
+            f"\n  Action: (not executed)"
+            f"\n  Call: {call}"
+            f"\n  Arguments: {arguments}"
+        )
