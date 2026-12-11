@@ -49,6 +49,7 @@
         "DELETE /api/projects/{}/conversations/{}",
         "DELETE /api/projects/{}/memory/{}",
         "GET /api/projects",
+        "GET /api/projects/summaries",
         "GET /api/projects/{}",
         "GET /api/projects/{}/artifacts",
         "GET /api/projects/{}/artifacts/{}",

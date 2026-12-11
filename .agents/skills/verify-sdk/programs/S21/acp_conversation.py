@@ -576,10 +576,20 @@ elif mode == "timeouts":
         cancels_before = len(journal("cancel"))
         t0 = time.monotonic()
         error = run_turn(conversation, f"{tag} work")
+        seconds = round(time.monotonic() - t0, 1)
         new_events = list(conversation.state.events)[before:]
+        # A timed-out step sends session/cancel without waiting for it, so the
+        # fake server may journal it just after run() returns.
+        deadline = time.monotonic() + 3
+        while (
+            conversation.state.execution_status.value == "error"
+            and len(journal("cancel")) == cancels_before
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.1)
         return {
             "raised": error,
-            "seconds": round(time.monotonic() - t0, 1),
+            "seconds": seconds,
             "status": conversation.state.execution_status.value,
             "prompts_sent": len(journal("prompt")) - prompts_before,
             "cancel_sent": len(journal("cancel")) - cancels_before,
