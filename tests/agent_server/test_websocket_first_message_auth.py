@@ -10,6 +10,7 @@ import pytest
 from fastapi import WebSocketDisconnect
 
 from openhands.agent_server.config import Config
+from openhands.agent_server.session_key_hash import hash_session_api_key
 from openhands.agent_server.sockets import (
     _accept_authenticated_websocket,
     _is_auth_control_message,
@@ -34,7 +35,9 @@ def _make_mock_websocket(*, headers=None):
 @pytest.mark.asyncio
 async def test_no_auth_configured_accepts_immediately():
     ws = _make_mock_websocket()
-    config = MagicMock(session_api_keys=[], auth_public_keys=[])
+    config = MagicMock(
+        session_api_keys=[], session_api_key_hashes=[], auth_public_keys=[]
+    )
     result = await _accept_authenticated_websocket(
         ws, session_api_key=None, config=config
     )
@@ -50,7 +53,9 @@ async def test_no_auth_configured_accepts_immediately():
 @pytest.mark.asyncio
 async def test_legacy_query_param_valid_key():
     ws = _make_mock_websocket()
-    config = MagicMock(session_api_keys=["sk-oh-valid"], auth_public_keys=[])
+    config = MagicMock(
+        session_api_keys=["sk-oh-valid"], session_api_key_hashes=[], auth_public_keys=[]
+    )
     result = await _accept_authenticated_websocket(
         ws, session_api_key="sk-oh-valid", config=config
     )
@@ -63,7 +68,9 @@ async def test_legacy_query_param_valid_key():
 @pytest.mark.asyncio
 async def test_legacy_query_param_invalid_key():
     ws = _make_mock_websocket()
-    config = MagicMock(session_api_keys=["sk-oh-valid"], auth_public_keys=[])
+    config = MagicMock(
+        session_api_keys=["sk-oh-valid"], session_api_key_hashes=[], auth_public_keys=[]
+    )
     result = await _accept_authenticated_websocket(
         ws, session_api_key="sk-oh-wrong", config=config
     )
@@ -80,7 +87,9 @@ async def test_legacy_query_param_takes_precedence_over_first_message():
     ws.receive_text.return_value = json.dumps(
         {"type": "auth", "session_api_key": "sk-oh-different"}
     )
-    config = MagicMock(session_api_keys=["sk-oh-valid"], auth_public_keys=[])
+    config = MagicMock(
+        session_api_keys=["sk-oh-valid"], session_api_key_hashes=[], auth_public_keys=[]
+    )
     result = await _accept_authenticated_websocket(
         ws, session_api_key="sk-oh-valid", config=config
     )
@@ -97,7 +106,9 @@ async def test_legacy_query_param_takes_precedence_over_first_message():
 @pytest.mark.asyncio
 async def test_legacy_header_valid_key():
     ws = _make_mock_websocket(headers={"x-session-api-key": "sk-oh-valid"})
-    config = MagicMock(session_api_keys=["sk-oh-valid"], auth_public_keys=[])
+    config = MagicMock(
+        session_api_keys=["sk-oh-valid"], session_api_key_hashes=[], auth_public_keys=[]
+    )
     result = await _accept_authenticated_websocket(
         ws, session_api_key=None, config=config
     )
@@ -109,7 +120,9 @@ async def test_legacy_header_valid_key():
 @pytest.mark.asyncio
 async def test_legacy_header_invalid_key():
     ws = _make_mock_websocket(headers={"x-session-api-key": "sk-oh-wrong"})
-    config = MagicMock(session_api_keys=["sk-oh-valid"], auth_public_keys=[])
+    config = MagicMock(
+        session_api_keys=["sk-oh-valid"], session_api_key_hashes=[], auth_public_keys=[]
+    )
     result = await _accept_authenticated_websocket(
         ws, session_api_key=None, config=config
     )
@@ -122,12 +135,32 @@ async def test_legacy_header_invalid_key():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("key", "accepted"), [("sk-oh-valid", True), ("nope", False)])
+async def test_first_message_auth_with_hashed_key(key, accepted):
+    ws = _make_mock_websocket()
+    ws.receive_text.return_value = json.dumps({"type": "auth", "session_api_key": key})
+    config = Config(
+        session_api_keys=[],
+        session_api_key_hashes=[hash_session_api_key("sk-oh-valid")],
+    )
+
+    result = await _accept_authenticated_websocket(
+        ws, session_api_key=None, config=config
+    )
+
+    assert result is accepted
+    assert ws.close.called is not accepted
+
+
+@pytest.mark.asyncio
 async def test_first_message_auth_valid_key():
     ws = _make_mock_websocket()
     ws.receive_text.return_value = json.dumps(
         {"type": "auth", "session_api_key": "sk-oh-valid"}
     )
-    config = MagicMock(session_api_keys=["sk-oh-valid"], auth_public_keys=[])
+    config = MagicMock(
+        session_api_keys=["sk-oh-valid"], session_api_key_hashes=[], auth_public_keys=[]
+    )
     result = await _accept_authenticated_websocket(
         ws, session_api_key=None, config=config
     )
@@ -143,7 +176,9 @@ async def test_first_message_auth_invalid_key():
     ws.receive_text.return_value = json.dumps(
         {"type": "auth", "session_api_key": "sk-oh-wrong"}
     )
-    config = MagicMock(session_api_keys=["sk-oh-valid"], auth_public_keys=[])
+    config = MagicMock(
+        session_api_keys=["sk-oh-valid"], session_api_key_hashes=[], auth_public_keys=[]
+    )
     result = await _accept_authenticated_websocket(
         ws, session_api_key=None, config=config
     )
@@ -159,7 +194,9 @@ async def test_first_message_auth_wrong_type_field():
     ws.receive_text.return_value = json.dumps(
         {"type": "message", "session_api_key": "sk-oh-valid"}
     )
-    config = MagicMock(session_api_keys=["sk-oh-valid"], auth_public_keys=[])
+    config = MagicMock(
+        session_api_keys=["sk-oh-valid"], session_api_key_hashes=[], auth_public_keys=[]
+    )
     result = await _accept_authenticated_websocket(
         ws, session_api_key=None, config=config
     )
@@ -171,7 +208,9 @@ async def test_first_message_auth_wrong_type_field():
 async def test_first_message_auth_missing_key_field():
     ws = _make_mock_websocket()
     ws.receive_text.return_value = json.dumps({"type": "auth"})
-    config = MagicMock(session_api_keys=["sk-oh-valid"], auth_public_keys=[])
+    config = MagicMock(
+        session_api_keys=["sk-oh-valid"], session_api_key_hashes=[], auth_public_keys=[]
+    )
     result = await _accept_authenticated_websocket(
         ws, session_api_key=None, config=config
     )
@@ -182,7 +221,11 @@ async def test_first_message_auth_missing_key_field():
 @pytest.mark.asyncio
 async def test_legacy_empty_key_rejected_even_if_listed():
     ws = _make_mock_websocket()
-    config = MagicMock(session_api_keys=["sk-oh-valid", ""], auth_public_keys=[])
+    config = MagicMock(
+        session_api_keys=["sk-oh-valid", ""],
+        session_api_key_hashes=[],
+        auth_public_keys=[],
+    )
     result = await _accept_authenticated_websocket(
         ws, session_api_key="", config=config
     )
@@ -196,7 +239,11 @@ async def test_legacy_empty_key_rejected_even_if_listed():
 async def test_first_message_auth_empty_key_rejected_even_if_listed():
     ws = _make_mock_websocket()
     ws.receive_text.return_value = json.dumps({"type": "auth", "session_api_key": ""})
-    config = MagicMock(session_api_keys=["sk-oh-valid", ""], auth_public_keys=[])
+    config = MagicMock(
+        session_api_keys=["sk-oh-valid", ""],
+        session_api_key_hashes=[],
+        auth_public_keys=[],
+    )
     result = await _accept_authenticated_websocket(
         ws, session_api_key=None, config=config
     )
@@ -209,7 +256,9 @@ async def test_first_message_auth_empty_key_rejected_even_if_listed():
 async def test_first_message_auth_malformed_json():
     ws = _make_mock_websocket()
     ws.receive_text.return_value = "not json at all"
-    config = MagicMock(session_api_keys=["sk-oh-valid"], auth_public_keys=[])
+    config = MagicMock(
+        session_api_keys=["sk-oh-valid"], session_api_key_hashes=[], auth_public_keys=[]
+    )
     result = await _accept_authenticated_websocket(
         ws, session_api_key=None, config=config
     )
@@ -222,7 +271,9 @@ async def test_first_message_auth_malformed_json():
 async def test_first_message_auth_client_disconnects():
     ws = _make_mock_websocket()
     ws.receive_text.side_effect = WebSocketDisconnect()
-    config = MagicMock(session_api_keys=["sk-oh-valid"], auth_public_keys=[])
+    config = MagicMock(
+        session_api_keys=["sk-oh-valid"], session_api_key_hashes=[], auth_public_keys=[]
+    )
     result = await _accept_authenticated_websocket(
         ws, session_api_key=None, config=config
     )
@@ -239,7 +290,9 @@ async def test_first_message_auth_timeout():
 
     ws.receive_text.side_effect = slow_receive
 
-    config = MagicMock(session_api_keys=["sk-oh-valid"], auth_public_keys=[])
+    config = MagicMock(
+        session_api_keys=["sk-oh-valid"], session_api_key_hashes=[], auth_public_keys=[]
+    )
     with patch(
         "openhands.agent_server.sockets._FIRST_MESSAGE_AUTH_TIMEOUT_SECONDS", 0.05
     ):
@@ -271,7 +324,9 @@ async def test_events_socket_first_message_auth_e2e():
     mock_event_service.subscribe_to_events = AsyncMock(return_value=uuid4())
     mock_event_service.unsubscribe_from_events = AsyncMock(return_value=True)
 
-    config = MagicMock(session_api_keys=["sk-oh-valid"], auth_public_keys=[])
+    config = MagicMock(
+        session_api_keys=["sk-oh-valid"], session_api_key_hashes=[], auth_public_keys=[]
+    )
     conv_service = MagicMock()
     conv_service.get_event_service = AsyncMock(return_value=mock_event_service)
 
@@ -312,7 +367,9 @@ async def test_events_socket_ignores_redundant_auth_control_frame():
     mock_event_service.unsubscribe_from_events = AsyncMock(return_value=True)
     mock_event_service.send_message = AsyncMock()
 
-    config = MagicMock(session_api_keys=["sk-oh-valid"], auth_public_keys=[])
+    config = MagicMock(
+        session_api_keys=["sk-oh-valid"], session_api_key_hashes=[], auth_public_keys=[]
+    )
     conv_service = MagicMock()
     conv_service.get_event_service = AsyncMock(return_value=mock_event_service)
 
@@ -343,7 +400,9 @@ async def test_events_socket_first_message_auth_rejected():
         {"type": "auth", "session_api_key": "sk-oh-wrong"}
     )
 
-    config = MagicMock(session_api_keys=["sk-oh-valid"], auth_public_keys=[])
+    config = MagicMock(
+        session_api_keys=["sk-oh-valid"], session_api_key_hashes=[], auth_public_keys=[]
+    )
     await events_socket(
         uuid4(), ws, session_api_key=None, config=config, conv_service=MagicMock()
     )
@@ -399,7 +458,11 @@ async def test_bash_socket_ignores_redundant_auth_before_command(
         session_api_key=session_api_key,
         resend_mode=None,
         resend_all=False,
-        config=MagicMock(session_api_keys=session_api_keys, auth_public_keys=[]),
+        config=MagicMock(
+            session_api_keys=session_api_keys,
+            session_api_key_hashes=[],
+            auth_public_keys=[],
+        ),
         bash_service=mock_bash_service,
     )
 
@@ -432,7 +495,9 @@ async def test_bash_socket_validation_error_log_omits_payload(caplog):
         session_api_key=None,
         resend_mode=None,
         resend_all=False,
-        config=MagicMock(session_api_keys=[], auth_public_keys=[]),
+        config=MagicMock(
+            session_api_keys=[], session_api_key_hashes=[], auth_public_keys=[]
+        ),
         bash_service=mock_bash_service,
     )
 
@@ -473,7 +538,9 @@ async def test_bash_socket_error_send_failure_log_omits_exceptions(caplog):
         session_api_key=None,
         resend_mode=None,
         resend_all=False,
-        config=MagicMock(session_api_keys=[], auth_public_keys=[]),
+        config=MagicMock(
+            session_api_keys=[], session_api_key_hashes=[], auth_public_keys=[]
+        ),
         bash_service=mock_bash_service,
     )
 
