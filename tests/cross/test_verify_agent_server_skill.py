@@ -1252,3 +1252,133 @@ def test_deepseek_preset_prints_the_active_model_for_recipe_checks(monkeypatch, 
     assert saved == [
         ("deepseek-flash", "litellm_proxy/deepseek-v4.1-flash", "https://proxy.example")
     ]
+
+
+def _print_value(capsys, *argv) -> str:
+    with pytest.raises(SystemExit) as exit_info:
+        cas.main(list(argv))
+    assert exit_info.value.code == 0
+    return capsys.readouterr().out.strip()
+
+
+def _claims(token: str, key: dict) -> dict:
+    from joserfc import jwk, jwt
+
+    public = jwk.import_key(key["public_jwk"])
+    return dict(jwt.decode(token, public, algorithms=[key["alg"]]).claims)
+
+
+def test_jwt_key_reuses_a_name_and_keeps_private_material_out_of_output(
+    run_dir, capsys
+):
+    code, out = _run(capsys, "jwt", "key", "qa-ec", "--audience", "qa-aud")
+    assert code == 0, out
+    key = json.loads((run_dir / "private" / "jwt" / "qa-ec.json").read_text())
+    assert key["private_jwk"]["d"] not in out
+    assert json.loads(out)["server_env"]["OH_AUTH_PUBLIC_KEYS_0_AUDIENCE"] == "qa-aud"
+    code, out = _run(capsys, "jwt", "key", "qa-ec", "--audience", "qa-aud")
+    assert code == 0 and json.loads(out)["already"] is True
+    code, out = _run(capsys, "jwt", "key", "qa-ec", "--audience", "other")
+    assert code == 2 and "other settings" in out
+
+
+def test_jwt_tokens_verify_and_each_variant_changes_one_claim(run_dir, capsys):
+    _run(capsys, "jwt", "key", "qa-ec", "--scope", "api", "--scope", "init")
+    key = json.loads((run_dir / "private" / "jwt" / "qa-ec.json").read_text())
+    ok = _claims(_print_value(capsys, "jwt", "token", "qa-ec", "--print"), key)
+    assert ok["scope"] == "api" and ok["aud"] == "qa-agent-server"
+    assert 290 <= ok["exp"] - time.time() <= 300
+    init = _claims(
+        _print_value(capsys, "jwt", "token", "qa-ec", "--scope", "init", "--print"),
+        key,
+    )
+    assert {k: v for k, v in init.items() if k not in ("nbf", "exp")} == {
+        **{k: v for k, v in ok.items() if k not in ("nbf", "exp")},
+        "scope": "init",
+    }
+    expired = _claims(
+        _print_value(capsys, "jwt", "token", "qa-ec", "--expired", "--print"), key
+    )
+    assert expired["exp"] < time.time()
+    unsigned = _print_value(
+        capsys, "jwt", "token", "qa-ec", "--forge", "none", "--print"
+    )
+    assert unsigned.endswith(".")
+    # A minted token is redacted from later output.
+    code, out = _run(capsys, "jwt", "token", "qa-ec")
+    assert code == 0 and json.loads(out)["token"] == "<redacted:jwt>"
+
+
+def test_jwt_server_env_numbers_keys_in_order_and_sends_okp_as_jwk(run_dir, capsys):
+    _run(capsys, "jwt", "key", "qa-ec")
+    _run(
+        capsys,
+        "jwt",
+        "key",
+        "qa-ed",
+        "--alg",
+        "EdDSA",
+        "--scope",
+        "api",
+        "--scope",
+        "init",
+    )
+    run = cas.resolve_run(str(run_dir), require_alive=False)
+    env = cas.jwt_server_env(["qa-ec", "qa-ed"], [run])
+    assert env["OH_AUTH_PUBLIC_KEYS_0_KID"] == "qa-ec"
+    assert env["OH_AUTH_PUBLIC_KEYS_0_PUBLIC_KEY"].startswith(
+        "-----BEGIN PUBLIC KEY-----"
+    )
+    assert json.loads(env["OH_AUTH_PUBLIC_KEYS_1_PUBLIC_KEY"])["crv"] == "Ed25519"
+    assert env["OH_AUTH_PUBLIC_KEYS_1_SCOPES_1"] == "init"
+    assert "OH_AUTH_PUBLIC_KEYS_0_SCOPES_1" not in env
+    with pytest.raises(cas.CliError, match="no JWT key named"):
+        cas.jwt_server_env(["qa-missing"], [run])
+
+
+def test_api_jwt_replaces_the_session_credential(run_dir, capsys):
+    code, out = _run(capsys, "api", "GET", "/health", "--jwt", "a.b.c", "--auth", "bad")
+    assert code == 2 and "--jwt replaces --auth" in out
+    # The session key is not sent beside the token (the handler echoes it).
+    code, out = _run(capsys, "api", "GET", "/health", "--jwt", "qa-token-value-1")
+    assert code == 0, out
+    exchange = json.loads(out)
+    assert exchange["response"]["body"]["echo_key"] is None
+    assert exchange["request"]["auth"] == "none"
+    assert "qa-token-value-1" not in out
+
+
+def test_trajectory_sink_acknowledges_in_order_like_the_receiver(run_dir, capsys):
+    code, out = _run(capsys, "fixture", "trajectory-sink", "--name", "qa-trj")
+    assert code == 0, out
+    info = json.loads(out)
+    assert info["env"] == {"OPENHANDS_TRAJECTORY_CLOUD_URL": info["url"]}
+    path = info["url"] + "/trajectories/" + "a" * 32 + "/" + "b" * 32
+
+    def rows(*seqs):
+        return "".join(json.dumps({"seq": s, "kind": "event"}) + "\n" for s in seqs)
+
+    with cas.http_client() as client:
+        assert client.get(path).json() == {"acked_through": 0}
+        first = client.post(path, params={"first": 1}, content=rows(1, 2, 3))
+        assert (first.status_code, first.json()) == (200, {"acked_through": 3})
+        again = client.post(path, params={"first": 2}, content=rows(2, 3, 4))
+        assert (again.status_code, again.json()) == (409, {"acked_through": 3})
+        bad = client.post(path, params={"first": 4}, content="not json\n")
+        assert bad.status_code == 422
+        assert client.get(path).json() == {"acked_through": 3}
+        assert client.get(info["url"] + "/other").status_code == 404
+    code, out = _run(
+        capsys,
+        "sink",
+        "read",
+        "--name",
+        "qa-trj",
+        "--contains",
+        '"status": 409',
+        "--expect-min",
+        "1",
+        "--expect-max",
+        "1",
+    )
+    assert code == 0, out
