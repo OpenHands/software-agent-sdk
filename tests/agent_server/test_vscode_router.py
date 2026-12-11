@@ -18,6 +18,7 @@ from openhands.agent_server.vscode_router import (
 )
 from openhands.agent_server.vscode_service import VSCodeService
 from openhands.sdk.errors import DomainError
+from tests.agent_server.conftest import bearer
 
 
 @pytest.fixture
@@ -232,3 +233,26 @@ def test_each_app_has_the_vscode_service_of_its_own_config(tmp_path: Path):
     assert first is not None and second is not None
     assert (first.port, second.port) == (18001, 18002)
     assert service_of(disabled) is None
+
+
+def test_vscode_url_requires_a_valid_credential(es384, mock_vscode_service):
+    """The code-server token is separate from the API credential; reaching it
+    takes a session key or an ``api``-scope JWT."""
+    mock_vscode_service.get_vscode_url.return_value = "http://localhost:8001/?tkn=t"
+    app = create_app(
+        Config(
+            session_api_keys=["session-key"],
+            auth_public_keys=[es384.public_key_config(scopes=["api", "init"])],
+        )
+    )
+    app.dependency_overrides[get_vscode_service] = lambda: mock_vscode_service
+    client = TestClient(app)
+
+    def status(headers: dict[str, str]) -> int:
+        return client.get("/api/vscode/url", headers=headers).status_code
+
+    assert status(bearer(es384.token())) == 200
+    assert status({"X-Session-API-Key": "session-key"}) == 200
+    assert status({}) == 401
+    assert status(bearer(es384.token(exp=1))) == 401
+    assert status(bearer(es384.token(scope="init"))) == 401

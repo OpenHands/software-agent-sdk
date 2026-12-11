@@ -27,10 +27,11 @@ from fastapi import (
     WebSocketException,
     status,
 )
-from fastapi.security import APIKeyHeader
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 from starlette.requests import HTTPConnection
 
+from openhands.agent_server.auth import authenticate
 from openhands.agent_server.bash_service import BashEventService
 from openhands.agent_server.config import (
     V1_SESSION_API_KEY_ENV,
@@ -44,6 +45,11 @@ from openhands.agent_server.conversation_registry import (
 )
 from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.dependencies import get_config
+from openhands.agent_server.jwt_auth import (
+    INIT_SCOPE,
+    AuthPublicKey,
+    require_unique_kids,
+)
 from openhands.agent_server.persistence import (
     ServerStores,
     reencrypt_stale_stores,
@@ -81,6 +87,9 @@ logger = get_logger(__name__)
 # dormant server's ``secret_key``, which the orchestrator already holds
 # for encryption purposes and which will be overwritten by the init payload.
 _INIT_API_KEY_HEADER = APIKeyHeader(name="X-Init-API-Key", auto_error=False)
+_INIT_BEARER_TOKEN = HTTPBearer(
+    auto_error=False, description="Signed JWT with the init scope (public-key auth)"
+)
 
 
 InitState = Literal["dormant", "initializing", "ready"]
@@ -122,6 +131,19 @@ class InitRequest(BaseModel):
             "Earlier values of secret_key (or of the first session_api_key it "
             "falls back to), used only to decrypt values saved under them; "
             "they are re-encrypted under the current key when next saved."
+        ),
+    )
+    auth_public_keys: list[AuthPublicKey] | None = Field(
+        default=None,
+        description=(
+            "Public keys that verify signed bearer tokens (JWTs) on the "
+            "initialized server, each with its own required issuer and "
+            "audience. They replace the keys the dormant server booted with, "
+            "which only bootstrap the init call: a pool can share one key and "
+            "an audience such as ``dormant``, while the keys delivered here "
+            "require an audience unique to this server. The boot-time keys are "
+            "also dropped when ``session_api_keys`` is provided; if neither is "
+            "provided they are kept."
         ),
     )
     conversations_path: Path | None = Field(
@@ -183,6 +205,13 @@ class InitRequest(BaseModel):
         ),
     )
 
+    @field_validator("auth_public_keys")
+    @classmethod
+    def _auth_key_ids_are_unique(
+        cls, value: list[AuthPublicKey] | None
+    ) -> list[AuthPublicKey] | None:
+        return None if value is None else require_unique_kids(value)
+
 
 class InitStatus(BaseModel):
     state: InitState = Field(
@@ -214,6 +243,8 @@ def _build_initialized_config(base: Config, req: InitRequest) -> Config:
         # Match the Config default: fall back to first session key when no
         # secret_key was provided.
         updates["secret_key"] = SecretStr(req.session_api_keys[0])
+    if req.auth_public_keys is not None or req.session_api_keys is not None:
+        updates["auth_public_keys"] = req.auth_public_keys or []
     if req.previous_secret_keys is not None:
         updates["previous_secret_keys"] = req.previous_secret_keys
     if req.conversations_path is not None:
@@ -292,6 +323,17 @@ class InitService:
                 not key for key in req.session_api_keys
             ):
                 raise Unprocessable("session_api_keys cannot contain empty keys")
+            if (
+                self._base_config.auth_public_keys
+                and (
+                    req.auth_public_keys is not None or req.session_api_keys is not None
+                )
+                and not (req.auth_public_keys or req.session_api_keys)
+            ):
+                raise Unprocessable(
+                    "init would drop the dormant server's public keys and leave "
+                    "it without any credential"
+                )
             self._state = "initializing"
             self._error = None
         try:
@@ -362,16 +404,6 @@ class InitService:
             started.push_async_callback(conversation_registry.shutdown)
             await conversation_registry.start()
 
-            # VSCode's token is the first session key, as on a normal boot.
-            # A dormant server that booted without one gave VSCode a random
-            # token, so switch it to the key delivered here. Last, because a
-            # restarted editor cannot be put back if a later step failed.
-            vscode_service = dormant.vscode_service
-            if vscode_service is not None and new_config.session_api_keys:
-                await vscode_service.set_connection_token(
-                    new_config.session_api_keys[0]
-                )
-
             context = replace(
                 dormant,
                 config=new_config,
@@ -404,7 +436,7 @@ class InitService:
         """Replace the telemetry sink with the one ``config`` asks for."""
         await shutdown_telemetry_sink()
         self._app.state.telemetry_sink = await build_telemetry_sink(
-            config, stores.settings
+            config, stores.settings, deferred_init=self._base_config.deferred_init
         )
 
     async def teardown(self) -> None:
@@ -433,17 +465,25 @@ def get_init_service(request: Request) -> InitService:
 def check_init_api_key(
     config: Config = Depends(get_config),
     init_api_key: str | None = Depends(_INIT_API_KEY_HEADER),
+    bearer: HTTPAuthorizationCredentials | None = Depends(_INIT_BEARER_TOKEN),
 ) -> None:
-    """Auth gate for /api/init. Uses the dormant server's ``secret_key`` as the
-    bootstrap credential — the orchestrator already holds it because it is
-    required for encryption. The key is replaced when /api/init delivers the
-    per-user runtime config."""
+    """Auth gate for /api/init: a signed JWT with the ``init`` scope in
+    ``Authorization: Bearer``, or the dormant server's ``secret_key`` in
+    ``X-Init-API-Key``. The orchestrator already holds the ``secret_key``
+    because it is required for encryption; it is replaced when /api/init
+    delivers the per-user runtime config."""
+    if bearer and config.auth_public_keys:
+        principal = authenticate(
+            config, bearer_token=bearer.credentials, scope=INIT_SCOPE
+        )
+        if principal is not None:
+            return
     if config.secret_key is None:
-        if config.secret_key_was_blank:
-            # A blank key was configured but no usable key remains → fail
-            # closed, since no client can present a blank key.
+        if config.secret_key_was_blank or config.auth_public_keys:
+            # No client can present a blank key, and configured public keys mean
+            # the server must not be open to unauthenticated initialisation.
             raise Unauthenticated()
-        # No key configured → endpoint is open. Acceptable for dev.
+        # No credential configured → endpoint is open. Acceptable for dev.
         return
     expected = config.secret_key.get_secret_value()
     if init_api_key != expected:

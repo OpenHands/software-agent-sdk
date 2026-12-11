@@ -62,7 +62,7 @@ Routes: `GET /api/conversations/{conversation_id}/events/search`,
 - `F06.send-sender-conversation`: `POST .../events` with `sender_conversation_id` naming another existing conversation saves the user `MessageEvent` with `sender: "conversation:<sender id hex>"` and a first text part `[Sent by [<sender title>](conversation:<hex>), another conversation, not by the user. ...]` before the posted parts, the same in search, get-one and the socket replay; a message without the field has `sender: null` and no such line.
 - `F06.send-sender-errors`: a `sender_conversation_id` naming an unknown conversation (422 `Sender conversation not found`), the receiving conversation itself (422 `A conversation cannot message itself`) or a non-UUID (422 at `sender_conversation_id`) is refused and nothing is appended.
 
-- `F06.send-during-tool-call`: `POST .../events` to a conversation whose agent is inside a long tool call saves the message and answers at once, before the tool call ends.
+- `F06.send-during-tool-call`: `POST .../events` to a conversation whose agent is inside a long tool call answers at once, before the tool call ends; the message is held in memory and saved to the log when the step ends (after its observations) or the run stops.
 
 ## How to get to it (agent POV)
 
@@ -801,8 +801,8 @@ Preconditions:
   control-agent-server api GET "/api/conversations/$QA_TO/events/count" --query body=QA_F06_GHOST --check . eq 0
   ```
   All three are 422 and the receiving log keeps its count.
-- **A message during a tool call (`F06.send-during-tool-call`), known bug #6729.**
-  Last bullet. A scripted model asks for `terminal` `sleep 20` on every
+- **A message during a tool call (`F06.send-during-tool-call`).**
+  Last bullet. A scripted model asks for `terminal` `sleep 40` on every
   call (a real model cannot be held inside a tool call on demand); once its
   `ActionEvent` is logged and no observation is, a message is appended with
   `run: false`. The run slot is free: `HOLD` was interrupted and the
@@ -810,7 +810,7 @@ Preconditions:
 
   Needs: `tmux`
   ```sh
-  TOOL_STUB=$(control-agent-server fixture llm-stub --name qa-f06-tool --step 'tool:terminal:{"command":"sleep 20"}' --print-path)
+  TOOL_STUB=$(control-agent-server fixture llm-stub --name qa-f06-tool --step 'tool:terminal:{"command":"sleep 40"}' --print-path)
   TOOL_AGENT="{\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key\", \"base_url\": \"$TOOL_STUB/v1\", \"num_retries\": 0}, \"tools\": [{\"name\": \"terminal\"}]}"
   TC=$(control-agent-server conversation start --body-json "{\"agent\": $TOOL_AGENT}" --no-autotitle --print-id)
   control-agent-server api POST "/api/conversations/$TC/events" \
@@ -819,19 +819,21 @@ Preconditions:
   control-agent-server api GET "/api/conversations/$TC/events/count" --query kind=ObservationEvent --check . eq 0
   control-agent-server api POST "/api/conversations/$TC/events" \
     --json '{"content":[{"type":"text","text":"QA_F06_DURING_TOOL"}],"run":false}' --expect 200 --expect-max-ms 3000 --timeout 60 \
-    --save F06.send-during-tool-call/post  # bug: status eq 200 && elapsed_ms ge 15000
-  control-agent-server api GET "/api/conversations/$TC/events/count" --query body=QA_F06_DURING_TOOL --check . eq 1
+    --save F06.send-during-tool-call/post
+  control-agent-server api GET "/api/conversations/$TC/events/count" --query body=QA_F06_DURING_TOOL --check . eq 0
   control-agent-server api GET "/api/conversations/$TC/events/count" --query kind=ObservationEvent --check . eq 0
   control-agent-server api POST "/api/conversations/$TC/interrupt" --expect 200
   control-agent-server conversation wait "$TC" --until paused --timeout 60
+  control-agent-server api GET "/api/conversations/$TC/events/count" --query body=QA_F06_DURING_TOOL --check . eq 1 --until-ok 15 \
+    --save F06.send-during-tool-call/saved-after-step
   ```
-  Expected: the POST answers within 3 s and the message is in the log
-  while the command still runs (no observation yet); the agent sees it at
-  its next step. Today the POST waits for the state lock, which the run
-  loop holds for the whole tool call, so it answers 200 only when
-  `sleep 20` ends, about 20 s later (#6729; the same lock makes `/pause`
-  wait, F05). The message is then saved. A user's correction to a busy
-  agent waits as long as the running command.
+  Expected: the POST answers within 3 s while the command still runs (no
+  observation yet). The message is not in the log yet: the run loop holds
+  the conversation's state lock for the whole step, so the message waits in
+  an in-memory inbox and is saved once, in arrival order, when the step
+  ends (after its observations, before the next model call) or when the run
+  stops, here on the interrupt. The `/pause` request still waits for the
+  running tool call (#7433, F05).
 
 ## Gotchas
 

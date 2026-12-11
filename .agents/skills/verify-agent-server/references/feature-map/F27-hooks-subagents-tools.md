@@ -52,7 +52,7 @@ Routes: `GET /api/tools/`, `GET /api/tools/catalog`, `POST /api/sub-agents`,
 - `F27.custom-tool-modules`: with `OH_EXTRA_PYTHON_PATH` naming a directory, `tool_module_qualnames` imports a module from it at create, the agent runs its tool, the conversation reports the mapping and `GET /api/tools/` lists the tool (the sealed catalog does not); after a restart the tool is gone until the conversation is loaded again, and a new message runs it again; an unimportable module is a logged warning and the create still succeeds.
 - `F27.tool-schema-keywords`: the tool `parameters` a custom tool module's `Action` produces in the model request keep its `pattern`, `const` and `additionalProperties: false`; today they are dropped (#6766).
 - `F27.import-modules`: a server started with `--import-modules` (and `OH_EXTRA_PYTHON_PATH`) lists the module's tool in `GET /api/tools/` and offers it in the catalog before any conversation exists; a module that cannot be imported stops the server before it binds its port.
-- `F27.custom-tool-missing-on-resume`: when a conversation's tool module can no longer be imported after a restart, the server drops the tool with its warning, keeps the conversation readable, and answers a new message without a 500; today the message is 500 (`ToolDefinition ... is not registered`).
+- `F27.custom-tool-missing-on-resume`: when a conversation's tool module can no longer be imported after a restart, the server drops the tool with a warning that names it, keeps the conversation readable, and accepts a new message; today the message is 500 (`user message exists before SystemPromptEvent`, #7441).
 - `F27.browser-playwright-path`: the browser probe finds a Playwright Chromium in `$PLAYWRIGHT_BROWSERS_PATH` as well as in standard paths, `~/.cache/ms-playwright` and `PATH`, and reports `browser_tool_set` usable.
 - `F27.browser-probe`: without a Chromium the server can find, the catalog reports `browser_tool_set` unusable and `/server_info` `usable_tools` leaves it out; with a Playwright Chromium in the server's `~/.cache/ms-playwright` and a restart, the catalog reports it usable and `usable_tools` lists it.
 - `F27.browser-disabled-launch`: a conversation started from the saved settings (default tools) gets `browser_tool_set` while the server finds Chromium, and leaves it out after a restart with `enable_browser: false`; a conversation created before keeps its stored tools.
@@ -862,7 +862,7 @@ Preconditions:
   background retry can crash the import with a circular import of
   `litellm.rust_bridge.catalog` before the module is ever imported
   (#6749).
-- **Tool module gone on resume (`F27.custom-tool-missing-on-resume`), known bug #6746.**
+- **Tool module gone on resume (`F27.custom-tool-missing-on-resume`), known bug #7441.**
   Restart the run without `OH_EXTRA_PYTHON_PATH` and use the conversation of
   `F27.custom-tool-modules`, whose events include `qa_f27_echo` calls.
 
@@ -871,20 +871,27 @@ Preconditions:
   W0=$(control-agent-server logs --grep 'Failed to import' | jq -r .total_matching)
   control-agent-server restart --reset-config
   control-agent-server api GET "/api/conversations/$MCID" --expect 200 --check tool_module_qualnames.qa_f27_echo eq qa_f27_tools --quiet
-  control-agent-server api POST "/api/conversations/$MCID/events" --json '{"role": "user", "content": [{"type": "text", "text": "Reply with the single word ok."}], "run": false}' --expect 2xx,4xx --save F27.custom-tool-missing-on-resume/send  # bug: status eq 500 && response.body.exception contains "ToolDefinition 'qa_f27_echo' is not registered"
+  control-agent-server api POST "/api/conversations/$MCID/events" --json '{"role": "user", "content": [{"type": "text", "text": "Reply with the single word ok."}], "run": false}' --expect 200 --save F27.custom-tool-missing-on-resume/send  # bug: status eq 500 && response.body.exception contains "user message exists before SystemPromptEvent"
   control-agent-server logs --grep 'Failed to import' --expect-min "$((W0 + 1))"
+  control-agent-server logs --grep 'continues without' --expect-min 1
   control-agent-server api GET "/api/conversations/$MCID/events/search" --expect 200 --check items len-ge 1 --quiet
   ```
   `_prepare_persisted_runtime` logs `Failed to import module 'qa_f27_tools'
   ... Tool will not be available.` and promises to go on without the tool.
   The conversation still loads: `GET /api/conversations/{id}` answers and
-  `GET .../events/search` lists its stored events. Expected: a message is accepted, or refused with a
-  client error naming the missing tool. Today every message `POST` is an
-  unhandled `500` whose `exception` is `"ToolDefinition 'qa_f27_echo' is not
-  registered"`: the agent is built from the stored tool list on the first
-  message, and `resolve_tool` raises. A deployment that drops or renames a
-  custom tool module can read but no longer continue every conversation
-  that used it (#6746).
+  `GET .../events/search` lists its stored events. When it loads the
+  conversation again, the server removes `qa_f27_echo` from the resumed agent, logs `Conversation
+  ... continues without tools whose modules could not be imported`.
+  Expected: the message is accepted (200) and the agent continues without
+  the tool. Creating a conversation with a tool from an unimportable module
+  is refused (422, `F27.custom-tool-modules`). Known bug
+  [#7441](https://github.com/OpenHands/software-agent-sdk/issues/7441), fix
+  proposed in [#7443](https://github.com/OpenHands/software-agent-sdk/pull/7443):
+  the message is a 500 whose `exception` is `Unexpected state: user message
+  exists before SystemPromptEvent`. The stored `SystemPromptEvent` lists the
+  tool, whose kind no longer validates, so the event log replaces it with an
+  unreadable-file stand-in, and `Agent.init_state` finds no system prompt
+  before the user message.
 - **Playwright browsers directory (`F27.browser-playwright-path`), blocked on a machine with Chromium at a standard path (needs Chromium only in a Playwright directory).**
   Point the server at the run-owned Playwright directory through
   `PLAYWRIGHT_BROWSERS_PATH` only.

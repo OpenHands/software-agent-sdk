@@ -27,7 +27,7 @@ make build
 The server can be started using Python's module execution:
 
 ```bash
-# Start with default settings (host: 0.0.0.0, port: 8000)
+# Start with default settings (host: 127.0.0.1, or 0.0.0.0 when SESSION_API_KEY is set; port: 8000)
 uv run python -m openhands.agent_server
 
 # Start with custom host and port
@@ -39,7 +39,7 @@ uv run python -m openhands.agent_server --reload
 
 ### Command Line Options
 
-- `--host`: Host to bind to (default: `0.0.0.0`)
+- `--host`: Host to bind to (default: `127.0.0.1`, or `0.0.0.0` when a session API key is configured). Without a credential the server refuses to bind a non-loopback host unless `OH_AUTH_DISABLED=true`
 - `--port`: Port to bind to (default: `8000`)
 - `--reload`: Enable auto-reload
 
@@ -53,6 +53,7 @@ The server can be configured using environment variables or a JSON configuration
 |----------|-------------|---------|
 | `OPENHANDS_AGENT_SERVER_CONFIG_PATH` | Path to JSON configuration file | `workspace/openhands_agent_server_config.json` |
 | `SESSION_API_KEY` | API key for authentication (optional) | None |
+| `OH_AUTH_DISABLED` | Allow starting on a non-loopback host with no credential configured | `false` |
 | `OH_SECRET_KEY` | Secret key for encrypting sensitive data (LLM API keys, secrets) in stored conversations. **Required for persistence across restarts.** Falls back to the first session API key. | None |
 | `OH_PREVIOUS_SECRET_KEYS` | Earlier secret keys, used only to decrypt, as a JSON list (or `OH_PREVIOUS_SECRET_KEYS_0`, `_1`, ...). See [Rotating the key](#rotating-the-key). | None |
 | `OH_CONVERSATION_RUNTIME` | Conversation runtime execution mode: `local` (in-process) or `docker` (isolated per-conversation containers). | `local` |
@@ -103,6 +104,62 @@ Create a JSON configuration file (default: `workspace/openhands_agent_server_con
 
 **Note**: Directory configuration (`working_dir`) will be handled at the conversation level rather than globally. These directories are specified when starting a conversation through the API.
 
+### Authentication
+
+A server accepts a **session API key** (`session_api_keys`) and/or signed **JWTs**
+verified against configured public keys (`auth_public_keys`). A JWT must carry the
+`api` scope to reach the surfaces below; an `init`-scope token only reaches
+`POST /api/init`. Which credential each surface accepts:
+
+| Surface | Session API key | `api`-scope JWT |
+|---|---|---|
+| `/api/*` REST routes | `X-Session-API-Key` header | `Authorization: Bearer <jwt>` |
+| OpenAI gateway (`/v1/*`) | `X-Session-API-Key` header or `Authorization: Bearer <key>` | `Authorization: Bearer <jwt>` |
+| WebSockets (`/sockets/*`) | First frame `{"type":"auth","session_api_key":"..."}`. Deprecated: `X-Session-API-Key` header or `session_api_key` query parameter | First frame `{"type":"auth","token":"<jwt>"}`. Deprecated: `Authorization: Bearer <jwt>` header |
+| Workspace files (`/api/conversations/{id}/workspace/*`) | Header, or the workspace cookie | Bearer header, or the workspace cookie |
+| Canvas App backend sessions (`/app-backends/{name}/session`) | `X-Session-API-Key` header | `Authorization: Bearer <jwt>` |
+| VSCode | `GET /api/vscode/url` takes either credential and returns a URL carrying code-server's own random token; the session key is never the editor's credential | same |
+
+The workspace cookie (`oh_workspace_session_key`) exists because browsers cannot
+attach headers to `<iframe src>` or `<img src>` requests. A caller holding either
+credential calls `POST /api/auth/workspace-session` and receives an HttpOnly cookie
+whose value is a random token. A session-key caller's token does not expire, like
+the key itself; a JWT caller's token expires with the JWT. It is not a credential:
+only the workspace routes accept it, and it is kept in memory, so a server restart
+(or the JWT's expiry) makes the workspace routes answer `401` until the client
+mints a new one. A cookie holding the session key itself, as older servers minted
+it, is still accepted by the workspace routes (and only by them).
+
+Credentials sent on the WebSocket upgrade request (query parameter or headers) are
+deprecated in favor of first-frame auth, because browsers cannot set headers on a
+WebSocket and a URL ends up in access logs. A socket authenticated with a JWT is
+not closed when the JWT expires; it stays open until the client disconnects.
+
+#### Warm pools: bootstrap key, then a key bound to one server
+
+Dormant (`deferred_init`) servers of a pool can share one configuration: a single
+public key whose `audience` is pool-wide (for example `dormant`) and whose
+`scopes` are `["init"]`. The runtime API signs an `init`-scope JWT for that
+audience and sends it to `POST /api/init`. The body delivers the credentials of
+the initialized server, which replace the pool's key:
+
+```json
+{
+  "auth_public_keys": [
+    {"kid": "orchestrator-1", "public_key": "<PEM or JWK>",
+     "issuer": "https://runtime-api.example", "audience": "server-42"}
+  ]
+}
+```
+
+Each delivered key has its own `issuer` and `audience`, so giving the server a
+unique audience (such as its ID) makes it reject tokens intended for any other
+server or for the pool. When `auth_public_keys` or `session_api_keys` is
+delivered, the pool's keys are dropped; an init that would leave a server with
+public keys without any credential is rejected with `422`. An init that delivers
+neither keeps the dormant keys. A pool token stays valid for every dormant server
+that shares the key until it expires, so keep its lifetime short.
+
 ### Telemetry
 
 The agent server can emit a small set of **product-analytics** events to PostHog.
@@ -123,12 +180,10 @@ SDK programs. Its default is `false`. Tracing is enabled separately through
 observability configuration, such as an OTLP endpoint or Laminar initialization.
 Completion logging remains useful for debugging with a folder or callback.
 
-`log_completions` is a deprecated alias for `log_completions_to_file`. Internally,
-`Telemetry.completion_logging_enabled` replaces `Telemetry.log_enabled`. Both old
-names remain accepted during the deprecation period. The SDK keeps old and new
-values synchronized and includes the old keys in serialized settings for older
-SDK/server consumers. Supplying conflicting values for both names raises an
-error. Deprecation begins in v1.63.0, with removal scheduled for v1.68.0.
+The old `LLM.log_completions` and `Telemetry.log_enabled` keys were removed in
+v1.68.0. Payloads that still carry them load: the value maps onto
+`log_completions_to_file` / `Telemetry.completion_logging_enabled` unless the new
+key is also present.
 
 #### Consent
 
@@ -219,7 +274,8 @@ Properties are limited to:
 - **Envelope** — `schema_version`, `source`.
 - **Release / runtime** — `server_version`, `sdk_version`, `tools_version`,
   `build_git_sha`, `build_git_ref`, `python_version`, `platform`,
-  `deferred_init`.
+  `deferred_init` (`true` when the pod booted dormant and was initialized
+  through `POST /api/init`).
 - **Conversation shape** — `conversation_ref`, `llm_model_family`, `agent_kind`,
   `tool_count`, `is_fork`, `has_agent_profile`, `workspace_kind`,
   `confirmation_policy`.

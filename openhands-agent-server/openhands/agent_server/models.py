@@ -3,7 +3,7 @@ from __future__ import annotations
 from abc import ABC
 from datetime import datetime
 from enum import Enum, StrEnum
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field, field_validator
@@ -407,9 +407,22 @@ class ConversationInfo(_ConversationInfoBase):
     )
 
 
+class BrokenConversationInfo(BaseModel):
+    id: UUID
+    title: str | None = None
+    created_at: datetime
+    updated_at: datetime
+    tags: dict[str, str] = Field(default_factory=dict)
+    reason: Literal["metadata", "state"]
+
+
 class ConversationPage(BaseModel):
     items: list[ConversationInfo]
     next_page_id: str | None = None
+    broken_items: list[BrokenConversationInfo] = Field(
+        default_factory=list,
+        description="Unreadable conversations in this page of unfiltered results.",
+    )
 
 
 INCLUDE_SKILLS_PARAM_TITLE = (
@@ -681,6 +694,28 @@ class NavigateConversationRequest(BaseModel):
             "runs on. All branches stay on disk; this creates no new "
             "conversation. ``None`` selects the empty tree."
         ),
+    )
+
+
+class UnloadConversationsRequest(BaseModel):
+    """Payload to unload every loaded conversation before the server stops."""
+
+    timeout_seconds: float = Field(
+        default=10.0,
+        gt=0,
+        le=60,
+        description="Deadline, from the request, for trajectory journals to "
+        "upload. Closing conversations always finishes first.",
+    )
+
+
+class UnloadConversationsResponse(BaseModel):
+    """What an unload closed and what it could not deliver in time."""
+
+    unloaded: int = Field(description="Conversations that were closed")
+    trajectories_pending: int = Field(
+        description="Trajectory journals that still hold rows Cloud has not "
+        "acknowledged"
     )
 
 
