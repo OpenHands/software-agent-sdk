@@ -1442,6 +1442,23 @@ class RemoteConversation(BaseConversation):
                 it ends in ``ERROR`` (e.g. the iteration limit) or ``STUCK``.
                 ``LocalConversation.run()`` returns with that status instead.
         """
+        self._start_run(
+            f"{CONVERSATIONS_PATH}/{self._id}/run",
+            None,
+            blocking,
+            poll_interval,
+            timeout,
+        )
+
+    def _start_run(
+        self,
+        url: str,
+        body: dict[str, object] | None,
+        blocking: bool,
+        poll_interval: float,
+        timeout: float,
+    ) -> None:
+        """POST ``body`` to ``url``, which starts a run, and wait if blocking."""
         # Disarm and drain any stale terminal status events from previous runs
         # before arming for the new one. _run_armed gates full-state WS snapshots
         # in run_complete_callback; clearing it here prevents the initial WS
@@ -1450,15 +1467,15 @@ class RemoteConversation(BaseConversation):
         self._drain_terminal_status_queue()
         run_start_event_count = len(self._state.events)
 
-        # Trigger a run on the server using the dedicated run endpoint.
         # Let the server tell us if it's already running (409), avoiding an extra GET.
         try:
             resp = _send_request(
                 self._client,
                 "POST",
-                f"{CONVERSATIONS_PATH}/{self._id}/run",
+                url,
                 acceptable_status_codes={200, 201, 204, 409},
                 timeout=30,  # Short timeout for trigger request
+                **({} if body is None else {"json": body}),
             )
         except Exception as e:  # httpx errors already logged by _send_request
             # Surface conversation id to help resuming
@@ -1720,12 +1737,40 @@ class RemoteConversation(BaseConversation):
         )
 
     def reject_pending_actions(self, reason: str = "User rejected the action") -> None:
-        # Equivalent to rejecting confirmation: pause
+        """Reject the pending actions through the server's confirmation response.
+
+        The server records this as the caller's rejection, the same as
+        ``respond_to_confirmation(False, reason)``.
+        """
         _send_request(
             self._client,
             "POST",
             (f"{CONVERSATIONS_PATH}/{self._id}/events/respond_to_confirmation"),
             json={"accept": False, "reason": reason},
+        )
+
+    def respond_to_confirmation(
+        self, accept: bool, reason: str = "User rejected the action"
+    ) -> None:
+        """Answer the tool calls waiting for confirmation with your decision.
+
+        Sends the decision to the server, which records it as a
+        ``ConfirmationDecisionEvent``. It says what you allowed; the calls'
+        observations and errors show what ran. Accepting has the server run
+        the conversation, then waits for that run like ``run()`` does and
+        raises :class:`ConversationRunError` as it does. Rejecting gives each
+        waiting call a ``UserRejectObservation`` with ``reason`` and does not
+        run it.
+        """
+        if not accept:
+            self.reject_pending_actions(reason)
+            return
+        self._start_run(
+            f"{CONVERSATIONS_PATH}/{self._id}/events/respond_to_confirmation",
+            {"accept": True, "reason": reason},
+            blocking=True,
+            poll_interval=1.0,
+            timeout=3600.0,
         )
 
     def pause(self) -> None:

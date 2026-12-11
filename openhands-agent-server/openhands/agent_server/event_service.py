@@ -1759,7 +1759,7 @@ class EventService:
         ``astep()`` override), the synchronous ``run()`` is executed
         in the thread pool as before.
 
-        With ``approve_pending_actions``, a user's approval of the tool calls
+        With ``approve_pending_actions``, the caller's approval of the tool calls
         waiting for confirmation is recorded once the run has a slot, so a run
         refused as already running, for capacity, or by a pause, interrupt or
         close that landed first records nothing. A stop that lands while the
@@ -2465,7 +2465,7 @@ class EventService:
         return find_pending_ask_back(events)
 
     async def reject_pending_actions(self, reason: str):
-        """Record the user's rejection and reject all pending actions."""
+        """Record the caller's rejection and reject all pending actions."""
         if not self._conversation:
             raise ServiceInactive()
         await self.run_state_op(

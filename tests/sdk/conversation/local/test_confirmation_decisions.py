@@ -1,10 +1,19 @@
 from unittest.mock import patch
 
+import pytest
 from litellm.types.utils import Choices, Message as LiteLLMMessage, ModelResponse
 
 from openhands.sdk.conversation import LocalConversation
-from openhands.sdk.conversation.state import ConversationExecutionStatus
-from openhands.sdk.event import ObservationEvent, UserRejectObservation
+from openhands.sdk.conversation.state import (
+    ConversationExecutionStatus,
+    ConversationState,
+)
+from openhands.sdk.event import (
+    ConfirmationDecisionEvent,
+    Event,
+    ObservationEvent,
+    UserRejectObservation,
+)
 from tests.sdk.conversation.confirmation_batch import (
     decisions,
     make_agent,
@@ -124,3 +133,68 @@ def test_decisions_stay_in_history_after_reopen(tmp_path):
         "rejected",
         [call.id],
     )
+
+
+def _assert_rejected_once(conversation: LocalConversation, call_ids, reason):
+    assert conversation.state.execution_status == ConversationExecutionStatus.IDLE
+    assert [(d.decision, d.action_ids) for d in decisions(conversation)] == [
+        ("rejected", call_ids)
+    ]
+    assert [(r.action_id, r.rejection_reason) for r in _rejections(conversation)] == [
+        (call_id, reason) for call_id in call_ids
+    ]
+    assert ConversationState.get_unmatched_actions(conversation.state.events) == []
+
+
+class _ObserverFailed(Exception):
+    pass
+
+
+@pytest.mark.parametrize("observer_raises", [False, True])
+def test_callbacks_see_a_rejection_only_once_it_is_settled(tmp_path, observer_raises):
+    agent = make_agent()
+    persistence_dir = tmp_path / "conversations"
+    seen: list[tuple[str, ConversationExecutionStatus, list[str]]] = []
+    holder: list[LocalConversation] = []
+
+    def observe(event: Event) -> None:
+        if isinstance(event, (ConfirmationDecisionEvent, UserRejectObservation)):
+            [view] = holder
+            seen.append(
+                (
+                    type(event).__name__,
+                    view.state.execution_status,
+                    [r.action_id for r in _rejections(view)],
+                )
+            )
+        if observer_raises and isinstance(event, ConfirmationDecisionEvent):
+            raise _ObserverFailed("observer failed")
+
+    conversation = _conversation(
+        tmp_path, agent=agent, persistence_dir=persistence_dir, callbacks=[observe]
+    )
+    holder.append(conversation)
+    calls = park_batch(conversation, think_call("call_a"), think_call("call_b"))
+    call_ids = [c.id for c in calls]
+
+    if observer_raises:
+        # A raising callback stops delivery and reaches the caller, as usual.
+        with pytest.raises(_ObserverFailed):
+            conversation.decide_pending_actions(approve=False, reason="Not safe")
+    else:
+        conversation.decide_pending_actions(approve=False, reason="Not safe")
+
+    settled = (ConversationExecutionStatus.IDLE, call_ids)
+    expected = [("ConfirmationDecisionEvent", *settled)]
+    if not observer_raises:
+        expected += [("UserRejectObservation", *settled)] * 2
+    assert seen == expected
+    _assert_rejected_once(conversation, call_ids, "Not safe")
+    conversation.close()
+    reopened = _conversation(
+        tmp_path,
+        agent=agent,
+        persistence_dir=persistence_dir,
+        conversation_id=conversation.id,
+    )
+    _assert_rejected_once(reopened, call_ids, "Not safe")

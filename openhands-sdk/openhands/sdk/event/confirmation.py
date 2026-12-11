@@ -11,13 +11,16 @@ ConfirmationDecision = Literal["approved", "rejected"]
 
 
 class ConfirmationDecisionEvent(Event):
-    """A user's decision on the tool calls waiting for confirmation.
+    """A caller's explicit decision on the tool calls waiting for confirmation.
 
     Recorded once per accepted decision, in the conversation's history, so a
-    client can show which tool calls an approval or rejection covered. It is
-    informational: execution and rejection work as they do without it, and a
-    rejection's reason reaches the agent through ``UserRejectObservation``.
-    The LLM never sees this event.
+    client can show which tool calls an approval or rejection covered. It says
+    what the caller allowed, not what ran: each call's ``ObservationEvent``,
+    ``AgentErrorEvent`` or ``UserRejectObservation`` shows that, and an
+    approved call may never run, for example when the run is stopped first.
+    It is informational: execution and rejection work as they do without it,
+    and a rejection's reason reaches the agent through
+    ``UserRejectObservation``. The LLM never sees this event.
     """
 
     source: SourceType = "user"

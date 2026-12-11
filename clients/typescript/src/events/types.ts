@@ -233,18 +233,20 @@ export interface AskUserAnswerEvent extends BaseEvent {
 }
 
 /**
- * Confirmation decision event - a user's approval or rejection of the tool
- * calls that were waiting for confirmation.
+ * Confirmation decision event - a caller's explicit approval or rejection of
+ * the tool calls that were waiting for confirmation.
  *
- * Informational history: it names exactly the calls the decision covered.
- * Approved calls run and rejected calls get a `UserRejectObservation`, which
- * carries the reason, as without this event. The LLM does not see it.
+ * Informational history: it names exactly the calls the decision covered and
+ * says what the caller allowed, not what ran. Each call's `ObservationEvent`,
+ * `AgentErrorEvent` or `UserRejectObservation` (which carries a rejection's
+ * reason) shows what happened to it; an approved call may never run, for
+ * example when the run is stopped first. The LLM does not see this event.
  */
 export interface ConfirmationDecisionEvent extends BaseEvent {
   kind: 'ConfirmationDecisionEvent';
   source: 'user';
   decision: 'approved' | 'rejected';
-  /** The ActionEvent ids the decision covered, in order */
+  /** The ActionEvent ids the decision covered, in order; not proof they ran */
   action_ids: EventID[];
 }
 
