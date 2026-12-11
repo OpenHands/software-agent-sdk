@@ -9,6 +9,7 @@ router-level ones such as ``check_session_api_key``. A test replaces any of
 them through ``app.dependency_overrides``.
 """
 
+from contextlib import suppress
 from typing import Annotated
 from uuid import UUID
 
@@ -29,6 +30,7 @@ from openhands.agent_server.config import Config
 from openhands.agent_server.conversation_registry import ConversationRegistry
 from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.event_service import EventService
+from openhands.agent_server.exceptions import ConversationArchived
 from openhands.agent_server.persistence import (
     FileProjectsStore,
     FileSecretsStore,
@@ -249,14 +251,26 @@ async def get_event_service(
     conversation_service: Annotated[
         ConversationService, Depends(get_conversation_service)
     ],
+) -> EventService:
+    event_service = await conversation_service.get_event_service(conversation_id)
+    if event_service is None:
+        raise NotFound(f"Conversation not found: {conversation_id}")
+    return event_service
+
+
+async def get_event_reader(
+    conversation_id: UUID,
+    conversation_service: Annotated[
+        ConversationService, Depends(get_conversation_service)
+    ],
     registry: Annotated[ConversationRegistry, Depends(get_conversation_registry)],
 ) -> EventService:
-    if registry.serves_persisted_event_reads(conversation_id):
-        event_service = await conversation_service.get_persisted_event_service(
-            conversation_id
-        )
-    else:
-        event_service = await conversation_service.get_event_service(conversation_id)
+    if not registry.serves_persisted_event_reads(conversation_id):
+        with suppress(ConversationArchived):
+            return await get_event_service(conversation_id, conversation_service)
+    event_service = await conversation_service.get_persisted_event_service(
+        conversation_id
+    )
     if event_service is None:
         raise NotFound(f"Conversation not found: {conversation_id}")
     return event_service

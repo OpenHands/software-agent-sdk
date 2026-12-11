@@ -24,11 +24,13 @@ from openhands.agent_server.conversation_lease import (
 from openhands.agent_server.exceptions import (
     CondensationUnavailable,
     ConversationAlreadyRunning,
+    ConversationArchived,
     ConversationRunLimitExceeded,
     CredentialBindingActivationTooLate,
     GoalAlreadyRunning,
     ServiceInactive,
 )
+from openhands.agent_server.local_storage import ARCHIVED_MARKER
 from openhands.agent_server.managed_llm_key import register_managed_llm_key_refresh
 from openhands.agent_server.models import (
     ConfirmationResponseRequest,
@@ -1448,6 +1450,9 @@ class EventService:
             )
             lease_claim = self._lease.claim()
             self._lease_generation = lease_claim.generation
+        # A peer can archive after the catalog lookup but before we claim ownership.
+        if (self.conversation_dir / ARCHIVED_MARKER).exists():
+            raise ConversationArchived()
         await self._scrub_persisted_credentials()
         workspace = self.stored.workspace
         assert isinstance(workspace, LocalWorkspace)

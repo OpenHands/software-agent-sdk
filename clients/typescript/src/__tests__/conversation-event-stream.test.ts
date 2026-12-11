@@ -117,6 +117,18 @@ describe('ConversationEventStream', () => {
     expect(Socket.instances).toHaveLength(2);
   });
 
+  it('stops reconnecting when the server archives the conversation', () => {
+    const onClose = vi.fn();
+    stream = new ConversationEventStream({ ...options(), onClose });
+    stream.start();
+    Socket.instances[0].open();
+    Socket.instances[0].finish(4010);
+    vi.advanceTimersByTime(60_000);
+    expect(Socket.instances).toHaveLength(1);
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(states.at(-1)).toMatchObject({ isConnected: false, isReconnecting: false });
+  });
+
   it('aborts a stalled handshake and reconnects', () => {
     stream = new ConversationEventStream(options());
     stream.start();

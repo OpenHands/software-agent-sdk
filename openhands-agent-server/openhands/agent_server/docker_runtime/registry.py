@@ -176,7 +176,9 @@ class DockerConversationRegistry(ConversationRegistry):
         return self.provisioning.control_root / f"{conversation_id.hex}.archived.json"
 
     def is_archived(self, conversation_id: UUID) -> bool:
-        return self.archived_marker(conversation_id).exists()
+        return self.archived_marker(conversation_id).exists() or super().is_archived(
+            conversation_id
+        )
 
     def runtime_info(self, conversation_id: UUID) -> ConversationRuntimeInfo:
         identity = self.provisioning.load_optional(conversation_id)

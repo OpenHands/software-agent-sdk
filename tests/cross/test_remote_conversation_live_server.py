@@ -648,6 +648,38 @@ def test_delete_closes_open_conversation_sockets(server_env, socket_kind):
         assert _assert_closed_by_server(ws) == 4004
 
 
+def test_archived_conversation_allows_history_and_refuses_writes(server_env):
+    with httpx.Client(base_url=server_env["host"]) as client:
+        path = f"/api/conversations/{_start_idle_conversation(client)}"
+        client.post(f"{path}/archive").raise_for_status()
+        assert client.get(f"{path}/events/search").status_code == 200
+        assert client.post(f"{path}/events/batch", json=[]).json() == []
+        for endpoint, body in (
+            ("events", {"content": [{"type": "text", "text": "hello"}], "run": False}),
+            ("events/respond_to_confirmation", {"accept": False}),
+            ("reactions", {"emoji": "eyes"}),
+            ("ask_user/answer", {"ask_id": "question", "text": "yes"}),
+        ):
+            assert client.post(f"{path}/{endpoint}", json=body).status_code == 410
+        assert client.get(f"{path}/bash/bash_events/search").status_code == 410
+
+
+@pytest.mark.parametrize("socket_kind", ["events", "session"])
+def test_archive_closes_current_and_reconnecting_sockets(server_env, socket_kind):
+    ws_host = server_env["host"].replace("http://", "ws://")
+    with httpx.Client(base_url=server_env["host"]) as client:
+        conversation_id = _start_idle_conversation(client)
+        url = f"{ws_host}/sockets/{socket_kind}/{conversation_id}"
+        with connect(url) as ws:
+            ws.recv(timeout=10)
+            client.post(
+                f"/api/conversations/{conversation_id}/archive"
+            ).raise_for_status()
+            assert _assert_closed_by_server(ws) == 4010
+        with connect(url) as ws:
+            assert _assert_closed_by_server(ws) == 4010
+
+
 @pytest.mark.parametrize("socket_kind", ["events", "session"])
 def test_sandbox_pause_leaves_open_sockets_attached(server_env, socket_kind):
     """A pause does not close sockets: today's clients reconnect on any close,

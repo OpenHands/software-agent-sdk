@@ -8,6 +8,7 @@ from uuid import UUID
 from fastapi import APIRouter
 
 from openhands.agent_server.config import Config
+from openhands.agent_server.local_storage import ARCHIVED_MARKER
 from openhands.agent_server.models import (
     ConversationRuntimeInfo,
     ConversationRuntimeStatus,
@@ -29,8 +30,19 @@ class ConversationRegistry:
     def configure_service(self, service: ConversationService) -> None:
         """Connect runtime-specific persistence to the shared catalog."""
 
-    def runtime_info(self, _conversation_id: UUID) -> ConversationRuntimeInfo:
+    def is_archived(self, conversation_id: UUID) -> bool:
+        """Whether this server archived the conversation (read-only history)."""
+        return (
+            self.config.conversations_path / conversation_id.hex / ARCHIVED_MARKER
+        ).exists()
+
+    def runtime_info(self, conversation_id: UUID) -> ConversationRuntimeInfo:
         """Describe whether a catalog conversation has an executable runtime."""
+        if self.is_archived(conversation_id):
+            return ConversationRuntimeInfo(
+                runtime_status=ConversationRuntimeStatus.MISSING,
+                can_resume=False,
+            )
         return ConversationRuntimeInfo(
             runtime_status=ConversationRuntimeStatus.AVAILABLE,
             can_resume=True,

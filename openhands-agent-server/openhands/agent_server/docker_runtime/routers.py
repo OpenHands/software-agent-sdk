@@ -34,6 +34,7 @@ from openhands.agent_server.docker_runtime.registry import (
     RuntimeArchivedError,
 )
 from openhands.agent_server.event_router import require_feature_enabled
+from openhands.agent_server.exceptions import ConversationArchived
 from openhands.agent_server.launch import (
     forward_to_runtime,
     launch_error,
@@ -222,6 +223,8 @@ async def start_docker_conversation(
         )
     except (TypeError, ValueError) as exc:
         raise Invalid("Invalid conversation_id") from exc
+    if registry.is_archived(conversation_id):
+        raise ConversationArchived()
     body["conversation_id"] = str(conversation_id)
     body["workspace"] = {"kind": "LocalWorkspace", "working_dir": "/workspace"}
 
@@ -473,6 +476,7 @@ async def proxy_conversation(
     conversation_service: ConversationService = Depends(get_conversation_service),
 ) -> StreamingResponse:
     if tail.split("/", 1)[0] in {
+        "archive",
         "credential-bindings",
         "fork",
         "switch_llm",

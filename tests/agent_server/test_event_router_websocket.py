@@ -676,3 +676,26 @@ async def test_websocket_subscriber_close_is_bounded_for_stalled_peer(
     )
 
     mock_websocket.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_websocket_to_archived_conversation_closes_with_4010(
+    mock_websocket, sample_conversation_id
+):
+    """A reconnect to an archived conversation closes cleanly, as at archive time."""
+    from openhands.agent_server.exceptions import ConversationArchived
+    from openhands.agent_server.sockets import events_socket
+
+    config = MagicMock(session_api_keys=None, auth_public_keys=[])
+    conv_service = MagicMock()
+    conv_service.get_event_service = AsyncMock(side_effect=ConversationArchived())
+
+    await events_socket(
+        sample_conversation_id,
+        mock_websocket,
+        session_api_key=None,
+        config=config,
+        conv_service=conv_service,
+    )
+
+    mock_websocket.close.assert_awaited_once_with(4010, "Conversation archived")

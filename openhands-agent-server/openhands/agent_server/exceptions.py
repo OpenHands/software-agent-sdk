@@ -6,7 +6,7 @@ subclass an ``openhands.sdk.errors`` category get their HTTP status from
 routes map them where they are caught.
 """
 
-from openhands.sdk.errors import Conflict, RateLimited
+from openhands.sdk.errors import Conflict, Gone, RateLimited
 
 
 class ServiceInactive(ValueError):
@@ -62,3 +62,11 @@ class CredentialBindingActivationRequired(Conflict, RuntimeError):
 class CredentialBindingActivationTooLate(RuntimeError):
     """The conversation can no longer take this credential binding in place:
     it already has a different one, is not running, or is not an ACP agent."""
+
+
+class ConversationArchived(Gone, RuntimeError):
+    """The conversation is archived: its history stays readable, but it has no
+    runtime and takes no new messages or runs."""
+
+    def __init__(self) -> None:
+        super().__init__("Conversation is archived; its history is read-only")

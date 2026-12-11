@@ -16,11 +16,10 @@ from fastapi import (
 )
 from starlette.responses import JSONResponse
 
-from openhands.agent_server.conversation_registry import ConversationRegistry
 from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.dependencies import (
-    get_conversation_registry,
     get_conversation_service,
+    get_event_reader,
     get_event_service,
     get_settings_store,
 )
@@ -140,7 +139,7 @@ async def search_conversation_events(
         datetime | None,
         Query(title="Filter: event timestamp < this datetime"),
     ] = None,
-    event_service: EventService = Depends(get_event_service),
+    event_service: EventService = Depends(get_event_reader),
 ) -> JSONResponse:
     """Search / List local events"""
 
@@ -202,7 +201,7 @@ async def count_conversation_events(
         datetime | None,
         Query(title="Filter: event timestamp < this datetime"),
     ] = None,
-    event_service: EventService = Depends(get_event_service),
+    event_service: EventService = Depends(get_event_reader),
 ) -> int:
     """Count local events matching the given filters"""
     # Normalize timezone-aware datetimes to server timezone
@@ -227,7 +226,7 @@ async def count_conversation_events(
 )
 async def get_conversation_event(
     event_id: str,
-    event_service: EventService = Depends(get_event_service),
+    event_service: EventService = Depends(get_event_reader),
 ) -> Event:
     """Get a local event given an id"""
     event = await event_service.get_event(event_id)
@@ -239,7 +238,7 @@ async def get_conversation_event(
 @event_read_router.get("")
 async def batch_get_conversation_events(
     event_ids: list[str],
-    event_service: EventService = Depends(get_event_service),
+    event_service: EventService = Depends(get_event_reader),
 ) -> list[Event | None]:
     """Get a batch of local events given their ids, returning null for any
     missing item."""
@@ -250,7 +249,7 @@ async def batch_get_conversation_events(
 @event_read_router.post("/batch")
 async def batch_get_conversation_events_via_post(
     event_ids: list[str],
-    event_service: EventService = Depends(get_event_service),
+    event_service: EventService = Depends(get_event_reader),
 ) -> list[Event | None]:
     """Browser-safe form of the batch get above.
 
@@ -332,12 +331,9 @@ def _refuse_during_gateway_run(event_service: EventService) -> None:
 async def _gateway_context(
     conversation_id: UUID,
     conversation_service: ConversationService = Depends(get_conversation_service),
-    registry: ConversationRegistry = Depends(get_conversation_registry),
 ) -> tuple[EventService, float]:
     deadline = time.monotonic() + _GATEWAY_RUN_TIMEOUT_SECONDS
-    event_service = await get_event_service(
-        conversation_id, conversation_service, registry
-    )
+    event_service = await get_event_service(conversation_id, conversation_service)
     return event_service, deadline
 
 

@@ -4,7 +4,7 @@ import asyncio
 import json
 import time
 from datetime import datetime
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import websockets
@@ -304,7 +304,7 @@ def test_websocket_client_retries_after_retryable_connection_closed():
     assert retry_delays == [1.0, 1.0]
 
 
-@pytest.mark.parametrize("close_code", [4001, 4004])
+@pytest.mark.parametrize("close_code", [4001, 4004, 4010])
 def test_websocket_client_stops_after_fatal_connection_closed(close_code):
     """Test that fatal WebSocket close codes are not retried."""
     connect_calls = 0
@@ -328,6 +328,9 @@ def test_websocket_client_stops_after_fatal_connection_closed(close_code):
         callback=lambda event: None,
     )
 
+    client._sleep_before_retry = AsyncMock(
+        side_effect=AssertionError("unexpected retry")
+    )
     with patch(
         "openhands.sdk.conversation.impl.remote_conversation.websockets.connect",
         _MockConnect(),

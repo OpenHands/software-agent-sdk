@@ -1,3 +1,5 @@
+const CONVERSATION_ARCHIVED_CLOSE_CODE = 4010;
+
 /** Browser transport for the Agent Server conversation event socket. */
 export interface ConversationEventStreamOptions {
   /** Full event socket URL, including any reverse-proxy prefix. */
@@ -181,7 +183,7 @@ export class ConversationEventStream {
         );
         if (event.code !== 1000) this.options.onError?.(event);
         this.options.onClose?.(event);
-        this.scheduleReconnect();
+        if (event.code !== CONVERSATION_ARCHIVED_CLOSE_CODE) this.scheduleReconnect();
       };
     } catch (error) {
       this.update({

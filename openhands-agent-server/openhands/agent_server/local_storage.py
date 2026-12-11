@@ -1,4 +1,4 @@
-"""Storage of host-local conversations: their git worktrees."""
+"""Storage of host-local conversation runtimes."""
 
 import subprocess
 from pathlib import Path
@@ -9,6 +9,8 @@ from openhands.sdk.utils.command import sanitized_env
 
 
 logger = get_logger(__name__)
+
+ARCHIVED_MARKER = "archived.json"
 
 
 def conversation_worktree_dir(root: Path, working_dir: str) -> Path | None:
@@ -23,18 +25,22 @@ def conversation_worktree_dir(root: Path, working_dir: str) -> Path | None:
     return root / rel.parts[0] if rel.parts else None
 
 
-def remove_conversation_worktree(conversation_dir: Path) -> None:
-    """Remove the worktrees in a conversation dir; their branches stay."""
+def remove_conversation_worktree(conversation_dir: Path) -> bool:
+    """Remove the worktrees in a conversation dir; their branches stay.
+
+    Returns whether the dir is gone.
+    """
     if conversation_dir.is_symlink() or not conversation_dir.is_dir():
-        return
+        return True
     repos = [
         repo for worktree in _worktrees(conversation_dir) if (repo := _repo(worktree))
     ]
     if not safe_rmtree(conversation_dir, f"conversation worktrees {conversation_dir}"):
-        return
+        return False
     # Drops git's record of the missing worktree; the branch is untouched.
     for repo in repos:
         _git(repo, "worktree", "prune")
+    return True
 
 
 def _worktrees(conversation_dir: Path) -> list[Path]:
