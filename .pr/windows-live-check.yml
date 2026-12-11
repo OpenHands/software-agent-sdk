@@ -1,0 +1,94 @@
+---
+name: Validate 6117 on Windows (temporary)
+
+on:
+    push:
+        branches: [validate-6117-windows]
+
+permissions:
+    contents: read
+
+jobs:
+    live-check:
+        runs-on: windows-latest
+        timeout-minutes: 60
+        strategy:
+            fail-fast: false
+            matrix:
+                python: ['3.12', '3.13']
+        env:
+            PYTHONUTF8: '1'
+            PY: ${{ matrix.python }}
+        steps:
+            - uses: actions/checkout@v7.0.1
+              with: {fetch-depth: 0}
+
+            - uses: actions/setup-node@v7
+              with: {node-version: 24.21.0}
+
+            - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+
+            - name: Prepare base (main) and head (PR) trees
+              run: |
+                  "REPORTS=$env:RUNNER_TEMP\reports" >> $env:GITHUB_ENV
+                  $base = git merge-base HEAD origin/main
+                  "base (main) = $base"
+                  "head (PR)   = $(git rev-parse HEAD~1)"
+                  git worktree add ..\base $base
+                  uv sync --frozen --no-dev --python $env:PY
+                  uv sync --frozen --no-dev --python $env:PY --directory ..\base
+                  New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\reports" | Out-Null
+
+            - name: Environment
+              run: |
+                  (Get-CimInstance Win32_OperatingSystem).Caption
+                  [System.Environment]::OSVersion.VersionString
+                  "node $(node -v), npm $(npm -v)"
+                  Get-ChildItem (Split-Path (Get-Command npx).Source) -Filter 'npx*' | ForEach-Object Name
+                  .\.venv\Scripts\python.exe -c "import sys, shutil; print(sys.version); print('which npx ->', shutil.which('npx')); print('which codex-acp ->', shutil.which('codex-acp'))"
+
+            - name: Launch presets through npx
+              run: |
+                  foreach ($tree in 'base', 'head') {
+                      $root = if ($tree -eq 'base') { '..\base' } else { '.' }
+                      foreach ($scenario in 'codex-preset', 'custom-npx-codex', 'custom-npxcmd-codex', 'claude-preset') {
+                          "::group::$tree $scenario"
+                          & "$root\.venv\Scripts\python.exe" .pr\windows_live_check.py $scenario "$env:REPORTS\$env:PY-$tree-npx-$scenario.json"
+                          "::endgroup::"
+                      }
+                  }
+                  exit 0
+
+            - name: Install the Codex launcher globally
+              run: |
+                  $pkg = .\.venv\Scripts\python.exe -c "from openhands.sdk.settings.acp_providers import ACP_PROVIDERS; print([a for a in ACP_PROVIDERS['codex'].default_command if a.startswith('@')][0])"
+                  npm install -g $pkg
+                  Get-ChildItem (Split-Path (Get-Command codex-acp).Source) -Filter 'codex-acp*' | ForEach-Object Name
+
+            - name: Launch the Codex preset through the installed launcher
+              run: |
+                  foreach ($tree in 'base', 'head') {
+                      $root = if ($tree -eq 'base') { '..\base' } else { '.' }
+                      "::group::$tree codex-preset (pinned)"
+                      & "$root\.venv\Scripts\python.exe" .pr\windows_live_check.py codex-preset "$env:REPORTS\$env:PY-$tree-pinned-codex-preset.json"
+                      "::endgroup::"
+                  }
+                  exit 0
+
+            - name: Summary
+              if: always()
+              run: |
+                  $out = .\.venv\Scripts\python.exe .pr\windows_live_summary.py $env:REPORTS
+                  $code = $LASTEXITCODE
+                  $out | Out-File -Encoding utf8 "$env:REPORTS\summary.md"
+                  "### Python $env:PY" | Out-File -Encoding utf8 -Append $env:GITHUB_STEP_SUMMARY
+                  $out | Out-File -Encoding utf8 -Append $env:GITHUB_STEP_SUMMARY
+                  $out
+                  "leftover node processes: $((Get-Process node -ErrorAction SilentlyContinue | Measure-Object).Count)"
+                  exit $code
+
+            - uses: actions/upload-artifact@v7
+              if: always()
+              with:
+                  name: reports-${{ matrix.python }}
+                  path: ${{ env.REPORTS }}
