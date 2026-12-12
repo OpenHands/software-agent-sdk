@@ -523,6 +523,10 @@ class LocalConversation(BaseConversation):
             cipher=cipher,
             tags=tags,
         )
+        # Subscribe ConversationStats before any pre-first-run switch_llm,
+        # switch_profile, model-router route, or direct registry.add() call
+        # can register an LLM (#5639).
+        self.llm_registry.subscribe(self._state.stats.register_llm)
         # Use the restored state on resume. Delegated conversations inherit
         # the root's tags, even when they load a different LLM profile.
         parent_context = _parent_llm_call_context or LLMCallContext(
@@ -1219,6 +1223,12 @@ class LocalConversation(BaseConversation):
             # Reset or copy metrics
             if not reset_metrics:
                 fork_conv._state.stats = self._state.stats.model_copy(deep=True)
+                # The fork starts with an empty registry, so none of the copied
+                # usage metrics have been restored onto the fork's sessions yet.
+                fork_conv._state.stats._restored_usage_ids.clear()
+                # Rebind the subscriber from the discarded constructor stats
+                # object to the deep-copied stats (#5639).
+                fork_conv.llm_registry.subscribe(fork_conv._state.stats.register_llm)
 
             event_count = len(source_events)
 
@@ -2195,7 +2205,6 @@ class LocalConversation(BaseConversation):
             # within the same batch are silently skipped (first-write-wins),
             # preventing a ValueError when e.g. agent and condenser LLMs were
             # both serialised with usage_id="default".
-            self.llm_registry.subscribe(self._state.stats.register_llm)
             registered = set(self.llm_registry.list_usage_ids())
             for llm in list(self.agent.get_all_llms()):
                 if llm.usage_id not in registered:
