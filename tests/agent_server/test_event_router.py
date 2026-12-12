@@ -1063,6 +1063,33 @@ class TestReadEventServiceSeam:
             await get_read_event_service(uuid4(), request, service)
 
 
+def test_browser_batch_reads_archived_history(client, sample_conversation_id):
+    event = MessageEvent(
+        id="00000000-0000-0000-0000-000000000001",
+        source="user",
+        llm_message=Message(role="user", content=[TextContent(text="hi")]),
+    )
+    persisted = AsyncMock(spec=EventService)
+    persisted.batch_get_events.return_value = [event, None]
+    service = AsyncMock(spec=ConversationService)
+    service.get_event_service.return_value = None
+    service.is_conversation_archived.return_value = True
+    service.get_persisted_event_service.return_value = persisted
+    update_test_context(client.app, conversation_service=service)
+
+    event_ids = [event.id, "missing-event"]
+    response = client.post(
+        f"/api/conversations/{sample_conversation_id}/events/batch", json=event_ids
+    )
+
+    assert response.status_code == 200
+    known, missing = response.json()
+    assert known["id"] == event.id
+    assert missing is None
+    service.get_persisted_event_service.assert_awaited_once_with(sample_conversation_id)
+    persisted.batch_get_events.assert_awaited_once_with(event_ids)
+
+
 def test_unknown_event_id_is_404_and_null_in_batch(client, sample_conversation_id):
     """An unknown id is a 404 from get-one and null in its batch-get slot."""
     event_log = EventLog(InMemoryFileStore())

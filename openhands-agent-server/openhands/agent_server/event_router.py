@@ -251,7 +251,7 @@ async def batch_get_conversation_events(
 @event_read_router.post("/batch")
 async def batch_get_conversation_events_via_post(
     event_ids: list[str],
-    event_service: EventService = Depends(get_event_service),
+    event_service: EventService = Depends(get_read_event_service),
 ) -> list[Event | None]:
     """Browser-safe form of the batch get above.
 
