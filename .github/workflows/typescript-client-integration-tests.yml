@@ -11,7 +11,7 @@ on:
             llm_model:
                 description: LLM model to use for tests
                 required: false
-                default: anthropic/claude-sonnet-4-5-20250929
+                default: anthropic/claude-sonnet-5-5
 
 env:
     AGENT_SERVER_PORT: 8010
@@ -103,6 +103,7 @@ jobs:
                     -p 127.0.0.1:${{ env.AGENT_SERVER_PORT }}:8000 \
                     -v ${{ env.HOST_WORKSPACE_DIR }}:${{ env.AGENT_WORKSPACE_DIR }} \
                     -e LOG_JSON=true \
+                    -e OH_AUTH_DISABLED=true \
                     ${{ env.BRANCH_AGENT_SERVER_IMAGE }} --host 0.0.0.0
 
                   # Wait for container to start
@@ -142,7 +143,7 @@ jobs:
                   HOST_WORKSPACE_DIR: ${{ env.HOST_WORKSPACE_DIR }}
                   AGENT_WORKSPACE_DIR: ${{ env.AGENT_WORKSPACE_DIR }}
                   LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
-                  LLM_MODEL: ${{ github.event.inputs.llm_model || secrets.LLM_MODEL || 'anthropic/claude-sonnet-4-5-20250929' }}
+                  LLM_MODEL: ${{ github.event.inputs.llm_model || secrets.LLM_MODEL || 'anthropic/claude-sonnet-5-5' }}
                   LLM_BASE_URL: ${{ secrets.LLM_BASE_URL }}
                   TEST_TIMEOUT: 180000
               run: npm run test:integration:deterministic
@@ -153,7 +154,7 @@ jobs:
                   HOST_WORKSPACE_DIR: ${{ env.HOST_WORKSPACE_DIR }}
                   AGENT_WORKSPACE_DIR: ${{ env.AGENT_WORKSPACE_DIR }}
                   LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
-                  LLM_MODEL: ${{ github.event.inputs.llm_model || secrets.LLM_MODEL || 'anthropic/claude-sonnet-4-5-20250929' }}
+                  LLM_MODEL: ${{ github.event.inputs.llm_model || secrets.LLM_MODEL || 'anthropic/claude-sonnet-5-5' }}
                   LLM_BASE_URL: ${{ secrets.LLM_BASE_URL }}
                   TEST_TIMEOUT: 180000
               run: |
@@ -250,6 +251,7 @@ jobs:
                     --name agent-server \
                     -p 127.0.0.1:8010:8000 \
                     -v /tmp/agent-workspace:/workspace \
+                    -e OH_AUTH_DISABLED=true \
                     ${{ env.AGENT_SERVER_IMAGE }} --host 0.0.0.0
 
                   # Wait for server

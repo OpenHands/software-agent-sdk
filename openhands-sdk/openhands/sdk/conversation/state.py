@@ -23,12 +23,12 @@ from openhands.sdk.conversation.types import (
 )
 from openhands.sdk.event import (
     ActionEvent,
-    AgentErrorEvent,
     MessageEvent,
     ObservationEvent,
     UserRejectObservation,
 )
 from openhands.sdk.event.base import Event
+from openhands.sdk.event.tool_outcomes import iter_tool_outcome_candidates
 from openhands.sdk.event.types import EventID
 from openhands.sdk.hooks import HookConfig
 from openhands.sdk.io import FileStore, InMemoryFileStore, LocalFileStore
@@ -444,9 +444,7 @@ class ConversationState(OpenHandsModel):
         at the agent's latest message (a step with no tool calls) when no
         call came after it.
         """
-        observed_action_ids: set[EventID] = set()
-        observed_tool_call_ids: set[str] = set()
-        waiting: list[ActionEvent] = []
+        batch_events: list[Event] = []
         batch: str | None = None
         for event in self.walk_back():
             if isinstance(event, ActionEvent):
@@ -454,24 +452,17 @@ class ConversationState(OpenHandsModel):
                     batch = event.llm_response_id
                 elif event.llm_response_id != batch:
                     break
-                if (
-                    event.action is not None
-                    and event.id not in observed_action_ids
-                    and event.tool_call_id not in observed_tool_call_ids
-                ):
-                    waiting.append(event)
-            elif isinstance(event, (ObservationEvent, UserRejectObservation)):
-                if batch is not None:
-                    break
-                observed_action_ids.add(event.action_id)
-            elif isinstance(event, AgentErrorEvent):
-                # A malformed call's error sits inside its batch.
-                observed_tool_call_ids.add(event.tool_call_id)
+            elif batch is not None and isinstance(
+                event, (ObservationEvent, UserRejectObservation)
+            ):
+                break
             elif isinstance(event, MessageEvent) and (
                 batch is not None or event.source == "agent"
             ):
                 break
-        return waiting[::-1]
+            batch_events.append(event)
+        batch_events.reverse()
+        return self.get_unmatched_actions(batch_events)
 
     def _stamp_parent_id(self, event: Event) -> Event:
         """Return ``event`` with ``parent_id`` set to the active leaf if unset."""
@@ -891,45 +882,19 @@ class ConversationState(OpenHandsModel):
 
     @staticmethod
     def get_unmatched_actions(events: Sequence[Event]) -> list[ActionEvent]:
-        """Find actions in the event history that don't have matching observations.
-
-        This method identifies ActionEvents that don't have corresponding
-        ObservationEvents, UserRejectObservations, or AgentErrorEvents,
-        which typically indicates actions that are pending confirmation or execution.
-
-        Note: AgentErrorEvent is matched by tool_call_id (not action_id) because
-        it doesn't have an action_id field. This is important for crash recovery
-        scenarios where an error event is emitted after a server restart.
-
-        Args:
-            events: List of events to search through
-
-        Returns:
-            List of ActionEvent objects that don't have corresponding observations,
-            in chronological order
-        """
-        observed_action_ids: set[EventID] = set()
-        observed_tool_call_ids: set[str] = set()
-        unmatched_actions = []
-        # Search in reverse - recent events are more likely to be unmatched
-        for event in reversed(events):
-            if isinstance(event, (ObservationEvent, UserRejectObservation)):
-                observed_action_ids.add(event.action_id)
-            elif isinstance(event, AgentErrorEvent):
-                # AgentErrorEvent doesn't have action_id, match by tool_call_id
-                observed_tool_call_ids.add(event.tool_call_id)
-            elif isinstance(event, ActionEvent):
-                # Only executable actions (validated) are considered pending
-                # Check both action_id and tool_call_id for matching
-                if (
-                    event.action is not None
-                    and event.id not in observed_action_ids
-                    and event.tool_call_id not in observed_tool_call_ids
-                ):
-                    # Insert at beginning to maintain chronological order in result
-                    unmatched_actions.insert(0, event)
-
-        return unmatched_actions
+        """Find executable actions with no known or possible recorded outcome."""
+        completed_or_uncertain = {
+            action_id
+            for _, candidates in iter_tool_outcome_candidates(events)
+            for action_id in candidates
+        }
+        return [
+            event
+            for event in events
+            if isinstance(event, ActionEvent)
+            and event.action is not None
+            and event.id not in completed_or_uncertain
+        ]
 
     # ===== FIFOLock delegation methods =====
     def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:

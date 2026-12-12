@@ -30,9 +30,8 @@ Examples: `examples/01_standalone_sdk/25_agent_delegation.py`, `examples/01_stan
 - `S11.task-hooks`: a definition's `hooks` become the sub-conversation's `hook_config`, on create and on resume. Unit: `tests/tools/task/test_task_manager.py::TestTaskManagerHooks`. Example: none. Real-LLM: none.
 - `S11.task-observability`: sub-conversations share the parent's prompt cache key and carry delegate trace metadata (`is_delegate`, `task_id`, `subagent_type`, `parent_session_id`, parent span link) and the `delegate` tag. Unit: `tests/tools/task/test_task_manager.py::TestTaskManager::test_sub_agents_inherit_parent_prompt_cache_key`, `::test_marks_conversation_as_delegate_with_linking_metadata`, `::test_delegate_metadata_includes_parent_span_link`. Example: none. Real-LLM: none.
 - `S11.task-secrets`: secrets the parent conversation holds (`conversation.update_secrets(...)`) resolve in a task sub-agent's terminal, on create and on resume, and stay masked in what comes back. Unit: `tests/tools/task/test_secret_inheritance.py`. Example: none. Real-LLM: none.
-- `S11.task-confirmation`: a definition's `permission_mode` sets the sub-conversation's confirmation policy, omission inherits the parent's; when the sub-agent waits for confirmation, `TaskToolSet.create(confirmation_handler=...)` decides; without a handler the actions are approved and the parent's security analyzer is not passed on (a known failure, [#6999](https://github.com/OpenHands/software-agent-sdk/issues/6999)). Unit: **none (untested)**. Example: none. Real-LLM: none.
+- `S11.task-confirmation`: a definition's `permission_mode` sets the sub-conversation's confirmation policy, omission inherits the parent's, and the parent's `security_analyzer` is inherited on create and resume; when the sub-agent waits for confirmation, `TaskToolSet.create(confirmation_handler=...)` decides, and without a handler pending actions fail closed (rejected). Unit: `tests/tools/task/test_task_confirmation_fail_closed.py`. Example: none. Real-LLM: none.
 - `S11.sub-agent-scope`: `SubAgentScope(tools=True, mcp_servers=True)` (the `sub_agent_scope` tool param) hides and refuses sub-agents whose tools or MCP servers the parent lacks, compares built-in tool names canonically, propagates to nested delegation tools, and says so when no sub-agent fits. Unit: `tests/sdk/subagent/test_subagent_scope.py`, `tests/tools/task/test_sub_agent_scope.py`. Example: none. Real-LLM: none.
-- `S11.delegate-executor`: the older `DelegateExecutor` (`spawn` named sub-agents, then `delegate` a dict of tasks run in parallel threads) closes replaced and spawned sub-agents, rolls back a partial spawn, merges metrics, and inherits the parent's persistence dir. Unit: `tests/tools/delegate/test_delegation.py`. Example: none. Real-LLM: none.
 - `S11.delegation-visualizer`: `DelegationVisualizer(name=...)` labels messages by sender and agent name and creates per-task sub-visualizers. Unit: `tests/tools/delegate/test_visualizer.py`. Example: all three examples. Real-LLM: none.
 
 ## How to get to it (agent POV)
@@ -43,7 +42,7 @@ Examples: `examples/01_standalone_sdk/25_agent_delegation.py`, `examples/01_stan
 - `openhands.tools.register_builtins_agents(enable_browser=True)`; definitions in `openhands-tools/openhands/tools/preset/subagents/*.md` (`S11.builtin-agents`).
 - Files on disk: `{workspace}/.agents/agents/*.md`, `{workspace}/.openhands/agents/*.md`, `~/.agents/agents/*.md`, `~/.openhands/agents/*.md`, picked up on the conversation's first `send_message()`/`run()` (`S11.conversation-autoregister`).
 - `Agent(tool_concurrency_limit=2)` lets two `task` calls in one model response run in parallel (example 25).
-- `openhands.tools.delegate`: `DelegateExecutor(max_children=5, confirmation_handler=...)`, `DelegationVisualizer` (`S11.delegate-executor`, `S11.delegation-visualizer`).
+- `openhands.tools.delegate`: legacy event models and `DelegationVisualizer` (`S11.delegation-visualizer`).
 
 ## Driving it
 
@@ -92,7 +91,7 @@ Programs give each programmatic sub-agent its own scripted LLM (`programs/S11/s1
     --check sub_cache_key_is_parent.0 eq true --check sub_cache_key_is_parent.1 eq true \
     --check sub_cache_key_is_parent.2 eq true --check sub_session_differs eq true
   ```
-  Expected: every sub-agent call carries the parent conversation's id as `prompt_cache_key`, on create and on resume. Known failure (reproduced 2026-11-17, [#6655](https://github.com/OpenHands/software-agent-sdk/issues/6655)): the two calls of the created task carry the parent's key, but the call made after `task(resume=...)` carries the sub-conversation's own id (`sub_cache_key_is_parent` is `[true, true, false]`): `TaskManager._resume_task` builds the `LocalConversation` without `prompt_cache_key=...`, unlike `_get_conversation`.
+  Expected: every sub-agent call carries the parent conversation's id as `prompt_cache_key`, on create and on resume. Before #6655, the call made after `task(resume=...)` carried the sub-conversation's own id (`[true, true, false]`) because `TaskManager._resume_task` built the `LocalConversation` without `prompt_cache_key=...`; now the resumed task passes the parent's id too.
 - **Delegates see the parent's secrets (`S11.task-secrets`).** A persisted parent registers `PROBE_TOKEN` with `update_secrets`, runs `echo probe=${PROBE_TOKEN:+set} value=$PROBE_TOKEN` itself, then delegates the same command to the programmatic sub-agent `prober` and resumes that task for a second run.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)
@@ -169,15 +168,15 @@ Programs give each programmatic sub-agent its own scripted LLM (`programs/S11/s1
     --check handler_calls.1.task_id eq task_00000002 --check handler_calls.1.approved eq true \
     --check inherited_file eq true --check execution_status eq finished
   ```
-- **Sub-agent confirmation with no handler, and the parent's analyzer (`S11.task-confirmation`, `S11.delegate-executor`).** No handler: `careful` (`permission_mode: always_confirm`) runs `touch closed-task.txt` through the plain task tool, and `careful_worker` (the same mode) runs `touch closed-delegate.txt` through a `DelegateExecutor` wrapped in a `delegate` tool. Then a parent with `ConfirmRisky()` and a recording analyzer (LOW for `task`, HIGH otherwise) delegates `touch risky.txt` to `inheritor` (no `permission_mode`) through a task tool whose handler rejects.
+- **Sub-agent confirmation with no handler, and the parent's analyzer (`S11.task-confirmation`).** No handler: `careful` (`permission_mode: always_confirm`) runs `touch closed-task.txt` through the plain task tool. Then a parent with `ConfirmRisky()` and a recording analyzer (LOW for `task`, HIGH otherwise) delegates `touch risky.txt` to `inheritor` (no `permission_mode`) through a task tool whose handler rejects.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)
   control-sdk program S11/task_fail_closed \
-    --check task_file eq false --check delegate_file eq false \
+    --check task_file eq false \
     --check risky_status eq finished --check handler_calls len-eq 1 --check handler_calls.0.tools.0 eq terminal \
     --check risky_file eq false --check sub_action_analyzed eq true
   ```
-  Expected: with nothing to ask, a sub-agent action that waits for confirmation is rejected, not run (neither file exists); the sub-conversation gets the parent's security analyzer, so the analyzer rates the sub-agent's `terminal` call. Known failure (reproduced 2026-11-19, [#6999](https://github.com/OpenHands/software-agent-sdk/issues/6999)): `TaskManager._run_until_finished` and `DelegateExecutor._run_until_finished` treat a missing `confirmation_handler` as approval and call `run()` again, so both files are written and the task comes back `completed`; the analyzer is asked only about the parent's `task` call (`analyzed_tools` is `["task"]`, `sub_action_analyzed` false): the sub-agent runs with no analyzer, and the handler is asked only because `ConfirmRisky` confirms an unrated action.
+  With nothing to ask, a sub-agent action that waits for confirmation is rejected, not run (the task file does not exist); the sub-conversation gets the parent's security analyzer, so the analyzer rates the sub-agent's `terminal` call.
 - **Sub-agent scope (`S11.sub-agent-scope`).** A parent with only the terminal sets `sub_agent_scope: {tools: true}` on its task tool; `editor` needs `file_editor`, `sheller` needs the terminal and has its own task tool; a parent with no tools of its own is offered nothing.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)
@@ -187,23 +186,6 @@ Programs give each programmatic sub-agent its own scripted LLM (`programs/S11/s1
     --check observations.1.status eq completed --check scoped_written eq true \
     --check nested_task_tool_scoped eq true --check lonely_says_none eq true
   ```
-- **DelegateExecutor and DelegationVisualizer (`S11.delegate-executor`, `S11.delegation-visualizer`).** No tool is registered for `DelegateExecutor`, so the program wraps it in a small `delegate` tool, the way a program would; two typed workers (each with its own scripted LLM) run in parallel threads; then too many spawns, a spawn with an unknown type, and a delegate to an id that was never spawned. The parent's `DelegationVisualizer(name="Lead")` output is captured.
-  ```sh
-  export SDK_VERIFY_RUN=$(control-sdk new --field run)
-  control-sdk program S11/delegate \
-    --check execution_status eq finished \
-    --check observations.0.text contains "Successfully spawned 2 sub-agents" \
-    --check observations.1.text contains "Agent lodging_expert: lodging wrote lodging.txt" \
-    --check observations.1.text contains "Agent activity_planner: activities wrote activities.txt" \
-    --check files len-eq 2 \
-    --check observations.2.is_error eq true --check observations.2.text contains "maximum is 5" \
-    --check observations.3.is_error eq true --check observations.3.text contains "no_such_type" \
-    --check observations.4.text contains "sub-agents not found: p" \
-    --check usage_ids contains delegate:lodging_expert --check usage_ids contains delegate:activity_planner \
-    --check subagent_dirs eq 2 \
-    --check visualizer.lead_titles eq true --check visualizer.sub_agent_titles eq true --check visualizer.sender_titles eq true
-  ```
-  The failed `p, q` spawn leaves nothing behind: `p` is unknown afterwards.
 - **Quiz with resume, example 41 (`S11.task-run`, `S11.task-resume`, `S11.delegation-visualizer`).** Live.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --llm deepseek-flash --field run)
@@ -230,9 +212,7 @@ Programs give each programmatic sub-agent its own scripted LLM (`programs/S11/s1
 - `register_builtins_agents()` also calls `register_default_tools(...)`. Without it, a built-in type that names `terminal`/`file_editor` raises `ValueError` at factory time for an unregistered tool. Example 41 does not call it, so only `animal_expert` is available there.
 - Example 25 tells the model to use "the bash sub-agent"; the registered name is `bash-runner` (`bash` survives only as a deprecated alias).
 - Sub-agent LLMs are copies of the parent's LLM with `stream=False`; `model:` in a definition switches to an LLM profile, not to a raw model string.
-- There is no registered tool definition for `DelegateExecutor` in this checkout (only `TaskToolSet`/`TaskTool` call `register_tool`); `DelegateExecutor` is a library class exercised only by its unit tests.
 - `TaskAction.max_turns` is deprecated and ignored.
-- `tests/tools/delegate/test_delegation.py` emits `PydanticSerializationUnexpectedValue` warnings from `MagicMock` parents; they are harmless.
 - All three examples run in `tests/examples/test_examples.py` (none is in `_EXCLUDED_EXAMPLES`) but only on the `test-examples` label.
 - The user-level `.openhands/agents` directory is `$OH_PERSISTENCE_DIR/agents` (default `~/.openhands/agents`); only `.agents/agents` is resolved against `$HOME`.
 - `TaskToolSet` builds its type list and examples when the agent initializes (the first `send_message()`), after workspace agents are registered; agents registered later still run but are not in the description.

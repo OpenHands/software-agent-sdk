@@ -185,7 +185,9 @@ async def test_websocket_disconnect_breaks_loop(
     """Test that WebSocketDisconnect exception breaks the loop."""
     mock_websocket.receive_json.side_effect = WebSocketDisconnect()
 
-    config = MagicMock(session_api_keys=None)
+    config = MagicMock(
+        session_api_keys=None, session_api_key_hashes=[], auth_public_keys=[]
+    )
     conv_service = MagicMock()
     conv_service.get_event_service = AsyncMock(return_value=mock_event_service)
 
@@ -211,7 +213,9 @@ async def test_websocket_no_double_unsubscription(
     mock_event_service.subscribe_to_events.return_value = subscriber_id
     mock_websocket.receive_json.side_effect = WebSocketDisconnect()
 
-    config = MagicMock(session_api_keys=None)
+    config = MagicMock(
+        session_api_keys=None, session_api_key_hashes=[], auth_public_keys=[]
+    )
     conv_service = MagicMock()
     conv_service.get_event_service = AsyncMock(return_value=mock_event_service)
 
@@ -246,7 +250,9 @@ async def test_websocket_general_exception_continues_loop(
 
     mock_websocket.receive_json.side_effect = side_effect
 
-    config = MagicMock(session_api_keys=None)
+    config = MagicMock(
+        session_api_keys=None, session_api_key_hashes=[], auth_public_keys=[]
+    )
     conv_service = MagicMock()
     conv_service.get_event_service = AsyncMock(return_value=mock_event_service)
     with patch("openhands.agent_server.sockets.logger.exception") as log_exception:
@@ -284,7 +290,9 @@ async def test_websocket_successful_message_processing(
 
     mock_websocket.receive_json.side_effect = side_effect
 
-    config = MagicMock(session_api_keys=None)
+    config = MagicMock(
+        session_api_keys=None, session_api_key_hashes=[], auth_public_keys=[]
+    )
     conv_service = MagicMock()
     conv_service.get_event_service = AsyncMock(return_value=mock_event_service)
 
@@ -311,7 +319,9 @@ async def test_disconnect_and_unsubscribe_when_send_error_fails(
     mock_websocket.receive_json.side_effect = RuntimeError("Connection broken")
     mock_websocket.send_json.side_effect = RuntimeError("Connection broken")
 
-    config = MagicMock(session_api_keys=None)
+    config = MagicMock(
+        session_api_keys=None, session_api_key_hashes=[], auth_public_keys=[]
+    )
     conv_service = MagicMock()
     conv_service.get_event_service = AsyncMock(return_value=mock_event_service)
     with patch("openhands.agent_server.sockets.logger.debug") as log_debug:
@@ -338,7 +348,9 @@ async def test_resend_mode_none_no_resend(
     """Test that resend_mode=None doesn't trigger event resend."""
     mock_websocket.receive_json.side_effect = WebSocketDisconnect()
 
-    config = MagicMock(session_api_keys=None)
+    config = MagicMock(
+        session_api_keys=None, session_api_key_hashes=[], auth_public_keys=[]
+    )
     conv_service = MagicMock()
     conv_service.get_event_service = AsyncMock(return_value=mock_event_service)
 
@@ -377,7 +389,9 @@ async def test_resend_mode_all_resends_events(
     mock_event_service.search_events = AsyncMock(return_value=mock_event_page)
     mock_websocket.receive_json.side_effect = WebSocketDisconnect()
 
-    config = MagicMock(session_api_keys=None)
+    config = MagicMock(
+        session_api_keys=None, session_api_key_hashes=[], auth_public_keys=[]
+    )
     conv_service = MagicMock()
     conv_service.get_event_service = AsyncMock(return_value=mock_event_service)
 
@@ -418,7 +432,9 @@ async def test_resend_mode_since_with_timestamp(
     # Use a naive timestamp
     test_timestamp = datetime(2024, 1, 15, 10, 30, 0)
 
-    config = MagicMock(session_api_keys=None)
+    config = MagicMock(
+        session_api_keys=None, session_api_key_hashes=[], auth_public_keys=[]
+    )
     conv_service = MagicMock()
     conv_service.get_event_service = AsyncMock(return_value=mock_event_service)
 
@@ -446,7 +462,9 @@ async def test_resend_mode_since_without_timestamp_logs_warning(
     """Test that resend_mode='since' without after_timestamp logs warning."""
     mock_websocket.receive_json.side_effect = WebSocketDisconnect()
 
-    config = MagicMock(session_api_keys=None)
+    config = MagicMock(
+        session_api_keys=None, session_api_key_hashes=[], auth_public_keys=[]
+    )
     conv_service = MagicMock()
     conv_service.get_event_service = AsyncMock(return_value=mock_event_service)
     with patch("openhands.agent_server.sockets.logger") as mock_logger:
@@ -488,7 +506,9 @@ async def test_resend_mode_since_timezone_aware_is_normalized(
     # Use a timezone-aware timestamp (UTC)
     test_timestamp = datetime(2024, 1, 15, 10, 30, 0, tzinfo=UTC)
 
-    config = MagicMock(session_api_keys=None)
+    config = MagicMock(
+        session_api_keys=None, session_api_key_hashes=[], auth_public_keys=[]
+    )
     conv_service = MagicMock()
     conv_service.get_event_service = AsyncMock(return_value=mock_event_service)
 
@@ -535,7 +555,9 @@ async def test_deprecated_resend_all_true_still_works(
     mock_event_service.search_events = AsyncMock(return_value=mock_event_page)
     mock_websocket.receive_json.side_effect = WebSocketDisconnect()
 
-    config = MagicMock(session_api_keys=None)
+    config = MagicMock(
+        session_api_keys=None, session_api_key_hashes=[], auth_public_keys=[]
+    )
     conv_service = MagicMock()
     conv_service.get_event_service = AsyncMock(return_value=mock_event_service)
     with patch("openhands.agent_server.sockets.logger") as mock_logger:
@@ -567,7 +589,9 @@ async def test_deprecated_resend_all_false_no_resend(
     """Test backward compatibility: resend_all=False doesn't trigger event resend."""
     mock_websocket.receive_json.side_effect = WebSocketDisconnect()
 
-    config = MagicMock(session_api_keys=None)
+    config = MagicMock(
+        session_api_keys=None, session_api_key_hashes=[], auth_public_keys=[]
+    )
     conv_service = MagicMock()
     conv_service.get_event_service = AsyncMock(return_value=mock_event_service)
 
@@ -592,7 +616,9 @@ async def test_resend_mode_takes_precedence_over_resend_all(
     """Test that resend_mode takes precedence over deprecated resend_all."""
     mock_websocket.receive_json.side_effect = WebSocketDisconnect()
 
-    config = MagicMock(session_api_keys=None)
+    config = MagicMock(
+        session_api_keys=None, session_api_key_hashes=[], auth_public_keys=[]
+    )
     conv_service = MagicMock()
     conv_service.get_event_service = AsyncMock(return_value=mock_event_service)
     with patch("openhands.agent_server.sockets.logger") as mock_logger:
