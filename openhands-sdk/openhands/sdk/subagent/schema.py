@@ -18,8 +18,8 @@ from pydantic import (
 
 from openhands.sdk.context.condenser import (
     CondenserBase,
+    LLMSummarizingCondenser,
     NoOpCondenser,
-    default_condenser,
 )
 from openhands.sdk.context.condenser.llm_summarizing_condenser import (
     resolve_condenser_window,
@@ -207,8 +207,8 @@ class AgentDefinitionError(ValueError):
 class SubAgentCondenserSettings(BaseModel):
     """Tuning parameters for a sub-agent's LLM summarizing condenser.
 
-    Frontmatter stores tuning only; unset fields keep the defaults applied by
-    :func:`default_condenser`, and the condenser LLM is injected at spawn.
+    Frontmatter stores tuning only; unset fields keep the defaults of
+    :class:`LLMSummarizingCondenser`, and the condenser LLM is injected at spawn.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -241,11 +241,9 @@ class SubAgentCondenserSettings(BaseModel):
         """Build the condenser, injecting the agent's LLM at factory time."""
         if not self.enabled:
             return NoOpCondenser()
-        return default_condenser(
-            llm.model_copy(update={"usage_id": "condenser"}),
-            max_size=self.max_size,
-            keep_first=self.keep_first,
-            max_tokens=self.max_tokens,
+        return LLMSummarizingCondenser(
+            llm=llm.model_copy(update={"usage_id": "condenser"}),
+            **self.model_dump(exclude={"kind", "enabled"}, exclude_none=True),
         )
 
 

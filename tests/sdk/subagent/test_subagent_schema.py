@@ -885,8 +885,14 @@ def test_window_validation_uses_default_max_size(tmp_path: Path):
     """``keep_first`` alone is validated against the default window."""
     agent_md = tmp_path / "too-many.md"
     agent_md.write_text(
-        "---\nname: too-many\ncondenser:\n  keep_first: 39\n---\n\nPrompt.\n"
+        "---\nname: too-many\ncondenser:\n  keep_first: 119\n---\n\nPrompt.\n"
     )
 
     with pytest.raises(AgentDefinitionError, match="keep_first"):
         AgentDefinition.load(agent_md)
+
+    ok = tmp_path / "ok.md"
+    ok.write_text("---\nname: ok\ncondenser:\n  keep_first: 118\n---\n\nPrompt.\n")
+    condenser = AgentDefinition.load(ok).condenser
+    assert isinstance(condenser, SubAgentCondenserSettings)
+    assert condenser.keep_first == 118

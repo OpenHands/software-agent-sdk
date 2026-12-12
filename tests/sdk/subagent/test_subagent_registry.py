@@ -1139,8 +1139,8 @@ def test_frontmatter_condenser_omitted_keeps_subagent_default(tmp_path: Path) ->
     assert "plain" in registered
     agent = get_agent_factory("plain").factory_func(_make_test_llm())
     assert isinstance(agent.condenser, LLMSummarizingCondenser)
-    assert agent.condenser.max_size == 80
-    assert agent.condenser.keep_first == 4
+    assert agent.condenser.max_size == 240
+    assert agent.condenser.keep_first == 2
     assert agent.condenser.llm.usage_id == "condenser"
 
 
@@ -1192,6 +1192,38 @@ def test_frontmatter_condenser_partial_mapping_keeps_defaults(tmp_path: Path) ->
     condenser = get_agent_factory("partial").factory_func(_make_test_llm()).condenser
 
     assert isinstance(condenser, LLMSummarizingCondenser)
+    assert condenser.max_size == 240
+    assert condenser.keep_first == 2
+    assert condenser.max_tokens == 4096
+
+
+def test_frontmatter_condenser_keep_first_zero_builds(tmp_path: Path) -> None:
+    """``keep_first: 0`` is a real choice: 240/0, not the default 240/2."""
+    registered = _register_yaml_agent(
+        tmp_path, "zero.md", "name: zero\ncondenser:\n  keep_first: 0"
+    )
+
+    assert "zero" in registered
+    condenser = get_agent_factory("zero").factory_func(_make_test_llm()).condenser
+
+    assert isinstance(condenser, LLMSummarizingCondenser)
+    assert condenser.max_size == 240
+    assert condenser.keep_first == 0
+
+
+def test_frontmatter_condenser_explicit_window_wins(tmp_path: Path) -> None:
+    """Explicit 80/4 is honored; the new default only fills unset keys."""
+    registered = _register_yaml_agent(
+        tmp_path,
+        "old-default.md",
+        "name: old-default\ncondenser:\n  max_size: 80\n  keep_first: 4",
+    )
+
+    assert "old-default" in registered
+    condenser = (
+        get_agent_factory("old-default").factory_func(_make_test_llm()).condenser
+    )
+
+    assert isinstance(condenser, LLMSummarizingCondenser)
     assert condenser.max_size == 80
     assert condenser.keep_first == 4
-    assert condenser.max_tokens == 4096

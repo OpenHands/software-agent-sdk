@@ -147,7 +147,7 @@ Supported YAML frontmatter keys (see `AgentDefinition.load` in `schema.py`):
 ### Condenser frontmatter
 
 A mapping without `llm` tunes the default condenser (`max_size`, `keep_first`,
-`max_tokens`, `enabled`; unset keys keep 80/4, `enabled: false` → `NoOpCondenser`,
+`max_tokens`, `enabled`; unset keys keep 240/2, `enabled: false` → `NoOpCondenser`,
 `kind: LLMSummarizingCondenser` is accepted); any other mapping is a full condenser
 spec. Unknown tuning keys are rejected, `keep_first` must be ≤ `max_size // 2 - 2`,
 and an invalid mapping raises `AgentDefinitionError` naming the file and field
