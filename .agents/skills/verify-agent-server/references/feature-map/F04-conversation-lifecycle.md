@@ -9,7 +9,7 @@ answer, and delete them while keeping the workspace. The catalog survives a
 server restart. Running, pausing and run capacity (429) live in the run family;
 the events socket and event search live in the events family.
 
-Source: `openhands-agent-server/openhands/agent_server/conversation_router.py`, `openhands-agent-server/openhands/agent_server/conversation_service.py`, `openhands-agent-server/openhands/agent_server/models.py`, `openhands-agent-server/openhands/agent_server/launch.py`, `openhands-sdk/openhands/sdk/conversation/request.py`, `openhands-sdk/openhands/sdk/conversation/response_utils.py`, `openhands-sdk/openhands/sdk/conversation/types.py`
+Source: `openhands-agent-server/openhands/agent_server/conversation_router.py`, `openhands-agent-server/openhands/agent_server/conversation_service.py`, `openhands-agent-server/openhands/agent_server/models.py`, `openhands-agent-server/openhands/agent_server/launch.py`, `openhands-sdk/openhands/sdk/conversation/request.py`, `openhands-sdk/openhands/sdk/conversation/response_utils.py`, `openhands-sdk/openhands/sdk/conversation/types.py`, `openhands-agent-server/openhands/agent_server/title_executor.py`
 
 Needs: `llm`, `git`
 
@@ -41,12 +41,13 @@ Routes: `GET /api/conversations/search`, `GET /api/conversations/count`,
 - `F04.run-real`: an initial message runs on DeepSeek flash to `finished`; the events socket replays the run, the final response is non-empty and autotitle names the conversation.
 - `F04.final-response`: `agent_final_response` is empty before the agent answers, carries the exact `finish` message afterwards, and is 404 for an unknown id.
 - `F04.title-llm-profile`: with `title_llm_profile` naming a saved LLM profile, autotitle calls that profile and not the agent's LLM; an unknown profile name falls back to the agent's LLM and never fails the create.
+- `F04.title-nonblocking`: create answers promptly while the title model hangs; the title lands when the model answers, and a manual title set meanwhile is kept.
 - `F04.get`: `GET /api/conversations/{id}` returns `runtime_info`, trims skills unless `include_skills=true`, accepts the 32-hex id form, and answers 404, 422 and 401.
 - `F04.batch-get`: `GET /api/conversations?ids=..` returns a list aligned with the ids, `null` for unknown ones, and 422 without or with malformed ids.
 - `F04.batch-get-limit`: 100 ids in one batch are refused with a client error, not a 500.
-- `F04.search-page`: `limit` and `next_page_id` page newest first by default; `sort_order=CREATED_AT` reverses it; skills are trimmed unless `include_skills=true`; bad limits and sort orders are 422.
+- `F04.search-page`: `limit` and `next_page_id` page newest first by default; `sort_order=CREATED_AT` reverses it; skills are trimmed unless `include_skills=true`; every page carries a `broken_items` list, empty on a healthy store; bad limits and sort orders are 422.
 - `F04.search-filter`: `status` filters search and count consistently; an unknown status is 422.
-- `F04.count`: `GET /api/conversations/count` equals the number of conversations search lists.
+- `F04.count`: `GET /api/conversations/count` equals the number of conversations search lists (`items` plus `broken_items`).
 - `F04.search-at-scale`: with 2,000 conversations, search pages through every one exactly once in both orders, count is 2,000, the last page answers within 4× the first page's p95 (first page under 2 s), 50 listings grow the server's RSS by under 300 MB, and all 2,000 are listed again after a restart.
 - `F04.patch-title`: PATCH `title` is stripped, stored in `meta.json`, bumps `updated_at` and moves the conversation to the top of `UPDATED_AT_DESC`.
 - `F04.patch-tags`: PATCH `tags` replaces the whole map in `meta.json` and `base_state.json` and pushes a `tags` state update on the events socket.
@@ -85,7 +86,8 @@ Routes: `GET /api/conversations/search`, `GET /api/conversations/count`,
 - REST reads: `GET /api/conversations/{conversation_id}`,
   `GET /api/conversations?ids=..&ids=..` (fewer than 100),
   `GET /api/conversations/search` (`page_id`, `limit` 1..100, `status`,
-  `sort_order`, `include_skills`), `GET /api/conversations/count` (`status`),
+  `sort_order`, `include_skills`; a `ConversationPage` of `items`,
+  `next_page_id` and `broken_items`), `GET /api/conversations/count` (`status`),
   `GET /api/conversations/{conversation_id}/agent_final_response`.
 - REST writes: `PATCH /api/conversations/{conversation_id}` (`title`, `tags`),
   `DELETE /api/conversations/{conversation_id}`.
@@ -105,7 +107,9 @@ Routes: `GET /api/conversations/search`, `GET /api/conversations/count`,
   `searchConversations`, `countConversations`, `getConversations`,
   `getConversation`, `getAgentFinalResponse`, `updateConversation`,
   `deleteConversation`; `ConversationManager` wraps them
-  (`getAllConversations` pages through search).
+  (`getAllConversations` pages through search). The page type carries
+  `broken_items?: BrokenConversationInfo[]`
+  (`clients/typescript/src/models/conversation.ts`).
 - Agent Canvas (context only): the new-conversation flow reads
   `GET /api/settings` with `X-Expose-Secrets: encrypted` and posts
   `agent_settings` with `secrets_encrypted: true` (what
@@ -495,6 +499,45 @@ EOF
   with an unknown profile the create is still 201 and the agent's LLM writes
   the title (its stub now holds a title request). A title no stub wrote would
   mean the truncation fallback (the message text itself).
+- **A slow title does not hold up the create (`F04.title-nonblocking`).**
+  The saved profile `qa-f04-title-slow` answers every call with
+  `QA F04 slow title` after 20 seconds. Two conversations on `$STUB_AGENT`
+  (which finishes at once) name it as their `title_llm_profile`; the second
+  gets a manual title while its automatic one is still pending.
+  ```sh
+  SLOWSTUB=$(control-agent-server fixture llm-stub --name qa-f04-title-slow --step 'hang:20:QA F04 slow title' --print-path)
+  control-agent-server llm set --profile qa-f04-title-slow --model openai/qa-title --base-url "$SLOWSTUB/v1" --no-api-key --num-retries 0 --no-activate --no-validate
+  T0=$SECONDS
+  SLOW=$(control-agent-server api POST /api/conversations --expect 201 --expect-max-ms 5000 --save F04.title-nonblocking/create \
+    --json "{\"workspace\": {\"working_dir\": \"$W\"}, \"agent\": $STUB_AGENT, \"title_llm_profile\": \"qa-f04-title-slow\", \"initial_message\": {\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"Name this slow QA conversation.\"}]}}" \
+    --field id)
+  SLOW2=$(control-agent-server api POST /api/conversations --expect 201 --expect-max-ms 5000 \
+    --json "{\"workspace\": {\"working_dir\": \"$W\"}, \"agent\": $STUB_AGENT, \"title_llm_profile\": \"qa-f04-title-slow\", \"initial_message\": {\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"Name this other slow QA conversation.\"}]}}" \
+    --field id)
+  control-agent-server conversation wait "$SLOW" --until finished --timeout 15
+  control-agent-server sink read --name qa-f04-title-slow --contains 'Name this other slow QA conversation' --expect-min 1 --wait 10
+  control-agent-server api GET "/api/conversations/$SLOW" --expect-max-ms 2000 --check execution_status eq finished --check title missing --save F04.title-nonblocking/pending
+  control-agent-server api GET /api/conversations/count --expect 200 --expect-max-ms 2000
+  control-agent-server api PATCH "/api/conversations/$SLOW2" --json '{"title": "QA F04 manual title"}' --expect 200 --expect-max-ms 2000
+  test $((SECONDS - T0)) -lt 15
+  control-agent-server api GET "/api/conversations/$SLOW" --check title eq 'QA F04 slow title' --until-ok 60 --save F04.title-nonblocking/landed
+  test $((SECONDS - T0)) -ge 18
+  # The second title job returns within about a second of the first; give it time to (not) overwrite the manual title.
+  sleep 5
+  control-agent-server api GET "/api/conversations/$SLOW2" --check title eq 'QA F04 manual title' --save F04.title-nonblocking/manual-wins
+  control-agent-server sink read --name qa-f04-title-slow --expect-min 2
+  control-agent-server conversation events "$SLOW" --kinds ConversationErrorEvent --expect-count 0
+  ```
+  Both creates answer 201 within 5 seconds although each started a title
+  request that the provider holds for 20 seconds; both requests reach the
+  stub, the first conversation finishes its run, and reads, the count and a
+  PATCH answer at once meanwhile, with no title yet. The model's title lands
+  about 20 seconds after the create. The conversation renamed by hand keeps
+  its manual title when its automatic one comes back. Titles run on their
+  own worker pool (`TitleExecutor`, as many workers as the shared pool),
+  with the title model's own timeout and retries; each live conversation
+  can queue one automatic title, and closing or evicting it cancels a title
+  still waiting.
 - **Read one conversation (`F04.get`).** Skills trimming, id forms and errors.
 
   Requires: `F04.create-parent`
@@ -545,7 +588,7 @@ EOF
   S2=$(control-agent-server api POST /api/conversations --json "{\"workspace\": {\"working_dir\": \"$W\"}, \"agent\": $OFFLINE_AGENT, \"autotitle\": false}" --expect 201 --field id)
   control-agent-server api GET /api/conversations/search --query limit=1 --expect 200 --check items len-eq 1 \
     --check items.0.id eq "$S2" --check items.0.runtime_info.runtime_status eq available \
-    --check next_page_id eq "${S1//-/}" --save F04.search-page/first
+    --check next_page_id eq "${S1//-/}" --check broken_items len-eq 0 --save F04.search-page/first
   control-agent-server api GET /api/conversations/search --query limit=1 --query page_id="${S1//-/}" --check items.0.id eq "$S1" --save F04.search-page/second
   control-agent-server api GET /api/conversations/search --query sort_order=CREATED_AT --query limit=100 --check items.-1.id eq "$S2" --check next_page_id missing
   control-agent-server api GET /api/conversations/search --query limit=100 --check items not-contains qa-f04-skill --quiet
@@ -555,8 +598,9 @@ EOF
   control-agent-server api GET /api/conversations/search --query sort_order=bogus --expect 422
   control-agent-server api GET /api/conversations/search --auth none --expect 401
   ```
-  The first page holds `S2` and points at `S1` (32-hex); that page starts with
-  `S1`; ascending order ends with `S2`. The inline skill `qa-f04-skill` is
+  The first page holds `S2` and points at `S1` (32-hex) and its
+  `broken_items` is `[]`; that page starts with `S1`; ascending order ends
+  with `S2`. The inline skill `qa-f04-skill` is
   absent from the listing unless `include_skills=true`.
 - **Status filter (`F04.search-filter`).** Finished and idle conversations
   from the bullets above.
@@ -578,7 +622,7 @@ EOF
 - **Count (`F04.count`).** The total agrees with search.
   ```sh
   N=$(control-agent-server api GET /api/conversations/count --expect 200 --field .)
-  control-agent-server api GET /api/conversations/search --query limit=100 --check items len-eq "$N" --save F04.count/search-all
+  control-agent-server api GET /api/conversations/search --query limit=100 --check items len-eq "$N" --check broken_items len-eq 0 --save F04.count/search-all
   control-agent-server api GET /api/conversations/count --auth none --expect 401
   ```
   Count grows on create (first bullets) and shrinks on delete (Delete bullet).
@@ -1103,8 +1147,19 @@ EOF
 - `next_page_id` is the 32-hex form of the next item's id, while items carry
   dashed ids. An unknown `page_id` silently restarts at the first page instead
   of failing.
-- `count` counts catalog records (`meta.json`); search skips records whose
-  `base_state.json` is missing, so the two can differ on a damaged store.
+- Search never drops an unreadable record: a conversation whose `meta.json`
+  does not parse (`reason: "metadata"`) or whose `base_state.json` is missing
+  or invalid (`reason: "state"`) is listed in the page's `broken_items` (id,
+  title, timestamps, tags, reason) instead of `items`, and takes a slot of
+  `limit` (a `limit=1` page can hold no `items` and one broken item).
+  `count` includes them, so on a damaged store `count` equals `items` plus
+  `broken_items` of an unfiltered listing. A `status` filter drops them from
+  search, but `count?status=idle` still counts a record whose
+  `base_state.json` is missing (it reads as `idle`), so filtered count and
+  search can differ there
+  ([#7157](https://github.com/OpenHands/software-agent-sdk/issues/7157),
+  `F04.search-filter`). DELETE removes such a record's directory (see
+  `F31.search-unreadable-record`).
 - `agent.agent_context.skills` is trimmed to `[]` on every route unless
   `include_skills=true`; the stored agent keeps them.
 - Unknown ids: GET, PATCH, DELETE and `agent_final_response` are 404, as

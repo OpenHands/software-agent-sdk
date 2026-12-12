@@ -942,6 +942,45 @@ def test_agent_settings_reject_mcp_server_without_endpoint(
         validate_agent_settings(payload)
 
 
+@pytest.mark.parametrize("schema_version", [9, 10])
+def test_validate_agent_settings_renames_legacy_log_completions(
+    schema_version: int,
+) -> None:
+    settings = validate_agent_settings(
+        {
+            "schema_version": schema_version,
+            "agent_kind": "openhands",
+            "llm": {"model": "gpt-4o", "log_completions": True},
+            "meta_profile_llms": {
+                "fast": {"model": "gpt-4o-mini", "log_completions": True}
+            },
+        }
+    )
+
+    assert isinstance(settings, OpenHandsAgentSettings)
+    assert settings.schema_version == AGENT_SETTINGS_SCHEMA_VERSION
+    assert settings.llm.log_completions_to_file is True
+    assert settings.meta_profile_llms["fast"].log_completions_to_file is True
+    assert "log_completions" not in settings.model_dump(mode="json")["llm"]
+
+
+def test_validate_agent_settings_keeps_new_log_completions_key_over_legacy() -> None:
+    settings = validate_agent_settings(
+        {
+            "schema_version": 10,
+            "agent_kind": "openhands",
+            "llm": {
+                "model": "gpt-4o",
+                "log_completions": True,
+                "log_completions_to_file": False,
+            },
+        }
+    )
+
+    assert isinstance(settings, OpenHandsAgentSettings)
+    assert settings.llm.log_completions_to_file is False
+
+
 def test_current_agent_settings_reject_legacy_mcp_wrapper_without_migration() -> None:
     with pytest.raises(ValidationError):
         validate_agent_settings(

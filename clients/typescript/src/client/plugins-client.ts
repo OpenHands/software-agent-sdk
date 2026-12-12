@@ -1,4 +1,5 @@
 import { HttpClient } from './http-client';
+import type { ApiKeyProvider, AuthScheme } from './credentials';
 import { ConversationClient } from './conversation-client';
 import type { AgentServerLoadPluginResponse } from '../models/agent-server-api';
 import type {
@@ -16,20 +17,28 @@ import type {
 export interface PluginsClientOptions {
   host: string;
   apiKey?: string;
+  apiKeyProvider?: ApiKeyProvider;
+  authScheme?: AuthScheme;
   timeout?: number;
 }
 
 export class PluginsClient {
   public readonly host: string;
   public readonly apiKey?: string;
+  private readonly apiKeyProvider?: ApiKeyProvider;
+  private readonly authScheme?: AuthScheme;
   private readonly client: HttpClient;
 
   constructor(options: PluginsClientOptions) {
     this.host = options.host.replace(/\/$/, '');
     this.apiKey = options.apiKey;
+    this.apiKeyProvider = options.apiKeyProvider;
+    this.authScheme = options.authScheme;
     this.client = new HttpClient({
       baseUrl: this.host,
       apiKey: this.apiKey,
+      apiKeyProvider: options.apiKeyProvider,
+      authScheme: options.authScheme,
       timeout: options.timeout || 60000,
     });
   }
@@ -84,6 +93,8 @@ export class PluginsClient {
     return new ConversationClient({
       host: this.host,
       apiKey: this.apiKey,
+      apiKeyProvider: this.apiKeyProvider,
+      authScheme: this.authScheme,
     }).loadPlugin(conversationId, pluginRef);
   }
 

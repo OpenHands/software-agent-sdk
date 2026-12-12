@@ -178,6 +178,13 @@ Preconditions:
     --check new_value_leaks len-eq 0 --check previous_values_leaks len-eq 0 --check persisted_leaks len-eq 0
   ```
   Expected: every value the registry ever resolved for a name stays masked: the updated value is masked before any command names it, and after the export (which resolves `dep-v2-s13` and `oauth-v2-s13`) the earlier values are still masked, in the observations and in the persisted events. Known failure (reproduced 2026-11-20, [#7002](https://github.com/OpenHands/software-agent-sdk/issues/7002)): the first run is masked, but `new_value_leaks` is `["dep-v2-s13"]` (`update_secrets` leaves the old value cached in `_exported_values`, so `resolve_uncached_values` never resolves the new one), `previous_values_leaks` is `["dep-v1-s13", "oauth-v1-s13"]` (the export overwrites the single cached value per name), and `persisted_leaks` is `["dep-v1-s13", "dep-v2-s13", "oauth-v1-s13"]`. Fix proposed in [#7003](https://github.com/OpenHands/software-agent-sdk/pull/7003).
+- **Overlapping secret occurrences (`S13.mask-output`).** `programs/S13/secret_overlap.py`: `Conversation(secrets={"PART_A": "ovlA1234", "PART_B": "1234ovlB", "REPEAT": "zz9zz"})`; a scripted agent cats a file holding `a=ovlA1234ovlB b=zz9zz9zz`, where the two values share `1234` and the two `zz9zz` occurrences share `zz`.
+  ```sh
+  export SDK_VERIFY_RUN=$(control-sdk new --field run)
+  control-sdk program S13/secret_overlap --check status eq finished --check observations eq 1 \
+    --check observation contains "<secret-hidden>" --check unmasked eq "a= b="
+  ```
+  Expected: every character inside an occurrence of a registered value is hidden, overlapping occurrences included, and the rest of the line is unchanged (`unmasked` is `a= b=`).
 - **Masking in `arun()` with a lookup the running loop serves (`S13.mask-async`).** The event loop that runs `arun()` also answers the `LookupSecret`, and while answering it registers `NESTED` on the conversation. In the first case the lookup first happens while an agent message is being masked; in the second, while a terminal observation is being masked.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)

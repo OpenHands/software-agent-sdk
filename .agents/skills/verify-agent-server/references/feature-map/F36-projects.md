@@ -32,7 +32,7 @@ on keep their `project` tag and tools; each project tool answers that Projects
 is turned off, and outside a project that the conversation is not part of
 one.
 
-Source: `openhands-agent-server/openhands/agent_server/projects_router.py`, `openhands-agent-server/openhands/agent_server/project_board.py`, `openhands-agent-server/openhands/agent_server/project_artifacts.py`, `openhands-agent-server/openhands/agent_server/persistence/models.py`, `openhands-agent-server/openhands/agent_server/persistence/store.py`, `openhands-tools/openhands/tools/project/`
+Source: `openhands-agent-server/openhands/agent_server/projects_router.py`, `openhands-agent-server/openhands/agent_server/project_board.py`, `openhands-agent-server/openhands/agent_server/project_artifacts.py`, `openhands-agent-server/openhands/agent_server/project_profiles.py`, `openhands-agent-server/openhands/agent_server/persistence/models.py`, `openhands-agent-server/openhands/agent_server/persistence/store.py`, `openhands-tools/openhands/tools/project/`, `openhands-agent-server/openhands/agent_server/project_prompts.py`, `openhands-agent-server/openhands/agent_server/project_service.py`, `openhands-agent-server/openhands/agent_server/project_turns.py`, `openhands-agent-server/openhands/agent_server/project_wake.py`
 
 Needs: `llm`
 
@@ -45,7 +45,7 @@ Routes: `GET /api/projects/{project_id}/artifacts`,
 `GET /api/projects/{project_id}/memory/{name}`,
 `PUT /api/projects/{project_id}/memory/{name}`,
 `DELETE /api/projects/{project_id}/memory/{name}`,
-`GET /api/projects`, `POST /api/projects`,
+`GET /api/projects`, `POST /api/projects`, `GET /api/projects/summaries`,
 `GET /api/projects/{project_id}`, `PATCH /api/projects/{project_id}`,
 `DELETE /api/projects/{project_id}`, `GET /api/projects/{project_id}/conversations`,
 `DELETE /api/projects/{project_id}/conversations/{conversation_id}`,
@@ -67,14 +67,18 @@ workers on `POST .../children` (F04), and the server-owned tags on a start
 - `F36.patch`: `PATCH` renames and changes the description, keeps `created_at` and moves `updated_at`; omitted fields stay.
 - `F36.coordinator`: creating a project with `coordinator` starts a new, idle coordinator conversation tagged `project=<id>` with the client's other tags, the coordinator prompt (naming its own id) and the coordinator tools; the conversations endpoint reports it as `coordinator`, apart from the other conversations. A project never adopts an existing conversation.
 - `F36.coordinator-missing`: a coordinator with an unknown `agent_profile_id` is 404 and creates no project.
-- `F36.coordinator-active-llm`: when the active agent profile names an LLM profile that is not saved (the seeded `default` profile keeps `llm_profile_ref: "default"` until a real LLM is set up), creating a project with a coordinator answers 201 and builds `project-coordinator` on the active LLM profile (known bug #7061: 422 `LLM profile 'default' not found`, and `project-coordinator` keeps the dangling reference).
+- `F36.from-conversation`: creating a project with `coordinator.source_conversation_id` (a conversation outside any project) starts the coordinator on a note from the server, a user message with `sender: "system"` that opens `[System: the user started this project from the conversation [Title](conversation:<hex>).]`; the coordinator reads that conversation with `read_conversation` (the coordinator has it with only `projects` on) and answers from it. The source conversation keeps its tags and stays out of the project.
+- `F36.from-conversation-refused`: a `source_conversation_id` that names no conversation is 404, and one that is already a project member is 422; neither creates a project.
+- `F36.coordinator-active-llm`: when the active agent profile names an LLM profile that is not saved (the seeded `default` profile keeps `llm_profile_ref: "default"` until a real LLM is set up), creating a project with a coordinator answers 201 and builds `project-coordinator` on the active LLM profile instead of the dangling reference.
 - `F36.start-member`: only the coordinator starts conversations in its project: its `POST .../children` starts a member tagged `project=<id>`, and a member's own `POST .../children` is 409.
 - `F36.client-tags`: a client cannot start or fork a conversation whose `project` tag names an existing project: 422, and nothing is created. The other project keys (`turn`, `ask`, `resolved`, `resolvenote`, `prs`), or a `project` tag naming no project, are ordinary client tags.
 - `F36.attention`: conversations are grouped `needs_you` (waiting for confirmation), then `working`, `idle` (finished or never run), newest-updated first within a group; non-members are left out.
+- `F36.summaries`: `GET /api/projects/summaries` returns one `{project_id, needs_you, working, last_active_at}` per project, oldest first, in one request: `needs_you` counts the members (coordinator included) whose attention is `needs_you` or `asking`, `working` those whose attention is `working`.
 - `F36.remove-conversation`: `DELETE .../conversations/{conversation_id}` clears the `project` tag and the board tags (`resolved`, `resolvenote`, `turn`, `ask`, and `prs` per `F36.pull-requests`), and no other tag; a second delete, or a delete through another project, is 404.
 - `F36.remove-coordinator`: removing the coordinator from the project is 409.
 - `F36.message-rest`: `POST /api/conversations/{id}/events` saves the message and starts a run. Without `sender_conversation_id` the message has no `sender`; a member sending to a conversation outside its project is 422.
 - `F36.turn`: when a member's run finishes, its `turn` tag says whether the agent's last message asked something (`asking`, attention `asking`) or not (`finished`), and an `asking` turn saves the question, in one line of at most 200 characters, as the `ask` tag (reported as `ask`); a new user message clears both.
+- `F36.reaction`: a reaction the user leaves in a member reaches the coordinator as a copy for its awareness (`[Reaction from the user in ...`, sender the member, then the reaction as the member's agent sees it) without running it.
 - `F36.resolved`: a `resolved` tag (`user` or `auto`) puts a member in the `resolved` group, reported as `resolved`; a new user message clears it. Children do not copy `resolved` or `turn`. `POST .../resolve` and `.../reopen` set and clear it (204, 404 for a non-member), and a client's tag `PATCH` cannot change `project`, `turn`, `ask`, `resolved`, `resolvenote` or `prs`.
 - `F36.auto-resolve`: the resolution judge, on the `resolution_judge` LLM profile the first judged turn creates from the conversation's LLM, resolves a member's plain answer (`resolved=auto`, `resolvenote` like `1.00 nothing`, shown as `resolve_note`) and makes a hand-off `turn=asking` with the reply's last paragraph as `ask`; over that question the member's `{"by": "agent"}` resolve is 409 and a coordinator's message leaves it asking.
 - `F36.needs-you`: a turn that leaves part of the task undone, with no question, is `finished` and not resolved; once the rest is done the judge resolves it.
@@ -103,9 +107,10 @@ workers on `POST .../children` (F04), and the server-owned tags on a start
 
 - REST: `GET /api/projects` returns `{"projects": [ProjectItem]}`, oldest first.
   `POST /api/projects` with `{"name", "description"?, "worker_agent_profile_id"?,
-  "coordinator"?: {"working_dir", "agent_profile_id"?, "title"?, "tags"?, ...}}`
-  answers 201 and the `ProjectItem`; with `coordinator` it first starts that
-  new coordinator conversation. `GET`, `PATCH` (`name`, `description`,
+  "coordinator"?: {"working_dir", "agent_profile_id"?, "title"?, "tags"?,
+  "source_conversation_id"?, ...}}` answers 201 and the `ProjectItem`; with
+  `coordinator` it first starts that new coordinator conversation, which runs
+  at once on the server's note when `source_conversation_id` is set. `GET`, `PATCH` (`name`, `description`,
   `worker_agent_profile_id`) and `DELETE` act on `/api/projects/{project_id}`.
 - REST: `GET /api/projects/{project_id}/conversations` returns
   `{"project_id", "coordinator": ProjectConversation | null, "conversations": [ProjectConversation]}`
@@ -288,11 +293,24 @@ Preconditions:
   control-agent-server api GET /api/projects --check . not-contains qa-f36-ghost
   ```
   Nothing is created.
-- **A coordinator on the active LLM profile (`F36.coordinator-active-llm`), known bug #7061.**
+- **Start from a conversation, refused (`F36.from-conversation-refused`).**
+  Requires: `F36.coordinator`
+  ```sh
+  control-agent-server api POST /api/projects \
+    --json "{\"name\": \"qa-f36-nosource\", \"coordinator\": {\"working_dir\": \"$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f36-cat\", \"source_conversation_id\": \"00000000-0000-0000-0000-000000000002\"}}" \
+    --expect 404 --save F36.from-conversation-refused/unknown
+  control-agent-server api POST /api/projects \
+    --json "{\"name\": \"qa-f36-member-source\", \"coordinator\": {\"working_dir\": \"$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f36-cat\", \"source_conversation_id\": \"$CAT\"}}" \
+    --expect 422 --check detail contains 'already in a project' --save F36.from-conversation-refused/member
+  control-agent-server api GET /api/projects --check . not-contains qa-f36-nosource --check . not-contains qa-f36-member-source
+  ```
+  Nothing is created: the source is checked before the project is saved.
+- **A coordinator on the active LLM profile (`F36.coordinator-active-llm`).**
   A second server whose `default` agent profile is seeded before any LLM
   profile exists, so it names the unsaved `default` LLM profile; then a stub
-  LLM profile becomes active and a project starts a coordinator. No model
-  runs: the launch fails before any LLM call.
+  LLM profile becomes active and a project starts a coordinator. The stub
+  profile has no key; the recipe asserts only the create and the saved
+  profile, so no model call is needed.
   ```sh
   SEEDED=$(control-agent-server launch --new --name f36-seeded --print-run)
   trap 'control-agent-server stop --run "$SEEDED" >/dev/null' EXIT
@@ -303,18 +321,13 @@ Preconditions:
   mkdir -p "$SEEDED/fixtures/qa-f36-seeded"
   control-agent-server api POST /api/projects --run "$SEEDED" \
     --json "{\"name\": \"qa-f36-seeded\", \"coordinator\": {\"working_dir\": \"$SEEDED/fixtures/qa-f36-seeded\"}}" \
-    --expect 201 --save F36.coordinator-active-llm/post  # bug: status eq 422 && response.body.detail contains "LLM profile 'default' not found"
+    --expect 201 --save F36.coordinator-active-llm/post
   control-agent-server api GET /api/agent-profiles/project-coordinator --run "$SEEDED" --check profile.llm_profile_ref eq qa-f36-stub
   control-agent-server stop --run "$SEEDED"
   ```
-  Expected: the project is created and its coordinator runs on the active
-  LLM profile, as a chat started from `default` does. Known failure
-  (reproduced 2026-11-22 on main@74f198d,
-  [#7061](https://github.com/OpenHands/software-agent-sdk/issues/7061), fix
-  in [#7056](https://github.com/OpenHands/software-agent-sdk/pull/7056)): 422
-  `Cannot start the coordinator from agent profile <id>: LLM profile
-  'default' not found`, and `project-coordinator` is saved with
-  `llm_profile_ref: "default"`, so it stays broken until the user edits it.
+  The project is created and `project-coordinator` is saved with
+  `llm_profile_ref` set to the active LLM profile (`qa-f36-stub`), as a chat
+  started from `default` runs on it.
 - **The coordinator starts a member (`F36.start-member`).**
   Requires: `F36.coordinator`
   Needs: `llm`
@@ -366,6 +379,24 @@ Preconditions:
   finished one follows (`resolved` when the judge resolved it); the untagged
   conversation is not listed. A member copies its coordinator's confirmation
   policy when it starts, so this one asks for approval only after it is set.
+- **Counts for every project (`F36.summaries`).**
+  Requires: `F36.create`, `F36.coordinator`, `F36.attention`
+  ```sh
+  control-agent-server conversation wait "$CAT" --until finished --timeout 180
+  control-agent-server conversation events "$CAT" --kinds MessageEvent --contains '[Update from' --expect-min 1
+  control-agent-server api GET /api/projects/summaries --expect 200 --check summaries len-eq 2 \
+    --check summaries.0.project_id eq "$P1" --check summaries.0.needs_you eq 0 --check summaries.0.working eq 0 \
+    --check summaries.1.project_id eq "$P2" --check summaries.1.needs_you ge 1 --check summaries.1.working eq 0 \
+    --check summaries.1.last_active_at exists --save F36.summaries/list
+  control-agent-server api GET /api/projects/summaries --auth none --expect 401
+  ```
+  The members' finished coordinator-started turns woke the coordinator
+  with update messages, so it runs a turn of its own; the recipe waits for
+  that turn to end (while it runs, the coordinator counts under
+  `working`). One entry per project, in the project list's order. The
+  second project counts the member waiting for approval under `needs_you`
+  and nothing under `working`; the first has no members, so both counts
+  are 0.
 - **Remove a conversation (`F36.remove-conversation`).**
   Requires: `F36.start-member`, `F36.create`
   ```sh
@@ -440,6 +471,24 @@ Preconditions:
   `asking`; the answer reopens the conversation and the next run
   finishes as `finished`, without an `ask`. The coordinator gets a copy of
   each of the user's messages and of each reply, and is not run.
+- **The user reacts in a member (`F36.reaction`).**
+  Requires: `F36.turn`
+  ```sh
+  control-agent-server api PATCH /api/settings/experimental/conversation_reactions --json '{"enabled": true}' --expect 200
+  control-agent-server api POST "/api/conversations/$W2/reactions" --json '{"emoji": "+1"}' --expect 200 --save F36.reaction/post
+  W2_HEX=$(printf %s "$W2" | tr -d -)
+  for _ in $(seq 30); do
+    control-agent-server conversation events "$CAT" --kinds MessageEvent --contains "[Reaction from the user in" >/dev/null 2>&1 && break
+    sleep 1
+  done
+  control-agent-server conversation events "$CAT" --kinds MessageEvent --contains "conversation:$W2_HEX), a conversation in your project. For your awareness: that conversation already sees it" --expect-min 1 \
+    --save F36.reaction/coordinator-copy
+  control-agent-server conversation events "$CAT" --kinds MessageEvent --contains "The user reacted" --expect-min 1
+  control-agent-server api GET "/api/conversations/$CAT" --check execution_status matches '^(idle|finished)$'
+  control-agent-server api GET "/api/conversations/$W2" --check tags.turn eq finished
+  ```
+  The coordinator gets the reaction, with the end of the reacted message,
+  and is not run; the member's turn is unchanged.
 - **Resolved (`F36.resolved`).**
   Requires: `F36.turn`
   Needs: `llm`
@@ -711,6 +760,7 @@ Preconditions:
   control-agent-server api GET "/api/projects/$P2/conversations" --expect 404 --check detail eq 'Projects are turned off'
   control-agent-server api GET "/api/projects/$P2/memory/MEMORY.md" --expect 404 --check detail eq 'Projects are turned off'
   control-agent-server api GET "/api/projects/$P2/artifacts" --expect 404 --check detail eq 'Projects are turned off'
+  control-agent-server api GET /api/projects/summaries --expect 404 --check detail eq 'Projects are turned off'
   control-agent-server api POST /api/projects --json '{"name": "qa-f36-while-off"}' --expect 404 --save F36.flag-off/create
   control-agent-server state cat "$PJ" --check projects len-eq 2 --not-contains qa-f36-while-off
   control-agent-server api GET "/api/conversations/$CAT" --check tags.project eq "$P2"
@@ -842,6 +892,36 @@ Preconditions:
   agent event among the last five, since the child's update can land right
   after the answer. Canvas accepts the target
   UUID with or without dashes, case-insensitively. Needs `jq`.
+- **Model-backed: start a project from a conversation (`F36.from-conversation`).**
+  Requires: `F36.coordinator`
+  Needs: `llm`
+  ```sh
+  mkdir -p "$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f36-source"
+  SRC=$(control-agent-server conversation start --workspace "$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f36-source" \
+    --title qa-f36-source --wait --timeout 300 --print-id \
+    --prompt 'Plan only, no code: a tiny CLI that prints the weather for a city, in Python with argparse and the wttr.in API. The codeword for this plan is MAGENTA-OTTER. Reply with a two-line summary.')
+  SRC_HEX=$(printf %s "$SRC" | tr -d -)
+  P5=$(control-agent-server api POST /api/projects \
+    --json "{\"name\": \"qa-f36-source\", \"coordinator\": {\"working_dir\": \"$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f36-source\", \"source_conversation_id\": \"$SRC\"}}" \
+    --expect 201 --save F36.from-conversation/post --field id)
+  CAT5=$(python3 -c 'import sys, uuid; print(uuid.UUID(sys.argv[1]))' \
+    "$(control-agent-server api GET "/api/projects/$P5" --field coordinator_conversation_id)")
+  control-agent-server conversation wait "$CAT5" --until idle,finished --timeout 600
+  control-agent-server conversation events "$CAT5" --kinds MessageEvent --contains '"sender": "system"' \
+    --expect-count 1 --show 1 --full --save F36.from-conversation/note \
+    | grep -F "the user started this project from the conversation [qa-f36-source](conversation:$SRC_HEX)"
+  control-agent-server conversation events "$CAT5" --kinds ActionEvent --contains '"tool_name": "read_conversation"' \
+    --expect-min 1 --save F36.from-conversation/read
+  control-agent-server conversation events "$CAT5" --kinds ObservationEvent --contains MAGENTA-OTTER --expect-min 1 \
+    --save F36.from-conversation/observed
+  control-agent-server api GET "/api/conversations/$SRC" --check tags not-contains project
+  ```
+  The coordinator runs at once on the server's note (sender `system`, the
+  source named as a mention), calls `read_conversation` and so sees the
+  source's codeword. The note also suggests saving what is useful to project
+  memory; whether it does is the model's call, so the recipe does not assert
+  it. The source keeps its tags. Here the `conversation_mentions` feature is
+  off: Projects alone gives the coordinator `read_conversation`.
 - **Model-backed: no approval by message (`F36.tool-message-refuses-confirmation`).**
   Requires: `F36.attention`, `F36.tool-start-and-list`
   Needs: `llm`, `tmux`
@@ -919,6 +999,10 @@ Preconditions:
 
 ## Gotchas
 
+- Agent Canvas's Projects sidebar does not call `GET /api/projects/summaries`
+  yet: it sends one `GET /api/projects/{id}/conversations` per project on
+  each refresh. Follow-up:
+  [OpenHands/OpenHands#20504](https://github.com/OpenHands/OpenHands/issues/20504).
 - Membership is the `project` tag, but a client's `PATCH /api/conversations/{id}`
   cannot change it (nor `turn`, `ask`, `resolved`, `resolvenote`): a `tags` body that
   omits `project` keeps the conversation in its project. Use the project

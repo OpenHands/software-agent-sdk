@@ -330,7 +330,12 @@ async def _prepare_forward(
         else await asyncio.to_thread(
             launch_source,
             start,
-            lambda: server_launch_stores(settings, registry.stores, config.cipher),
+            lambda: server_launch_stores(
+                settings,
+                registry.stores,
+                config.cipher,
+                config.registered_marketplaces,
+            ),
             config.cipher,
         )
     )
