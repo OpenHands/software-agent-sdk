@@ -469,6 +469,12 @@ class Telemetry(BaseModel):
         if span is None:
             return
         try:
+            from openhands.sdk.observability.laminar import (
+                should_capture_observability_content,
+            )
+
+            if not should_capture_observability_content():
+                return
             serializable = json.loads(json.dumps(messages(), default=_safe_json))
             payload = redact_text_secrets(
                 json.dumps(_without_reasoning(serializable), ensure_ascii=False)

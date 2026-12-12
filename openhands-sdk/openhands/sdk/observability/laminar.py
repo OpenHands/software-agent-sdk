@@ -1,14 +1,12 @@
 """OpenTelemetry tracing integration (optional, OTLP-compatible).
 
 When enabled (via env vars such as ``LMNR_PROJECT_API_KEY``/an OTLP endpoint, or a
-user-side ``Laminar.initialize()`` call), each LLM call is wrapped in a span
-and annotated with request/response message content on
-``gen_ai.input.messages`` and ``gen_ai.output.messages``. Enabling tracing is
-a deliberate choice to export conversation content to the configured OTLP
-backend, and configuring that backend is a separate step from
+user-side ``Laminar.initialize()`` call), OpenHands emits conversation, agent,
+LLM, and tool spans. Span inputs and outputs are omitted by default; set
+``OPENHANDS_OBSERVABILITY_CAPTURE_CONTENT=true`` to include conversation and
+tool content. This is separate from
 ``LLM.log_completions_to_file`` / ``Telemetry.completion_logging_enabled``, which
-controls completion JSON logging through a folder or callback. Additional tool
-instrumentation controls its own recorded inputs and outputs.
+controls completion JSON logging through a folder or callback.
 """
 
 from __future__ import annotations
@@ -55,7 +53,20 @@ _OBSERVABILITY_SPAN_NAME_ENV: Final[str] = "OPENHANDS_OBSERVABILITY_SPAN_NAME"
 _OBSERVABILITY_PARENT_CONTEXT_ENV: Final[str] = (
     "OPENHANDS_OBSERVABILITY_PARENT_SPAN_CONTEXT"
 )
+_OBSERVABILITY_CAPTURE_CONTENT_ENV: Final[str] = (
+    "OPENHANDS_OBSERVABILITY_CAPTURE_CONTENT"
+)
 _LAMINAR_PARENT_CONTEXT_ENV: Final[str] = "LMNR_SPAN_CONTEXT"
+
+
+def should_capture_observability_content() -> bool:
+    """Whether traces may include conversation and tool input/output content."""
+    return (get_env(_OBSERVABILITY_CAPTURE_CONTENT_ENV) or "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
 
 
 def _is_trace_metadata_value(value: Any) -> bool:
@@ -192,6 +203,10 @@ def maybe_init_laminar():
 
     To initialize only selected Laminar integrations:
     LMNR_INSTRUMENTS=litellm,mcp
+
+    To include prompts, responses, and tool input/output in spans (disabled by
+    default):
+    OPENHANDS_OBSERVABILITY_CAPTURE_CONTENT=true
     """
     if not should_enable_observability():
         logger.debug(
@@ -213,8 +228,13 @@ def maybe_init_laminar():
         "on",
     )
     instruments_env = get_env("LMNR_INSTRUMENTS")
-    instruments = None
-    if instruments_env is not None:
+    capture_content = should_capture_observability_content()
+    instruments = set() if not capture_content else None
+    if not capture_content and instruments_env:
+        logger.info(
+            "Ignoring LMNR_INSTRUMENTS because observability content capture is disabled"
+        )
+    elif instruments_env is not None:
         instruments = set()
         for value in map(str.strip, instruments_env.split(",")):
             if not value:
@@ -271,16 +291,17 @@ def observe[**P, R](
     def _build_wrapped(func: Any) -> Any:
         from lmnr import observe as laminar_observe
 
+        capture_content = should_capture_observability_content()
         return laminar_observe(
             name=name,
             session_id=session_id,
             user_id=user_id,
-            ignore_input=ignore_input,
-            ignore_output=ignore_output,
+            ignore_input=ignore_input or not capture_content,
+            ignore_output=ignore_output or not capture_content,
             span_type=span_type,
             ignore_inputs=ignore_inputs,
-            input_formatter=input_formatter,
-            output_formatter=output_formatter,
+            input_formatter=input_formatter if capture_content else None,
+            output_formatter=output_formatter if capture_content else None,
             metadata=metadata,
             tags=tags,
             preserve_global_context=preserve_global_context,

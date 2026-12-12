@@ -113,14 +113,23 @@ It is **disabled by default** and does nothing unless a deployment opts in.
 |---|---|---|
 | **Telemetry** (this section) | Allowlisted lifecycle/failure events. Never prompts, messages, file contents, paths, secrets, request/response bodies, or tracebacks. | PostHog, when configured |
 | **LLM completion logging** (`LLM.log_completions_to_file`) | Full prompts, responses, and raw provider payloads for debugging. | The configured folder or completion-log callback. Agent-server can stream these records through completion-log events. |
-| **Laminar / OpenTelemetry tracing** | Model/tool spans, timing, usage and SDK LLM message content when tracing is configured. | Your configured OTel/Laminar backend |
+| **Laminar / OpenTelemetry tracing** | Model/tool spans, timing, and usage. Message and tool content is opt-in. | Your configured OTel/Laminar backend |
 
 Nothing from completion logging or tracing is ever forwarded to telemetry.
 
 The completion-logging option belongs to the SDK and also works in standalone
 SDK programs. Its default is `false`. Tracing is enabled separately through
 observability configuration, such as an OTLP endpoint or Laminar initialization.
-Completion logging remains useful for debugging with a folder or callback.
+Trace inputs and outputs are omitted by default. Set
+`OPENHANDS_OBSERVABILITY_CAPTURE_CONTENT=true` to include prompts, responses,
+and tool content in spans. Completion logging is configured separately and
+remains useful for debugging with a folder or callback.
+
+For long-running conversations, Agent Server logs the run start, a heartbeat
+every 60 seconds while the run remains active, and the total duration at
+completion. These messages include only the conversation ID and elapsed time.
+Configure Laminar/OpenTelemetry tracing when model-call and tool-call timings
+are needed; the SDK already emits spans for those operations.
 
 `log_completions` is a deprecated alias for `log_completions_to_file`. Internally,
 `Telemetry.completion_logging_enabled` replaces `Telemetry.log_enabled`. Both old

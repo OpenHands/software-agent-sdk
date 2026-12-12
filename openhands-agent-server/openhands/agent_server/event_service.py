@@ -130,6 +130,8 @@ MCP_STARTUP_BUDGET_SECONDS = 1.0
 
 logger = get_logger(__name__)
 
+RUN_PROGRESS_LOG_INTERVAL = 60.0
+
 _T = TypeVar("_T")
 _GIT_INIT_LOCK = threading.Lock()
 
@@ -230,18 +232,31 @@ class RunSlot:
         self.release()
 
 
-async def _pulse_execution_activity(stop: asyncio.Event) -> None:
+async def _pulse_execution_activity(
+    stop: asyncio.Event, conversation_id: UUID
+) -> None:
     """Refresh the runtime idle timer every ``ACTIVITY_SIGNAL_INTERVAL`` while a
-    run is in flight, same throttle as the ACP/stream activity signals below.
+    run is in flight, and periodically log progress without conversation content.
 
     Caller must set ``stop`` once the real work is done, not merely once an
     ``await`` on it returns (a shielded thread-pool worker can outlive that).
     """
+    started_at = time.monotonic()
+    last_progress_log = started_at
     while not stop.is_set():
         try:
             await asyncio.wait_for(stop.wait(), timeout=ACTIVITY_SIGNAL_INTERVAL)
         except TimeoutError:
             update_last_execution_time()
+            now = time.monotonic()
+            if now - last_progress_log >= RUN_PROGRESS_LOG_INTERVAL:
+                logger.info(
+                    "Conversation run still active "
+                    "(conversation_id=%s, elapsed_seconds=%.0f)",
+                    conversation_id,
+                    now - started_at,
+                )
+                last_progress_log = now
 
 
 def _log_emit_failure(event_kind: str, future: "asyncio.Future[None]") -> None:
@@ -1791,6 +1806,11 @@ class EventService:
 
             async def _run_and_publish():
                 nonlocal worker, heartbeat_stop
+                run_started_at = time.monotonic()
+                logger.info(
+                    "Conversation run started (conversation_id=%s)",
+                    self.stored.id,
+                )
                 try:
                     # Prefer the native async path when available so the event
                     # loop is free during LLM I/O.  Fall back to thread-pool
@@ -1824,7 +1844,7 @@ class EventService:
                     # the life of the run.
                     heartbeat_stop = asyncio.Event()
                     self._run_heartbeat_task = asyncio.create_task(
-                        _pulse_execution_activity(heartbeat_stop)
+                        _pulse_execution_activity(heartbeat_stop, self.stored.id)
                     )
                     if has_native_arun:
                         try:
@@ -1876,6 +1896,12 @@ class EventService:
                         await self.run_state_op(self._publish_error_event_sync, exc)
                     await self.run_state_op(self._mark_error_status_sync)
                 finally:
+                    logger.info(
+                        "Conversation run finished "
+                        "(conversation_id=%s, duration_seconds=%.1f)",
+                        self.stored.id,
+                        time.monotonic() - run_started_at,
+                    )
                     # Backstop for exit paths that skip both branches above
                     # (e.g. an exception before dispatch). Only force it when
                     # no thread-pool worker is still actually running -- the
