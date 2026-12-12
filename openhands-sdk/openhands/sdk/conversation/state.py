@@ -10,6 +10,10 @@ from typing import Any, Self, cast
 from pydantic import Field, PrivateAttr, model_validator
 
 from openhands.sdk.agent.base import AgentBase
+from openhands.sdk.context.condenser.llm_summarizing_condenser import (
+    LLMSummarizingCondenser,
+    condenser_source_llm,
+)
 from openhands.sdk.context.view import View
 from openhands.sdk.conversation.conversation_stats import ConversationStats
 from openhands.sdk.conversation.event_store import ROOT_PARENT_ID, EventLog
@@ -32,6 +36,7 @@ from openhands.sdk.event.tool_outcomes import iter_tool_outcome_candidates
 from openhands.sdk.event.types import EventID
 from openhands.sdk.hooks import HookConfig
 from openhands.sdk.io import FileStore, InMemoryFileStore, LocalFileStore
+from openhands.sdk.llm import LLM, RouterLLM
 from openhands.sdk.logger import get_logger
 from openhands.sdk.mcp.config import drop_mcp_servers_without_endpoint
 from openhands.sdk.security.analyzer import SecurityAnalyzerBase
@@ -611,6 +616,34 @@ class ConversationState(OpenHandsModel):
             with self._write_guard():
                 fs.write(BASE_STATE, payload)
 
+    def _restore_legacy_router_condenser(self) -> None:
+        agent = self.agent
+        if agent is None or not isinstance(agent.llm, RouterLLM):
+            return
+        condenser = agent.condenser
+        if not isinstance(condenser, LLMSummarizingCondenser):
+            return
+        llm = condenser.llm
+        # Older snapshots serialized only the base LLM fields of the router.
+        # Recover the generated condenser without touching custom providers.
+        if (
+            type(llm) is LLM
+            and llm.model == agent.llm.model == "router"
+            and llm.usage_id == "condenser"
+            and llm.base_url is None
+            and llm.api_key is None
+        ):
+            source = condenser_source_llm(agent.llm)
+            restored = source.model_copy(
+                update={
+                    "usage_id": llm.usage_id,
+                    "stream": source.stream and source.requires_streaming,
+                }
+            )
+            self.agent = agent.model_copy(
+                update={"condenser": condenser.model_copy(update={"llm": restored})}
+            )
+
     # ===== Factory: open-or-create (no load/save methods needed) =====
     @classmethod
     def create(
@@ -699,6 +732,8 @@ class ConversationState(OpenHandsModel):
                     f"Conversation ID mismatch: provided {id}, "
                     f"but persisted state has {state.id}"
                 )
+
+            state._restore_legacy_router_condenser()
 
             # Attach event log early so we can read history for tool verification
             state._fs = file_store
