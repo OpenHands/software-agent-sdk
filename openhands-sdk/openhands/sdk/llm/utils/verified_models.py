@@ -9,8 +9,9 @@ Unversioned "current" aliases (for example ``deepseek-chat``, ``kimi-for-coding`
 stay. When a new version lands, drop the oldest one in the same line.
 """
 
-# GPT: gpt-6.2, gpt-6.1, gpt-6 and gpt-5.6. Codex: gpt-5.3-codex and gpt-5.2-codex.
+# GPT: 6.3, 6.2, 6.1, 6 and 5.6. Codex: 5.3 and 5.2.
 VERIFIED_OPENAI_MODELS = [
+    "gpt-6.3-astra",
     "gpt-6.2-sol",
     "gpt-6.2-astra",
     "gpt-6.1-sol",
@@ -87,8 +88,9 @@ VERIFIED_MINIMAX_MODELS = [
     "minimax-m2.7",
 ]
 
-# GLM 5.3 and 5.2.
+# GLM 5.4, 5.3 and 5.2.
 VERIFIED_GLM_MODELS = [
+    "glm-5.4",
     "glm-5.3",
     "glm-5.3-flash",
     "glm-5.3-flashx",
@@ -157,6 +159,7 @@ VERIFIED_OPENROUTER_MODELS = [
     "moonshotai/kimi-k3",
     "moonshotai/kimi-k2.7-code",
     "mistralai/devstral-2512",
+    "qwen/qwen3.8-2.4t-a95b",
     "z-ai/glm-5.3",
     "z-ai/glm-5.3-flash",
     "z-ai/glm-5.3-flashx",
