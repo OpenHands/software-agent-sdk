@@ -1,10 +1,13 @@
 import { HttpClient } from './http-client';
+import type { ApiKeyProvider, AuthScheme } from './credentials';
 import { AliveStatus, HealthStatus, ReadyStatus } from '../models/api';
 import { ServerInfo } from '../types/base';
 
 export interface ServerClientOptions {
   host: string;
   apiKey?: string;
+  apiKeyProvider?: ApiKeyProvider;
+  authScheme?: AuthScheme;
   timeout?: number;
 }
 
@@ -19,6 +22,8 @@ export class ServerClient {
     this.client = new HttpClient({
       baseUrl: this.host,
       apiKey: this.apiKey,
+      apiKeyProvider: options.apiKeyProvider,
+      authScheme: options.authScheme,
       timeout: options.timeout || 60000,
     });
   }

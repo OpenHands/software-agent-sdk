@@ -1,6 +1,7 @@
 import asyncio
 import json
 import socket
+import sys
 import tempfile
 import threading
 import time
@@ -12,7 +13,10 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
+import httpx
 import pytest
+from fastapi import FastAPI
+from litellm.exceptions import APIConnectionError
 from litellm.types.utils import ChatCompletionMessageToolCall, Function
 from pydantic import SecretStr
 
@@ -20,6 +24,7 @@ from openhands.agent_server.conversation_lease import (
     LEASE_FILE_NAME,
     ConversationOwnershipLostError,
 )
+from openhands.agent_server.conversation_router import conversation_router
 from openhands.agent_server.conversation_service import (
     AutoTitleSubscriber,
     ConversationService,
@@ -29,6 +34,8 @@ from openhands.agent_server.conversation_service import (
     _get_worktree_start_point,
     _plan_conversation_worktree,
 )
+from openhands.agent_server.dependencies import get_conversation_service
+from openhands.agent_server.event_router import event_router
 from openhands.agent_server.event_service import EventService
 from openhands.agent_server.exceptions import ServiceInactive, UnavailableAgentTool
 from openhands.agent_server.models import (
@@ -57,6 +64,7 @@ from openhands.sdk.event.llm_convertible import MessageEvent
 from openhands.sdk.git.exceptions import GitCommandError
 from openhands.sdk.git.utils import run_git_command
 from openhands.sdk.llm import MessageToolCall, TextContent
+from openhands.sdk.llm.call_context import LLMCallContext
 from openhands.sdk.llm.llm_profile_store import LLMProfileStore
 from openhands.sdk.mcp.config import dump_mcp_config
 from openhands.sdk.secret import SecretSource, StaticSecret
@@ -71,6 +79,7 @@ from openhands.sdk.subagent.schema import AgentDefinition
 from openhands.sdk.utils.cipher import Cipher
 from openhands.sdk.workspace import LocalWorkspace
 from openhands.tools.terminal.definition import TerminalAction, TerminalObservation
+from tests.agent_server.conftest import install_test_context
 
 
 @pytest.mark.parametrize("missing_worktree", ["sibling", "owned"])
@@ -384,6 +393,130 @@ async def test_agent_tool_from_unimportable_module_rejects_create(tmp_path):
         # An unimportable module whose tool the agent does not use stays a warning.
         info, is_new = await service.start_conversation(request([]))
         assert is_new and info.id is not None
+
+
+_RESUME_TOOL_MODULE = """
+from collections.abc import Sequence
+from typing import ClassVar
+
+from openhands.sdk.llm import ImageContent, TextContent
+from openhands.sdk.tool import (
+    Action, Observation, ToolDefinition, ToolExecutor, register_tool,
+)
+
+
+class QaResumeEchoAction(Action):
+    text: str
+
+
+class QaResumeEchoObservation(Observation):
+    out: str
+
+    @property
+    def to_llm_content(self) -> Sequence[TextContent | ImageContent]:
+        return [TextContent(text=self.out)]
+
+
+class _Executor(ToolExecutor[QaResumeEchoAction, QaResumeEchoObservation]):
+    def __call__(self, action, conversation=None):
+        return QaResumeEchoObservation(out=action.text)
+
+
+class QaResumeEchoTool(ToolDefinition[QaResumeEchoAction, QaResumeEchoObservation]):
+    name: ClassVar[str] = "qa_resume_echo"
+
+    @classmethod
+    def create(cls, conv_state=None, **params):
+        return [
+            cls(
+                description="Echo",
+                action_type=QaResumeEchoAction,
+                observation_type=QaResumeEchoObservation,
+                executor=_Executor(),
+            )
+        ]
+
+
+register_tool("qa_resume_echo", QaResumeEchoTool)
+"""
+
+
+@pytest.mark.asyncio
+async def test_resume_without_tool_module_drops_tool_instead_of_failing(
+    tmp_path, monkeypatch
+):
+    """#6746: a tool module that is gone after a restart costs only its tool."""
+    from openhands.sdk.tool import registry as tool_registry
+
+    module_dir = tmp_path / "modules"
+    module_dir.mkdir()
+    (module_dir / "qa_resume_tools.py").write_text(_RESUME_TOOL_MODULE)
+    monkeypatch.syspath_prepend(str(module_dir))
+    conversations_dir = tmp_path / "conversations"
+    workspace_dir = tmp_path / "workspace"
+    workspace_dir.mkdir()
+    request = StartConversationRequest(
+        agent=Agent(
+            llm=LLM(model="gpt-4o", usage_id="test-llm"),
+            tools=[Tool(name="qa_resume_echo"), Tool(name="terminal")],
+        ),
+        workspace=LocalWorkspace(working_dir=str(workspace_dir)),
+        confirmation_policy=NeverConfirm(),
+        tool_module_qualnames={"qa_resume_echo": "qa_resume_tools"},
+        autotitle=False,
+    )
+    try:
+        async with ConversationService(conversations_dir=conversations_dir) as svc:
+            info, _ = await svc.start_conversation(request)
+            event_service = await svc.get_event_service(info.id)
+            assert event_service is not None
+            await event_service.send_message(
+                Message(role="user", content=[TextContent(text="hi")])
+            )
+            assert "qa_resume_echo" in event_service.get_conversation().agent.tools_map
+    finally:
+        # A restarted server without the module: off sys.path, never imported,
+        # its tool not registered.
+        monkeypatch.undo()
+        monkeypatch.delitem(sys.modules, "qa_resume_tools", raising=False)
+        with tool_registry._LOCK:
+            for reg in (
+                tool_registry._REG,
+                tool_registry._USABILITY_REG,
+                tool_registry._TOOL_CLASSES,
+            ):
+                reg.pop("qa_resume_echo", None)
+
+    async with ConversationService(conversations_dir=conversations_dir) as restarted:
+        app = FastAPI()
+        app.include_router(conversation_router, prefix="/api")
+        app.include_router(event_router, prefix="/api")
+        app.dependency_overrides[get_conversation_service] = lambda: restarted
+        install_test_context(app, conversation_service=restarted)
+        base = f"/api/conversations/{info.id}"
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            assert (await client.get(base)).status_code == 200
+            sent = await client.post(
+                f"{base}/events",
+                json={
+                    "role": "user",
+                    "content": [{"type": "text", "text": "still there?"}],
+                    "run": False,
+                },
+            )
+            assert sent.status_code == 200, sent.text
+            search = await client.get(f"{base}/events/search")
+            assert search.status_code == 200
+            assert "still there?" in search.text
+
+        event_service = await restarted.get_event_service(info.id)
+        assert event_service is not None
+        conversation = event_service.get_conversation()
+        assert "qa_resume_echo" not in conversation.agent.tools_map
+        assert "terminal" in conversation.agent.tools_map
+        assert [t.name for t in conversation.state.agent.tools] == ["terminal"]
 
 
 def _create_running_terminal_action(tool_call_id: str = "call_1") -> ActionEvent:
@@ -3828,6 +3961,13 @@ class TestAutoTitle:
         )
         service = AsyncMock(spec=EventService)
         service.stored = stored
+        service._closing = False
+        service._auto_title_task = None
+        service._title_executor = None
+        service.schedule_auto_title.side_effect = partial(
+            EventService.schedule_auto_title, service
+        )
+        service._run_title.side_effect = partial(EventService._run_title, service)
         _adopt_saved_meta(service)
 
         mock_conversation = MagicMock()
@@ -3843,6 +3983,13 @@ class TestAutoTitle:
             source="user",
             llm_message=Message(role="user", content=[TextContent(text=text)]),
         )
+
+    @staticmethod
+    def _profile_store() -> MagicMock:
+        """A store double; the subscriber binds it to the service's cipher."""
+        store = MagicMock(spec=LLMProfileStore)
+        store.with_cipher.return_value = store
+        return store
 
     @staticmethod
     async def _drain_title_task(
@@ -3872,6 +4019,266 @@ class TestAutoTitle:
 
         assert service.stored.title == "✨ Generated Title"
         service.save_meta.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_autotitle_claims_first_message_before_loading_profile(self):
+        service = self._make_service()
+        subscriber = AutoTitleSubscriber(service=service)
+        profile_started = asyncio.Event()
+        release_profile = asyncio.Event()
+
+        async def load_profile(_load):
+            profile_started.set()
+            await release_profile.wait()
+
+        with (
+            patch(
+                "openhands.agent_server.conversation_service.run_store",
+                side_effect=load_profile,
+            ) as load,
+            patch(self._GENERATE_TITLE_PATH, return_value="First Title") as generate,
+        ):
+            try:
+                await asyncio.wait_for(
+                    subscriber(self._user_message_event("First")), timeout=2
+                )
+                await asyncio.wait_for(profile_started.wait(), timeout=2)
+                await asyncio.wait_for(
+                    subscriber(self._user_message_event("Second")), timeout=2
+                )
+            finally:
+                release_profile.set()
+                await self._drain_title_task(lambda: service.stored.title is not None)
+            load.assert_awaited_once()
+            generate.assert_called_once()
+            assert generate.call_args.args[0] == "First"
+
+    @pytest.mark.asyncio
+    async def test_autotitle_preserves_manual_title_set_during_generation(self):
+        service = self._make_service()
+        subscriber = AutoTitleSubscriber(service=service)
+        loop = asyncio.get_running_loop()
+        title_started = asyncio.Event()
+        release_title = threading.Event()
+
+        def generate_title(*_args, **_kwargs):
+            loop.call_soon_threadsafe(title_started.set)
+            assert release_title.wait(5)
+            return "Generated Title"
+
+        with patch(self._GENERATE_TITLE_PATH, side_effect=generate_title):
+            await subscriber(self._user_message_event())
+            try:
+                await asyncio.wait_for(title_started.wait(), timeout=2)
+                await service.save_meta(
+                    service.stored.model_copy(update={"title": "Manual Title"})
+                )
+            finally:
+                release_title.set()
+                await self._drain_title_task(lambda: service._auto_title_task is None)
+
+        service.save_meta.assert_awaited_once()
+        assert service.stored.title == "Manual Title"
+
+    @pytest.mark.asyncio
+    async def test_hung_titles_allow_explicit_fallback_and_idle_eviction(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(
+            "openhands.agent_server.title_executor.process_cpu_count", lambda: 4
+        )
+        monkeypatch.setattr(
+            "openhands.agent_server.event_service._TITLE_CLOSE_GRACE_SECONDS", 0.01
+        )
+        loop = asyncio.get_running_loop()
+        saturated = asyncio.Event()
+        drained = asyncio.Event()
+        release_titles = threading.Event()
+        worker_count = 8
+        started = 0
+        finished = 0
+
+        def title_provider(message, *_args, **_kwargs):
+            if not message.startswith("Hung title"):
+                return f"Generated: {message}"
+
+            def note_start():
+                nonlocal started
+                started += 1
+                if started == worker_count:
+                    saturated.set()
+
+            def note_finish():
+                nonlocal finished
+                finished += 1
+                if finished == worker_count:
+                    drained.set()
+
+            loop.call_soon_threadsafe(note_start)
+            assert release_titles.wait(30)
+            loop.call_soon_threadsafe(note_finish)
+            return f"Generated: {message}"
+
+        request = StartConversationRequest(
+            agent=_sample_agent(),
+            workspace=LocalWorkspace(working_dir=tmp_path / "workspace"),
+        )
+
+        async def send(text, *, autotitle=True):
+            info, _ = await conversation_service.start_conversation(
+                request.model_copy(update={"autotitle": autotitle})
+            )
+            events = await conversation_service.get_event_service(info.id)
+            assert events is not None
+            await events.send_message(
+                Message(role="user", content=[TextContent(text=text)]), run=False
+            )
+            return events
+
+        async with ConversationService(
+            conversations_dir=tmp_path / "conversations"
+        ) as conversation_service:
+            with patch(
+                self._GENERATE_TITLE_PATH, side_effect=title_provider
+            ) as generate:
+                try:
+                    hung = [await send(f"Hung title {i}") for i in range(worker_count)]
+                    await asyncio.wait_for(saturated.wait(), timeout=3)
+
+                    waiting = hung + [
+                        await send(f"Waiting title {i}") for i in range(5)
+                    ]
+
+                    explicit = await send("Explicit fallback", autotitle=False)
+                    title = await asyncio.wait_for(
+                        conversation_service.generate_conversation_title(
+                            explicit.stored.id, max_length=8
+                        ),
+                        timeout=2,
+                    )
+                    assert title == "Expli..."
+                    assert started == worker_count
+
+                    await asyncio.wait_for(
+                        conversation_service._evict_idle_conversations(0), timeout=3
+                    )
+                    assert all(not events.is_open() for events in waiting)
+                    assert all(events.stored.title is None for events in waiting)
+                finally:
+                    release_titles.set()
+
+                await asyncio.wait_for(drained.wait(), timeout=3)
+                healthy = await send("Healthy title")
+                await self._drain_title_task(lambda: healthy.stored.title is not None)
+                assert healthy.stored.title == "Generated: Healthy title"
+                assert generate.call_count == worker_count + 1
+
+    @pytest.mark.asyncio
+    async def test_explicit_title_preserves_fallback_policy_without_outer_deadline(
+        self, tmp_path
+    ):
+        from litellm.types.utils import (
+            Choices,
+            Message as LiteLLMMessage,
+            ModelResponse,
+        )
+
+        from openhands.sdk.llm.fallback_strategy import FallbackStrategy
+
+        profile_dir = tmp_path / "fallback-profiles"
+        fallback_llm = LLM(
+            model="gpt-4o-mini", api_key=SecretStr("test"), timeout=900, num_retries=1
+        )
+        LLMProfileStore(profile_dir).save("backup", fallback_llm, include_secrets=True)
+        llm = LLM(
+            model="gpt-4o",
+            api_key=SecretStr("test"),
+            timeout=600,
+            num_retries=1,
+            fallback_strategy=FallbackStrategy(
+                fallback_llms=["backup"], profile_store_dir=profile_dir
+            ),
+        )
+        request = StartConversationRequest(
+            agent=_sample_agent(),
+            workspace=LocalWorkspace(working_dir=tmp_path / "workspace"),
+            autotitle=False,
+        )
+        completion = ModelResponse(
+            model=fallback_llm.model,
+            choices=[
+                Choices(
+                    index=0,
+                    finish_reason="stop",
+                    message=LiteLLMMessage(role="assistant", content="Explicit title"),
+                )
+            ],
+        )
+        error = APIConnectionError(
+            message="down", llm_provider="openai", model=llm.model
+        )
+        async with ConversationService(
+            conversations_dir=tmp_path / "conversations"
+        ) as service:
+            info, _ = await service.start_conversation(request)
+            events = await service.get_event_service(info.id)
+            assert events is not None
+            await events.send_message(self._user_message_event().llm_message, run=False)
+            with (
+                patch(
+                    "openhands.sdk.llm.llm.litellm_completion",
+                    side_effect=[error, completion],
+                ) as provider,
+                patch(
+                    "openhands.agent_server.event_service.asyncio.wait",
+                    wraps=asyncio.wait,
+                ) as wait,
+            ):
+                assert await service.generate_conversation_title(info.id, llm=llm) == (
+                    "Explicit title"
+                )
+
+            assert [
+                (call.kwargs["model"], call.kwargs["timeout"])
+                for call in provider.call_args_list
+            ] == [("gpt-4o", 600), ("gpt-4o-mini", 900)]
+            wait.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("timeout", "num_retries", "attempts"),
+        [(None, 3, 3), (180, 5, 5), (3, 1, 1), (3, 0, 1)],
+    )
+    async def test_autotitle_preserves_provider_timeout_and_retries(
+        self, timeout, num_retries, attempts
+    ):
+        service = self._make_service()
+        llm = LLM(
+            model="gpt-4o",
+            api_key=SecretStr("test"),
+            timeout=timeout,
+            num_retries=num_retries,
+            retry_min_wait=0,
+            retry_multiplier=0,
+        )
+        service._conversation.agent.llm = llm
+        service._conversation.get_llm_call_context.return_value = LLMCallContext()
+        error = APIConnectionError(
+            message="down", llm_provider="openai", model=llm.model
+        )
+
+        with patch(
+            "openhands.sdk.llm.llm.litellm_completion", side_effect=error
+        ) as call:
+            await AutoTitleSubscriber(service=service)(self._user_message_event())
+            await self._drain_title_task(lambda: service.stored.title is not None)
+
+        assert call.call_count == attempts
+        for attempt in call.call_args_list:
+            assert attempt.kwargs["timeout"] == timeout
+            assert attempt.kwargs["api_key"] == "test"
+        assert service.stored.title == "Fix the login bug"
+        assert llm.timeout == timeout
+        assert llm.num_retries == num_retries
 
     @pytest.mark.asyncio
     async def test_autotitle_passes_custom_prompt_to_title_generation(self):
@@ -3944,11 +4351,13 @@ class TestAutoTitle:
         """A failed title generation is logged as a warning and not re-raised."""
         service = self._make_service()
 
-        with patch(self._GENERATE_TITLE_PATH, side_effect=Exception("LLM unavailable")):
+        with patch(
+            self._GENERATE_TITLE_PATH, side_effect=Exception("LLM unavailable")
+        ) as generate:
             subscriber = AutoTitleSubscriber(service=service)
-            # Should not raise
             await subscriber(self._user_message_event())
-            await asyncio.sleep(0)
+            await self._drain_title_task(lambda: service._auto_title_task is None)
+            generate.assert_called_once()
 
         # Title remains unset; save_meta was never called
         assert service.stored.title is None
@@ -3999,7 +4408,7 @@ class TestAutoTitle:
         service = self._make_service(title_llm_profile="cheap-model")
         mock_llm = LLM(model="gpt-3.5-turbo", usage_id="title-llm")
 
-        profile_store = MagicMock(spec=LLMProfileStore)
+        profile_store = self._profile_store()
 
         with (
             patch(
@@ -4015,12 +4424,11 @@ class TestAutoTitle:
             await subscriber(self._user_message_event())
             await self._drain_title_task(lambda: service.stored.title is not None)
 
-            mock_store_instance.load.assert_called_once_with(
-                "cheap-model", cipher=service.cipher
-            )
+            profile_store.with_cipher.assert_called_once_with(service.cipher)
+            mock_store_instance.load.assert_called_once_with("cheap-model")
             # Profile-loaded LLM wins over agent.llm
             assert mock_generate_title.called
-            assert mock_generate_title.call_args.args[1] is mock_llm
+            assert mock_generate_title.call_args.args[1].usage_id == mock_llm.usage_id
 
         assert service.stored.title == "✨ Profile LLM Title"
         service.save_meta.assert_called_once()
@@ -4031,7 +4439,7 @@ class TestAutoTitle:
         service = self._make_service(title_llm_profile="nonexistent-profile")
         agent_llm = service._conversation.agent.llm
 
-        profile_store = MagicMock(spec=LLMProfileStore)
+        profile_store = self._profile_store()
 
         with (
             patch(
@@ -4051,7 +4459,7 @@ class TestAutoTitle:
 
             # Failed profile load → falls back to agent.llm
             assert mock_generate_title.called
-            assert mock_generate_title.call_args.args[1] is agent_llm
+            assert mock_generate_title.call_args.args[1].usage_id == agent_llm.usage_id
 
         assert service.stored.title == "✨ Agent LLM Title"
         service.save_meta.assert_called_once()
@@ -4071,7 +4479,7 @@ class TestAutoTitle:
 
             # No profile → agent.llm is used (backwards compatible)
             assert mock_generate_title.called
-            assert mock_generate_title.call_args.args[1] is agent_llm
+            assert mock_generate_title.call_args.args[1].usage_id == agent_llm.usage_id
 
         assert service.stored.title == "✨ Agent LLM Title"
         service.save_meta.assert_called_once()
@@ -4082,7 +4490,7 @@ class TestAutoTitle:
         service = self._make_service(title_llm_profile="corrupted-profile")
         agent_llm = service._conversation.agent.llm
 
-        profile_store = MagicMock(spec=LLMProfileStore)
+        profile_store = self._profile_store()
 
         with (
             patch(
@@ -4099,7 +4507,7 @@ class TestAutoTitle:
             await self._drain_title_task(lambda: service.stored.title is not None)
 
             assert mock_generate_title.called
-            assert mock_generate_title.call_args.args[1] is agent_llm
+            assert mock_generate_title.call_args.args[1].usage_id == agent_llm.usage_id
 
         assert service.stored.title == "✨ Agent LLM Title"
         service.save_meta.assert_called_once()
@@ -4136,7 +4544,7 @@ class TestAutoTitle:
         service._conversation.agent.llm = ACPAgentSettings().create_agent().llm
         profile_llm = LLM(model="gpt-3.5-turbo", usage_id="title-llm")
 
-        profile_store = MagicMock(spec=LLMProfileStore)
+        profile_store = self._profile_store()
 
         with (
             patch(
@@ -4150,7 +4558,7 @@ class TestAutoTitle:
             await subscriber(self._user_message_event())
             await self._drain_title_task(lambda: service.stored.title is not None)
 
-        assert mock_llm_title.call_args.args[1] is profile_llm
+        assert mock_llm_title.call_args.args[1].usage_id == profile_llm.usage_id
         assert service.stored.title == "Profile Title"
 
     @pytest.mark.asyncio

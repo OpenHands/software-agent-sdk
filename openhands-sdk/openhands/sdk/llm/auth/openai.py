@@ -818,6 +818,7 @@ class OpenAISubscriptionAuth:
         if account_id:
             extra_headers["chatgpt-account-id"] = account_id
 
+        llm_kwargs.setdefault("reasoning_effort", None)
         # Codex API requires streaming and doesn't support temperature/max_output_tokens
         llm = LLM(
             model=f"openai/{model}",
@@ -942,6 +943,8 @@ def create_subscription_llm_from_config(llm: LLM) -> LLM:
         },
     )
     llm_kwargs["usage_id"] = llm.usage_id
+    if "reasoning_effort" in llm.model_fields_set:
+        llm_kwargs["reasoning_effort"] = llm.reasoning_effort
 
     return auth.create_llm(
         model=model,

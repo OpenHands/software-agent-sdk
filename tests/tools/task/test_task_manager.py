@@ -398,6 +398,20 @@ class TestTaskManager:
 
         assert sub_keys == [parent_key, parent_key]
 
+    def test_resumed_sub_agent_keeps_parent_prompt_cache_key(self, tmp_path):
+        """A resumed task stays on the parent's prefix-cache shard (#6655)."""
+        manager, parent = _manager_with_parent(tmp_path)
+        register_builtins_agents()
+
+        task = manager._create_task(subagent_type="general-purpose", description=None)
+        manager._evict_task(task)
+        resumed = manager._resume_task(resume=task.id, subagent_type="general-purpose")
+
+        assert resumed.conversation is not None
+        assert resumed.conversation.get_llm_call_context().prompt_cache_key == str(
+            parent.state.id
+        )
+
     def test_marks_conversation_as_delegate_with_linking_metadata(self, tmp_path):
         """A sub-agent conversation must be built inside a detached trace,
         tagged with the originating task_id/subagent_type (software-agent-sdk#4365).
@@ -834,6 +848,10 @@ class TestTaskMetrics:
         accumulated_token_usage = task_metrics.accumulated_token_usage
         assert accumulated_token_usage is not None
         assert accumulated_token_usage.prompt_tokens == 100
+        # The rolled-up entry is attributed to the sub-agent's model, not
+        # "default" (OHE-4216)
+        assert task_metrics.model_name == sub_llm.metrics.model_name
+        assert accumulated_token_usage.model == sub_llm.metrics.model_name
 
     def test_multiple_tasks_have_separate_metrics(self, tmp_path):
         """Each task gets its own metrics entry in parent stats."""
@@ -1135,6 +1153,28 @@ class TestTaskManagerBudget:
         task = manager._create_task(subagent_type="general-purpose", description=None)
         assert task.conversation is not None
         assert task.conversation.max_budget_per_run == 7.0
+
+    def test_resume_keeps_parent_run_limits(self, tmp_path):
+        """A resumed task gets the same iteration and budget limits as a new one."""
+        register_builtins_agents()
+        agent = Agent(llm=_make_llm(), tools=[])
+        parent = LocalConversation(
+            agent=agent,
+            workspace=str(tmp_path),
+            visualizer=None,
+            delete_on_close=False,
+            max_iteration_per_run=3,
+            max_budget_per_run=7.0,
+        )
+        manager = TaskManager()
+        manager._ensure_parent(parent)
+        task = manager._create_task(subagent_type="general-purpose", description=None)
+        manager._evict_task(task)
+
+        resumed = manager._resume_task(resume=task.id, subagent_type="general-purpose")
+        assert resumed.conversation is not None
+        assert resumed.conversation.max_iteration_per_run == 3
+        assert resumed.conversation.max_budget_per_run == 7.0
 
 
 class TestRunErrorSurfacing:

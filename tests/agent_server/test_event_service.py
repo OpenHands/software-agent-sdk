@@ -19,7 +19,11 @@ import pytest
 import pytest_asyncio
 from pydantic import SecretStr
 
-from openhands.agent_server import event_router
+from openhands.agent_server import (
+    event_router,
+    event_service as event_service_module,
+    server_details_router as sdr,
+)
 from openhands.agent_server.conversation_lease import LEASE_FILE_NAME
 from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.errors import status_for
@@ -38,6 +42,7 @@ from openhands.agent_server.models import (
     StoredConversation,
 )
 from openhands.agent_server.pub_sub import Subscriber
+from openhands.agent_server.title_executor import TitleExecutor
 from openhands.sdk import LLM, Agent, AgentBase, Conversation, Message
 from openhands.sdk.agent import ACPAgent
 from openhands.sdk.context import AgentContext
@@ -2197,6 +2202,127 @@ class TestEventServiceRun:
         # State update should still be published (in finally block)
         event_service._publish_state_update.assert_called()
 
+    @pytest.mark.asyncio
+    async def test_run_heartbeat_survives_cancellation_of_legacy_thread_pool_worker(
+        self, event_service, monkeypatch
+    ):
+        """EventService.run()'s legacy (non-native-async) thread-pool path
+        (#5384 / #7105 follow-up, PR review comment
+        https://github.com/OpenHands/software-agent-sdk/pull/7105#pullrequestreview-6042227819):
+
+        A ``has_native_arun=False`` conversation runs its blocking ``run()``
+        in a real ``ThreadPoolExecutor`` thread, awaited via
+        ``asyncio.shield``. Cancelling the ``_run_task`` (the asyncio waiter)
+        raises ``CancelledError`` inside ``_run_and_publish()`` while that
+        real thread keeps executing -- ``asyncio.shield`` only protects the
+        inner future from the cancellation, not the other way around.
+
+        This reproduces, at the ``EventService.run()`` level (this file's
+        existing sync-only ``event_service``/``sample_agent`` fixtures, no
+        real LLM or ConversationService), the two specific gaps a leaked or
+        premature heartbeat stop would reintroduce:
+          1. the heartbeat must keep pulsing *through* that cancellation,
+             because the real worker thread is still doing real work; and
+          2. once the worker genuinely finishes, the heartbeat must actually
+             stop so idle_time resumes climbing (no leaked background task).
+        """
+        monkeypatch.setattr(event_service_module, "ACTIVITY_SIGNAL_INTERVAL", 0.05)
+        last_event_time_before_test = sdr._last_event_time
+
+        entered = threading.Event()
+        gate = threading.Event()
+
+        def blocking_run() -> None:
+            entered.set()
+            gate.wait(timeout=10.0)
+
+        conversation = MagicMock(spec=Conversation)
+        state = MagicMock(spec=ConversationState)
+        state.execution_status = ConversationExecutionStatus.IDLE
+        state.__enter__ = MagicMock(return_value=state)
+        state.__exit__ = MagicMock(return_value=None)
+        conversation._state = state
+        conversation.run = blocking_run
+
+        event_service._conversation = conversation
+        event_service._publish_state_update = AsyncMock()
+
+        try:
+            await event_service.run()
+            run_task = event_service._run_task
+            assert run_task is not None
+
+            started = await asyncio.to_thread(entered.wait, 5.0)
+            assert started, "thread-pool worker never started"
+
+            # Cancel the asyncio waiter while the real worker thread is still
+            # blocked on the gate -- this is the scenario the thread-pool
+            # done-callback (not the coroutine's own cancellation) must cover.
+            run_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await run_task
+
+            # The worker is still genuinely running: confirm the heartbeat
+            # kept refreshing idle_time past the 1-second truncation boundary
+            # instead of stopping the moment the asyncio side gave up. One
+            # reset here, then a single sleep past that boundary: if nothing
+            # pulses in between, idle_time reads >= 1; if the heartbeat is
+            # still pulsing every 0.05s, it never leaves 0. (A second manual
+            # reset mid-window would mask a heartbeat that already stopped,
+            # since idle_time truncates to whole seconds.)
+            sdr.update_last_execution_time()
+            await asyncio.sleep(1.5)
+            still_pulsing_idle_time = sdr.build_server_info().idle_time
+            assert still_pulsing_idle_time == 0, (
+                f"idle_time={still_pulsing_idle_time}s grew after the run's "
+                f"asyncio waiter was cancelled while its real thread-pool "
+                f"worker was still executing -- the heartbeat stopped too "
+                f"early instead of pulsing until the worker actually finished."
+            )
+
+            # Release the real worker thread and wait on the heartbeat task
+            # itself (bounded) rather than a fixed scheduling sleep, so the
+            # done-callback chain it depends on has actually run. Plain
+            # asyncio.wait(), not wait_for(): wait_for() cancels the task on
+            # timeout, which would quietly "fix" a leaked heartbeat here
+            # instead of letting the assertion below catch it.
+            gate.set()
+            heartbeat_task = event_service._run_heartbeat_task
+            if heartbeat_task is not None:
+                await asyncio.wait({heartbeat_task}, timeout=2.0)
+
+            # With nothing left running, idle_time must resume climbing: a
+            # leaked heartbeat task would keep idle_time pinned below the
+            # budget here, which is exactly what would make this fail.
+            sdr.update_last_execution_time()
+            await asyncio.sleep(1.2)
+            recovered_idle_time = sdr.build_server_info().idle_time
+            assert recovered_idle_time >= 1, (
+                f"idle_time={recovered_idle_time}s stayed at 0 a full second "
+                f"after the thread-pool worker genuinely finished -- the "
+                f"run-level heartbeat task leaked past completion instead of "
+                f"stopping."
+            )
+        finally:
+            # Always unblock the real worker thread and settle/cancel a
+            # still-pending run or heartbeat task, even on an early
+            # assertion failure above -- without letting cleanup itself
+            # raise and mask that original failure.
+            gate.set()
+            run_task = event_service._run_task
+            if run_task is not None and not run_task.done():
+                run_task.cancel()
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                if run_task is not None:
+                    await asyncio.wait_for(run_task, timeout=2.0)
+            heartbeat_task = event_service._run_heartbeat_task
+            if heartbeat_task is not None and not heartbeat_task.done():
+                heartbeat_task.cancel()
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                if heartbeat_task is not None:
+                    await asyncio.wait_for(heartbeat_task, timeout=2.0)
+            sdr._last_event_time = last_event_time_before_test
+
 
 class _PausingWriter:
     """Text file handle that runs ``pause`` halfway through each write.
@@ -2465,7 +2591,7 @@ class TestEventServiceStartWithRunningStatus:
         When a conversation is loaded from disk with RUNNING status, it indicates
         the process crashed or was terminated unexpectedly. The EventService should:
         1. Set execution_status to ERROR
-        2. Add an AgentErrorEvent for the first unmatched action to inform the agent
+        2. Add an AgentErrorEvent for each interrupted action
         """
         from openhands.sdk.event import AgentErrorEvent
         from openhands.sdk.event.llm_convertible import ActionEvent
@@ -2505,7 +2631,8 @@ class TestEventServiceStartWithRunningStatus:
 
             # Set up mock state with RUNNING status and the unmatched action
             mock_state.execution_status = ConversationExecutionStatus.RUNNING
-            mock_state.events = [unmatched_action]
+            mock_state.events = EventLog(InMemoryFileStore())
+            mock_state.events.append(unmatched_action)
             mock_state.stats = MagicMock()
 
             # Setup mock agent
@@ -2692,7 +2819,9 @@ class TestEventServiceStartWithRunningStatus:
             )
 
             mock_state.execution_status = ConversationExecutionStatus.RUNNING
-            mock_state.events = [unmatched_action, stale_observation]
+            mock_state.events = EventLog(InMemoryFileStore())
+            mock_state.events.append(unmatched_action)
+            mock_state.events.append(stale_observation)
             mock_state.stats = MagicMock()
 
             mock_agent.get_all_llms.return_value = []
@@ -3259,6 +3388,42 @@ class _SyncOnlyAgent(AgentBase):
 
     def step(self, conversation, on_event, on_token=None):
         pass
+
+
+@pytest.mark.asyncio
+async def test_close_drains_running_title_without_saving(event_service):
+    conversation = MagicMock()
+    event_service._conversation = conversation
+    event_service.save_meta = AsyncMock()
+    loop = asyncio.get_running_loop()
+    title_started = asyncio.Event()
+    release_title = threading.Event()
+
+    def generate_title():
+        loop.call_soon_threadsafe(title_started.set)
+        assert release_title.wait(5)
+        return "Generated Title"
+
+    with TitleExecutor(max_workers=1) as executor:
+        event_service._title_executor = executor
+        event_service.schedule_auto_title(
+            lambda: event_service._run_title(generate_title)
+        )
+        try:
+            await asyncio.wait_for(title_started.wait(), timeout=2)
+            close = asyncio.create_task(event_service.close())
+            try:
+                with pytest.raises(TimeoutError):
+                    await asyncio.wait_for(asyncio.shield(close), timeout=0.05)
+                conversation.close.assert_not_called()
+            finally:
+                release_title.set()
+                await close
+        finally:
+            release_title.set()
+
+    conversation.close.assert_called_once()
+    event_service.save_meta.assert_not_called()
 
 
 class TestEventServiceClose:
@@ -4066,14 +4231,14 @@ def test_llm_log_callback_swallows_emit_failures(
 @pytest.mark.parametrize("option", ["log_completions", "log_completions_to_file"])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_llm_log_streaming_accepts_both_logging_names(event_service, option, enabled):
-    """Both the canonical and deprecated field names wire the same session.
+    """Both the canonical and legacy keys wire the same session.
 
     ``_setup_llm_log_streaming`` registers its callback on the registry
     unconditionally (every session of the conversation, including those a
     later ``switch_llm`` opens); whether a completion is actually logged is
     gated by ``Telemetry.completion_logging_enabled`` at log time, not by
-    registration. So the alias must set that flag the same way regardless of
-    which field name was used to construct the ``LLM``.
+    registration. So the legacy key must set that flag the same way regardless of
+    which key was used to construct the ``LLM``.
     """
     llm = LLM.model_validate(
         {"model": "openai/gpt-4o-mini", "usage_id": "test-usage", option: enabled}

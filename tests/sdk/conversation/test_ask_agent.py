@@ -503,6 +503,7 @@ def test_ask_agent_with_existing_events_and_tool_calls(
     )
     conv.state.events.append(
         ActionEvent(
+            id="action_123",
             source="agent",
             thought=[TextContent(text="I'll list the files using the terminal")],
             action=MockAction(command="ls -la"),
@@ -654,9 +655,11 @@ def test_ask_agent_filters_incomplete_parallel_tool_calls(
             ),
         )
     )
-    for call_id in ("call_complete", "call_pending"):
+    for suffix in ("complete", "pending"):
+        call_id = f"call_{suffix}"
         conv.state.events.append(
             ActionEvent(
+                id=f"action_{suffix}",
                 source="agent",
                 thought=[],
                 action=MockAction(command=f"cat {call_id}"),

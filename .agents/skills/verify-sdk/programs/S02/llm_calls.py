@@ -20,7 +20,7 @@ Usage: llm_calls.py MODE
                   request when vision is inactive
   image-adapter-loss  an image the native DeepSeek adapter drops from the
                   request body
-  log-alias       log_completions_to_file and its deprecated alias
+  log-alias       log_completions_to_file and the removed log_completions key
   inline-image    http image URLs inlined as data: URLs
   serialization   dump, masking, round trip, model_copy, load_from_env
   features        model feature table and the chat options sent per model
@@ -701,39 +701,26 @@ elif mode == "image-adapter-loss":
             }
 
 elif mode == "log-alias":
-    import warnings
 
     def build(**kw):
-        """Construct an LLM; report its flags, warnings and any error."""
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            try:
-                llm = LLM(model="openai/gpt-4o-mini", api_key=KEY, usage_id="log", **kw)
-            except Exception as exc:
-                return {
-                    "error": type(exc).__name__,
-                    "is_value_error": isinstance(exc, ValueError),
-                    "message": str(exc)[:300],
-                }
+        """Construct an LLM; report its flag, dump and any error."""
+        try:
+            llm = LLM(model="openai/gpt-4o-mini", api_key=KEY, usage_id="log", **kw)
+        except Exception as exc:
+            return {"error": type(exc).__name__, "message": str(exc)[:300]}
         dumped = llm.model_dump(mode="json")
         return {
             "error": None,
             "to_file": llm.log_completions_to_file,
             "dump_to_file": dumped.get("log_completions_to_file"),
-            "dump_alias": dumped.get("log_completions"),
-            "warnings": [type(w.message).__name__ for w in caught],
-            "warning_text": next(
-                (str(w.message) for w in caught if "log_completions" in str(w.message)),
-                None,
-            ),
+            "dump_legacy": "log_completions" in dumped,
         }
 
     out |= {
         "default": build(),
         "new_name": build(log_completions_to_file=True),
-        "alias": build(log_completions=True),
-        "both_equal": build(log_completions=True, log_completions_to_file=True),
-        "conflict": build(log_completions=True, log_completions_to_file=False),
+        "legacy": build(log_completions=True),
+        "both_new_wins": build(log_completions=True, log_completions_to_file=False),
     }
 
 elif mode == "inline-image":
@@ -852,6 +839,10 @@ elif mode == "features":
         "deepseek/deepseek-chat",
         "deepseek/deepseek-v4.1-flash",
         "litellm_proxy/deepseek-v4.1-flash",
+        # The same family as published with hyphens by some providers (#7183).
+        "openai/deepseek-v4-1-flash-1017-uncensored",
+        "deepseek-v4-1-flash",
+        "openai/e2ee-deepseek-v4-1-flash-1017",
         "moonshot/kimi-k2-0711-preview",
     ]
     table = {}
@@ -864,6 +855,7 @@ elif mode == "features":
             "prompt_cache": f.supports_prompt_cache,
             "responses_api": f.supports_responses_api,
             "vision": f.supports_vision,
+            "vision_source": f.sources.get("supports_vision"),
             "inline_images": f.requires_inline_image_data,
             "force_string": f.force_string_serializer,
             "stop_words": f.supports_stop_words,

@@ -48,16 +48,16 @@ logger = get_logger(__name__)
 # Note: Avoid reasoning models (deepseek-reasoner) as they require special fields
 DEFAULT_MODELS: dict[str, dict[str, Any]] = {
     "claude-sonnet-4-5": {
-        "model": "litellm_proxy/claude-sonnet-4-5-20250929",
+        "model": "openrouter/anthropic/claude-sonnet-4.5",
         "temperature": 0.0,
         "_display": "claude",
     },
     "gpt-5.5": {
-        "model": "litellm_proxy/openai/gpt-5.5",
+        "model": "openrouter/openai/gpt-5.5",
         "_display": "gpt",
     },
     "gemini-3.1-pro": {
-        "model": "litellm_proxy/gemini-3.1-pro-preview",
+        "model": "openrouter/google/gemini-3.1-pro-preview",
         "_display": "gemini",
     },
 }
