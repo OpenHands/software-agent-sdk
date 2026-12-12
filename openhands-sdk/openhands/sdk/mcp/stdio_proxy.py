@@ -19,18 +19,34 @@ Configuration is passed exclusively via environment variables:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sys
-from typing import Literal
+from typing import Final, Literal
 
+from fastmcp import Client
 from fastmcp.client.transports import SSETransport, StreamableHttpTransport
 from fastmcp.server import create_proxy
 
 
-OH_MCP_PROXY_URL = "OH_MCP_PROXY_URL"
-OH_MCP_PROXY_TRANSPORT = "OH_MCP_PROXY_TRANSPORT"
-OH_MCP_PROXY_HEADERS_JSON = "OH_MCP_PROXY_HEADERS_JSON"
+OH_MCP_PROXY_URL: Final = "OH_MCP_PROXY_URL"
+OH_MCP_PROXY_TRANSPORT: Final = "OH_MCP_PROXY_TRANSPORT"
+OH_MCP_PROXY_HEADERS_JSON: Final = "OH_MCP_PROXY_HEADERS_JSON"
+
+# ACP harnesses can launch stdio servers with a restricted environment.
+_PROXY_NETWORK_ENV = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+)
 
 ProxyTransport = Literal["http", "sse"]
 
@@ -38,7 +54,7 @@ ProxyTransport = Literal["http", "sse"]
 def build_stdio_proxy_command() -> tuple[str, list[str]]:
     """Return ``(command, args)`` to launch this stdio proxy subprocess.
 
-    In a standard Python environment, launches ``sys.executable -m
+    In a standard Python environment, launches ``sys.executable -P -m
     openhands.sdk.mcp.stdio_proxy``. In a frozen PyInstaller agent-server
     binary, ``sys.executable`` is the packaged server executable itself, so it
     dispatches via ``--mcp-stdio-proxy`` handled in
@@ -46,7 +62,7 @@ def build_stdio_proxy_command() -> tuple[str, list[str]]:
     """
     if bool(vars(sys).get("frozen", False)):
         return sys.executable, ["--mcp-stdio-proxy"]
-    return sys.executable, ["-m", "openhands.sdk.mcp.stdio_proxy"]
+    return sys.executable, ["-P", "-m", "openhands.sdk.mcp.stdio_proxy"]
 
 
 def build_stdio_proxy_env(
@@ -63,6 +79,8 @@ def build_stdio_proxy_env(
     env: dict[str, str] = {
         OH_MCP_PROXY_URL: url,
         OH_MCP_PROXY_TRANSPORT: transport,
+        "OPENHANDS_SUPPRESS_BANNER": "1",
+        **{key: os.environ[key] for key in _PROXY_NETWORK_ENV if key in os.environ},
     }
     if headers:
         env[OH_MCP_PROXY_HEADERS_JSON] = json.dumps(headers)
@@ -112,8 +130,14 @@ def run_stdio_proxy_from_env() -> None:
         if transport == "sse"
         else StreamableHttpTransport(url=url, headers=headers)
     )
-    proxy = create_proxy(client_transport)
-    proxy.run(transport="stdio", show_banner=False)
+
+    async def run_proxy() -> None:
+        # One stdio subprocess serves one ACP client. Keep its upstream
+        # session alive for the same lifetime so state survives between calls.
+        async with Client(client_transport, mode="legacy") as client:
+            await create_proxy(client).run_async(transport="stdio", show_banner=False)
+
+    asyncio.run(run_proxy())
 
 
 if __name__ == "__main__":

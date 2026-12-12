@@ -8920,7 +8920,7 @@ class TestMcpConfigToAcpServers:
         assert isinstance(srv, McpServerStdio)
         assert srv.name == "remote"
         assert srv.command == sys.executable
-        assert srv.args == ["-m", "openhands.sdk.mcp.stdio_proxy"]
+        assert srv.args == ["-P", "-m", "openhands.sdk.mcp.stdio_proxy"]
         env_map = {e.name: e.value for e in srv.env}
         assert env_map["OH_MCP_PROXY_URL"] == "https://h/mcp"
         assert env_map["OH_MCP_PROXY_TRANSPORT"] == "http"

@@ -28,7 +28,7 @@ def test_build_stdio_proxy_command_normal_python(monkeypatch):
     monkeypatch.delattr(sys, "frozen", raising=False)
     cmd, args = build_stdio_proxy_command()
     assert cmd == sys.executable
-    assert args == ["-m", "openhands.sdk.mcp.stdio_proxy"]
+    assert args == ["-P", "-m", "openhands.sdk.mcp.stdio_proxy"]
 
 
 def test_build_stdio_proxy_command_frozen_binary(monkeypatch):
@@ -48,6 +48,19 @@ def test_build_and_parse_proxy_env_roundtrip():
     assert url == "https://mcp.example.com/mcp"
     assert transport == "sse"
     assert headers == {"Authorization": "Bearer secret-token", "X-Custom": "1"}
+
+
+def test_proxy_env_forwards_only_network_settings(monkeypatch):
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:8080")
+    monkeypatch.setenv("no_proxy", "localhost")
+    monkeypatch.setenv("SSL_CERT_FILE", "/certs/roots.pem")
+    monkeypatch.setenv("UNRELATED_TEST_SECRET", "must-not-be-forwarded")
+    env = build_stdio_proxy_env("https://mcp.example.com/mcp")
+    assert env["HTTPS_PROXY"] == "http://proxy.example:8080"
+    assert env["no_proxy"] == "localhost"
+    assert env["SSL_CERT_FILE"] == "/certs/roots.pem"
+    assert env["OPENHANDS_SUPPRESS_BANNER"] == "1"
+    assert "UNRELATED_TEST_SECRET" not in env
 
 
 def test_parse_proxy_env_validation_errors_do_not_leak_secrets():
@@ -84,9 +97,12 @@ def _find_free_port() -> int:
         return sock.getsockname()[1]
 
 
-def test_stdio_proxy_end_to_end_streamable_http():
+def test_stdio_proxy_end_to_end_streamable_http(monkeypatch):
     """Spawn the real stdio proxy subprocess against a live local HTTP MCP server."""
     received_auth: list[str | None] = []
+    session_ids: set[str] = set()
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
 
     mcp = FastMCP("test-remote-http")
 
@@ -103,6 +119,9 @@ def test_stdio_proxy_end_to_end_streamable_http():
                 for k, v in scope.get("headers", [])
             }
             received_auth.append(headers_dict.get("authorization"))
+            session_id = headers_dict.get("mcp-session-id")
+            if session_id:
+                session_ids.add(session_id)
         await base_app(scope, receive, send)
 
     port = _find_free_port()
@@ -120,9 +139,8 @@ def test_stdio_proxy_end_to_end_streamable_http():
     deadline = time.monotonic() + 10.0
     while not server.started and time.monotonic() < deadline:
         time.sleep(0.05)
-    assert server.started, "Local test HTTP MCP server failed to start"
-
     try:
+        assert server.started, "Local test HTTP MCP server failed to start"
         cmd, args = build_stdio_proxy_command()
         proxy_env = build_stdio_proxy_env(
             f"http://127.0.0.1:{port}/mcp",
@@ -132,15 +150,18 @@ def test_stdio_proxy_end_to_end_streamable_http():
 
         async def _run_client():
             transport = StdioTransport(command=cmd, args=args, env=proxy_env)
-            async with Client(transport) as client:
+            async with Client(transport, mode="legacy") as client:
                 tools = await client.list_tools()
                 tool_names = [t.name for t in tools]
                 assert "add" in tool_names
                 result = await client.call_tool("add", {"a": 17, "b": 25})
                 assert "42" in str(result)
+                result = await client.call_tool("add", {"a": 2, "b": 3})
+                assert result.data == 5
 
-        asyncio.run(_run_client())
+        asyncio.run(asyncio.wait_for(_run_client(), timeout=60))
         assert "Bearer test-e2e-token" in received_auth
+        assert len(session_ids) == 1
     finally:
         server.should_exit = True
         thread.join(timeout=5.0)

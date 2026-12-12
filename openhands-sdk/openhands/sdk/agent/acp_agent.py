@@ -131,10 +131,6 @@ from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.llm import LLM, ImageContent, Message, MessageToolCall, TextContent
 from openhands.sdk.logger import get_logger
 from openhands.sdk.mcp.config import MCPOAuthAuthCredential, MCPServer
-from openhands.sdk.mcp.stdio_proxy import (
-    build_stdio_proxy_command,
-    build_stdio_proxy_env,
-)
 from openhands.sdk.observability.laminar import maybe_init_laminar, observe
 from openhands.sdk.settings.acp_providers import (
     ACP_PROVIDERS,
@@ -879,13 +875,17 @@ def _mcp_config_to_acp_servers(
             headers = _remote_mcp_headers(server, name)
             is_sse = server.effective_transport == "sse"
             if not (sse_ok if is_sse else http_ok):
-                logger.info(
+                logger.warning(
                     "ACP server does not advertise %s MCP support; "
-                    "bridging MCP server %r (%s) via stdio proxy",
+                    "bridging MCP server %r via stdio proxy",
                     "SSE" if is_sse else "HTTP",
                     name,
-                    server.url,
                 )
+                from openhands.sdk.mcp.stdio_proxy import (
+                    build_stdio_proxy_command,
+                    build_stdio_proxy_env,
+                )
+
                 command, args = build_stdio_proxy_command()
                 proxy_env = build_stdio_proxy_env(
                     server.url,
