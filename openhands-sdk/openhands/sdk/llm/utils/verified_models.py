@@ -159,6 +159,7 @@ VERIFIED_OPENROUTER_MODELS = [
     "moonshotai/kimi-k3",
     "moonshotai/kimi-k2.7-code",
     "mistralai/devstral-2512",
+    "qwen/qwen3.8-2.4t-a95b",
     "z-ai/glm-5.3",
     "z-ai/glm-5.3-flash",
     "z-ai/glm-5.3-flashx",
