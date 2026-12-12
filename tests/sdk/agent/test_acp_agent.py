@@ -1273,6 +1273,19 @@ class TestOpenHandsACPClient:
             await client.kill_terminal("s1", "t1")
 
     @pytest.mark.asyncio
+    async def test_mcp_message_rejects_stateless_request(self):
+        client = _OpenHandsACPBridge()
+        with pytest.raises(NotImplementedError, match="manages its own MCP"):
+            await client.mcp_message(
+                server_id="server", request_id="request", method="tools/list"
+            )
+
+    @pytest.mark.asyncio
+    async def test_auth_status_update_without_accounts(self):
+        client = _OpenHandsACPBridge()
+        await client.auth_status_update("unauthenticated")
+
+    @pytest.mark.asyncio
     async def test_ext_method_returns_empty_dict(self):
         client = _OpenHandsACPBridge()
         result = await client.ext_method("test", {})

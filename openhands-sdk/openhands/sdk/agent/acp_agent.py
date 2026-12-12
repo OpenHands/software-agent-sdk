@@ -49,11 +49,10 @@ from acp.schema import (
     AgentMessageChunk,
     AgentThoughtChunk,
     AllowedOutcome,
-    ConnectMcpResponse,
+    AuthAccount,
     CreateElicitationResponse,
     CreateTerminalResponse,
     DeclineElicitationResponse,
-    DisconnectMcpResponse,
     ElicitationMode,
     EnvVariable,
     HttpHeader,
@@ -61,6 +60,7 @@ from acp.schema import (
     ImageContentBlock,
     KillTerminalResponse,
     McpServerStdio,
+    MessageMcpResponse,
     NewSessionRequest,
     NewSessionResponse,
     PermissionOption,
@@ -1878,40 +1878,25 @@ class _OpenHandsACPBridge:
     ) -> KillTerminalResponse | None:
         raise NotImplementedError("ACP server handles terminal operations")
 
-    # MCP-over-ACP methods — part of the unstable ``Client`` protocol in
-    # agent-client-protocol 1.0.0. The bridge never proxies MCP servers to the
-    # ACP server, so these are defensive stubs.
-    async def connect_mcp(
-        self,
-        server_id: str,
-        **kwargs: Any,  # noqa: ARG002
-    ) -> ConnectMcpResponse:
-        raise NotImplementedError("ACP server manages its own MCP connections")
-
-    async def disconnect_mcp(
-        self,
-        connection_id: str,
-        **kwargs: Any,  # noqa: ARG002
-    ) -> DisconnectMcpResponse:
-        raise NotImplementedError("ACP server manages its own MCP connections")
-
     async def mcp_message(
         self,
-        connection_id: str,  # noqa: ARG002
+        server_id: str,  # noqa: ARG002
+        request_id: str,  # noqa: ARG002
         method: str,  # noqa: ARG002
         params: dict[str, Any] | None = None,  # noqa: ARG002
+        session_id: str | None = None,  # noqa: ARG002
+        tool_call_id: str | None = None,  # noqa: ARG002
         **kwargs: Any,  # noqa: ARG002
-    ) -> Any:
+    ) -> MessageMcpResponse:
         raise NotImplementedError("ACP server manages its own MCP connections")
 
-    async def notify_mcp(
+    async def auth_status_update(
         self,
-        connection_id: str,  # noqa: ARG002
-        method: str,  # noqa: ARG002
-        params: dict[str, Any] | None = None,  # noqa: ARG002
+        state: str,  # noqa: ARG002
+        accounts: list[AuthAccount] | None = None,  # noqa: ARG002
         **kwargs: Any,  # noqa: ARG002
     ) -> None:
-        raise NotImplementedError("ACP server manages its own MCP connections")
+        pass
 
     async def ext_method(
         self,
