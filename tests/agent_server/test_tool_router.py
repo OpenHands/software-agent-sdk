@@ -50,6 +50,7 @@ def test_catalog_offers_the_stock_tools_a_profile_may_pick():
     assert {
         "terminal",
         "file_editor",
+        "file_tool_set",
         "task_tracker",
         "browser_tool_set",
         "glob",

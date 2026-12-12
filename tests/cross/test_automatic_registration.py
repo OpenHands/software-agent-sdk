@@ -27,6 +27,14 @@ def test_file_editor_tool_automatic_registration():
     assert "file_editor" in registered_tools
 
 
+def test_file_tool_set_automatic_registration():
+    """Test that FileToolSet is automatically registered when imported."""
+    import openhands.tools.file.definition  # noqa: F401
+
+    registered_tools = list_registered_tools()
+    assert "file_tool_set" in registered_tools
+
+
 def test_task_tracker_tool_automatic_registration():
     """Test that TaskTrackerTool is automatically registered when imported."""
     # Import the module to trigger registration
