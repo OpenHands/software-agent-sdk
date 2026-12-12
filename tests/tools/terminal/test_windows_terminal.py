@@ -1,11 +1,13 @@
 """Windows-specific coverage for the PowerShell terminal backend."""
 
+import contextlib
 import os
 import platform
 import tempfile
 import time
 import uuid
 from collections.abc import Generator
+from pathlib import Path
 from typing import cast
 
 import psutil
@@ -241,6 +243,35 @@ def test_close_terminates_process_when_reader_blocked(
     assert terminal.process is None
     assert terminal.reader_thread is None or not terminal.reader_thread.is_alive()
     assert not psutil.pid_exists(pid), f"Process {pid} was not terminated"
+
+
+def test_close_terminates_processes_the_shell_started(temp_dir: str) -> None:
+    pid_file = Path(temp_dir) / "child.pid"
+    terminal = WindowsTerminal(work_dir=temp_dir)
+    terminal.initialize()
+    terminal.send_keys(
+        "$child = Start-Process -FilePath powershell.exe -PassThru "
+        "-ArgumentList '-NoLogo','-NoProfile','-Command','Start-Sleep -Seconds 120'; "
+        f"Set-Content -LiteralPath '{pid_file}' -Value $child.Id"
+    )
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline and not (
+        pid_file.exists() and pid_file.read_text(encoding="utf-8").strip()
+    ):
+        time.sleep(0.1)
+    child = psutil.Process(int(pid_file.read_text(encoding="utf-8").strip()))
+    try:
+        assert terminal._job is not None
+        assert child.pid in (terminal._job.pids() or [])
+
+        terminal.close()
+
+        _, alive = psutil.wait_procs([child], timeout=10)
+        assert not alive, "close() left a process the shell started running"
+    finally:
+        terminal.close()
+        with contextlib.suppress(psutil.NoSuchProcess):
+            child.kill()
 
 
 def test_stdin_write_bounded_timeout(temp_dir: str) -> None:

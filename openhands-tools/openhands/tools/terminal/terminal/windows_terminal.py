@@ -37,6 +37,7 @@ from collections import deque
 from collections.abc import Mapping
 
 from openhands.sdk.logger import get_logger
+from openhands.sdk.utils.windows_job import WindowsJob
 from openhands.tools.terminal.constants import (
     CMD_OUTPUT_PS1_BEGIN,
     CMD_OUTPUT_PS1_END,
@@ -200,7 +201,7 @@ class WindowsTerminal(TerminalInterface):
         self._prompt_seq = 0
         self._seq_at_send = 0
         self._marker_carry = ""
-        self._job: windows_console.WindowsJob | None = None
+        self._job: WindowsJob | None = None
         # The shell and its own console host: never terminated by
         # ``_kill_descendants`` (killing conhost wedges PowerShell).
         self._protected_pids: set[int] = set()
@@ -270,7 +271,7 @@ class WindowsTerminal(TerminalInterface):
         handle = getattr(self.process, "_handle", None)
         if handle is None:
             return
-        job = windows_console.WindowsJob()
+        job = WindowsJob()
         if job.active and job.assign(int(handle)):
             self._job = job
         else:
