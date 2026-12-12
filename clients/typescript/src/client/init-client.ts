@@ -1,4 +1,5 @@
 import { HttpClient } from './http-client';
+import type { ApiKeyProvider, AuthScheme } from './credentials';
 import type {
   AgentServerInitRequest,
   AgentServerInitResponse,
@@ -8,6 +9,8 @@ import type {
 export interface InitClientOptions {
   host: string;
   apiKey?: string;
+  apiKeyProvider?: ApiKeyProvider;
+  authScheme?: AuthScheme;
   timeout?: number;
 }
 
@@ -32,6 +35,8 @@ export class InitClient {
     this.client = new HttpClient({
       baseUrl: this.host,
       apiKey: this.apiKey,
+      apiKeyProvider: options.apiKeyProvider,
+      authScheme: options.authScheme,
       timeout: options.timeout || 60000,
     });
   }

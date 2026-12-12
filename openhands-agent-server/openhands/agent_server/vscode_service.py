@@ -102,20 +102,6 @@ class VSCodeService:
                     self._output_task = None
                 self.process = None
 
-    async def set_connection_token(self, connection_token: str) -> None:
-        """Restart a running server with a new connection token.
-
-        The editor adapter reads its token only at startup, so the server is
-        stopped and started again with the new one. A server that is not
-        running keeps its token, so ``get_vscode_url`` doesn't advertise a
-        server that isn't there (for example, in images without VSCode).
-        """
-        if not self.is_running() or connection_token == self.connection_token:
-            return
-        self.connection_token = connection_token
-        await self.stop()
-        await self.start()
-
     def get_vscode_url(
         self,
         base_url: str | None = None,
@@ -307,11 +293,7 @@ def create_vscode_service(config: Config) -> VSCodeService | None:
     if not config.enable_vscode:
         logger.info("VSCode is disabled in configuration")
         return None
-    connection_token = None
-    if config.session_api_keys:
-        connection_token = config.session_api_keys[0]
     return VSCodeService(
         port=config.vscode_port,
-        connection_token=connection_token,
         server_base_path=config.vscode_base_path,
     )

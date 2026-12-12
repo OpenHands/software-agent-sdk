@@ -175,6 +175,7 @@ async def test_every_feature_is_listed_and_off(client):
         ("message_edits", False),
         ("factories", False),
         ("projects", False),
+        ("marketplace", False),
     ]
 
 
@@ -204,6 +205,7 @@ def test_feature_tools_follow_the_flags():
     ]
     # A client-only feature gives the agent nothing.
     assert experimental_feature_tools({"factories": True}) == []
+    assert experimental_feature_tools({"marketplace": True}) == []
 
 
 def _runtime() -> LaunchRuntime:
