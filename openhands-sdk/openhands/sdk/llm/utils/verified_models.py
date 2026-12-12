@@ -9,8 +9,9 @@ Unversioned "current" aliases (for example ``deepseek-chat``, ``kimi-for-coding`
 stay. When a new version lands, drop the oldest one in the same line.
 """
 
-# GPT: gpt-6.2, gpt-6.1, gpt-6 and gpt-5.6. Codex: gpt-5.3-codex and gpt-5.2-codex.
+# GPT: 6.3, 6.2, 6.1, 6 and 5.6. Codex: 5.3 and 5.2.
 VERIFIED_OPENAI_MODELS = [
+    "gpt-6.3-astra",
     "gpt-6.2-sol",
     "gpt-6.2-astra",
     "gpt-6.1-sol",
