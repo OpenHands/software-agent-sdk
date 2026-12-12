@@ -837,18 +837,19 @@ def _mcp_config_to_acp_servers(
 
     - ``command`` present → :class:`McpServerStdio` (always forwarded; the
       protocol gates only the remote transports behind a capability flag).
-    - ``url`` present, transport ``sse`` → :class:`SseMcpServer`, forwarded only
-      when the server advertises ``mcp_capabilities.sse``.
+    - ``url`` present, transport ``sse`` → :class:`SseMcpServer` when the server
+      advertises ``mcp_capabilities.sse``, otherwise bridged via a
+      :class:`McpServerStdio` running ``openhands.sdk.mcp.stdio_proxy``.
     - ``url`` present, any other / absent transport → :class:`HttpMcpServer`
-      (covers ``http`` and ``streamable-http``), forwarded only when the server
-      advertises ``mcp_capabilities.http``.
+      (covers ``http`` and ``streamable-http``) when the server advertises
+      ``mcp_capabilities.http``, otherwise bridged via a
+      :class:`McpServerStdio` running ``openhands.sdk.mcp.stdio_proxy``.
 
-    A remote server whose transport the ACP server does not advertise is dropped
-    with a warning rather than failing init — one misconfigured server should
-    not sink the whole conversation.  ``env`` / ``headers`` maps are converted
-    to the protocol's ``[{name, value}]`` list form; header-compatible auth
-    credentials, and the stored access token of an OAuth2 connection, are also
-    converted to headers.
+    ``env`` / ``headers`` maps are converted to the protocol's
+    ``[{name, value}]`` list form; header-compatible auth credentials, and the
+    stored access token of an OAuth2 connection, are also converted to headers
+    (and passed via environment variables when using the stdio proxy so secrets
+    never appear on the command line).
     """
     caps = normalize_mcp_capabilities(mcp_capabilities)
     http_ok = caps.http
@@ -859,8 +860,8 @@ def _mcp_config_to_acp_servers(
             continue
         if server.command:
             env = [
-                EnvVariable(name=name, value=value.get_secret_value())
-                for name, value in (server.env or {}).items()
+                EnvVariable(name=env_name, value=value.get_secret_value())
+                for env_name, value in (server.env or {}).items()
             ]
             result.append(
                 McpServerStdio(
@@ -876,10 +877,30 @@ def _mcp_config_to_acp_servers(
             if not (sse_ok if is_sse else http_ok):
                 logger.warning(
                     "ACP server does not advertise %s MCP support; "
-                    "dropping MCP server %r (%s)",
+                    "bridging MCP server %r via stdio proxy",
                     "SSE" if is_sse else "HTTP",
                     name,
+                )
+                from openhands.sdk.mcp.stdio_proxy import (
+                    build_stdio_proxy_command,
+                    build_stdio_proxy_env,
+                )
+
+                command, args = build_stdio_proxy_command()
+                proxy_env = build_stdio_proxy_env(
                     server.url,
+                    transport="sse" if is_sse else "http",
+                    headers={h.name: h.value for h in headers} or None,
+                )
+                result.append(
+                    McpServerStdio(
+                        name=name,
+                        command=command,
+                        args=args,
+                        env=[
+                            EnvVariable(name=k, value=v) for k, v in proxy_env.items()
+                        ],
+                    )
                 )
                 continue
             # Construct each transport explicitly so the ``type`` literal stays
