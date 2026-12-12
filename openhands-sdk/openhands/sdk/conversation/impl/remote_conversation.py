@@ -81,14 +81,19 @@ from openhands.sdk.security.confirmation_policy import (
 from openhands.sdk.tool.client_tool import ClientTool, ClientToolSpec
 from openhands.sdk.utils.redact import http_error_log_content
 from openhands.sdk.workspace import LocalWorkspace, RemoteWorkspace
+from openhands.sdk.workspace.remote.credentials import (
+    AuthScheme,
+    CredentialProvider,
+    CredentialProviderError,
+    resolve_credential,
+    websocket_auth_frame,
+)
 
 
 logger = get_logger(__name__)
 
 CONVERSATIONS_PATH = "/api/conversations"
 FATAL_WS_CLOSE_CODES = frozenset({4001, 4004})
-_WEBSOCKET_AUTH_TYPE: Final = "auth"
-_WEBSOCKET_SESSION_API_KEY_FIELD: Final = "session_api_key"
 _WEBSOCKET_MAX_MESSAGE_SIZE: Final = 16 * 1024 * 1024
 
 
@@ -188,6 +193,8 @@ class WebSocketCallbackClient:
     callback: ConversationCallbackType
     on_reconnect: Callable[[], object] | None
     api_key: str | None
+    api_key_provider: CredentialProvider | None
+    auth_scheme: AuthScheme
     _thread: threading.Thread | None
     _stop: threading.Event
     _ready: threading.Event
@@ -199,11 +206,15 @@ class WebSocketCallbackClient:
         callback: ConversationCallbackType,
         api_key: str | None = None,
         on_reconnect: Callable[[], object] | None = None,
+        api_key_provider: CredentialProvider | None = None,
+        auth_scheme: AuthScheme = "session_api_key",
     ):
         self.host = host
         self.conversation_id = conversation_id
         self.callback = callback
         self.api_key = api_key
+        self.api_key_provider = api_key_provider
+        self.auth_scheme = auth_scheme
         self.on_reconnect = on_reconnect
         self._thread = None
         self._stop = threading.Event()
@@ -280,13 +291,15 @@ class WebSocketCallbackClient:
                 async with websockets.connect(
                     ws_url, max_size=_WEBSOCKET_MAX_MESSAGE_SIZE
                 ) as ws:
-                    if self.api_key:
+                    # Resolved on every (re)connect so a refreshed token is
+                    # presented; a provider may block, so keep it off the loop.
+                    credential = await asyncio.to_thread(
+                        resolve_credential, self.api_key, self.api_key_provider
+                    )
+                    if credential:
                         await ws.send(
                             json.dumps(
-                                {
-                                    "type": _WEBSOCKET_AUTH_TYPE,
-                                    _WEBSOCKET_SESSION_API_KEY_FIELD: self.api_key,
-                                }
+                                websocket_auth_frame(credential, self.auth_scheme)
                             )
                         )
                     delay = 1.0
@@ -333,6 +346,10 @@ class WebSocketCallbackClient:
                     self._stop.set()
                     break
                 logger.debug("ws_connection_closed_retry", exc_info=True)
+                await self._sleep_before_retry(delay)
+                delay = min(delay * 2, 30.0)
+            except CredentialProviderError as exc:
+                logger.error("ws_credential_refresh_failed: %s", exc)
                 await self._sleep_before_retry(delay)
                 delay = min(delay * 2, 30.0)
             except Exception:
@@ -1295,6 +1312,8 @@ class RemoteConversation(BaseConversation):
             conversation_id=str(self._id),
             callback=socket_callback,
             api_key=self.workspace.api_key,
+            api_key_provider=self.workspace.api_key_provider,
+            auth_scheme=self.workspace.auth_scheme,
             on_reconnect=replay_missed_events,
         )
         self._ws_client.start()

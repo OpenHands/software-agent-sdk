@@ -3,10 +3,11 @@
  */
 
 import type { ValidationError as AgentServerValidationError } from '../generated/agent-server-schema';
+import { credentialHeaders, resolveCredential } from './credentials';
+import type { CredentialOptions } from './credentials';
 
-export interface HttpClientOptions {
+export interface HttpClientOptions extends CredentialOptions {
   baseUrl: string;
-  apiKey?: string;
   timeout?: number;
 }
 
@@ -180,13 +181,29 @@ function fieldName(loc: HttpValidationErrorItem['loc']): string | undefined {
 
 export class HttpClient {
   private baseUrl: string;
-  private apiKey?: string;
+  private credentials: CredentialOptions;
   private timeout: number;
 
   constructor(options: HttpClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/$/, '');
-    this.apiKey = options.apiKey;
+    this.credentials = {
+      apiKey: options.apiKey,
+      apiKeyProvider: options.apiKeyProvider,
+      authScheme: options.authScheme,
+    };
     this.timeout = options.timeout || 60000;
+  }
+
+  /**
+   * The provider is called per request so its refreshed credential is always
+   * used. A static key is read synchronously, keeping `fetch` on the same tick.
+   */
+  private credentialHeaders(): Record<string, string> | Promise<Record<string, string>> {
+    const { apiKey, apiKeyProvider, authScheme } = this.credentials;
+    if (!apiKeyProvider) return credentialHeaders(apiKey, authScheme);
+    return resolveCredential(this.credentials).then((credential) =>
+      credentialHeaders(credential, authScheme)
+    );
   }
 
   private buildUrl(path: string, params?: Record<string, unknown>): URL {
@@ -225,9 +242,8 @@ export class HttpClient {
       ...options.headers,
     };
 
-    if (this.apiKey) {
-      headers['X-Session-API-Key'] = this.apiKey;
-    }
+    const auth = this.credentialHeaders();
+    Object.assign(headers, auth instanceof Promise ? await auth : auth);
 
     const requestInit: RequestInit = {
       method: options.method,
@@ -339,9 +355,8 @@ export class HttpClient {
       'Content-Length': String(Buffer.byteLength(body)),
     };
 
-    if (this.apiKey) {
-      headers['X-Session-API-Key'] = this.apiKey;
-    }
+    const auth = this.credentialHeaders();
+    Object.assign(headers, auth instanceof Promise ? await auth : auth);
 
     const transport =
       url.protocol === 'https:' ? await import('node:https') : await import('node:http');

@@ -15,10 +15,11 @@ from tests.sdk.context.view.conftest import (  # noqa: F401
 
 def test_single_batch_with_thinking():
     """Test that a single batch with thinking blocks forms a tool loop."""
+    action_call_1 = create_action_event("resp_1", "call_1", thinking="Thinking...")
     events = [
         message_event("User message"),
-        create_action_event("resp_1", "call_1", thinking="Thinking..."),
-        create_observation_event("call_1"),
+        action_call_1,
+        create_observation_event(action_call_1),
     ]
 
     view = View.from_events(events)
@@ -33,17 +34,20 @@ def test_single_batch_with_thinking():
 
 def test_tool_loop_multiple_batches():
     """Test that a tool loop continues through multiple consecutive batches."""
+    action_call_1 = create_action_event("resp_1", "call_1", thinking="Thinking...")
+    action_call_2 = create_action_event("resp_2", "call_2")
+    action_call_3 = create_action_event("resp_3", "call_3")
     events = [
         message_event("User message"),
         # Tool loop starts here with thinking
-        create_action_event("resp_1", "call_1", thinking="Thinking..."),
-        create_observation_event("call_1"),
+        action_call_1,
+        create_observation_event(action_call_1),
         # Continues with second batch (no thinking)
-        create_action_event("resp_2", "call_2"),
-        create_observation_event("call_2"),
+        action_call_2,
+        create_observation_event(action_call_2),
         # Continues with third batch (no thinking)
-        create_action_event("resp_3", "call_3"),
-        create_observation_event("call_3"),
+        action_call_3,
+        create_observation_event(action_call_3),
         # Tool loop ends when we hit next user message
         message_event("Next user message"),
     ]
@@ -61,18 +65,21 @@ def test_tool_loop_multiple_batches():
 
 def test_tool_loop_ends_at_non_batch_event():
     """Test that a tool loop ends when encountering a non-batch event."""
+    action_call_1 = create_action_event("resp_1", "call_1", thinking="Thinking...")
+    action_call_2 = create_action_event("resp_2", "call_2")
+    action_call_3 = create_action_event("resp_3", "call_3", thinking="Thinking...")
     events = [
         message_event("User message 1"),
         # First tool loop
-        create_action_event("resp_1", "call_1", thinking="Thinking..."),
-        create_observation_event("call_1"),
-        create_action_event("resp_2", "call_2"),
-        create_observation_event("call_2"),
+        action_call_1,
+        create_observation_event(action_call_1),
+        action_call_2,
+        create_observation_event(action_call_2),
         # Non-batch event ends the tool loop
         message_event("User message 2"),
         # Second tool loop starts
-        create_action_event("resp_3", "call_3", thinking="Thinking..."),
-        create_observation_event("call_3"),
+        action_call_3,
+        create_observation_event(action_call_3),
     ]
 
     view = View.from_events(events)
@@ -89,17 +96,20 @@ def test_tool_loop_ends_at_non_batch_event():
 
 def test_multiple_separate_tool_loops():
     """Test multiple tool loops separated by user messages."""
+    action_call_1 = create_action_event("resp_1", "call_1", thinking="Thinking...")
+    action_call_2 = create_action_event("resp_2", "call_2")
+    action_call_3 = create_action_event("resp_3", "call_3", thinking="Thinking...")
     events = [
         message_event("User 1"),
         # First tool loop
-        create_action_event("resp_1", "call_1", thinking="Thinking..."),
-        create_observation_event("call_1"),
-        create_action_event("resp_2", "call_2"),
-        create_observation_event("call_2"),
+        action_call_1,
+        create_observation_event(action_call_1),
+        action_call_2,
+        create_observation_event(action_call_2),
         message_event("User 2"),
         # Second tool loop
-        create_action_event("resp_3", "call_3", thinking="Thinking..."),
-        create_observation_event("call_3"),
+        action_call_3,
+        create_observation_event(action_call_3),
         message_event("User 3"),
     ]
 
@@ -118,16 +128,19 @@ def test_multiple_separate_tool_loops():
 
 def test_parallel_tool_calls_in_tool_loop():
     """Test that parallel tool calls within a batch are handled correctly."""
+    action_call_1a = create_action_event("resp_1", "call_1a", thinking="Thinking...")
+    action_call_1b = create_action_event("resp_1", "call_1b")
+    action_call_2 = create_action_event("resp_2", "call_2")
     events = [
         message_event("User message"),
         # Tool loop starts with parallel tool calls
-        create_action_event("resp_1", "call_1a", thinking="Thinking..."),
-        create_action_event("resp_1", "call_1b"),  # Same response_id = parallel
-        create_observation_event("call_1a"),
-        create_observation_event("call_1b"),
+        action_call_1a,
+        action_call_1b,  # Same response_id = parallel
+        create_observation_event(action_call_1a),
+        create_observation_event(action_call_1b),
         # Second batch in the tool loop
-        create_action_event("resp_2", "call_2"),
-        create_observation_event("call_2"),
+        action_call_2,
+        create_observation_event(action_call_2),
         message_event("Next user message"),
     ]
 

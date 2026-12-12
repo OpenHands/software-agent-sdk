@@ -101,8 +101,8 @@ class RemoteWorkspace(RemoteWorkspaceMixin, BaseWorkspace):
             client = httpx.Client(
                 base_url=self.host,
                 timeout=timeout,
-                headers=self._headers,
                 limits=httpx.Limits(max_connections=self.max_connections),
+                **self._client_options,
             )
             self._client = client
         return client
@@ -486,6 +486,12 @@ class RemoteWorkspace(RemoteWorkspaceMixin, BaseWorkspace):
         the SDK client.
 
         The returned dict is compatible with ``conversation.update_secrets()``.
+
+        Each ``LookupSecret`` copies the credential header this workspace is
+        presenting *now* and is persisted with the conversation. With an
+        ``api_key_provider`` issuing short-lived tokens (for example JWTs) that
+        copy expires, so the orchestrator must replace these secrets (for
+        example on resume) with ``POST /api/conversations/{id}/secrets``.
 
         Args:
             names: Optional list of secret names to include. If ``None``,

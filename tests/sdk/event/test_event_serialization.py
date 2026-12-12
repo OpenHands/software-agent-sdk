@@ -146,13 +146,15 @@ def test_agent_error_event_serialization() -> None:
     )
 
     json_data = event.model_dump_json()
+    assert {"action_id", "cancelled"}.isdisjoint(json.loads(json_data))
     deserialized = AgentErrorEvent.model_validate_json(json_data)
     assert deserialized == event
 
 
 @pytest.mark.parametrize("recovery_reason", [None, "server_restart"])
+@pytest.mark.parametrize("action_id", [None, "native_action"])
 def test_agent_error_provenance_survives_event_log_round_trip(
-    tmp_path: Path, recovery_reason: str | None
+    tmp_path: Path, recovery_reason: str | None, action_id: str | None
 ) -> None:
     payload = {
         "kind": "AgentErrorEvent",
@@ -164,9 +166,13 @@ def test_agent_error_provenance_survives_event_log_round_trip(
     }
     if recovery_reason is not None:
         payload["recovery_reason"] = recovery_reason
+    if action_id is not None:
+        payload["action_id"] = action_id
     event = Event.model_validate_json(json.dumps(payload))
     assert isinstance(event, AgentErrorEvent)
     assert event.recovery_reason == recovery_reason
+    assert event.action_id == action_id
+    assert ("action_id" in event.model_dump()) == (action_id is not None)
 
     store = LocalFileStore(str(tmp_path))
     log = EventLog(store)
@@ -177,9 +183,58 @@ def test_agent_error_provenance_survives_event_log_round_trip(
     assert isinstance(restored, AgentErrorEvent)
     assert restored == event
     assert restored.recovery_reason == recovery_reason
+    assert restored.action_id == action_id
     assert restored.classification is not None
     assert restored.classification.kind == FailureKind.INTERNAL
     assert restored.classification.retryable is False
+
+
+@pytest.mark.parametrize("action_id", [None, "owned_action"])
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_read_optional_tool_error_fields(
+    action_id: str | None, cancelled: bool
+) -> None:
+    payload = {
+        "kind": "AgentErrorEvent",
+        "tool_name": "tool",
+        "tool_call_id": "call",
+        "error": "failed",
+        "action_id": action_id,
+        "cancelled": cancelled,
+    }
+    event = Event.model_validate_json(json.dumps(payload))
+    assert isinstance(event, AgentErrorEvent)
+    assert event.action_id == action_id
+    assert event.cancelled is cancelled
+    dumped = event.model_dump(mode="json")
+    assert dumped.get("action_id") == action_id
+    assert ("action_id" in dumped) == (action_id is not None)
+    assert ("cancelled" in dumped) == cancelled
+
+
+@pytest.mark.parametrize(
+    "invalid_fields",
+    [
+        {"action_id": 1},
+        {"action_id": True},
+        {"action_id": b"owned_action"},
+        {"cancelled": 1},
+        {"cancelled": "true"},
+        {"cancelled": None},
+        {"unknown_field": True},
+    ],
+)
+def test_reject_invalid_optional_tool_error_fields(invalid_fields: dict) -> None:
+    with pytest.raises(ValidationError):
+        Event.model_validate(
+            {
+                "kind": "AgentErrorEvent",
+                "tool_name": "tool",
+                "tool_call_id": "call",
+                "error": "failed",
+                **invalid_fields,
+            }
+        )
 
 
 def test_condensation_serialization() -> None:
