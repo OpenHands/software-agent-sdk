@@ -25,10 +25,14 @@ import asyncio
 import weakref
 from collections.abc import Callable, Iterator
 from datetime import datetime
-from itertools import islice
 from typing import TYPE_CHECKING
 from uuid import UUID
 
+from openhands.agent_server.conversation_turns import (
+    TurnOutcome,
+    describe_action,
+    first_turn_start,
+)
 from openhands.agent_server.exceptions import (
     ConversationRunLimitExceeded,
     ServiceInactive,
@@ -50,13 +54,7 @@ from openhands.agent_server.project_prompts import (
     user_reaction_line,
     user_turn_line,
 )
-from openhands.agent_server.project_turns import (
-    TurnOutcome,
-    describe_action,
-    starts_turn,
-)
 from openhands.sdk import Message, TextContent
-from openhands.sdk.conversation.resolution import EARLIER_REQUESTS_KEPT
 from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.conversation.title_utils import extract_message_text
 from openhands.sdk.conversation.types import (
@@ -520,12 +518,12 @@ async def _answer_open_question(
     # Close the question first: a second pass of the same answer then finds
     # nothing to answer.
     try:
-        await service.projects.set_conversation_tag(
+        await service.attention.set_conversation_tag(
             member.stored.id, TURN_TAG_KEY, None, expected="asking"
         )
     except ValueError:
         return False
-    await service.projects.set_conversation_tag(member.stored.id, ASK_TAG_KEY, None)
+    await service.attention.set_conversation_tag(member.stored.id, ASK_TAG_KEY, None)
     text = f'{ANSWER_HEADER_PREFIX}: "{question}"]\n{answer}'
     await member.send_message(
         Message(role="user", content=[TextContent(text=text)]),
@@ -558,42 +556,9 @@ def _matched_answer(
 _ENDED = HELD_FOR_USER_STATUSES | {ConversationExecutionStatus.FINISHED.value}
 
 
-def _first_turn_start(events: Iterator[Event]) -> MessageEvent | None:
-    start = next((e for e in events if starts_turn(e)), None)
-    return start if isinstance(start, MessageEvent) else None
-
-
 async def latest_turn_start(event_service: "EventService") -> MessageEvent | None:
     """The latest user message that started a turn, read back only to it."""
-    return await event_service.scan_events(_first_turn_start)
-
-
-async def conversation_context(
-    event_service: "EventService",
-) -> tuple[str | None, list[str]]:
-    """The conversation's first message and the requests between it and the
-    current turn, oldest first, for the resolution judge."""
-    task_event = await event_service.scan_events(_first_turn_start, newest_first=False)
-
-    def latest_starts(events: Iterator[Event]) -> list[MessageEvent]:
-        # Newest first: the current turn's message, then the ones before it.
-        starts = (e for e in events if starts_turn(e))
-        return [
-            e
-            for e in islice(starts, EARLIER_REQUESTS_KEPT + 1)
-            if isinstance(e, MessageEvent)
-        ]
-
-    turns = (await event_service.scan_events(latest_starts))[1:]
-    earlier = [
-        text
-        for e in reversed(turns)
-        if task_event is not None
-        and e.id != task_event.id
-        and (text := extract_message_text(e))
-    ]
-    task = extract_message_text(task_event) if task_event is not None else None
-    return task, earlier
+    return await event_service.scan_events(first_turn_start)
 
 
 def _final_text(event: Event) -> str | None:

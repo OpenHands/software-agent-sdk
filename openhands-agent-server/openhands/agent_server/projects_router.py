@@ -25,7 +25,6 @@ import asyncio
 import re
 from collections.abc import Callable, Iterable
 from datetime import datetime
-from enum import Enum
 from pathlib import Path
 from typing import Annotated, Any, BinaryIO, Literal
 from uuid import UUID, uuid4
@@ -43,7 +42,19 @@ from fastapi import (
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, field_validator
 
+from openhands.agent_server.conversation_attention import (
+    ATTENTION_ORDER,
+    ConversationAttention,
+    ResolvedBy,
+    attention_of,
+    open_question,
+    resolve_note,
+    resolved_by,
+    turn_outcome,
+)
+from openhands.agent_server.conversation_outcome import AGENT_RESOLVE_NOTE
 from openhands.agent_server.conversation_service import ConversationService
+from openhands.agent_server.conversation_turns import TurnOutcome
 from openhands.agent_server.dependencies import (
     get_conversation_service,
     get_settings_store,
@@ -68,7 +79,6 @@ from openhands.agent_server.project_artifacts import (
     open_workspace_file,
     valid_artifact_name,
 )
-from openhands.agent_server.project_board import AGENT_RESOLVE_NOTE, ResolvedBy
 from openhands.agent_server.project_memory import (
     MEMORY_INDEX,
     MemoryConflict,
@@ -80,18 +90,15 @@ from openhands.agent_server.project_memory import (
 )
 from openhands.agent_server.project_profiles import runs_in_a_project
 from openhands.agent_server.project_prompts import source_conversation_note
-from openhands.agent_server.project_turns import TurnOutcome
 from openhands.agent_server.server_details_router import update_last_execution_time
 from openhands.agent_server.utils import utc_now
 from openhands.sdk.conversation.request import AgentLaunchAdditions
 from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.conversation.title_utils import extract_message_text
 from openhands.sdk.conversation.types import (
-    ASK_TAG_KEY,
     PROJECT_TAG_KEY,
     PROJECTS_OFF_DETAIL,
     PULL_REQUESTS_TAG_KEY,
-    RESOLVE_NOTE_TAG_KEY,
     RESOLVED_TAG_KEY,
     TURN_TAG_KEY,
     ConversationTags,
@@ -140,35 +147,6 @@ projects_router = APIRouter(
 PROJECT_TAG = PROJECT_TAG_KEY
 # Set by OpenHands automations on the conversations they start.
 AUTOMATION_ID_TAG_KEY = "automationid"
-
-
-class ProjectAttention(str, Enum):
-    """What a conversation needs from the user.
-
-    Derived from the execution status, then refined by the conversation's tags: a
-    finished conversation whose last message asked something is asking, and a
-    resolved conversation is resolved unless it is blocked on the user.
-    """
-
-    NEEDS_YOU = "needs_you"
-    ASKING = "asking"
-    WORKING = "working"
-    IDLE = "idle"
-    RESOLVED = "resolved"
-
-
-_ATTENTION_BY_STATUS = {
-    ConversationExecutionStatus.WAITING_FOR_CONFIRMATION: ProjectAttention.NEEDS_YOU,
-    ConversationExecutionStatus.PAUSED: ProjectAttention.NEEDS_YOU,
-    ConversationExecutionStatus.ERROR: ProjectAttention.NEEDS_YOU,
-    ConversationExecutionStatus.STUCK: ProjectAttention.NEEDS_YOU,
-    ConversationExecutionStatus.RUNNING: ProjectAttention.WORKING,
-    ConversationExecutionStatus.FINISHED: ProjectAttention.IDLE,
-    ConversationExecutionStatus.IDLE: ProjectAttention.IDLE,
-}
-_ATTENTION_ORDER = {
-    attention: index for index, attention in enumerate(ProjectAttention)
-}
 
 
 class NewProjectCoordinator(BaseModel):
@@ -337,7 +315,7 @@ class ProjectConversation(BaseModel):
     conversation_id: OpenHandsUUID
     title: str | None = None
     execution_status: ConversationExecutionStatus
-    attention: ProjectAttention
+    attention: ConversationAttention
     resolved: ResolvedBy | None = Field(
         default=None,
         description=(
@@ -488,47 +466,21 @@ def _replace_project(
     return current.model_copy(update={"projects": projects}), updated
 
 
-def _tag_value(tags: dict[str, str], key: str, allowed: tuple[str, ...]) -> Any:
-    value = tags.get(key)
-    return value if value in allowed else None
-
-
-def _attention(
-    execution_status: ConversationExecutionStatus,
-    resolved: str | None,
-    turn: str | None,
-) -> ProjectAttention:
-    attention = _ATTENTION_BY_STATUS.get(execution_status, ProjectAttention.IDLE)
-    # A running conversation is working even if a resolve has not been cleared yet:
-    # the tag is removed just after the new user message.
-    if attention in (ProjectAttention.NEEDS_YOU, ProjectAttention.WORKING):
-        return attention
-    if resolved is not None:
-        return ProjectAttention.RESOLVED
-    # A finished turn that asked something; an idle (reloaded) one stays idle.
-    if execution_status == ConversationExecutionStatus.FINISHED and turn == "asking":
-        return ProjectAttention.ASKING
-    return attention
-
-
 def _conversation(
     stored: StoredConversation, execution_status: ConversationExecutionStatus
 ) -> ProjectConversation:
-    resolved = _tag_value(stored.tags, RESOLVED_TAG_KEY, ("user", "auto"))
-    turn = _tag_value(stored.tags, TURN_TAG_KEY, ("asking", "finished"))
+    tags = stored.tags
     return ProjectConversation(
         conversation_id=stored.id,
         title=stored.title,
         execution_status=execution_status,
-        attention=_attention(execution_status, resolved, turn),
-        resolved=resolved,
-        resolve_note=(stored.tags.get(RESOLVE_NOTE_TAG_KEY) or None)
-        if resolved == "auto"
-        else None,
-        turn=turn,
-        ask=(stored.tags.get(ASK_TAG_KEY) or None) if turn == "asking" else None,
-        pull_requests=_pull_requests(stored.tags.get(PULL_REQUESTS_TAG_KEY)),
-        automation_id=stored.tags.get(AUTOMATION_ID_TAG_KEY) or None,
+        attention=attention_of(execution_status, tags),
+        resolved=resolved_by(tags),
+        resolve_note=resolve_note(tags),
+        turn=turn_outcome(tags),
+        ask=open_question(tags),
+        pull_requests=_pull_requests(tags.get(PULL_REQUESTS_TAG_KEY)),
+        automation_id=tags.get(AUTOMATION_ID_TAG_KEY) or None,
         parent_conversation_id=stored.parent_conversation_id,
         created_at=stored.created_at,
         updated_at=stored.updated_at,
@@ -569,11 +521,12 @@ async def list_project_summaries(
             ProjectSummary(
                 project_id=project.id,
                 needs_you=sum(
-                    c.attention in (ProjectAttention.NEEDS_YOU, ProjectAttention.ASKING)
+                    c.attention
+                    in (ConversationAttention.NEEDS_YOU, ConversationAttention.ASKING)
                     for c in conversations
                 ),
                 working=sum(
-                    c.attention == ProjectAttention.WORKING for c in conversations
+                    c.attention == ConversationAttention.WORKING for c in conversations
                 ),
                 last_active_at=max(
                     [project.updated_at, *(c.updated_at for c in conversations)]
@@ -801,9 +754,7 @@ async def list_project_conversations(
         else:
             conversations.append(conversation)
     # ``members`` is newest-updated first and ``sort`` is stable.
-    conversations.sort(
-        key=lambda conversation: _ATTENTION_ORDER[conversation.attention]
-    )
+    conversations.sort(key=lambda conversation: ATTENTION_ORDER[conversation.attention])
     return ProjectConversationsResponse(
         project_id=project.id, coordinator=coordinator, conversations=conversations
     )
@@ -876,7 +827,7 @@ async def _set_member_resolved(
         # ProjectService.resolve_for_agent).
         service.projects.resolve_for_agent(conversation_id)
         return Response(status_code=status.HTTP_202_ACCEPTED)
-    if await service.projects.set_resolved(conversation_id, resolved, by=by) is None:
+    if await service.attention.set_resolved(conversation_id, resolved, by=by) is None:
         raise NotFound("Conversation not in project")
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 

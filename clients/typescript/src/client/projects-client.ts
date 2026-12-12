@@ -1,6 +1,7 @@
 import { HttpClient } from './http-client';
 import type { ApiKeyProvider, AuthScheme } from './credentials';
 import type { StartConversationRequest } from '../generated/agent-server-schema';
+import type { ConversationAttention } from './inbox-client';
 
 /**
  * Projects (`/api/projects`): a named group of conversations led by an
@@ -52,22 +53,11 @@ export interface ProjectSummariesResponse {
   summaries: ProjectSummary[];
 }
 
-/** What a conversation needs from the user, most urgent first. */
-export const PROJECT_ATTENTION_ORDER = [
-  'needs_you',
-  'asking',
-  'working',
-  'idle',
-  'resolved',
-] as const;
-
-export type ProjectAttention = (typeof PROJECT_ATTENTION_ORDER)[number];
-
 export interface ProjectConversation {
   conversation_id: string;
   title: string | null;
   execution_status: string;
-  attention: ProjectAttention;
+  attention: ConversationAttention;
   /** Who resolved it: the user, or the server on a high critic score. */
   resolved: 'user' | 'auto' | null;
   /** Why the server resolved it, such as `0.95 critic`. */

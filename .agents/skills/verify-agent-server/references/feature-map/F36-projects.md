@@ -32,7 +32,7 @@ on keep their `project` tag and tools; each project tool answers that Projects
 is turned off, and outside a project that the conversation is not part of
 one.
 
-Source: `openhands-agent-server/openhands/agent_server/projects_router.py`, `openhands-agent-server/openhands/agent_server/project_board.py`, `openhands-agent-server/openhands/agent_server/project_artifacts.py`, `openhands-agent-server/openhands/agent_server/project_profiles.py`, `openhands-agent-server/openhands/agent_server/persistence/models.py`, `openhands-agent-server/openhands/agent_server/persistence/store.py`, `openhands-tools/openhands/tools/project/`, `openhands-agent-server/openhands/agent_server/project_prompts.py`, `openhands-agent-server/openhands/agent_server/project_service.py`, `openhands-agent-server/openhands/agent_server/project_turns.py`, `openhands-agent-server/openhands/agent_server/project_wake.py`
+Source: `openhands-agent-server/openhands/agent_server/projects_router.py`, `openhands-agent-server/openhands/agent_server/conversation_outcome.py`, `openhands-agent-server/openhands/agent_server/project_artifacts.py`, `openhands-agent-server/openhands/agent_server/project_profiles.py`, `openhands-agent-server/openhands/agent_server/persistence/models.py`, `openhands-agent-server/openhands/agent_server/persistence/store.py`, `openhands-tools/openhands/tools/project/`, `openhands-agent-server/openhands/agent_server/project_prompts.py`, `openhands-agent-server/openhands/agent_server/project_service.py`, `openhands-agent-server/openhands/agent_server/conversation_turns.py`, `openhands-agent-server/openhands/agent_server/project_wake.py`
 
 Needs: `llm`
 
@@ -119,7 +119,7 @@ workers on `POST .../children` (F04), and the server-owned tags on a start
   created_at, updated_at}`. `pull_requests` lists `{owner, repo, number}`
   from the server-owned `prs` tag. `attention` is `needs_you`, `asking`, `working`,
   `idle` (finished or never run, not resolved) or `resolved`.
-- Tags the server sets on project members (`openhands.agent_server.project_board`):
+- Tags the server sets on project members (`openhands.agent_server.conversation_outcome`):
   `turn=asking|finished` when a run finishes, and `resolved=auto` plus
   `resolvenote` when a finished turn leaves nothing for the user (never
   over `resolved=user`, never on an `asking` turn). The resolution judge

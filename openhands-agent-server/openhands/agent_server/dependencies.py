@@ -200,6 +200,13 @@ def get_conversation_service(
     return service
 
 
+def get_optional_conversation_service(
+    context: _Context,
+) -> ConversationService | None:
+    """The conversation service, or ``None`` while there is none."""
+    return context.conversation_service
+
+
 def get_server_bash_event_service(
     connection: HTTPConnection, context: _Context
 ) -> BashEventService:

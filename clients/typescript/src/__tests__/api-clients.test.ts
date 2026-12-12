@@ -35,6 +35,7 @@ import {
   MetaProfilesClient,
   PluginsClient,
   ProfilesClient,
+  InboxClient,
   ProjectsClient,
   projectIdKey,
   ServerClient,
@@ -2685,6 +2686,67 @@ describe('Auxiliary API clients', () => {
       removed: true,
     });
     expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({ emoji: '+1' });
+  });
+
+  it('InboxClient lists groups by page and resolves any conversation', async () => {
+    const item = {
+      conversation_id: 'c-1',
+      title: 'Fix the login',
+      execution_status: 'finished',
+      attention: 'asking',
+      ask: 'Ship it?',
+      resolved: null,
+      resolve_note: null,
+      project_id: null,
+      parent_conversation_id: null,
+      tags: { turn: 'asking', ask: 'Ship it?' },
+      created_at: '2026-12-12T00:00:00Z',
+      updated_at: '2026-12-12T00:00:00Z',
+    };
+    const json = (body: unknown) =>
+      new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    const responses: Array<() => Response> = [
+      // An older server leaves out a count: it reads as zero.
+      () => json({ counts: { needs_you: 1, working: 0, idle: 3 }, items: [] }),
+      () =>
+        json({
+          counts: { needs_you: 1, working: 0, idle: 3, resolved: 2 },
+          group: 'needs_you',
+          items: [item],
+          next_page_id: 'c-9',
+        }),
+      () => new Response(null, { status: 204 }),
+      () => new Response(null, { status: 204 }),
+    ];
+    global.fetch = vi.fn().mockImplementation(() => {
+      const next = responses.shift();
+      if (!next) throw new Error('Unexpected fetch call');
+      return Promise.resolve(next());
+    }) as typeof fetch;
+
+    const client = new InboxClient({ host: 'http://example.com/' });
+    await expect(client.getInbox()).resolves.toEqual({
+      counts: { needs_you: 1, working: 0, idle: 3, resolved: 0 },
+      group: null,
+      items: [],
+      next_page_id: null,
+    });
+    const page = await client.getInbox({ group: 'needs_you', pageId: 'c-0', limit: 5 });
+    expect(page.items).toEqual([item]);
+    expect(page.next_page_id).toBe('c-9');
+    await expect(client.resolveConversation('c 1')).resolves.toBeUndefined();
+    await expect(client.reopenConversation('c-1')).resolves.toBeUndefined();
+
+    const calls = (global.fetch as Mock).mock.calls.map(([url, init]) => `${init.method} ${url}`);
+    expect(calls).toEqual([
+      'GET http://example.com/api/inbox',
+      'GET http://example.com/api/inbox?group=needs_you&page_id=c-0&limit=5',
+      'POST http://example.com/api/inbox/c%201/resolve',
+      'POST http://example.com/api/inbox/c-1/reopen',
+    ]);
   });
 
   it('ProjectsClient covers projects, membership, artifacts and memory', async () => {

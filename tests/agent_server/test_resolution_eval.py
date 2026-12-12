@@ -14,7 +14,7 @@ Run with ``uv run pytest tests/agent_server/test_resolution_eval.py -v``.
 
 The user's "merged" after a pull request is a case twice. A worker should
 resolve such a conversation itself with ``resolve_conversation``, and then
-the judge does not run at all (``test_project_board`` pins that). The cases
+the judge does not run at all (``test_conversation_outcome`` pins that). The cases
 here are for the worker that only reacts and ends its turn.
 """
 
@@ -61,7 +61,7 @@ CASES: dict[str, tuple[ResolutionState, Expected]] = {
     ),
     "answered question": (
         ResolutionState(
-            request="What does classify_turn do in project_board.py?",
+            request="What does classify_turn do in conversation_outcome.py?",
             reply=(
                 "`classify_turn` looks at the last paragraph of the agent's "
                 "final message, outside code blocks. If a sentence there ends "

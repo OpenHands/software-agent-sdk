@@ -2,9 +2,14 @@
 
 from fastapi import APIRouter, Depends
 
-from openhands.agent_server.dependencies import get_settings_store
+from openhands.agent_server.conversation_service import ConversationService
+from openhands.agent_server.dependencies import (
+    get_optional_conversation_service,
+    get_settings_store,
+)
 from openhands.agent_server.errors import error_responses
 from openhands.agent_server.experimental_features import (
+    INBOX,
     ExperimentalFeature,
     ExperimentalFeatureUpdate,
     experimental_feature_flags,
@@ -43,12 +48,19 @@ async def list_experimental_features(
         }
     ),
 )
-def update_experimental_feature(
+async def update_experimental_feature(
     key: str,
     payload: ExperimentalFeatureUpdate,
     store: FileSettingsStore = Depends(get_settings_store),
+    conversations: ConversationService | None = Depends(
+        get_optional_conversation_service
+    ),
 ) -> ExperimentalFeature:
-    """Turn a feature on or off."""
+    """Turn a feature on or off.
+
+    Turning the inbox on starts following the conversations that are live now;
+    the others are followed when they next run.
+    """
     feature = find_experimental_feature(key)
     if feature is None:
         raise NotFound(f"Unknown experimental feature: {key}")
@@ -61,9 +73,11 @@ def update_experimental_feature(
         return settings
 
     try:
-        settings = store.update(apply)
+        settings = await run_store(store.update, apply)
     except RuntimeError:
         raise Conflict("Settings file is corrupted or encrypted with a different key")
+    if key == INBOX.key and payload.enabled and conversations is not None:
+        await conversations.attention.watch_live()
     return ExperimentalFeature(
         key=feature.key,
         label=feature.label,
