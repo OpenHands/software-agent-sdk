@@ -57,9 +57,11 @@ loading must:
 
 Exception: an invalid `condenser:` mapping raises `AgentDefinitionError`, logged at
 error level and **recorded** so a later `get_agent_factory("<name>")` names the file
-and field. Other definitions still load. Only registration records: `discover_agents`
-(listing) passes `record_errors=False`, a re-scan replaces a file's diagnostic, and a
-lookup ignores diagnostics whose file no longer exists.
+and field. Other definitions still load. Only registration records:
+`register_file_agents` passes an `errors` list to the loaders and records it in scan
+order, so the highest-priority file wins a shared name and a later registration
+replaces an earlier one. `discover_agents` (listing) records nothing, and a lookup
+ignores diagnostics whose file no longer exists.
 
 (See `load_agents_from_dir` in `load.py`.)
 

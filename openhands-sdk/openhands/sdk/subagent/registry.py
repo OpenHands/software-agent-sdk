@@ -36,9 +36,11 @@ from openhands.sdk.subagent.load import (
     get_definition_error,
     load_project_agents,
     load_user_agents,
+    record_definition_errors,
 )
 from openhands.sdk.subagent.schema import (
     AgentDefinition,
+    AgentDefinitionError,
     SubAgentCondenserSettings,
 )
 from openhands.sdk.utils.deprecation import warn_deprecated
@@ -318,8 +320,10 @@ def register_file_agents(
     Returns:
         List of agent names that were actually registered.
     """
-    project_agents = load_project_agents(work_dir)
-    user_agents = load_user_agents()
+    errors: list[AgentDefinitionError] = []
+    project_agents = load_project_agents(work_dir, errors=errors)
+    user_agents = load_user_agents(errors=errors)
+    record_definition_errors(errors)
 
     # Deduplicate: project wins over user
     seen_names: set[str] = set()

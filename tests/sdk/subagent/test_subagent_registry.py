@@ -1217,6 +1217,53 @@ def test_deleted_broken_file_does_not_leave_stale_error(tmp_path: Path) -> None:
     assert agent.condenser.max_size == 600
 
 
+def test_duplicate_invalid_names_report_highest_priority(tmp_path: Path) -> None:
+    """Two invalid definitions with one name: report the higher-priority file."""
+    primary = tmp_path / ".agents" / "agents"
+    primary.mkdir(parents=True)
+    (primary / "dup.md").write_text(
+        "---\nname: dup\ncondenser:\n  bogus: primary\n---\n\nPrompt.\n"
+    )
+    legacy = tmp_path / ".openhands" / "agents"
+    legacy.mkdir(parents=True)
+    (legacy / "dup.md").write_text(
+        "---\nname: dup\ncondenser:\n  bogus: legacy\n---\n\nPrompt.\n"
+    )
+
+    with patch(
+        "openhands.sdk.subagent.load.Path.home", return_value=tmp_path / "no_user"
+    ):
+        register_file_agents(tmp_path)
+
+    with pytest.raises(AgentDefinitionError) as excinfo:
+        get_agent_factory("dup")
+
+    assert excinfo.value.source is not None
+    assert ".agents/agents" in excinfo.value.source
+    assert ".openhands/agents" not in excinfo.value.source
+
+
+def test_latest_registration_reports_its_own_invalid_file(tmp_path: Path) -> None:
+    """A later workspace's error replaces an earlier workspace's for that name."""
+    broken = "---\nname: dup\ncondenser:\n  bogus: 1\n---\n\nPrompt.\n"
+    workspaces = [tmp_path / "a", tmp_path / "b"]
+    for workspace in workspaces:
+        (workspace / ".agents" / "agents").mkdir(parents=True)
+        (workspace / ".agents" / "agents" / "dup.md").write_text(broken)
+
+    with patch(
+        "openhands.sdk.subagent.load.Path.home", return_value=tmp_path / "no_user"
+    ):
+        for workspace in workspaces:
+            register_file_agents(workspace)
+            with pytest.raises(AgentDefinitionError) as excinfo:
+                get_agent_factory("dup")
+            assert excinfo.value.source is not None
+            assert Path(excinfo.value.source) == (
+                workspace / ".agents" / "agents" / "dup.md"
+            )
+
+
 def test_frontmatter_condenser_inline_llm_preserved(tmp_path: Path) -> None:
     """A legacy full spec keeps its dedicated summarizer LLM through the factory."""
     registered = _register_yaml_agent(

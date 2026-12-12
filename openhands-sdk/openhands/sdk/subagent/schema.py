@@ -305,7 +305,17 @@ def _extract_condenser(
             field="condenser",
         )
     if isinstance(raw, dict):
-        enabled_off = raw.get("enabled") is False
+        # Parse ``enabled`` once, with the tuning model's bool rules (quoted
+        # "false", 0, no), so it disables every condenser shape consistently.
+        enabled_off = False
+        if "enabled" in raw:
+            try:
+                enabled = SubAgentCondenserSettings.model_validate(
+                    {"enabled": raw["enabled"]}
+                ).enabled
+            except ValidationError as e:
+                raise _condenser_validation_error(e, name=name, source=source) from e
+            enabled_off = not enabled
         kind = raw.get("kind")
         if kind is not None and not isinstance(kind, str):
             if enabled_off:
