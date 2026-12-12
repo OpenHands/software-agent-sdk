@@ -5536,6 +5536,28 @@ class TestMaybeSetSessionModel:
         assert applied == "opus[1m]"
 
     @pytest.mark.asyncio
+    async def test_hermes_initial_model_applies_via_config_option(self):
+        # hermes-agent reports its model as a ``configOptions`` select, so the
+        # initial selection rides ``set_config_option``. The provider flag gates
+        # that call: with it false the model chosen at session creation is
+        # silently dropped and the session keeps the server default.
+        conn = AsyncMock()
+        applied = await _maybe_set_session_model(
+            conn,
+            "hermes-agent",
+            "session-1",
+            "openrouter:anthropic/claude-opus-5.5",
+            via_config_option=True,
+        )
+        conn.set_config_option.assert_awaited_once_with(
+            config_id="model",
+            value="openrouter:anthropic/claude-opus-5.5",
+            session_id="session-1",
+        )
+        conn.set_session_model.assert_not_called()
+        assert applied == "openrouter:anthropic/claude-opus-5.5"
+
+    @pytest.mark.asyncio
     async def test_rejected_effort_keeps_applied_model(self):
         # claude-agent-acp has no effort option for Haiku: the model switch
         # still succeeds and only the effort is dropped.
