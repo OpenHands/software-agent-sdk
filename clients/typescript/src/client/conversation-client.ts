@@ -1,4 +1,5 @@
 import { HttpClient, HttpError } from './http-client';
+import type { ApiKeyProvider, AuthScheme } from './credentials';
 import { getCachedAgentServerInfo } from './agent-server-compatibility';
 import {
   ConversationExecutionStatus,
@@ -38,6 +39,8 @@ import type {
 export interface ConversationClientOptions {
   host: string;
   apiKey?: string;
+  apiKeyProvider?: ApiKeyProvider;
+  authScheme?: AuthScheme;
   timeout?: number;
 }
 
@@ -78,6 +81,8 @@ export class ConversationClient {
     this.client = new HttpClient({
       baseUrl: this.host,
       apiKey: this.apiKey,
+      apiKeyProvider: options.apiKeyProvider,
+      authScheme: options.authScheme,
       timeout: options.timeout || 60000,
     });
   }

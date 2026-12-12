@@ -275,6 +275,7 @@ class HookExecutor:
                 persistence_dir=self.persistence_dir,
                 visualizer=hook_visualizer,
                 max_iteration_per_run=hook.max_iterations,
+                _enable_turn_pickup=False,
                 _parent_llm_call_context=self.llm_call_context,
             )
             conversation.send_message(

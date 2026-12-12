@@ -87,8 +87,9 @@ VERIFIED_MINIMAX_MODELS = [
     "minimax-m2.7",
 ]
 
-# GLM 5.3 and 5.2.
+# GLM 5.4, 5.3 and 5.2.
 VERIFIED_GLM_MODELS = [
+    "glm-5.4",
     "glm-5.3",
     "glm-5.3-flash",
     "glm-5.3-flashx",

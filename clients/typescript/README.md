@@ -113,6 +113,32 @@ await conversation.sendMessage('Create a simple Python script that prints "Hello
 await conversation.run();
 ```
 
+### Short-lived tokens (refreshable credentials)
+
+Instead of a static `apiKey`, pass `apiKeyProvider`: a function (sync or async)
+returning the current credential. It is called for every HTTP request and every
+WebSocket (re)connect, so a refreshed JWT is always used. `authScheme` selects how
+it is sent: `'session-api-key'` (default, `X-Session-API-Key`) or `'bearer'`
+(`Authorization: Bearer`; first-frame `token` on WebSockets).
+
+```typescript
+const workspace = new RemoteWorkspace({
+  host: 'http://localhost:8000',
+  workingDir: '/workspace',
+  apiKeyProvider: () => tokenSource.current(),
+  authScheme: 'bearer',
+});
+```
+
+`apiKeyProvider` takes precedence over `apiKey` on `HttpClient`, `AgentServerClient`,
+`ConversationManager`, `RemoteWorkspace`, the per-endpoint clients,
+`WebSocketCallbackClient`, `BashWebSocketClient` and `ConversationEventStream`.
+A provider that throws or returns an empty value rejects the request with
+`CredentialRefreshError`; a WebSocket reports it through its error callback and
+retries with backoff. Static `apiKey` usage is unchanged.
+
+`CloudClient` keeps its static `apiKey` (a Cloud API bearer key).
+
 ### Loading an Existing Conversation
 
 ```typescript
@@ -152,11 +178,11 @@ const uploadResult = await conversation.workspace.fileUpload(
   '/remote/path/file.txt'
 );
 
-// Download a file
-const downloadResult = await conversation.workspace.fileDownload(
-  '/remote/path/file.txt',
-  './downloaded-file.txt'
-);
+// Download the raw bytes: content is a Blob and file_size is its byte length
+const downloadResult = await conversation.workspace.fileDownload('/remote/path/file.txt');
+
+// Read UTF-8 text explicitly
+const text = await conversation.workspace.downloadAsText('/remote/path/file.txt');
 ```
 
 ### Server-wide Operations
@@ -355,10 +381,35 @@ Handles remote command execution and file operations.
 
 - `executeCommand(command, cwd?, timeout?)` - Execute a bash command
 - `fileUpload(sourcePath, destinationPath)` - Upload a file
-- `fileDownload(sourcePath, destinationPath)` - Download a file
+- `fileDownload(sourcePath)` - Download raw bytes in `result.content` as a `Blob`
+- `downloadAsBlob(sourcePath)` - Download raw bytes as a `Blob`
+- `downloadAsText(sourcePath)` - Download and decode UTF-8 text
 - `gitChanges(path)` - Get git changes for a path
 - `gitDiff(path)` - Get git diff for a path
 - `close()` - Clean up resources
+
+#### Download compatibility
+
+Successful `RemoteWorkspace.fileDownload()` calls return a `Blob` in `content`
+for every file, including text files. `file_size` is the number of downloaded
+bytes. This preserves binary data that earlier versions could corrupt by
+decoding it as UTF-8.
+
+If you previously treated `result.content` as a string, use `downloadAsText()`
+or decode the returned Blob explicitly. The declared result type still allows
+`string | Blob`, so narrow it before calling Blob methods:
+
+```typescript
+const result = await workspace.fileDownload('/remote/path/file.txt');
+if (result.content instanceof Blob) {
+  const text = await result.content.text();
+  console.log(text);
+}
+```
+
+`fileDownload()` takes only the remote source path and returns the content; it
+does not write a local file. To trigger a browser download, use
+`workspace.downloadAndSave(sourcePath, saveAsFileName)`.
 
 ### RemoteState
 
@@ -521,6 +572,7 @@ Integration tests require a running agent-server in Docker with a mounted worksp
      --name agent-server \
      -p 127.0.0.1:8010:8000 \
      -v /tmp/agent-workspace:/workspace \
+     -e OH_AUTH_DISABLED=true \
      ghcr.io/openhands/agent-server:1.44.0-python --host 0.0.0.0
    ```
 
@@ -535,7 +587,7 @@ Integration tests require a running agent-server in Docker with a mounted worksp
 
    ```bash
    export LLM_API_KEY="your-api-key"
-   export LLM_MODEL="anthropic/claude-sonnet-4-5-20250929"
+   export LLM_MODEL="anthropic/claude-sonnet-5-5"
    npm run test:integration
    ```
 
@@ -549,7 +601,7 @@ Integration tests require a running agent-server in Docker with a mounted worksp
 | Variable              | Required | Default                 | Description                                                   |
 | --------------------- | -------- | ----------------------- | ------------------------------------------------------------- |
 | `LLM_API_KEY`         | Yes      | -                       | API key for the LLM provider                                  |
-| `LLM_MODEL`           | Yes      | -                       | LLM model name (e.g., `anthropic/claude-sonnet-4-5-20250929`) |
+| `LLM_MODEL`           | Yes      | -                       | LLM model name (e.g., `anthropic/claude-sonnet-5-5`) |
 | `LLM_BASE_URL`        | No       | -                       | Custom base URL for LLM API                                   |
 | `AGENT_SERVER_URL`    | No       | `http://localhost:8010` | URL of the agent server                                       |
 | `HOST_WORKSPACE_DIR`  | No       | `/tmp/agent-workspace`  | Path to workspace on host                                     |

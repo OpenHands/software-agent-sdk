@@ -3652,3 +3652,23 @@ def test_condense_conversation_without_condenser_returns_409(
         )
     finally:
         client.app.dependency_overrides.clear()
+
+
+def test_unload_conversations(client, mock_conversation_service):
+    mock_conversation_service.unload_conversations.return_value = (2, 1)
+    client.app.dependency_overrides[get_conversation_service] = lambda: (
+        mock_conversation_service
+    )
+    try:
+        response = client.post("/api/conversations/unload", json={"timeout_seconds": 7})
+        assert response.status_code == 200
+        assert response.json() == {"unloaded": 2, "trajectories_pending": 1}
+        mock_conversation_service.unload_conversations.assert_awaited_once_with(7.0)
+        assert (
+            client.post(
+                "/api/conversations/unload", json={"timeout_seconds": 0}
+            ).status_code
+            == 422
+        )
+    finally:
+        client.app.dependency_overrides.clear()

@@ -2,6 +2,7 @@ import argparse
 import atexit
 import faulthandler
 import importlib
+import ipaddress
 import os
 import signal
 import sys
@@ -10,6 +11,7 @@ from types import FrameType
 import uvicorn
 from uvicorn import Config
 
+from openhands.agent_server.auth import auth_enabled
 from openhands.agent_server.logging_config import LOGGING_CONFIG
 from openhands.sdk.logger import DEBUG, get_logger
 
@@ -48,13 +50,28 @@ def _load_server_config():
 
 
 def _auth_enabled() -> bool:
-    """Return True when at least one session API key is configured.
+    """Return True when at least one credential method is configured.
 
-    Keys may come from the ``SESSION_API_KEY`` / ``OH_SESSION_API_KEYS_0``
-    environment variables or from the agent-server config file.
+    Session API keys may come from the ``SESSION_API_KEY`` /
+    ``OH_SESSION_API_KEYS_0`` environment variables or from the agent-server
+    config file.
     """
     config = _load_server_config()
-    return bool(config and config.session_api_keys)
+    return bool(config and auth_enabled(config))
+
+
+def _auth_opted_out() -> bool:
+    config = _load_server_config()
+    return bool(config and config.auth_disabled)
+
+
+def _is_loopback_host(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False
 
 
 def _trust_forwarded_headers() -> bool:
@@ -299,25 +316,30 @@ def main() -> None:
     preload_modules(args.import_modules)
 
     # Resolve the bind host. When the operator does not pass --host we pick a
-    # safe default: loopback unless a session API key is configured, in which
-    # case binding all interfaces is intentional. An explicit wildcard host
-    # without a session API key is allowed (the operator chose it — e.g. a
-    # containerized sandbox whose port is mapped to host loopback) but emits a
-    # warning so an unauthenticated server is not exposed to the network by
-    # accident.
+    # safe default: loopback unless a credential is configured, in which case
+    # binding all interfaces is intentional. Without a credential the server
+    # only starts on loopback, unless the operator opts out explicitly with
+    # OH_AUTH_DISABLED=true.
     host = args.host
-    auth_enabled = _auth_enabled()
+    credentials_configured = _auth_enabled()
     if host is None:
-        host = "0.0.0.0" if auth_enabled else _LOOPBACK_HOST
-    elif host in _WILDCARD_HOSTS and not auth_enabled:
-        logger.warning(
-            "Binding to all interfaces (%s) without a session API key: the "
-            "agent server will be unauthenticated and reachable from the "
-            "network. Set SESSION_API_KEY (or OH_SESSION_API_KEYS_0) to "
-            "require authentication, or bind to a loopback address with "
-            "--host.",
-            host,
-        )
+        host = "0.0.0.0" if credentials_configured else _LOOPBACK_HOST
+    if not credentials_configured:
+        if _auth_opted_out():
+            logger.warning(
+                "OH_AUTH_DISABLED is set and no credential is configured: the "
+                "agent server on %s is unauthenticated.",
+                host,
+            )
+        elif not _is_loopback_host(host):
+            sys.exit(
+                f"Refusing to start on {host} without a credential: the agent "
+                "server would be unauthenticated and reachable from the network. "
+                "Set SESSION_API_KEY (or OH_SESSION_API_KEYS_0, or "
+                "OH_SESSION_API_KEY_HASHES_0), bind to a "
+                "loopback address with --host, or set OH_AUTH_DISABLED=true to "
+                "run unauthenticated deliberately."
+            )
 
     os.environ[_INTERNAL_SERVER_URL_ENV] = _get_internal_server_url(host, args.port)
 

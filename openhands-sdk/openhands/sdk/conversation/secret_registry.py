@@ -317,6 +317,8 @@ class SecretRegistry(OpenHandsModel):
         exported ones: a value can reach the output without the command ever
         referencing its name (e.g. a token in a git remote URL). Cached values
         are not re-resolved, so a rotated secret masks its previous value.
+        Every character inside an occurrence of a value is hidden, overlapping
+        occurrences included.
 
         Args:
             text: The text to mask secrets in
@@ -329,16 +331,9 @@ class SecretRegistry(OpenHandsModel):
 
         self.resolve_uncached_values()
 
-        masked_text = text
         with self._exported_values_lock:
-            exported_values = tuple(self._exported_values.values())
-        # Longest first so an overlapping shorter value cannot mask half of a
-        # longer one and leave the rest in cleartext.
-        for value in sorted(exported_values, key=len, reverse=True):
-            if value:
-                masked_text = masked_text.replace(value, "<secret-hidden>")
-
-        return masked_text
+            exported_values = {v for v in self._exported_values.values() if v}
+        return _mask_occurrences(text, exported_values)
 
     def compile_stream_mask(self) -> StreamOutputMask:
         """Return a streaming masker over the values resolved *so far*.
@@ -439,6 +434,42 @@ class SecretRegistry(OpenHandsModel):
                 f"Unexpected error retrieving secret '{name}': {type(e).__name__}: {e}"
             )
             return None
+
+
+def _mask_occurrences(text: str, values: Collection[str]) -> str:
+    """Hide every character of ``text`` inside an occurrence of any of ``values``.
+
+    Replacing one value at a time cannot do this: a replacement can consume
+    characters that another occurrence needs (``ab`` and ``bc`` in ``abc``, or
+    ``00`` in ``000``), which leaves the rest of that occurrence in cleartext.
+    So find every occurrence first, overlapping ones included, and hide each
+    run of overlapping occurrences as one ``<secret-hidden>``.
+    """
+    spans: list[tuple[int, int]] = []
+    for value in values:
+        start = text.find(value)
+        while start != -1:
+            spans.append((start, start + len(value)))
+            start = text.find(value, start + 1)
+    if not spans:
+        return text
+    spans.sort()
+
+    out: list[str] = []
+    kept = 0
+    run_start, run_end = spans[0]
+    for start, end in spans[1:]:
+        if start < run_end:
+            run_end = max(run_end, end)
+            continue
+        out.append(text[kept:run_start])
+        out.append("<secret-hidden>")
+        kept = run_end
+        run_start, run_end = start, end
+    out.append(text[kept:run_start])
+    out.append("<secret-hidden>")
+    out.append(text[run_end:])
+    return "".join(out)
 
 
 def _wrap_secret(value: SecretValue) -> SecretSource:

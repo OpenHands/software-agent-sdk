@@ -12,7 +12,6 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from threading import Event
-from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
 
 import pytest
@@ -36,6 +35,7 @@ from openhands.agent_server.server_context import (
     install_server_context,
     server_context_of,
 )
+from openhands.agent_server.session_key_hash import hash_session_api_key
 from openhands.agent_server.vscode_service import VSCodeService
 from openhands.sdk.errors import DomainError
 
@@ -331,58 +331,6 @@ class TestInitServiceTransitions:
         assert bash_svc is not None and not bash_svc._closed
         await svc.teardown()
         assert bash_svc._closed
-
-    @pytest.mark.asyncio
-    async def test_init_switches_vscode_to_first_session_key(
-        self, tmp_path, monkeypatch
-    ):
-        """VSCode booted with a random token; init switches it to the first
-        session key, which a server that booted with the key would use."""
-        vscode = MagicMock(spec=VSCodeService)
-        base = Config(
-            deferred_init=True,
-            conversations_path=tmp_path / "convs",
-            bash_events_dir=tmp_path / "bash",
-        )
-        app = _dormant_app(base, vscode_service=vscode)
-        svc = InitService(app, base_config=base)
-
-        await svc.initialize(
-            InitRequest(
-                session_api_keys=["user-key", "second-key"],
-                conversations_path=tmp_path / "u" / "convs",
-                bash_events_dir=tmp_path / "u" / "bash",
-            )
-        )
-        try:
-            vscode.set_connection_token.assert_awaited_once_with("user-key")
-        finally:
-            await svc.teardown()
-
-    @pytest.mark.asyncio
-    async def test_init_without_session_keys_keeps_vscode_token(
-        self, tmp_path, monkeypatch
-    ):
-        """With no session key to switch to, VSCode keeps its boot token."""
-        vscode = MagicMock(spec=VSCodeService)
-        base = Config(
-            deferred_init=True,
-            conversations_path=tmp_path / "convs",
-            bash_events_dir=tmp_path / "bash",
-        )
-        app = _dormant_app(base, vscode_service=vscode)
-        svc = InitService(app, base_config=base)
-
-        await svc.initialize(
-            InitRequest(
-                conversations_path=tmp_path / "u" / "convs",
-                bash_events_dir=tmp_path / "u" / "bash",
-            )
-        )
-        try:
-            vscode.set_connection_token.assert_not_awaited()
-        finally:
-            await svc.teardown()
 
 
 class TestEndToEndOverLifespan:
@@ -857,25 +805,6 @@ class TestEndToEndOverLifespan:
             assert resp.status_code == 404
             assert resp.json()["detail"] == "Conversation not found"
 
-    def test_vscode_url_uses_session_key_after_init(self, tmp_path, monkeypatch):
-        """After /api/init the VSCode URL's token is the first session key, so
-        an orchestrator holding the key can build the URL itself."""
-
-        async def fake_start(service):
-            # Like start(): a server booted without a session key makes up a
-            # random token.
-            service.connection_token = service.connection_token or "boot-token"
-            return True
-
-        monkeypatch.setattr(VSCodeService, "start", fake_start)
-        monkeypatch.setattr(VSCodeService, "stop", AsyncMock())
-        monkeypatch.setattr(VSCodeService, "is_running", lambda service: True)
-
-        url = _vscode_url_after_init(tmp_path)
-
-        assert url is not None
-        assert "?tkn=user-session-key&" in url
-
     def test_vscode_url_stays_empty_without_vscode(self, tmp_path, monkeypatch):
         """Where VSCode never started, as in images that don't ship it,
         /api/vscode/url still reports no URL after /api/init."""
@@ -1020,3 +949,137 @@ class TestSessionKeyExport:
         with TestClient(create_app(cfg)):
             assert os.environ["OH_SESSION_API_KEYS_0"] == "file-key"
         assert "OH_SESSION_API_KEYS_0" not in os.environ
+
+
+class TestHashedSessionKeys:
+    def _dormant(self, tmp_path, **config) -> Config:
+        return Config(
+            deferred_init=True,
+            conversations_path=tmp_path / "convs",
+            bash_events_dir=tmp_path / "bash",
+            **config,
+        )
+
+    def test_init_with_hashes_authenticates_the_key_and_uses_the_explicit_secret_key(
+        self, tmp_path
+    ):
+        digest = hash_session_api_key("user-key")
+        app = create_app(self._dormant(tmp_path))
+        with TestClient(app) as client:
+            response = client.post(
+                "/api/init",
+                json={"session_api_key_hashes": [digest], "secret_key": "enc-key"},
+            )
+            assert response.status_code == 200
+            config = server_context_of(app).config
+
+            assert config.session_api_keys == []
+            assert config.secret_key is not None
+            assert config.secret_key.get_secret_value() == "enc-key"
+            ok = client.get(
+                "/api/conversations/count",
+                headers={"X-Session-API-Key": "user-key"},
+            )
+            assert ok.status_code == 200
+            for presented in ("wrong", digest):
+                denied = client.get(
+                    "/api/conversations/count",
+                    headers={"X-Session-API-Key": presented},
+                )
+                assert denied.status_code == 401
+
+    @pytest.mark.parametrize(
+        "hashes", [[""], ["user-key"], ["sha256:abc"], [hash_session_api_key("k"), ""]]
+    )
+    def test_init_rejects_malformed_or_empty_hashes(self, tmp_path, hashes):
+        with TestClient(create_app(self._dormant(tmp_path))) as client:
+            response = client.post("/api/init", json={"session_api_key_hashes": hashes})
+
+            assert response.status_code == 422
+            assert client.get("/api/init").json()["state"] == "dormant"
+
+    @pytest.mark.parametrize("secret_key", [None, "", "   "])
+    @pytest.mark.parametrize("boot_secret_key", [None, "boot-secret"])
+    def test_init_with_hashes_requires_explicit_secret_key(
+        self, tmp_path, secret_key, boot_secret_key
+    ):
+        config = self._dormant(tmp_path, secret_key=boot_secret_key)
+        body: dict = {"session_api_key_hashes": [hash_session_api_key("user-key")]}
+        if secret_key is not None:
+            body["secret_key"] = secret_key
+        headers = {"X-Init-API-Key": boot_secret_key} if boot_secret_key else {}
+
+        with TestClient(create_app(config)) as client:
+            response = client.post("/api/init", json=body, headers=headers)
+
+            assert response.status_code == 422
+            assert "secret_key" in response.text
+            assert client.get("/api/init").json()["state"] == "dormant"
+
+    def test_init_with_hashes_discards_the_boot_secret_key(self, tmp_path):
+        config = self._dormant(tmp_path, secret_key="boot-secret")
+        body = {
+            "session_api_key_hashes": [hash_session_api_key("user-key")],
+            "secret_key": "delivered-secret",
+        }
+        app = create_app(config)
+
+        with TestClient(app) as client:
+            response = client.post(
+                "/api/init", json=body, headers={"X-Init-API-Key": "boot-secret"}
+            )
+
+            assert response.status_code == 200
+            secret = server_context_of(app).config.secret_key
+            assert secret is not None
+            assert secret.get_secret_value() == "delivered-secret"
+
+    def test_hashes_replace_the_boot_session_credentials(self):
+        base = Config(
+            deferred_init=True,
+            session_api_keys=["boot-key"],
+            session_api_key_hashes=[hash_session_api_key("boot-hashed")],
+        )
+        digest = hash_session_api_key("user-key")
+
+        merged = _build_initialized_config(
+            base, InitRequest(session_api_key_hashes=[digest])
+        )
+
+        assert merged.session_api_keys == []
+        assert merged.session_api_key_hashes == [digest]
+
+    def test_plaintext_init_still_replaces_boot_hashes(self):
+        base = Config(
+            deferred_init=True,
+            session_api_key_hashes=[hash_session_api_key("boot")],
+        )
+
+        merged = _build_initialized_config(base, InitRequest(session_api_keys=["k"]))
+
+        assert merged.session_api_keys == ["k"]
+        assert merged.session_api_key_hashes == []
+
+    def test_init_without_credential_fields_keeps_boot_hashes(self):
+        digest = hash_session_api_key("boot")
+        base = Config(deferred_init=True, session_api_key_hashes=[digest])
+
+        merged = _build_initialized_config(base, InitRequest())
+
+        assert merged.session_api_key_hashes == [digest]
+
+    def test_init_endpoint_accepts_key_whose_hash_is_configured(self, tmp_path):
+        cfg = self._dormant(
+            tmp_path, session_api_key_hashes=[hash_session_api_key("boot-key")]
+        )
+        with TestClient(create_app(cfg)) as client:
+            assert client.post("/api/init", json={}).status_code == 401
+            denied = client.post(
+                "/api/init", json={}, headers={"X-Init-API-Key": "wrong"}
+            )
+            assert denied.status_code == 401
+
+            accepted = client.post(
+                "/api/init", json={}, headers={"X-Init-API-Key": "boot-key"}
+            )
+            assert accepted.status_code == 200

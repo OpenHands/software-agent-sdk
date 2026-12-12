@@ -150,16 +150,43 @@ class AgentLaunchAdditions(BaseModel):
             "(the default) adds nothing."
         ),
     )
+    selected_llm_profile_ref: str | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "LLM profile to use as the initial/default route for this "
+            "conversation instead of the agent profile's own `llm_profile_ref`. "
+            "If the selected agent profile scopes available LLM routes, the "
+            "value must be one of those routes. Recorded in "
+            "`launched_agent_profile`; the stored profile is not modified. "
+            "Only valid with `agent_profile_id`."
+        ),
+    )
     llm_profile_ref: str | None = Field(
         default=None,
         min_length=1,
         description=(
-            "LLM profile to launch an OpenHands Agent Profile with instead of "
-            "its own `llm_profile_ref`. Recorded in `launched_agent_profile`; "
-            "the stored profile is not modified. Only valid with "
-            "`agent_profile_id`."
+            "Deprecated alias for `selected_llm_profile_ref`. If both are set, "
+            "they must be equal."
         ),
     )
+
+    @model_validator(mode="after")
+    def _selected_llm_aliases_agree(self) -> AgentLaunchAdditions:
+        if (
+            self.selected_llm_profile_ref is not None
+            and self.llm_profile_ref is not None
+            and self.selected_llm_profile_ref != self.llm_profile_ref
+        ):
+            raise ValueError(
+                "selected_llm_profile_ref and llm_profile_ref must match "
+                "when both are set"
+            )
+        return self
+
+    @property
+    def effective_selected_llm_profile_ref(self) -> str | None:
+        return self.selected_llm_profile_ref or self.llm_profile_ref
 
 
 class ConversationContainerOptions(BaseModel):
@@ -542,9 +569,14 @@ class StartConversationRequest(ConversationConfig):
                 " provided"
             )
         additions = self.agent_launch_additions
-        if additions is not None and additions.llm_profile_ref and not has_profile:
+        if (
+            additions is not None
+            and additions.effective_selected_llm_profile_ref
+            and not has_profile
+        ):
             raise ValueError(
-                "`agent_launch_additions.llm_profile_ref` requires `agent_profile_id`"
+                "`agent_launch_additions.selected_llm_profile_ref` requires "
+                "`agent_profile_id`"
             )
         return self
 

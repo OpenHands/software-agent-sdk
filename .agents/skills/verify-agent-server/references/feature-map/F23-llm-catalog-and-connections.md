@@ -487,8 +487,9 @@ Preconditions:
   control-agent-server api GET /api/settings --header 'X-Expose-Secrets: plaintext' --max-chars 200 --check active_profile eq qa-f23-linked \
     --check agent_settings.llm.api_key eq sk-qa-f23-rotated-QA23 --save F23.conn-rotate-key/settings-rotated
   BAD=$(control-agent-server conversation start --tools none --no-autotitle --prompt 'Reply with one word: ok' --wait --until error --timeout 180 --print-id)
-  control-agent-server conversation events "$BAD" --kinds ConversationErrorEvent --contains QA23 --expect-kind ConversationErrorEvent \
-    --full --save F23.conn-rotate-key/provider-rejects
+  control-agent-server conversation events "$BAD" --kinds ConversationErrorEvent --contains LLMAuthenticationError \
+    --expect-kind ConversationErrorEvent --full --save F23.conn-rotate-key/provider-rejects
+  control-agent-server logs --grep 'QA23 is invalid' --expect-min 1
   printf '{"api_key": "%s"}' "$DEEPSEEK_API_KEY" | control-agent-server api PATCH "/api/llm/provider-connections/$CONN" --stdin --expect 200
   control-agent-server api POST /api/profiles/qa-f23-linked/activate --expect 200
   GOOD=$(control-agent-server conversation start --tools none --no-autotitle --prompt 'Reply with one word: ok' --wait --timeout 180 --print-id)
@@ -497,9 +498,11 @@ Preconditions:
   Right after the rotation `agent_settings.llm` still holds the DeepSeek
   key (nothing is copied on rotation); re-applying the same profile through
   `PATCH /api/settings` `active_profile` resolves the rotated key, and the
-  next conversation ends in `error` with a
-  `ConversationErrorEvent` in which DeepSeek names the key it received
-  (`****QA23`). With the real key rotated back and the profile activated
+  next conversation ends in `error` with a `ConversationErrorEvent` coded
+  `LLMAuthenticationError` (its `detail` is the SDK's fixed "Your LLM API
+  key appears to be invalid or has expired.", not the provider's text), and
+  the server log carries DeepSeek's rejection naming the key it received
+  (`****QA23 is invalid`). With the real key rotated back and the profile activated
   through `POST /api/profiles/{name}/activate`, a new conversation
   finishes.
 - **Validate a linked draft (`F23.validate-linked-draft`).**
