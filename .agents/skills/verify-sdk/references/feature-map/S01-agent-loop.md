@@ -29,11 +29,11 @@ Examples: `examples/01_standalone_sdk/01_hello_world.py`, `examples/01_standalon
 - `S01.image-non-vision`: an image in the latest user message to a non-vision model produces an agent message saying the model cannot see images and the run finishes without an LLM call; if the vision inspect tool (`inspect_image_with_vision`, added when a saved vision-capable LLM profile exists) is available, every image in the conversation, in user messages and tool observations alike, is replaced by a reference numbered in conversation order that the agent can inspect with that tool; without the tool, images only in older messages or tool observations do not stop the run. Unit: `tests/sdk/agent/test_non_multimodal_image_input.py`. Example: none. Real-LLM: none.
 - `S01.ask-agent`: `conversation.ask_agent(question)` returns a direct LLM answer built from the current history, adds no events and leaves status unchanged, works while `run()` is in flight, drops unanswered tool calls from the context, and raises on context-window errors. Unit: `tests/sdk/conversation/test_ask_agent.py`. Example: `examples/01_standalone_sdk/28_ask_agent_example.py`. Real-LLM: none.
 - `S01.structured-output`: `Tool(name=..., params={"response_schema": Model})` extends that tool's action schema with the model's fields, validates the LLM's arguments against it, and `tool.parse_last_response(events)` returns the latest typed instance. Invalid schemas (object-level constraints, dynamic fields, field collisions, reserved names, toolsets) are rejected. Unit: `tests/sdk/tool/test_response_schema.py`. Example: `examples/01_standalone_sdk/56_structured_output.py`. Real-LLM: none.
-- `S01.malformed-tool-call`: malformed tool arguments are repaired when possible (control characters, stringified JSON); a native tool call that still fails validation becomes an `AgentErrorEvent` naming the validation error (a malformed prompted-mode `<function=...>` reply becomes a user `MessageEvent` instead) and the loop continues. Unit: `tests/sdk/agent/test_fix_malformed_tool_arguments.py`, `tests/sdk/agent/test_tool_validation_error_message.py`. Example: none. Real-LLM: none.
+- `S01.malformed-tool-call`: malformed tool arguments are repaired when possible (control characters, stringified JSON), including a raw newline inside a value of pretty-printed arguments (known failure #7499: that mix is unparseable and becomes an `AgentErrorEvent`); a native tool call that still fails validation becomes an `AgentErrorEvent` naming the validation error (a malformed prompted-mode `<function=...>` reply becomes a user `MessageEvent` instead) and the loop continues. Unit: `tests/sdk/agent/test_fix_malformed_tool_arguments.py`, `tests/sdk/agent/test_tool_validation_error_message.py`. Example: none. Real-LLM: none.
 - `S01.unknown-tool`: a call to a tool the agent does not have yields an `AgentErrorEvent` the model sees, not a crash. Unit: `tests/sdk/agent/test_nonexistent_tool_handling.py`. Example: none. Real-LLM: none.
 - `S01.tool-exception`: an exception inside a tool executor becomes an `AgentErrorEvent` for that call and the conversation continues. Unit: `tests/sdk/agent/test_tool_execution_error_handling.py`. Example: none. Real-LLM: none.
 - `S01.content-policy`: an output blocked by the provider's content filter becomes a user nudge to rephrase, not a fatal error. Unit: `tests/sdk/agent/test_agent_content_policy_violation.py`. Example: none. Real-LLM: none.
-- `S01.context-overflow`: a context-window or malformed-history error from the LLM emits a `CondensationRequest` when the condenser handles requests, and is raised otherwise. Unit: `tests/sdk/agent/test_agent_context_window_condensation.py`. Example: none. Real-LLM: `tests/integration/tests/c02_hard_context_reset.py`.
+- `S01.context-overflow`: a context-window or malformed-history error from the LLM emits a `CondensationRequest` when the condenser handles requests, and is raised otherwise; the provider's own "prompt too long" wording counts (known failure #7480: DashScope's and DeepInfra's wordings are a plain `LLMBadRequestError` and end the run). Unit: `tests/sdk/agent/test_agent_context_window_condensation.py`. Example: none. Real-LLM: `tests/integration/tests/c02_hard_context_reset.py`.
 - `S01.iterative-refinement`: a program-level loop of fresh conversations (refactor, then critique, then refactor with feedback) until a score threshold or an iteration cap is met. Critic-driven refinement inside one conversation is family S12. Unit: **none (untested)**. Example: `examples/01_standalone_sdk/31_iterative_refinement.py`. Real-LLM: none.
 
 ## How to get to it (agent POV)
@@ -94,6 +94,16 @@ Scripted bullets use the SDK's `TestLLM` (`--script`, or `make_llm(script=...)` 
   control-sdk conversation events "$CID" --kind MessageEvent --source user \
     --check events.1.text contains "blocked by the model's content filter"
   ```
+- **A raw newline inside pretty-printed arguments (`S01.malformed-tool-call`).** A scripted native `file_editor` call views a workspace file whose name contains a newline (`test\n.py`); its raw arguments carry that newline unescaped inside the `path` value, once compact (`{"command": "view", "path": "...test<LF>.py"}`), once valid and pretty-printed (`,\n\t` between fields, the newline escaped) and once both (pretty-printed with the raw newline in the value).
+  ```sh
+  export SDK_VERIFY_RUN=$(control-sdk new --field run)
+  control-sdk program S01/loop --arg multiline-args \
+    --check compact.action_typed eq true --check compact.path_kept eq true --check compact.saw_content eq true \
+    --check pretty_valid.action_typed eq true --check pretty_valid.saw_content eq true \
+    --check pretty_multiline.action_typed eq true --check pretty_multiline.path_kept eq true \
+    --check pretty_multiline.saw_content eq true --check pretty_multiline.agent_errors len-eq 0
+  ```
+  Expected: all three become a typed `FileEditorAction` whose `path` keeps the newline, and the view shows the file. Known failure (reproduced 2026-12-12, [#7499](https://github.com/OpenHands/software-agent-sdk/issues/7499)): the compact and the valid pretty-printed calls work, but the mixed one is an `AgentErrorEvent` `Error validating tool 'file_editor': Expecting property name enclosed in double quotes: line 1 column 20 (char 19). Arguments: unparseable JSON` and no action runs: the fallback in `parse_tool_call_arguments` (`openhands/sdk/agent/utils.py`) escapes every raw control character, including the whitespace between fields.
 - **A text reply the provider marks nonfinal (`S01.message-continues-turn`, `S01.response-dispatch`).** A real `LLM` (`openai/gpt-5.2`) against `programs/S02/fake_provider.py`, for Chat Completions and the Responses API, each streamed and not: a text reply carrying `end_turn: false`, `end_turn: true` or no marker, then a second text reply; plus `arun()` on the nonfinal chat reply.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)
@@ -263,6 +273,15 @@ Scripted bullets use the SDK's `TestLLM` (`--script`, or `make_llm(script=...)` 
     --check without_condenser.status eq error --check without_condenser.raised eq ConversationRunError \
     --check without_condenser.codes.0 eq LLMContextWindowExceedError
   ```
+- **A provider's own "prompt too long" wording (`S01.context-overflow`).** A real `LLM` (`openai/gpt-4o-mini`) against `programs/S02/fake_provider.py` under an `LLMSummarizingCondenser`; the first request is rejected (HTTP 400) with OpenAI's wording (the control), DashScope's `Range of input length should be [1, 129024]` or DeepInfra's `Requested input length 600010 exceeds maximum input length 131071`, the next one finishes.
+  ```sh
+  export SDK_VERIFY_RUN=$(control-sdk new --field run)
+  control-sdk program S01/loop --arg overflow-wordings \
+    --check openai.status eq finished --check openai.condensation_requests eq 1 \
+    --check dashscope.status eq finished --check dashscope.condensation_requests eq 1 --check dashscope.codes len-eq 0 \
+    --check deepinfra.status eq finished --check deepinfra.condensation_requests eq 1 --check deepinfra.codes len-eq 0
+  ```
+  Expected: each rejection is read as a context-window error, so the agent emits a `CondensationRequest` and the run finishes. Known failure (reproduced 2026-12-12, [#7480](https://github.com/OpenHands/software-agent-sdk/issues/7480)): only the OpenAI wording does; DashScope's and DeepInfra's end the run in `error` (`ConversationRunError`, code `LLMBadRequestError`, no `CondensationRequest`, one request sent), because no entry of `LONG_PROMPT_PATTERNS` (`openhands/sdk/llm/exceptions/classifier.py`) matches them. The other wordings are mapped at `S02.error-mapping`.
 - **The loop with a real model (`S01.run-to-finish`, `S01.response-dispatch`, `S01.ask-agent`).** Live.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --llm deepseek-flash --field run)

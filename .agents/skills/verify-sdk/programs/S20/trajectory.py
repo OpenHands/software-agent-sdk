@@ -8,12 +8,17 @@ Usage: trajectory.py MODE
             journals (and refusing a missing one); a process killed before
             close, whose journal the next load reopens
   crash-child CID  (internal) run CID once, then exit without closing
+  lost      a journal deleted under the live writer (capture goes on in a
+            new journal that starts with a journal_lost gap), and a journal
+            deleted between two loads (reported once by the next load)
   live      the run's real model: attempt rows for each model call, with
             credentials left out of the journal
 """
 
 import json
+import logging
 import os
+import sqlite3
 import subprocess
 import sys
 import time
@@ -254,6 +259,104 @@ elif mode == "live":
     out["secret_in_sqlite"] = bool(secret) and any(
         secret.encode() in p.read_bytes() for p in (SPOOL / cid.hex).iterdir()
     )
+elif mode == "lost":
+    os.environ["OPENHANDS_TRAJECTORY_SPOOL"] = str(SPOOL)
+    records: list[str] = []
+
+    class Collect(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record.getMessage())
+
+    logging.getLogger().addHandler(Collect(level=logging.ERROR))
+
+    def labels(rows: list[dict]) -> list[str]:
+        return [
+            f"capture_gap:{r['data']['kind']}"
+            if r["kind"] == "capture_gap"
+            else r["kind"]
+            for r in rows
+        ]
+
+    def settle(path: Path) -> int:
+        # The writer commits on its own thread; wait until the rows stop growing.
+        last = -1
+        for _ in range(50):
+            with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as db:
+                count = db.execute("SELECT COUNT(*) FROM rows").fetchone()[0]
+            if count and count == last:
+                return count
+            last = count
+            time.sleep(0.2)
+        return last
+
+    def listed(cid: uuid.UUID) -> set[Path]:
+        return set((SPOOL / cid.hex).glob("*.sqlite3"))
+
+    def unlink_journal(path: Path) -> None:
+        for name in (path.name, f"{path.name}-wal", f"{path.name}-shm"):
+            path.with_name(name).unlink(missing_ok=True)
+
+    # Deleted under a live writer: the next write goes to a new capture.
+    cid = uuid.uuid4()
+    conv = conversation(
+        make_llm([{"finish": "before"}, {"finish": "after"}]), cid, terminal=False
+    )
+    conv.send_message("QA_BEFORE_LOSS")
+    conv.run()
+    (old,) = listed(cid)
+    out["live_rows_before"] = settle(old)
+    unlink_journal(old)
+    conv.send_message("QA_AFTER_LOSS")
+    conv.run()
+    conv.close()
+    out["live_status"] = conv.state.execution_status.value
+    found = listed(cid)
+    out["live_journals"] = len(found)
+    out["live_old_journal_exists"] = old.exists()
+    out["live_old_lock_exists"] = old.with_suffix(".lock").exists()
+    new = [p for p in found if p != old]
+    _, rows, data = export(new[0]) if new else (None, [], b"")
+    out["live_new"] = labels(rows)
+    out["live_new_seq_contiguous"] = [r["seq"] for r in rows] == list(
+        range(1, len(rows) + 1)
+    )
+    out["live_capture_id_is_new"] = bool(rows) and (
+        rows[0]["data"].get("capture_id") == new[0].stem
+    )
+    gaps = [r for r in rows if r["kind"] == "capture_gap"]
+    out["live_lost_capture_id_is_old"] = bool(gaps) and (
+        gaps[0]["data"].get("lost_capture_id") == old.stem
+    )
+    out["live_new_has_after"] = b"QA_AFTER_LOSS" in data
+    out["live_new_has_before"] = b"QA_BEFORE_LOSS" in data
+    out["live_logged"] = any(
+        "was removed or replaced; capture goes on in" in m for m in records
+    )
+
+    # Deleted between loads (its lock left behind): the next load records the
+    # gap once, and the load after that records nothing.
+    cid2 = uuid.uuid4()
+    conv = conversation(make_llm([{"finish": "first"}]), cid2, terminal=False)
+    conv.send_message("first load")
+    conv.run()
+    conv.close()
+    (gone,) = listed(cid2)
+    unlink_journal(gone)
+    out["between_lock_left"] = gone.with_suffix(".lock").exists()
+    reloads = []
+    for _ in range(2):
+        seen = listed(cid2)
+        conversation(make_llm([{"finish": "x"}]), cid2, terminal=False).close()
+        added = sorted(listed(cid2) - seen)
+        _, rows, _ = export(added[0]) if added else (None, [], b"")
+        reloads.append(rows)
+    out["between_first_reload"] = labels(reloads[0])
+    out["between_second_reload"] = labels(reloads[1])
+    gaps = [r for r in reloads[0] if r["kind"] == "capture_gap"]
+    out["between_lost_capture_id_is_old"] = bool(gaps) and (
+        gaps[0]["data"].get("lost_capture_id") == gone.stem
+    )
+    out["between_lock_exists_after"] = gone.with_suffix(".lock").exists()
 else:
     raise SystemExit(f"unknown mode {mode}")
 

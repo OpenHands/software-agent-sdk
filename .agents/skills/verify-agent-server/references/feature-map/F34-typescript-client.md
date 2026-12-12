@@ -17,7 +17,7 @@ recipe runs a real program on the built package (`clients/typescript/dist`)
 through `control-agent-server exec` and checks the server's own view through
 the REST API, the WebSocket or the disk afterwards.
 
-Source: `clients/typescript/src/`, `clients/typescript/scripts/endpoint-audit.mjs`, `clients/typescript/scripts/generate-agent-server-api.mjs`, `clients/typescript/endpoint-audit.config.json`, `clients/typescript/package.json`
+Source: `clients/typescript/src/`, `clients/typescript/README.md`, `clients/typescript/scripts/endpoint-audit.mjs`, `clients/typescript/scripts/generate-agent-server-api.mjs`, `clients/typescript/endpoint-audit.config.json`, `clients/typescript/package.json`
 
 Needs: `llm`, `node`, `uvx`, `git`, `tmux`, `network`
 
@@ -61,6 +61,8 @@ Routes: none
 - `F34.restart-reload`: after a server restart a new `ConversationManager` loads the same conversation with its status, title, events, hook config and workspace files.
 - `F34.event-stream-reconnect`: a `ConversationEventStream` with `reconnect: {enabled: true}` and `queryParams: {resend_mode: 'all'}`, on the `ws` package's constructor, reconnects by itself after a server restart, replays the history again with the same query, and delivers a message posted after the restart.
 - `F34.event-stream-reconnect-native`: the same stream on Node's global `WebSocket` also reconnects after a server restart.
+- `F34.credential-provider`: `apiKeyProvider` (sync or async) on `ConversationManager`, `RemoteWorkspace`, `HttpClient`, `ConversationEventStream` and `BashWebSocketClient` is asked for the credential on every request and every socket (re)connect, ahead of a static `apiKey`: after `restart --rotate-key` the same clients keep working and the event stream reconnects once the provider returns the new key, while a static old key is refused with 401; a provider that throws or returns an empty value rejects with `CredentialRefreshError`, not an `HttpError`, and the next call recovers.
+- `F34.credential-provider-bearer`: with `authScheme: 'bearer'`, a provider minting short-lived JWTs keeps `ConversationManager`, `RemoteWorkspace`, `RemoteConversation`'s callback socket, `ConversationEventStream` and `BashWebSocketClient` working on a server that accepts only JWTs, past the first token's expiry (`Authorization: Bearer`, first-frame `token` on the sockets), while the expired token alone gets 401.
 - `F34.endpoint-audit`: the client's endpoint audit against this checkout's public OpenAPI contract finds no client call the server lacks, and regenerating the client's types from that contract removes no exported type.
 - `F34.version-gate-old`: against a real 1.22.0 agent-server release, the gated methods reject with `AgentServerVersionError` (required and actual versions) and never call the gated route.
 
@@ -137,6 +139,17 @@ Routes: none
   `RemoteConversation.startWebSocketClient`) and `BashWebSocketClient`
   (`/sockets/bash-events`, deprecated `session_api_key` query auth) look up
   `globalThis.WebSocket` on every connect (browsers, Node 22+).
+- Credentials: `apiKey` (static `X-Session-API-Key`) or `apiKeyProvider`
+  (a function, sync or async, returning the credential to present now;
+  it wins over `apiKey`) with `authScheme` `'session-api-key'` (default) or
+  `'bearer'` (`Authorization: Bearer`, first-frame `token` on sockets), on
+  `HttpClient`, `AgentServerClient`, `ConversationManager`,
+  `RemoteWorkspace` (and the `RemoteConversation` built on it), the
+  per-endpoint clients, `WebSocketCallbackClient`, `BashWebSocketClient`
+  (first-frame auth instead of the query parameter when a provider or
+  bearer is set) and `ConversationEventStream`; a failing provider rejects
+  with the exported `CredentialRefreshError` (`F34.credential-provider`,
+  `F34.credential-provider-bearer`). `CloudClient` keeps a static key.
 - Version gate: `HooksClient`, `WorkspacesClient` and `MCPClient` call
   `assertAgentServerSupports` (hooks, workspaces and MCP test need 1.23.0, MCP
   OAuth 1.31.0), which caches one `/server_info` per `HttpClient`.
@@ -1415,6 +1428,195 @@ Preconditions:
   Expected: both streams come back, end at
   `{"isConnected": true, "isReconnecting": false, "attemptCount": 0}`
   and see the message posted after the restart.
+- **A refreshable credential across a key rotation (`F34.credential-provider`).**
+  The program's async `apiKeyProvider` reads the run's current session key
+  from the file `restart --rotate-key` rewrites (`private/session_api_key`,
+  standing in for a token cache), so it returns the old key before the
+  rotation and the new one after it. `ConversationManager` gets a wrong
+  static `apiKey` beside the provider; a second manager holds the original
+  key statically (the control). The program runs in the background with a
+  `ConversationEventStream` (Node's global `WebSocket`, reconnect on,
+  `resend_mode: 'all'`) on `SCID`, signals `cred-ready`, and continues once
+  the shell has rotated the key and created `cred-go`. No model call.
+  ```sh
+  cat > "$F34/cred.mjs" <<'JS'
+  import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+  import { m, c, host, apiKey, F34, assert, waitFor } from './lib.mjs';
+  const [scid, keyfile] = process.argv.slice(2);
+  const dir = `${F34}/work`;
+  let calls = 0;
+  let fail = null;
+  const provider = async () => { calls += 1; if (fail) throw new Error(fail); return readFileSync(keyfile, 'utf8').trim(); };
+  const manager = new m.ConversationManager({ host, apiKey: 'qa-f34-not-the-key', apiKeyProvider: provider });
+  const fixed = new m.ConversationManager({ host, apiKey });
+  const workspace = new m.RemoteWorkspace({ host, workingDir: dir, apiKeyProvider: provider });
+  const count = await manager.countConversations();
+  assert.equal(await fixed.countConversations(), count);
+  assert.equal((await workspace.executeCommand('echo qa-f34-cred-before', dir)).stdout, 'qa-f34-cred-before\n');
+  const frames = [];
+  const states = [];
+  const stream = new c.ConversationEventStream({ url: c.buildConversationEventStreamUrl(host, scid), apiKeyProvider: provider,
+    queryParams: { resend_mode: 'all' }, reconnect: { enabled: true },
+    onMessage: (f) => frames.push({ at: states.length, frame: JSON.parse(f.data) }), onStateChange: (s) => states.push(s) });
+  const replays = (after = -1) => frames.filter((f) => f.at > after && f.frame.kind === 'MessageEvent' &&
+    JSON.stringify(f.frame).includes('qa-f34-scoped: never run')).length;
+  stream.start();
+  await waitFor(() => replays() >= 1, 15000, 100);
+  const bashEvents = [];
+  const bashErrors = [];
+  const bash = new m.BashWebSocketClient({ host, apiKeyProvider: provider, resendMode: 'all',
+    callback: (e) => bashEvents.push(e), onError: (e) => bashErrors.push(e.message) });
+  bash.start();
+  await waitFor(() => bashEvents.some((e) => e.kind === 'BashOutput' && e.stdout === 'qa-f34-cred-before\n'), 15000, 100);
+  bash.stop();
+  writeFileSync(`${F34}/cred-ready`, '');
+  await waitFor(() => existsSync(`${F34}/cred-go`), 300000, 200);
+  await assert.rejects(fixed.countConversations(), (e) => m.isHttpError(e) && e.status === 401);
+  assert.equal(await manager.countConversations(), count);
+  assert.equal((await workspace.executeCommand('echo qa-f34-cred-after', dir)).stdout, 'qa-f34-cred-after\n');
+  const down = () => states.findIndex((s) => !s.isConnected && s.isReconnecting);
+  const up = () => (down() < 0 ? -1 : states.findIndex((s, i) => i > down() && s.isConnected));
+  await waitFor(() => up() >= 0 && replays(up()) >= 1, 90000, 200);
+  stream.stop();
+  fail = 'qa-f34 token source down';
+  const refused = await manager.countConversations().then(() => null, (e) => e);
+  fail = null;
+  const empty = await new m.HttpClient({ baseUrl: host, apiKeyProvider: () => '' }).get('/api/conversations/count').then(() => null, (e) => e);
+  assert.equal(await manager.countConversations(), count);
+  writeFileSync(`${F34}/cred.json`, JSON.stringify({ calls, reconnected: up() >= 0, replayed_after: replays(up()), bash_errors: bashErrors,
+    refused: { name: refused?.name, refresh_error: refused instanceof m.CredentialRefreshError, http_error: m.isHttpError(refused), message: refused?.message },
+    empty: { refresh_error: empty instanceof m.CredentialRefreshError, message: empty?.message } }));
+  console.log('QA_F34_CRED_OK');
+  JS
+  rm -f "$F34/cred-ready" "$F34/cred-go"
+  control-agent-server exec --timeout 300 --expect-output QA_F34_CRED_OK --save F34.credential-provider/program \
+    -- node "$F34/cred.mjs" "$SCID" "$AGENT_SERVER_VERIFY_RUN/private/session_api_key" &
+  CPID=$!
+  for _ in $(seq 300); do if [ -e "$F34/cred-ready" ]; then break; fi; sleep 0.2; done
+  test -e "$F34/cred-ready"
+  control-agent-server restart --rotate-key
+  control-agent-server api GET /api/conversations/count --auth previous --expect 401
+  touch "$F34/cred-go"
+  wait "$CPID"
+  cat "$F34/cred.json"
+  control-agent-server assert --json "$F34/cred.json" --check reconnected eq true --check replayed_after ge 1 --check bash_errors len-eq 0 \
+    --check refused.refresh_error eq true --check refused.http_error eq false --check refused.message contains 'qa-f34 token source down' \
+    --check empty.refresh_error eq true --check calls ge 8
+  control-agent-server api GET /api/bash/bash_events/search --query kind__eq=BashCommand --query sort_order=TIMESTAMP_DESC --query limit=1 \
+    --check items.0.command eq 'echo qa-f34-cred-after' --save F34.credential-provider/server-command
+  ```
+  Before the rotation the provider's key counts conversations, runs a
+  command, opens the event stream (replaying `SCID`'s queued message) and
+  the bash events socket (first-frame auth, replaying the command's output).
+  After `restart --rotate-key` the old key is refused (`--auth previous`
+  401, and the static manager's call rejects with a 401 `HttpError`), while
+  the same manager and workspace keep working, and the stream goes to
+  reconnecting, asks the provider again and replays the queued message on
+  the new socket. A provider that throws rejects the call with
+  `CredentialRefreshError` (not an `HttpError`) naming the cause, an empty
+  credential does the same, and the next call recovers.
+- **A short-lived JWT on a bearer-only server (`F34.credential-provider-bearer`).**
+  A second server (`--no-auth`, so no session key) accepts only JWTs signed
+  by a P-384 key `jwt.mjs` generates (Node's `crypto`), with no clock
+  leeway. The provider mints a 6 s token on every call (synchronously); an
+  `HttpClient` holds the first token statically. No model call.
+  ```sh
+  cat > "$F34/jwt.mjs" <<'JS'
+  import { createPrivateKey, generateKeyPairSync, sign } from 'node:crypto';
+  import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+  const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
+  export function mint(dir, ttl = 6) {
+    const now = Math.floor(Date.now() / 1000);
+    const head = `${b64({ alg: 'ES384', kid: 'qa-f34', typ: 'JWT' })}.${b64({ iss: 'https://qa-f34-issuer.example',
+      aud: 'qa-agent-server', sub: 'qa-f34', scope: 'api', nbf: now - 1, exp: now + ttl })}`;
+    const key = createPrivateKey(readFileSync(`${dir}/private.pem`));
+    return `${head}.${sign('sha384', Buffer.from(head), { key, dsaEncoding: 'ieee-p1363' }).toString('base64url')}`;
+  }
+  if (process.argv[1]?.endsWith('jwt.mjs')) {
+    const [cmd, dir, ttl] = process.argv.slice(2);
+    if (cmd === 'keygen') {
+      mkdirSync(dir, { recursive: true });
+      const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'secp384r1' });
+      writeFileSync(`${dir}/private.pem`, privateKey.export({ type: 'pkcs8', format: 'pem' }));
+      writeFileSync(`${dir}/public.pem`, publicKey.export({ type: 'spki', format: 'pem' }));
+    } else console.log(mint(dir, Number(ttl || 60)));
+  }
+  JS
+  node "$F34/jwt.mjs" keygen "$F34/jwt"
+  JWTB=$(control-agent-server launch --new --no-auth --name f34-jwt --config-json '{"auth_token_leeway_seconds": 0}' \
+    --env OH_AUTH_PUBLIC_KEYS_0_KID=qa-f34 --env "OH_AUTH_PUBLIC_KEYS_0_PUBLIC_KEY=$(cat "$F34/jwt/public.pem")" \
+    --env OH_AUTH_PUBLIC_KEYS_0_ISSUER=https://qa-f34-issuer.example --env OH_AUTH_PUBLIC_KEYS_0_AUDIENCE=qa-agent-server --print-run)
+  trap 'control-agent-server stop --run "$JWTB" >/dev/null' EXIT
+  control-agent-server api GET /api/conversations/count --run "$JWTB" --auth none --expect 401
+  cat > "$F34/bearer.mjs" <<'JS'
+  import { writeFileSync } from 'node:fs';
+  import { m, c, F34, assert, sleep, waitFor } from './lib.mjs';
+  import { mint } from './jwt.mjs';
+  const [url, keys] = process.argv.slice(2);
+  const dir = `${F34}/bearer`;
+  const minted = [];
+  const provider = () => { minted.push(mint(keys, 6)); return minted.at(-1); };
+  const fixed = new m.HttpClient({ baseUrl: url, apiKey: provider(), authScheme: 'bearer' });
+  const expires = Date.now() + 6000;
+  assert.equal((await fixed.get('/api/conversations/count')).status, 200);
+  await assert.rejects(new m.HttpClient({ baseUrl: url }).get('/api/conversations/count'), (e) => e.status === 401);
+  const creds = { apiKeyProvider: provider, authScheme: 'bearer' };
+  const manager = new m.ConversationManager({ host: url, ...creds });
+  const agent = new m.Agent({ llm: { model: 'qa-f34/unreachable' } });
+  const created = await manager.createConversation(agent, { workingDir: dir });
+  const events = [];
+  const errors = [];
+  const workspace = new m.RemoteWorkspace({ host: url, workingDir: dir, ...creds });
+  const conv = new m.RemoteConversation(agent, workspace, { conversationId: created.id,
+    callback: (e) => events.push(e), onError: (e) => errors.push(e.message) });
+  await conv.start();
+  await conv.startWebSocketClient();
+  const users = () => events.filter((e) => e.kind === 'MessageEvent' && e.source === 'user').length;
+  await waitFor(() => events.some((e) => e.kind === 'ConversationStateUpdateEvent'), 15000, 100);
+  await conv.sendMessage('qa-f34 bearer one');
+  await waitFor(() => users() === 1, 15000, 100);
+  await sleep(Math.max(0, expires - Date.now()) + 2000);
+  await assert.rejects(fixed.get('/api/conversations/count'), (e) => m.isHttpError(e) && e.status === 401);
+  assert.equal((await workspace.executeCommand('echo qa-f34-bearer-after', dir)).stdout, 'qa-f34-bearer-after\n');
+  await conv.sendMessage('qa-f34 bearer two');
+  await waitFor(() => users() === 2, 15000, 100);
+  const frames = [];
+  const stream = new c.ConversationEventStream({ url: c.buildConversationEventStreamUrl(url, created.id), ...creds,
+    queryParams: { resend_mode: 'all' }, onMessage: (f) => frames.push(JSON.parse(f.data)) });
+  stream.start();
+  await waitFor(() => frames.filter((f) => f.kind === 'MessageEvent' && f.source === 'user').length === 2, 15000, 100);
+  stream.stop();
+  const bashEvents = [];
+  const bash = new m.BashWebSocketClient({ host: url, ...creds, resendMode: 'all', callback: (e) => bashEvents.push(e),
+    onError: (e) => errors.push(e.message) });
+  bash.start();
+  await waitFor(() => bashEvents.some((e) => e.kind === 'BashOutput' && e.stdout === 'qa-f34-bearer-after\n'), 15000, 100);
+  bash.stop();
+  await conv.close();
+  writeFileSync(`${F34}/bearer.json`, JSON.stringify({ cid: created.id, minted: minted.length, distinct: new Set(minted).size,
+    users: users(), errors: [...new Set(errors)] }));
+  console.log('QA_F34_BEARER_OK');
+  JS
+  control-agent-server exec --timeout 120 --expect-output QA_F34_BEARER_OK --save F34.credential-provider-bearer/program \
+    -- node "$F34/bearer.mjs" "$(jq -r .url "$JWTB/run.json")" "$F34/jwt"
+  cat "$F34/bearer.json"
+  control-agent-server assert --json "$F34/bearer.json" --check users eq 2 --check errors len-eq 0 --check distinct ge 5
+  TOK=$(node "$F34/jwt.mjs" token "$F34/jwt" 60)
+  control-agent-server api GET "/api/conversations/$(jq -r .cid "$F34/bearer.json")/events/search" --run "$JWTB" --auth none \
+    --header "Authorization: Bearer $TOK" --query source=user --check items len-eq 2 --save F34.credential-provider-bearer/server-messages
+  unset TOK
+  control-agent-server stop --run "$JWTB"
+  ```
+  The static token reads the count while fresh and is refused (401
+  `HttpError`) once its 6 s are over; no credential is 401 too. The
+  provider-backed clients keep working past that: `ConversationManager`
+  creates the conversation, the conversation's callback socket
+  (`WebSocketCallbackClient`, first frame `{"type": "auth", "token": ...}`)
+  delivers both messages, the workspace runs a command, and a new
+  `ConversationEventStream` and `BashWebSocketClient` opened after the
+  expiry authenticate with a fresh token and replay the messages and the
+  command's output. Every request minted a distinct token, and the
+  bearer-only server stores both user messages.
 - **Batch events by POST (`F34.events-batch-post`).** `F06.batch-post`
   reached through the client, on `SCID`'s two events, then compared with
   the canonical GET batch over REST.

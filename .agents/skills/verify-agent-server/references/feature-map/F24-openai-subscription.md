@@ -228,8 +228,8 @@ Preconditions:
   control-agent-server api GET /api/llm/subscription/openai/models --expect 200 --check vendor eq openai \
     --check models len-ge 1 --check models eq "$EXPECTED_MODELS" --save F24.models/models
   ```
-  `models` equals the sorted `OPENAI_CODEX_MODELS` (`gpt-5.5`, ...,
-  `gpt-6.1-sol` at the time of writing).
+  `models` equals `OPENAI_CODEX_MODELS` from this checkout's SDK, sorted,
+  so the expectation follows the allowlist.
 - **Status with no login (`F24.status-disconnected`).** Loosen the `auth/`
   directory first, so the read shows the server tightening it.
   ```sh
@@ -534,10 +534,10 @@ Preconditions:
 
 - `F24.offline-safe` starts a server whose `HTTPS_PROXY` refuses every connection, so LiteLLM's model cost-map fetch fails at import. Under load that startup can crash with an `ImportError` or `DeadlockError` in `litellm.rust_bridge.catalog` (#6749); the bullet then fails at `launch`, and a rerun on a quiet machine passes.
 - The models route returns `OPENAI_CODEX_MODELS`
-  (`openhands-sdk/openhands/sdk/llm/auth/openai.py`), not the `codex` ACP
-  provider's deprecated `available_models`. The two lists matched until #5436
-  added `gpt-6-sol`, `gpt-6-luna` and `gpt-6.1-sol` to the allowlist only;
-  derive the expectation from the allowlist, never from a pasted list.
+  (`openhands-sdk/openhands/sdk/llm/auth/openai.py`), the allowlist that
+  subscription LLMs are checked against; it is not derived from the `codex`
+  ACP provider, whose models come from the running ACP server. Derive the
+  expectation from the allowlist, never from a pasted list.
 - These routes call `https://auth.openai.com` from the server process:
   `device/start` and every poll of a pending token always, status only when
   the stored login expires within 60 seconds. On a machine without outbound
