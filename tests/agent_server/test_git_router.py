@@ -698,6 +698,45 @@ async def test_git_diff_query_commit_param_uses_commit_file_diff(client):
         mock_git_diff.assert_not_called()
 
 
+def test_git_diff_query_commit_param_treats_directory_as_absent(client, tmp_path):
+    path = tmp_path / "guide"
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(
+            [
+                "git",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                *args,
+            ],
+            cwd=tmp_path,
+            text=True,
+        ).strip()
+
+    git("init", "-q")
+    path.write_text("guide text\n")
+    git("add", "guide")
+    git("commit", "-qm", "add guide file")
+
+    path.unlink()
+    path.mkdir()
+    (path / "intro").write_text("intro text\n")
+    git("add", "-A")
+    git("commit", "-qm", "replace guide with directory")
+
+    response = client.get(
+        "/api/git/diff",
+        params={"path": str(path), "commit": git("rev-parse", "HEAD")},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"original": "guide text", "modified": ""}
+
+
 def test_git_commit_endpoints_in_openapi(client):
     """The schema advertises the commit routes and the /diff commit param."""
     response = client.get("/openapi.json")
