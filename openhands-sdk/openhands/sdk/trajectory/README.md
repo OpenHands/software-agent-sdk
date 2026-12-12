@@ -38,6 +38,12 @@ private.
   Cloud holds more rows of `*.held`. Neither is read, written or sent again;
   both are kept for inspection, count against the spool budget and are deleted
   only with their conversation.
+- Before each write the writer checks that its path still names its journal.
+  If the journal was deleted, replaced or set aside, the writer goes on in a new
+  capture whose first rows are `capture_start` and
+  `capture_gap{kind:"journal_lost", lost_capture_id}`. On load, a `*.lock` that
+  no writer holds and whose journal is gone records the same gap in the new
+  capture, once.
 - A fork records a `fork` row and then only its own new rows: the copied
   history lives in the source conversation's captures.
 - Sub-agent and agent-hook conversations record into their parent's journal:
@@ -75,7 +81,7 @@ stored rows are identical:
   requested meanwhile) have a null `run_id`. A message sent while a step runs
   is saved by the run when the step ends, so it carries the run's `run_id`;
   one sent between steps or outside a run has a null `run_id`.
-- A row is at most 32 MiB; a larger row is replaced by
+- A row, with its newline, is at most 32 MiB; a larger row is replaced by
   `capture_gap{kind:"row_too_large", row_kind}` with the same `id`, and a row
   that cannot be encoded by `capture_gap{kind:"row_unencodable", row_kind}`.
 
@@ -94,7 +100,7 @@ stored rows are identical:
 | `tool_batch_interrupted` | `pending_action_ids`: actions without a result when the batch was interrupted |
 | `tool_late_result` | `action_id`: its completion arrived after the interrupt and was discarded |
 | `child_operation` | `child_conversation_id`, `action_id` (the tool call that started it, if any) |
-| `capture_gap` | `kind`, `error_type`, and for replaced rows `row_kind` |
+| `capture_gap` | `kind`, `error_type`, for replaced rows `row_kind`, for `row_rejected` the HTTP `status`, for `journal_lost` the `lost_capture_id` |
 
 `cost_source` is `provider_header`, `usage_or_pricing` (a cost the provider
 reported in usage, or LiteLLM pricing), `configured_token_rates`,
@@ -104,8 +110,10 @@ Gap kinds that stop the capture (it records nothing more until
 `capture_end`): `writer_failed` (a write or the journal failed), `spool_full`,
 `queue_overflow` (more than 64 MiB waiting) and `hook_failed` (a recording hook
 raised). Gap kinds that do not: `spool_lost`, `unclean_reopen`,
-`load_not_captured`, `row_too_large`, `row_unencodable` and `acp_unobserved`
-(an ACP agent turn: its model calls happen in a subprocess). `capture_end` is written only after the gap covering
+`load_not_captured`, `journal_lost`, `row_too_large`, `row_unencodable` and
+`acp_unobserved` (an ACP agent turn: its model calls happen in a subprocess).
+`row_rejected` is never in the journal: the uploader sends it in place of a row
+Cloud refused. `capture_end` is written only after the gap covering
 every lost row; if that gap cannot be written, the journal has no
 `capture_end` and the next load records `unclean_reopen`.
 
@@ -126,8 +134,9 @@ Base URL `OPENHANDS_TRAJECTORY_CLOUD_URL` (`<web_url>/api/v1/webhooks`), header
 | `200 {"acked_through": M}` | stored (M ≥ L) | continue from M+1 |
 | `409 {"acked_through": M}` | N ≠ M+1 (lost ack, re-batching) | continue from M+1 |
 | `410` | stop: capture off in Cloud, unsupported storage, conversation without owner | stop this capture for the process lifetime; delete the journal once it has `capture_end` |
-| `413`, `422` | malformed or oversized batch, or different bytes for an already stored range (sender bug or local corruption) | log an error, back off 1 h |
-| `401`, `403`, `429`, `5xx`, network | transient (a busy receiver answers `503` with `Retry-After: 5`) | exponential backoff with jitter, cap 5 min, honor `Retry-After` |
+| `403`, `413`, `422` to a `POST` | refused rows: an edge WAF in front of Cloud blocked the content, an oversized or malformed batch, or different bytes for an already stored range | halve the batch and send again, down to one row; send a row refused alone as `capture_gap{kind:"row_rejected", row_kind, status}` with its `seq` and nothing of its content; grow batches back after each success |
+| other `4xx`, and `413`, `422` to a refused row's gap | sender bug | log an error, back off 1 h |
+| `401`, `429`, `5xx`, a `403` to a `GET` or to a refused row's gap, network | transient (a busy receiver answers `503` with `Retry-After: 5`) | exponential backoff with jitter, cap 5 min, honor `Retry-After` |
 
 The receiver rejects blank lines (422) and a body that takes longer than 60 s
 to arrive (503), and answers 410 for capture-off or unsupported storage before
@@ -139,8 +148,9 @@ small global limit, and sends when there are new rows and 15 s passed, a run
 ended, or the capture closed. A write never triggers a request. After
 `capture_end` is acknowledged it deletes the journal and its lock. If Cloud
 acknowledges more rows than the journal holds (a journal restored from an
-older copy), it logs an error and renames the journal `*.held` once no writer
-holds it; the next load starts a new capture. A journal it cannot read is
+older copy, or rows uploaded by someone else), it logs an error and renames the
+journal `*.held` at once; a writer still holding it goes on in a new capture
+(`journal_lost`), otherwise the next load starts one. A journal it cannot read is
 retried later (after 1 h if SQLite reports it corrupt); only the writer sets
 corrupt journals aside. Shutdown makes one bounded attempt (≤ 3 s in total),
 deleting journals whose `capture_end` it gets acknowledged.
