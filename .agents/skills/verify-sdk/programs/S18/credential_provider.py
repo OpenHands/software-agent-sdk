@@ -137,7 +137,9 @@ with first:
     result["before"] = {"exit": r.exit_code, "out": out(r)}
     result["calls_for_one_command"] = source.calls
     client_id = id(ws._client)
-    static = RemoteWorkspace(host=first.base_url, working_dir=str(remote_dir), api_key=K1)
+    static = RemoteWorkspace(
+        host=first.base_url, working_dir=str(remote_dir), api_key=K1
+    )
     result["static_before"] = static.execute_command("true").exit_code
 
 with server(K2, port):
