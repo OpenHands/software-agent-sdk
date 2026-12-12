@@ -46,7 +46,10 @@ def test_api_compliance_classifies_provider_errors(
     llm = LLM(model="gpt-4o-mini", api_key=SecretStr("test-key"), num_retries=0)
     compliance_test = UnmatchedToolUseTest()
 
-    with patch.object(LLM, "_transport_call", side_effect=transport_error):
+    with (
+        patch.object(compliance_test, "get_tool_definitions", return_value=[]),
+        patch.object(LLM, "_transport_call", side_effect=transport_error),
+    ):
         result = compliance_test.run_test(llm, model_id="test-model")
 
     assert result.response_type == expected_response
