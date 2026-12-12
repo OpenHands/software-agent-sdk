@@ -956,6 +956,24 @@ class LocalConversation(BaseConversation):
             )
         )
 
+    def _warn_near_iteration_limit(self, iteration: int) -> None:
+        remaining = self.max_iteration_per_run - iteration
+        if remaining != min(10, self.max_iteration_per_run // 5):
+            return
+        unit = "step" if remaining == 1 else "steps"
+        text = (
+            f"This run has {remaining} agent {unit} remaining. "
+            "Prioritize delivering the requested work now, including any explicitly "
+            "requested commit, before optional checks. Report anything unfinished "
+            "accurately."
+        )
+        self._on_event(
+            MessageEvent(
+                source="environment",
+                llm_message=Message(role="user", content=[TextContent(text=text)]),
+            )
+        )
+
     def _check_stuck_or_nudge(self) -> bool:
         """Nudge once on a repeating action-error streak, else apply is_stuck().
 
@@ -2941,6 +2959,8 @@ class LocalConversation(BaseConversation):
                     # Check for stuck patterns if enabled
                     if self._check_stuck_or_nudge():
                         continue
+                    if not isinstance(self.agent, ACPAgent):
+                        self._warn_near_iteration_limit(iteration)
 
                     # clear the flag before calling agent.step() (user approved)
                     if (
@@ -3219,6 +3239,8 @@ class LocalConversation(BaseConversation):
 
                     if self._check_stuck_or_nudge():
                         continue
+                    if not isinstance(self.agent, ACPAgent):
+                        self._warn_near_iteration_limit(iteration)
 
                     if (
                         self._state.execution_status
