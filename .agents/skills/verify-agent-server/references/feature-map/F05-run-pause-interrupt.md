@@ -42,7 +42,7 @@ Routes: `POST /api/conversations/{conversation_id}/run`,
 - `F05.pause-running-release`: interrupting a paused conversation whose step is still in flight cancels it (`InterruptEvent`), GET catches up to `paused`, and the run slot is free again (a create that needs the slot succeeds).
 - `F05.interrupt-running`: interrupt cancels a hanging model call well within the server's 5 s wait: 200, `paused`, an `InterruptEvent` and no `PauseEvent`, pushed on the events socket.
 - `F05.run-after-interrupt`: after an interrupt, `POST /run` is accepted at once and the resumed run reaches `finished`.
-- `F05.pause-tool-step`: pause while a tool call runs lets that step finish (its observation is recorded), then stops the loop before the next model call: `paused`, one `PauseEvent`, one model request.
+- `F05.pause-tool-step`: pause while a tool call runs returns 200 at once and the status stays `running` until that step finishes (its observation is recorded); then the loop stops before the next model call: `paused`, one `PauseEvent`, one model request, and a later `/run` resumes it to `finished`.
 - `F05.interrupt-tool-call`: interrupt while a tool call runs returns at once: `paused`, an `InterruptEvent`, an `AgentErrorEvent` for the unfinished call (same `tool_call_id`) and no observation; the resumed run sends that error to the model as the tool result and finishes.
 - `F05.run-capacity`: with `max_concurrent_runs` 1, `POST /run` on a second conversation returns 429 while the first holds the slot, leaves it `idle`, and succeeds once the first is interrupted.
 - `F05.stuck-detected`: with `stuck_detection` on (the default), a run whose model repeats the same tool call ends `stuck` after four identical action/observation pairs (four model calls), with no `ConversationErrorEvent`; GET, `status=stuck` search and count and the events socket say `stuck`.
@@ -73,7 +73,9 @@ Routes: `POST /api/conversations/{conversation_id}/run`,
   `POST /api/conversations/{conversation_id}/interrupt` (no body), 200
   `{"success": true}`; 404 for an unknown id. Pause flips `idle` or
   `running` to `paused` and appends a `PauseEvent`; the current step
-  finishes first. Interrupt cancels the
+  finishes first (during a tool step the request returns at once and the
+  flip happens when the step ends; `LocalConversation.pause_pending` is true
+  meanwhile). Interrupt cancels the
   in-flight async run (`InterruptEvent`, synthetic error observations for
   unfinished actions) and falls back to pause when nothing runs.
 - Second views (owned by other families, used here as proof):
@@ -136,7 +138,8 @@ Preconditions:
   `127.0.0.1:9`), an `llm-stub` that hangs every call for 300 s
   (`$HANG_AGENT`), a second hanging stub that `F05.run-after-interrupt` later
   rewrites to call `finish` (`$RESUME_AGENT`), a stub whose model asks for
-  `terminal` `sleep 6 && echo QA_F05_STEP_DONE` (`$STEP_AGENT`), a stub whose
+  `terminal` `sleep 10 && echo QA_F05_STEP_DONE` and that
+  `F05.pause-tool-step` later rewrites to call `finish` (`$STEP_AGENT`), a stub whose
   model asks for `terminal` `sleep 30` and that `F05.interrupt-tool-call`
   later rewrites to call `finish` (`$TOOL_AGENT`), two stubs whose model calls
   `think` with the same thought on every call and that later bullets rewrite
@@ -162,7 +165,7 @@ HANG=$(control-agent-server fixture llm-stub --name qa-f05-hang --step hang:300 
 HANG_AGENT="{\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key\", \"base_url\": \"$HANG/v1\", \"num_retries\": 0}, \"tools\": []}"
 RESUME=$(control-agent-server fixture llm-stub --name qa-f05-resume --step hang:300 --print-path)
 RESUME_AGENT="{\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key\", \"base_url\": \"$RESUME/v1\", \"num_retries\": 0}, \"tools\": []}"
-STEP=$(control-agent-server fixture llm-stub --name qa-f05-step --step 'tool:terminal:{"command":"sleep 6 && echo QA_F05_STEP_DONE"}' --print-path)
+STEP=$(control-agent-server fixture llm-stub --name qa-f05-step --step 'tool:terminal:{"command":"sleep 10 && echo QA_F05_STEP_DONE"}' --print-path)
 STEP_AGENT="{\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key\", \"base_url\": \"$STEP/v1\", \"num_retries\": 0}, \"tools\": [{\"name\": \"terminal\"}]}"
 TOOL=$(control-agent-server fixture llm-stub --name qa-f05-tool --step 'tool:terminal:{"command":"sleep 30"}' --print-path)
 TOOL_AGENT="{\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key\", \"base_url\": \"$TOOL/v1\", \"num_retries\": 0}, \"tools\": [{\"name\": \"terminal\"}]}"
@@ -487,17 +490,19 @@ control-agent-server api GET /api/conversations/count --query status=idle --chec
   `/run` is accepted at once (no lingering 409), the resumed run calls the
   model again and ends `finished` with the stub's `finish` message.
 - **Pause during a tool call (`F05.pause-tool-step`).** `W`'s model asks for
-  `terminal` `sleep 6 && echo QA_F05_STEP_DONE` on every call; the pause
-  lands while the command runs. The socket gets a `full_state` frame on
-  connect, after the pause and when the run ends, so three of them prove the
-  run stopped.
+  `terminal` `sleep 10 && echo QA_F05_STEP_DONE`; the pause lands while the
+  command runs. Then the stub is rewritten to call `finish` and the run
+  resumes.
   ```sh
   control-agent-server conversation send "$W" --text 'hi' --no-run
   control-agent-server ws start "/sockets/events/$W" --name f05-w-step --duration 300
   control-agent-server api POST "/api/conversations/$W/run" --expect 200 --check success eq true
   control-agent-server api GET "/api/conversations/$W/events/count" --query kind=$ACTION_KIND --check . eq 1 --until-ok 30
-  control-agent-server api POST "/api/conversations/$W/pause" --expect 200 --check success eq true --timeout 60 --save F05.pause-tool-step/pause
-  control-agent-server ws read f05-w-step --contains '"key": "full_state"' --expect-min 3 --wait 30
+  control-agent-server api POST "/api/conversations/$W/pause" --expect 200 --check success eq true --expect-max-ms 3000 --timeout 60 --save F05.pause-tool-step/pause
+  control-agent-server api GET "/api/conversations/$W" --check execution_status eq running --save F05.pause-tool-step/get-pending
+  control-agent-server api GET "/api/conversations/$W/events/count" --query kind=$OBSERVATION_KIND --check . eq 0
+  control-agent-server api GET "/api/conversations/$W/events/count" --query kind=$PAUSE_KIND --check . eq 0
+  control-agent-server conversation wait "$W" --until paused --timeout 60
   control-agent-server api GET "/api/conversations/$W" --check execution_status eq paused --save F05.pause-tool-step/get
   control-agent-server api GET "/api/conversations/$W/events/search" --query kind=$OBSERVATION_KIND \
     --check items len-eq 1 --check items.0.observation.content.0.text contains QA_F05_STEP_DONE --save F05.pause-tool-step/observation
@@ -505,12 +510,24 @@ control-agent-server api GET /api/conversations/count --query status=idle --chec
   control-agent-server api GET "/api/conversations/$W/events/count" --query kind=$ACTION_KIND --check . eq 1
   control-agent-server sink read --name qa-f05-step --expect-min 1 --expect-max 1
   control-agent-server ws stop f05-w-step --contains '"key": "execution_status", "value": "paused"' --save F05.pause-tool-step/frames
+  control-agent-server ws read f05-w-step --expect-kind PauseEvent
+  control-agent-server ws read f05-w-step --contains '"key": "full_state"' --expect-min 2
+  control-agent-server fixture llm-stub --name qa-f05-step --step 'tool:finish:{"message":"QA_F05_STEP_RESUMED"}'
+  control-agent-server api POST "/api/conversations/$W/run" --expect 200 --check success eq true
+  control-agent-server conversation wait "$W" --until finished --timeout 60
+  control-agent-server api GET "/api/conversations/$W/agent_final_response" --check response eq QA_F05_STEP_RESUMED --save F05.pause-tool-step/resumed
+  control-agent-server api GET "/api/conversations/$W/events/count" --query kind=$PAUSE_KIND --check . eq 1
+  control-agent-server sink read --name qa-f05-step --expect-min 2 --expect-max 2
   ```
-  The command finishes (its observation holds `QA_F05_STEP_DONE`), then the
-  loop stops: `paused`, one `PauseEvent`, still one action and one model
-  request, and the socket pushed `paused`. Today the `/pause` request itself
-  returns only when the command ends (about 5 s here): the run loop holds the
-  state lock for the whole tool call, and pause waits for it.
+  The `/pause` request answers within 3 s although the command runs for
+  10 s. Until the step ends nothing changes: GET still reads `running`, and
+  there is no observation and no `PauseEvent` yet. When the command finishes
+  (its observation holds `QA_F05_STEP_DONE`) the loop stops before the next
+  model call: `paused`, one `PauseEvent`, still one action and one model
+  request, and the socket pushed `paused` and the `PauseEvent`. The socket
+  carries a `full_state` frame on connect and another when the run ends. The next
+  `/run` resumes and finishes on the stub's `finish`, with no second
+  `PauseEvent`.
 - **Interrupt during a tool call (`F05.interrupt-tool-call`).** `T`'s model
   asks for `terminal` `sleep 30`; the interrupt lands while it runs. Then the
   stub is rewritten to call `finish` and the run resumes.
@@ -668,20 +685,19 @@ control-agent-server api GET /api/conversations/count --query status=idle --chec
 - **Statuses survive the restart (`F05.restart-keeps-status`).** Read-only
   checks after the previous bullet's restart.
   ```sh
-  for CID in "$A" "$B" "$Q" "$R" "$T" "$L" "$M"; do
+  for CID in "$A" "$B" "$Q" "$R" "$T" "$W" "$L" "$M"; do
     control-agent-server api GET "/api/conversations/$CID" --check execution_status eq finished
   done
-  for CID in "$C" "$P" "$G" "$W"; do
+  for CID in "$C" "$P" "$G"; do
     control-agent-server api GET "/api/conversations/$CID" --check execution_status eq paused
   done
   control-agent-server api GET "/api/conversations/$E" --check execution_status eq error --save F05.restart-keeps-status/error
-  control-agent-server api GET /api/conversations/count --query status=paused --check . eq 5 --save F05.restart-keeps-status/paused-count
-  control-agent-server api GET /api/conversations/count --query status=finished --check . eq 7
+  control-agent-server api GET /api/conversations/count --query status=paused --check . eq 4 --save F05.restart-keeps-status/paused-count
+  control-agent-server api GET /api/conversations/count --query status=finished --check . eq 8
   control-agent-server api GET /api/conversations/count --query status=error --check . eq 1
   control-agent-server api GET /api/conversations/count --query status=running --check . eq 0
   ```
-  Seven conversations are `finished`, five `paused` (`C`, `P`, `G`, `W`,
-  `K`), `E` is still the one `error` and nothing is `running`.
+  Eight conversations are `finished`, four `paused` (`C`, `P`, `G`, `K`), `E` is still the one `error` and nothing is `running`.
 - **Crash while running (`F05.restart-hard-running`).** SIGKILL leaves
   `running` on disk.
   ```sh
@@ -725,7 +741,7 @@ control-agent-server api GET /api/conversations/count --query status=idle --chec
   control-agent-server api GET "/api/conversations/$X/events/search" --query kind=$AGENT_ERROR_KIND \
     --check items len-eq 1 --check items.0.tool_call_id eq "$XCALL" --check items.0.recovery_reason eq server_restart \
     --check items.0.classification.kind eq internal --check items.0.classification.retryable eq false \
-    --check items.0.error contains 'A restart occurred while this tool was in progress' --save F05.restart-hard-tool-call/agent-error
+    --check items.0.error contains 'A restart occurred before the tool result was recorded' --save F05.restart-hard-tool-call/agent-error
   XERR=$(control-agent-server api GET "/api/conversations/$X/events/search" --query kind=$AGENT_ERROR_KIND --field items.0.id)
   control-agent-server api GET "/api/conversations/$X/events/$XERR" --check recovery_reason eq server_restart --save F05.restart-hard-tool-call/get-one
   control-agent-server api GET "/api/conversations/$X/events/count" --query kind=$OBSERVATION_KIND --check . eq 0
@@ -735,8 +751,8 @@ control-agent-server api GET /api/conversations/count --query status=idle --chec
   ```
   Before the crash `X` is `running` with one `ActionEvent` and no result.
   After it, `X` is `error` and carries exactly one `AgentErrorEvent`
-  answering `XCALL` ("A restart occurred while this tool was in
-  progress..."), marked `recovery_reason` `server_restart` and classified
+  answering `XCALL` ("A restart occurred before the tool result was
+  recorded..."), marked `recovery_reason` `server_restart` and classified
   `internal`, not retryable, the same on search, get-one and the socket
   replay, and no observation. `T`'s `AgentErrorEvent` from an interrupt has
   no `recovery_reason` (search omits null fields), so a consumer can tell a
@@ -837,9 +853,10 @@ control-agent-server api GET /api/conversations/count --query status=idle --chec
   stays 409 until it does.
 - Pause during a tool call is different: the run loop holds the state lock
   for the whole tool call (it releases it only around model calls), so the
-  `/pause` request itself blocks until the tool returns, then answers 200
-  with the step complete. A consumer with a short HTTP timeout sees a timeout
-  on a pause that later takes effect; `/interrupt` answers at once and turns
+  `/pause` request answers 200 at once but only records a pending pause. The
+  status GET returns stays `running` until the tool returns; then it flips to `paused` with one `PauseEvent`. Wait
+  for `paused` (`conversation wait --until paused`) rather than reading the
+  status right after the pause. `/interrupt` stops the tool at once and turns
   the unfinished call into an `AgentErrorEvent`
   (`F05.pause-tool-step`, `F05.interrupt-tool-call`).
 - `/run` returns before anything happens; observe the outcome with
@@ -865,9 +882,10 @@ control-agent-server api GET /api/conversations/count --query status=idle --chec
   delays the socket's error frames, so wait for them with `ws read --wait`.
 - A run's end is visible on the socket as a `full_state`
   `ConversationStateUpdateEvent`; the server also sends one on connect and
-  after every pause and interrupt. Counting them (`--expect-min`) is how the
-  recipes prove a run ended when no status changes (`F05.run-finished-noop`,
-  `F05.pause-tool-step`).
+  after every pause and interrupt that takes effect at once (not after a
+  pause that waits for a tool step, `F05.pause-tool-step`). Counting them
+  (`--expect-min`) is how the recipes prove a run ended when no status
+  changes (`F05.run-finished-noop`).
 - `stuck` is not an error: no `ConversationErrorEvent`. `/run` on a
   `stuck` conversation resumes it with a fresh detection window (only events
   after the resume count), so a model that keeps repeating itself makes four

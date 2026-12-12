@@ -53,14 +53,9 @@ def select_responses_options(
     else:
         out.setdefault("store", False)
 
-    # Include encrypted reasoning only when the user enables it on the LLM,
-    # and only for stateless calls (store=False). Respect user choice.
-    # Note: include and reasoning are not supported in subscription mode
-    # (the Codex subscription endpoint silently returns empty output when
-    # these parameters are present).
+    supports_reasoning = model_features.supports_reasoning_effort
     if not llm.is_subscription:
         include_list = list(include) if include is not None else []
-        supports_reasoning = model_features.supports_reasoning_effort
 
         if (
             not out.get("store", False)
@@ -72,11 +67,10 @@ def select_responses_options(
         if include_list:
             out["include"] = include_list
 
-        if llm.reasoning_effort and supports_reasoning:
-            out["reasoning"] = {"effort": llm.reasoning_effort}
-            # Optionally include summary if explicitly set (requires verified org)
-            if llm.reasoning_summary:
-                out["reasoning"]["summary"] = llm.reasoning_summary
+    if llm.reasoning_effort and supports_reasoning:
+        out["reasoning"] = {"effort": llm.reasoning_effort}
+        if llm.reasoning_summary and not llm.is_subscription:
+            out["reasoning"]["summary"] = llm.reasoning_summary
 
     # Send prompt_cache_retention only if model supports it
     # Note: prompt_cache_retention is not supported in subscription mode

@@ -113,6 +113,32 @@ await conversation.sendMessage('Create a simple Python script that prints "Hello
 await conversation.run();
 ```
 
+### Short-lived tokens (refreshable credentials)
+
+Instead of a static `apiKey`, pass `apiKeyProvider`: a function (sync or async)
+returning the current credential. It is called for every HTTP request and every
+WebSocket (re)connect, so a refreshed JWT is always used. `authScheme` selects how
+it is sent: `'session-api-key'` (default, `X-Session-API-Key`) or `'bearer'`
+(`Authorization: Bearer`; first-frame `token` on WebSockets).
+
+```typescript
+const workspace = new RemoteWorkspace({
+  host: 'http://localhost:8000',
+  workingDir: '/workspace',
+  apiKeyProvider: () => tokenSource.current(),
+  authScheme: 'bearer',
+});
+```
+
+`apiKeyProvider` takes precedence over `apiKey` on `HttpClient`, `AgentServerClient`,
+`ConversationManager`, `RemoteWorkspace`, the per-endpoint clients,
+`WebSocketCallbackClient`, `BashWebSocketClient` and `ConversationEventStream`.
+A provider that throws or returns an empty value rejects the request with
+`CredentialRefreshError`; a WebSocket reports it through its error callback and
+retries with backoff. Static `apiKey` usage is unchanged.
+
+`CloudClient` keeps its static `apiKey` (a Cloud API bearer key).
+
 ### Loading an Existing Conversation
 
 ```typescript
@@ -546,6 +572,7 @@ Integration tests require a running agent-server in Docker with a mounted worksp
      --name agent-server \
      -p 127.0.0.1:8010:8000 \
      -v /tmp/agent-workspace:/workspace \
+     -e OH_AUTH_DISABLED=true \
      ghcr.io/openhands/agent-server:1.44.0-python --host 0.0.0.0
    ```
 

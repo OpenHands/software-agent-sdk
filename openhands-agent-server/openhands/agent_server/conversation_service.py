@@ -4,6 +4,7 @@ import importlib
 import json
 import logging
 import os
+import time
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
@@ -18,6 +19,7 @@ from weakref import WeakValueDictionary
 import httpx
 from pydantic import BaseModel
 
+from openhands.agent_server.auth import primary_session_api_key
 from openhands.agent_server.config import ACPSkillSourcing, Config, WebhookSpec
 from openhands.agent_server.conversation_lease import (
     DEFAULT_LEASE_TTL_SECONDS,
@@ -83,6 +85,8 @@ from openhands.agent_server.telemetry import (
     get_telemetry_sink,
 )
 from openhands.agent_server.telemetry.sanitizer import model_family, safe_token
+from openhands.agent_server.title_executor import TitleExecutor
+from openhands.agent_server.trajectory_upload import TrajectoryUploader
 from openhands.agent_server.utils import safe_rmtree, utc_now
 from openhands.sdk import LLM, Event, Message, TextContent
 from openhands.sdk.agent import ACPAgent
@@ -99,6 +103,7 @@ from openhands.sdk.conversation.state import (
 )
 from openhands.sdk.conversation.title_utils import (
     extract_message_text,
+    generate_fallback_title,
     generate_title_from_message,
 )
 from openhands.sdk.conversation.types import (
@@ -123,6 +128,12 @@ from openhands.sdk.mcp.utils import MCPToolProvider
 from openhands.sdk.observability import OPERATION_METADATA_KEY, observe
 from openhands.sdk.tool.client_tool import register_client_tools
 from openhands.sdk.tool.registry import get_tool_module_qualnames, is_tool_available
+from openhands.sdk.trajectory.capture import (
+    bind_capture,
+    capture_enabled,
+    delete_journals,
+    suppress_capture,
+)
 from openhands.sdk.utils.cipher import Cipher
 from openhands.sdk.utils.pydantic_secrets import cipher_context, client_context
 from openhands.sdk.workspace import LocalWorkspace
@@ -643,12 +654,13 @@ class ConversationService:
     )
     _lease_renewal_task: asyncio.Task | None = field(default=None, init=False)
     _eviction_task: asyncio.Task | None = field(default=None, init=False)
+    _trajectory_uploader: TrajectoryUploader | None = field(default=None, init=False)
     # Set by get_instance(), once the projects store has its config: catch up
     # on coordinator updates a restart left undelivered.
     reconcile_projects_on_start: bool = False
     projects: ProjectService = field(init=False)
     _run_executor: ThreadPoolExecutor | None = field(default=None, init=False)
-    _auto_title_executor: ThreadPoolExecutor | None = field(default=None, init=False)
+    _title_executor: TitleExecutor | None = field(default=None, init=False)
     _run_semaphore: asyncio.Semaphore | None = field(default=None, init=False)
     _credential_bindings: dict[UUID, dict[str, VersionedCredentialBinding]] = field(
         default_factory=dict, init=False
@@ -1987,8 +1999,8 @@ class ConversationService:
     async def interrupt_conversation(self, conversation_id: UUID) -> bool:
         """Immediately cancel an in-flight LLM call for a conversation.
 
-        Unlike :meth:`pause_conversation`, which waits for the current
-        LLM request to finish, this cancels the running ``arun()`` task
+        Unlike :meth:`pause_conversation`, which lets the current step
+        finish, this cancels the running ``arun()`` task
         so the interruption takes effect mid-stream.
         """
         event_service = await self._get_or_load_event_service(conversation_id)
@@ -2052,6 +2064,7 @@ class ConversationService:
                         self._delete_broken_conversation_dir, conversation_id
                     ):
                         return False
+                    await self._upload_then_delete_journals(conversation_id)
                     event_services.pop(conversation_id, None)
                     self._broken_metadata.pop(conversation_id, None)
                     self._conversation_records.pop(conversation_id, None)
@@ -2060,10 +2073,11 @@ class ConversationService:
                 if event_service is None and record is None:
                     return False
 
-            event_service = await self._get_or_load_event_service_locked(
-                conversation_id,
-                require_runtime_bindings=False,
-            )
+            with suppress_capture():
+                event_service = await self._get_or_load_event_service_locked(
+                    conversation_id,
+                    require_runtime_bindings=False,
+                )
             if event_service is None:
                 return False
 
@@ -2110,6 +2124,7 @@ class ConversationService:
                 event_service.conversation_dir,
                 f"conversation directory for {conversation_id}",
             )
+            await self._upload_then_delete_journals(conversation_id)
             worktree_dir = self._worktree_dir(event_service.stored)
             # Forks share their source's worktree; the last one deleted removes it.
             if worktree_dir is not None and not any(
@@ -2186,9 +2201,10 @@ class ConversationService:
         return True
 
     async def list_tagged_conversations(
-        self, key: str, value: str
+        self, key: str, value: str | None = None
     ) -> list[tuple[StoredConversation, ConversationExecutionStatus]]:
-        """Return conversations whose tag ``key`` equals ``value``.
+        """Return conversations whose tag ``key`` equals ``value``, or that
+        carry ``key`` with any value when ``value`` is ``None``.
 
         Reads the in-memory catalog with refreshed execution statuses, as the
         status-filtered search does, so no full ``ConversationState`` is
@@ -2202,7 +2218,11 @@ class ConversationService:
         matches = [
             (record.stored, record.execution_status)
             for record in self._conversation_records.values()
-            if record.stored.tags.get(key) == value
+            if (
+                key in record.stored.tags
+                if value is None
+                else record.stored.tags.get(key) == value
+            )
             and record.execution_status != ConversationExecutionStatus.DELETING
         ]
         matches.sort(key=lambda item: item[0].updated_at, reverse=True)
@@ -2319,7 +2339,10 @@ class ConversationService:
             fork_agent = cast(AgentBase, fork_conv.agent)
             fork_workspace = fork_conv.workspace
             fork_conv.delete_on_close = False
-            fork_conv.close()
+            if capture_enabled():
+                await asyncio.to_thread(fork_conv.close)
+            else:
+                fork_conv.close()
 
             # _start_event_service will resume from the persisted fork directory.
             # Copy the source's stored metadata so request-level configuration
@@ -2503,10 +2526,7 @@ class ConversationService:
             max_workers=self.max_concurrent_runs,
             thread_name_prefix="conversation-run",
         )
-        self._auto_title_executor = ThreadPoolExecutor(
-            max_workers=4,
-            thread_name_prefix="autotitle",
-        )
+        self._title_executor = TitleExecutor()
         self._run_semaphore = asyncio.Semaphore(self.max_concurrent_runs)
         self._event_services = {}
         self._conversation_records, self._broken_metadata = await asyncio.to_thread(
@@ -2551,6 +2571,7 @@ class ConversationService:
         if self.reconcile_projects_on_start:
             self.projects.catch_up()
 
+        self._trajectory_uploader = TrajectoryUploader.start(self.session_api_key)
         return self
 
     async def _renew_all_leases_loop(self) -> None:
@@ -2571,6 +2592,13 @@ class ConversationService:
                     await asyncio.to_thread(event_service.renew_lease)
         except asyncio.CancelledError:
             raise
+
+    async def _upload_then_delete_journals(self, conversation_id: UUID) -> None:
+        if self._trajectory_uploader is not None:
+            await self._trajectory_uploader.flush(
+                _DELETE_UPLOAD_SECONDS, conversation_id.hex
+            )
+        await _delete_journals(conversation_id)
 
     async def _evict_idle_conversations_loop(self) -> None:
         """Periodically evict conversations idle beyond the TTL."""
@@ -2607,36 +2635,92 @@ class ConversationService:
                 and event_service.is_idle_evictable()
             ]
             for conversation_id in to_evict:
-                event_service = event_services.pop(conversation_id, None)
-                if event_service is None:
-                    continue
-                # Preserve runtime-only state so rehydration is faithful:
-                # sync the catalog to the current stored (switch_acp_model /
-                # secret updates replace it) and hand back credential bindings
-                # (close() clears them).
-                record = self._conversation_records.get(conversation_id)
-                if record is not None:
-                    record.stored = event_service.stored
-                    record.cached_info = None
-                bindings = dict(event_service.credential_bindings)
-                try:
-                    await event_service.__aexit__(None, None, None)
-                except Exception:
-                    logger.warning(
-                        "Failed to evict idle conversation %s",
-                        conversation_id,
-                        exc_info=True,
-                    )
-                else:
+                if await self._unload_locked(conversation_id):
                     logger.info(
                         "Evicted idle conversation %s (idle >= %.0fs)",
                         conversation_id,
                         ttl_seconds,
                     )
-                if bindings:
-                    pending = self._credential_bindings.setdefault(conversation_id, {})
-                    for secret_name, binding in bindings.items():
-                        pending.setdefault(secret_name, binding)
+
+    async def _unload_locked(self, conversation_id: UUID) -> bool:
+        """Close a loaded conversation, keeping its record so it re-hydrates."""
+        event_services = self._event_services
+        if event_services is None:
+            return False
+        event_service = event_services.pop(conversation_id, None)
+        if event_service is None:
+            return False
+        # Preserve runtime-only state so rehydration is faithful:
+        # sync the catalog to the current stored (switch_acp_model /
+        # secret updates replace it) and hand back credential bindings
+        # (close() clears them).
+        record = self._conversation_records.get(conversation_id)
+        if record is not None:
+            record.stored = event_service.stored
+            record.cached_info = None
+        bindings = dict(event_service.credential_bindings)
+        try:
+            await event_service.__aexit__(None, None, None)
+        except Exception:
+            logger.warning(
+                "Failed to unload conversation %s", conversation_id, exc_info=True
+            )
+            closed = False
+        else:
+            closed = True
+        if bindings:
+            pending = self._credential_bindings.setdefault(conversation_id, {})
+            for secret_name, binding in bindings.items():
+                pending.setdefault(secret_name, binding)
+        return closed
+
+    async def unload_conversations(self, seconds: float) -> tuple[int, int]:
+        """Close every loaded conversation and upload its trajectory journals.
+
+        Each conversation's journals are sent as soon as it closes. Returns how
+        many conversations closed and how many journals still hold rows Cloud
+        has not acknowledged. Conversations re-hydrate on access.
+        """
+        deadline = time.monotonic() + seconds
+        uploader = self._trajectory_uploader
+        sends: list[asyncio.Task[int]] = []
+
+        async def close_and_send(conversation_id: UUID) -> bool:
+            closed = await self._unload_locked(conversation_id)
+            if uploader is not None:
+                remaining = max(0.0, deadline - time.monotonic())
+                sends.append(
+                    asyncio.create_task(uploader.flush(remaining, conversation_id.hex))
+                )
+            return closed
+
+        async with self._exclusive_lifecycle():
+            event_services = self._event_services
+            if event_services is None:
+                raise ServiceInactive()
+            loaded = [
+                (conversation_id, event_service)
+                for conversation_id, event_service in event_services.items()
+                if event_service.is_open()
+            ]
+            await asyncio.gather(
+                *[
+                    event_service.close_connections(*SERVER_SHUTDOWN_WS_CLOSE)
+                    for _, event_service in loaded
+                ],
+                return_exceptions=True,
+            )
+            closed = await asyncio.gather(
+                *[close_and_send(conversation_id) for conversation_id, _ in loaded]
+            )
+        # Awaited outside the lock: loads must not wait for uploads.
+        for send in await asyncio.gather(*sends, return_exceptions=True):
+            if isinstance(send, Exception):
+                logger.error("Trajectory upload failed after unload", exc_info=send)
+        pending = 0
+        if uploader is not None:
+            pending = await uploader.flush(max(0.0, deadline - time.monotonic()))
+        return sum(closed), pending
 
     async def __aexit__(self, exc_type, exc_value, traceback):
         await self.projects.close()
@@ -2700,12 +2784,15 @@ class ConversationService:
                 self._event_services = None
                 self._conversation_records = {}
                 self._credential_bindings = {}
+        if self._trajectory_uploader is not None:
+            await self._trajectory_uploader.close()
+            self._trajectory_uploader = None
         if self._run_executor is not None:
             self._run_executor.shutdown(wait=False)
             self._run_executor = None
-        if self._auto_title_executor is not None:
-            self._auto_title_executor.shutdown(wait=False, cancel_futures=True)
-            self._auto_title_executor = None
+        if self._title_executor is not None and not failures:
+            self._title_executor.shutdown(wait=False, cancel_futures=True)
+            self._title_executor = None
         if failures:
             assert self._event_services is not None
             for event_service in self._event_services.values():
@@ -2730,9 +2817,7 @@ class ConversationService:
         return ConversationService(
             conversations_dir=config.conversations_path,
             webhook_specs=config.webhooks,
-            session_api_key=(
-                config.session_api_keys[0] if config.session_api_keys else None
-            ),
+            session_api_key=primary_session_api_key(config),
             cipher=config.cipher,
             mcp_tool_provider=create_settings_backed_mcp_tool_provider(
                 config, stores.settings
@@ -2786,6 +2871,7 @@ class ConversationService:
         if gateway_run:
             event_service._active_gateway_runs += 1
         event_service._run_executor = self._run_executor
+        event_service._title_executor = self._title_executor
         event_service._run_semaphore = self._run_semaphore
 
         try:
@@ -2805,7 +2891,6 @@ class ConversationService:
                         llm_profile_store=(
                             self.stores.llm_profiles if self.stores else None
                         ),
-                        executor=self._auto_title_executor,
                     )
                 )
             await self._maybe_subscribe_telemetry(
@@ -2970,6 +3055,14 @@ class _EventSubscriber(Subscriber):
         update_last_execution_time()
 
 
+_DELETE_UPLOAD_SECONDS = 5.0
+
+
+async def _delete_journals(conversation_id: UUID) -> None:
+    if capture_enabled():
+        await asyncio.to_thread(delete_journals, str(conversation_id))
+
+
 @observe(
     name="conversation.generate_title",
     ignore_inputs=["conversation", "llm", "on_error"],
@@ -2988,20 +3081,15 @@ def _generate_title_traced(
     call_context = (
         conversation.get_llm_call_context() if conversation else LLMCallContext()
     )
-    return generate_title_from_message(
-        message,
-        llm,
-        max_length,
-        call_context=call_context,
-        on_error=on_error,
-        prompt=prompt,
-    )
-
-
-_AUTO_TITLE_EXECUTOR = ThreadPoolExecutor(
-    max_workers=4,
-    thread_name_prefix="autotitle",
-)
+    with bind_capture(conversation):
+        return generate_title_from_message(
+            message,
+            llm,
+            max_length,
+            call_context=call_context,
+            on_error=on_error,
+            prompt=prompt,
+        )
 
 
 @dataclass
@@ -3010,19 +3098,11 @@ class AutoTitleSubscriber(Subscriber):
     # Where ``title_llm_profile`` is looked up; ``None`` leaves titling to the
     # agent's own LLM.
     llm_profile_store: LLMProfileStore | None = None
-    # Dedicated executor so slow or retrying title LLM calls cannot starve
-    # asyncio's default ThreadPoolExecutor (used by POST /api/conversations
-    # and other request handlers).
-    executor: ThreadPoolExecutor | None = None
 
     async def __call__(self, event: Event) -> None:
         # Only act on incoming user messages
         if not isinstance(event, MessageEvent) or event.source != "user":
             return
-        # Guard: skip if a title was already set (e.g. by a concurrent task)
-        if self.service.stored.title is not None:
-            return
-
         # Extract the message text now, before spawning the background task,
         # to avoid a race where the event hasn't been persisted to the events
         # list yet when title generation tries to read it.
@@ -3030,46 +3110,35 @@ class AutoTitleSubscriber(Subscriber):
         if not message_text:
             return
 
-        # Precedence: title_llm_profile (if configured and loads) → agent.llm →
-        # truncation. This keeps auto-titling non-breaking for consumers who
-        # don't configure title_llm_profile.
         conversation = self.service._conversation
-        title_llm = await run_store(self._load_title_llm)
-        if title_llm is None:
-            title_llm = conversation.agent.llm if conversation else None
 
-        # Surface an LLM failure during auto-titling to the UI (issue #16686);
-        # generation itself stays non-fatal and falls back to truncation.
         def _on_title_error(exc: Exception) -> None:
-            self.service._publish_error_event_sync(exc)
+            if not self.service._closing and self.service.stored.title is None:
+                self.service._publish_error_event_sync(exc)
 
-        async def _generate_and_save() -> None:
-            try:
-                loop = asyncio.get_running_loop()
-                title = await loop.run_in_executor(
-                    self.executor or _AUTO_TITLE_EXECUTOR,
-                    _generate_title_traced,
-                    conversation,
-                    message_text,
-                    title_llm,
-                    50,
-                    _on_title_error,
-                    self.service.stored.prompt,
-                )
-                if title and self.service.stored.title is None:
-                    await self.service.save_meta(
-                        self.service.stored.model_copy(
-                            update={"title": title, "updated_at": utc_now()}
-                        )
-                    )
-            except Exception:
-                logger.warning(
-                    f"Auto-title generation failed for "
-                    f"conversation {self.service.stored.id}",
-                    exc_info=True,
-                )
+        def _generate(title_llm: LLM | None) -> str | None:
+            if self.service.stored.title is not None:
+                return None
+            return _generate_title_traced(
+                conversation,
+                message_text,
+                title_llm,
+                50,
+                _on_title_error,
+                self.service.stored.prompt,
+            )
 
-        asyncio.create_task(_generate_and_save())
+        async def _generate_with_profile() -> str | None:
+            title_llm = await run_store(self._load_title_llm)
+            if title_llm is None and conversation is not None:
+                title_llm = conversation.agent.llm
+            title = await self.service._run_title(
+                partial(_generate, title_llm),
+                allow_queue=True,
+            )
+            return title if title is not None else generate_fallback_title(message_text)
+
+        self.service.schedule_auto_title(_generate_with_profile)
 
     def _load_title_llm(self) -> LLM | None:
         """Load the LLM for title generation from profile store.
@@ -3084,7 +3153,8 @@ class AutoTitleSubscriber(Subscriber):
             return None
 
         try:
-            return self.llm_profile_store.load(profile_name, cipher=self.service.cipher)
+            store = self.llm_profile_store.with_cipher(self.service.cipher)
+            return store.load(profile_name)
         except (FileNotFoundError, ValueError) as e:
             logger.warning(
                 f"Failed to load title LLM profile '{profile_name}': {e}. "

@@ -22,7 +22,7 @@ Examples: `examples/01_standalone_sdk/33_hooks/main.py`, `examples/01_standalone
 - `S10.user-prompt-context`: `additionalContext` from `UserPromptSubmit` hooks is appended to the message's `extended_content`, reaches the LLM message, and is persisted in the stored event. Unit: `tests/sdk/hooks/test_integration.py::TestAdditionalContextInjection`, `::TestLocalConversationHookCallbackWiring`. Example: `examples/01_standalone_sdk/33_hooks/main.py` (demo 3, `inject_git_context.sh`). Real-LLM: none.
 - `S10.user-prompt-block`: a blocking `UserPromptSubmit` hook records the message in `state.blocked_messages`; the next agent step pops it and finishes the run without calling the LLM. Unit: `tests/sdk/hooks/test_integration.py::TestUserPromptSubmitBlocking`, `tests/sdk/test_agent_step_bounded_scan.py`. Example: none. Real-LLM: none.
 - `S10.blocked-state-persistence`: `blocked_actions` and `blocked_messages` survive a persisted conversation's resume, and removals persist too. Unit: `tests/sdk/hooks/test_integration.py::TestBlockedStatePersistence`, `tests/sdk/conversation/local/test_state_serialization.py`. Example: none. Real-LLM: none.
-- `S10.stop-hook`: when the agent finishes, `Stop` hooks run; a deny (exit 2 or `decision: deny`) injects the hooks' `additionalContext` (or the reason) as an environment message and sets the conversation back to running; a hook error allows the stop. Unit: `tests/sdk/hooks/test_integration.py::TestStopHookIntegration`, `::TestStopHookConversationIntegration::test_stop_hook_denial_injects_feedback_and_continues`, `tests/sdk/hooks/test_manager.py::TestHookManager::test_run_stop_blocked_means_continue`. Example: `examples/01_standalone_sdk/33_hooks/main.py` (`require_summary.sh`), `examples/01_standalone_sdk/51_agent_hooks/main.py` (quality reviewer). Real-LLM: none.
+- `S10.stop-hook`: when the agent finishes, `Stop` hooks run; a deny (exit 2 or `decision: deny`) injects the hooks' `additionalContext` (or the reason) as an environment message and sets the conversation back to running; a hook error allows the stop. Under `arun()` the Stop hook process runs in a worker thread with the conversation state lock released, so a slow Stop hook blocks neither the event loop nor another thread that takes the state lock, and its result is applied once the lock is taken again. Unit: `tests/sdk/hooks/test_stop_hook_arun.py`, `tests/sdk/hooks/test_integration.py::TestStopHookIntegration`, `::TestStopHookConversationIntegration::test_stop_hook_denial_injects_feedback_and_continues`, `tests/sdk/hooks/test_manager.py::TestHookManager::test_run_stop_blocked_means_continue`. Example: `examples/01_standalone_sdk/33_hooks/main.py` (`require_summary.sh`), `examples/01_standalone_sdk/51_agent_hooks/main.py` (quality reviewer). Real-LLM: none.
 - `S10.session-start`: `SessionStart` hooks run once when the conversation first initializes (first `send_message()`/`run()`), and emit a `HookExecutionEvent`. Unit: `tests/sdk/hooks/test_integration.py::TestHookExecutionEventEmission::test_hook_execution_event_emitted_for_session_start`, `tests/sdk/hooks/test_manager.py::TestHookManager::test_run_session_start`. Example: none. Real-LLM: none.
 - `S10.session-end-on-close`: `conversation.close()` runs `SessionEnd` hooks, then kills leftover async hook processes. Unit: **none (untested)** at the conversation level; `tests/sdk/hooks/test_manager.py::TestAsyncHookManager::test_session_end_runs_hooks_before_cleanup` covers only `HookManager.run_session_end`. Example: none. Real-LLM: none.
 - `S10.execution-events`: each hook run emits a `HookExecutionEvent` (`hook_event_type`, `hook_command`, `tool_name`, `success`, `blocked`, `exit_code`, `stdout`, `stderr`, `reason`, `additional_context`, `error`, `action_id` or `message_id`, `hook_input`) unless `emit_hook_events=False`. Unit: `tests/sdk/hooks/test_integration.py::TestHookExecutionEventEmission`. Example: `examples/01_standalone_sdk/51_agent_hooks/main.py` (prints them). Real-LLM: none.
@@ -72,6 +72,16 @@ Preconditions:
     --check stored_hook_config_events len-eq 6
   ```
   The blocked `rm -rf` becomes a `UserRejectObservation` with `rejection_source="hook"` while the `file_editor` call of the same response still runs; the `/file_.*/` matcher fires only for `file_editor`; the exit-1 hook is a logged failure that blocks nothing; the async hook got the event on stdin and its `sleep` is gone once `close()` ran `SessionEnd`; the hook's `additionalContext` is in the saved user message and in the first LLM request; the first finish is sent back with `[Stop hook feedback] Create done.txt first.`.
+- **A slow Stop hook under `arun()` (`S10.stop-hook`).** A command Stop hook sleeps 3 s, denies the first stop with `additionalContext` and allows the second; the scripted agent finishes twice under `await conversation.arun()`. A ticker coroutine on the same loop records the longest gap between its 50 ms ticks, and a plain thread takes `conversation.state` 0.3 s into the first hook run.
+  ```sh
+  export SDK_VERIFY_RUN=$(control-sdk new --field run)
+  control-sdk program S10/arun_stop_hook \
+    --check status eq finished --check hook_runs eq 2 --check run_seconds ge 6 \
+    --check max_tick_gap_s lt 1 --check lock_wait_s lt 1 \
+    --check stop_blocked.0 eq true --check stop_blocked.1 eq false \
+    --check stop_feedback.0 eq "[Stop hook feedback] Write a summary first." --check llm_calls eq 2
+  ```
+  The event loop keeps ticking and the state lock is free while the first 3 s hook runs; the denial still sends the agent back for a second turn, and the second stop ends the run `finished`.
 - **A denied prompt across a resume (`S10.user-prompt-block`, `S10.*-state-persistence`).** A `UserPromptSubmit` hook (`deny_secret_prompt.sh`, exit 2) blocks a message; the program closes, reopens the persisted conversation with a model that has nothing scripted (any LLM call would raise), runs it, and reopens once more. An action id the program marks with `state.block_action(...)` rides along to show `blocked_actions` persists too.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)
@@ -82,6 +92,15 @@ Preconditions:
     --check blocked_after_run eq 0 --check action_block_after_pop eq false \
     --check user_prompt_hook_blocked.0 eq true --check hook_message_id_set eq true
   ```
+- **Context and a deny on one prompt (`S10.user-prompt-context`, `S10.user-prompt-block`).** The same program with `--arg with-context`: `add_context.sh` runs before `deny_secret_prompt.sh` on the same `UserPromptSubmit` matcher, so one message both gets context and is denied.
+  ```sh
+  export SDK_VERIFY_RUN=$(control-sdk new --field run)
+  control-sdk program S10/blocked_prompt --arg with-context \
+    --check message_has_context eq true --check user_prompt_hook_blocked.1 eq true \
+    --check blocked_id_is_message_id eq true --check hooks_after_message eq true \
+    --check run_error missing --check execution_status eq finished --check blocked_after_run eq 0
+  ```
+  Expected: injecting `additionalContext` keeps the message's `id` and `timestamp`, so the block is recorded under the id the agent step looks up (`last_user_message_id`), the run finishes without an LLM call, and the hook events are not older than the message. Known failure (reproduced 2026-12-06, [#7302](https://github.com/OpenHands/software-agent-sdk/issues/7302)): `HookEventProcessor._handle_user_prompt_submit` rebuilds the `MessageEvent` with a new id and timestamp to add the context, while the block and the hook events carry the original id, so `blocked_id_is_message_id` and `hooks_after_message` are false, the step finds no block and calls the model (`run_error` is `TestLLM: no more scripted responses`, `execution_status` `error`), and `blocked_after_run` stays 1. Fix proposed in [#7303](https://github.com/OpenHands/software-agent-sdk/pull/7303).
 - **A command hook and the conversation's secrets (`S10.command-exec`).** `programs/S10/hook_secrets.py`: `Conversation(secrets={"VERIFY_HOOK_SECRET": ...}, hook_config=...)` with a `PreToolUse(terminal)` command hook, and a scripted terminal call; both run `test -n "$VERIFY_HOOK_SECRET"` and print `SET` or `UNSET`, never the value.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)
