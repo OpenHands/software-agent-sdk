@@ -3256,6 +3256,40 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             return self.inline_image_urls
         return self._model_features().requires_inline_image_data
 
+    def _strip_prefix_modified_thinking_blocks(self, messages: list[Message]) -> None:
+        """Drop invalidated prefix-bound thinking blocks on detached chat copies.
+
+        Adaptive-thinking Anthropic models bind ``thinking`` and
+        ``redacted_thinking`` signatures to the exact preceding conversation
+        prefix and reject replayed blocks after condensation rewrites earlier
+        history. Manual extended-thinking models instead require thinking blocks
+        on active tool-use turns and do not enforce prefix binding.
+        """
+        if self._model_features().thinking_mode != "adaptive":
+            return
+
+        stripped_messages = 0
+        stripped_blocks = 0
+        for message in messages:
+            if (
+                message.role == "assistant"
+                and message._prefix_modified_thinking
+                and message.thinking_blocks
+            ):
+                stripped_messages += 1
+                stripped_blocks += len(message.thinking_blocks)
+                message.thinking_blocks = []
+
+        if stripped_blocks > 0:
+            logger.warning(
+                "Dropped %d thinking block(s) across %d post-condensation "
+                "message(s) for model %s to satisfy prefix-bound thinking "
+                "signature validation.",
+                stripped_blocks,
+                stripped_messages,
+                self.model,
+            )
+
     def _begin_chat_messages(
         self, messages: list[Message]
     ) -> tuple[list[Message], bool]:
@@ -3267,6 +3301,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         without duplicating the boilerplate.
         """
         messages = copy.deepcopy(messages)
+        self._strip_prefix_modified_thinking_blocks(messages)
         if self.is_caching_prompt_active():
             self._apply_prompt_caching(messages)
         messages = self._apply_proxy_system_identity(messages)

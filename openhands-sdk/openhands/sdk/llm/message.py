@@ -6,7 +6,14 @@ from typing import Annotated, Any, ClassVar, Literal
 from litellm import ChatCompletionMessageToolCall, ResponseFunctionToolCall
 from litellm.types.responses.main import OutputFunctionToolCall
 from litellm.types.utils import Message as LiteLLMMessage
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    field_validator,
+    model_validator,
+)
 
 from openhands.sdk.llm._message_normalization import (
     ChatMessageMetadata,
@@ -257,6 +264,30 @@ class Message(BaseModel):
     )
 
     model_config = ConfigDict(extra="ignore")
+
+    # Transient request-only flag set when this message's thinking_blocks were
+    # produced before a condensation/prefix edit. Never serialized or compared
+    # for value equality so storage and Message equality semantics stay intact.
+    _prefix_modified_thinking: bool = PrivateAttr(default=False)
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Message):
+            return NotImplemented
+        if type(self) is not type(other):
+            return False
+        if (self.__pydantic_extra__ or {}) != (other.__pydantic_extra__ or {}):
+            return False
+        self_private = {
+            k: v
+            for k, v in (self.__pydantic_private__ or {}).items()
+            if k != "_prefix_modified_thinking"
+        }
+        other_private = {
+            k: v
+            for k, v in (other.__pydantic_private__ or {}).items()
+            if k != "_prefix_modified_thinking"
+        }
+        return self_private == other_private and self.__dict__ == other.__dict__
 
     @model_validator(mode="before")
     @classmethod
