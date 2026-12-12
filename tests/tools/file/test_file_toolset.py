@@ -534,3 +534,26 @@ def test_file_edit_and_write_atomic_on_replace_failure(
     assert write_obs.is_error
     assert target.read_text(encoding="utf-8") == "original = 1\n"
     assert [p.name for p in tmp_path.iterdir()] == ["important.py"]
+
+
+def test_get_default_agent_uses_model_defaults() -> None:
+    from openhands.sdk.agent.model_defaults import CONCISE_FLAT_FILE_PROMPT
+    from openhands.tools.preset.default import get_default_agent
+
+    ds_agent = get_default_agent(
+        llm=LLM(model="deepseek/deepseek-v3.2", usage_id="ds"), cli_mode=True
+    )
+    assert [t.name for t in ds_agent.tools] == ["terminal", "file_tool_set"]
+    assert ds_agent.system_prompt_filename == CONCISE_FLAT_FILE_PROMPT
+    assert ds_agent.include_action_summary is False
+
+    claude_agent = get_default_agent(
+        llm=LLM(model="claude-sonnet-4-5", usage_id="claude"), cli_mode=True
+    )
+    assert [t.name for t in claude_agent.tools] == [
+        "terminal",
+        "file_editor",
+        "task_tracker",
+    ]
+    assert claude_agent.system_prompt_filename == "system_prompt.j2"
+    assert claude_agent.include_action_summary is True

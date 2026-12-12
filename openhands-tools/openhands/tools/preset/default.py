@@ -4,6 +4,10 @@ from pathlib import Path
 from typing import Any
 
 from openhands.sdk import Agent, agent_definition_to_factory, load_agents_from_dir
+from openhands.sdk.agent.model_defaults import (
+    ModelAgentDefaults,
+    get_agent_defaults_for_llm,
+)
 from openhands.sdk.context.condenser import default_condenser
 from openhands.sdk.context.condenser.base import CondenserBase
 from openhands.sdk.llm.llm import LLM
@@ -17,7 +21,11 @@ from openhands.sdk.tool.registry import list_registered_tools, register_tool
 logger = get_logger(__name__)
 
 
-def register_default_tools(enable_browser: bool = True) -> None:
+def register_default_tools(
+    enable_browser: bool = True,
+    *,
+    model_defaults: ModelAgentDefaults | None = None,
+) -> None:
     """Register the default set of tools."""
     # Tools are now automatically registered when imported
     from openhands.tools.file_editor import FileEditorTool
@@ -28,6 +36,11 @@ def register_default_tools(enable_browser: bool = True) -> None:
     logger.debug(f"Tool: {FileEditorTool.name} registered.")
     logger.debug(f"Tool: {TaskTrackerTool.name} registered.")
 
+    if model_defaults is not None and "file_tool_set" in model_defaults.file_tools:
+        from openhands.tools.file import FileToolSet
+
+        logger.debug(f"Tool: {FileToolSet.name} registered.")
+
     if enable_browser:
         from openhands.tools.browser_use import BrowserToolSet
 
@@ -37,6 +50,8 @@ def register_default_tools(enable_browser: bool = True) -> None:
 def get_default_tools(
     enable_browser: bool = True,
     enable_sub_agents: bool = False,
+    *,
+    model_defaults: ModelAgentDefaults | None = None,
 ) -> list[Tool]:
     """Get the default set of tool specifications for the standard experience.
 
@@ -44,19 +59,29 @@ def get_default_tools(
         enable_browser: Whether to include browser tools.
         enable_sub_agents: Whether to include the TaskToolSet for
             sub-agent delegation.
+        model_defaults: Optional resolved :class:`ModelAgentDefaults` to select
+            model-appropriate file tools and task tracker inclusion.
     """
-    register_default_tools(enable_browser=enable_browser)
+    register_default_tools(enable_browser=enable_browser, model_defaults=model_defaults)
 
     # Import tools to access their name attributes
     from openhands.tools.file_editor import FileEditorTool
     from openhands.tools.task_tracker import TaskTrackerTool
     from openhands.tools.terminal import TerminalTool
 
-    tools = [
-        Tool(name=TerminalTool.name),
-        Tool(name=FileEditorTool.name),
-        Tool(name=TaskTrackerTool.name),
-    ]
+    if model_defaults is None:
+        tools = [
+            Tool(name=TerminalTool.name),
+            Tool(name=FileEditorTool.name),
+            Tool(name=TaskTrackerTool.name),
+        ]
+    else:
+        tools = [
+            Tool(name=TerminalTool.name),
+            *(Tool(name=name) for name in model_defaults.file_tools),
+        ]
+        if model_defaults.include_task_tracker:
+            tools.append(Tool(name=TaskTrackerTool.name))
     if enable_browser:
         from openhands.tools.browser_use import BrowserToolSet
 
@@ -78,11 +103,19 @@ def get_default_agent(
     cli_mode: bool = False,
     finish_tool_response_schema: Any | None = None,
 ) -> Agent:
+    model_defaults = get_agent_defaults_for_llm(llm)
     tools = get_default_tools(
         # Disable browser tools in CLI mode
         enable_browser=not cli_mode,
+        model_defaults=model_defaults,
     )
-    agent_kwargs: dict[str, Any] = {}
+    agent_kwargs: dict[str, Any] = {
+        "system_prompt_filename": model_defaults.system_prompt_filename,
+        "include_action_summary": model_defaults.include_action_summary,
+        "include_security_risk_prediction": (
+            model_defaults.include_security_risk_prediction
+        ),
+    }
     if finish_tool_response_schema is not None:
         if FinishTool.__name__ not in list_registered_tools():
             register_tool(FinishTool.__name__, FinishTool)

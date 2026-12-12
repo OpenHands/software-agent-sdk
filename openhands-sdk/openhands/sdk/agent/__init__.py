@@ -4,6 +4,12 @@ from typing import TYPE_CHECKING
 
 from openhands.sdk.agent.agent import Agent
 from openhands.sdk.agent.base import AgentBase
+from openhands.sdk.agent.model_defaults import (
+    CONCISE_FLAT_FILE_PROMPT,
+    ModelAgentDefaults,
+    get_agent_defaults,
+    get_agent_defaults_for_llm,
+)
 
 
 if TYPE_CHECKING:
@@ -25,4 +31,8 @@ __all__ = [
     "Agent",
     "AgentBase",
     "ACPAgent",
+    "CONCISE_FLAT_FILE_PROMPT",
+    "ModelAgentDefaults",
+    "get_agent_defaults",
+    "get_agent_defaults_for_llm",
 ]

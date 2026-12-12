@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from openhands.sdk import Agent
+from openhands.sdk.agent.model_defaults import CONCISE_FLAT_FILE_PROMPT
 from openhands.sdk.context.condenser import default_condenser
 from openhands.sdk.context.condenser.base import CondenserBase
 from openhands.sdk.llm.llm import LLM
@@ -106,8 +107,9 @@ def get_flat_file_agent(
         llm: Language model for the agent and condenser.
         cli_mode: Disable browser tools and enable CLI prompt conventions.
         concise_prompt: Use the concise dedicated-file-tool system prompt
-            (``flat_file_system_prompt.j2``) that encourages parallel read-only
-            file tool calls over chained shell commands.
+            (``CONCISE_FLAT_FILE_PROMPT`` / ``system_prompt_concise_flat_file.j2``)
+            that encourages parallel read-only file tool calls over chained
+            shell commands.
         enable_task_tracker: Whether to include ``task_tracker``.
         include_security_risk_prediction: Whether to inject the
             ``security_risk`` parameter into non-read-only tool schemas.
@@ -115,8 +117,8 @@ def get_flat_file_agent(
             parameter into tool schemas.
         include_default_tools: Optional override for built-in default tools
             (e.g. ``[]`` to omit ``finish`` / ``think``).
-        working_dir: Optional working directory rendered into
-            ``flat_file_system_prompt.j2`` when ``concise_prompt=True``.
+        working_dir: Optional working directory rendered into the concise
+            system prompt when ``concise_prompt=True``.
     """
     tools = get_flat_file_tools(
         enable_browser=not cli_mode,
@@ -131,7 +133,7 @@ def get_flat_file_agent(
 
     prompt_kwargs: dict[str, Any] = {"cli_mode": cli_mode}
     if concise_prompt:
-        agent_kwargs["system_prompt_filename"] = FLAT_FILE_SYSTEM_PROMPT_PATH
+        agent_kwargs["system_prompt_filename"] = CONCISE_FLAT_FILE_PROMPT
         if working_dir is not None:
             prompt_kwargs["working_dir"] = working_dir
 

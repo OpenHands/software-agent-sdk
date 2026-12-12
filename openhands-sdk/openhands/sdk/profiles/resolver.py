@@ -39,6 +39,7 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field, SecretStr
 
+from openhands.sdk.agent.model_defaults import get_agent_defaults_for_llm
 from openhands.sdk.context.agent_context import AgentContext
 from openhands.sdk.llm.meta_profile_store import MetaProfile
 from openhands.sdk.marketplace import MarketplaceRegistration
@@ -287,7 +288,11 @@ def _build_openhands_settings(
             profile,
             profile.tools
             if browser_available is None
-            else launch_tool_specs(profile.tools, browser_available=browser_available),
+            else launch_tool_specs(
+                profile.tools,
+                browser_available=browser_available,
+                model_defaults=get_agent_defaults_for_llm(llm),
+            ),
         ),
         "persona": profile.persona,
         "agent_context": AgentContext(
