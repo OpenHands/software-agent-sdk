@@ -1,0 +1,7 @@
+# PR description feedback is advisory
+
+This `pull_request` workflow reports description problems with a read-only token. It cannot write labels, comments, or statuses via the API. It does not check out a tree, use repository secrets, or consume artifacts. It compares live PR metadata with the event before and after validation, then runs only the two SHA-256-approved validator files from the event’s exact base commit. Review updates to their hashes alongside validator changes. Stacked bases with different bytes fail closed; do not broaden the allowlist without reviewing the files.
+
+A PR can edit the advisory workflow itself. Do not make its result a required context or use it as authorization to start automated review. The existing `PR Description Check`, review eligibility, and branch rules are unchanged. [#7382](https://github.com/OpenHands/software-agent-sdk/issues/7382) tracks the independently trusted check. This workflow does not address the GitHub policy that currently prevents that check from starting.
+
+Before rollout, maintainers should verify an open valid PR, an invalid PR (including an unready post-cutoff issue), a fork PR under normal Actions approval rules, and a stacked PR. Test body edits, a new head, and draft-to-ready. Confirm GitHub reports the advisory check under its distinct name and still reports the trusted check separately. If a review system treats every failing non-required check as blocking, confirm that behavior before rollout; do not configure it to consider an advisory success proof of trusted validation.

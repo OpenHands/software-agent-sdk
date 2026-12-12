@@ -1,0 +1,106 @@
+---
+name: PR Description Feedback (advisory)
+
+on:
+    pull_request:
+        types: [opened, edited, reopened, ready_for_review, synchronize]
+
+permissions:
+    contents: read
+    pull-requests: read
+    issues: read
+
+jobs:
+    description-feedback:
+        name: Advisory PR description feedback
+        runs-on: ubuntu-24.04
+        timeout-minutes: 5
+        steps:
+            - name: Validate live PR metadata using approved base validator bytes
+              env:
+                  GITHUB_TOKEN: ${{ github.token }}
+              run: |
+                  python3 -I - <<'PY'
+                  import base64
+                  import hashlib
+                  import json
+                  import os
+                  import re
+                  import sys
+                  import tempfile
+                  import urllib.request
+                  from pathlib import Path
+                  from urllib.parse import quote
+
+                  # Refresh only after reviewing both validator files. Stacked
+                  # base branches may not be trusted sources of executable code.
+                  validators = {
+                      'check_pr_description.py': '0b40281f09d7fca7c3f91b70a2425268616d97b13ddc5f8a3a3f524b16a242cb',
+                      'markdown_sections.py': '2a9eda3f66c2e19fefa7696c92b62945cae8373364d29fe84c2263e6ecfef87c',
+                  }
+
+                  def revision(value):
+                      sha, ref, repository = value['sha'], value['ref'], value['repo']['full_name']
+                      if not re.fullmatch(r'[0-9a-f]{40}', sha) or not ref or not repository:
+                          raise ValueError('Missing or invalid PR revision')
+                      return sha, ref, repository
+
+                  def snapshot(pr):
+                      body, draft, author = pr['body'], pr['draft'], pr['user']['login']
+                      if (body is not None and not isinstance(body, str)) or type(draft) is not bool or not author:
+                          raise ValueError('Incomplete description metadata')
+                      return pr['number'], revision(pr['base']), revision(pr['head']), body, draft, author
+
+                  repo = os.environ['GITHUB_REPOSITORY']
+                  token = os.environ['GITHUB_TOKEN']
+                  if not token or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo):
+                      raise ValueError('Missing token or invalid repository')
+                  event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
+                  expected = snapshot(event['pull_request'])
+                  number, (base_sha, base_ref, base_repo), (_, head_ref, head_repo), body, draft, author = expected
+                  if type(number) is not int or number < 1 or event['number'] != number or base_repo != repo:
+                      raise ValueError('Invalid PR number or base repository')
+
+                  def get(path):
+                      request = urllib.request.Request(
+                          f'https://api.github.com/repos/{repo}/{path}',
+                          headers={'Authorization': f'Bearer {token}', 'Accept': 'application/vnd.github+json'},
+                      )
+                      with urllib.request.urlopen(request, timeout=15) as response:
+                          return json.load(response)
+
+                  def verify_current():
+                      pr = get(f'pulls/{number}')
+                      if pr['state'] != 'open' or snapshot(pr) != expected:
+                          raise ValueError('PR metadata changed since this event; use a fresh run')
+                      base = get(f"git/ref/heads/{quote(base_ref, safe='')}")
+                      if base["ref"] != f"refs/heads/{base_ref}" or base["object"]["sha"] != base_sha:
+                          raise ValueError("Base branch moved since this event; use a fresh run")
+
+                  verify_current()
+                  if draft or author == 'dependabot[bot]' or (head_repo == repo and head_ref.startswith('rel-')):
+                      print('Description feedback does not apply to this PR in its current state.')
+                      sys.exit(0)
+
+                  with tempfile.TemporaryDirectory() as directory:
+                      for name, digest in validators.items():
+                          blob = get(f'contents/.github/scripts/{name}?ref={base_sha}')
+                          if blob['type'] != 'file' or blob['encoding'] != 'base64':
+                              raise ValueError('Unexpected base validator content')
+                          source = base64.b64decode(''.join(blob['content'].split()), validate=True)
+                          if hashlib.sha256(source).hexdigest() != digest:
+                              raise ValueError('Base validator does not match the reviewed version')
+                          (Path(directory) / name).write_bytes(source)
+                      sys.path.insert(0, directory)
+                      from check_pr_description import validate_linked_issue_ready, validate_pr_body
+
+                      errors = validate_pr_body(body or '')
+                      errors.extend(validate_linked_issue_ready(body or '', repo, token))
+
+                  verify_current()
+                  for error in errors:
+                      print(f'::error::{error}')
+                  if errors:
+                      sys.exit(1)
+                  print('Advisory PR description validation passed; this is not trusted enforcement.')
+                  PY
