@@ -145,6 +145,7 @@ export interface CreateACPConversationRequest {
 
 export interface UpdateConversationRequest {
   title?: string;
+  /** Replaces all tags. To edit some keys, use `ConversationClient.updateConversationTags`. */
   tags?: Record<string, string>;
   /** New positive USD limit; omit to keep it, null to remove the limit. */
   max_budget_per_run?: number | null;
