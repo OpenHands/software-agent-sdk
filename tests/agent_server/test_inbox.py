@@ -202,6 +202,39 @@ async def test_a_group_is_listed_page_by_page(client, service, tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_a_page_follows_on_when_its_next_row_leaves_the_group(
+    client, service, tmp_path
+):
+    ids = [await _start(service, tmp_path, f"idle {n}") for n in range(5)]
+    first = (
+        await client.get("/api/inbox", params={"group": "idle", "limit": 2})
+    ).json()
+
+    # The row the next page would start with leaves Idle in between.
+    assert (await client.post(f"/api/inbox/{ids[2].hex}/resolve")).status_code == 204
+    second = (
+        await client.get(
+            "/api/inbox",
+            params={"group": "idle", "limit": 2, "page_id": first["next_page_id"]},
+        )
+    ).json()
+
+    assert [i["title"] for i in first["items"]] == ["idle 4", "idle 3"]
+    assert [i["title"] for i in second["items"]] == ["idle 1", "idle 0"]
+
+
+@pytest.mark.asyncio
+async def test_a_bad_page_id_is_refused(client, service, tmp_path):
+    await _start(service, tmp_path, "idle")
+
+    response = await client.get(
+        "/api/inbox", params={"group": "idle", "page_id": "not-a-cursor"}
+    )
+
+    assert response.status_code == 422
+
+
+@pytest.mark.asyncio
 async def test_the_user_resolves_and_reopens_any_conversation(
     client, service, tmp_path
 ):
@@ -365,3 +398,59 @@ async def test_a_plain_conversations_turn_is_judged_and_resolved():
     assert tags["resolved"] == "auto"
     # No project: there is no coordinator to tell.
     assert finished == []
+
+
+@pytest.mark.asyncio
+async def test_a_verdict_is_dropped_when_the_inbox_goes_off_while_judging():
+    tags: dict[str, str] = {}
+    tracked = True
+    judging = asyncio.Event()
+    release = asyncio.Event()
+
+    async def set_tag(_cid, key, value, *, only_if_absent=False):
+        if only_if_absent and key in tags:
+            return tags
+        if value is None:
+            tags.pop(key, None)
+        else:
+            tags[key] = value
+        return tags
+
+    async def judge(state: ResolutionState) -> ResolutionVerdict | None:
+        judging.set()
+        await release.wait()
+        return verdict_from_judgments({"handled": 1, "task_done": 1})
+
+    async def keeps_attention() -> bool:
+        return tracked
+
+    subscriber = ConversationOutcomeSubscriber(
+        conversation_id=uuid4(),
+        tags=lambda: tags,
+        set_tag=set_tag,
+        judge=judge,
+        keeps_attention=keeps_attention,
+    )
+    for event in (
+        MessageEvent(
+            source="user",
+            llm_message=Message(role="user", content=[TextContent(text="Fix it")]),
+        ),
+        ConversationStateUpdateEvent(key="execution_status", value="running"),
+        MessageEvent(
+            source="agent",
+            llm_message=Message(
+                role="assistant", content=[TextContent(text="Fixed and merged.")]
+            ),
+        ),
+        ConversationStateUpdateEvent(key="execution_status", value="finished"),
+    ):
+        await subscriber(event)
+
+    await judging.wait()
+    tracked = False  # the user switched the inbox off
+    release.set()
+    await subscriber.drain()
+
+    assert "resolved" not in tags
+    assert "resolvenote" not in tags

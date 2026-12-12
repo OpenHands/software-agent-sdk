@@ -335,8 +335,8 @@ class ProjectService:
     # Tags
 
     async def release_members(self, project_hex: str) -> None:
-        """Remove a deleted project's tags from its conversations: the
-        ``project`` tag and the board's state. Their other tags stay."""
+        """Remove a deleted project's tags from its conversations (see
+        :meth:`release_member`). Their other tags stay."""
         members = await self.conversations.list_tagged_conversations(
             PROJECT_TAG_KEY, project_hex
         )
@@ -345,8 +345,10 @@ class ProjectService:
 
     async def release_member(self, conversation_id: UUID, project_hex: str) -> bool:
         """Take a conversation out of project ``project_hex``: remove the
-        ``project`` tag and the board's state, so no stale chip stays. Its
-        other tags stay.
+        ``project`` tag and its pull requests, so no stale chip stays. The
+        attention tags go too, unless the inbox is on: then the server keeps
+        them on every conversation, and the user's resolve stays. Its other
+        tags stay.
 
         Returns:
             Whether the conversation was a member of that project.
@@ -358,10 +360,13 @@ class ProjectService:
             tags = event_service.stored.tags
             if tags.get(PROJECT_TAG_KEY) != project_hex:
                 return False
+            dropped = RESERVED_TAG_KEYS
+            if await self.conversations.attention.inbox_enabled():
+                dropped = RESERVED_TAG_KEYS - BOARD_TAG_KEYS
             await self.conversations.update_conversation(
                 conversation_id,
                 UpdateConversationRequest(
-                    tags={k: v for k, v in tags.items() if k not in RESERVED_TAG_KEYS}
+                    tags={k: v for k, v in tags.items() if k not in dropped}
                 ),
             )
             return True

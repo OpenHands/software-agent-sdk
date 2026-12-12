@@ -36,6 +36,8 @@ import {
   PluginsClient,
   ProfilesClient,
   InboxClient,
+  CONVERSATION_ATTENTION_ORDER,
+  PROJECT_ATTENTION_ORDER,
   ProjectsClient,
   projectIdKey,
   ServerClient,
@@ -2686,6 +2688,10 @@ describe('Auxiliary API clients', () => {
       removed: true,
     });
     expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({ emoji: '+1' });
+  });
+
+  it('keeps the Projects attention names as deprecated aliases', () => {
+    expect(PROJECT_ATTENTION_ORDER).toBe(CONVERSATION_ATTENTION_ORDER);
   });
 
   it('InboxClient lists groups by page and resolves any conversation', async () => {

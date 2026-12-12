@@ -336,6 +336,11 @@ class ConversationOutcomeSubscriber(Subscriber[Event]):
                         error,
                         exc_info=error,
                     )
+        if shown and not await self._keeps_attention():
+            # While the judge read the reply, the conversation stopped being
+            # tracked (the inbox was switched off, or it left its project):
+            # its tags are the client's again, so the verdict goes nowhere.
+            return
         shown_turn = (turn, ask)
         if judge_failed:
             # Nobody read the reply: it may hold a question, so the user

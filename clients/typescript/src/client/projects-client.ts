@@ -1,7 +1,7 @@
 import { HttpClient } from './http-client';
 import type { ApiKeyProvider, AuthScheme } from './credentials';
 import type { StartConversationRequest } from '../generated/agent-server-schema';
-import type { ConversationAttention } from './inbox-client';
+import { CONVERSATION_ATTENTION_ORDER, type ConversationAttention } from './inbox-client';
 
 /**
  * Projects (`/api/projects`): a named group of conversations led by an
@@ -52,6 +52,12 @@ export interface ProjectSummary {
 export interface ProjectSummariesResponse {
   summaries: ProjectSummary[];
 }
+
+/** @deprecated Use `CONVERSATION_ATTENTION_ORDER`; the same list, now for every conversation. */
+export const PROJECT_ATTENTION_ORDER = CONVERSATION_ATTENTION_ORDER;
+
+/** @deprecated Use `ConversationAttention`. */
+export type ProjectAttention = ConversationAttention;
 
 export interface ProjectConversation {
   conversation_id: string;

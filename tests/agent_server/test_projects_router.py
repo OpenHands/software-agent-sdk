@@ -414,6 +414,25 @@ async def test_remove_conversation_clears_the_project_and_board_tags(
     assert await _tags(service, worker) == {"insiderrole": "worker"}
 
 
+@pytest.mark.inbox_on
+@pytest.mark.asyncio
+async def test_leaving_a_project_keeps_the_inbox_attention(client, service, tmp_path):
+    project = (await client.post("/api/projects", json={"name": "P"})).json()
+    worker = await _start(service, tmp_path, tags={"insiderrole": "worker"})
+    await _join(service, project["id"], worker)
+    await service.attention.set_conversation_tag(worker, "prs", "o/r#1")
+    await service.attention.set_resolved(worker, True)
+
+    removed = await client.delete(
+        f"/api/projects/{project['id']}/conversations/{worker.hex}"
+    )
+
+    assert removed.status_code == 200
+    # With the inbox on the server keeps every conversation's attention, so
+    # the user's resolve stays; the project's own tags go.
+    assert await _tags(service, worker) == {"insiderrole": "worker", "resolved": "user"}
+
+
 @pytest.mark.asyncio
 async def test_remove_leaves_a_member_of_another_project_alone(
     client, service, tmp_path

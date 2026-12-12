@@ -37,7 +37,7 @@ from openhands.agent_server.models import StoredConversation
 from openhands.agent_server.persistence import FileSettingsStore
 from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.conversation.types import PROJECT_TAG_KEY
-from openhands.sdk.errors import NotFound
+from openhands.sdk.errors import NotFound, Unprocessable
 from openhands.sdk.utils.datetime import OpenHandsUUID
 
 
@@ -136,6 +136,25 @@ def _item(
     )
 
 
+def _order_key(item: InboxConversation) -> tuple[datetime, str]:
+    """Newest-updated first; the id breaks ties, so the order is total."""
+    return (item.updated_at, item.conversation_id.hex)
+
+
+def _page_id(item: InboxConversation) -> str:
+    """The cursor after ``item``: its place in the order, not the row itself,
+    so a page still follows on when that row leaves the group meanwhile."""
+    return f"{item.updated_at.isoformat()}~{item.conversation_id.hex}"
+
+
+def _parse_page_id(page_id: str) -> tuple[datetime, str]:
+    stamp, _, hex_id = page_id.rpartition("~")
+    try:
+        return (datetime.fromisoformat(stamp), UUID(hex_id).hex)
+    except ValueError as error:
+        raise Unprocessable(f"Invalid page_id: {page_id!r}") from error
+
+
 @inbox_router.get("", response_model=InboxPage)
 async def get_inbox(
     group: Annotated[
@@ -162,23 +181,17 @@ async def get_inbox(
         counts[item_group] += 1
         if item_group == group:
             members.append(_item(stored, execution_status))
-    start = 0
+    members.sort(key=_order_key, reverse=True)
     if page_id:
-        start = next(
-            (
-                i
-                for i, item in enumerate(members)
-                if item.conversation_id.hex == page_id
-            ),
-            0,
-        )
-    page = members[start : start + limit]
-    following = members[start + limit : start + limit + 1]
+        after = _parse_page_id(page_id)
+        members = [item for item in members if _order_key(item) < after]
+    page = members[:limit]
+    next_page_id = _page_id(page[-1]) if len(members) > limit else None
     return InboxPage(
         counts=InboxCounts(**{g.value: n for g, n in counts.items()}),
         group=group,
         items=page,
-        next_page_id=following[0].conversation_id.hex if following else None,
+        next_page_id=next_page_id,
     )
 
 
