@@ -1,12 +1,22 @@
 import json
+from typing import Any
 
-from pydantic import Field
+from pydantic import (
+    Field,
+    ValidationError,
+    ValidatorFunctionWrapHandler,
+    field_validator,
+)
 from rich.text import Text
 
 from openhands.sdk.event.base import N_CHAR_PREVIEW, LLMConvertibleEvent
 from openhands.sdk.event.types import SourceType
 from openhands.sdk.llm import Message, TextContent
+from openhands.sdk.logger import get_logger
 from openhands.sdk.tool import ToolDefinition
+
+
+logger = get_logger(__name__)
 
 
 class SystemPromptEvent(LLMConvertibleEvent):
@@ -39,6 +49,41 @@ class SystemPromptEvent(LLMConvertibleEvent):
             "the system message (not cached)."
         ),
     )
+
+    @field_validator("tools", mode="wrap")
+    @classmethod
+    def _skip_unloadable_stored_tools(
+        cls, value: Any, handler: ValidatorFunctionWrapHandler
+    ) -> list[ToolDefinition]:
+        """Load a stored system prompt even when some of its tools cannot load.
+
+        ``tools`` records what the agent was offered when the conversation
+        started. A tool whose class this process does not define (its custom
+        module can no longer be imported) would otherwise make the whole event
+        unreadable, and a conversation without its system prompt cannot be
+        resumed. Such a stored definition is left out with a warning; the
+        file is not changed, and the tools sent to the LLM come from the agent.
+        """
+        try:
+            return handler(value)
+        except ValidationError:
+            if not isinstance(value, list) or not all(
+                isinstance(item, dict) for item in value
+            ):
+                raise
+        tools: list[ToolDefinition] = []
+        for item in value:
+            try:
+                tools.extend(handler([item]))
+            except ValidationError as exc:
+                first = exc.errors()[0] if exc.errors() else {}
+                logger.warning(
+                    "SystemPromptEvent leaves out stored tool %r (kind %r): %s",
+                    item.get("title"),
+                    item.get("kind"),
+                    first.get("msg", "invalid tool definition"),
+                )
+        return tools
 
     @property
     def visualize(self) -> Text:

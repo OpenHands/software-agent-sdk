@@ -25,6 +25,7 @@ from openhands.sdk.llm import (
     TextContent,
 )
 from openhands.sdk.tool import Action, Observation
+from openhands.sdk.tool.builtins import FinishTool, ThinkTool
 
 
 class EventSerializationMockEvent(Event):
@@ -64,6 +65,45 @@ def test_system_prompt_event_serialization() -> None:
     json_data = event.model_dump_json()
     deserialized = SystemPromptEvent.model_validate_json(json_data)
     assert deserialized == event
+
+
+def _stored_system_prompt() -> dict:
+    event = SystemPromptEvent(
+        system_prompt=TextContent(text="You are a helpful assistant."),
+        tools=[*FinishTool.create(), *ThinkTool.create()],
+    )
+    return json.loads(event.model_dump_json())
+
+
+@pytest.mark.parametrize(
+    "lost_field, lost_kind",
+    [("kind", "QaGoneTool"), ("action_type", "QaGoneAction")],
+    ids=["tool-class", "action-class"],
+)
+def test_system_prompt_event_loads_without_stored_tools_it_cannot_load(
+    caplog, lost_field: str, lost_kind: str
+) -> None:
+    """A tool whose class this process does not define (its custom module
+    is gone) must not make the stored system prompt unreadable."""
+    stored = _stored_system_prompt()
+    assert [t["title"] for t in stored["tools"]] == ["finish", "think"]
+    stored["tools"][1][lost_field] = lost_kind
+
+    with caplog.at_level("WARNING"):
+        loaded = Event.model_validate_json(json.dumps(stored))
+
+    assert isinstance(loaded, SystemPromptEvent)
+    assert loaded.id == stored["id"]
+    assert loaded.system_prompt.text == "You are a helpful assistant."
+    assert [t.name for t in loaded.tools] == ["finish"]
+    assert "'think'" in caplog.text
+
+
+def test_system_prompt_event_still_rejects_invalid_tools_field() -> None:
+    stored = _stored_system_prompt()
+    stored["tools"] = "not a list"
+    with pytest.raises(ValidationError):
+        Event.model_validate_json(json.dumps(stored))
 
 
 def test_action_event_serialization() -> None:
