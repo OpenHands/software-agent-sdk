@@ -15,7 +15,7 @@ closes every loaded conversation at once, posting their queues, before an
 operator revokes the server's key. Automations and the OpenHands app server consume
 these. With `OPENHANDS_TRAJECTORY_SPOOL` and `OPENHANDS_TRAJECTORY_CLOUD_URL`
 set, the server also uploads each conversation's trajectory journal to that
-URL (OpenHands Cloud in production); unload and delete upload it first. Separately, product telemetry ships a small allowlisted set of
+URL (OpenHands Cloud in production); unload and delete upload it first. A row the receiver refuses goes out as a small `row_rejected` gap so the rest still arrives, and a journal deleted (or set aside because Cloud holds more rows than it) goes on in a new capture that starts with a `journal_lost` gap. Separately, product telemetry ships a small allowlisted set of
 sanitized diagnostic events (`agent_server.server_started`,
 `conversation_created`, `conversation_finished`, ...) to an exporter, but only
 when an exporter is configured *and* consent is granted (by settings or the
@@ -960,12 +960,12 @@ Preconditions:
   always finishes first, so a slow webhook receiver can make unload take
   longer than the timeout. Without `OPENHANDS_TRAJECTORY_CLOUD_URL` and
   `OPENHANDS_TRAJECTORY_SPOOL` there is no uploader and
-  `trajectories_pending` is always 0. The `http-sink` stand-in cannot
-  acknowledge rows (it replies with one fixed body), so the recipe proves
-  delivery and the pending count, not the receiver-acknowledged path
-  (`trajectories_pending: 0`, journal deleted after `capture_end` is
-  acknowledged): that needs a receiver that answers `acked_through` with
-  the last stored `seq`, such as Cloud's `trajectory_router`. Replying
+  `trajectories_pending` is always 0. A fixed-reply `http-sink` cannot
+  acknowledge rows (it replies with one fixed body), so the
+  `F32.trajectory-upload` recipe proves delivery and the pending count; the
+  receiver-acknowledged path (`trajectories_pending: 0`, journal deleted
+  after `capture_end` is acknowledged) shows with `http-sink --trajectory`
+  in `F32.trajectory-refused-rows` and `F32.trajectory-journal-lost`. Replying
   `200 {"acked_through": 0}` instead of 409 makes the uploader resend
   without pause; do not use it.
 - **Refused rows, lost and held journals (`F32.trajectory-refused-rows`,

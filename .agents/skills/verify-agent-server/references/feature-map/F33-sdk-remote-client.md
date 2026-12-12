@@ -50,6 +50,7 @@ Routes: none
 - `F33.conversation-ask-title`: `ask_agent()` answers and `generate_title()` returns a title within `max_length` without adding any event but `stats` state updates (the ask's usage is reported under `ask-agent-llm`), and `set_title()` changes the server's title.
 - `F33.conversation-fork`: `fork(title=..., tags=...)` returns a `RemoteConversation` for a new server conversation with the same history, the title and the tags; `fork(agent=...)` is refused client-side.
 - `F33.conversation-fork-branch`: `fork(from_event_id=..., reset_metrics=False)` returns a fork whose history ends at that event (its HEAD) with the source's stats, and `navigate_to(None)` and `navigate_to(event_id)` move the fork's HEAD without changing its events.
+- `F33.http-error-reason`: an HTTP error a `RemoteConversation` call raises stays an `httpx.HTTPStatusError` (with `.response`) and names the server's reason in `str(exc)`: the `detail` of a 404 from `fork(from_event_id=<unknown>)` and of a 422 from `set_title("")`. Known bug #7479: the message has only the status and URL.
 - `F33.conversation-plugins-tag`: `Conversation(plugins=[PluginSource(...)])` with inline URL credentials stores the `plugins` tag with the credentials masked, and the token reaches no server state.
 - `F33.conversation-confirmation`: `set_confirmation_policy(AlwaysConfirm())` makes `run()` return at `waiting_for_confirmation`; `reject_pending_actions()` records a `UserRejectObservation`, never runs the action and leaves the conversation `idle`.
 - `F33.conversation-pause`: `pause()` from another thread during a blocking `run()` lets the tool step in flight finish, makes `run()` return with `paused` and a `PauseEvent`, and a later `run()` resumes to `finished`.
@@ -1299,6 +1300,43 @@ Preconditions:
   `navigate_to(<message id>)` restores it (the SDK refreshes the cached
   state, since `leaf_event_id` is not pushed on the socket). The source is
   unchanged.
+- **Server reason in HTTP errors (`F33.http-error-reason`), known bug #7479.**
+  Two calls the server refuses with a reason in the body: a fork from an
+  event id the conversation does not have (404) and an empty title (422).
+  The probe catches each as `httpx.HTTPStatusError` and records the status,
+  the body and `str(exc)`, which is what callers log or report. No model
+  call.
+  ```sh
+  control-agent-server exec --env PYTHONPATH="$F33" --save F33.http-error-reason/probe -- .venv/bin/python - <<'PY'
+  import httpx
+  import f33
+  from openhands.sdk import Conversation
+
+  conv = Conversation(agent=f33.agent(), workspace=f33.workspace("reason"), visualizer=None, delete_on_close=False)
+  seen = {}
+  for name, call in (("fork", lambda: conv.fork(from_event_id="qa-f33-no-such-event")), ("title", lambda: conv.set_title(""))):
+      try:
+          call()
+          seen[name] = None
+      except httpx.HTTPStatusError as e:
+          seen[name] = {"status": e.response.status_code, "body": e.response.json(), "message": str(e)}
+  f33.emit("reason", cid=str(conv.id), **seen)
+  conv.close()
+  PY
+  control-agent-server assert --json "$F33/reason.json" --check fork.status eq 404 --check fork.body.detail eq 'Unknown from_event_id: qa-f33-no-such-event' \
+    --check title.status eq 422 --check title.body.detail.0.msg contains 'at least 1 character'
+  control-agent-server assert --json "$F33/reason.json" --check fork.message contains 'Unknown from_event_id: qa-f33-no-such-event' \
+    --check title.message contains 'at least 1 character'  # bug: value.fork.message contains '404 Not Found' && checks.0.actual not-contains 'Unknown from_event_id' && checks.1.actual not-contains 'at least 1 character'
+  ```
+  The server answers 404 `{"detail": "Unknown from_event_id:
+  qa-f33-no-such-event"}` and a 422 whose `detail` says the title needs at
+  least one character (positive control), and the SDK raises
+  `httpx.HTTPStatusError` for both. Expected: `str(exc)` carries that
+  reason. Known bug #7479 (reproduced 2026-12-12 at `e23ef9f`):
+  `_send_request` logs the body and re-raises httpx's own error, so
+  `str(exc)` is only `Client error '404 Not Found' for url '.../fork'` (and
+  the same for the 422), and the reason is visible only in the client log
+  or on `exc.response`.
 - **Plugin source with inline credentials (`F33.conversation-plugins-tag`).**
   The plugin is lazy-loaded on the first run, so a conversation that never
   runs shows only what the create stored. No network.
