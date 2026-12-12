@@ -17,6 +17,9 @@ from openhands.sdk.agent.acp_agent import ACPAgent
 from openhands.sdk.agent.base import AgentBase
 from openhands.sdk.agent.stream_context import StreamProgressCallbackType
 from openhands.sdk.context.condenser import CondenserBase, LLMSummarizingCondenser
+from openhands.sdk.context.condenser.llm_summarizing_condenser import (
+    condenser_source_llm,
+)
 from openhands.sdk.context.memory import load_memory
 from openhands.sdk.context.prompts.prompt import render_template
 from openhands.sdk.context.view import View
@@ -2232,21 +2235,23 @@ class LocalConversation(BaseConversation):
         if not isinstance(condenser, LLMSummarizingCondenser):
             return condenser
 
-        current_config = current_llm.model_dump(
-            mode="json",
-            context=client_context("plaintext"),
-            exclude={"usage_id"},
-        )
-        condenser_config = condenser.llm.model_dump(
-            mode="json",
-            context=client_context("plaintext"),
-            exclude={"usage_id"},
-        )
-        if condenser_config != current_config:
+        # The agent streams, but summaries are consumed whole. Ignore that
+        # difference when deciding whether the condenser follows the agent.
+        routed = isinstance(condenser.llm, RouterLLM)
+        source = current_llm if routed else condenser_source_llm(current_llm)
+        context = client_context("plaintext")
+        exclude = {"usage_id", "stream"}
+        if source.model_dump(mode="json", context=context, exclude=exclude) != (
+            condenser.llm.model_dump(mode="json", context=context, exclude=exclude)
+        ):
             return condenser
 
-        condenser_llm = new_llm.model_copy(
-            update={"usage_id": condenser.llm.usage_id},
+        target = new_llm if routed else condenser_source_llm(new_llm)
+        condenser_llm = target.model_copy(
+            update={
+                "usage_id": condenser.llm.usage_id,
+                "stream": target.stream and target.requires_streaming,
+            }
         )
         return condenser.model_copy(update={"llm": condenser_llm})
 

@@ -309,9 +309,13 @@ class LLMSummarizingCondenserSettings(CondenserSettings):
         if not self.enabled:
             return None
 
-        from openhands.sdk.context.condenser import LLMSummarizingCondenser
+        from openhands.sdk.context.condenser.llm_summarizing_condenser import (
+            LLMSummarizingCondenser,
+            condenser_source_llm,
+        )
 
-        condenser_llm = llm.model_copy(update={"usage_id": "condenser"})
+        source_llm = condenser_source_llm(llm)
+        condenser_llm = source_llm.model_copy(update={"usage_id": "condenser"})
         condenser_kwargs = self.model_dump(
             exclude={"enabled", "condenser_kind"},
             exclude_none=True,
@@ -320,7 +324,7 @@ class LLMSummarizingCondenserSettings(CondenserSettings):
         # the agent LLM's effective max input tokens so condensation can be
         # triggered by token count, not just event count.
         if "max_tokens" not in self.model_fields_set:
-            effective_max_input_tokens = llm.effective_max_input_tokens
+            effective_max_input_tokens = source_llm.effective_max_input_tokens
             if effective_max_input_tokens is not None:
                 condenser_kwargs["max_tokens"] = effective_max_input_tokens
         return LLMSummarizingCondenser(llm=condenser_llm, **condenser_kwargs)
