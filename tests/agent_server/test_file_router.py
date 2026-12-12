@@ -5,6 +5,7 @@ import io
 import json
 import os
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -27,6 +28,7 @@ from openhands.agent_server.api import create_app
 from openhands.agent_server.config import Config
 from openhands.agent_server.file_router import ARCHIVE_MANIFEST_NAME, _upload_file
 from openhands.agent_server.server_context import server_context_of
+from openhands.sdk.errors import OperationFailed
 from openhands.sdk.utils.pydantic_secrets import REDACTED_SECRET_VALUE
 from tests.agent_server.conftest import client_context, update_test_context
 
@@ -331,10 +333,13 @@ def test_upload_large_file_chunked(client, tmp_path):
     assert target_path.read_bytes() == large_content
 
 
-def test_upload_overwrites_existing_file(client, tmp_path):
+@pytest.mark.parametrize("has_chown", [True, False])
+def test_upload_overwrites_existing_file(client, tmp_path, monkeypatch, has_chown):
     """Test that uploading to existing path overwrites the file."""
     target_path = tmp_path / "existing.txt"
     target_path.write_text("original content")
+    if not has_chown:
+        monkeypatch.delattr(os, "chown", raising=False)
 
     new_content = b"new content"
     response = client.post(
@@ -346,6 +351,135 @@ def test_upload_overwrites_existing_file(client, tmp_path):
     assert response.status_code == 200
     assert response.json()["file_size"] == len(new_content)
     assert target_path.read_bytes() == new_content
+
+
+async def test_private_upload_stays_private_during_write(tmp_path, monkeypatch):
+    target_path = tmp_path / "private.txt"
+    target_path.write_bytes(b"original")
+    target_path.chmod(0o600)
+    upload = UploadFile(file=io.BytesIO(b"private content"), filename="private.txt")
+    original_read = upload.read
+
+    async def inspect_read(size: int = -1) -> bytes:
+        temporary = list(tmp_path.glob(".private.txt.*.tmp"))
+        assert len(temporary) == 1
+        assert stat.S_IMODE(temporary[0].stat().st_mode) == 0o600
+        return await original_read(size)
+
+    monkeypatch.setattr(upload, "read", inspect_read)
+    result = await _upload_file(str(target_path), upload)
+
+    assert result.file_size == len(b"private content")
+    assert target_path.read_bytes() == b"private content"
+    assert stat.S_IMODE(target_path.stat().st_mode) == 0o600
+
+
+class _FailingUpload:
+    """An upload whose stream fails after the first chunk, like a full disk."""
+
+    filename = "big.bin"
+
+    def __init__(self):
+        self._chunks = [b"x" * 8192]
+
+    async def read(self, size: int = -1) -> bytes:
+        if self._chunks:
+            return self._chunks.pop()
+        raise OSError(27, "File too large")
+
+
+async def test_failed_overwrite_keeps_previous_file(tmp_path):
+    """A failed overwrite leaves the previous file intact and no temp file behind."""
+    target_path = tmp_path / "existing.txt"
+    target_path.write_bytes(b"original content")
+
+    with pytest.raises(OperationFailed, match="File too large"):
+        await _upload_file(str(target_path), _FailingUpload())  # pyright: ignore[reportArgumentType]
+
+    assert target_path.read_bytes() == b"original content"
+    assert os.listdir(tmp_path) == ["existing.txt"]
+
+
+async def test_cancelled_overwrite_keeps_previous_file(tmp_path):
+    target_path = tmp_path / "existing.txt"
+    target_path.write_bytes(b"original content")
+    reading = asyncio.Event()
+    upload = UploadFile(file=io.BytesIO(b"partial"), filename="existing.txt")
+    original_read = upload.read
+
+    async def read(size: int = -1) -> bytes:
+        chunk = await original_read(size)
+        if chunk:
+            return chunk
+        reading.set()
+        await asyncio.Event().wait()
+        return b""
+
+    upload.read = read
+    task = asyncio.create_task(_upload_file(str(target_path), upload))
+    await asyncio.wait_for(reading.wait(), timeout=5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert target_path.read_bytes() == b"original content"
+    assert os.listdir(tmp_path) == ["existing.txt"]
+
+
+def test_upload_overwrite_keeps_file_mode(client, tmp_path):
+    """Overwriting a file keeps its permissions."""
+    target_path = tmp_path / "script.sh"
+    target_path.write_text("echo old")
+    target_path.chmod(0o750)
+
+    response = client.post(
+        "/api/file/upload",
+        params={"path": str(target_path)},
+        files={"file": ("script.sh", io.BytesIO(b"echo new"), "text/plain")},
+    )
+
+    assert response.status_code == 200
+    assert target_path.read_bytes() == b"echo new"
+    assert stat.S_IMODE(target_path.stat().st_mode) == 0o750
+
+
+@pytest.mark.skipif(
+    getattr(os, "geteuid", lambda: -1)() == 0,
+    reason="root can write read-only files",
+)
+def test_upload_does_not_overwrite_read_only_file(client, tmp_path):
+    """A read-only file is refused, as writing it in place was."""
+    target_path = tmp_path / "locked.txt"
+    target_path.write_text("keep me")
+    target_path.chmod(0o444)
+
+    response = client.post(
+        "/api/file/upload",
+        params={"path": str(target_path)},
+        files={"file": ("locked.txt", io.BytesIO(b"new"), "text/plain")},
+    )
+
+    assert response.status_code == 500
+    assert target_path.read_text() == "keep me"
+    assert os.listdir(tmp_path) == ["locked.txt"]
+
+
+def test_upload_through_symlink_replaces_link_target(client, tmp_path):
+    """Uploading to a symlink writes the file it points to, as before."""
+    real = tmp_path / "real.txt"
+    real.write_text("old")
+    link = tmp_path / "link.txt"
+    link.symlink_to(real)
+
+    response = client.post(
+        "/api/file/upload",
+        params={"path": str(link)},
+        files={"file": ("link.txt", io.BytesIO(b"new"), "text/plain")},
+    )
+
+    assert response.status_code == 200
+    assert link.is_symlink()
+    assert real.read_bytes() == b"new"
 
 
 def test_download_preserves_filename(client, tmp_path):
@@ -1325,7 +1459,7 @@ async def test_upload_does_not_block_event_loop_on_slow_storage(tmp_path, monkey
     # Drive _upload_file directly, not via ASGI: in-process ASGI interleaves
     # so cleanly that competing /health requests fit between writes, masking
     # the blocking. A background ticker on the same loop measures starvation.
-    real_open = open
+    real_fdopen = os.fdopen
 
     class _SlowWriteFile:
         def __init__(self, real_file):
@@ -1339,13 +1473,15 @@ async def test_upload_does_not_block_event_loop_on_slow_storage(tmp_path, monkey
             return self
 
         def __exit__(self, *exc):
+            time.sleep(0.1)
             return self._f.close()
 
-    def _slow_open(path, mode="r", *args, **kwargs):
-        f = real_open(path, mode, *args, **kwargs)
+    def _slow_fdopen(fd, mode="r", *args, **kwargs):
+        time.sleep(0.1)
+        f = real_fdopen(fd, mode, *args, **kwargs)
         return _SlowWriteFile(f) if "w" in mode and "b" in mode else f
 
-    monkeypatch.setattr(file_router_module, "open", _slow_open, raising=False)
+    monkeypatch.setattr(file_router_module.os, "fdopen", _slow_fdopen)
 
     spooled = tempfile.SpooledTemporaryFile()
     spooled.write(b"x" * 64 * 1024)  # 8 × 8 KB chunks → ~800 ms of blocking
@@ -1375,6 +1511,7 @@ async def test_upload_does_not_block_event_loop_on_slow_storage(tmp_path, monkey
     await ticker_task
 
     elapsed = upload_end - upload_start
+    assert elapsed >= 0.8, "the slow filesystem fixture must exercise the upload"
     during_upload = sum(1 for t in ticks[pre_ticks:] if upload_start <= t < upload_end)
     expected_min = int((elapsed / 0.05) * 0.5)
     assert during_upload >= expected_min, (
