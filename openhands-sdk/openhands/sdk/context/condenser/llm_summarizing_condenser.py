@@ -250,7 +250,10 @@ class LLMSummarizingCondenser(RollingCondenser):
 
         # Convert events to strings for the template
         event_strings = [
-            maybe_truncate(str(forgotten_event), truncate_after=max_event_str_length)
+            maybe_truncate(
+                forgotten_event.to_condensation_text(),
+                truncate_after=max_event_str_length,
+            )
             for forgotten_event in forgotten_events
         ]
 
@@ -404,7 +407,9 @@ class LLMSummarizingCondenser(RollingCondenser):
                 # If we haven't set a max_event_str_length yet, set it as the largest
                 # event string length.
                 if max_event_str_length is None:
-                    max_event_str_length = max(len(str(event)) for event in view.events)
+                    max_event_str_length = max(
+                        len(event.to_condensation_text()) for event in view.events
+                    )
 
                 # Since the summarization failed, reduce the max_event_str_length by 20%
                 assert max_event_str_length is not None
@@ -471,7 +476,9 @@ class LLMSummarizingCondenser(RollingCondenser):
         assert len(forgotten_events) > 0, "No events to condense."
 
         event_strings = [
-            maybe_truncate(str(fe), truncate_after=max_event_str_length)
+            maybe_truncate(
+                fe.to_condensation_text(), truncate_after=max_event_str_length
+            )
             for fe in forgotten_events
         ]
 
@@ -553,7 +560,9 @@ class LLMSummarizingCondenser(RollingCondenser):
                 )
             except Exception as e:
                 if max_event_str_length is None:
-                    max_event_str_length = max(len(str(ev)) for ev in view.events)
+                    max_event_str_length = max(
+                        len(ev.to_condensation_text()) for ev in view.events
+                    )
                 assert max_event_str_length is not None
                 max_event_str_length = int(
                     max_event_str_length * self.hard_context_reset_context_scaling
