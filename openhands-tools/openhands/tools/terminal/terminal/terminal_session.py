@@ -795,7 +795,11 @@ class TerminalSession(TerminalSessionBase):
                     '> /dev/tty; exit "$__openhands_status")'
                 )
                 self._boundary_marker = command_boundary_marker
-            command_to_send = escape_bash_special_chars(command_to_send)
+            from openhands.tools.terminal.terminal.tmux_terminal import TmuxTerminal
+
+            # tmux parses the send-keys argument before Bash reads it.
+            if isinstance(self.terminal, TmuxTerminal):
+                command_to_send = escape_bash_special_chars(command_to_send)
             if boundary_command is not None:
                 self._boundary_echo = boundary_command
                 self._wrapper_echo = command_to_send
