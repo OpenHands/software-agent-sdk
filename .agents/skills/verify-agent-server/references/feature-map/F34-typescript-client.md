@@ -406,14 +406,13 @@ Preconditions:
   the five bytes on disk are exactly the ones sent and `FileClient` reads them
   back unchanged; both upload responses report the byte count added by
   #5856, and the server's own download serves the `FileClient` upload.
-- **Binary download through RemoteWorkspace (`F34.workspace-binary-download`), known bug.**
-  `RemoteWorkspace.fileDownload` lets the transport parse the
-  `application/octet-stream` body as text, so `downloadAsBlob` and
-  `fileDownload` return UTF-8-decoded bytes (`clients/typescript/src/workspace/remote-workspace.ts:183`,
-  no `responseType`); `FileClient.downloadFile` asks for an `arrayBuffer`
-  and is right. The bullet writes its own five bytes, and the program first
-  reads them back exactly through `FileClient` (positive control), then
-  records what `downloadAsBlob` and `fileDownload` returned.
+- **Binary download through RemoteWorkspace (`F34.workspace-binary-download`).**
+  `RemoteWorkspace.fileDownload` asks the transport for a `Blob`, so
+  `downloadAsBlob` and `fileDownload` return the raw
+  `application/octet-stream` bytes, as `FileClient.downloadFile` does with its
+  `arrayBuffer`. The bullet writes its own five bytes (not valid UTF-8), and
+  the program first reads them back exactly through `FileClient` (positive
+  control), then records what `downloadAsBlob` and `fileDownload` returned.
   ```sh
   printf '\377\000\200\376A' > "$F34/files/qa-f34-bin.dat"
   test "$(od -An -tx1 "$F34/files/qa-f34-bin.dat" | tr -d ' \n')" = ff0080fe41
@@ -430,11 +429,10 @@ Preconditions:
   JS
   control-agent-server exec --timeout 60 --expect-output QA_F34_BINARY_READ --save F34.workspace-binary-download/program -- node "$F34/binary.mjs"
   cat "$F34/binary.json"
-  control-agent-server assert --json "$F34/binary.json" --check blob eq '[255, 0, 128, 254, 65]' --check file_size eq 5  # bug: value.file_size eq 11 && value.blob eq '[239, 191, 189, 0, 239, 191, 189, 239, 191, 189, 65]'
+  control-agent-server assert --json "$F34/binary.json" --check blob eq '[255, 0, 128, 254, 65]' --check file_size eq 5
   ```
-  Expected: the same five bytes and `file_size` 5. Today the blob holds 11
-  bytes (`[239,191,189,0,239,191,189,239,191,189,65]`: each invalid byte
-  became U+FFFD) and `file_size` is 11, while the file on disk has 5.
+  Expected: the same five bytes and `file_size` 5, the size on disk; no
+  invalid byte is replaced by U+FFFD.
 - **Conversation-scoped workspace (`F34.workspace-scoped`).** A workspace
   bound to `SCID`, the conversation from `Preconditions:` that never runs.
   ```sh
@@ -1331,7 +1329,7 @@ Preconditions:
   same size as before.
 - **Restart (`F34.restart-reload`).** A restart, then a fresh client.
 
-  Requires: `F34.conversation-create`
+  Requires: `F34.conversation-create`, `F34.conversation-run`, `F34.conversation-controls`
   ```sh
   TOTAL=$(control-agent-server api GET "/api/conversations/$CID/events/count" --field .)
   control-agent-server restart
@@ -1647,14 +1645,17 @@ Preconditions:
   experimental; F36 drives them), so its other client-ahead exceptions
   (meta-profiles, profile validation) are checked too; the report-only
   gate never fails on client-only calls, which is why the recipe asserts
-  `clientOnly == []` on the JSON itself. It reports no client-only call
-  (every handwritten call exists on this checkout);
+  `clientOnly == []` on the JSON itself. Expected: no client-only call
+  (every handwritten call exists on this checkout or is allowed; the
+  experimental Projects group of `allowClientOnly` lists
+  `GET /api/projects/summaries` too).
   `server-only.txt` lists the operations without a literal client
-  call (42 on this checkout: the conversation-scoped bash, file, git and VS
+  call (47 on this checkout: the conversation-scoped bash, file, git and VS
   Code aliases the client reaches by rewriting paths at runtime, the canvas
   extension routes, whose backend calls a helper builds, provider
   connections, `create_directory`, pull-request status, the skills catalog,
-  `plugins/fetch`, conversation `children` and `mcp`). `/api/init`, the
+  `plugins/fetch`, conversation `children` and `mcp`, and
+  `POST /api/conversations/unload`, which only Cloud calls). `/api/init`, the
   global archive and commits routes and `load_plugin` have typed methods
   now and are not in it; the `GET .../events` batch is listed under
   `explicitlyCoveredServerOperations`, covered by `batchGetEvents` through
@@ -1754,9 +1755,9 @@ Preconditions:
 - `executeCommand` returns the server's joined output: output beyond 1 MiB
   is stored as several chunks server-side (`bash.searchEvents` lists them),
   and `execute_bash_command` concatenates them (`F13.execute-large-output`).
-- `RemoteWorkspace.fileDownload`, `downloadAsBlob` and `downloadAsText`
-  decode the body as text (`F34.workspace-binary-download`); use
-  `FileClient.downloadFile` for bytes.
+- `RemoteWorkspace.fileDownload` returns `content` as a `Blob` of the raw
+  bytes (`F34.workspace-binary-download`); `downloadAsText` decodes it as
+  UTF-8.
 - `GitChange['status']` (main entry, also exported as `GitChangeStatus`) is
   the server's `UPDATED|ADDED|DELETED|MOVED`, not lowercase words
   (`F34.workspace-git-types`).

@@ -2144,9 +2144,8 @@ Preconditions:
 - `log_completions_to_file=True` on a remote agent writes the log files on
   the client (relative folders resolve against the client's working
   directory), from `LLMCompletionLogEvent`s that the server also stores and
-  serves like any event. `log_completions` is a deprecated alias of the
-  field (removal scheduled for v1.68.0); serialized LLMs carry both keys
-  with the same value.
+  serves like any event. The old `log_completions` key was removed in
+  v1.68.0; loading a payload that still has it maps it onto the field.
 - `fork()` returns a `RemoteConversation` built with the default visualizer
   and no callbacks, whatever the source used: rich panels go to stdout for
   the fork's events unless the program passes its own fork to a quieter

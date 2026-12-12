@@ -55,7 +55,6 @@ class _MemoryServer:
 @pytest.fixture(autouse=True)
 def _server_env(monkeypatch):
     monkeypatch.setenv("OH_INTERNAL_SERVER_URL", "http://agent-server:9000/")
-    monkeypatch.setenv("OH_SESSION_API_KEYS_0", "session-key")
 
 
 def test_tool_names_and_guidance():

@@ -14,10 +14,16 @@ from uuid import UUID
 
 from fastapi import Depends, Request, WebSocketException, status
 from fastapi.exceptions import RequestValidationError
-from fastapi.security import APIKeyCookie, APIKeyHeader
+from fastapi.security import (
+    APIKeyCookie,
+    APIKeyHeader,
+    HTTPAuthorizationCredentials,
+    HTTPBearer,
+)
 from pydantic import TypeAdapter, ValidationError
 from starlette.requests import HTTPConnection
 
+from openhands.agent_server.auth import Principal, authenticate
 from openhands.agent_server.bash_service import BashEventService
 from openhands.agent_server.config import Config
 from openhands.agent_server.conversation_registry import ConversationRegistry
@@ -33,6 +39,7 @@ from openhands.agent_server.persistence import (
 )
 from openhands.agent_server.server_context import ServerContext, get_server_context
 from openhands.agent_server.vscode_service import VSCodeService
+from openhands.agent_server.workspace_session import WorkspaceSessionStore
 from openhands.sdk.errors import NotFound, OperationFailed, Unauthenticated, Unavailable
 from openhands.sdk.llm.llm_profile_store import LLMProfileStore
 from openhands.sdk.profiles.agent_profile_store import AgentProfileStore
@@ -46,6 +53,7 @@ from openhands.sdk.utils.cipher import Cipher
 WORKSPACE_SESSION_COOKIE_NAME = "oh_workspace_session_key"
 
 _SESSION_API_KEY_HEADER = APIKeyHeader(name="X-Session-API-Key", auto_error=False)
+_BEARER_TOKEN = HTTPBearer(auto_error=False, description="Signed JWT (public-key auth)")
 _WORKSPACE_SESSION_COOKIE = APIKeyCookie(
     name=WORKSPACE_SESSION_COOKIE_NAME, auto_error=False
 )
@@ -133,31 +141,54 @@ def check_session_api_key(
     session_api_key: Annotated[str | None, Depends(_SESSION_API_KEY_HEADER)],
 ) -> None:
     """Reject the request if the supplied key is not in the current session keys."""
-    if config.session_api_keys and session_api_key not in config.session_api_keys:
+    if authenticate(config, session_api_key) is None:
         raise Unauthenticated()
+
+
+def check_api_credential(
+    config: Annotated[Config, Depends(get_config)],
+    session_api_key: Annotated[str | None, Depends(_SESSION_API_KEY_HEADER)],
+    bearer: Annotated[HTTPAuthorizationCredentials | None, Depends(_BEARER_TOKEN)],
+) -> Principal:
+    """Auth gate for the regular ``/api/*`` routes: a session API key in
+    ``X-Session-API-Key``, or a signed JWT with the ``api`` scope in
+    ``Authorization: Bearer``. Returns who the caller was authenticated as."""
+    token = bearer.credentials if bearer else None
+    principal = authenticate(config, session_api_key, bearer_token=token)
+    if principal is None:
+        raise Unauthenticated()
+    return principal
+
+
+def get_workspace_session_store(context: _Context) -> WorkspaceSessionStore:
+    return context.workspace_sessions
 
 
 def check_workspace_session(
     config: Annotated[Config, Depends(get_config)],
     header_key: Annotated[str | None, Depends(_SESSION_API_KEY_HEADER)],
-    cookie_key: Annotated[str | None, Depends(_WORKSPACE_SESSION_COOKIE)],
+    bearer: Annotated[HTTPAuthorizationCredentials | None, Depends(_BEARER_TOKEN)],
+    cookie_token: Annotated[str | None, Depends(_WORKSPACE_SESSION_COOKIE)],
+    sessions: Annotated[WorkspaceSessionStore, Depends(get_workspace_session_store)],
 ) -> None:
     """Auth dependency for the workspace static-file routes.
 
-    Accepts EITHER the standard ``X-Session-API-Key`` header OR the
-    ``oh_workspace_session_key`` cookie (minted by
-    ``POST /api/auth/workspace-session``).
+    Accepts the regular credentials (``X-Session-API-Key`` or an ``api``-scope
+    bearer JWT) OR the ``oh_workspace_session_key`` cookie minted by
+    ``POST /api/auth/workspace-session``.
     The cookie is required because browsers cannot attach custom headers to
     ``<iframe src>`` or ``<img src>`` requests, which is how the canvas
-    frontend embeds workspace artifacts. The cookie is deliberately scoped
-    to this router only; no other endpoint honors it.
+    frontend embeds workspace artifacts. Its value is a random token, not a
+    credential: only this router looks it up.
+
+    A cookie holding a session key is still accepted: servers before workspace
+    sessions minted the cookie that way, and such cookies outlive an upgrade.
     """
-    if not config.session_api_keys:
+    token = bearer.credentials if bearer else None
+    if authenticate(config, header_key, cookie_token, bearer_token=token) is not None:
         return
-    for candidate in (header_key, cookie_key):
-        if candidate and candidate in config.session_api_keys:
-            return
-    raise Unauthenticated()
+    if not sessions.is_valid(cookie_token):
+        raise Unauthenticated()
 
 
 def get_conversation_service(

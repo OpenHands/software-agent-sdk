@@ -3,6 +3,7 @@
  */
 
 import { HttpClient } from '../client/http-client';
+import type { CredentialOptions } from '../client/credentials';
 import { ConversationClient } from '../client/conversation-client';
 import { AgentProfilesClient } from '../client/agent-profiles-client';
 import { FileClient } from '../client/file-client';
@@ -81,15 +82,15 @@ export class ACPConversationNamespace {
   }
 }
 
-export interface ConversationManagerOptions {
+export interface ConversationManagerOptions extends CredentialOptions {
   host: string;
-  apiKey?: string;
 }
 
 export class ConversationManager {
   private readonly client: HttpClient;
   public readonly host: string;
   public readonly apiKey?: string;
+  private readonly credentials: CredentialOptions;
   public readonly server: ServerClient;
   public readonly llm: LLMMetadataClient;
   public readonly profiles: ProfilesClient;
@@ -112,16 +113,21 @@ export class ConversationManager {
   constructor(options: ConversationManagerOptions) {
     this.host = options.host.replace(/\/$/, '');
     this.apiKey = options.apiKey;
+    this.credentials = {
+      ...(this.apiKey ? { apiKey: this.apiKey } : {}),
+      apiKeyProvider: options.apiKeyProvider,
+      authScheme: options.authScheme,
+    };
 
     this.client = new HttpClient({
       baseUrl: this.host,
-      apiKey: this.apiKey,
+      ...this.credentials,
       timeout: 60000,
     });
 
     const clientOptions = {
       host: this.host,
-      ...(this.apiKey ? { apiKey: this.apiKey } : {}),
+      ...this.credentials,
     };
 
     this.server = new ServerClient(clientOptions);
@@ -177,7 +183,7 @@ export class ConversationManager {
   async getConversations(
     conversationIds: ConversationID[]
   ): Promise<Array<ConversationInfo | null>> {
-    return new ConversationClient({ host: this.host, apiKey: this.apiKey }).getConversations(
+    return new ConversationClient({ host: this.host, ...this.credentials }).getConversations(
       conversationIds
     );
   }
@@ -230,7 +236,7 @@ export class ConversationManager {
     const workspace = new RemoteWorkspace({
       host: this.host,
       workingDir: options.workingDir || '/tmp',
-      apiKey: this.apiKey,
+      ...this.credentials,
     });
 
     const conversation = new RemoteConversation(agent, workspace, {
@@ -264,7 +270,7 @@ export class ConversationManager {
       host: this.host,
       workingDir,
       conversationId,
-      apiKey: this.apiKey,
+      ...this.credentials,
     });
 
     const conversation = new RemoteConversation(conversationInfo.agent, workspace, {
@@ -308,7 +314,7 @@ export class ConversationManager {
   async getACPConversations(
     conversationIds: ConversationID[]
   ): Promise<Array<ACPConversationInfo | null>> {
-    return new ConversationClient({ host: this.host, apiKey: this.apiKey }).getConversations(
+    return new ConversationClient({ host: this.host, ...this.credentials }).getConversations(
       conversationIds
     );
   }

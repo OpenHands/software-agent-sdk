@@ -26,6 +26,11 @@ GOAL_LOOP_SENDER = "goal"
 goal and each round's follow-up. They continue the user's turn; they are not
 the user's words."""
 
+SYSTEM_SENDER = "system"
+"""``sender`` of a user message the server wrote on the user's behalf, such as
+the note that starts a project's coordinator on the conversation the user
+started the project from. UIs show it as a notice, not as the user's words."""
+
 PROJECT_TAG_KEY = "project"
 """Tag whose value is the id (hex) of the agent-server project a conversation
 belongs to. The workers a project's coordinator starts get it too."""

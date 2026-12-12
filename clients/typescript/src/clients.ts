@@ -97,6 +97,8 @@ export type {
   ProjectMemoryFileContent,
   ProjectMemoryResponse,
   ProjectPullRequest,
+  ProjectSummariesResponse,
+  ProjectSummary,
   ProjectsClientOptions,
   ProjectsListResponse,
   ProjectTranscriptMessage,
@@ -186,6 +188,7 @@ export type {
   StdioMCPServer,
 } from './models/mcp-settings';
 export type {
+  AgentServerClientOptions,
   OpenHandsClientKind,
   OpenHandsClientOptions,
   OpenHandsRequestAuthMode,
