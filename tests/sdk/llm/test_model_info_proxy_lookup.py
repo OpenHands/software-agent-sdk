@@ -610,6 +610,23 @@ def test_authless_proxy_advertised_params_are_consumed(model_info_server):
     assert llm._model_features().supports_reasoning_effort is True
 
 
+@pytest.mark.parametrize("provider", ["litellm_proxy", "openhands"])
+def test_direct_declaration_does_not_expand_proxy_allowance(
+    model_info_server, provider
+):
+    base_url, state, _ = model_info_server
+    state["entries"] = [_deployment(None)]
+    llm = LLM(
+        model=f"{provider}/{_ALIAS}",
+        base_url=base_url,
+        api_key=SecretStr("proxy-key"),
+        reasoning_effort="low",
+        allowed_openai_params=["reasoning_effort"],
+    )
+
+    assert "reasoning_effort" not in select_chat_options(llm, {}, has_tools=True)
+
+
 @pytest.mark.parametrize(
     "deployments,expected",
     [

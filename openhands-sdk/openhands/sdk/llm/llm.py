@@ -35,6 +35,7 @@ from pydantic import (
     PrivateAttr,
     SecretStr,
     computed_field,
+    field_validator,
     model_validator,
 )
 from pydantic.json_schema import SkipJsonSchema
@@ -168,6 +169,7 @@ from openhands.sdk.llm.utils.openhands_provider import (
     OPENHANDS_SYSTEM_IDENTITY,
     LiteLLMCallKwargs,
     canonicalize_openhands_llm_payload,
+    is_litellm_proxy_model,
     is_openhands_proxy_base_url,
     litellm_call_kwargs,
 )
@@ -506,6 +508,15 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         ),
         json_schema_extra=field_meta(),
     )
+    allowed_openai_params: list[str] | None = Field(
+        default=None,
+        description=(
+            "OpenAI request parameters accepted by a direct Chat Completions "
+            "endpoint. Recognized names such as 'reasoning_effort' enable the "
+            "corresponding Chat Completions capabilities."
+        ),
+        json_schema_extra=field_meta(),
+    )
     extra_headers: dict[str, str] | None = Field(
         default=None,
         description="Optional HTTP headers to forward to LiteLLM requests.",
@@ -791,6 +802,13 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 d["base_url"] = None  # Let LiteLLM use its default which includes /v1
 
         return d
+
+    @field_validator("allowed_openai_params", mode="before")
+    @classmethod
+    def _validate_allowed_openai_params(cls, value: object) -> list[str] | None:
+        if isinstance(value, list) and all(isinstance(item, str) for item in value):
+            return value
+        return None
 
     @model_validator(mode="after")
     def _post_init(self):
@@ -2902,12 +2920,18 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         """Return canonical name for capability lookups (e.g., vision support)."""
         return self.model_canonical_name or self.model
 
-    def _model_features(self) -> ModelFeatures:
-        """Resolve capabilities consistently for every request path."""
+    def _model_features(self, *, for_chat: bool = False) -> ModelFeatures:
+        """Resolve capabilities, including direct declarations for Chat options."""
+        allowed_params = self.allowed_openai_params if for_chat else None
+        if allowed_params and is_litellm_proxy_model(
+            self._litellm_call_kwargs()["model"]
+        ):
+            allowed_params = None
         return get_features(
             self._model_name_for_capabilities(),
             model_info=self._model_info,
             overrides=self.capability_overrides,
+            allowed_openai_params=allowed_params,
         )
 
     def _provider_has_joint_token_budget(self) -> bool:

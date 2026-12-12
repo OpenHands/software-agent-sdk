@@ -41,7 +41,7 @@ class DummyLLM:
     def _model_name_for_capabilities(self) -> str:
         return self.model_canonical_name or self.model
 
-    def _model_features(self) -> ModelFeatures:
+    def _model_features(self, *, for_chat: bool = False) -> ModelFeatures:
         return get_features(
             self._model_name_for_capabilities(),
             model_info=self.model_info,

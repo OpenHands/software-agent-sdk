@@ -7,7 +7,13 @@ from threading import Thread
 import pytest
 
 from openhands.sdk import LLM
-from openhands.sdk.llm import ImageContent, Message, MessageToolCall, TextContent
+from openhands.sdk.llm import (
+    ImageContent,
+    LLMCallContext,
+    Message,
+    MessageToolCall,
+    TextContent,
+)
 from openhands.sdk.llm.exceptions import LLMBadRequestError
 
 
@@ -138,6 +144,83 @@ async def test_image_reaches_http_boundary(endpoint, use_async, role, model):
     assert any(
         p.get("type") == "image_url" and p["image_url"]["url"] == IMAGE for p in parts
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("api_mode", ["chat", "responses"])
+@pytest.mark.parametrize("drop_params", [False, True])
+@pytest.mark.parametrize(
+    ("config", "expected_effort"),
+    [
+        ({}, None),
+        ({"allowed_openai_params": ["reasoning_effort"]}, "medium"),
+        (
+            {
+                "allowed_openai_params": ["reasoning_effort"],
+                "capability_overrides": {"supports_reasoning_effort": False},
+            },
+            None,
+        ),
+    ],
+    ids=["default", "declared", "explicitly-disabled"],
+)
+async def test_direct_reasoning_effort_declaration(
+    endpoint, use_async, api_mode, drop_params, config, expected_effort
+):
+    base, requests = endpoint
+    llm = LLM(
+        model="custom_openai/acme-reasoner",
+        base_url=base,
+        api_key="local-test",
+        api_mode=api_mode,
+        reasoning_effort="medium",
+        enable_encrypted_reasoning=False,
+        drop_params=drop_params,
+        num_retries=0,
+        **config,
+    )
+    inputs = [
+        Message(role="system", content=[TextContent(text="You are a test assistant.")]),
+        Message(role="user", content=[TextContent(text="Say OK.")]),
+    ]
+    if use_async:
+        await llm.agenerate(inputs)
+    else:
+        llm.generate(inputs)
+
+    assert len(requests) == 1
+    if api_mode == "chat" and expected_effort is not None:
+        assert requests[0]["reasoning_effort"] == expected_effort
+    else:
+        assert "reasoning_effort" not in requests[0]
+    assert "allowed_openai_params" not in requests[0]
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_direct_prompt_cache_key_declaration(endpoint, drop_params):
+    base, requests = endpoint
+    llm = LLM(
+        model="mistral/mistral-small-latest",
+        base_url=base,
+        api_key="local-test",
+        reasoning_effort=None,
+        allowed_openai_params=["prompt_cache_key"],
+        drop_params=drop_params,
+        num_retries=0,
+    )
+    llm.completion(
+        [
+            Message(
+                role="system", content=[TextContent(text="You are a test assistant.")]
+            ),
+            Message(role="user", content=[TextContent(text="Say OK.")]),
+        ],
+        call_context=LLMCallContext(prompt_cache_key="local-cache-key"),
+    )
+
+    assert len(requests) == 1
+    assert requests[0]["prompt_cache_key"] == "local-cache-key"
 
 
 @pytest.mark.asyncio
