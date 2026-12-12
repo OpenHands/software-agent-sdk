@@ -754,7 +754,7 @@ class TestRemoteConversation:
         llm = LLM(
             model="gpt-4o-mini",
             api_key=SecretStr("test-key"),
-            log_completions=True,
+            log_completions_to_file=True,
             log_completions_folder=str(tmp_path),
         )
         agent = Agent(llm=llm, tools=[])

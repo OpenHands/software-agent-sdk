@@ -31,6 +31,8 @@ from openhands.agent_server.docker_runtime.registry import (
 from openhands.agent_server.docker_runtime.routers import (
     delete_conversation,
     docker_conversation_router,
+    docker_session_sockets_router,
+    docker_sockets_router,
     proxy_conversation,
 )
 from openhands.agent_server.event_router import event_read_router
@@ -368,9 +370,7 @@ def test_archive_stops_runtime_and_unarchive_stays_cold(tmp_path, monkeypatch):
         secret_key=SecretStr("outer-key"),
     )
     conversation_id = uuid4()
-    registry = DockerConversationRegistry(
-        config, ServerStores.from_config(config)
-    )
+    registry = DockerConversationRegistry(config, ServerStores.from_config(config))
     registry.provisioning.create(conversation_id)
     transitions = []
     registry.stop = AsyncMock(side_effect=lambda _: transitions.append("stop"))
@@ -428,9 +428,7 @@ async def test_archive_keeps_metadata_written_by_stopping_runtime(
         secret_key=SecretStr("outer-key"),
     )
     conversation_id = uuid4()
-    registry = DockerConversationRegistry(
-        config, ServerStores.from_config(config)
-    )
+    registry = DockerConversationRegistry(config, ServerStores.from_config(config))
     registry.provisioning.create(conversation_id)
     directory = registry.conversation_dir(conversation_id)
     directory.mkdir(parents=True)
@@ -485,9 +483,7 @@ def test_archived_conversation_cannot_start_a_runtime(tmp_path, monkeypatch):
         secret_key=SecretStr("outer-key"),
     )
     conversation_id = uuid4()
-    registry = DockerConversationRegistry(
-        config, ServerStores.from_config(config)
-    )
+    registry = DockerConversationRegistry(config, ServerStores.from_config(config))
     registry.provisioning.create(conversation_id)
     directory = registry.conversation_dir(conversation_id)
     directory.mkdir(parents=True)
@@ -1057,9 +1053,7 @@ async def test_expiration_is_independent_of_archive_and_unarchive(
         secret_key=SecretStr("outer-key"),
         conversation_storage_retention_days=1,
     )
-    registry = DockerConversationRegistry(
-        config, ServerStores.from_config(config)
-    )
+    registry = DockerConversationRegistry(config, ServerStores.from_config(config))
     conversation_id = uuid4()
     identity = registry.provisioning.create(conversation_id)
     workspace = identity.workspace_path
@@ -1207,3 +1201,66 @@ def test_features_follow_the_host_switch_before_reaching_the_runtime(
     else:
         assert response.status_code == 409
         assert forwarded == []
+
+
+@pytest.fixture
+def docker_socket_app(tmp_path, monkeypatch, es384):
+    config = Config(
+        conversations_path=tmp_path / "conversations",
+        secret_key=SecretStr("outer-secret"),
+        session_api_keys=["outer-key"],
+        auth_public_keys=[es384.public_key_config()],
+    )
+    app = FastAPI()
+    registry = DockerConversationRegistry(config, ServerStores.from_config(config))
+    install_test_context(
+        app, conversation_registry=registry, conversation_service=AsyncMock()
+    )
+    app.include_router(docker_sockets_router)
+    app.include_router(docker_session_sockets_router)
+    bridged = []
+
+    async def container(*_args):
+        return SimpleNamespace(host="http://inner", api_key="inner-key")
+
+    async def bridge(websocket, workspace, *, upstream_path):
+        bridged.append(upstream_path)
+        await websocket.close()
+
+    monkeypatch.setattr(routers, "_container", container)
+    monkeypatch.setattr(routers, "bridge_websocket", bridge)
+    return TestClient(app), bridged
+
+
+def test_docker_events_socket_bridges_after_jwt_first_message(docker_socket_app, es384):
+    client, bridged = docker_socket_app
+    conversation_id = uuid4()
+
+    with client.websocket_connect(f"/sockets/events/{conversation_id}") as ws:
+        ws.send_json({"type": "auth", "token": es384.token()})
+        ws.receive()
+
+    assert bridged == [f"/sockets/events/{conversation_id}"]
+
+
+def test_docker_events_socket_rejects_bad_jwt_without_reaching_the_container(
+    docker_socket_app, es384
+):
+    client, bridged = docker_socket_app
+
+    with client.websocket_connect(f"/sockets/events/{uuid4()}") as ws:
+        ws.send_json({"type": "auth", "token": es384.token(scope="init")})
+        assert ws.receive()["code"] == 4001
+
+    assert bridged == []
+
+
+def test_docker_session_socket_accepts_session_key_first_message(docker_socket_app):
+    client, bridged = docker_socket_app
+    conversation_id = uuid4()
+
+    with client.websocket_connect(f"/sockets/session/{conversation_id}") as ws:
+        ws.send_json({"type": "auth", "session_api_key": "outer-key"})
+        ws.receive()
+
+    assert bridged == [f"/sockets/session/{conversation_id}"]

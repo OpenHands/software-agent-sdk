@@ -9,7 +9,7 @@ answer, and delete them while keeping the workspace. The catalog survives a
 server restart. Running, pausing and run capacity (429) live in the run family;
 the events socket and event search live in the events family.
 
-Source: `openhands-agent-server/openhands/agent_server/conversation_router.py`, `openhands-agent-server/openhands/agent_server/conversation_service.py`, `openhands-agent-server/openhands/agent_server/models.py`, `openhands-agent-server/openhands/agent_server/launch.py`, `openhands-sdk/openhands/sdk/conversation/request.py`, `openhands-sdk/openhands/sdk/conversation/response_utils.py`, `openhands-sdk/openhands/sdk/conversation/types.py`
+Source: `openhands-agent-server/openhands/agent_server/conversation_router.py`, `openhands-agent-server/openhands/agent_server/conversation_service.py`, `openhands-agent-server/openhands/agent_server/models.py`, `openhands-agent-server/openhands/agent_server/launch.py`, `openhands-sdk/openhands/sdk/conversation/request.py`, `openhands-sdk/openhands/sdk/conversation/response_utils.py`, `openhands-sdk/openhands/sdk/conversation/types.py`, `openhands-agent-server/openhands/agent_server/title_executor.py`
 
 Needs: `llm`, `git`
 
@@ -41,6 +41,7 @@ Routes: `GET /api/conversations/search`, `GET /api/conversations/count`,
 - `F04.run-real`: an initial message runs on DeepSeek flash to `finished`; the events socket replays the run, the final response is non-empty and autotitle names the conversation.
 - `F04.final-response`: `agent_final_response` is empty before the agent answers, carries the exact `finish` message afterwards, and is 404 for an unknown id.
 - `F04.title-llm-profile`: with `title_llm_profile` naming a saved LLM profile, autotitle calls that profile and not the agent's LLM; an unknown profile name falls back to the agent's LLM and never fails the create.
+- `F04.title-nonblocking`: create answers promptly while the title model hangs; the title lands when the model answers, and a manual title set meanwhile is kept.
 - `F04.get`: `GET /api/conversations/{id}` returns `runtime_info`, trims skills unless `include_skills=true`, accepts the 32-hex id form, and answers 404, 422 and 401.
 - `F04.batch-get`: `GET /api/conversations?ids=..` returns a list aligned with the ids, `null` for unknown ones, and 422 without or with malformed ids.
 - `F04.batch-get-limit`: 100 ids in one batch are refused with a client error, not a 500.
@@ -498,6 +499,45 @@ EOF
   with an unknown profile the create is still 201 and the agent's LLM writes
   the title (its stub now holds a title request). A title no stub wrote would
   mean the truncation fallback (the message text itself).
+- **A slow title does not hold up the create (`F04.title-nonblocking`).**
+  The saved profile `qa-f04-title-slow` answers every call with
+  `QA F04 slow title` after 20 seconds. Two conversations on `$STUB_AGENT`
+  (which finishes at once) name it as their `title_llm_profile`; the second
+  gets a manual title while its automatic one is still pending.
+  ```sh
+  SLOWSTUB=$(control-agent-server fixture llm-stub --name qa-f04-title-slow --step 'hang:20:QA F04 slow title' --print-path)
+  control-agent-server llm set --profile qa-f04-title-slow --model openai/qa-title --base-url "$SLOWSTUB/v1" --no-api-key --num-retries 0 --no-activate --no-validate
+  T0=$SECONDS
+  SLOW=$(control-agent-server api POST /api/conversations --expect 201 --expect-max-ms 5000 --save F04.title-nonblocking/create \
+    --json "{\"workspace\": {\"working_dir\": \"$W\"}, \"agent\": $STUB_AGENT, \"title_llm_profile\": \"qa-f04-title-slow\", \"initial_message\": {\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"Name this slow QA conversation.\"}]}}" \
+    --field id)
+  SLOW2=$(control-agent-server api POST /api/conversations --expect 201 --expect-max-ms 5000 \
+    --json "{\"workspace\": {\"working_dir\": \"$W\"}, \"agent\": $STUB_AGENT, \"title_llm_profile\": \"qa-f04-title-slow\", \"initial_message\": {\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"Name this other slow QA conversation.\"}]}}" \
+    --field id)
+  control-agent-server conversation wait "$SLOW" --until finished --timeout 15
+  control-agent-server sink read --name qa-f04-title-slow --contains 'Name this other slow QA conversation' --expect-min 1 --wait 10
+  control-agent-server api GET "/api/conversations/$SLOW" --expect-max-ms 2000 --check execution_status eq finished --check title missing --save F04.title-nonblocking/pending
+  control-agent-server api GET /api/conversations/count --expect 200 --expect-max-ms 2000
+  control-agent-server api PATCH "/api/conversations/$SLOW2" --json '{"title": "QA F04 manual title"}' --expect 200 --expect-max-ms 2000
+  test $((SECONDS - T0)) -lt 15
+  control-agent-server api GET "/api/conversations/$SLOW" --check title eq 'QA F04 slow title' --until-ok 60 --save F04.title-nonblocking/landed
+  test $((SECONDS - T0)) -ge 18
+  # The second title job returns within about a second of the first; give it time to (not) overwrite the manual title.
+  sleep 5
+  control-agent-server api GET "/api/conversations/$SLOW2" --check title eq 'QA F04 manual title' --save F04.title-nonblocking/manual-wins
+  control-agent-server sink read --name qa-f04-title-slow --expect-min 2
+  control-agent-server conversation events "$SLOW" --kinds ConversationErrorEvent --expect-count 0
+  ```
+  Both creates answer 201 within 5 seconds although each started a title
+  request that the provider holds for 20 seconds; both requests reach the
+  stub, the first conversation finishes its run, and reads, the count and a
+  PATCH answer at once meanwhile, with no title yet. The model's title lands
+  about 20 seconds after the create. The conversation renamed by hand keeps
+  its manual title when its automatic one comes back. Titles run on their
+  own worker pool (`TitleExecutor`, as many workers as the shared pool),
+  with the title model's own timeout and retries; each live conversation
+  can queue one automatic title, and closing or evicting it cancels a title
+  still waiting.
 - **Read one conversation (`F04.get`).** Skills trimming, id forms and errors.
 
   Requires: `F04.create-parent`

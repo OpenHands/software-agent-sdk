@@ -10,7 +10,6 @@ from fastapi import (
     Depends,
     Header,
     Query,
-    Request,
     Response,
     status,
 )
@@ -60,6 +59,8 @@ from openhands.agent_server.models import (
     StartConversationRequest,
     StartGoalRequest,
     Success,
+    UnloadConversationsRequest,
+    UnloadConversationsResponse,
     UpdateConversationRequest,
     UpdateSecretsRequest,
     trim_conversation_response_skills,
@@ -300,8 +301,8 @@ async def reprovision_local_conversation_runtime(
 @conversation_router.post("/{conversation_id}/archive")
 async def archive_conversation(
     conversation_id: UUID,
-    request: Request,
     conversation_service: ConversationService = Depends(get_conversation_service),
+    registry: ConversationRegistry = Depends(get_conversation_registry),
 ) -> ConversationInfo:
     """Archive retained history and stop only its currently owned runtime."""
     conversation = await conversation_service.set_conversation_archived(
@@ -309,14 +310,14 @@ async def archive_conversation(
     )
     if conversation is None:
         raise NotFound("Conversation not found")
-    return _with_runtime_info(request, conversation)
+    return _with_runtime_info(registry, conversation)
 
 
 @conversation_router.post("/{conversation_id}/unarchive")
 async def unarchive_conversation(
     conversation_id: UUID,
-    request: Request,
     conversation_service: ConversationService = Depends(get_conversation_service),
+    registry: ConversationRegistry = Depends(get_conversation_registry),
 ) -> ConversationInfo:
     """Restore catalog visibility without provisioning or starting execution."""
     conversation = await conversation_service.set_conversation_archived(
@@ -324,7 +325,7 @@ async def unarchive_conversation(
     )
     if conversation is None:
         raise NotFound("Conversation not found")
-    return _with_runtime_info(request, conversation)
+    return _with_runtime_info(registry, conversation)
 
 
 @conversation_router.get(
@@ -428,6 +429,23 @@ async def start_conversation(
     return info
 
 
+@conversation_router.post("/unload")
+async def unload_conversations(
+    request: UnloadConversationsRequest,
+    conversation_service: ConversationService = Depends(get_conversation_service),
+) -> UnloadConversationsResponse:
+    """Close every loaded conversation and upload its trajectory journals.
+
+    Call this before stopping or pausing the server, while its session key is
+    still accepted: queued webhook events and journal rows are sent now.
+    Conversations load again on their next request.
+    """
+    unloaded, pending = await conversation_service.unload_conversations(
+        request.timeout_seconds
+    )
+    return UnloadConversationsResponse(unloaded=unloaded, trajectories_pending=pending)
+
+
 @conversation_router.post(
     "/{conversation_id}/pause", responses=error_responses({NotFound: "Item not found"})
 )
@@ -452,8 +470,8 @@ async def interrupt_conversation(
 ) -> Success:
     """Immediately interrupt a running conversation.
 
-    Unlike ``/pause``, which waits for the current LLM call to finish,
-    ``/interrupt`` cancels the in-flight request so the effect is instant.
+    Unlike ``/pause``, which lets the current step finish, ``/interrupt``
+    cancels the in-flight request so the effect is instant.
     The conversation transitions to *paused* and can be resumed later.
     """
     interrupted = await conversation_service.interrupt_conversation(conversation_id)
@@ -741,9 +759,7 @@ async def switch_conversation_llm(
     # reference or missing credential surfaces as 422 before the working LLM
     # is replaced. Inline-key configs without a provider_connection_id are
     # byte-identical to the old path.
-    llm = await run_store(
-        llm_profile_store.resolve_provider_connection, llm, cipher=cipher
-    )
+    llm = await run_store(llm_profile_store.resolve_provider_connection, llm)
     try:
         conversation.switch_llm(llm)
     except ValueError as e:

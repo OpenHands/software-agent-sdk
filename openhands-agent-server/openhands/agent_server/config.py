@@ -23,6 +23,8 @@ from openhands.agent_server.env_parser import (
     get_env_parser,
     merge,
 )
+from openhands.agent_server.jwt_auth import AuthPublicKey, require_unique_kids
+from openhands.agent_server.session_key_hash import validate_session_api_key_hashes
 from openhands.agent_server.telemetry_types import DeploymentKind
 from openhands.sdk.marketplace.registration import MarketplaceRegistration
 from openhands.sdk.utils.cipher import Cipher
@@ -252,6 +254,48 @@ class Config(BaseModel):
             "enable key rotation without service disruption - new keys can be added "
             "to the list, then clients are updated with the new key, and finally the "
             "old key is removed from the list. "
+        ),
+    )
+    session_api_key_hashes: list[str] = Field(
+        default_factory=list,
+        description=(
+            "SHA-256 digests of valid session API keys, each written "
+            "``sha256:<64 hex characters>``. A request whose session key hashes "
+            "to one of them is authenticated everywhere a plaintext session key "
+            "is, so the server never has to hold the key. Set with "
+            "OH_SESSION_API_KEY_HASHES_0, OH_SESSION_API_KEY_HASHES_1, and so on. "
+            "A malformed entry is a configuration error."
+        ),
+    )
+    auth_public_keys: list[AuthPublicKey] = Field(
+        default_factory=list,
+        description=(
+            "Public keys that verify signed bearer tokens (JWTs) sent as "
+            "``Authorization: Bearer <jwt>`` to the ``/api/*`` routes. Only "
+            "public keys are configured, so every server of a deployment can "
+            "share them. Several keys may be listed to rotate the issuer's "
+            "key without downtime. Set with OH_AUTH_PUBLIC_KEYS_0_KID, "
+            "OH_AUTH_PUBLIC_KEYS_0_PUBLIC_KEY, and so on."
+        ),
+    )
+    auth_token_max_lifetime_seconds: int = Field(
+        default=3600,
+        gt=0,
+        description=(
+            "Longest accepted lifetime (``exp`` minus ``nbf``) of a bearer token."
+        ),
+    )
+    auth_token_leeway_seconds: int = Field(
+        default=30,
+        ge=0,
+        description="Clock skew tolerated when checking ``exp`` and ``nbf``.",
+    )
+    auth_disabled: bool = Field(
+        default=False,
+        description=(
+            "Explicit opt-out that lets the server start on a non-loopback "
+            "address with no credential configured. Without it, such a "
+            "server refuses to start. Set with OH_AUTH_DISABLED=true."
         ),
     )
     allow_cors_origins: list[str] = Field(
@@ -540,6 +584,18 @@ class Config(BaseModel):
         # credential; keeping it would make an empty string authenticate.
         return [key for key in value if key]
 
+    @field_validator("session_api_key_hashes")
+    @classmethod
+    def _session_api_key_hashes_are_well_formed(cls, value: list[str]) -> list[str]:
+        return validate_session_api_key_hashes(value)
+
+    @field_validator("auth_public_keys")
+    @classmethod
+    def _auth_key_ids_are_unique(
+        cls, value: list[AuthPublicKey]
+    ) -> list[AuthPublicKey]:
+        return require_unique_kids(value)
+
     @field_validator("secret_key")
     @classmethod
     def _empty_secret_key_is_unset(cls, value: SecretStr | None) -> SecretStr | None:
@@ -604,14 +660,14 @@ def _read_config_file(path: Path) -> dict[str, Any]:
 def export_session_api_key(config: Config) -> None:
     """Publish the server's first session key to the process environment.
 
-    In-process callers of this server read the key from the environment:
-    the ``start_child_conversation`` tool and the managed LLM key refresh look
-    at ``OH_SESSION_API_KEYS_0`` / ``SESSION_API_KEY``, which is the contract
-    the Docker and remote runtimes meet by setting one of them before the
-    server boots. A key delivered through a config file or ``POST /api/init``
-    exists only in :class:`Config` until it is exported here. The effective
-    key always wins, so a dormant process that booted with one key and was
-    initialized with another ends up with the one it authenticates with.
+    Kept for callers that still read the key from the environment: the managed
+    LLM key refresh header template and launchers other than this server, via
+    ``OH_SESSION_API_KEYS_0`` / ``SESSION_API_KEY``. This server's own tools
+    use the in-memory internal credential instead. A key delivered through a
+    config file or ``POST /api/init`` exists only in :class:`Config` until it
+    is exported here. The effective key always wins, so a dormant process that
+    booted with one key and was initialized with another ends up with the one
+    it authenticates with.
     """
     if config.session_api_keys:
         os.environ[V1_SESSION_API_KEY_ENV] = config.session_api_keys[0]

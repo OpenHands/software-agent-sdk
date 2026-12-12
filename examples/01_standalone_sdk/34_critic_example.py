@@ -71,7 +71,7 @@ def get_default_critic(llm: LLM) -> CriticBase | None:
 
     Example:
         llm = LLM(
-            model="anthropic/claude-sonnet-4-5",
+            model="anthropic/claude-sonnet-5-5",
             api_key=api_key,
             base_url="https://llm-proxy.eval.all-hands.dev",
         )

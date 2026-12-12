@@ -8262,8 +8262,8 @@ class TestACPAgentCurrentModelIdProperty:
         # ``_init`` writes the resolved model into ``_current_model_id``
         # after consulting the server response + the caller override.
         agent = _make_agent()
-        agent._current_model_id = "claude-sonnet-4-5"
-        assert agent.current_model_id == "claude-sonnet-4-5"
+        agent._current_model_id = "claude-sonnet-5-5"
+        assert agent.current_model_id == "claude-sonnet-5-5"
 
     def test_acp_model_override_wins_over_server_report(self):
         """When ``acp_model`` is set, ``current_model_id`` reflects the override.
