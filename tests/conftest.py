@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import pytest_forked
+from hypothesis import settings
 from pydantic import SecretStr
 from pytest_forked import serialize_report
 
@@ -24,6 +25,11 @@ from openhands.sdk.skills.skill import (
 from openhands.sdk.tool import ToolExecutor
 from openhands.sdk.workspace import LocalWorkspace
 
+
+# Per-example timing is noisy under xdist and --forked. CI failures can be
+# replayed with @reproduce_failure without sharing an example database.
+settings.register_profile("openhands", deadline=None, database=None, print_blob=True)
+settings.load_profile("openhands")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TOKENIZER_FIXTURES_DIR = REPO_ROOT / "tests" / "fixtures" / "tokenizers"
