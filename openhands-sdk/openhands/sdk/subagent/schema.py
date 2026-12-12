@@ -22,6 +22,7 @@ from openhands.sdk.context.condenser import (
     NoOpCondenser,
 )
 from openhands.sdk.context.condenser.llm_summarizing_condenser import (
+    condenser_window_error,
     resolve_condenser_window,
 )
 from openhands.sdk.hooks.config import HookConfig
@@ -219,9 +220,19 @@ class SubAgentCondenserSettings(BaseModel):
     max_tokens: int | None = Field(default=None, gt=0)
     keep_first: int | None = Field(default=None, ge=0, validate_default=True)
 
+    @field_validator("max_size")
+    @classmethod
+    def _validate_max_size(
+        cls, max_size: int | None, info: ValidationInfo
+    ) -> int | None:
+        if max_size is not None and info.data.get("enabled", True):
+            if error := condenser_window_error(max_size, 0):
+                raise ValueError(error)
+        return max_size
+
     @field_validator("keep_first")
     @classmethod
-    def _validate_window(
+    def _validate_keep_first(
         cls, keep_first: int | None, info: ValidationInfo
     ) -> int | None:
         # Field-level so the error names keep_first; max_size is declared first so
@@ -230,11 +241,8 @@ class SubAgentCondenserSettings(BaseModel):
             window, resolved = resolve_condenser_window(
                 info.data.get("max_size"), keep_first
             )
-            if window // 2 - resolved - 1 <= 0:
-                raise ValueError(
-                    "keep_first must be less than max_size // 2 to leave room for "
-                    "condensation"
-                )
+            if error := condenser_window_error(window, resolved):
+                raise ValueError(error)
         return keep_first
 
     def build_condenser(self, llm: LLM) -> CondenserBase:
@@ -297,10 +305,34 @@ def _extract_condenser(
             field="condenser",
         )
     if isinstance(raw, dict):
+        enabled_off = raw.get("enabled") is False
         kind = raw.get("kind")
-        if kind is not None and (
-            kind not in _SUMMARIZING_CONDENSER_KINDS or "llm" in raw
-        ):
+        if kind is not None and not isinstance(kind, str):
+            if enabled_off:
+                return NoOpCondenser()
+            raise AgentDefinitionError(
+                f"Invalid condenser in {source} (agent '{name}'): field 'kind': "
+                "must be a string",
+                name=name,
+                source=source,
+                field="kind",
+            )
+        is_full_spec = "llm" in raw or (
+            kind is not None and kind not in _SUMMARIZING_CONDENSER_KINDS
+        )
+        # "enabled: false" wins over a full spec (including an inline LLM), so
+        # turning condensation off never builds an active condenser.
+        if enabled_off and is_full_spec:
+            return NoOpCondenser()
+        if "llm" in raw and kind is None:
+            raise AgentDefinitionError(
+                f"Invalid condenser in {source} (agent '{name}'): field 'kind': "
+                "an inline 'llm' requires kind: LLMSummarizingCondenser",
+                name=name,
+                source=source,
+                field="kind",
+            )
+        if is_full_spec:
             # Full spec (e.g. NoOpCondenser, or a legacy inline-llm mapping);
             # normalize our settings spelling to the real condenser kind.
             spec = (

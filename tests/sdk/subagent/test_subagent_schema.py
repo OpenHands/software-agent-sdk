@@ -771,6 +771,74 @@ class TestAgentDefinitionCondenserMapping:
         assert isinstance(condenser, SubAgentCondenserSettings)
         assert condenser.enabled is False
 
+    def test_enabled_false_with_inline_llm_builds_noop(self, tmp_path: Path):
+        """``enabled: false`` wins even when a full spec carries its own LLM."""
+        agent_md = tmp_path / "off.md"
+        agent_md.write_text(
+            "---\nname: off\ncondenser:\n  kind: LLMSummarizingCondenser\n"
+            "  max_size: 600\n  llm:\n    model: gpt-4o\n"
+            "  enabled: false\n---\n\nPrompt.\n"
+        )
+
+        assert isinstance(AgentDefinition.load(agent_md).condenser, NoOpCondenser)
+
+    def test_inline_llm_without_kind_names_kind(self, tmp_path: Path):
+        agent_md = tmp_path / "broken.md"
+        agent_md.write_text(
+            "---\nname: broken\ncondenser:\n  max_size: 600\n"
+            "  llm:\n    model: gpt-4o\n---\n\nPrompt.\n"
+        )
+
+        with pytest.raises(AgentDefinitionError) as excinfo:
+            AgentDefinition.load(agent_md)
+
+        assert excinfo.value.field == "kind"
+        assert "requires kind" in str(excinfo.value)
+
+    def test_kind_must_be_a_string(self, tmp_path: Path):
+        agent_md = tmp_path / "broken.md"
+        agent_md.write_text(
+            "---\nname: broken\ncondenser:\n  kind:\n"
+            "    - LLMSummarizingCondenser\n---\n\nPrompt.\n"
+        )
+
+        with pytest.raises(AgentDefinitionError) as excinfo:
+            AgentDefinition.load(agent_md)
+
+        assert excinfo.value.field == "kind"
+        assert "must be a string" in str(excinfo.value)
+
+    def test_window_error_states_actual_maximum(self, tmp_path: Path):
+        bad = tmp_path / "bad.md"
+        bad.write_text(
+            "---\nname: bad\ncondenser:\n  max_size: 20\n"
+            "  keep_first: 9\n---\n\nPrompt.\n"
+        )
+
+        with pytest.raises(AgentDefinitionError) as excinfo:
+            AgentDefinition.load(bad)
+
+        assert "at most 8 for max_size=20" in str(excinfo.value)
+
+        good = tmp_path / "good.md"
+        good.write_text(
+            "---\nname: good\ncondenser:\n  max_size: 20\n"
+            "  keep_first: 8\n---\n\nPrompt.\n"
+        )
+        condenser = AgentDefinition.load(good).condenser
+        assert isinstance(condenser, SubAgentCondenserSettings)
+        assert condenser.keep_first == 8
+
+    def test_window_too_small_names_max_size(self, tmp_path: Path):
+        bad = tmp_path / "bad.md"
+        bad.write_text("---\nname: bad\ncondenser:\n  max_size: 3\n---\n\nPrompt.\n")
+
+        with pytest.raises(AgentDefinitionError) as excinfo:
+            AgentDefinition.load(bad)
+
+        assert excinfo.value.field == "max_size"
+        assert "max_size=3 is too small" in str(excinfo.value)
+
     def test_mapping_kind_noop_still_loads_as_condenser(self, tmp_path: Path):
         agent_md = tmp_path / "noop.md"
         agent_md.write_text(
@@ -783,8 +851,8 @@ class TestAgentDefinitionCondenserMapping:
         """An unbuildable ``llm`` is reported, not silently swallowed."""
         agent_md = tmp_path / "broken.md"
         agent_md.write_text(
-            "---\nname: broken\ncondenser:\n  max_size: 600\n"
-            "  llm:\n    model: gpt-4o\n---\n\nPrompt.\n"
+            "---\nname: broken\ncondenser:\n  kind: LLMSummarizingCondenser\n"
+            "  max_size: 600\n  llm: not-a-mapping\n---\n\nPrompt.\n"
         )
 
         with pytest.raises(AgentDefinitionError) as excinfo:

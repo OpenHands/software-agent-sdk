@@ -1149,7 +1149,8 @@ def test_frontmatter_condenser_invalid_is_visible_on_lookup(tmp_path: Path) -> N
     registered = _register_yaml_agent(
         tmp_path,
         "broken.md",
-        "name: broken\ncondenser:\n  max_size: 600\n  llm:\n    model: gpt-4o",
+        "name: broken\ncondenser:\n  kind: LLMSummarizingCondenser\n"
+        "  max_size: 600\n  llm: not-a-mapping",
     )
 
     assert "broken" not in registered
