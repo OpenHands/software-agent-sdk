@@ -539,13 +539,27 @@ async def proxy_conversation(
 docker_workspace_router = APIRouter(prefix="/conversations", tags=["Docker Workspace"])
 
 
-@docker_workspace_router.get("/{conversation_id}/workspace/{file_path:path}")
-async def proxy_workspace_file(
+@docker_workspace_router.get("/{conversation_id}/workspace")
+async def proxy_workspace_root(
     conversation_id: UUID,
-    file_path: str,
     request: Request,
     conversation_registry: ConversationRegistry = Depends(get_conversation_registry),
 ) -> StreamingResponse:
+    return await proxy_workspace_file(
+        conversation_id, request, conversation_registry=conversation_registry
+    )
+
+
+@docker_workspace_router.get("/{conversation_id}/workspace/{file_path:path}")
+async def proxy_workspace_file(
+    conversation_id: UUID,
+    request: Request,
+    file_path: str | None = None,
+    conversation_registry: ConversationRegistry = Depends(get_conversation_registry),
+) -> StreamingResponse:
+    upstream = f"/api/conversations/{conversation_id}/workspace"
+    if file_path is not None:
+        upstream = f"{upstream}/{file_path}"
     registry = get_registry(conversation_registry)
     container = await _container(registry, conversation_id)
     return await _proxy_with_session(
@@ -553,9 +567,7 @@ async def proxy_workspace_file(
         conversation_id,
         container,
         request,
-        upstream_path=_upstream_path(
-            request, f"/api/conversations/{conversation_id}/workspace/{file_path}"
-        ),
+        upstream_path=_upstream_path(request, upstream),
     )
 
 

@@ -56,7 +56,7 @@ Routes: `GET /api/conversations/{conversation_id}/workspace`,
 - `F16.vscode-url-no-key`: a server without session keys, with VS Code enabled but not running (no binary), answers `{"url": null}` on both URL routes.
 - `F16.vscode-url-after-init`: a deferred-init server that receives its session key through `POST /api/init`, with VS Code enabled but not running (no binary), answers `{"url": null}`.
 - `F16.vscode-folder-encoding`: the URL's `folder` parameter decodes back to the workspace path even when the path contains `&` or `#`.
-- `F16.docker-root-cookie`: in Docker runtime mode the slashless workspace root accepts the workspace cookie like the slashed form does (known bug: it falls into the header-only proxy and answers 401).
+- `F16.docker-root-cookie`: in Docker runtime mode the slashless workspace root accepts the workspace cookie like the slashed form does.
 - `F16.vscode-running`: with code-server installed and its port free, status reports `running: true` and the URL opens the editor.
 - `F16.vscode-ai-chat-off`: the editor opens with its AI chat features off (`chat.disableAIFeatures` defaults to `true` through the bundled `openhands-settings` extension): no Chat view in the secondary side bar, no chat buttons and no Copilot status item.
 - `F16.vscode-resource-empty-tkn`: after the `tkn` exchange, an editor resource request that carries an empty `tkn` is authenticated by the editor cookie and proxied; without the cookie, or with a wrong `tkn`, it is 401 (known bug #6803: 401 even with the cookie).
