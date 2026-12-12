@@ -40,7 +40,11 @@ from typing import Final
 
 from openhands.sdk.logger import get_logger
 from openhands.sdk.subagent.schema import AgentDefinition, AgentDefinitionError
-from openhands.sdk.utils.path import get_user_persistence_dir, resolves_within
+from openhands.sdk.utils.path import (
+    get_user_persistence_dir,
+    resolves_within,
+    to_posix_path,
+)
 
 
 logger = get_logger(__name__)
@@ -57,7 +61,22 @@ def record_definition_error(error: AgentDefinitionError) -> None:
 
 
 def get_definition_error(name: str) -> AgentDefinitionError | None:
-    return _definition_errors.get(name)
+    error = _definition_errors.get(name)
+    if error is None:
+        return None
+    # A diagnostic must not outlive its file: if the definition was deleted (or
+    # renamed) since the scan, fall back to "Unknown agent".
+    if error.source and not Path(error.source).exists():
+        _definition_errors.pop(name, None)
+        return None
+    return error
+
+
+def forget_definition_errors_for_source(source: str) -> None:
+    """Drop diagnostics recorded for a file that is being re-scanned."""
+    for name, error in list(_definition_errors.items()):
+        if error.source == source:
+            _definition_errors.pop(name, None)
 
 
 def clear_definition_errors() -> None:
@@ -75,7 +94,9 @@ _FILE_BASED_AGENTS_DIR: Final[list[str]] = [
 _SKIP_FILES: Final[set[str]] = {"README.md", "readme.md"}
 
 
-def load_project_agents(project_dir: str | Path) -> list[AgentDefinition]:
+def load_project_agents(
+    project_dir: str | Path, *, record_errors: bool = True
+) -> list[AgentDefinition]:
     """Load agent definitions from project-level directories.
 
     Searches for
@@ -88,16 +109,21 @@ def load_project_agents(project_dir: str | Path) -> list[AgentDefinition]:
 
     Args:
         project_dir: project directory
+        record_errors: Record invalid definitions for a later
+            ``get_agent_factory`` lookup (see ``load_agents_from_dir``).
 
     Returns:
         A list of ``AgentDefinition`` objects, or an empty list if no
         directories exist.
     """
     project_dir = Path(project_dir)
-    return _load_agents_from_dirs([project_dir / d for d in _FILE_BASED_AGENTS_DIR])
+    return _load_agents_from_dirs(
+        [project_dir / d for d in _FILE_BASED_AGENTS_DIR],
+        record_errors=record_errors,
+    )
 
 
-def load_user_agents() -> list[AgentDefinition]:
+def load_user_agents(*, record_errors: bool = True) -> list[AgentDefinition]:
     """Load agent definitions from user-level directories.
 
     Searches for
@@ -105,13 +131,16 @@ def load_user_agents() -> list[AgentDefinition]:
         - ~/.openhands/agents (in that order).
     Note that `.agents/agents` definitions take precedence for duplicate names.
 
-    Same file-level rules as `load_project_agents`.
+    Same file-level rules and ``record_errors`` as `load_project_agents`.
 
     Returns:
         A list of ``AgentDefinition`` objects, or an empty list if no
         directories exist.
     """
-    return _load_agents_from_dirs([_user_agents_dir(d) for d in _FILE_BASED_AGENTS_DIR])
+    return _load_agents_from_dirs(
+        [_user_agents_dir(d) for d in _FILE_BASED_AGENTS_DIR],
+        record_errors=record_errors,
+    )
 
 
 def _user_agents_dir(relative: str) -> Path:
@@ -126,7 +155,9 @@ def _user_agents_dir(relative: str) -> Path:
     return Path.home() / relative
 
 
-def _load_agents_from_dirs(dirs: list[Path]) -> list[AgentDefinition]:
+def _load_agents_from_dirs(
+    dirs: list[Path], *, record_errors: bool = True
+) -> list[AgentDefinition]:
     """Load agents from multiple directories with first-wins deduplication.
 
     Directories are scanned in order; if the same agent name appears in a
@@ -135,7 +166,7 @@ def _load_agents_from_dirs(dirs: list[Path]) -> list[AgentDefinition]:
     seen_names: set[str] = set()
     result: list[AgentDefinition] = []
     for agents_dir in dirs:
-        for agent_def in load_agents_from_dir(agents_dir):
+        for agent_def in load_agents_from_dir(agents_dir, record_errors=record_errors):
             if agent_def.name not in seen_names:
                 seen_names.add(agent_def.name)
                 result.append(agent_def)
@@ -155,10 +186,10 @@ def discover_agents(
     """Discover project/user file-based agents without registering them.
 
     Non-mutating counterpart to ``register_file_agents``: returns the discovered
-    definitions with ``level``/``source`` set, leaving the global registry
-    untouched (registry mutation stays conversation-scoped). Built-ins live in
-    ``openhands-tools`` (not an SDK dependency), so callers wanting them add
-    ``discover_builtin_agents`` separately.
+    definitions with ``level``/``source`` set, leaving the global registry and
+    recorded load errors untouched (mutation stays conversation-scoped).
+    Built-ins live in ``openhands-tools`` (not an SDK dependency), so callers
+    wanting them add ``discover_builtin_agents`` separately.
 
     Precedence matches ``register_file_agents``: project wins over user.
 
@@ -174,12 +205,12 @@ def discover_agents(
     if include_project and project_dir is not None:
         discovered.extend(
             agent_def.model_copy(update={"level": "project"})
-            for agent_def in load_project_agents(project_dir)
+            for agent_def in load_project_agents(project_dir, record_errors=False)
         )
     if include_user:
         discovered.extend(
             agent_def.model_copy(update={"level": "user"})
-            for agent_def in load_user_agents()
+            for agent_def in load_user_agents(record_errors=False)
         )
 
     seen_names: set[str] = set()
@@ -192,7 +223,7 @@ def discover_agents(
 
 
 def load_agents_from_dir(
-    agents_dir: Path, root: Path | None = None
+    agents_dir: Path, root: Path | None = None, *, record_errors: bool = True
 ) -> list[AgentDefinition]:
     """Scans a directory for Markdown-based agent definitions.
 
@@ -204,6 +235,10 @@ def load_agents_from_dir(
         agents_dir: The filesystem path to the directory containing agent files.
         root: If given, files that resolve outside this directory (e.g. through
             a symlink) are skipped. Plugins pass their root here.
+        record_errors: Record invalid ``condenser:`` mappings so a later
+            ``get_agent_factory`` lookup raises the cause. Read-only callers such
+            as ``discover_agents`` pass False. Recorded errors are process-wide,
+            like the registry they explain.
 
     Returns:
         A list of successfully instantiated AgentDefinition objects.
@@ -229,13 +264,17 @@ def load_agents_from_dir(
         if root is not None and not resolves_within(md_file, root):
             continue
 
+        if record_errors:
+            # Re-scanning a file replaces any diagnostic recorded for it earlier.
+            forget_definition_errors_for_source(to_posix_path(md_file))
         try:
             agent_def = AgentDefinition.load(md_file)
             definitions.append(agent_def)
             logger.debug(f"Loaded agent definition '{agent_def.name}' from {md_file}")
         except AgentDefinitionError as e:
             # Record it so a lookup raises the cause (file + field), not silence.
-            record_definition_error(e)
+            if record_errors:
+                record_definition_error(e)
             logger.error(f"Invalid agent definition in {md_file}: {e}")
         except Exception:
             logger.warning(

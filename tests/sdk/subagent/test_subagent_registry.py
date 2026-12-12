@@ -11,6 +11,7 @@ from openhands.sdk.context.condenser import LLMSummarizingCondenser, NoOpCondens
 from openhands.sdk.hooks.config import HookConfig, HookDefinition, HookMatcher
 from openhands.sdk.llm.llm_profile_store import LLMProfileStore
 from openhands.sdk.mcp.config import MCPServer, dump_mcp_config
+from openhands.sdk.subagent.load import discover_agents
 from openhands.sdk.subagent.registry import (
     _reset_registry_for_tests,
     agent_definition_to_factory,
@@ -1161,6 +1162,59 @@ def test_frontmatter_condenser_invalid_is_visible_on_lookup(tmp_path: Path) -> N
     assert error.field == "llm"
     assert error.source is not None and error.source.endswith("broken.md")
     assert "field 'llm'" in str(error)
+
+
+def test_listing_agents_does_not_record_load_errors(tmp_path: Path) -> None:
+    """Discovery only reads; it must not change what a later lookup reports."""
+    agents_dir = tmp_path / ".agents" / "agents"
+    agents_dir.mkdir(parents=True)
+    (agents_dir / "broken.md").write_text(
+        "---\nname: broken\ncondenser:\n  bogus: 1\n---\n\nPrompt.\n"
+    )
+
+    with patch(
+        "openhands.sdk.subagent.load.Path.home", return_value=tmp_path / "no_user"
+    ):
+        assert discover_agents(tmp_path) == []
+
+    with pytest.raises(ValueError, match="Unknown agent 'broken'"):
+        get_agent_factory("broken")
+
+
+def test_deleted_broken_file_does_not_leave_stale_error(tmp_path: Path) -> None:
+    """A recorded diagnostic is dropped once its file is gone."""
+    agents_dir = tmp_path / ".agents" / "agents"
+    agents_dir.mkdir(parents=True)
+    broken = agents_dir / "broken.md"
+    broken.write_text(
+        "---\nname: broken\ncondenser:\n  max_size: 600\n"
+        "  llm:\n    model: gpt-4o\n---\n\nPrompt.\n"
+    )
+
+    def register() -> list[str]:
+        with patch(
+            "openhands.sdk.subagent.load.Path.home",
+            return_value=tmp_path / "no_user",
+        ):
+            return register_file_agents(tmp_path)
+
+    register()
+    with pytest.raises(AgentDefinitionError):
+        get_agent_factory("broken")
+
+    broken.unlink()
+    register()
+    with pytest.raises(ValueError, match="Unknown agent 'broken'"):
+        get_agent_factory("broken")
+
+    # Fixing the file on a later scan replaces the diagnostic with a registration.
+    broken.write_text(
+        "---\nname: broken\ncondenser:\n  max_size: 600\n---\n\nPrompt.\n"
+    )
+    register()
+    agent = get_agent_factory("broken").factory_func(_make_test_llm())
+    assert isinstance(agent.condenser, LLMSummarizingCondenser)
+    assert agent.condenser.max_size == 600
 
 
 def test_frontmatter_condenser_inline_llm_preserved(tmp_path: Path) -> None:
