@@ -19,12 +19,13 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 from pydantic import SecretStr
 
 from openhands.agent_server.persistence.models import (
     CustomSecret,
+    PersistedProjects,
     PersistedSettings,
     PersistedWorkspaces,
     Secrets,
@@ -36,8 +37,9 @@ from openhands.sdk.profiles.agent_profile_store import AgentProfileStore
 from openhands.sdk.utils.cipher import FERNET_TOKEN_PREFIX, Cipher
 from openhands.sdk.utils.path import get_user_persistence_dir
 from openhands.sdk.utils.pydantic_secrets import (
-    STRICT_DECRYPT_CONTEXT_KEY,
     SecretDecryptionError,
+    cipher_context,
+    client_context,
 )
 
 
@@ -270,11 +272,32 @@ def _file_has_stale_token(path: Path, cipher: Cipher | None) -> bool:
     return _has_stale_token(cipher, data)
 
 
-def _load_context(cipher: Cipher | None, strict: bool) -> dict[str, Any] | None:
-    """Validation context for loading a store file with ``cipher``."""
-    if cipher is None:
-        return None
-    return {"cipher": cipher, STRICT_DECRYPT_CONTEXT_KEY: strict}
+class SettingsFileUnreadableError(RuntimeError):
+    """``settings.json`` exists but cannot be parsed, validated, or decrypted.
+
+    Raised by :meth:`FileSettingsStore.load_existing` so callers can fail
+    closed instead of substituting defaults for an unreadable file.
+    """
+
+    def __init__(
+        self, path: Path, reason: Literal["parse", "validation", "decryption"]
+    ):
+        self.path = path
+        self.reason = reason
+        super().__init__(f"Cannot read settings from {path}: {reason}")
+
+
+def _settings_unreadable(
+    path: Path, reason: Literal["parse", "validation", "decryption"]
+) -> SettingsFileUnreadableError:
+    """Log and build the error for a settings file that exists but is unreadable.
+
+    Only the path and the failure class are logged. The underlying exception is
+    kept as ``__cause__`` but never rendered here: a ``ValidationError`` carries
+    the offending input, which is plaintext when no cipher is configured.
+    """
+    logger.error("Settings file %s exists but cannot be read (%s)", path, reason)
+    return SettingsFileUnreadableError(path, reason)
 
 
 class SettingsStore(ABC):
@@ -301,6 +324,15 @@ class SettingsStore(ABC):
         Returns:
             The updated settings after saving.
         """
+
+    def experimental_features(self) -> dict[str, bool]:
+        """The user's experimental feature switches, as saved now.
+
+        For checks that follow a switch at once (a route, a wake-up). Raises
+        what :meth:`load` raises when the settings cannot be read.
+        """
+        settings = self.load() or PersistedSettings()
+        return dict(settings.experimental_features)
 
 
 class SecretsStore(ABC):
@@ -352,30 +384,40 @@ class FileSettingsStore(SettingsStore):
         self.filename = filename
         self._path = self.persistence_dir / filename
         self._lock_path = self.persistence_dir / ".settings.lock"
+        # The switches last read, with the file's (mtime_ns, size) then.
+        self._features_cache: tuple[tuple[int, int], dict[str, bool]] | None = None
+
+    def _read(self, *, strict: bool) -> PersistedSettings:
+        """Parse and validate the settings file. Raises on any failure."""
+        with self._path.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+
+        # Pass cipher in context for automatic decryption of all secret fields
+        # This flows through to field validators using validate_secret()
+        context = cipher_context(self.cipher, strict=strict)
+        return PersistedSettings.from_persisted(data, context=context)
 
     def load(self, *, strict: bool = False) -> PersistedSettings | None:
         """Load settings from file.
 
         If a cipher is provided, secrets are decrypted via Pydantic's
         validation context. The cipher is passed to model_validate which
-        flows through to field validators using validate_secret().
+        flows through to the models' ``SecretField`` validators.
 
         A secret the cipher cannot decrypt loads as ``None``. With
         ``strict=True`` (read-modify-write paths) the load fails instead,
         returning ``None``, so the caller refuses to overwrite the file.
+
+        Every unreadable state collapses to ``None`` here, which is
+        indistinguishable from "no settings file yet". Read paths that build
+        conversations use :meth:`load_existing` instead.
         """
         if not self._path.exists():
             logger.debug(f"Settings file not found: {self._path}")
             return None
 
         try:
-            with self._path.open("r", encoding="utf-8") as f:
-                data = json.load(f)
-
-            # Pass cipher in context for automatic decryption of all secret fields
-            # This flows through to field validators using validate_secret()
-            context = _load_context(self.cipher, strict)
-            return PersistedSettings.from_persisted(data, context=context)
+            return self._read(strict=strict)
         except SecretDecryptionError as e:
             logger.error(f"Cannot load settings for update: {e}")
             return None
@@ -392,12 +434,51 @@ class FileSettingsStore(SettingsStore):
             logger.error("Failed to load settings", exc_info=True)
             return None
 
+    def load_existing(self, *, strict: bool = False) -> PersistedSettings | None:
+        """Load settings, failing when the file exists but cannot be read.
+
+        ``load()`` reports every unreadable state as ``None``, which is
+        indistinguishable from "no settings file yet". Read paths that build
+        conversations use this method so a present-but-unreadable file cannot
+        quietly turn into permissive defaults.
+
+        A secret the cipher cannot decrypt loads as ``None`` and the rest of the
+        file is returned, as with ``load()``: non-secret fields such as
+        ``confirmation_mode`` are stored in plaintext and stay intact. With
+        ``strict=True`` (read-modify-write paths) it raises instead, so the
+        caller refuses to overwrite the file.
+
+        Returns:
+            The stored settings, or ``None`` when ``settings.json`` is absent.
+
+        Raises:
+            SettingsFileUnreadableError: The file exists but cannot be parsed
+                or validated, or (with ``strict=True``) decrypted with the
+                configured keys.
+            PermissionError: The file exists but cannot be opened.
+            OSError: Any other filesystem error.
+        """
+        if not self._path.exists():
+            logger.debug(f"Settings file not found: {self._path}")
+            return None
+
+        try:
+            return self._read(strict=strict)
+        except (PermissionError, OSError):
+            raise
+        except SecretDecryptionError as e:
+            raise _settings_unreadable(self._path, "decryption") from e
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            raise _settings_unreadable(self._path, "parse") from e
+        except Exception as e:
+            raise _settings_unreadable(self._path, "validation") from e
+
     def save(self, settings: PersistedSettings) -> None:
         """Save settings to file atomically with secure permissions.
 
         If a cipher is provided, secrets are encrypted via Pydantic's
         serialization context. The cipher is passed to model_dump which
-        flows through to field serializers using serialize_secret().
+        flows through to the models' ``SecretField`` serializers.
 
         Warning:
             This method does NOT acquire a file lock. For concurrent-safe
@@ -411,11 +492,10 @@ class FileSettingsStore(SettingsStore):
         _ensure_secure_directory(self.persistence_dir)
 
         # Pass cipher in context for automatic encryption of all secret fields
-        # This flows through to field serializers using serialize_secret()
         if self.cipher:
-            context: dict[str, Any] = {"cipher": self.cipher}
+            context = cipher_context(self.cipher)
         else:
-            context = {"expose_secrets": "plaintext"}
+            context = client_context("plaintext")
             # Warn about plaintext secret storage (only if secrets exist)
             if settings.has_any_secret:
                 logger.warning(
@@ -426,7 +506,30 @@ class FileSettingsStore(SettingsStore):
         data = settings.model_dump(mode="json", context=context)
 
         _atomic_write_json(self._path, data)
+        # A file system with coarse timestamps can keep the mtime and size
+        # across a quick save; forget the switches so the next check reads.
+        self._features_cache = None
         logger.debug(f"Settings saved to {self._path}")
+
+    def experimental_features(self) -> dict[str, bool]:
+        """The saved switches, read again only when the file changed.
+
+        A flag check is then one ``stat``, not a read and a decryption of
+        every secret in the file. The file's modification time and size key
+        the cache, so a save here or by another process shows on the next
+        check.
+        """
+        try:
+            stat = self._path.stat()
+        except FileNotFoundError:
+            return {}
+        key = (stat.st_mtime_ns, stat.st_size)
+        cached = self._features_cache
+        if cached is not None and cached[0] == key:
+            return dict(cached[1])
+        features = super().experimental_features()
+        self._features_cache = (key, features)
+        return dict(features)
 
     def update(
         self, update_fn: Callable[[PersistedSettings], PersistedSettings]
@@ -449,17 +552,17 @@ class FileSettingsStore(SettingsStore):
                 data loss from overwriting existing settings with defaults.
         """
         with _file_lock(self._lock_path):
-            settings = self.load(strict=True)
+            try:
+                settings = self.load_existing(strict=True)
+            except SettingsFileUnreadableError as e:
+                raise RuntimeError(
+                    f"Cannot load settings from {self._path}. "
+                    "File may be corrupted or encrypted with a different key "
+                    f"({_KEY_HINT}). "
+                    "Refusing to overwrite with defaults to prevent data loss."
+                ) from e
             if settings is None:
-                # File doesn't exist or is empty - safe to use defaults
-                if self._path.exists():
-                    # File exists but load() returned None - corrupted or unreadable
-                    raise RuntimeError(
-                        f"Cannot load settings from {self._path}. "
-                        "File may be corrupted or encrypted with a different key "
-                        f"({_KEY_HINT}). "
-                        "Refusing to overwrite with defaults to prevent data loss."
-                    )
+                # File doesn't exist - safe to use defaults
                 settings = PersistedSettings()
             updated = update_fn(settings)
             self.save(updated)
@@ -528,7 +631,7 @@ class FileSecretsStore(SecretsStore):
 
         If a cipher is provided, secrets are decrypted via Pydantic's
         validation context. The cipher is passed to model_validate which
-        flows through to field validators using validate_secret().
+        flows through to the models' ``SecretField`` validators.
 
         A secret the cipher cannot decrypt loads as ``None``. With
         ``strict=True`` (read-modify-write paths) the load fails instead,
@@ -543,7 +646,7 @@ class FileSecretsStore(SecretsStore):
                 data = json.load(f)
 
             # Pass cipher in context for automatic decryption of all secret fields
-            context = _load_context(self.cipher, strict)
+            context = cipher_context(self.cipher, strict=strict)
             return Secrets.model_validate(data, context=context)
         except SecretDecryptionError as e:
             logger.error(f"Cannot load secrets for update: {e}")
@@ -622,9 +725,9 @@ class FileSecretsStore(SecretsStore):
 
         # Pass cipher in context for automatic encryption of all secret fields
         if self.cipher:
-            context: dict[str, Any] = {"cipher": self.cipher}
+            context = cipher_context(self.cipher)
         else:
-            context = {"expose_secrets": "plaintext"}
+            context = client_context("plaintext")
             # Warn about plaintext secret storage (only if secrets exist)
             if secrets.has_any_secret:
                 logger.warning(
@@ -883,6 +986,82 @@ class FileWorkspacesStore(WorkspacesStore):
             return updated
 
 
+class FileProjectsStore:
+    """File-based storage for projects.
+
+    Persists a single JSON document at ``<persistence_dir>/projects.json``
+    using the same atomic-write + file-lock primitives as
+    ``FileWorkspacesStore``. Projects hold no secrets, so no cipher is used.
+    """
+
+    def __init__(
+        self,
+        persistence_dir: Path | str,
+        filename: str = "projects.json",
+    ):
+        _validate_filename(filename)
+        self.persistence_dir = Path(persistence_dir)
+        self.filename = filename
+        self._path = self.persistence_dir / filename
+        self._lock_path = self.persistence_dir / ".projects.lock"
+
+    def exists(self) -> bool:
+        return self._path.exists()
+
+    def load(self) -> PersistedProjects | None:
+        """Load projects; ``None`` when the file is missing or unreadable.
+
+        Raises ``OSError`` when the file exists but cannot be accessed.
+        """
+        if not self._path.exists():
+            return None
+        try:
+            with self._path.open("r", encoding="utf-8") as f:
+                data = json.load(f)
+            return PersistedProjects.from_persisted(data)
+        except (PermissionError, OSError) as e:
+            logger.error(f"Cannot access projects file: {e}")
+            raise
+        except json.JSONDecodeError as e:
+            logger.error(f"Projects file is corrupted: {e}")
+            return None
+        except Exception:
+            logger.error("Failed to load projects", exc_info=True)
+            return None
+
+    def save(self, projects: PersistedProjects) -> None:
+        _ensure_secure_directory(self.persistence_dir)
+        _atomic_write_json(self._path, projects.model_dump(mode="json"))
+        logger.debug(f"Projects saved to {self._path}")
+
+    def update(
+        self,
+        update_fn: Callable[[PersistedProjects], PersistedProjects],
+    ) -> PersistedProjects:
+        """Read, change and write projects under the file lock.
+
+        ``update_fn`` returns its input unchanged to skip the write.
+
+        Raises:
+            RuntimeError: If the file exists but cannot be parsed; it is never
+                overwritten with defaults.
+        """
+        with _file_lock(self._lock_path):
+            projects = self.load()
+            if projects is None:
+                if self._path.exists():
+                    raise RuntimeError(
+                        f"Cannot load projects from {self._path}. "
+                        "File may be corrupted. "
+                        "Refusing to overwrite with defaults to prevent data loss."
+                    )
+                projects = PersistedProjects()
+            updated = update_fn(projects)
+            if updated is not projects:
+                self.save(updated)
+            return updated
+
+
 # ── Per-server stores ────────────────────────────────────────────────────
 
 
@@ -991,13 +1170,26 @@ class ServerStores:
         )
 
     @property
+    def projects(self) -> FileProjectsStore:
+        """Stored next to the workspaces store, in ``projects.json``."""
+        return self._once(
+            "projects",
+            lambda: FileProjectsStore(persistence_dir=self.workspace_dir),
+        )
+
+    @property
     def llm_profiles(self) -> LLMProfileStore:
-        """Stored at ``<profile_dir>/profiles``, never workspace-relative."""
+        """Stored at ``<profile_dir>/profiles``, never workspace-relative.
+
+        Bound to the server cipher, so no caller can load a profile and
+        forget to decrypt it (#4558).
+        """
         return self._once(
             "llm_profiles",
             lambda: LLMProfileStore(
                 base_dir=self.profile_dir / "profiles",
                 provider_store=self.provider_connections,
+                cipher=self.cipher,
             ),
         )
 

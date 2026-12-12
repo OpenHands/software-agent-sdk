@@ -18,6 +18,8 @@ import {
   AgentBase,
   SecretValue,
   LLM,
+  ModelRouterSelection,
+  ModelRouterStatus,
 } from '../types/base';
 import {
   ConversationInfo,
@@ -120,6 +122,8 @@ export class RemoteConversation implements IConversation {
     this.client = new HttpClient({
       baseUrl: workspace.host,
       apiKey: workspace.apiKey,
+      apiKeyProvider: workspace.apiKeyProvider,
+      authScheme: workspace.authScheme,
       timeout: 60000,
     });
   }
@@ -212,6 +216,8 @@ export class RemoteConversation implements IConversation {
       host: this.workspace.host,
       workingDir: this.getConversationWorkingDir(conversationInfo),
       apiKey: this.workspace.apiKey,
+      apiKeyProvider: this.workspace.apiKeyProvider,
+      authScheme: this.workspace.authScheme,
       conversationId: conversationInfo.id,
     });
   }
@@ -337,6 +343,59 @@ export class RemoteConversation implements IConversation {
   }
 
   /**
+   * Return model-router state for this conversation.
+   */
+  async getModelRouter(): Promise<ModelRouterStatus> {
+    const response = await this.client.get<ModelRouterStatus>(
+      `/api/conversations/${this.id}/model_router`
+    );
+    return response.data;
+  }
+
+  /**
+   * Add a saved LLM profile as a route to this conversation's model router.
+   */
+  async addModelRouterRoute(
+    profileName: string,
+    routeName?: string,
+    baseRouteName = 'default'
+  ): Promise<ModelRouterStatus> {
+    const response = await this.client.post<ModelRouterStatus>(
+      `/api/conversations/${this.id}/model_router/routes`,
+      { profile_name: profileName, route_name: routeName, base_route_name: baseRouteName }
+    );
+    return response.data;
+  }
+
+  /**
+   * Update route selection for this RouterLLM-backed conversation.
+   */
+  async updateModelRouter(selection: ModelRouterSelection): Promise<ModelRouterStatus> {
+    const response = await this.client.patch<ModelRouterStatus>(
+      `/api/conversations/${this.id}/model_router`,
+      { selection }
+    );
+    return response.data;
+  }
+
+  /**
+   * Switch a RouterLLM-backed conversation to a manual route.
+   */
+  async switchModelRouter(routeName: string): Promise<ModelRouterStatus> {
+    return this.updateModelRouter({
+      mode: 'manual',
+      manual_route_name: routeName,
+    });
+  }
+
+  /**
+   * Return a RouterLLM-backed conversation to automatic routing.
+   */
+  async resumeAutoModelRouting(): Promise<ModelRouterStatus> {
+    return this.updateModelRouter({ mode: 'auto' });
+  }
+
+  /**
    * Switch the model of an ACP conversation (the ACP analog of
    * {@link switchLlm}). On a live session the server calls the wrapper's
    * `session/set_model` in place with context preserved. Before the first run
@@ -408,6 +467,8 @@ export class RemoteConversation implements IConversation {
       host: this.workspace.host,
       workingDir: this.getConversationWorkingDir(response.data),
       apiKey: this.workspace.apiKey,
+      apiKeyProvider: this.workspace.apiKeyProvider,
+      authScheme: this.workspace.authScheme,
       conversationId: response.data.id,
     });
 
@@ -511,6 +572,8 @@ export class RemoteConversation implements IConversation {
       conversationId: this.id,
       callback: combinedCallback,
       apiKey: this.workspace.apiKey,
+      apiKeyProvider: this.workspace.apiKeyProvider,
+      authScheme: this.workspace.authScheme,
       onError: this.onError,
     });
 

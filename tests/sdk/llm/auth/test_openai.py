@@ -42,8 +42,17 @@ def test_subscription_config_leaves_api_key_llm_unchanged():
     refresh.assert_not_called()
 
 
-def test_subscription_config_restores_credentials():
-    llm = LLM(model="openai/gpt-5.6-sol", auth_type="subscription", usage_id="restored")
+@pytest.mark.parametrize(
+    ("settings", "expected_effort"),
+    [({}, None), ({"reasoning_effort": "high"}, "high")],
+)
+def test_subscription_config_restores_credentials(settings, expected_effort):
+    llm = LLM(
+        model="openai/gpt-5.6-sol",
+        auth_type="subscription",
+        usage_id="restored",
+        **settings,
+    )
     credentials = OAuthCredentials(
         vendor="openai",
         access_token="test-access",
@@ -56,6 +65,7 @@ def test_subscription_config_restores_credentials():
         restored = create_subscription_llm_from_config(llm)
         assert create_subscription_llm_from_config(restored) is restored
     refresh.assert_called_once()
+    assert restored.reasoning_effort == expected_effort
     assert restored.usage_id == "restored"
     assert restored.is_subscription
     assert restored.auth_type == "subscription"

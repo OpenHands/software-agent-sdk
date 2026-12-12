@@ -323,8 +323,8 @@ class BaseConversation(ABC):
     def interrupt(self) -> None:
         """Immediately cancel an in-flight ``arun()`` LLM call.
 
-        Unlike :meth:`pause`, which waits for the current LLM request to
-        finish, ``interrupt()`` cancels the asyncio task that is driving
+        Unlike :meth:`pause`, which lets the current step finish,
+        ``interrupt()`` cancels the asyncio task that is driving
         ``arun()``, so the cancellation takes effect at the very next
         ``await`` boundary — typically inside the streaming HTTP read.
 

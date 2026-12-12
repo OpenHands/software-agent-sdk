@@ -1,6 +1,8 @@
 import asyncio
+import errno
 import os
 import shutil
+import socket
 import sys
 import tempfile
 import threading
@@ -54,10 +56,10 @@ from openhands.agent_server.credential_binding import (
     router as credential_binding_router,
 )
 from openhands.agent_server.dependencies import (
-    check_session_api_key,
+    check_api_credential,
     check_workspace_session,
 )
-from openhands.agent_server.errors import status_for
+from openhands.agent_server.errors import GatewayTimeout, status_for
 from openhands.agent_server.experimental_features_router import (
     experimental_features_router,
 )
@@ -71,16 +73,22 @@ from openhands.agent_server.init_router import (
 )
 from openhands.agent_server.llm_router import llm_router
 from openhands.agent_server.local_secret_resolver import local_secret_resolution
-from openhands.agent_server.mcp_router import mcp_router
+from openhands.agent_server.marketplaces_router import marketplaces_router
+from openhands.agent_server.mcp_router import mcp_oauth_redirect_router, mcp_router
 from openhands.agent_server.meta_profiles_router import meta_profiles_router
 from openhands.agent_server.middleware import CORSDispatcher
 from openhands.agent_server.openai.router import (
     check_openai_api_key,
     openai_router,
 )
-from openhands.agent_server.persistence import reencrypt_stale_stores
+from openhands.agent_server.persistence import (
+    SettingsFileUnreadableError,
+    reencrypt_stale_stores,
+    run_store,
+)
 from openhands.agent_server.plugins_router import plugins_router
 from openhands.agent_server.profiles_router import profiles_router
+from openhands.agent_server.projects_router import projects_router
 from openhands.agent_server.provider_connections_router import (
     provider_connections_router,
 )
@@ -184,10 +192,10 @@ def _ensure_server_tmux_tmpdir() -> tuple[Path, bool, bool]:
     return tmux_tmpdir, True, created
 
 
-def _isolated_socket_names(socket_dir: Path) -> list[str]:
-    """Return per-instance socket names present in *socket_dir*."""
+def _isolated_socket_paths(socket_dir: Path) -> list[Path]:
+    """Return per-instance socket paths present in *socket_dir*."""
     return [
-        path.name
+        path
         for path in socket_dir.glob(f"{TMUX_SOCKET_NAME}-" + "[0-9a-f]" * 32)
         if path.is_socket()
     ]
@@ -199,6 +207,43 @@ def _kill_sessions(server: libtmux.Server) -> None:
             session.kill()
         except Exception as e:
             logger.warning("Failed to kill tmux session %s: %s", session, e)
+
+
+# A connect to a Unix socket with no listener fails with one of these; any
+# other failure is treated as "server still live" so a busy sibling is never
+# reclaimed by mistake.
+_DEAD_SOCKET_ERRNOS: frozenset[int] = frozenset(
+    {errno.ENOENT, errno.ECONNREFUSED, errno.ECONNABORTED}
+)
+
+
+def _socket_has_listener(socket_path: Path) -> bool:
+    """Return whether a live process is accepting connections on *socket_path*.
+
+    Probing with a connect is deliberately cheap: a host with a long-lived
+    ``TMUX_TMPDIR`` can accumulate thousands of dead socket files, and the
+    previous approach of spawning a ``tmux`` client per socket (to read its
+    owner option) made startup scale with that leak.
+    """
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    probe.settimeout(0.5)
+    try:
+        probe.connect(str(socket_path))
+        return True
+    except OSError as e:
+        return e.errno not in _DEAD_SOCKET_ERRNOS
+    finally:
+        probe.close()
+
+
+def _remove_socket_file(socket_path: Path) -> None:
+    """Unlink a leftover socket file, tolerating one that is already gone."""
+    try:
+        socket_path.unlink()
+    except FileNotFoundError:
+        return
+    except OSError as e:
+        logger.warning("Failed to remove stale tmux socket %s: %s", socket_path, e)
 
 
 def _socket_owner_pid(server: libtmux.Server) -> int | None:
@@ -218,26 +263,43 @@ def _socket_owner_pid(server: libtmux.Server) -> int | None:
 
 
 def _reclaim_stale_tmux_sockets(socket_dir: Path) -> None:
-    """Reclaim the legacy socket and any isolated socket whose owner is gone."""
+    """Reclaim the legacy socket and any isolated socket whose owner is gone.
+
+    A socket whose tmux server has already exited (for example, one killed
+    with ``SIGKILL`` and so never unlinked its own socket) has nothing to kill;
+    its file must be removed explicitly or it lingers forever in a persistent
+    ``TMUX_TMPDIR``.
+    """
+    legacy_path = socket_dir / TMUX_SOCKET_NAME
     try:
         _kill_sessions(libtmux.Server(socket_name=TMUX_SOCKET_NAME))
     except Exception as e:
         logger.warning("Failed to cleanup tmux socket %s: %s", TMUX_SOCKET_NAME, e)
+    _remove_socket_file(legacy_path)
 
-    for socket_name in _isolated_socket_names(socket_dir):
+    for socket_path in _isolated_socket_paths(socket_dir):
         try:
-            server = libtmux.Server(socket_name=socket_name)
+            if not _socket_has_listener(socket_path):
+                # The tmux server is gone; there is nothing left but the file.
+                _remove_socket_file(socket_path)
+                continue
+            server = libtmux.Server(socket_name=socket_path.name)
             owner_pid = _socket_owner_pid(server)
             if owner_pid is not None and _is_pid_alive(owner_pid):
                 logger.debug(
                     "Leaving tmux socket %s alone; owner pid %s is alive",
-                    socket_name,
+                    socket_path.name,
                     owner_pid,
                 )
                 continue
             _kill_sessions(server)
+            # This socket is stale (its owner is gone), so drop the file too.
+            # Do not wait for the dying server to unlink it: tmux exits
+            # asynchronously, and the whole point is to stop the file from
+            # accumulating in a persistent TMUX_TMPDIR.
+            _remove_socket_file(socket_path)
         except Exception as e:
-            logger.warning("Failed to cleanup tmux socket %s: %s", socket_name, e)
+            logger.warning("Failed to cleanup tmux socket %s: %s", socket_path.name, e)
 
 
 def _cleanup_stale_tmux_sessions() -> None:
@@ -419,7 +481,7 @@ async def api_lifespan(api: FastAPI) -> AsyncIterator[None]:
 
         # Non-deferred (legacy) path: build and enter the conversation
         # service as part of the lifespan, exactly as before.
-        await asyncio.to_thread(reencrypt_stale_stores, context.stores)
+        await run_store(reencrypt_stale_stores, context.stores)
         #
         # A key that came from the config file is visible only in ``config``;
         # in-process callers of this server read it from the environment.
@@ -632,24 +694,27 @@ def _add_api_routes(app: FastAPI) -> None:
     app.include_router(server_details_router)
 
     # The /api/init endpoint bypasses both the session-key auth and the
-    # dormant gate. It has its own X-Init-API-Key auth. When
+    # dormant gate. It has its own auth (init-scoped JWT or X-Init-API-Key). When
     # ``deferred_init`` is False the endpoints are still mounted but return
     # 404 because no InitService is registered on app.state — see
     # ``get_init_service``.
     init_api_router = APIRouter(prefix="/api")
     init_api_router.include_router(init_router)
     app.include_router(init_api_router)
+    app.include_router(
+        mcp_oauth_redirect_router, dependencies=[Depends(require_initialized)]
+    )
 
     # Header-only auth: applied to every /api/* route EXCEPT the workspace
     # static-file routes (handled separately below). Cookies are NOT honored
     # here so that we don't expand the CSRF surface across the whole API.
-    # check_session_api_key reads the server context at request time, so keys
+    # check_api_credential reads the server context at request time, so keys
     # delivered via POST /api/init are honoured without re-registering routes.
     dependencies = [
         # Dormant gate: 503s every /api/* route until POST /api/init completes.
         # No-op for non-deferred deployments.
         Depends(require_initialized),
-        Depends(check_session_api_key),
+        Depends(check_api_credential),
     ]
 
     api_router = APIRouter(prefix="/api", dependencies=dependencies)
@@ -668,6 +733,7 @@ def _add_api_routes(app: FastAPI) -> None:
     api_router.include_router(skills_router)
     api_router.include_router(sub_agents_router)
     api_router.include_router(plugins_router)
+    api_router.include_router(marketplaces_router)
     api_router.include_router(canvas_extensions_router)
     api_router.include_router(hooks_router)
     api_router.include_router(llm_router)
@@ -677,6 +743,7 @@ def _add_api_routes(app: FastAPI) -> None:
     api_router.include_router(experimental_features_router)
     api_router.include_router(settings_router)
     api_router.include_router(workspaces_router)
+    api_router.include_router(projects_router)
     api_router.include_router(profiles_router)
     api_router.include_router(agent_profiles_router)
     api_router.include_router(meta_profiles_router)
@@ -778,11 +845,16 @@ def _sanitize_validation_errors(errors: Sequence[Any]) -> list[dict]:
 
 async def _domain_error_handler(request: Request, exc: DomainError) -> JSONResponse:
     """Map a domain error to its status from ``ERROR_STATUS``, the only map."""
-    headers = {"Retry-After": exc.retry_after} if exc.retry_after else None
+    headers = {"Retry-After": exc.retry_after} if exc.retry_after else {}
+    if isinstance(exc, GatewayTimeout):
+        headers["x-should-retry"] = "true" if exc.retry_safe else "false"
+        if exc.conversation_id is not None:
+            headers["X-OpenHands-ServerConversation-ID"] = str(exc.conversation_id)
     return _error_response(
         request,
         HTTPException(status_for(exc), exc.detail, headers),
         exc.extra,
+        show_detail=isinstance(exc, GatewayTimeout),
     )
 
 
@@ -798,6 +870,21 @@ def add_domain_error_handler(app: FastAPI) -> None:
 def _add_exception_handlers(api: FastAPI) -> None:
     """Add exception handlers to the FastAPI application."""
     add_domain_error_handler(api)
+
+    @api.exception_handler(SettingsFileUnreadableError)
+    async def _settings_unreadable_handler(
+        _request: Request, _exc: SettingsFileUnreadableError
+    ) -> JSONResponse:
+        # ``settings.json`` exists but cannot be parsed, validated, or
+        # decrypted. Serving defaults here would drop the operator's
+        # confirmation policy, so the reads that build conversations report
+        # the same integrity error the profile-activation routes already use.
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": "Settings file is corrupted or encrypted with a different key"
+            },
+        )
 
     @api.exception_handler(RequestValidationError)
     async def _validation_exception_handler(
@@ -896,9 +983,13 @@ def _add_exception_handlers(api: FastAPI) -> None:
 
 
 def _error_response(
-    request: Request, exc: HTTPException, extra: Mapping[str, object]
+    request: Request,
+    exc: HTTPException,
+    extra: Mapping[str, object],
+    *,
+    show_detail: bool = False,
 ) -> JSONResponse:
-    """Render an error with logging; 5xx details are not shown to clients."""
+    """Log an error and hide 5xx details unless the caller marks them safe."""
     # Log 4xx errors at info level (expected client errors like auth failures)
     if 400 <= exc.status_code < 500:
         logger.info(
@@ -925,6 +1016,12 @@ def _error_response(
             exc.detail,
             exc_info=(type(exc), exc, exc.__traceback__) if DEBUG else None,
         )
+        if show_detail:
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"detail": exc.detail},
+                headers=exc.headers,
+            )
         content = {
             "detail": "Internal Server Error",
             "exception": str(exc),
