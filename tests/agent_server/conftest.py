@@ -195,25 +195,33 @@ def install_test_context(
 
 
 @pytest.fixture(autouse=True)
-def _projects_feature_on(request, monkeypatch):
-    """Projects is an experimental feature, off by default, and the tests here
-    run the shipped default. A Projects test file marks itself ``projects_on``
-    (``pytestmark``) to run with it on; ``projects_off`` on one of its tests
-    keeps that test at the default."""
-    if not request.node.get_closest_marker(
-        "projects_on"
-    ) or request.node.get_closest_marker("projects_off"):
-        return
+def _experimental_features_on(request, monkeypatch):
+    """Projects and the inbox are experimental features, off by default, and
+    the tests here run the shipped default. A test file marks itself
+    ``projects_on`` or ``inbox_on`` (``pytestmark``) to run with that feature
+    on; ``projects_off`` or ``inbox_off`` on one of its tests keeps that test
+    at the default."""
     from openhands.agent_server import experimental_features
 
+    def turned_on(feature, on: str, off: str) -> set[str]:
+        node = request.node
+        if node.get_closest_marker(on) and not node.get_closest_marker(off):
+            return {feature.key}
+        return set()
+
+    keys = turned_on(
+        experimental_features.PROJECTS, "projects_on", "projects_off"
+    ) | turned_on(experimental_features.INBOX, "inbox_on", "inbox_off")
+    if not keys:
+        return
     original = experimental_features.is_enabled
 
-    def projects_on_unless_stored(features, key: str) -> bool:
-        if key == experimental_features.PROJECTS.key and key not in features:
+    def on_unless_stored(features, key: str) -> bool:
+        if key in keys and key not in features:
             return True
         return original(features, key)
 
-    monkeypatch.setattr(experimental_features, "is_enabled", projects_on_unless_stored)
+    monkeypatch.setattr(experimental_features, "is_enabled", on_unless_stored)
 
 
 ISSUER = "https://issuer.example"

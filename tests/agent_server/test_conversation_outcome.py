@@ -9,18 +9,12 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from openhands.agent_server.conversation_service import ConversationService
-from openhands.agent_server.event_service import EventService
-from openhands.agent_server.models import (
-    StartConversationRequest,
-)
-from openhands.agent_server.persistence import PersistedProjects, ProjectItem
-from openhands.agent_server.project_board import (
+from openhands.agent_server.conversation_outcome import (
     ConversationOutcomeSubscriber,
     merge_pull_requests,
 )
-from openhands.agent_server.project_service import RESERVED_TAG_KEYS
-from openhands.agent_server.project_turns import (
+from openhands.agent_server.conversation_service import ConversationService
+from openhands.agent_server.conversation_turns import (
     CardAnswered,
     PullRequestsOpened,
     TurnEnded,
@@ -30,7 +24,13 @@ from openhands.agent_server.project_turns import (
     UserWrote,
     ask_line,
 )
-from openhands.agent_server.project_wake import conversation_context
+from openhands.agent_server.event_service import EventService
+from openhands.agent_server.models import (
+    StartConversationRequest,
+)
+from openhands.agent_server.persistence import PersistedProjects, ProjectItem
+from openhands.agent_server.project_service import RESERVED_TAG_KEYS
+from openhands.agent_server.resolution_judge import conversation_context
 from openhands.sdk import LLM, Agent
 from openhands.sdk.conversation.resolution import (
     ResolutionState,
@@ -322,10 +322,10 @@ async def _start(
 async def test_set_tag_only_if_absent(service, tmp_path):
     cid = await _start(service, tmp_path, {"project": "p1", "resolved": "user"})
 
-    kept = await service.projects.set_conversation_tag(
+    kept = await service.attention.set_conversation_tag(
         cid, "resolved", "auto", only_if_absent=True
     )
-    added = await service.projects.set_conversation_tag(
+    added = await service.attention.set_conversation_tag(
         cid, "turn", "asking", only_if_absent=True
     )
 
@@ -341,7 +341,7 @@ async def test_finished_run_tags_a_live_conversation(service, tmp_path):
     subscriber = ConversationOutcomeSubscriber(
         conversation_id=cid,
         tags=lambda: event_service.stored.tags,
-        set_tag=service.projects.set_conversation_tag,
+        set_tag=service.attention.set_conversation_tag,
     )
 
     await _feed(subscriber, _message("agent", "Merged it."), _status("finished"))
@@ -394,7 +394,7 @@ async def test_a_project_tag_naming_no_project_gets_no_board(service, tmp_path):
     tag: nothing watches the conversation or writes its tags."""
     cid = await _start(service, tmp_path, {"project": "p1", "turn": "asking"})
 
-    assert cid not in service.projects._watched
+    assert not service.attention.is_watched(cid)
     assert not await _reopened_by_a_user_message(service, cid)
 
 
@@ -404,8 +404,8 @@ async def test_a_conversation_that_joins_a_project_is_watched_from_then_on(
 ):
     p1 = _saved_project(service)
     cid = await _start(service, tmp_path, {})
-    await service.projects.set_conversation_tag(cid, "project", p1)
-    await service.projects.set_conversation_tag(cid, "turn", "asking")
+    await service.attention.set_conversation_tag(cid, "project", p1)
+    await service.attention.set_conversation_tag(cid, "turn", "asking")
     event_service = await service.get_event_service(cid)
     assert event_service is not None
 

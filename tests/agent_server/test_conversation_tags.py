@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
 from openhands.agent_server.api import add_domain_error_handler
+from openhands.agent_server.attention_service import AttentionService
 from openhands.agent_server.conversation_router import conversation_router
 from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.dependencies import get_conversation_service
@@ -43,6 +44,8 @@ def mock_conversation_service():
     service = AsyncMock(spec=ConversationService)
     service.projects = AsyncMock(spec=ProjectService)
     service.projects.member_of.return_value = None
+    service.attention = AsyncMock(spec=AttentionService)
+    service.attention.inbox_enabled.return_value = False
     return service
 
 

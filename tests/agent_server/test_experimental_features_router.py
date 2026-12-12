@@ -10,7 +10,10 @@ from fastapi import FastAPI
 from openhands.agent_server import experimental_features
 from openhands.agent_server.api import add_domain_error_handler
 from openhands.agent_server.conversation_service import ConversationService
-from openhands.agent_server.dependencies import get_settings_store
+from openhands.agent_server.dependencies import (
+    get_optional_conversation_service,
+    get_settings_store,
+)
 from openhands.agent_server.experimental_features import (
     RUNTIME_EXPERIMENTAL_FEATURES_ENV,
     ExperimentalFeatureDefinition,
@@ -44,6 +47,7 @@ async def client(server_stores: ServerStores) -> AsyncIterator[httpx.AsyncClient
     app = FastAPI()
     add_domain_error_handler(app)
     app.dependency_overrides[get_settings_store] = lambda: server_stores.settings
+    app.dependency_overrides[get_optional_conversation_service] = lambda: None
     app.include_router(experimental_features_router, prefix="/api")
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
@@ -175,6 +179,7 @@ async def test_every_feature_is_listed_and_off(client):
         ("message_edits", False),
         ("factories", False),
         ("projects", False),
+        ("inbox", False),
         ("marketplace", False),
     ]
 
@@ -206,6 +211,7 @@ def test_feature_tools_follow_the_flags():
     # A client-only feature gives the agent nothing.
     assert experimental_feature_tools({"factories": True}) == []
     assert experimental_feature_tools({"marketplace": True}) == []
+    assert experimental_feature_tools({"inbox": True}) == []
 
 
 def _runtime() -> LaunchRuntime:

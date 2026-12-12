@@ -66,6 +66,7 @@ from openhands.agent_server.persistence import run_store
 from openhands.sdk import LLM
 from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.conversation.types import (
+    BOARD_TAG_KEYS,
     PROJECT_TAG_KEY,
     ConversationObservabilityMetadata,
     ConversationObservabilitySpanName,
@@ -175,16 +176,25 @@ def _with_runtime_info(
     )
 
 
-async def _refuse_project_member(
+async def _refuse_server_owned_tags(
     service: ConversationService, tags: dict[str, str] | None
 ) -> None:
     """A client cannot start a project's conversation: only the project's
     coordinator does. A ``project`` tag naming no project (or with Projects
-    off) is an ordinary tag."""
-    if tags and await service.projects.member_of(tags) is not None:
+    off) is an ordinary tag. With the inbox on, the attention tags are the
+    server's on every conversation."""
+    if not tags:
+        return
+    if await service.projects.member_of(tags) is not None:
         raise Unprocessable(
             "A project's conversations are started by its coordinator; "
             f"leave out the '{PROJECT_TAG_KEY}' tag"
+        )
+    owned = sorted(BOARD_TAG_KEYS & tags.keys())
+    if owned and await service.attention.inbox_enabled():
+        raise Unprocessable(
+            "The server keeps these tags while the inbox is on; leave out "
+            + ", ".join(f"'{key}'" for key in owned)
         )
 
 
@@ -364,7 +374,7 @@ async def start_conversation(
     """Start a conversation in the local environment."""
     if request.conversation_runtime not in (None, "local"):
         raise Unprocessable("This server only runs local conversations")
-    await _refuse_project_member(conversation_service, request.tags)
+    await _refuse_server_owned_tags(conversation_service, request.tags)
     request = _request_with_observability_headers(
         request,
         span_name=x_openhands_observability_span_name,
@@ -927,8 +937,10 @@ async def update_conversation(
     This endpoint allows updating conversation details like title. ``tags``
     replaces the whole set. With Projects on, a member of a project (its
     ``project`` tag names an existing project) keeps the tags the server owns:
-    ``project``, ``turn``, ``ask``, ``resolved`` and ``resolvenote``. Resolve
-    or reopen it with the project routes ``.../resolve`` and ``.../reopen``.
+    ``project``, ``prs``, ``turn``, ``ask``, ``resolved`` and ``resolvenote``;
+    with the inbox on, every conversation keeps ``turn``, ``ask``,
+    ``resolved`` and ``resolvenote``. Resolve or reopen it with the project or
+    inbox routes ``.../resolve`` and ``.../reopen``.
     Tags that would make a conversation a member answer 422: only a project's
     coordinator starts its conversations.
     """
@@ -1004,7 +1016,7 @@ async def fork_conversation(
     Calling ``run`` on the fork resumes from the copied state, meaning
     the agent has full event memory of the source conversation.
     """
-    await _refuse_project_member(conversation_service, request.tags)
+    await _refuse_server_owned_tags(conversation_service, request.tags)
     try:
         info = await conversation_service.fork_conversation(
             conversation_id,

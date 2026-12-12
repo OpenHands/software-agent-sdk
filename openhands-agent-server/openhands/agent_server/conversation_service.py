@@ -19,6 +19,7 @@ from weakref import WeakValueDictionary
 import httpx
 from pydantic import BaseModel
 
+from openhands.agent_server.attention_service import AttentionService
 from openhands.agent_server.auth import primary_session_api_key
 from openhands.agent_server.config import ACPSkillSourcing, Config, WebhookSpec
 from openhands.agent_server.conversation_lease import (
@@ -107,7 +108,6 @@ from openhands.sdk.conversation.title_utils import (
     generate_title_from_message,
 )
 from openhands.sdk.conversation.types import (
-    PROJECT_TAG_KEY,
     conversation_sender,
 )
 from openhands.sdk.credential import (
@@ -659,6 +659,7 @@ class ConversationService:
     # on coordinator updates a restart left undelivered.
     reconcile_projects_on_start: bool = False
     projects: ProjectService = field(init=False)
+    attention: AttentionService = field(init=False)
     _run_executor: ThreadPoolExecutor | None = field(default=None, init=False)
     _title_executor: TitleExecutor | None = field(default=None, init=False)
     _run_semaphore: asyncio.Semaphore | None = field(default=None, init=False)
@@ -668,6 +669,7 @@ class ConversationService:
 
     def __post_init__(self) -> None:
         self.projects = ProjectService(self)
+        self.attention = AttentionService(self)
 
     def ensure_active(self) -> None:
         """Raise :class:`ServiceInactive` unless the service is running."""
@@ -2200,16 +2202,15 @@ class ConversationService:
         )
         return True
 
-    async def list_tagged_conversations(
-        self, key: str, value: str | None = None
+    async def list_cataloged_conversations(
+        self,
     ) -> list[tuple[StoredConversation, ConversationExecutionStatus]]:
-        """Return conversations whose tag ``key`` equals ``value``, or that
-        carry ``key`` with any value when ``value`` is ``None``.
+        """Every conversation in the catalog with its execution status,
+        newest-updated first.
 
         Reads the in-memory catalog with refreshed execution statuses, as the
         status-filtered search does, so no full ``ConversationState`` is
-        loaded. Results are newest-updated first; deleting conversations are
-        left out.
+        loaded. Deleting conversations are left out.
         """
         if self._event_services is None:
             raise ServiceInactive()
@@ -2218,15 +2219,29 @@ class ConversationService:
         matches = [
             (record.stored, record.execution_status)
             for record in self._conversation_records.values()
-            if (
-                key in record.stored.tags
-                if value is None
-                else record.stored.tags.get(key) == value
-            )
-            and record.execution_status != ConversationExecutionStatus.DELETING
+            if record.execution_status != ConversationExecutionStatus.DELETING
         ]
         matches.sort(key=lambda item: item[0].updated_at, reverse=True)
         return matches
+
+    async def list_tagged_conversations(
+        self, key: str, value: str | None = None
+    ) -> list[tuple[StoredConversation, ConversationExecutionStatus]]:
+        """The cataloged conversations (see
+        :meth:`list_cataloged_conversations`) whose tag ``key`` equals
+        ``value``, or that carry ``key`` with any value when ``value`` is
+        ``None``."""
+        return [
+            (stored, status)
+            for stored, status in await self.list_cataloged_conversations()
+            if (key in stored.tags if value is None else stored.tags.get(key) == value)
+        ]
+
+    async def live_event_services(self) -> list[EventService]:
+        """The event services of the conversations that are live now."""
+        if self._event_services is None:
+            raise ServiceInactive()
+        return list(self._event_services.values())
 
     async def get_event_service(self, conversation_id: UUID) -> EventService | None:
         return await self._get_or_load_event_service(conversation_id)
@@ -2882,8 +2897,7 @@ class ConversationService:
             await event_service.subscribe_to_events(
                 _EventSubscriber(service=event_service)
             )
-            if PROJECT_TAG_KEY in stored.tags:
-                await self.projects.watch(event_service)
+            await self.attention.watch(event_service)
             if stored.autotitle and stored.title is None:
                 await event_service.subscribe_to_events(
                     AutoTitleSubscriber(

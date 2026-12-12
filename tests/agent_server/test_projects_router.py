@@ -124,7 +124,7 @@ async def _join(
     service: ConversationService, project_id: str, conversation_id: UUID
 ) -> None:
     """Make a conversation a member, as the coordinator's start does."""
-    tags = await service.projects.set_conversation_tag(
+    tags = await service.attention.set_conversation_tag(
         conversation_id, "project", project_id
     )
     assert tags is not None
@@ -250,7 +250,7 @@ async def test_delete_removes_project_and_keeps_conversations(
     project = (await client.post("/api/projects", json={"name": "P"})).json()
     conversation_id = await _start(service, tmp_path, tags={"env": "dev"})
     await _join(service, project["id"], conversation_id)
-    await service.projects.set_conversation_tag(conversation_id, "turn", "asking")
+    await service.attention.set_conversation_tag(conversation_id, "turn", "asking")
 
     response = await client.delete(f"/api/projects/{project['id']}")
 
@@ -399,8 +399,8 @@ async def test_remove_conversation_clears_the_project_and_board_tags(
     project = (await client.post("/api/projects", json={"name": "P"})).json()
     worker = await _start(service, tmp_path, tags={"insiderrole": "worker"})
     await _join(service, project["id"], worker)
-    await service.projects.set_conversation_tag(worker, "turn", "asking")
-    await service.projects.set_conversation_tag(worker, "ask", "Ship it?")
+    await service.attention.set_conversation_tag(worker, "turn", "asking")
+    await service.attention.set_conversation_tag(worker, "ask", "Ship it?")
 
     removed = await client.delete(
         f"/api/projects/{project['id']}/conversations/{worker.hex}"
@@ -412,6 +412,25 @@ async def test_remove_conversation_clears_the_project_and_board_tags(
     assert removed.status_code == 200
     assert again.status_code == 404
     assert await _tags(service, worker) == {"insiderrole": "worker"}
+
+
+@pytest.mark.inbox_on
+@pytest.mark.asyncio
+async def test_leaving_a_project_keeps_the_inbox_attention(client, service, tmp_path):
+    project = (await client.post("/api/projects", json={"name": "P"})).json()
+    worker = await _start(service, tmp_path, tags={"insiderrole": "worker"})
+    await _join(service, project["id"], worker)
+    await service.attention.set_conversation_tag(worker, "prs", "o/r#1")
+    await service.attention.set_resolved(worker, True)
+
+    removed = await client.delete(
+        f"/api/projects/{project['id']}/conversations/{worker.hex}"
+    )
+
+    assert removed.status_code == 200
+    # With the inbox on the server keeps every conversation's attention, so
+    # the user's resolve stays; the project's own tags go.
+    assert await _tags(service, worker) == {"insiderrole": "worker", "resolved": "user"}
 
 
 @pytest.mark.asyncio
@@ -451,7 +470,7 @@ async def test_membership_survives_service_restart(persistence_dir, tmp_path):
     conversations_dir = tmp_path / "conversations"
     async with ConversationService(conversations_dir=conversations_dir) as service:
         worker = await _start(service, tmp_path)
-        await service.projects.set_conversation_tag(worker, "project", "abc")
+        await service.attention.set_conversation_tag(worker, "project", "abc")
 
     async with ConversationService(conversations_dir=conversations_dir) as service:
         members = await service.list_tagged_conversations("project", "abc")
@@ -526,7 +545,7 @@ async def test_sender_outside_any_project_is_named_as_a_conversation(
 
 async def _tagged_sender_reaches_untagged(client, service, tmp_path, monkeypatch):
     sender = await _start(service, tmp_path)
-    await service.projects.set_conversation_tag(sender, "project", "billing")
+    await service.attention.set_conversation_tag(sender, "project", "billing")
     target = await _start(service, tmp_path)
     _save_without_running(monkeypatch)
 
@@ -1732,7 +1751,9 @@ async def test_a_restart_delivers_the_updates_it_missed(
     worker_service = await service.get_event_service(worker)
     assert worker_service is not None
     # As after a restart: no live subscriber saw these turns end.
-    from openhands.agent_server.project_board import ConversationOutcomeSubscriber
+    from openhands.agent_server.conversation_outcome import (
+        ConversationOutcomeSubscriber,
+    )
 
     async def unseen(self, event) -> None:
         return None
@@ -1801,7 +1822,9 @@ async def test_a_worker_stopped_by_a_shutdown_is_reported_after_the_restart(
     runs = _record_runs(monkeypatch)
     worker_service = await service.get_event_service(worker)
     assert worker_service is not None
-    from openhands.agent_server.project_board import ConversationOutcomeSubscriber
+    from openhands.agent_server.conversation_outcome import (
+        ConversationOutcomeSubscriber,
+    )
 
     async def unseen(self, event) -> None:
         return None
@@ -1979,7 +2002,7 @@ async def test_a_client_patch_keeps_the_tags_the_server_owns(client, service, tm
             member, UpdateConversationRequest(tags={**current, "resolved": value})
         )
         assert "resolved" not in await _tags(service, member)
-    await service.projects.set_resolved(member, True)
+    await service.attention.set_resolved(member, True)
     await service.projects.update_conversation_from_client(
         member, UpdateConversationRequest(tags=current)
     )
@@ -2022,7 +2045,7 @@ async def test_project_keys_naming_no_project_are_the_clients_own(
         conversation, UpdateConversationRequest(tags=tags)
     )
     assert await _tags(service, conversation) == tags
-    assert conversation not in service.projects._watched
+    assert not service.attention.is_watched(conversation)
 
 
 @pytest.mark.projects_off

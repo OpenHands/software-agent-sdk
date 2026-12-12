@@ -4,11 +4,12 @@
 :data:`TurnSignal` values, when a turn starts, when the user writes or answers
 a card, when a run stops on the user, how a turn ended and which pull
 requests the agent opened. It keeps only the current turn in memory: no tags,
-no I/O and no tasks, so each rule can be tested by feeding it events. The project board
-(:mod:`openhands.agent_server.project_board`) acts on the signals.
+no I/O and no tasks, so each rule can be tested by feeding it events.
+:mod:`openhands.agent_server.conversation_outcome` acts on the signals.
 """
 
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any, Final, Literal
 
@@ -423,3 +424,9 @@ class TurnTracker:
         self._last_score = None
         self._seen_agent_output = False
         self._card = None
+
+
+def first_turn_start(events: Iterator[Event]) -> MessageEvent | None:
+    """The first message in ``events`` that started a turn."""
+    start = next((e for e in events if starts_turn(e)), None)
+    return start if isinstance(start, MessageEvent) else None
