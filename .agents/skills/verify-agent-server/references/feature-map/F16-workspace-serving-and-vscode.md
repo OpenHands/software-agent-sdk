@@ -59,7 +59,7 @@ Routes: `GET /api/conversations/{conversation_id}/workspace`,
 - `F16.docker-root-cookie`: in Docker runtime mode the slashless workspace root accepts the workspace cookie like the slashed form does (known bug: it falls into the header-only proxy and answers 401).
 - `F16.vscode-running`: with code-server installed and its port free, status reports `running: true` and the URL opens the editor.
 - `F16.vscode-ai-chat-off`: the editor opens with its AI chat features off (`chat.disableAIFeatures` defaults to `true` through the bundled `openhands-settings` extension): no Chat view in the secondary side bar, no chat buttons and no Copilot status item.
-- `F16.vscode-resource-empty-tkn`: after the `tkn` exchange, an editor resource request that carries an empty `tkn` is authenticated by the editor cookie and proxied; without the cookie, or with a wrong `tkn`, it is 401 (known bug #6803: 401 even with the cookie).
+- `F16.vscode-resource-empty-tkn`: after the `tkn` exchange, an editor resource request that carries an empty `tkn` is authenticated by the editor cookie and proxied; without the cookie, or with a wrong `tkn`, it is 401.
 
 ## How to get to it (agent POV)
 
@@ -689,7 +689,7 @@ Preconditions:
   is visible. Without the extension's default (the image before #7262) the
   same program reports the Chat view open with "Build with Agent" and a
   Copilot status item, and the bullet fails.
-- **Editor resource with an empty `tkn` (`F16.vscode-resource-empty-tkn`), known bug #6803.**
+- **Editor resource with an empty `tkn` (`F16.vscode-resource-empty-tkn`).**
   A second server whose `CODE_SERVER_ROOT` is a stand-in editor: a link to
   `node` as `lib/node` and a `bin/code-server` that answers every request on
   its `--socket` with 200 and the path it received. Translated: the proxy in
@@ -742,7 +742,7 @@ Preconditions:
   control-agent-server api --run "$PX" --auth none --jar qa-f16-editor GET /stable-qa-f16/vscode-remote-resource --query path=/qa-f16/theme.json --query tkn=qa-f16-wrong \
     --expect 401 --check-header set-cookie missing --save F16.vscode-resource-empty-tkn/wrong-tkn
   control-agent-server api --run "$PX" --auth none --jar qa-f16-editor GET /stable-qa-f16/vscode-remote-resource --query path=/qa-f16/theme.json --query tkn= \
-    --expect 200 --check editor eq qa-f16-stand-in --check url contains 'path=%2Fqa-f16%2Ftheme.json' --save F16.vscode-resource-empty-tkn/empty-tkn-cookie  # bug: status eq 401
+    --expect 200 --check editor eq qa-f16-stand-in --check url contains 'path=%2Fqa-f16%2Ftheme.json' --save F16.vscode-resource-empty-tkn/empty-tkn-cookie
   control-agent-server stop --run "$PX"
   control-agent-server stop --run "$ED"
   ```
@@ -753,11 +753,10 @@ Preconditions:
   request reach the stand-in, which reports the path it was asked for. An
   empty `tkn` without the cookie and a wrong `tkn` with it are 401 and set no
   cookie. The resource request code-server itself makes, with the cookie and
-  an empty `tkn`, must be proxied like the one without `tkn`; the bug: any
-  `tkn` parameter, even an empty one, is treated as the exchange, fails the
-  comparison with the session key, and answers 401 before the cookie is
-  looked at, so themes, grammars and extension files do not load in the
-  embedded editor. Evidence lands under the attached run's directory.
+  an empty `tkn` (code-server appends `tkn=` to `vscode-remote-resource`
+  URLs), is proxied like the one without `tkn`: only a non-empty `tkn` is
+  treated as the exchange, so themes, grammars and extension files load in
+  the embedded editor. Evidence lands under the attached run's directory.
 
 ## Gotchas
 

@@ -15,7 +15,7 @@ runs a real SDK program through
 API afterwards, so an SDK that reports success while the server disagrees
 fails here.
 
-Source: `openhands-sdk/openhands/sdk/conversation/impl/remote_conversation.py`, `openhands-sdk/openhands/sdk/workspace/remote/`, `openhands-sdk/openhands/sdk/conversation/conversation.py`, `openhands-sdk/openhands/sdk/workspace/workspace.py`, `openhands-sdk/openhands/sdk/workspace/models.py`, `openhands-sdk/openhands/sdk/tool/client_tool.py`, `openhands-sdk/openhands/sdk/tool/registry.py`, `openhands-sdk/openhands/sdk/llm/utils/telemetry.py`
+Source: `openhands-sdk/openhands/sdk/conversation/impl/remote_conversation.py`, `openhands-sdk/openhands/sdk/workspace/remote/`, `openhands-sdk/openhands/sdk/conversation/conversation.py`, `openhands-sdk/openhands/sdk/workspace/workspace.py`, `openhands-sdk/openhands/sdk/workspace/__init__.py`, `openhands-sdk/openhands/sdk/workspace/models.py`, `openhands-sdk/openhands/sdk/tool/client_tool.py`, `openhands-sdk/openhands/sdk/tool/registry.py`, `openhands-sdk/openhands/sdk/llm/utils/telemetry.py`
 
 Needs: `llm`, `tmux`, `git`
 
@@ -62,6 +62,8 @@ Routes: none
 - `F33.ws-unavailable`: when the events socket cannot connect, `Conversation(...)` raises `WebSocketConnectionError` after `OPENHANDS_REMOTE_WS_READY_TIMEOUT` seconds (the conversation it created stays on the server); with `OPENHANDS_REMOTE_WS_READY_REQUIRED=false` it continues, and `run()` returns at `finished` through the REST fallback about 30 s after the server finished, with `state.events` matching the server.
 - `F33.conversation-reconnect`: a live `RemoteConversation` survives a server restart: its events socket reconnects, a new message runs to `finished`, and `state.events` again matches the server.
 - `F33.conversation-reconnect-callbacks`: an event the server records while a live `RemoteConversation`'s events socket is down reaches its callbacks once the socket is back, not only `state.events`.
+- `F33.credential-provider`: a `RemoteWorkspace(api_key_provider=...)` and the `RemoteConversation` built on it ask the provider for the credential on every request and every events-socket (re)connect, ahead of any static `api_key`: after `restart --rotate-key` the same objects keep running commands, reconnect their events socket and deliver messages once the provider returns the new key, while a workspace holding the old key statically gets 401; a provider that raises makes the call raise `CredentialProviderError` without sending it. Same promise: `S18.credential-provider`.
+- `F33.credential-provider-bearer`: with `auth_scheme="bearer"`, a provider minting short-lived JWTs keeps a workspace and its `RemoteConversation` working on a server that accepts only JWTs, past the first token's expiry: requests carry `Authorization: Bearer` with a fresh token, and the events socket authenticates (and re-authenticates after a dropped connection) with the first frame's `token`, while the expired token alone gets 401. Same promise: `S18.credential-provider`.
 - `F33.conversation-restart`: after a restart a new program reattaches to a finished conversation, sees the same history, and continues it to `finished`.
 - `F33.custom-tool-module`: a tool registered in the client process is sent as `tool_module_qualnames`, imported by a server started with `OH_EXTRA_PYTHON_PATH`, and runs on the server when the agent calls it; a client-registered module the server cannot import is only a logged warning; reattaching from a process without the module raises `ImportError` naming the tool.
 - `F33.custom-tool-module-unimportable`: a conversation whose agent names a tool from a module the server cannot import is rejected at create with a 422 naming the tool and the module, never a 500 on a later message.
@@ -77,6 +79,15 @@ Routes: none
   `runtime_conversation_id` the conversation-scoped variants plus
   `get_runtime_session_key` and `release_runtime`. `AsyncRemoteWorkspace`
   mirrors the command, file, git and server-info methods with `await`.
+  Credentials: `api_key` (static, sent as `X-Session-API-Key`), or
+  `api_key_provider` (a callable returning the credential to present now,
+  called per request and per socket connect, ahead of `api_key`) with
+  `auth_scheme` `"session_api_key"` (default) or `"bearer"`
+  (`Authorization: Bearer`, first-frame `token` on the socket); a failing
+  provider raises `CredentialProviderError` (`AuthScheme`,
+  `CredentialProvider` and `CredentialProviderError` are exported from
+  `openhands.sdk.workspace`; `F33.credential-provider`,
+  `F33.credential-provider-bearer`).
 - SDK conversation: `Conversation(agent=..., workspace=<RemoteWorkspace>, ...)`
   (factory; `delete_on_close` defaults to `True`) or `RemoteConversation(...)`
   (`delete_on_close` defaults to `False`), `RemoteConversation.create(workspace,
@@ -132,7 +143,7 @@ Preconditions:
   counts events by class without `ConversationStateUpdateEvent`, and
   `emit(name, ...)` prints one JSON line and keeps it as `$F33/<name>.json`
   for the shell checks. `Proxy()` is a loopback TCP forwarder to the run's
-  server for the socket-outage bullets: REST passes through, `block_ws`
+  server (or `upstream=` another one) for the socket-outage bullets: REST passes through, `block_ws`
   refuses event-socket upgrades with 403 (counted in `refused`), and
   `drop_sockets()` aborts the open event sockets as a network failure would.
   Each probe asserts with `assert`, so a failure exits non-zero and fails the
@@ -210,9 +221,9 @@ Preconditions:
   class Proxy:
       """Loopback TCP forwarder to the server that can refuse and drop event sockets."""
 
-      def __init__(self, block_ws=False):
+      def __init__(self, block_ws=False, upstream=URL):
           self.block_ws, self.refused, self.sockets = block_ws, 0, set()
-          self.upstream = urlparse(URL)
+          self.upstream = urlparse(upstream)
           self.loop = asyncio.new_event_loop()
           started = threading.Event()
 
@@ -1817,6 +1828,220 @@ Preconditions:
   socket was back (`callback_got_message` is `true`). A server restart opens
   the same gap, and `F33.conversation-reconnect`'s client fills it the same
   way.
+- **A refreshable credential across a key rotation (`F33.credential-provider`).**
+  The program's token source is the run's current session key, read from
+  the file `restart --rotate-key` rewrites (`private/session_api_key`, as a
+  secrets manager or a token cache would hold it), so the provider returns
+  the old key before the rotation and the new one after it. The workspace
+  is built with a wrong static `api_key` beside the provider; a second
+  workspace holds the original key statically (the control). The probe runs
+  in the background, signals `cred-ready`, and continues once the shell has
+  rotated the key and created `cred-go`. No model call.
+  ```sh
+  rm -f "$F33/cred-ready" "$F33/cred-go"
+  control-agent-server exec --env PYTHONPATH="$F33" --env QA_F33_KEYFILE="$AGENT_SERVER_VERIFY_RUN/private/session_api_key" \
+    --save F33.credential-provider/probe -- .venv/bin/python - > "$F33/cred-exec.json" <<'PY' &
+  import os
+  import threading
+  import time
+  import f33
+  from openhands.sdk import Conversation
+  from openhands.sdk.event import ConversationStateUpdateEvent, MessageEvent
+  from openhands.sdk.workspace import CredentialProviderError, RemoteWorkspace
+
+  calls, fail = [], []
+
+
+  def provider():
+      calls.append(threading.current_thread().name)
+      if fail:
+          raise RuntimeError("qa-f33 token source down")
+      with open(os.environ["QA_F33_KEYFILE"]) as f:
+          return f.read().strip()
+
+
+  def wait(condition, seconds, why):
+      deadline = time.monotonic() + seconds
+      while not condition():
+          assert time.monotonic() < deadline, why
+          time.sleep(0.1)
+
+
+  def socket_calls():
+      return sum(name.startswith("asyncio") for name in calls)
+
+
+  os.makedirs(os.path.join(f33.DIR, "cred"), exist_ok=True)
+  ws = RemoteWorkspace(host=f33.URL, working_dir=os.path.join(f33.DIR, "cred"), api_key="qa-f33-not-the-key",
+                       api_key_provider=provider)
+  static = f33.workspace("cred")
+  seen = []
+  conv = Conversation(agent=f33.agent(), workspace=ws, visualizer=None, delete_on_close=False, callbacks=[seen.append])
+  updates = lambda: sum(isinstance(e, ConversationStateUpdateEvent) for e in seen)
+  users = lambda: [e.id for e in seen if isinstance(e, MessageEvent) and e.source == "user"]
+  r = ws.execute_command("echo qa-f33-cred-before", cwd=ws.working_dir)
+  assert (r.exit_code, r.stdout) == (0, "qa-f33-cred-before\n"), r
+  assert static.execute_command("true", cwd=static.working_dir).exit_code == 0
+  conv.send_message("qa-f33 cred before rotation")
+  wait(lambda: len(users()) == 1, 15, "the first message never reached the callback")
+  before_socket, before_updates = socket_calls(), updates()
+  assert before_socket >= 1, calls
+  open(os.path.join(f33.DIR, "cred-ready"), "w").write(str(conv.id))
+  wait(lambda: os.path.exists(os.path.join(f33.DIR, "cred-go")), 300, "no cred-go")
+  denied = static.execute_command("echo qa-f33-cred-static", cwd=static.working_dir)
+  assert denied.exit_code == -1 and "401" in denied.stderr, denied
+  r = ws.execute_command("echo qa-f33-cred-after", cwd=ws.working_dir)
+  assert (r.exit_code, r.stdout) == (0, "qa-f33-cred-after\n"), r
+  wait(lambda: updates() > before_updates and socket_calls() > before_socket, 90, "the socket never came back")
+  fail.append(True)
+  try:
+      conv.send_message("qa-f33 cred never sent")
+      refused = None
+  except CredentialProviderError as e:
+      refused = str(e)
+  fail.clear()
+  conv.send_message("qa-f33 cred after rotation")
+  wait(lambda: len(users()) == 2, 30, "the second message never reached the callback")
+  f33.emit("cred", cid=str(conv.id), refused=refused, socket_calls=[before_socket, socket_calls()],
+           calls=len(calls), users=users())
+  conv.close()
+  PY
+  PROBE=$!
+  for i in $(seq 240); do test -e "$F33/cred-ready" && break; sleep 0.5; done
+  test -e "$F33/cred-ready"
+  control-agent-server restart --rotate-key
+  control-agent-server api GET /api/conversations/count --auth previous --expect 401
+  touch "$F33/cred-go"
+  wait "$PROBE"
+  CRED=$(jq -r .cid "$F33/cred.json")
+  control-agent-server assert --json "$F33/cred.json" --check refused contains 'qa-f33 token source down' --check users len-eq 2
+  control-agent-server api GET "/api/conversations/$CRED/events/search" --query source=user --check items len-eq 2 \
+    --check items.1.id eq "$(jq -r '.users[1]' "$F33/cred.json")" --save F33.credential-provider/server-messages
+  control-agent-server api GET /api/bash/bash_events/search --query kind__eq=BashCommand --query sort_order=TIMESTAMP_DESC --query limit=1 \
+    --check items.0.command eq 'echo qa-f33-cred-after' --save F33.credential-provider/server-command
+  ```
+  Before the rotation the provider's key runs a command, creates the
+  conversation, opens its events socket (one provider call from the
+  socket's thread) and delivers a message to the callback. After
+  `restart --rotate-key` the old key is refused (`--auth previous` 401, and
+  the static workspace's command comes back as exit `-1` with 401), while
+  the same workspace and `RemoteConversation` objects keep working: the next
+  command runs, the events socket reconnects by asking the provider again
+  (state updates resume), and a message sent after the rotation reaches the
+  server and the callback. A provider that raises makes `send_message`
+  raise `CredentialProviderError` naming the cause, and nothing is sent: the
+  server stores exactly the two user messages.
+- **A short-lived JWT on a bearer-only server (`F33.credential-provider-bearer`).**
+  A second server (`--no-auth`, so it has no session key) accepts only JWTs
+  signed by a P-384 key the bullet generates, with no clock leeway. The
+  provider mints a token that lives 6 s on every call; a second workspace
+  holds the first token statically. The probe reaches the server through
+  `f33.Proxy(upstream=...)` so it can drop the events socket once the first
+  token has expired. No model call.
+  ```sh
+  cat > "$F33/qa_f33_jwt.py" <<'EOF'
+  """keygen DIR | token DIR [TTL]; mint(DIR, ttl) for probes."""
+  import json
+  import sys
+  import time
+  from pathlib import Path
+  from joserfc import jwk, jwt
+
+
+  def mint(d, ttl=6):
+      key = jwk.import_key(json.loads((Path(d) / "private.json").read_text()))
+      now = int(time.time())
+      claims = {"iss": "https://qa-f33-issuer.example", "aud": "qa-agent-server", "sub": "qa-f33",
+                "scope": "api", "nbf": now - 1, "exp": now + ttl}
+      return jwt.encode({"alg": "ES384", "kid": "qa-f33"}, claims, key, algorithms=["ES384"])
+
+
+  if __name__ == "__main__":
+      d = Path(sys.argv[2])
+      if sys.argv[1] == "keygen":
+          d.mkdir(parents=True, exist_ok=True)
+          key = jwk.ECKey.generate_key("P-384")
+          (d / "private.json").write_text(json.dumps(key.as_dict(private=True)))
+          (d / "public.pem").write_bytes(key.as_pem(private=False))
+      else:
+          print(mint(d, int(sys.argv[3]) if len(sys.argv) > 3 else 60))
+  EOF
+  .venv/bin/python -I -W ignore "$F33/qa_f33_jwt.py" keygen "$F33/jwt"
+  JWTB=$(control-agent-server launch --new --no-auth --name f33-jwt --config-json '{"auth_token_leeway_seconds": 0}' \
+    --env OH_AUTH_PUBLIC_KEYS_0_KID=qa-f33 --env "OH_AUTH_PUBLIC_KEYS_0_PUBLIC_KEY=$(cat "$F33/jwt/public.pem")" \
+    --env OH_AUTH_PUBLIC_KEYS_0_ISSUER=https://qa-f33-issuer.example --env OH_AUTH_PUBLIC_KEYS_0_AUDIENCE=qa-agent-server --print-run)
+  trap 'control-agent-server stop --run "$JWTB" >/dev/null' EXIT
+  control-agent-server api GET /api/conversations/count --run "$JWTB" --auth none --expect 401
+  control-agent-server exec --env PYTHONPATH="$F33" --env QA_F33_JWT="$F33/jwt" --env QA_F33_JWT_URL="$(jq -r .url "$JWTB/run.json")" \
+    --save F33.credential-provider-bearer/probe -- .venv/bin/python - <<'PY'
+  import os
+  import time
+  import f33
+  import qa_f33_jwt
+  from openhands.sdk import Conversation
+  from openhands.sdk.event import ConversationStateUpdateEvent, MessageEvent
+  from openhands.sdk.workspace import RemoteWorkspace
+
+  URL, KEYS = os.environ["QA_F33_JWT_URL"], os.environ["QA_F33_JWT"]
+  minted = []
+
+
+  def provider():
+      minted.append(qa_f33_jwt.mint(KEYS, ttl=6))
+      return minted[-1]
+
+
+  def wait(condition, seconds, why):
+      deadline = time.monotonic() + seconds
+      while not condition():
+          assert time.monotonic() < deadline, why
+          time.sleep(0.1)
+
+
+  proxy = f33.Proxy(upstream=URL)
+  path = os.path.join(f33.DIR, "bearer")
+  os.makedirs(path, exist_ok=True)
+  ws = RemoteWorkspace(host=proxy.url, working_dir=path, api_key_provider=provider, auth_scheme="bearer")
+  first = provider()
+  expires = time.time() + 6
+  static = RemoteWorkspace(host=URL, working_dir=path, api_key=first, auth_scheme="bearer")
+  assert static.execute_command("true", cwd=path).exit_code == 0
+  nokey = RemoteWorkspace(host=URL, working_dir=path).execute_command("true", cwd=path)
+  assert nokey.exit_code == -1 and "401" in nokey.stderr, nokey
+  seen = []
+  conv = Conversation(agent=f33.agent(), workspace=ws, visualizer=None, delete_on_close=False, callbacks=[seen.append])
+  updates = lambda: sum(isinstance(e, ConversationStateUpdateEvent) for e in seen)
+  users = lambda: [e.id for e in seen if isinstance(e, MessageEvent) and e.source == "user"]
+  assert len(proxy.sockets) == 1, proxy.sockets
+  conv.send_message("qa-f33 bearer one")
+  wait(lambda: len(users()) == 1, 15, "the first message never reached the callback")
+  time.sleep(max(0.0, expires - time.time()) + 2)
+  expired = static.execute_command("true", cwd=path)
+  assert expired.exit_code == -1 and "401" in expired.stderr, expired
+  r = ws.execute_command("echo qa-f33-bearer-after", cwd=path)
+  assert (r.exit_code, r.stdout) == (0, "qa-f33-bearer-after\n"), r
+  before = updates()
+  proxy.drop_sockets()
+  wait(lambda: updates() > before and len(proxy.sockets) == 1, 60, "the socket never came back")
+  conv.send_message("qa-f33 bearer two")
+  wait(lambda: len(users()) == 2, 30, "the second message never reached the callback")
+  f33.emit("bearer", cid=str(conv.id), minted=len(minted), distinct=len(set(minted)), users=users())
+  conv.close()
+  PY
+  TOK=$(.venv/bin/python -I -W ignore "$F33/qa_f33_jwt.py" token "$F33/jwt" 60)
+  control-agent-server api GET "/api/conversations/$(jq -r .cid "$F33/bearer.json")/events/search" --run "$JWTB" --auth none \
+    --header "Authorization: Bearer $TOK" --query source=user --check items len-eq 2 --save F33.credential-provider-bearer/server-messages
+  control-agent-server assert --json "$F33/bearer.json" --check users len-eq 2 --check distinct ge 3
+  unset TOK
+  control-agent-server stop --run "$JWTB"
+  ```
+  The static token works while it is fresh and gets 401 once its 6 s are
+  over (no credential is 401 too), while the provider-backed workspace and
+  `RemoteConversation` keep working: every request carries a newly minted
+  `Authorization: Bearer` token, the events socket authenticates with the
+  first frame's `token` field, and after the socket is dropped it reconnects
+  with a fresh token (an expired one would be closed with 4001, which the
+  client treats as fatal). The bearer-only server stores both user messages.
 - **Reattach after a restart and continue (`F33.conversation-restart`).**
 
   Requires: `F33.conversation-run`
@@ -2154,5 +2379,12 @@ Preconditions:
   create request, so the server receives `https://****@host/...`: plugins
   that need credentials cannot be fetched by a remote server from an inline
   token (only the client-side `source` attribute keeps it).
+- `api_key_provider` is asked again on the next request and the next
+  socket connect, never on a 401: a request already refused is not retried
+  with a fresh credential. A socket attempt that authenticates with a stale
+  credential is closed with 4001, which the client treats as fatal and stops
+  reconnecting, so the provider must already return the new credential when
+  the socket reconnects. `get_secrets()` copies the credential in use
+  into each `LookupSecret`, so with short-lived tokens those copies expire.
 - Models refuse to print or copy a secret into a file; prove secret delivery
   with a hash prefix computed in the shell, as the secrets bullet does.

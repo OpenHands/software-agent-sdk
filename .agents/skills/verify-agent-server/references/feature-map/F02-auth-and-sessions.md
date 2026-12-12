@@ -1,6 +1,7 @@
 # Authentication and workspace sessions
 
 How a consumer proves who it is. A server configured with session API keys
+(in plaintext, or only as their SHA-256 hashes so it never holds the keys)
 accepts the `X-Session-API-Key` header on its `/api/*` routes and answers
 401 to everything else; a server configured with public keys also accepts a
 short-lived JWT signed by the matching private key as
@@ -16,7 +17,7 @@ holding a random session token (no expiry for a session key, the JWT's expiry fo
 honor, and `DELETE` clears it. CORS decides which browser origins may
 call the API with credentials.
 
-Source: `openhands-agent-server/openhands/agent_server/auth_router.py`, `openhands-agent-server/openhands/agent_server/dependencies.py`, `openhands-agent-server/openhands/agent_server/middleware.py`, `openhands-agent-server/openhands/agent_server/sockets.py`, `openhands-agent-server/openhands/agent_server/config.py`, `openhands-agent-server/openhands/agent_server/env_parser.py`, `openhands-agent-server/openhands/agent_server/__main__.py`, `openhands-sdk/openhands/sdk/utils/command.py`, `openhands-agent-server/openhands/agent_server/auth.py`, `openhands-agent-server/openhands/agent_server/jwt_auth.py`, `openhands-sdk/openhands/sdk/utils/internal_credential.py`
+Source: `openhands-agent-server/openhands/agent_server/auth_router.py`, `openhands-agent-server/openhands/agent_server/dependencies.py`, `openhands-agent-server/openhands/agent_server/middleware.py`, `openhands-agent-server/openhands/agent_server/sockets.py`, `openhands-agent-server/openhands/agent_server/config.py`, `openhands-agent-server/openhands/agent_server/env_parser.py`, `openhands-agent-server/openhands/agent_server/__main__.py`, `openhands-sdk/openhands/sdk/utils/command.py`, `openhands-agent-server/openhands/agent_server/auth.py`, `openhands-agent-server/openhands/agent_server/jwt_auth.py`, `openhands-sdk/openhands/sdk/utils/internal_credential.py`, `openhands-agent-server/openhands/agent_server/session_key_hash.py`
 
 Routes: `POST /api/auth/workspace-session`, `DELETE /api/auth/workspace-session`
 
@@ -51,6 +52,8 @@ Routes: `POST /api/auth/workspace-session`, `DELETE /api/auth/workspace-session`
 - `F02.jwt-workspace-session`: an `api`-scope JWT reads workspace files as `Authorization: Bearer` and mints a workspace cookie whose `Max-Age` is the token's remaining lifetime; the cookie alone then loads workspace files (and nothing else under `/api`), while an expired token mints nothing (401, no `Set-Cookie`).
 - `F02.jwt-v1-gateway`: the OpenAI-compatible `/v1` gateway accepts an `api`-scope JWT as its Bearer value, beside the session key; an expired or `init`-scope token is 401.
 - `F02.jwt-init-scope`: on a dormant `--deferred-init` server whose key allows `init`, `POST /api/init` accepts a JWT with `scope: init` and initializes the server; an `api`-scoped token gets 401.
+- `F02.hashed-keys`: a server configured only with `OH_SESSION_API_KEY_HASHES_0=sha256:<hex>` accepts the key whose SHA-256 matches on `/api/*` (`X-Session-API-Key`), as a WebSocket first frame, to mint a workspace cookie and as the `/v1` gateway's Bearer value, and rejects no key, a wrong key and the hash string itself; a plaintext key added beside it works too.
+- `F02.hashed-keys-config`: a hash-only server counts as authenticated (without `--host` it binds `0.0.0.0`, and `--host 0.0.0.0` starts without `OH_AUTH_DISABLED`), while a malformed `OH_SESSION_API_KEY_HASHES_N` entry is a configuration error that stops startup.
 
 ## How to get to it (agent POV)
 
@@ -82,7 +85,9 @@ Routes: `POST /api/auth/workspace-session`, `DELETE /api/auth/workspace-session`
   `ConversationEventStream` authenticates with the first frame, while
   `BashWebSocketClient` still uses the deprecated query parameter.
 - Configuration: `OH_SESSION_API_KEYS_0..N` (or `session_api_keys` in the
-  config file), legacy `SESSION_API_KEY`; JWT public keys:
+  config file), legacy `SESSION_API_KEY`; `OH_SESSION_API_KEY_HASHES_0..N`
+  (`session_api_key_hashes`, each `sha256:<64 hex>`, upper-case hex accepted
+  and lower-cased) for keys the server verifies without holding; JWT public keys:
   `OH_AUTH_PUBLIC_KEYS_N_KID`, `_PUBLIC_KEY` (PEM or one JWK as JSON; EC
   P-384 or Ed25519/Ed448, private keys refused), `_ISSUER`, `_AUDIENCE`,
   `_SCOPES_M` (default `api`; `init` for `POST /api/init`), plus
@@ -802,6 +807,76 @@ Preconditions:
   does not, and no credential is 401: the public keys from the boot
   environment still apply after init.
 
+- **Hashed session keys (`F02.hashed-keys`).** A second server whose only
+  credential is the hash of `qa-f02-hashed-key`
+  (`OH_SESSION_API_KEY_HASHES_0`, no plaintext key), restarted later with a
+  plaintext key beside it; stopped at the end of the bullet.
+
+  Needs: `tmux`
+  ```sh
+  HKEY=qa-f02-hashed-key
+  HHASH="sha256:$(printf %s "$HKEY" | sha256sum | cut -d' ' -f1)"
+  HASHED=$(control-agent-server launch --new --no-auth --name f02-hashed --env "OH_SESSION_API_KEY_HASHES_0=$HHASH" --print-run)
+  trap 'control-agent-server stop --run "$HASHED" >/dev/null' EXIT
+  control-agent-server api GET /api/conversations/count --run "$HASHED" --auth none --header "X-Session-API-Key: $HKEY" --expect 200 --check . ge 0 \
+    --save F02.hashed-keys/key
+  control-agent-server api GET /api/conversations/count --run "$HASHED" --auth none --expect 401 --check detail eq Unauthorized --save F02.hashed-keys/no-key
+  control-agent-server api GET /api/conversations/count --run "$HASHED" --auth none --header 'X-Session-API-Key: qa-f02-not-hashed' --expect 401
+  control-agent-server api GET /api/conversations/count --run "$HASHED" --auth none --header "X-Session-API-Key: $HHASH" --expect 401 \
+    --check detail eq Unauthorized --save F02.hashed-keys/hash-as-key
+  control-agent-server ws listen /sockets/bash-events --run "$HASHED" --auth none --send '{"type":"auth","session_api_key":"'"$HKEY"'"}' \
+    --send '{"command":"echo qa-f02-hashed-ws"}' --until-kind BashOutput --duration 20 --expect-kind BashCommand --save F02.hashed-keys/ws-key
+  control-agent-server ws listen /sockets/bash-events --run "$HASHED" --auth none --send '{"type":"auth","session_api_key":"'"$HHASH"'"}' \
+    --send '{"command":"echo qa-f02-hash-refused"}' --expect-close 4001 --expect-no-kind BashOutput --duration 10 --save F02.hashed-keys/ws-hash-as-key
+  control-agent-server api POST /api/auth/workspace-session --run "$HASHED" --auth none --header "X-Session-API-Key: $HKEY" --expect 204 \
+    --check-header set-cookie contains oh_workspace_session_key= --check-header set-cookie not-contains "$HKEY" --save F02.hashed-keys/mint
+  control-agent-server api POST /api/auth/workspace-session --run "$HASHED" --auth none --header "X-Session-API-Key: $HHASH" --expect 401 \
+    --check-header set-cookie missing
+  control-agent-server api GET /v1/models --run "$HASHED" --auth none --header "Authorization: Bearer $HKEY" --expect 200 --check object eq list \
+    --save F02.hashed-keys/v1-key
+  control-agent-server api GET /v1/models --run "$HASHED" --auth none --header "Authorization: Bearer $HHASH" --expect 401
+  control-agent-server restart --run "$HASHED" --env OH_SESSION_API_KEYS_0=qa-f02-plain-beside-hash
+  control-agent-server api GET /api/conversations/count --run "$HASHED" --auth none --header 'X-Session-API-Key: qa-f02-plain-beside-hash' --expect 200 \
+    --save F02.hashed-keys/mixed-plain
+  control-agent-server api GET /api/conversations/count --run "$HASHED" --auth none --header "X-Session-API-Key: $HKEY" --expect 200 --save F02.hashed-keys/mixed-hashed
+  control-agent-server api GET /api/conversations/count --run "$HASHED" --auth none --expect 401
+  control-agent-server stop --run "$HASHED"
+  unset HKEY HHASH
+  ```
+  The server holds only `sha256:<hex>`, yet `qa-f02-hashed-key` reads
+  `/api/*`, authenticates the bash socket's first frame (the command after
+  it runs), mints a workspace cookie (a random token, not the key) and lists
+  the `/v1` models as a Bearer value. No key and a wrong key are 401, and
+  the configured hash string presented as a key is refused everywhere it is
+  tried (401 on HTTP with no cookie minted, 4001 on the socket with the
+  following command never run): the server hashes what it receives and
+  compares digests. After the restart adds a plaintext key, both the
+  plaintext and the hashed key work, and no key is still 401.
+- **Hashed keys at startup (`F02.hashed-keys-config`).** Three operator
+  starts through `bind.sh` (from `Preconditions:`), each in its own private
+  network namespace: a hash and no `--host`, a hash with `--host 0.0.0.0`,
+  and a malformed hash.
+  ```sh
+  QA_F02_PYTHON="$(jq -r .checkout "$AGENT_SERVER_VERIFY_RUN/run.json")/.venv/bin/python"
+  HHASH="sha256:$(printf %s qa-f02-hashed-key | sha256sum | cut -d' ' -f1)"
+  control-agent-server exec --save F02.hashed-keys-config/default-host --expect-output 'Starting OpenHands Agent Server on 0.0.0.0:8000' \
+    --expect-output 'listening on 0.0.0.0:8000' --reject-output 'Binding to all interfaces' -- \
+    unshare -rn env -i PATH="$PATH" QA_F02_PYTHON="$QA_F02_PYTHON" OH_SESSION_API_KEY_HASHES_0="$HHASH" bash "$F02/bind.sh" "$F02/bind-hash"
+  control-agent-server exec --save F02.hashed-keys-config/wildcard-host --expect-output 'listening on 0.0.0.0:8000' \
+    --reject-output 'Refusing to start' --reject-output 'OH_AUTH_DISABLED is set' -- \
+    unshare -rn env -i PATH="$PATH" QA_F02_PYTHON="$QA_F02_PYTHON" OH_SESSION_API_KEY_HASHES_0="$HHASH" bash "$F02/bind.sh" "$F02/bind-hash-wildcard" --host 0.0.0.0
+  control-agent-server exec --save F02.hashed-keys-config/malformed \
+    --expect-output "session API key hashes must look like 'sha256:<64 hex characters>'" --expect-output 'bind.sh exit 1' --reject-output 'listening on' -- \
+    unshare -rn env -i PATH="$PATH" QA_F02_PYTHON="$QA_F02_PYTHON" bash -c 'OH_SESSION_API_KEY_HASHES_0=sha256:abc bash "$1/bind.sh" "$1/bind-hash-malformed" 2>&1; echo "bind.sh exit $?"' _ "$F02"
+  unset HHASH
+  ```
+  A hash is a configured credential: with no `--host` the server binds every
+  interface, as it does for a plaintext key (`F02.default-bind`), and an
+  explicit `--host 0.0.0.0` starts without the `Refusing to start ...
+  without a credential` exit or the `OH_AUTH_DISABLED` warning. `sha256:abc`
+  fails `Config` validation (`session API key hashes must look like
+  'sha256:<64 hex characters>'`) and nothing listens.
+
 ## Gotchas
 
 - The cookie value is a random token from an in-memory session store
@@ -831,6 +906,11 @@ Preconditions:
   `--jar` reach the same cases inside the CLI.
 - Stripping the key variables from command environments is defense in depth:
   commands run as the server's user and can read `/proc/<server pid>/environ`.
+- A hash-only run (`F02.hashed-keys`) holds no plaintext key, so the CLI
+  cannot authenticate for it: `doctor` fails its `auth-accepts-key` check
+  (401), and every call passes the key with `--auth none --header`. A hash is `sha256:` plus the hex SHA-256 of the key's UTF-8
+  bytes (`printf %s KEY | sha256sum`); it is never accepted as a key itself
+  and never used as an encryption key.
 - `restart --env` values persist for later restarts of the same run; this
   family leaves `OH_SESSION_API_KEYS_1` and the CORS variables on its run.
 - `bind.sh` sets `LITELLM_LOCAL_MODEL_COST_MAP=True` because the private

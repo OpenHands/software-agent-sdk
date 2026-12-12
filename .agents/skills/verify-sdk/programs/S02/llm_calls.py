@@ -8,6 +8,8 @@ Usage: llm_calls.py MODE
                   bump, then raised; a length-capped empty reply and a
                   reasoning-only reply returned
   errors          provider errors mapped to the SDK's typed exceptions
+  long-prompt-wordings  each provider's "prompt too long" error text mapped
+                  to the SDK's exceptions
   timeouts        per-attempt timeout and async stream idle timeout; the
                   timeout retry budget and the final error's summary
   streaming       sync/async streaming callbacks, and stream without callback
@@ -272,6 +274,40 @@ elif mode == "errors":
         )
     _, err, _ = attempt(lambda: dead.completion(MESSAGES))
     mapped["connection_refused"] = err
+    out["mapped"] = mapped
+
+elif mode == "long-prompt-wordings":
+    # Each provider's "prompt too long" text, sent by an OpenAI-compatible
+    # endpoint; the SDK classifies on the text, so one wire format serves all.
+    cases = {
+        "openai": (
+            400,
+            "This model's maximum context length is 32768 tokens. However, your "
+            "messages resulted in 35000 tokens. Please reduce the length of the "
+            "messages.",
+        ),
+        "dashscope": (400, "Range of input length should be [1, 129024]"),
+        "zai_1261": (400, "Prompt exceeds max length"),
+        "zai_glm": (400, "tokens in request more than max tokens allowed"),
+        "deepinfra": (
+            400,
+            "Requested input length 600010 exceeds maximum input length 131071",
+        ),
+        "workers_ai": (
+            413,
+            "AiError: Ai: The estimated number of input and maximum output tokens "
+            "(900047) exceeded this model context window limit (32000).",
+        ),
+        "bedrock_nova": (
+            400,
+            "Input Tokens Exceeded: Number of input tokens exceeds maximum length.",
+        ),
+    }
+    mapped = {}
+    for name, (status, message) in cases.items():
+        with FakeProvider([{"status": status, "message": message}]) as s:
+            _, err, _ = attempt(lambda: chat_llm(s, num_retries=1).completion(MESSAGES))
+            mapped[name] = err
     out["mapped"] = mapped
 
 elif mode == "timeouts":
