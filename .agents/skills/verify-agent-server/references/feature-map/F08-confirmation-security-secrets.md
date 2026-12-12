@@ -705,7 +705,7 @@ KID=$(control-agent-server api POST /api/conversations \
     --check launched_agent_profile.secret_refs contains QA_F08_ALLOWED \
     --check launched_agent_profile.secret_refs contains QA_F08_OTHER --save F08.secrets-profile-scope/get
   control-agent-server api GET /api/agent-profiles/qa-f08-scoped --check profile.secret_refs contains QA_F08_ALLOWED \
-    --save F08.secrets-profile-scope/profile
+    --check profile.secret_refs not-contains QA_F08_OTHER --save F08.secrets-profile-scope/profile
   control-agent-server api DELETE /api/agent-profiles/qa-f08-scoped --expect 200
   ```
   The POST stores both runtime secrets and extends the conversation's launched

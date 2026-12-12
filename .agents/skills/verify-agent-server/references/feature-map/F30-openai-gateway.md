@@ -10,7 +10,8 @@ the agent runs in its conversation container. The gateway waits for the run
 to finish and returns the agent's
 final answer as an OpenAI object. Model ids are `openhands_<llm-profile-name>`,
 one per saved profile. The session key works as `X-Session-API-Key` or as
-`Authorization: Bearer`. The `X-OpenHands-ServerConversation-ID` response
+`Authorization: Bearer`, and so does a signed `api`-scope JWT when public
+keys are configured (F02). The `X-OpenHands-ServerConversation-ID` response
 header names the conversation behind each answer, and sending it back on a
 chat completion continues that conversation.
 
@@ -24,6 +25,7 @@ Routes: `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/responses`, `PO
 
 - `F30.models-list`: `GET /v1/models` lists one `{"id": "openhands_<profile>", "object": "model", "created": 0, "owned_by": "openhands"}` per saved LLM profile, sorted by id, and follows renames and deletes of profiles at once.
 - `F30.auth-bearer-or-header`: with session keys configured, all three routes accept the key as `Authorization: Bearer` or as `X-Session-API-Key`, and answer 401 `Unauthorized` to a missing or wrong key before the body is validated, while `/api/*` still refuses Bearer.
+- `F30.auth-jwt`: on a server with public keys configured (`OH_AUTH_PUBLIC_KEYS_N_*`), all three routes accept a signed `api`-scope JWT as `Authorization: Bearer`, beside the session key; an expired token, a wrong audience or an `init`-scope token gets 401 `Unauthorized` on `GET /v1/models`, and an expired token gets 401 on chat completions before the body is validated.
 - `F30.auth-open-without-keys`: a server with no session keys serves `/v1` without any credential and with any Bearer value.
 - `F30.chat-basic`: `POST /v1/chat/completions` on a real model returns a `chat.completion` whose single choice carries the agent's final answer with `finish_reason` `stop`, echoes the model, reports usage, and names a new finished conversation in `X-OpenHands-ServerConversation-ID`.
 - `F30.inner-gateway-run`: the inner gateway route runs a new user turn on an existing conversation and returns its final text and token use.
@@ -42,6 +44,7 @@ Routes: `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/responses`, `PO
 - `F30.chat-reuse-paused`: a chat completion that continues a conversation resting in `paused` (after an interrupt) answers 200 with its own turn's answer and the conversation header, and the turn's user message is stored once.
 - `F30.chat-agent-tools`: the agent runs its own tools in the server workspace (a file appears there), the answer carries no `tool_calls`, and the client's `tools`/`tool_choice` are ignored.
 - `F30.chat-input-errors`: bad chat input fails before any conversation exists: 400 without a user message or with a bad content part, 404 for a model without the `openhands_` prefix or an unknown profile, 400 for an invalid profile name, 422 for schema errors.
+- `F30.corrupt-settings-409`: with an unparsable `settings.json`, a new chat completion and a responses call answer 409 `Settings file is corrupted or encrypted with a different key` instead of building a conversation from default settings, and no conversation is created; `GET /v1/models` still lists the profiles, and the same call succeeds once the file is restored.
 - `F30.observability-headers`: `X-OpenHands-Observability-*` headers are stored on the new conversation (chat and responses); invalid values are 422 before anything runs.
 - `F30.chat-run-error-500`: a run that ends in `error` answers 500 with the rewritten body (`exception` `500: Agent run ended with status: error`), without the conversation header, and leaves the conversation in `error`.
 - `F30.chat-confirmation-409`: with confirmation mode saved in the settings, a new conversation that stops `waiting_for_confirmation` answers 409 at once.
@@ -62,7 +65,7 @@ Routes: `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/responses`, `PO
 - REST: `GET /v1/models`, `POST /v1/chat/completions` (JSON, or simulated
   SSE with `stream: true`) and `POST /v1/responses`, mounted outside `/api`
   with their own auth dependency (`check_openai_api_key` in
-  `openai/router.py`). Request headers: `Authorization: Bearer <key>` or
+  `openai/router.py`). Request headers: `Authorization: Bearer <key or api-scope JWT>` or
   `X-Session-API-Key`, `X-OpenHands-ServerConversation-ID` (chat only),
   `X-OpenHands-Observability-Span-Name`, `-Tags`, `-Metadata` and
   `-Parent-Span-Context`. Response header: `X-OpenHands-ServerConversation-ID`
@@ -195,6 +198,60 @@ control-agent-server api GET /api/settings --check conversation_settings.confirm
   Every call gets past auth (the chat and responses calls reach the profile
   lookup and 404); the new server has no profiles, so the list is empty. The
   trap stops the second server even when a check fails.
+- **Signed bearer tokens (`F30.auth-jwt`).** A second server launched with
+  one EC P-384 public key (F02's JWT setup, cut down to the variants this
+  bullet needs); `jwt.py`, run with the checkout's Python and its
+  `joserfc`, mints an ES384 token with `kid: qa-ec`, `scope: api` and a
+  five-minute lifetime, and variants that change one claim.
+  ```sh
+  cat > "$F30/jwt.py" <<'EOF'
+  # jwt.py keygen DIR | jwt.py token DIR VARIANT  (ok, expired, wrong-aud, init-scope)
+  import json, sys, time
+  from pathlib import Path
+  from joserfc import jwk, jwt
+  cmd, d = sys.argv[1], Path(sys.argv[2])
+  if cmd == "keygen":
+      d.mkdir(parents=True, exist_ok=True)
+      key = jwk.ECKey.generate_key("P-384")
+      (d / "ec.private.json").write_text(json.dumps(key.as_dict(private=True)))
+      (d / "ec.public.pem").write_bytes(key.as_pem(private=False))
+      sys.exit(0)
+  now = int(time.time())
+  claims = {"iss": "https://qa-issuer.example", "aud": "qa-agent-server", "sub": "qa-user", "scope": "api", "nbf": now - 5, "exp": now + 300}
+  claims.update({"ok": {}, "expired": {"nbf": now - 600, "exp": now - 300}, "wrong-aud": {"aud": "qa-other-audience"}, "init-scope": {"scope": "init"}}[sys.argv[3]])
+  key = jwk.import_key(json.loads((d / "ec.private.json").read_text()))
+  print(jwt.encode({"alg": "ES384", "kid": "qa-ec"}, claims, key, algorithms=["ES384"]))
+  EOF
+  QA_F30_PYTHON="$(jq -r .checkout "$AGENT_SERVER_VERIFY_RUN/run.json")/.venv/bin/python"
+  "$QA_F30_PYTHON" -I -W ignore "$F30/jwt.py" keygen "$F30/jwt-keys"
+  jwt() { "$QA_F30_PYTHON" -I -W ignore "$F30/jwt.py" token "$F30/jwt-keys" "$1"; }
+  J=$(control-agent-server launch --new --name f30-jwt --env OH_AUTH_PUBLIC_KEYS_0_KID=qa-ec \
+    --env "OH_AUTH_PUBLIC_KEYS_0_PUBLIC_KEY=$(cat "$F30/jwt-keys/ec.public.pem")" \
+    --env OH_AUTH_PUBLIC_KEYS_0_ISSUER=https://qa-issuer.example --env OH_AUTH_PUBLIC_KEYS_0_AUDIENCE=qa-agent-server --print-run)
+  trap 'control-agent-server stop --run "$J" >/dev/null || true' EXIT
+  control-agent-server api GET /v1/models --run "$J" --auth none --header "Authorization: Bearer $(jwt ok)" --expect 200 \
+    --check object eq list --check data len-eq 0 --save F30.auth-jwt/models
+  control-agent-server api POST /v1/chat/completions --run "$J" --auth none --header "Authorization: Bearer $(jwt ok)" \
+    --json '{"model": "openhands_qa-f30-missing", "messages": [{"role": "user", "content": "x"}]}' \
+    --expect 404 --check detail eq "Profile 'qa-f30-missing' not found" --save F30.auth-jwt/chat
+  control-agent-server api POST /v1/responses --run "$J" --auth none --header "Authorization: Bearer $(jwt ok)" \
+    --json '{"model": "openhands_qa-f30-missing", "input": "x"}' --expect 404
+  for V in expired wrong-aud init-scope; do
+    control-agent-server api GET /v1/models --run "$J" --auth none --header "Authorization: Bearer $(jwt "$V")" --expect 401 \
+      --check detail eq Unauthorized --save "F30.auth-jwt/$V"
+  done
+  control-agent-server api POST /v1/chat/completions --run "$J" --auth none --header "Authorization: Bearer $(jwt expired)" \
+    --json '{}' --expect 401 --check detail eq Unauthorized
+  control-agent-server api GET /v1/models --run "$J" --auth bearer --expect 200
+  control-agent-server api GET /v1/models --run "$J" --auth none --expect 401
+  control-agent-server stop --run "$J"
+  ```
+  The `api`-scope token gets past auth on every route (the model list is
+  empty because the new server has no profiles; chat and responses reach
+  the profile lookup and 404), and the session key keeps working as Bearer
+  beside it. An expired token, a token for another audience and an
+  `init`-scope token are 401 `{"detail": "Unauthorized"}`, before the body
+  is validated.
 - **Chat completion (`F30.chat-basic`).** One real-model call carrying a
   system and a developer message, an old exchange and a new user turn, plus
   OpenAI fields the gateway ignores. `CID` names its conversation for the
@@ -728,6 +785,36 @@ control-agent-server api GET /api/settings --check conversation_settings.confirm
   400, not 404), content parts are checked in system messages too, a model
   without the prefix or with an unknown profile is 404, a name the profile
   store refuses is 400, and schema errors are 422. The count is unchanged.
+- **Unreadable settings (`F30.corrupt-settings-409`).** Replace
+  `settings.json` with text that is not JSON, call both routes with a real
+  model, then put the file back and repeat the chat call. An `EXIT` trap
+  restores the file if a step breaks.
+  ```sh
+  S="$AGENT_SERVER_VERIFY_RUN/home/.openhands/settings.json"
+  cp -p "$S" "$F30/settings.json.bak"
+  trap 'cp -p "$F30/settings.json.bak" "$S"' EXIT
+  N0=$(control-agent-server api GET /api/conversations/count --field .)
+  printf '{not json' > "$S"
+  control-agent-server api GET /v1/models --auth bearer --expect 200 --check data.0.id eq openhands_deepseek-flash --quiet
+  control-agent-server api POST /v1/chat/completions --auth bearer \
+    --json '{"model": "openhands_deepseek-flash", "messages": [{"role": "user", "content": "Reply with the single word ok and use no tools."}]}' \
+    --expect 409 --check detail eq 'Settings file is corrupted or encrypted with a different key' --save F30.corrupt-settings-409/chat
+  control-agent-server api POST /v1/responses --auth bearer \
+    --json '{"model": "openhands_deepseek-flash", "input": "Reply with the single word ok and use no tools."}' \
+    --expect 409 --check detail eq 'Settings file is corrupted or encrypted with a different key' --save F30.corrupt-settings-409/responses
+  control-agent-server api GET /api/conversations/count --check . eq "$N0" --quiet
+  test "$(cat "$S")" = '{not json'
+  cp -p "$F30/settings.json.bak" "$S"
+  control-agent-server api POST /v1/chat/completions --auth bearer --timeout 180 \
+    --json '{"model": "openhands_deepseek-flash", "messages": [{"role": "user", "content": "Reply with the single word ok and use no tools."}]}' \
+    --expect 200 --check object eq chat.completion --check choices.0.finish_reason eq stop --save F30.corrupt-settings-409/restored
+  control-agent-server api GET /api/conversations/count --check . eq "$((N0 + 1))" --quiet
+  ```
+  Both routes refuse with 409 before any conversation exists (the count
+  is unchanged), so a broken settings file never yields a conversation
+  without the saved confirmation and security settings. The model list
+  reads only the LLM profiles and still answers. With the file restored
+  the same chat call runs a real turn and adds one conversation.
 - **Observability headers (`F30.observability-headers`).** Valid headers on
   a chat and a responses call, then invalid ones.
   ```sh

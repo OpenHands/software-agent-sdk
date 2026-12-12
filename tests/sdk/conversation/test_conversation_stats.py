@@ -95,7 +95,7 @@ def test_get_combined_metrics_attributes_single_model(
     dashboards even though every usage record carried the real model.
     """
     usage1 = "usage1"
-    metrics1 = Metrics(model_name="anthropic/claude-sonnet-4-5")
+    metrics1 = Metrics(model_name="anthropic/claude-sonnet-5-5")
     metrics1.add_cost(0.05)
     metrics1.add_token_usage(
         prompt_tokens=100,
@@ -109,13 +109,13 @@ def test_get_combined_metrics_attributes_single_model(
 
     combined = conversation_stats.get_combined_metrics()
 
-    assert combined.model_name == "anthropic/claude-sonnet-4-5"
-    assert combined.accumulated_token_usage.model == "anthropic/claude-sonnet-4-5"
+    assert combined.model_name == "anthropic/claude-sonnet-5-5"
+    assert combined.accumulated_token_usage.model == "anthropic/claude-sonnet-5-5"
     assert combined.accumulated_cost == 0.05
     assert combined.accumulated_token_usage.prompt_tokens == 100
     # Detailed records keep their per-call model attribution
-    assert combined.costs[0].model == "anthropic/claude-sonnet-4-5"
-    assert combined.token_usages[0].model == "anthropic/claude-sonnet-4-5"
+    assert combined.costs[0].model == "anthropic/claude-sonnet-5-5"
+    assert combined.token_usages[0].model == "anthropic/claude-sonnet-5-5"
 
 
 def test_get_combined_metrics_mixed_models_keep_default_fallback(
@@ -128,7 +128,7 @@ def test_get_combined_metrics_mixed_models_keep_default_fallback(
     """
     metrics1 = Metrics(model_name="gpt-4o")
     metrics1.add_cost(0.05)
-    metrics2 = Metrics(model_name="claude-sonnet-4-5")
+    metrics2 = Metrics(model_name="claude-sonnet-5-5")
     metrics2.add_cost(0.02)
     conversation_stats.usage_to_metrics["usage1"] = metrics1
     conversation_stats.usage_to_metrics["usage2"] = metrics2
@@ -146,7 +146,7 @@ def test_get_combined_metrics_keeps_default_when_child_rollup_is_mixed(
     """A parent's rollup stays "default" when a child entry is already a mixed
     rollup, instead of attributing the child's usage to the parent's model.
     """
-    parent = Metrics(model_name="anthropic/claude-sonnet-4-5")
+    parent = Metrics(model_name="anthropic/claude-sonnet-5-5")
     parent.add_cost(0.05)
     child_mixed = Metrics(model_name="default")
     child_mixed.add_cost(0.02)
@@ -164,7 +164,7 @@ def test_get_combined_metrics_snapshot_preserves_model_attribution(
     conversation_stats,
 ):
     """Model attribution survives snapshot serialization (OHE-4216)."""
-    metrics1 = Metrics(model_name="anthropic/claude-sonnet-4-5")
+    metrics1 = Metrics(model_name="anthropic/claude-sonnet-5-5")
     metrics1.add_cost(0.05)
     metrics1.add_token_usage(
         prompt_tokens=100,
@@ -180,10 +180,10 @@ def test_get_combined_metrics_snapshot_preserves_model_attribution(
         "usage_to_metrics"
     ]
     snapshot = data["usage1"]
-    assert snapshot["model_name"] == "anthropic/claude-sonnet-4-5"
+    assert snapshot["model_name"] == "anthropic/claude-sonnet-5-5"
 
     combined = conversation_stats.get_combined_metrics()
-    assert combined.get_snapshot().model_name == "anthropic/claude-sonnet-4-5"
+    assert combined.get_snapshot().model_name == "anthropic/claude-sonnet-5-5"
 
 
 def test_get_combined_metrics_all_default_keeps_default(conversation_stats):
