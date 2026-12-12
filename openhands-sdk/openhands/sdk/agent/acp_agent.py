@@ -192,6 +192,13 @@ _ACP_VERSION_RE = re.compile(r"v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)")
 
 _ACP_PROMPT_RETRY_DELAYS: tuple[float, ...] = (5.0, 15.0, 30.0)  # seconds
 
+ACP_LAST_PROMPT_USER_MESSAGE_ID = "acp_last_prompt_user_message_id"
+
+
+class ACPTransportClosedError(ConnectionError):
+    """The active ACP prompt lost its stdio transport."""
+
+
 # Exception types that indicate transient connection issues worth retrying
 _RETRIABLE_CONNECTION_ERRORS = (OSError, ConnectionError, BrokenPipeError, EOFError)
 
@@ -1143,9 +1150,15 @@ class _NewSessionResponse(NewSessionResponse):
             return None
 
 
-# ``@final`` is typing-only; nothing but these two calls is overridden.
+# ``@final`` is typing-only; the SDK extends this adapter for ACP compatibility.
 class _ACPClientConnection(ClientSideConnection):  # pyright: ignore[reportGeneralTypeIssues]
-    """Restore the UNSTABLE model calls ACP 0.12 dropped; gemini-cli needs them."""
+    """Add connection state and legacy model RPCs to the ACP client."""
+
+    @property
+    def transport_closed(self) -> bool:
+        # ACP does not expose its terminal connection state publicly.
+        connection = self._conn
+        return connection._disconnected or connection._closed  # pyright: ignore[reportPrivateUsage]
 
     async def new_session(  # type: ignore[override]
         self,
@@ -3866,17 +3879,17 @@ class ACPAgent(AgentBase):
         state: ConversationState,
         on_event: ConversationCallbackType,
     ) -> None:
-        """Restart ACP after a prompt failed to quiesce post-cancel."""
-        logger.warning("Restarting ACP session after cancelled prompt drain timeout")
-        self._clear_turn_callbacks()
-        self._cleanup()
-        self._initialized = False
-        # A local drain timeout means the cancelled prompt did not quiesce
-        # within our short grace window; it does not prove the ACP server lost
-        # its persisted session. Preserve the session id so the restarted
-        # subprocess can load_session() and retain conversation memory.
-        self.init_state(state, on_event=on_event)
-        self._restart_session_on_next_turn = False
+        """Replace a runtime that cannot safely accept another prompt."""
+        with self._file_credential_close_lock:
+            if self._closed:
+                raise RuntimeError("Cannot restart a closed ACP agent")
+            logger.info("Restarting ACP session before the next prompt")
+            self._clear_turn_callbacks()
+            self._cleanup()
+            self._initialized = False
+            # Keep the persisted session ID so the new process can load it.
+            self.init_state(state, on_event=on_event)
+            self._restart_session_on_next_turn = False
 
     async def _arestart_session_after_drain_timeout(
         self,
@@ -3982,7 +3995,14 @@ class ACPAgent(AgentBase):
         session_id = self._session_id
         usage_sync = self._client.prepare_usage_sync(session_id)
         record_gap("acp_unobserved")
-        response = await conn.prompt(session_id=session_id, prompt=prompt_blocks)
+        try:
+            response = await conn.prompt(session_id=session_id, prompt=prompt_blocks)
+        except (ConnectionError, EOFError) as exc:
+            if isinstance(exc, (BrokenPipeError, EOFError)) or (
+                isinstance(conn, _ACPClientConnection) and conn.transport_closed
+            ):
+                raise ACPTransportClosedError("Connection closed") from exc
+            raise
         if self._client.get_turn_usage_update(session_id) is None:
             try:
                 await asyncio.wait_for(usage_sync.wait(), timeout=_USAGE_UPDATE_TIMEOUT)
@@ -4277,6 +4297,18 @@ class ACPAgent(AgentBase):
         if prompt_future is not None:
             self._restart_session_on_next_turn = True
 
+    def _defer_transport_recovery(
+        self, state: ConversationState, prompt_id: str | None
+    ) -> None:
+        if self._closed:
+            return
+        self._restart_session_on_next_turn = True
+        if prompt_id is not None:
+            state.agent_state = {
+                **state.agent_state,
+                ACP_LAST_PROMPT_USER_MESSAGE_ID: prompt_id,
+            }
+
     def _clear_turn_callbacks(self) -> None:
         """Unwire per-turn bridge callbacks so trailing ``session_update``
         between turns is a no-op (fires on the portal thread with no
@@ -4320,27 +4352,31 @@ class ACPAgent(AgentBase):
     ) -> None:
         state = conversation.state
 
-        if self._restart_session_on_next_turn:
-            # If restart initialization fails, let the conversation transition
-            # to ERROR rather than reusing an ambiguous ACP session.
-            self._restart_session_after_drain_timeout(state, on_event)
-
         # Conversation implementations already attach per-turn AgentContext
         # extensions to MessageEvent.extended_content; MessageEvent.to_llm_message()
         # merges those extensions with the user text.
         prompt_blocks: list[Any] | None = None
+        prompt_message: MessageEvent | None = None
         for event in reversed(list(state.events)):
             if isinstance(event, MessageEvent) and event.source == "user":
+                if event.id == state.agent_state.get(ACP_LAST_PROMPT_USER_MESSAGE_ID):
+                    break
                 prompt_blocks = self._build_acp_prompt(event)
                 if prompt_blocks:
+                    prompt_message = event
                     conversation._signal_pickup([event.id])
                     break
-        if prompt_blocks is None:
+        if prompt_blocks is None or prompt_message is None:
             logger.warning("No user message found; finishing conversation")
             state.transition(
                 ConversationExecutionStatus.FINISHED, "no user message to prompt"
             )
             return
+
+        if self._restart_session_on_next_turn:
+            self._restart_session_after_drain_timeout(state, on_event)
+            prompt_blocks = self._build_acp_prompt(prompt_message)
+            assert prompt_blocks is not None
 
         self._reset_client_for_turn(
             on_token,
@@ -4372,6 +4408,9 @@ class ACPAgent(AgentBase):
                 try:
                     response = self._executor.run_async(_prompt)
                     break
+                except ACPTransportClosedError:
+                    self._defer_transport_recovery(state, prompt_message.id)
+                    raise
                 except TimeoutError:
                     raise
                 except _RETRIABLE_CONNECTION_ERRORS as e:
@@ -4514,8 +4553,13 @@ class ACPAgent(AgentBase):
         else:
             for event in reversed(list(state.events)):
                 if isinstance(event, MessageEvent) and event.source == "user":
+                    if event.id == state.agent_state.get(
+                        ACP_LAST_PROMPT_USER_MESSAGE_ID
+                    ):
+                        break
                     prompt_blocks = self._build_acp_prompt(event)
                     if prompt_blocks:
+                        prompt_message = event
                         conversation._signal_pickup([event.id])
                         break
         if prompt_blocks is None:
@@ -4563,6 +4607,12 @@ class ACPAgent(AgentBase):
                         current_prompt_future
                     )
                     break
+                except ACPTransportClosedError:
+                    with state:
+                        self._defer_transport_recovery(
+                            state, prompt_message.id if prompt_message else None
+                        )
+                    raise
                 except TimeoutError:
                     raise
                 except _RETRIABLE_CONNECTION_ERRORS as e:
