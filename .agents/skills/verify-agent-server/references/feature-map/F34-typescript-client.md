@@ -1329,7 +1329,7 @@ Preconditions:
   same size as before.
 - **Restart (`F34.restart-reload`).** A restart, then a fresh client.
 
-  Requires: `F34.conversation-create`
+  Requires: `F34.conversation-create`, `F34.conversation-run`, `F34.conversation-controls`
   ```sh
   TOTAL=$(control-agent-server api GET "/api/conversations/$CID/events/count" --field .)
   control-agent-server restart
@@ -1645,14 +1645,17 @@ Preconditions:
   experimental; F36 drives them), so its other client-ahead exceptions
   (meta-profiles, profile validation) are checked too; the report-only
   gate never fails on client-only calls, which is why the recipe asserts
-  `clientOnly == []` on the JSON itself. It reports no client-only call
-  (every handwritten call exists on this checkout);
+  `clientOnly == []` on the JSON itself. Expected: no client-only call
+  (every handwritten call exists on this checkout or is allowed; the
+  experimental Projects group of `allowClientOnly` lists
+  `GET /api/projects/summaries` too).
   `server-only.txt` lists the operations without a literal client
-  call (42 on this checkout: the conversation-scoped bash, file, git and VS
+  call (47 on this checkout: the conversation-scoped bash, file, git and VS
   Code aliases the client reaches by rewriting paths at runtime, the canvas
   extension routes, whose backend calls a helper builds, provider
   connections, `create_directory`, pull-request status, the skills catalog,
-  `plugins/fetch`, conversation `children` and `mcp`). `/api/init`, the
+  `plugins/fetch`, conversation `children` and `mcp`, and
+  `POST /api/conversations/unload`, which only Cloud calls). `/api/init`, the
   global archive and commits routes and `load_plugin` have typed methods
   now and are not in it; the `GET .../events` batch is listed under
   `explicitlyCoveredServerOperations`, covered by `batchGetEvents` through

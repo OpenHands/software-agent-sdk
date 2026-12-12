@@ -266,7 +266,7 @@ def test_registry_log_callback_names_the_role_and_the_model_called(tmp_path):
     registry.remove("agent")
     logged = _llm(
         model="gpt-4o-mini",
-        log_completions=True,
+        log_completions_to_file=True,
         log_completions_folder=str(tmp_path),
     )
     registry.add(logged)
