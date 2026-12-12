@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field, PrivateAttr
 from openhands.sdk.llm.exceptions import LLMNoResponseError
 from openhands.sdk.llm.exceptions.classifier import (
     is_budget_exceeded_error,
+    is_mid_stream_content_policy_violation,
     is_transient_http_error,
 )
 from openhands.sdk.llm.llm_profile_store import LLMProfileStore
@@ -70,7 +71,10 @@ class FallbackStrategy(BaseModel):
         return (
             isinstance(error, _LLM_FALLBACK_EXCEPTIONS)
             or is_transient_http_error(error)
-        ) and not is_budget_exceeded_error(error)
+        ) and not (
+            is_mid_stream_content_policy_violation(error)
+            or is_budget_exceeded_error(error)
+        )
 
     def try_fallback(
         self,

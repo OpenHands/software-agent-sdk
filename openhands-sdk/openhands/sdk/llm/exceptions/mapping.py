@@ -12,6 +12,7 @@ from litellm.exceptions import (
 from .classifier import (
     is_content_policy_violation,
     is_context_window_exceeded,
+    is_mid_stream_content_policy_violation,
     looks_like_auth_error,
     looks_like_malformed_conversation_history_error,
 )
@@ -52,16 +53,17 @@ def map_provider_exception(exception: Exception) -> Exception:
     if isinstance(exception, LiteLLMTimeout):
         return LLMTimeoutError(str(exception))
 
+    # LiteLLM's mid-stream wrapper also matches the availability check below.
+    if is_mid_stream_content_policy_violation(exception) or is_content_policy_violation(
+        exception
+    ):
+        return LLMContentPolicyViolationError(str(exception))
+
     # Connectivity and service-side availability issues → service unavailable
     if isinstance(
         exception, (APIConnectionError, ServiceUnavailableError, InternalServerError)
     ):
         return LLMServiceUnavailableError(str(exception))
-
-    # Content-policy blocks are deterministic 4xx; distinguish them from generic
-    # bad requests so the agent can recover softly instead of hard-erroring.
-    if is_content_policy_violation(exception):
-        return LLMContentPolicyViolationError(str(exception))
 
     # Generic client-side 4xx errors
     if isinstance(exception, BadRequestError):
