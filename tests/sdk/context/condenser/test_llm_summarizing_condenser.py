@@ -254,9 +254,18 @@ def test_invalid_config(mock_llm: LLM) -> None:
     with pytest.raises(ValueError):
         LLMSummarizingCondenser(llm=mock_llm, keep_first=-1)
 
-    # Test keep_first must be less than max_size // 2 to leave room for condensation
+    # keep_first must leave room for condensation: at most max_size // 2 - 2.
     with pytest.raises(ValueError):
         LLMSummarizingCondenser(llm=mock_llm, max_size=10, keep_first=8)
+
+    # The message states the actual maximum, not just "less than max_size // 2".
+    with pytest.raises(ValueError, match="at most 8 for max_size=20"):
+        LLMSummarizingCondenser(llm=mock_llm, max_size=20, keep_first=9)
+
+    # A window too small for any keep_first says so instead of a negative maximum.
+    with pytest.raises(ValueError, match="max_size=3 is too small"):
+        LLMSummarizingCondenser(llm=mock_llm, max_size=3, keep_first=0)
+    LLMSummarizingCondenser(llm=mock_llm, max_size=20, keep_first=8)
 
 
 def test_get_condensation_does_not_pass_extra_body(mock_llm: LLM) -> None:

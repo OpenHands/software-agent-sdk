@@ -27,6 +27,24 @@ from openhands.sdk.utils import maybe_truncate
 
 logger = get_logger(__name__)
 
+# Sizing for the standard summarizing condenser. Kept here so the default agent,
+# presets, and spawned sub-agents stay in sync.
+_DEFAULT_MAX_SIZE: Final[int] = 240
+_DEFAULT_KEEP_FIRST: Final[int] = 2
+
+
+def condenser_window_error(max_size: int, keep_first: int) -> str | None:
+    """Why ``keep_first`` cannot fit in ``max_size``, or ``None`` if it can."""
+    limit = max_size // 2 - 2
+    if limit < 0:
+        return f"max_size={max_size} is too small to leave room for condensation"
+    if keep_first > limit:
+        return (
+            f"keep_first must be at most {limit} for max_size={max_size} "
+            "to leave room for condensation"
+        )
+    return None
+
 
 def _leading_system_prompt_index(events: Sequence[LLMConvertibleEvent]) -> int | None:
     """Index of the first ``SystemPromptEvent`` in ``events``, or ``None``.
@@ -61,10 +79,10 @@ class LLMSummarizingCondenser(RollingCondenser):
     """
 
     llm: LLM
-    max_size: int = Field(default=240, gt=0)
+    max_size: int = Field(default=_DEFAULT_MAX_SIZE, gt=0)
     max_tokens: int | None = None
 
-    keep_first: int = Field(default=2, ge=0)
+    keep_first: int = Field(default=_DEFAULT_KEEP_FIRST, ge=0)
     """Minimum number of events to preserve at the start of the view. The first
     `keep_first` events in the conversation will never be condensed or summarized.
     """
@@ -88,12 +106,8 @@ class LLMSummarizingCondenser(RollingCondenser):
 
     @model_validator(mode="after")
     def validate_keep_first_vs_max_size(self):
-        events_from_tail = self.max_size // 2 - self.keep_first - 1
-        if events_from_tail <= 0:
-            raise ValueError(
-                "keep_first must be less than max_size // 2 to leave room for "
-                "condensation"
-            )
+        if error := condenser_window_error(self.max_size, self.keep_first):
+            raise ValueError(error)
         return self
 
     @model_validator(mode="after")
@@ -568,14 +582,16 @@ class LLMSummarizingCondenser(RollingCondenser):
         return None
 
 
-# Sizing for the standard summarizing condenser. Kept here so the default agent and
-# spawned sub-agents stay in sync.
-_DEFAULT_MAX_SIZE: Final[int] = 80
-_DEFAULT_KEEP_FIRST: Final[int] = 4
+def resolve_condenser_window(
+    max_size: int | None, keep_first: int | None
+) -> tuple[int, int]:
+    """Resolve unset tuning params to the shared condenser window."""
+    return (
+        _DEFAULT_MAX_SIZE if max_size is None else max_size,
+        _DEFAULT_KEEP_FIRST if keep_first is None else keep_first,
+    )
 
 
 def default_condenser(llm: LLM) -> LLMSummarizingCondenser:
     """Standard summarizing condenser used by the default agent and sub-agents."""
-    return LLMSummarizingCondenser(
-        llm=llm, max_size=_DEFAULT_MAX_SIZE, keep_first=_DEFAULT_KEEP_FIRST
-    )
+    return LLMSummarizingCondenser(llm=llm)
