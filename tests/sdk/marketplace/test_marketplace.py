@@ -11,7 +11,7 @@ from openhands.sdk.marketplace import (
     MarketplacePluginEntry,
     MarketplacePluginSource,
 )
-from openhands.sdk.plugin import PluginAuthor
+from openhands.sdk.plugin import Plugin, PluginAuthor, PluginFetchError
 
 
 class TestMarketplaceOwner:
@@ -440,6 +440,58 @@ class TestMarketplace:
         assert str(marketplace_dir / "plugins/local") == source
         assert ref is None
         assert subpath is None
+
+    @pytest.mark.parametrize(
+        ("source", "expected"),
+        [
+            ("./.claude-plugin/plugins/foo", ".claude-plugin/plugins/foo"),
+            (".claude-plugin/plugins/foo", ".claude-plugin/plugins/foo"),
+            ("../shared/foo", "../shared/foo"),
+        ],
+    )
+    def test_relative_source_preserves_dots(
+        self, tmp_path: Path, source: str, expected: str
+    ):
+        entry = MarketplacePluginEntry(name="foo", source=source)
+        marketplace = Marketplace(
+            name="market",
+            owner=MarketplaceOwner(name="Team"),
+            path=str(tmp_path),
+            plugins=[entry],
+        )
+        assert marketplace.resolve_plugin_source(entry) == (
+            str(tmp_path / expected),
+            None,
+            None,
+        )
+
+    def test_load_hidden_plugin(self, tmp_path: Path):
+        manifest_dir = tmp_path / ".claude-plugin"
+        manifest_dir.mkdir()
+        (manifest_dir / "marketplace.json").write_text(
+            '{"name":"market","owner":{"name":"Team"},'
+            '"plugins":[{"name":"foo","source":"./.claude-plugin/plugins/foo"}]}'
+        )
+        marketplace = Marketplace.load(tmp_path)
+        source, ref, subpath = marketplace.resolve_plugin_source(marketplace.plugins[0])
+        with pytest.raises(PluginFetchError, match="path does not exist"):
+            Plugin.fetch(source, ref=ref, repo_path=subpath)
+
+        plugin_dir = manifest_dir / "plugins/foo"
+        for filename, content in {
+            ".claude-plugin/plugin.json": '{"name":"foo","version":"1.0.0"}',
+            "skills/check/SKILL.md": "---\nname: check\ndescription: Scan\n---\nCheck.",
+            "agents/helper.md": "---\nname: helper\ndescription: Help\n---\nHelp.",
+            "commands/run.md": "---\ndescription: Run checks\n---\nRun.",
+        }.items():
+            path = plugin_dir / filename
+            path.parent.mkdir(parents=True)
+            path.write_text(content)
+
+        plugin = Plugin.load(Plugin.fetch(source, ref=ref, repo_path=subpath))
+        assert "check" in {skill.name for skill in plugin.skills}
+        assert "helper" in {agent.name for agent in plugin.agents}
+        assert "run" in {command.name for command in plugin.commands}
 
     def test_resolve_plugin_source_github(self, tmp_path: Path):
         """Test resolve_plugin_source with GitHub source."""
