@@ -82,7 +82,12 @@ class RouterLLM(LLM):
         return router_types
 
     @classmethod
-    def model_validate_router(cls, data: dict[str, Any]) -> RouterLLM:
+    def model_validate_router(
+        cls,
+        data: dict[str, Any],
+        *,
+        context: Any = None,
+    ) -> RouterLLM:
         router_name = data.get("router_name")
         router_types = cls._known_router_types()
         if not isinstance(router_name, str):
@@ -96,7 +101,7 @@ class RouterLLM(LLM):
             raise ValueError(
                 f"Unknown RouterLLM router_name {router_name!r}; known: {known}"
             )
-        return router_type.model_validate(data)
+        return router_type.model_validate(data, context=context)
 
     @model_validator(mode="before")
     @classmethod
