@@ -260,6 +260,7 @@ def test_get_settings_migrates_legacy_openhands_settings_and_resaves_current(
         "schema_version": CONVERSATION_SETTINGS_SCHEMA_VERSION,
         "terminal_credential_bindings": [],
         "max_iterations": 42,
+        "max_budget_per_run": None,
         "confirmation_mode": True,
         "security_analyzer": "llm",
         "default_runtime": "local",
