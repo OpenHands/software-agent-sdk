@@ -68,7 +68,11 @@ from openhands.agent_server.project_artifacts import (
     open_workspace_file,
     valid_artifact_name,
 )
-from openhands.agent_server.project_board import AGENT_RESOLVE_NOTE, ResolvedBy
+from openhands.agent_server.project_board import (
+    AGENT_RESOLVE_NOTE,
+    SUMMARY_TAG_KEY,
+    ResolvedBy,
+)
 from openhands.agent_server.project_memory import (
     MEMORY_INDEX,
     MemoryConflict,
@@ -381,6 +385,14 @@ class ProjectConversation(BaseModel):
             "`GET /api/git/repositories/{owner}/{repo}/pull-requests/{number}`."
         ),
     )
+    summary: str | None = Field(
+        default=None,
+        description=(
+            "Where the conversation stands, in one line from the helper model "
+            "(intelligent interface). Backed by the `summary` tag; kept until "
+            "the next turn's summary replaces it."
+        ),
+    )
     automation_id: str | None = Field(
         default=None,
         description="The automation that started this conversation, if any.",
@@ -528,6 +540,7 @@ def _conversation(
         turn=turn,
         ask=(stored.tags.get(ASK_TAG_KEY) or None) if turn == "asking" else None,
         pull_requests=_pull_requests(stored.tags.get(PULL_REQUESTS_TAG_KEY)),
+        summary=stored.tags.get(SUMMARY_TAG_KEY) or None,
         automation_id=stored.tags.get(AUTOMATION_ID_TAG_KEY) or None,
         parent_conversation_id=stored.parent_conversation_id,
         created_at=stored.created_at,

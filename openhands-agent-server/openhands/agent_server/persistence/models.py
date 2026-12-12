@@ -173,6 +173,27 @@ class MarketplaceSourceSettings(MarketplaceRegistration):
     )
 
 
+class IntelligentUISettings(BaseModel):
+    """The intelligent interface's own settings, shown under its switch."""
+
+    helper_profile: str | None = Field(
+        default=None,
+        description=(
+            "Saved LLM profile the helper runs on (board summaries, suggested "
+            "replies, GLM cleanup). None means the niceties stay off: they "
+            "never run on the conversation's own model."
+        ),
+    )
+    daily_limit: float = Field(
+        default=0.25,
+        ge=0,
+        description=(
+            "US dollars the helper may spend per day; the niceties pause until "
+            "midnight (server time) once it is reached."
+        ),
+    )
+
+
 class PersistedSettings(BaseModel):
     """Persisted settings for agent server.
 
@@ -230,6 +251,14 @@ class PersistedSettings(BaseModel):
             "An absent key means off. Changed through "
             "PATCH /api/settings/experimental/{key}; see "
             "openhands.agent_server.experimental_features for the known features."
+        ),
+    )
+    intelligent_ui: IntelligentUISettings = Field(
+        default_factory=IntelligentUISettings,
+        description=(
+            "The helper model and its daily limit. Read only while the "
+            "`intelligent_ui` experimental feature is on. Changed through "
+            "/api/settings/intelligent-ui; additive with a default."
         ),
     )
     misc_settings: dict[str, Any] = Field(
@@ -457,7 +486,7 @@ class PersistedSettings(BaseModel):
         additive and defaults to empty. An older server ignores it and drops
         it on its next save, so after a downgrade every feature is off again.
         ``marketplaces`` was added the same way: an older server drops the
-        user's added marketplaces on its next save.
+        user's added marketplaces on its next save. So was ``intelligent_ui``.
         """
         if not isinstance(data, dict):
             return cls.model_validate(data, context=context)

@@ -47,7 +47,7 @@ logger = get_logger(__name__)
 # wiring is required.
 CLEANUP_PROFILE_NAME: Final[str] = "cleanup"
 
-_CLEANUP_SYSTEM_PROMPT = """\
+CLEANUP_SYSTEM_PROMPT = """\
 You repair the surface of a message that an AI agent is about to send to a \
 human. Fix only the presentation.
 
@@ -81,12 +81,18 @@ def _load_cleanup_llm(cipher: Cipher | None) -> LLM | None:
         return None
 
 
+def cleanup_request(text: str) -> str:
+    """The user turn that asks a cleanup model to repair ``text``; goes with
+    :data:`CLEANUP_SYSTEM_PROMPT`."""
+    return _CLEANUP_USER_PROMPT_TEMPLATE.format(text=text)
+
+
 def _cleanup_messages(text: str) -> list[Message]:
     return [
-        Message(role="system", content=[TextContent(text=_CLEANUP_SYSTEM_PROMPT)]),
+        Message(role="system", content=[TextContent(text=CLEANUP_SYSTEM_PROMPT)]),
         Message(
             role="user",
-            content=[TextContent(text=_CLEANUP_USER_PROMPT_TEMPLATE.format(text=text))],
+            content=[TextContent(text=cleanup_request(text))],
         ),
     ]
 

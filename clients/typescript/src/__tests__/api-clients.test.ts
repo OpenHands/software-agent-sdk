@@ -38,6 +38,7 @@ import {
   ProjectsClient,
   projectIdKey,
   ServerClient,
+  IntelligentUIClient,
   SettingsClient,
   SharedClient,
   SkillsClient,
@@ -2310,6 +2311,37 @@ describe('Auxiliary API clients', () => {
       expect((global.fetch as Mock).mock.calls[0][1].cache).toBe(cache);
     }
   );
+  it('IntelligentUIClient reads and sets the helper and asks for replies', async () => {
+    const settings = { helper: {}, daily_limit: 0.25, spend: {}, choices: [] };
+    const responses = [settings, settings, { ok: true, settings }, { replies: ['Ship it'] }];
+    global.fetch = vi.fn().mockImplementation(() =>
+      Promise.resolve(
+        new Response(JSON.stringify(responses.shift()), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      )
+    ) as typeof fetch;
+
+    const client = new IntelligentUIClient({ host: 'http://example.com/' });
+
+    await client.getSettings();
+    await client.updateSettings({ helper_profile: 'small', daily_limit: 0.5 });
+    await client.testHelper();
+    await expect(client.suggestedReplies('c 1')).resolves.toEqual({ replies: ['Ship it'] });
+
+    const calls = (global.fetch as Mock).mock.calls.map(([url, init]) => [url, init.method]);
+    expect(calls).toEqual([
+      ['http://example.com/api/settings/intelligent-ui', 'GET'],
+      ['http://example.com/api/settings/intelligent-ui', 'PATCH'],
+      ['http://example.com/api/settings/intelligent-ui/test', 'POST'],
+      ['http://example.com/api/conversations/c%201/suggested-replies', 'POST'],
+    ]);
+    expect((global.fetch as Mock).mock.calls[1][1].body).toBe(
+      JSON.stringify({ helper_profile: 'small', daily_limit: 0.5 })
+    );
+  });
+
   it('SettingsClient manages LLM profiles', async () => {
     const responses = [
       { profiles: [{ name: 'fast', model: 'openai/gpt-4o', base_url: null, api_key_set: true }] },
