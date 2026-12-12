@@ -411,6 +411,22 @@ if (result.content instanceof Blob) {
 does not write a local file. To trigger a browser download, use
 `workspace.downloadAndSave(sourcePath, saveAsFileName)`.
 
+### FileClient
+
+Import `FileClient` from `@openhands/typescript-client/clients` for typed file operations.
+`createDirectory(path, { signal? })` creates an absolute directory path, including missing
+parents, and returns `{ success: true }`. Existing directories succeed without changing
+their contents. Pass `conversationId` in the client options to target that conversation's
+workspace; omit it for host-level directory creation.
+
+```typescript
+import { FileClient } from '@openhands/typescript-client/clients';
+
+const files = new FileClient({ host: 'http://localhost:8000', apiKey: 'session-key' });
+const controller = new AbortController();
+await files.createDirectory('/workspace/new project', { signal: controller.signal });
+```
+
 ### RemoteState
 
 Manages conversation state and provides access to events.
