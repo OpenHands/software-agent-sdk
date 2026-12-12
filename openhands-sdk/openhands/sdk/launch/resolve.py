@@ -115,6 +115,7 @@ def resolve(
     *,
     selected_llm_profile_ref: str | None = None,
     llm_profile_ref: str | None = None,
+    selected_reasoning_effort: str | None = None,
 ) -> ResolvedLaunch:
     """Resolve a stored profile id or a profile into a ``ResolvedLaunch``.
 
@@ -130,6 +131,13 @@ def resolve(
     if selected_ref is not None and not isinstance(profile, OpenHandsAgentProfile):
         raise AgentLaunchError(
             "agent_launch_additions.selected_llm_profile_ref applies only to an "
+            "OpenHands Agent Profile"
+        )
+    if selected_reasoning_effort is not None and not isinstance(
+        profile, OpenHandsAgentProfile
+    ):
+        raise AgentLaunchError(
+            "agent_launch_additions.selected_reasoning_effort applies only to an "
             "OpenHands Agent Profile"
         )
 
@@ -151,7 +159,13 @@ def resolve(
             profile, catalog, _load_public_skill_names(profile, stores)
         )
         settings = _resolve_openhands(
-            profile, stores, mcp_config, skills, dangling_mcp, selected_ref
+            profile,
+            stores,
+            mcp_config,
+            skills,
+            dangling_mcp,
+            selected_ref,
+            selected_reasoning_effort,
         )
     if not isinstance(settings, OpenHandsAgentSettings | ACPAgentSettings):
         raise AgentLaunchError(f"Unsupported agent kind {settings.agent_kind!r}")
@@ -174,9 +188,12 @@ def _resolve_openhands(
     skills: list[Skill],
     dangling_mcp: list[str],
     selected_llm_profile_ref: str | None,
+    selected_reasoning_effort: str | None,
 ) -> OpenHandsAgentSettings | ACPAgentSettings:
     llm_ref = selected_llm_profile_ref or profile.llm_profile_ref
-    llm, dangling_llm_refs = _load_profile_llm_routes(profile, stores, llm_ref)
+    llm, dangling_llm_refs = _load_profile_llm_routes(
+        profile, stores, llm_ref, selected_reasoning_effort
+    )
     meta_profile, meta_llms, dangling_meta, dangling_meta_llms = _load_meta_profile(
         profile, stores
     )
@@ -285,7 +302,10 @@ def _profile_llm_refs(
 
 
 def _load_profile_llm_routes(
-    profile: OpenHandsAgentProfile, stores: LaunchStores, selected_ref: str
+    profile: OpenHandsAgentProfile,
+    stores: LaunchStores,
+    selected_ref: str,
+    selected_reasoning_effort: str | None,
 ) -> tuple[LLM | None, list[str]]:
     refs = _profile_llm_refs(profile, stores, selected_ref)
     loaded: dict[str, LLM] = {}
@@ -294,8 +314,11 @@ def _load_profile_llm_routes(
         llm = _load_llm(stores, ref)
         if llm is None:
             dangling.append(ref)
-        else:
-            loaded[ref] = llm.model_copy(update={"stream": True})
+            continue
+        update: dict[str, object] = {"stream": True}
+        if ref == selected_ref and selected_reasoning_effort is not None:
+            update["reasoning_effort"] = selected_reasoning_effort
+        loaded[ref] = llm.model_copy(update=update)
     if dangling:
         return None, dangling
     if len(loaded) == 1:

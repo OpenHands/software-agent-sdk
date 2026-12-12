@@ -551,6 +551,19 @@ export class ConversationClient {
   }
 
   /**
+   * Switch reasoning effort for a native or ACP conversation. Pass null to
+   * clear a native override; ACP requires a non-empty effort value.
+   */
+  async switchReasoningEffort(conversationId: string, effort: string | null): Promise<void> {
+    await this.client.post<Success>(
+      `/api/conversations/${conversationId}/switch_reasoning_effort`,
+      {
+        effort,
+      }
+    );
+  }
+
+  /**
    * Switch the model of an ACP conversation (the ACP analog of
    * {@link switchLLM}). On a live session the server calls the wrapper's
    * `session/set_model` in place; context is preserved. Before the first run
@@ -567,6 +580,7 @@ export class ConversationClient {
    * Switch the reasoning effort of an ACP conversation. Live for a started
    * conversation; persisted and applied at session start otherwise. 400 when
    * the current model doesn't offer `effort`.
+   * @deprecated Use {@link switchReasoningEffort} on Agent Server v1.69.0 or newer.
    */
   async switchAcpEffort(conversationId: string, effort: string): Promise<void> {
     await this.client.post<Success>(`/api/conversations/${conversationId}/switch_acp_effort`, {

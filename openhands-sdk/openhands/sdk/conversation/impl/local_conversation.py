@@ -2267,12 +2267,14 @@ class LocalConversation(BaseConversation):
             self.llm_registry.add(llm)
             registered.add(llm.usage_id)
 
-    def _replace_agent_llm(self, new_llm: LLM) -> None:
+    def _llm_switch_lock(self) -> contextlib.AbstractContextManager[object]:
         # Tool-triggered switches may run on a worker while the run loop holds
         # the state lock awaiting that tool; re-acquiring would deadlock (#3485).
         skip_lock = self._step_holds_state_lock and not self._state.owned()
-        lock = contextlib.nullcontext() if skip_lock else self._state
-        with lock:
+        return contextlib.nullcontext() if skip_lock else self._state
+
+    def _replace_agent_llm(self, new_llm: LLM) -> None:
+        with self._llm_switch_lock():
             update: dict[str, object] = {"llm": new_llm}
             update["condenser"] = self._condenser_for_switched_llm(
                 self.agent.llm,
@@ -2372,6 +2374,69 @@ class LocalConversation(BaseConversation):
                 self.llm_registry.remove(usage_id)
             self.llm_registry.add(new_llm)
         self._replace_agent_llm(new_llm)
+
+    def switch_reasoning_effort(self, effort: str | None) -> None:
+        """Switch this conversation's reasoning effort.
+
+        ACP uses the session's effort options and requires a concrete value.
+        For native LLMs, ``None`` clears the configured effort. A
+        :class:`RouterLLM` must be pinned; onl        :class:`RM is updated.
+
+        Raises:
+            ValueError: If there is no switchable model, the level is unsupported,
+                or an ACP conversation was given no effort.
+            TimeoutError: If a live ACP switch exceeds ``acp_prompt_timeout``.
+        """
+        if isinstance(self.agent, ACPAgent):
+            if effort is None:
+                raise ValueError("ACP reasoning effort requires a non-empty value.")
+            self.switch_acp_effort(effort)
+            return
+        with self._llm_switch_lock():
+            agent_llm = self.agent.llm
+            router = agent_llm if isinstance(agent_llm, RouterLLM) else None
+            route_name = router.selection.manual_route_name if router else None
+            if router is not None and route_name is None:
+                raise ValueError("Pin a model route before switching reasoning effort.")
+            llm = (
+                router.llms_for_routing[route_name]
+                if router is not None and route_name is not None
+                else agent_llm
+            )
+            available = (
+                () if isinstance(llm, RouterLLM) else llm.available_reasoning_efforts()
+            )
+            if not available:
+                raise ValueError(
+                    "The current model does not support configurable reasoning effort."
+                )
+            if effort is not None and effort not in available:
+                levels = ", ".join(available)
+                raise ValueError(
+                    f"Reasoning effort {effort!r} is not supported for the current "
+                    f"model. Available efforts: {levels}"
+                )
+
+            updated = llm.model_copy(update={"reasoning_effort": effort})
+            if router is None or route_name is None:
+                self.switch_llm(updated)
+                return
+
+            # Usage IDs can be shared; don't replace a slot owned by another LLM.
+            registered = self.llm_registry.usage_to_llm.get(llm.usage_id)
+            if registered is None or registered is llm:
+                self.llm_registry.remove(llm.usage_id)
+                self.llm_registry.add(updated)
+            self._replace_agent_llm(
+                router.model_copy(
+                    update={
+                        "llms_for_routing": {
+                            **router.llms_for_routing,
+                            route_name: updated,
+                        }
+                    }
+                )
+            )
 
     def switch_profile(self, profile_name: str) -> None:
         """Switch the agent's LLM to a profile loaded from disk.

@@ -334,18 +334,21 @@ class _ConversationInfoBase(BaseModel):
     current_effort: str | None = Field(
         default=None,
         description=(
-            "Reasoning effort the ACP session reports for its current model "
-            "(the server's own default when none was requested). ``None`` when "
-            "the model offers no effort setting, the server doesn't report one, "
-            "or the agent is not ACP."
+            "Reasoning effort currently applied to the conversation. For ACP "
+            "agents this is reported by the ACP session. For native OpenHands "
+            "agents this is the conversation LLM's ``reasoning_effort`` when "
+            "the SDK reports that the active model supports configurable "
+            "effort. ``None`` when the current model offers no effort setting "
+            "or the server does not report one."
         ),
     )
     available_efforts: list[ACPEffortOption] = Field(
         default_factory=list,
         description=(
-            "Reasoning-effort levels the ACP session offers for its current "
-            "model, verbatim from the server. Pass a ``value`` to "
-            "``switch_acp_effort``. Empty when the model offers none."
+            "Reasoning-effort levels the current conversation model offers. "
+            "For ACP agents these come from the ACP server; for native "
+            "OpenHands agents the SDK reports them. Pass a ``value`` to "
+            "``switch_reasoning_effort``. Empty when the model offers none."
         ),
     )
     supports_runtime_model_switch: bool = Field(

@@ -2582,6 +2582,12 @@ class EventService:
             raise ServiceInactive()
         await self.run_state_op(self._conversation.load_plugin, plugin_ref)
 
+    async def switch_reasoning_effort(self, effort: str | None) -> None:
+        """Switch reasoning effort on a native OpenHands or ACP conversation."""
+        if self._conversation is None:
+            raise ServiceInactive()
+        await self.run_state_op(self._conversation.switch_reasoning_effort, effort)
+
     async def switch_acp_model(self, model: str) -> None:
         """Switch the model on an ACP conversation.
 

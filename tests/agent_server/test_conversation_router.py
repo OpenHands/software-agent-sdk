@@ -2946,6 +2946,88 @@ def test_switch_conversation_llm_not_found(
         client.app.dependency_overrides.clear()
 
 
+def test_switch_conversation_reasoning_effort_success(
+    client, mock_conversation_service, mock_event_service, sample_conversation_id
+):
+    mock_conversation_service.get_event_service.return_value = mock_event_service
+    client.app.dependency_overrides[get_conversation_service] = lambda: (
+        mock_conversation_service
+    )
+
+    try:
+        response = client.post(
+            f"/api/conversations/{sample_conversation_id}/switch_reasoning_effort",
+            json={"effort": "low"},
+        )
+
+        assert response.status_code == 200
+        mock_event_service.switch_reasoning_effort.assert_awaited_once_with("low")
+    finally:
+        client.app.dependency_overrides.clear()
+
+
+def test_switch_conversation_reasoning_effort_allows_null_default(
+    client, mock_conversation_service, mock_event_service, sample_conversation_id
+):
+    mock_conversation_service.get_event_service.return_value = mock_event_service
+    client.app.dependency_overrides[get_conversation_service] = lambda: (
+        mock_conversation_service
+    )
+
+    try:
+        response = client.post(
+            f"/api/conversations/{sample_conversation_id}/switch_reasoning_effort",
+            json={"effort": None},
+        )
+
+        assert response.status_code == 200
+        mock_event_service.switch_reasoning_effort.assert_awaited_once_with(None)
+    finally:
+        client.app.dependency_overrides.clear()
+
+
+def test_switch_conversation_reasoning_effort_invalid_returns_400(
+    client, mock_conversation_service, mock_event_service, sample_conversation_id
+):
+    mock_event_service.switch_reasoning_effort.side_effect = ValueError(
+        "The current model does not support configurable reasoning effort."
+    )
+    mock_conversation_service.get_event_service.return_value = mock_event_service
+    client.app.dependency_overrides[get_conversation_service] = lambda: (
+        mock_conversation_service
+    )
+
+    try:
+        response = client.post(
+            f"/api/conversations/{sample_conversation_id}/switch_reasoning_effort",
+            json={"effort": "low"},
+        )
+
+        assert response.status_code == 400
+        assert "does not support" in response.json()["detail"]
+    finally:
+        client.app.dependency_overrides.clear()
+
+
+def test_switch_conversation_reasoning_effort_not_found(
+    client, mock_conversation_service, sample_conversation_id
+):
+    mock_conversation_service.get_event_service.return_value = None
+    client.app.dependency_overrides[get_conversation_service] = lambda: (
+        mock_conversation_service
+    )
+
+    try:
+        response = client.post(
+            f"/api/conversations/{sample_conversation_id}/switch_reasoning_effort",
+            json={"effort": "low"},
+        )
+
+        assert response.status_code == 404
+    finally:
+        client.app.dependency_overrides.clear()
+
+
 def test_switch_conversation_llm_resolves_provider_connection(
     client, mock_conversation_service, mock_event_service, sample_conversation_id
 ):

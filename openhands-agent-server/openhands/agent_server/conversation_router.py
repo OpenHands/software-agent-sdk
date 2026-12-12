@@ -841,6 +841,41 @@ async def load_conversation_plugin(
 
 
 @conversation_router.post(
+    "/{conversation_id}/switch_reasoning_effort",
+    responses=error_responses(
+        {
+            Invalid: "Model does not support effort, or invalid effort",
+            NotFound: "Conversation not found",
+            UpstreamTimeout: "ACP server did not answer the switch in time",
+        }
+    ),
+)
+async def switch_conversation_reasoning_effort(
+    conversation_id: UUID,
+    effort: str | None = Body(default=None, embed=True),
+    conversation_service: ConversationService = Depends(get_conversation_service),
+) -> Success:
+    """Switch reasoning effort for a native OpenHands or ACP conversation.
+
+    Use a value from the conversation's ``available_efforts`` when reported.
+    For native conversations, the change applies to the active model (or pinned
+    route) without modifying saved profiles. ``null`` clears the native override.
+    ACP requires a non-empty value: it updates the live session for subsequent
+    turns, or stores the value for session startup if the conversation has not run.
+    """
+    event_service = await conversation_service.get_event_service(conversation_id)
+    if event_service is None:
+        raise NotFound()
+    try:
+        await event_service.switch_reasoning_effort(effort)
+    except ValueError as e:
+        raise Invalid(str(e))
+    except TimeoutError as e:
+        raise UpstreamTimeout(str(e))
+    return Success()
+
+
+@conversation_router.post(
     "/{conversation_id}/switch_acp_model",
     responses=error_responses(
         {
@@ -881,6 +916,7 @@ async def switch_conversation_acp_model(
 
 @conversation_router.post(
     "/{conversation_id}/switch_acp_effort",
+    deprecated=True,
     responses=error_responses(
         {
             Invalid: "Agent is not ACP, or the model doesn't offer it",
@@ -901,6 +937,9 @@ async def switch_conversation_acp_effort(
     created but not yet run, the value is persisted and applied when the first
     session starts (returns ``200`` either way). ``effort`` must be one of the
     conversation's ``available_efforts`` when the session reports them.
+
+    Deprecated since v1.69.0 and scheduled for removal in v1.74.0.
+    Use ``switch_reasoning_effort`` instead.
     """
     event_service = await conversation_service.get_event_service(conversation_id)
     if event_service is None:

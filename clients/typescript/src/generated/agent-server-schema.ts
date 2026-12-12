@@ -2241,6 +2241,12 @@ export type AgentLaunchAdditions = {
    */
   selected_llm_profile_ref?: string | null;
   /**
+   * Selected Reasoning Effort
+   *
+   * Reasoning effort to apply to the resolved LLM for this launch only. The saved LLM profile is not modified. Only valid with `agent_profile_id` launches of OpenHands Agent Profiles.
+   */
+  selected_reasoning_effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'none' | null;
+  /**
    * Skills
    *
    * Deployment-supplied skills merged into the resolved agent's context. For a client that ships its own skill catalog and so cannot rely on the server's: an ``agent_profile_id`` launch sends no ``agent_settings``, leaving it no other way to supply them. Merged by name — a skill the resolved agent already carries wins, and the profile's ``disabled_skills`` deny-list still applies, so this cannot reintroduce something the profile turned off. None (the default) adds nothing.
@@ -2851,6 +2857,47 @@ export type AskUserTool = {
 };
 
 /**
+ * AuthPublicKey
+ *
+ * A public key whose signed tokens the server accepts.
+ *
+ * Several keys can be configured at once, which lets the issuer rotate keys
+ * without downtime: add the new key, switch the issuer, then remove the old.
+ */
+export type AuthPublicKey = {
+  /**
+   * Audience
+   *
+   * Required ``aud`` claim of tokens signed by this key.
+   */
+  audience: string;
+  /**
+   * Issuer
+   *
+   * Required ``iss`` claim of tokens signed by this key.
+   */
+  issuer: string;
+  /**
+   * Kid
+   *
+   * Key ID. Tokens select this key with their ``kid`` header.
+   */
+  kid: string;
+  /**
+   * Public Key
+   *
+   * PEM public key or a single JWK as a JSON object. EC P-384 (ES384) and EdDSA keys are supported; private keys are rejected.
+   */
+  public_key: string;
+  /**
+   * Scopes
+   *
+   * Scopes tokens signed by this key may carry. ``api`` reaches the regular ``/api*`` routes; ``init`` is for ``/api/init``. A token claiming a scope outside this list is rejected.
+   */
+  scopes?: Array<string>;
+};
+
+/**
  * BackendLogs
  *
  * Bounded combined stdout and stderr output.
@@ -3141,6 +3188,17 @@ export type BodySwitchConversationProfileApiConversationsConversationIdSwitchPro
    */
   profile_name: string;
 };
+
+/**
+ * Body_switch_conversation_reasoning_effort_api_conversations__conversation_id__switch_reasoning_effort_post
+ */
+export type BodySwitchConversationReasoningEffortApiConversationsConversationIdSwitchReasoningEffortPost =
+  {
+    /**
+     * Effort
+     */
+    effort?: string | null;
+  };
 
 /**
  * Body_upload_file_query_api_conversations__runtime_conversation_id__file_upload_post
@@ -4934,7 +4992,7 @@ export type ConversationInfo = {
   /**
    * Available Efforts
    *
-   * Reasoning-effort levels the ACP session offers for its current model, verbatim from the server. Pass a ``value`` to ``switch_acp_effort``. Empty when the model offers none.
+   * Reasoning-effort levels the current conversation model offers. For ACP agents these come from the ACP server; for native OpenHands agents the SDK reports them. Pass a ``value`` to ``switch_reasoning_effort``. Empty when the model offers none.
    */
   available_efforts?: Array<AcpEffortOption>;
   /**
@@ -4973,7 +5031,7 @@ export type ConversationInfo = {
   /**
    * Current Effort
    *
-   * Reasoning effort the ACP session reports for its current model (the server's own default when none was requested). ``None`` when the model offers no effort setting, the server doesn't report one, or the agent is not ACP.
+   * Reasoning effort currently applied to the conversation. For ACP agents this is reported by the ACP session. For native OpenHands agents this is the conversation LLM's ``reasoning_effort`` when the SDK reports that the active model supports configurable effort. ``None`` when the current model offers no effort setting or the server does not report one.
    */
   current_effort?: string | null;
   /**
@@ -7462,6 +7520,12 @@ export type InitRequest = {
    */
   allow_cors_origins?: Array<string> | null;
   /**
+   * Auth Public Keys
+   *
+   * Public keys that verify signed bearer tokens (JWTs) on the initialized server, each with its own required issuer and audience. They replace the keys the dormant server booted with, which only bootstrap the init call: a pool can share one key and an audience such as ``dormant``, while the keys delivered here require an audience unique to this server. The boot-time keys are also dropped when ``session_api_keys`` is provided; if neither is provided they are kept.
+   */
+  auth_public_keys?: Array<AuthPublicKey> | null;
+  /**
    * Bash Events Dir
    *
    * Directory where bash events are persisted. Typically located inside the mounted user workspace.
@@ -7502,13 +7566,19 @@ export type InitRequest = {
   /**
    * Secret Key
    *
-   * Symmetric secret used to encrypt persisted secrets. If not provided, falls back to the first session_api_key (matching the default Config behavior).
+   * Symmetric secret used to encrypt persisted secrets. Required when ``session_api_key_hashes`` is provided. Otherwise, if not provided, falls back to the first session_api_key (matching the default Config behavior).
    */
   secret_key?: null;
   /**
+   * Session Api Key Hashes
+   *
+   * SHA-256 digests of per-user session API keys, each written ``sha256:<64 hex characters>``, so the server can verify a key without holding it. Accepted wherever ``session_api_keys`` is. Supplying this or ``session_api_keys`` replaces both lists the server booted with. A digest is never used as an encryption key, so ``secret_key`` is required with a non-empty list; a missing or blank one is rejected with 422. A malformed or empty entry is also rejected with 422. A server that predates this field rejects the whole request with 422, which tells the caller it does not support hashed keys.
+   */
+  session_api_key_hashes?: Array<string> | null;
+  /**
    * Session Api Keys
    *
-   * Per-user session API keys. If provided, all subsequent /api* requests must authenticate with one of these keys via the X-Session-API-Key header.
+   * Per-user session API keys. If provided, all subsequent /api* requests must authenticate with one of these keys via the X-Session-API-Key header. Supplying this or ``session_api_key_hashes`` replaces both lists the server booted with.
    */
   session_api_keys?: Array<string> | null;
   /**
@@ -8323,14 +8393,6 @@ export type LlmInput = {
     [key: string]: unknown;
   };
   /**
-   * Log Completions
-   *
-   * Deprecated alias for log_completions_to_file. Deprecated since v1.63.0 and scheduled for removal in v1.68.0.
-   *
-   * @deprecated
-   */
-  log_completions?: boolean;
-  /**
    * Log Completions Folder
    *
    * The folder to log LLM completions to. Required if log_completions_to_file is True.
@@ -8672,14 +8734,6 @@ export type LlmOutput = {
   litellm_extra_body?: {
     [key: string]: unknown;
   };
-  /**
-   * Log Completions
-   *
-   * Deprecated alias for log_completions_to_file. Deprecated since v1.63.0 and scheduled for removal in v1.68.0.
-   *
-   * @deprecated
-   */
-  log_completions?: boolean;
   /**
    * Log Completions Folder
    *
@@ -13586,6 +13640,12 @@ export type RemoteWorkspace = {
    */
   api_key?: string | null;
   /**
+   * Auth Scheme
+   *
+   * How the credential is sent: 'session_api_key' sends X-Session-API-Key, 'bearer' sends Authorization: Bearer.
+   */
+  auth_scheme?: 'session_api_key' | 'bearer';
+  /**
    * Host
    *
    * The remote host URL for the workspace.
@@ -17013,6 +17073,40 @@ export type UninstallSkillResponse = {
 };
 
 /**
+ * UnloadConversationsRequest
+ *
+ * Payload to unload every loaded conversation before the server stops.
+ */
+export type UnloadConversationsRequest = {
+  /**
+   * Timeout Seconds
+   *
+   * Deadline, from the request, for trajectory journals to upload. Closing conversations always finishes first.
+   */
+  timeout_seconds?: number;
+};
+
+/**
+ * UnloadConversationsResponse
+ *
+ * What an unload closed and what it could not deliver in time.
+ */
+export type UnloadConversationsResponse = {
+  /**
+   * Trajectories Pending
+   *
+   * Trajectory journals that still hold rows Cloud has not acknowledged
+   */
+  trajectories_pending: number;
+  /**
+   * Unloaded
+   *
+   * Conversations that were closed
+   */
+  unloaded: number;
+};
+
+/**
  * UnreactAction
  *
  * Take an emoji reaction off a message.
@@ -19550,6 +19644,12 @@ export type AgentLaunchAdditionsWritable = {
    */
   selected_llm_profile_ref?: string | null;
   /**
+   * Selected Reasoning Effort
+   *
+   * Reasoning effort to apply to the resolved LLM for this launch only. The saved LLM profile is not modified. Only valid with `agent_profile_id` launches of OpenHands Agent Profiles.
+   */
+  selected_reasoning_effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'none' | null;
+  /**
    * Skills
    *
    * Deployment-supplied skills merged into the resolved agent's context. For a client that ships its own skill catalog and so cannot rely on the server's: an ``agent_profile_id`` launch sends no ``agent_settings``, leaving it no other way to supply them. Merged by name — a skill the resolved agent already carries wins, and the profile's ``disabled_skills`` deny-list still applies, so this cannot reintroduce something the profile turned off. None (the default) adds nothing.
@@ -20260,7 +20360,7 @@ export type ConversationInfoWritable = {
   /**
    * Available Efforts
    *
-   * Reasoning-effort levels the ACP session offers for its current model, verbatim from the server. Pass a ``value`` to ``switch_acp_effort``. Empty when the model offers none.
+   * Reasoning-effort levels the current conversation model offers. For ACP agents these come from the ACP server; for native OpenHands agents the SDK reports them. Pass a ``value`` to ``switch_reasoning_effort``. Empty when the model offers none.
    */
   available_efforts?: Array<AcpEffortOption>;
   /**
@@ -20299,7 +20399,7 @@ export type ConversationInfoWritable = {
   /**
    * Current Effort
    *
-   * Reasoning effort the ACP session reports for its current model (the server's own default when none was requested). ``None`` when the model offers no effort setting, the server doesn't report one, or the agent is not ACP.
+   * Reasoning effort currently applied to the conversation. For ACP agents this is reported by the ACP session. For native OpenHands agents this is the conversation LLM's ``reasoning_effort`` when the SDK reports that the active model supports configurable effort. ``None`` when the current model offers no effort setting or the server does not report one.
    */
   current_effort?: string | null;
   /**
@@ -21111,6 +21211,12 @@ export type InitRequestWritable = {
    */
   allow_cors_origins?: Array<string> | null;
   /**
+   * Auth Public Keys
+   *
+   * Public keys that verify signed bearer tokens (JWTs) on the initialized server, each with its own required issuer and audience. They replace the keys the dormant server booted with, which only bootstrap the init call: a pool can share one key and an audience such as ``dormant``, while the keys delivered here require an audience unique to this server. The boot-time keys are also dropped when ``session_api_keys`` is provided; if neither is provided they are kept.
+   */
+  auth_public_keys?: Array<AuthPublicKey> | null;
+  /**
    * Bash Events Dir
    *
    * Directory where bash events are persisted. Typically located inside the mounted user workspace.
@@ -21151,13 +21257,19 @@ export type InitRequestWritable = {
   /**
    * Secret Key
    *
-   * Symmetric secret used to encrypt persisted secrets. If not provided, falls back to the first session_api_key (matching the default Config behavior).
+   * Symmetric secret used to encrypt persisted secrets. Required when ``session_api_key_hashes`` is provided. Otherwise, if not provided, falls back to the first session_api_key (matching the default Config behavior).
    */
   secret_key?: string | null;
   /**
+   * Session Api Key Hashes
+   *
+   * SHA-256 digests of per-user session API keys, each written ``sha256:<64 hex characters>``, so the server can verify a key without holding it. Accepted wherever ``session_api_keys`` is. Supplying this or ``session_api_keys`` replaces both lists the server booted with. A digest is never used as an encryption key, so ``secret_key`` is required with a non-empty list; a missing or blank one is rejected with 422. A malformed or empty entry is also rejected with 422. A server that predates this field rejects the whole request with 422, which tells the caller it does not support hashed keys.
+   */
+  session_api_key_hashes?: Array<string> | null;
+  /**
    * Session Api Keys
    *
-   * Per-user session API keys. If provided, all subsequent /api* requests must authenticate with one of these keys via the X-Session-API-Key header.
+   * Per-user session API keys. If provided, all subsequent /api* requests must authenticate with one of these keys via the X-Session-API-Key header. Supplying this or ``session_api_key_hashes`` replaces both lists the server booted with.
    */
   session_api_keys?: Array<string> | null;
   /**
@@ -21432,14 +21544,6 @@ export type LlmInputWritable = {
   litellm_extra_body?: {
     [key: string]: unknown;
   };
-  /**
-   * Log Completions
-   *
-   * Deprecated alias for log_completions_to_file. Deprecated since v1.63.0 and scheduled for removal in v1.68.0.
-   *
-   * @deprecated
-   */
-  log_completions?: boolean;
   /**
    * Log Completions Folder
    *
@@ -21776,14 +21880,6 @@ export type LlmOutputWritable = {
   litellm_extra_body?: {
     [key: string]: unknown;
   };
-  /**
-   * Log Completions
-   *
-   * Deprecated alias for log_completions_to_file. Deprecated since v1.63.0 and scheduled for removal in v1.68.0.
-   *
-   * @deprecated
-   */
-  log_completions?: boolean;
   /**
    * Log Completions Folder
    *
@@ -26086,6 +26182,33 @@ export type SearchConversationsApiConversationsSearchGetResponses = {
 export type SearchConversationsApiConversationsSearchGetResponse =
   SearchConversationsApiConversationsSearchGetResponses[keyof SearchConversationsApiConversationsSearchGetResponses];
 
+export type UnloadConversationsApiConversationsUnloadPostData = {
+  body: UnloadConversationsRequest;
+  path?: never;
+  query?: never;
+  url: '/api/conversations/unload';
+};
+
+export type UnloadConversationsApiConversationsUnloadPostErrors = {
+  /**
+   * Validation Error
+   */
+  422: HttpValidationError;
+};
+
+export type UnloadConversationsApiConversationsUnloadPostError =
+  UnloadConversationsApiConversationsUnloadPostErrors[keyof UnloadConversationsApiConversationsUnloadPostErrors];
+
+export type UnloadConversationsApiConversationsUnloadPostResponses = {
+  /**
+   * Successful Response
+   */
+  200: UnloadConversationsResponse;
+};
+
+export type UnloadConversationsApiConversationsUnloadPostResponse =
+  UnloadConversationsApiConversationsUnloadPostResponses[keyof UnloadConversationsApiConversationsUnloadPostResponses];
+
 export type DeleteConversationApiConversationsConversationIdDeleteData = {
   body?: never;
   path: {
@@ -27647,6 +27770,53 @@ export type SwitchConversationProfileApiConversationsConversationIdSwitchProfile
 
 export type SwitchConversationProfileApiConversationsConversationIdSwitchProfilePostResponse =
   SwitchConversationProfileApiConversationsConversationIdSwitchProfilePostResponses[keyof SwitchConversationProfileApiConversationsConversationIdSwitchProfilePostResponses];
+
+export type SwitchConversationReasoningEffortApiConversationsConversationIdSwitchReasoningEffortPostData =
+  {
+    body?: BodySwitchConversationReasoningEffortApiConversationsConversationIdSwitchReasoningEffortPost;
+    path: {
+      /**
+       * Conversation Id
+       */
+      conversation_id: string;
+    };
+    query?: never;
+    url: '/api/conversations/{conversation_id}/switch_reasoning_effort';
+  };
+
+export type SwitchConversationReasoningEffortApiConversationsConversationIdSwitchReasoningEffortPostErrors =
+  {
+    /**
+     * Model does not support effort, or invalid effort
+     */
+    400: unknown;
+    /**
+     * Conversation not found
+     */
+    404: unknown;
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+    /**
+     * ACP server did not answer the switch in time
+     */
+    504: unknown;
+  };
+
+export type SwitchConversationReasoningEffortApiConversationsConversationIdSwitchReasoningEffortPostError =
+  SwitchConversationReasoningEffortApiConversationsConversationIdSwitchReasoningEffortPostErrors[keyof SwitchConversationReasoningEffortApiConversationsConversationIdSwitchReasoningEffortPostErrors];
+
+export type SwitchConversationReasoningEffortApiConversationsConversationIdSwitchReasoningEffortPostResponses =
+  {
+    /**
+     * Successful Response
+     */
+    200: Success;
+  };
+
+export type SwitchConversationReasoningEffortApiConversationsConversationIdSwitchReasoningEffortPostResponse =
+  SwitchConversationReasoningEffortApiConversationsConversationIdSwitchReasoningEffortPostResponses[keyof SwitchConversationReasoningEffortApiConversationsConversationIdSwitchReasoningEffortPostResponses];
 
 export type ServeWorkspaceRootApiConversationsConversationIdWorkspaceGetData = {
   body?: never;

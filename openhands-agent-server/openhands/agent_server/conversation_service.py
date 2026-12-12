@@ -91,6 +91,7 @@ from openhands.agent_server.utils import safe_rmtree, utc_now
 from openhands.sdk import LLM, Event, Message, TextContent
 from openhands.sdk.agent import ACPAgent
 from openhands.sdk.agent.acp_file_credentials import CODEX_AUTH_SECRET_NAME
+from openhands.sdk.agent.acp_models import ACPEffortOption
 from openhands.sdk.agent.base import (
     AgentBase,
 )
@@ -123,6 +124,7 @@ from openhands.sdk.launch import LaunchedAgent, LaunchStoreError, LaunchStores, 
 from openhands.sdk.launch.finalize import ProjectRole
 from openhands.sdk.llm.call_context import LLMCallContext
 from openhands.sdk.llm.llm_profile_store import LLMProfileStore
+from openhands.sdk.llm.router import RouterLLM
 from openhands.sdk.marketplace import MarketplaceRegistration
 from openhands.sdk.mcp.utils import MCPToolProvider
 from openhands.sdk.observability import OPERATION_METADATA_KEY, observe
@@ -416,19 +418,34 @@ def _compose_conversation_info(
         or agent_state.get("acp_available_models")
         or []
     )
-    # Effort: live → persisted hint → the configured ``acp_effort`` before any
-    # session wrote a hint. A stored ``None`` hint means the model offers none.
-    current_effort = getattr(agent, "current_effort", None)
-    if current_effort is None:
-        if "acp_current_effort" in agent_state:
-            current_effort = agent_state["acp_current_effort"]
-        elif not agent_initialized:
-            current_effort = getattr(agent, "acp_effort", None)
-    available_efforts = (
-        getattr(agent, "available_efforts", None)
-        or agent_state.get("acp_available_efforts")
-        or []
-    )
+    # Effort: ACP live → persisted hint → the configured ``acp_effort`` before
+    # any session wrote a hint. A stored ``None`` hint means the model offers
+    # none. Native agents derive this from the active LLM's SDK capabilities.
+    if isinstance(agent, ACPAgent):
+        current_effort = getattr(agent, "current_effort", None)
+        if current_effort is None:
+            if "acp_current_effort" in agent_state:
+                current_effort = agent_state["acp_current_effort"]
+            elif not agent_initialized:
+                current_effort = getattr(agent, "acp_effort", None)
+        available_efforts = (
+            getattr(agent, "available_efforts", None)
+            or agent_state.get("acp_available_efforts")
+            or []
+        )
+    else:
+        llm: LLM | None = agent.llm
+        if isinstance(llm, RouterLLM):
+            llm = llm.active_llm if llm.selection.mode == "manual" else None
+        available_values = (
+            llm.available_reasoning_efforts()
+            if llm is not None and not isinstance(llm, RouterLLM)
+            else ()
+        )
+        current_effort = (
+            llm.reasoning_effort if llm is not None and available_values else None
+        )
+        available_efforts = [ACPEffortOption(value=value) for value in available_values]
     # Static provider capability. Unlike the fields above it has no
     # meaningful live-vs-persisted distinction — it's derived from the stable
     # provider identity and written once at session init — so we read the

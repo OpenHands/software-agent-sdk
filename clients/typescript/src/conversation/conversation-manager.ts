@@ -455,6 +455,20 @@ export class ConversationManager {
   }
 
   /**
+   * Switch reasoning effort for a native or ACP conversation. Pass null to
+   * clear a native override; ACP requires a non-empty effort value.
+   */
+  async switchReasoningEffort(
+    conversationId: ConversationID,
+    effort: string | null
+  ): Promise<void> {
+    await this.client.post<Success>(
+      `/api/conversations/${conversationId}/switch_reasoning_effort`,
+      { effort }
+    );
+  }
+
+  /**
    * Delete a conversation
    */
   async deleteConversation(conversationId: ConversationID): Promise<void> {

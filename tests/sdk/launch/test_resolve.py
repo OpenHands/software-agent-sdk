@@ -263,6 +263,39 @@ def test_unscoped_profile_keeps_legacy_per_launch_llm_override_behavior():
     assert _openhands(resolved).llm.model == "fast-model"
 
 
+def test_per_launch_reasoning_effort_overrides_resolved_llm_only():
+    stored_llm = fakes.llm("openhands/gpt-oss", reasoning_effort="low")
+
+    resolved = resolve(
+        _profile(),
+        fakes.stores(llms={"default": stored_llm}),
+        selected_reasoning_effort="high",
+    )
+
+    settings = _openhands(resolved)
+    assert settings.llm.reasoning_effort == "high"
+    assert stored_llm.reasoning_effort == "low"
+
+
+def test_per_launch_reasoning_effort_overrides_only_the_selected_route():
+    default = fakes.llm("default-model", reasoning_effort="medium")
+    selected = fakes.llm("selected-model", reasoning_effort="low")
+
+    resolved = resolve(
+        _profile(available_llm_profile_refs=["default", "selected"]),
+        fakes.stores(llms={"default": default, "selected": selected}),
+        selected_llm_profile_ref="selected",
+        selected_reasoning_effort="high",
+    )
+
+    router = _openhands(resolved).llm
+    assert isinstance(router, RouterLLM)
+    assert router.active_route_name == "selected"
+    assert router.llms_for_routing["selected"].reasoning_effort == "high"
+    assert router.llms_for_routing["default"].reasoning_effort == "medium"
+    assert selected.reasoning_effort == "low"
+
+
 def test_all_available_llm_profiles_materializes_every_saved_route():
     llms = {
         "default": fakes.llm("default-model"),
@@ -287,6 +320,15 @@ def test_an_llm_override_for_an_acp_profile_is_rejected():
             ACPAgentProfile(name="a"),
             fakes.stores(),
             selected_llm_profile_ref="fast",
+        )
+
+
+def test_reasoning_effort_override_for_an_acp_profile_is_rejected():
+    with pytest.raises(AgentLaunchError, match="OpenHands"):
+        resolve(
+            ACPAgentProfile(name="a"),
+            fakes.stores(),
+            selected_reasoning_effort="high",
         )
 
 
