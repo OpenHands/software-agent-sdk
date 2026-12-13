@@ -7,7 +7,13 @@ import pytest
 from openhands.sdk.context.view.properties.batch_atomicity import BatchAtomicityProperty
 from openhands.sdk.conversation.stuck_detector import StuckDetector
 from openhands.sdk.conversation.visualizer.default import DefaultConversationVisualizer
-from openhands.sdk.event import ActionEvent, AgentErrorEvent, MessageEvent
+from openhands.sdk.event import (
+    ActionEvent,
+    AgentErrorEvent,
+    Event,
+    MessageEvent,
+    ObservationEvent,
+)
 from openhands.sdk.llm import Message, TextContent
 from openhands.sdk.trajectory.journal import SPOOL_ENV
 from tests.sdk.trajectory.support import (
@@ -23,8 +29,9 @@ from tests.sdk.trajectory.support import (
 
 
 @pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("reuse", ["response", "tool", "both"])
 async def test_reused_ids_preserve_independent_tool_turns_after_reload(
-    tmp_path, monkeypatch, use_async
+    tmp_path, monkeypatch, use_async, reuse
 ):
     monkeypatch.delenv(SPOOL_ENV, raising=False)
     cid = uuid4()
@@ -34,13 +41,19 @@ async def test_reused_ids_preserve_independent_tool_turns_after_reload(
         first.body["choices"][0]["message"]["tool_calls"].extend(
             extra.body["choices"][0]["message"]["tool_calls"]
         )
-        second = tool_reply("two")
+        second = tool_reply(
+            "two", call_id="call_2" if reuse == "response" else "call_1"
+        )
         second.body["usage"] = {
             "prompt_tokens": 42,
             "completion_tokens": 6,
             "total_tokens": 48,
         }
-        provider.script(error_reply(), first, second, text_reply("done"))
+        done = text_reply("done")
+        if reuse == "tool":
+            second.body["id"] = "chatcmpl-1"
+            done.body["id"] = "chatcmpl-2"
+        provider.script(error_reply(), first, second, done)
         with opened(provider, tmp_path, cid) as conv:
             assert conv._trajectory is None
             conv.send_message("Use the tools.")
@@ -55,8 +68,15 @@ async def test_reused_ids_preserve_independent_tool_turns_after_reload(
             (message,) = [
                 e for e in events if isinstance(e, MessageEvent) and e.source == "agent"
             ]
-            assert a.llm_response_id == b.llm_response_id == message.llm_response_id
-            assert a.tool_call_id == b.tool_call_id
+            assert [a.llm_response_id, b.llm_response_id, message.llm_response_id] == [
+                reply.body["id"] for reply in (first, second, done)
+            ]
+            assert (a.tool_call_id == b.tool_call_id) == (reuse != "response")
+            outcomes = [e for e in events if isinstance(e, ObservationEvent)]
+            assert {(e.action_id, e.tool_call_id) for e in outcomes} == {
+                (e.id, e.tool_call_id) for e in (a, sibling, b)
+            }
+            assert conv.state.get_unmatched_actions(events) == []
             batches = BatchAtomicityProperty()
             assert batches.enforce([b], events) == set()
             assert batches.enforce([a, b], events) == {a.id}
@@ -66,8 +86,6 @@ async def test_reused_ids_preserve_independent_tool_turns_after_reload(
             assert None not in ids and len(set(ids)) == 3
             metrics = conv.state.stats.get_combined_metrics()
             assert [v.attempt_id for v in metrics.token_usages] == ids
-            assert [v.attempt_id for v in metrics.costs] == ids
-            assert [v.attempt_id for v in metrics.response_latencies] == ids
             visualizer = DefaultConversationVisualizer()
             visualizer.initialize(conv.state)
             assert visualizer._find_request_usage(a) == metrics.token_usages[0]
@@ -97,7 +115,9 @@ def test_parallel_validation_failures_count_once_per_attempt(tmp_path, monkeypat
         conv.send_message("Try the tool.")
         conv.run()
         actions = [e for e in conv.state.events if isinstance(e, ActionEvent)]
-        errors = [e for e in conv.state.events if isinstance(e, AgentErrorEvent)]
+        errors: list[Event] = [
+            e for e in conv.state.events if isinstance(e, AgentErrorEvent)
+        ]
         assert len(actions) == len(errors) == 4
         detector = StuckDetector(conv.state)
         assert (
@@ -106,6 +126,7 @@ def test_parallel_validation_failures_count_once_per_attempt(tmp_path, monkeypat
             )
             == 2
         )
+        assert detector._action_error_streak([actions[2]], errors[:2]) == 0
 
     (journal,) = journals(spool, cid)
     ids = [
@@ -116,20 +137,29 @@ def test_parallel_validation_failures_count_once_per_attempt(tmp_path, monkeypat
     assert [a.llm_attempt_id for a in actions] == [ids[0], ids[0], ids[1], ids[1]]
 
 
-async def test_concurrent_replies_keep_their_own_usage_and_cost(monkeypatch):
+async def test_concurrent_replies_keep_their_own_usage(monkeypatch):
     monkeypatch.delenv(SPOOL_ENV, raising=False)
     with closing(Provider()) as provider:
         model = llm(provider)
-        provider.script(text_reply("one", cost="0.01"), text_reply("two", cost="0.02"))
+        one = text_reply("one")
+        two = text_reply("two")
+        two.body["usage"] = {
+            "prompt_tokens": 42,
+            "completion_tokens": 6,
+            "total_tokens": 48,
+        }
+        provider.script(one, two)
         messages = [Message(role="user", content=[TextContent(text="Reply.")])]
         results = await asyncio.gather(
             model.acompletion(messages), model.acompletion(messages)
         )
     assert results[0].id == results[1].id
     assert results[0].attempt_id != results[1].attempt_id
-    by_attempt = {c.attempt_id: c.cost for c in model.metrics.costs}
+    by_attempt = {
+        usage.attempt_id: usage.prompt_tokens for usage in model.metrics.token_usages
+    }
     assert len(by_attempt) == 2
     for result in results:
         content = result.message.content[0]
         assert isinstance(content, TextContent)
-        assert by_attempt[result.attempt_id] == {"one": 0.01, "two": 0.02}[content.text]
+        assert by_attempt[result.attempt_id] == {"one": 11, "two": 42}[content.text]

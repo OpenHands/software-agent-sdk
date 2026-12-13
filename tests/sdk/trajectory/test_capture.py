@@ -189,6 +189,10 @@ async def test_events_link_exact_attempts_despite_reused_ids(
         ]
         status = conversation.state.execution_status.value
         leaf = conversation.state.leaf_event_id
+        usage_ids = [
+            usage.attempt_id
+            for usage in conversation.state.stats.get_combined_metrics().token_usages
+        ]
 
     captured = rows(journals(spool, conversation_id)[0])
     start = captured[0]["data"]
@@ -222,7 +226,7 @@ async def test_events_link_exact_attempts_despite_reused_ids(
             links.append(event["attempt_id"])
         else:
             assert event.get("attempt_id") is None
-    assert links == [attempt["attempt_id"] for attempt in complete]
+    assert links == usage_ids == [attempt["attempt_id"] for attempt in complete]
     actions = [e for e in events if e["event_kind"] == "ActionEvent"]
     for kind in ("tool_start", "tool_result"):
         tools = [r["data"] for r in captured if r["kind"] == kind]

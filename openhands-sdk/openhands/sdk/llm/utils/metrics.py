@@ -10,10 +10,6 @@ class Cost(BaseModel):
     cost: float = Field(ge=0.0, description="Cost must be non-negative")
     timestamp: float = Field(default_factory=time.time)
     source: str | None = Field(default=None, exclude_if=lambda value: value is None)
-    response_id: str | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
-    attempt_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @field_validator("cost")
     @classmethod
@@ -29,7 +25,6 @@ class ResponseLatency(BaseModel):
     model: str
     latency: float = Field(ge=0.0, description="Latency must be non-negative")
     response_id: str
-    attempt_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @field_validator("latency")
     @classmethod
@@ -198,8 +193,6 @@ class Metrics(MetricsSnapshot):
         value: float,
         *,
         model_name: str | None = None,
-        response_id: str | None = None,
-        attempt_id: str | None = None,
         source: str | None = None,
     ) -> None:
         if value < 0:
@@ -209,42 +202,26 @@ class Metrics(MetricsSnapshot):
             Cost(
                 cost=value,
                 model=model_name or self.model_name,
-                response_id=response_id,
-                attempt_id=attempt_id,
                 source=source,
             )
         )
         target = self.rolls_up_into
         if target is not None:
-            target.add_cost(
-                value,
-                model_name=model_name,
-                response_id=response_id,
-                attempt_id=attempt_id,
-                source=source,
-            )
+            target.add_cost(value, model_name=model_name, source=source)
 
     def add_response_latency(
-        self,
-        value: float,
-        response_id: str,
-        *,
-        model_name: str | None = None,
-        attempt_id: str | None = None,
+        self, value: float, response_id: str, *, model_name: str | None = None
     ) -> None:
         self.response_latencies.append(
             ResponseLatency(
                 latency=max(0.0, value),
                 model=model_name or self.model_name,
                 response_id=response_id,
-                attempt_id=attempt_id,
             )
         )
         target = self.rolls_up_into
         if target is not None:
-            target.add_response_latency(
-                value, response_id, model_name=model_name, attempt_id=attempt_id
-            )
+            target.add_response_latency(value, response_id, model_name=model_name)
 
     def add_token_usage(
         self,

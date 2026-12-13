@@ -340,10 +340,7 @@ class Telemetry(BaseModel):
         self._last_latency = time.time() - (self._req_start or time.time())
         response_id = resp.id
         self.metrics.add_response_latency(
-            self._last_latency,
-            response_id,
-            model_name=self.model_name,
-            attempt_id=attempt_id,
+            self._last_latency, response_id, model_name=self.model_name
         )
 
         # 2) cost
@@ -362,13 +359,7 @@ class Telemetry(BaseModel):
             )
         # A confirmed zero charge is different from unavailable pricing.
         if cost is not None:
-            self.metrics.add_cost(
-                cost,
-                model_name=self.model_name,
-                response_id=response_id,
-                attempt_id=attempt_id,
-                source=cost_basis,
-            )
+            self.metrics.add_cost(cost, model_name=self.model_name, source=cost_basis)
 
         # 3) tokens - normalize the provider's usage shape exactly once
         usage = normalize_usage(_response_usage(resp))
@@ -391,7 +382,6 @@ class Telemetry(BaseModel):
                 resp,
                 cost,
                 raw_resp=raw_resp,
-                attempt_id=attempt_id,
                 cost_basis=cost_basis,
                 provider_usage=provider_usage,
                 ambiguous_cost=ambiguous_cost,
@@ -472,8 +462,8 @@ class Telemetry(BaseModel):
             reasoning_tokens=usage.reasoning_tokens,
             context_window=context_window,
             response_id=response_id,
-            attempt_id=attempt_id,
             model_name=self.model_name,
+            attempt_id=attempt_id,
         )
 
     # ---------- Observability span ----------
@@ -691,7 +681,6 @@ class Telemetry(BaseModel):
         raw_resp: ModelResponse | ResponsesAPIResponse | None = None,
         *,
         ambiguous_cost: bool = False,
-        attempt_id: str | None = None,
         cost_basis: str | None = None,
         provider_usage: ProviderUsage | None = None,
         cost_estimate: tuple[float, str] | None = None,
@@ -708,8 +697,6 @@ class Telemetry(BaseModel):
             )
 
             data = self._req_ctx.copy()
-            if attempt_id is not None:
-                data["attempt_id"] = attempt_id
             data["cost_basis"] = cost_basis
             if provider_usage is not None:
                 data["provider_usage"] = asdict(provider_usage)
