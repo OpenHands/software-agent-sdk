@@ -280,7 +280,7 @@ def test_verified_lists_keep_two_latest_versions_per_line():
         "deepseek": ({"deepseek-v4-pro", "deepseek-v3.2-reasoner"}, set()),
         "moonshot": ({"kimi-k3.1-pro", "kimi-k3", "kimi-k2.7-code"}, {"kimi-k2.6"}),
         "minimax": (
-            {"minimax-m3.1-flash", "minimax-m3", "minimax-m2.7"},
+            {"minimax-m3.1-flash", "minimax-deepseek-flash", "minimax-m3", "minimax-m2.7"},
             {"minimax-m2.5"},
         ),
         "glm": ({"glm-5.3", "glm-5.2"}, {"glm-5.1"}),
