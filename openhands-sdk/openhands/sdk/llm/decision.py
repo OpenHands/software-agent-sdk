@@ -29,7 +29,6 @@ from pydantic import (
     model_validator,
 )
 
-from openhands.sdk.llm._request import LLMRequest
 from openhands.sdk.llm.exceptions import (
     LLMBadRequestError,
     LLMError,
@@ -44,6 +43,7 @@ from openhands.sdk.llm.utils.metrics import Metrics, MetricsSnapshot
 from openhands.sdk.llm.utils.retry_mixin import RetryMixin, transient_error_condition
 from openhands.sdk.logger import get_logger
 from openhands.sdk.trajectory.capture import (
+    capture_attempt,
     record_request,
     record_response,
 )
@@ -190,7 +190,6 @@ class DecisionResult(BaseModel):
     answers: dict[str, Answer]
     model: str | None = Field(description="The versioned model that answered.")
     metrics: MetricsSnapshot
-    attempt_id: str | None = None
     raw_response: Any = Field(default=None, description="The provider's payload.")
 
     def noul(self, name: str) -> NoulAnswer:
@@ -275,12 +274,10 @@ class DecisionModel(BaseModel, RetryMixin):
         (128) questions; split larger sets across calls with the same state.
         """
 
-        request = LLMRequest(self.model)
-
         @self._retry_decorator()
-        @request.attempt
+        @capture_attempt(self.model)
         def _one_attempt() -> DecisionResult:
-            with self._observed_call(questions, request.attempt_id) as finish:
+            with self._observed_call(questions) as finish:
                 started = time.time()
                 reply = self.send(state, questions)
                 return finish(reply, time.time() - started)
@@ -298,12 +295,10 @@ class DecisionModel(BaseModel, RetryMixin):
     ) -> DecisionResult:
         """Async :meth:`decide`."""
 
-        request = LLMRequest(self.model)
-
         @self._retry_decorator()
-        @request.attempt
+        @capture_attempt(self.model)
         async def _one_attempt() -> DecisionResult:
-            with self._observed_call(questions, request.attempt_id) as finish:
+            with self._observed_call(questions) as finish:
                 started = time.time()
                 reply = await self.asend(state, questions)
                 return finish(reply, time.time() - started)
@@ -380,7 +375,7 @@ class DecisionModel(BaseModel, RetryMixin):
 
     @contextmanager
     def _observed_call(
-        self, questions: Mapping[str, Question], attempt_id: str | None
+        self, questions: Mapping[str, Question]
     ) -> Iterator[Callable[[DecisionReply, float], DecisionResult]]:
         """One attempt: a span that is current while the provider runs.
 
@@ -411,7 +406,7 @@ class DecisionModel(BaseModel, RetryMixin):
                 )
 
             def finish(reply: DecisionReply, latency: float) -> DecisionResult:
-                return self._finish(reply, latency, span, questions, attempt_id)
+                return self._finish(reply, latency, span, questions)
 
             yield finish
 
@@ -421,13 +416,12 @@ class DecisionModel(BaseModel, RetryMixin):
         latency: float,
         span: Any,
         questions: Mapping[str, Question],
-        attempt_id: str | None,
     ) -> DecisionResult:
         response_id = uuid.uuid4().hex
-        self._metrics.add_response_latency(latency, response_id, attempt_id=attempt_id)
+        self._metrics.add_response_latency(latency, response_id)
         cost = reply.cost if reply.cost is not None and reply.cost > 0 else None
         if cost is not None:
-            self._metrics.add_cost(cost, response_id=response_id, attempt_id=attempt_id)
+            self._metrics.add_cost(cost)
         usage = reply.usage
         if usage is not None:
             self._metrics.add_token_usage(
@@ -437,7 +431,6 @@ class DecisionModel(BaseModel, RetryMixin):
                 cache_write_tokens=usage.cache_write_tokens,
                 context_window=0,
                 response_id=response_id,
-                attempt_id=attempt_id,
             )
 
         if span is not None:
@@ -463,7 +456,6 @@ class DecisionModel(BaseModel, RetryMixin):
             model=reply.model,
             metrics=self._metrics.get_snapshot(),
             raw_response=reply.raw_response,
-            attempt_id=attempt_id,
         )
 
 
