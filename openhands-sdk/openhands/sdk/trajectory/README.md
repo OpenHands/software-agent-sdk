@@ -113,9 +113,12 @@ reported in usage, or LiteLLM pricing), `configured_token_rates`,
 `ambiguous_responses_usage`, or null when there is no cost.
 
 Chat and Responses attempts receive an SDK `attempt_id` with capture on or off.
-Use it to join a request, its stream, reply and outcome. Each direct output event
-carries the same ID in `llm_attempt_id`. Providers
-can reuse response and tool-call IDs. Join tool execution to its action event
+Use it to join a request, its stream, reply and outcome. The journal's event row
+records `attempt_id` for direct model outputs, including condensations.
+Saved actions and messages carry it in `tool_call.attempt_id` and
+`llm_message.attempt_id` so older readers can still load the event.
+A condensation retains this link in the journal only.
+Providers can reuse response and tool-call IDs. Join tool execution to its action event
 by `action_id` within the conversation. Follow that event's `attempt_id` to
 find the provider reply. A missing link is unknown. The configured model at
 load, requested model in `params`, and reply model may legitimately differ.

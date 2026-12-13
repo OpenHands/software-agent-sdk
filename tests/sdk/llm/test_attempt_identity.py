@@ -1,4 +1,5 @@
 import asyncio
+import json
 from contextlib import closing
 from uuid import uuid4
 
@@ -10,6 +11,7 @@ from openhands.sdk.conversation.visualizer.default import DefaultConversationVis
 from openhands.sdk.event import (
     ActionEvent,
     AgentErrorEvent,
+    Condensation,
     Event,
     MessageEvent,
     ObservationEvent,
@@ -84,6 +86,8 @@ async def test_reused_ids_preserve_independent_tool_turns_after_reload(
             assert a.llm_attempt_id == sibling.llm_attempt_id
             ids = [a.llm_attempt_id, b.llm_attempt_id, message.llm_attempt_id]
             assert None not in ids and len(set(ids)) == 3
+            assert "attempt_id" not in json.dumps(provider.requests)
+            assert message.model_copy(update={"source": "user"}).llm_attempt_id is None
             metrics = conv.state.stats.get_combined_metrics()
             assert [v.attempt_id for v in metrics.token_usages] == ids
             visualizer = DefaultConversationVisualizer()
@@ -95,11 +99,24 @@ async def test_reused_ids_preserve_independent_tool_turns_after_reload(
                 False,
                 True,
             ]
+            assert all("llm_attempt_id" not in e.model_dump() for e in (a, message))
+            assert "attempt_id" not in a.tool_call.to_chat_dict()
+            assert "attempt_id" not in a.tool_call.to_responses_dict()
             old = [
-                ActionEvent.model_validate(e.model_dump(exclude={"llm_attempt_id"}))
+                ActionEvent.model_validate(
+                    e.model_dump(exclude={"tool_call": {"attempt_id"}})
+                )
                 for e in (a, sibling)
             ]
+            assert all(e.llm_attempt_id is None for e in old)
             assert batches.enforce([old[0], b], [*old, b]) == {a.id}
+
+
+def test_condensation_keeps_its_live_link_out_of_the_strict_event_schema():
+    event = Condensation(llm_attempt_id="attempt", llm_response_id="response")
+    assert event.llm_attempt_id == "attempt"
+    assert "llm_attempt_id" not in event.model_dump()
+    assert Event.model_validate_json(event.model_dump_json()).id == event.id
 
 
 def test_parallel_validation_failures_count_once_per_attempt(tmp_path, monkeypatch):

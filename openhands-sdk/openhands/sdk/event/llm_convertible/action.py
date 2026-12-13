@@ -70,11 +70,6 @@ class ActionEvent(LLMConvertibleEvent):
             ", while `action` does not."
         ),
     )
-    llm_attempt_id: EventID | None = Field(
-        default=None,
-        exclude_if=lambda value: value is None,
-        description="SDK attempt that produced this event.",
-    )
     llm_response_id: EventID = Field(
         description="Response ID returned by the LLM adapter. Providers may reuse IDs."
     )
@@ -102,6 +97,10 @@ class ActionEvent(LLMConvertibleEvent):
             "'viewing directory structure to locate source files'"
         ),
     )
+
+    @property
+    def llm_attempt_id(self) -> EventID | None:
+        return self.tool_call.attempt_id
 
     @property
     def llm_batch_id(self) -> str:
