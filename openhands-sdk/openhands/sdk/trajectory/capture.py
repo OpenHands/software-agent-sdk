@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
-import itertools
 import json
 import math
 import os
@@ -15,12 +13,12 @@ import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
-from dataclasses import asdict, dataclass, is_dataclass
+from dataclasses import asdict, is_dataclass
 from functools import cache, wraps
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Concatenate, cast
-from weakref import ReferenceType, WeakMethod, ref
+from typing import TYPE_CHECKING, Any, Concatenate
+from weakref import WeakMethod
 
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.base_llm.base_utils import type_to_response_format_param
@@ -47,7 +45,6 @@ if TYPE_CHECKING:
     from openhands.sdk.conversation.state import ConversationState
     from openhands.sdk.event.base import Event
     from openhands.sdk.event.llm_convertible import ActionEvent
-    from openhands.sdk.llm import LLMResponse
     from openhands.sdk.llm.utils.provider_usage import (
         ResponsesUsageObservation,
     )
@@ -230,10 +227,13 @@ class TrajectoryCapture:
         event_index: int | None = None,
         state: ConversationState | None = None,
     ) -> None:
-        origin = _EVENT_ORIGIN.get()
-        attempt_id = None
-        if origin is not None and origin[:2] == (self, event.id):
-            attempt_id = origin[2]
+        from openhands.sdk.event import ActionEvent, Condensation, MessageEvent
+
+        attempt_id = (
+            event.llm_attempt_id
+            if isinstance(event, (ActionEvent, MessageEvent, Condensation))
+            else None
+        )
         child = self._conversation_id
         self._record(
             "event",
@@ -315,13 +315,6 @@ class TrajectoryCapture:
         self._record("tool_batch_interrupted", {"pending_action_ids": pending})
 
 
-@dataclass(frozen=True, slots=True)
-class _Reply:
-    response: ReferenceType[object]
-    capture: ReferenceType[TrajectoryCapture]
-    attempt_id: str
-
-
 _CAPTURE: ContextVar[TrajectoryCapture | None] = ContextVar(
     "trajectory_capture", default=None
 )
@@ -329,10 +322,6 @@ _RUN: ContextVar[tuple[JournalWriter, str] | None] = ContextVar(
     "trajectory_run", default=None
 )
 _ATTEMPT: ContextVar[_Attempt | None] = ContextVar("trajectory_attempt", default=None)
-_REPLY: ContextVar[_Reply | None] = ContextVar("trajectory_reply", default=None)
-_EVENT_ORIGIN: ContextVar[tuple[TrajectoryCapture, str, str] | None] = ContextVar(
-    "trajectory_event_origin", default=None
-)
 _ACTION: ContextVar[str | None] = ContextVar("trajectory_action", default=None)
 _SUPPRESSED: ContextVar[bool] = ContextVar("trajectory_suppressed", default=False)
 
@@ -403,38 +392,6 @@ def capture_run(
     finally:
         _RUN.reset(run_token)
         _CAPTURE.reset(capture_token)
-
-
-def response_events(
-    response: LLMResponse, on_event: Callable[[Event], None]
-) -> Callable[[Event], None]:
-    """Link emitted events to the exact reply, even for reused provider IDs."""
-    origin = _REPLY.get()
-    capture = _CAPTURE.get()
-    if (
-        origin is None
-        or capture is None
-        or origin.capture() is not capture
-        or origin.response() is not response.raw_response
-    ):
-        return on_event
-    _REPLY.set(None)
-    from openhands.sdk.event import ActionEvent, MessageEvent
-
-    def emit(event: Event) -> None:
-        if (
-            not isinstance(event, (ActionEvent, MessageEvent))
-            or event.llm_response_id != response.id
-        ):
-            on_event(event)
-            return
-        token = _EVENT_ORIGIN.set((capture, event.id, origin.attempt_id))
-        try:
-            on_event(event)
-        finally:
-            _EVENT_ORIGIN.reset(token)
-
-    return emit
 
 
 def record_gap(kind: str) -> None:
@@ -516,11 +473,16 @@ class _Attempt:
     """One provider request attempt; retries of one call share ``request_id``."""
 
     def __init__(
-        self, capture: TrajectoryCapture, usage_id: str, request_id: str, number: int
+        self,
+        capture: TrajectoryCapture,
+        usage_id: str,
+        request_id: str,
+        number: int,
+        attempt_id: str,
     ) -> None:
         self._writer = capture._writer
         self._capture = capture
-        self.id = uuid.uuid4().hex
+        self.id = attempt_id
         self._usage_id = usage_id
         self._request_id = request_id
         self._number = number
@@ -790,15 +752,13 @@ class _Attempt:
             return self._cost_basis
         return "usage_or_pricing" if self._cost is not None else None
 
-    def end(self, error: BaseException | None, result: object = None) -> None:
+    def end(self, error: BaseException | None) -> None:
         if self._started:
-            self._end(error, result)
+            self._end(error)
 
     @_guarded
-    def _end(self, error: BaseException | None, result: object) -> None:
+    def _end(self, error: BaseException | None) -> None:
         self._flush_fragments()
-        if isinstance(result, (ModelResponse, ResponsesAPIResponse)):
-            _REPLY.set(_Reply(ref(result), ref(self._capture), self.id))
         if error is None:
             status = "completed"
         elif isinstance(error, asyncio.CancelledError):
@@ -838,52 +798,33 @@ class _Attempt:
         )
 
 
+@contextmanager
+def capture_model_attempt(
+    usage_id: str, request_id: str, number: int, attempt_id: str
+) -> Iterator[None]:
+    capture = _CAPTURE.get()
+    if capture is None or not capture.enabled:
+        yield
+        return
+    attempt = _Attempt(capture, usage_id, request_id, number, attempt_id)
+    token = _ATTEMPT.set(attempt)
+    try:
+        yield
+    except BaseException as error:
+        attempt.end(error)
+        raise
+    else:
+        attempt.end(None)
+    finally:
+        _ATTEMPT.reset(token)
+
+
 def capture_attempt[**P, R](
     usage_id: str,
 ) -> Callable[[Callable[P, R]], Callable[P, R]]:
-    """Record each call of the decorated function as one attempt of one request."""
-    capture = _CAPTURE.get()
-    if capture is None or not capture.enabled:
-        return lambda fn: fn
-    request_id = uuid.uuid4().hex
-    numbers = itertools.count(1)
+    from openhands.sdk.llm._request import LLMRequest
 
-    def decorate(fn: Callable[P, R]) -> Callable[P, R]:
-        if inspect.iscoroutinefunction(fn):
-
-            @wraps(fn)
-            async def run_async(*args: P.args, **kwargs: P.kwargs) -> Any:
-                attempt = _Attempt(capture, usage_id, request_id, next(numbers))
-                token = _ATTEMPT.set(attempt)
-                try:
-                    result = await fn(*args, **kwargs)
-                except BaseException as error:
-                    attempt.end(error)
-                    raise
-                finally:
-                    _ATTEMPT.reset(token)
-                attempt.end(None, result)
-                return result
-
-            return cast(Callable[P, R], run_async)
-
-        @wraps(fn)
-        def run(*args: P.args, **kwargs: P.kwargs) -> R:
-            attempt = _Attempt(capture, usage_id, request_id, next(numbers))
-            token = _ATTEMPT.set(attempt)
-            try:
-                result = fn(*args, **kwargs)
-            except BaseException as error:
-                attempt.end(error)
-                raise
-            finally:
-                _ATTEMPT.reset(token)
-            attempt.end(None, result)
-            return result
-
-        return run
-
-    return decorate
+    return LLMRequest(usage_id).attempt
 
 
 def record_request(kwargs: dict[str, Any], adapter: str) -> dict[str, Any]:

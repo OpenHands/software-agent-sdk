@@ -184,6 +184,10 @@ async def test_decide_sends_questions_and_returns_typed_answers(provider, use_as
     usage = result.metrics.accumulated_token_usage
     assert usage is not None
     assert (usage.prompt_tokens, usage.completion_tokens) == (1000, 3)
+    assert result.attempt_id is not None
+    assert model.metrics.costs[-1].attempt_id == result.attempt_id
+    assert model.metrics.token_usages[-1].attempt_id == result.attempt_id
+    assert model.metrics.response_latencies[-1].attempt_id == result.attempt_id
     assert result.metrics.accumulated_cost > 0
     assert model.metrics.accumulated_cost == result.metrics.accumulated_cost
 
