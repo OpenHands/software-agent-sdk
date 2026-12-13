@@ -118,7 +118,9 @@ the original bytes except when handling a refused row.
 reported in usage, or LiteLLM pricing), `configured_token_rates`,
 `ambiguous_responses_usage`, or null when there is no cost.
 
-Use `attempt_id` to join a request, its stream, reply and outcome. Providers
+The SDK assigns an `attempt_id` for every model attempt, even with capture off.
+Use it to join a request, its stream, reply and outcome. The event body
+keeps the same ID in `llm_attempt_id`. Providers
 can reuse response and tool-call IDs. Join tool execution to its action event
 by `action_id` within the conversation. Follow that event's `attempt_id` to
 find the provider reply. A missing link is unknown. The configured model at
@@ -153,15 +155,22 @@ estimates and default zeros. `reported_usage` contains only observed counters
 bound to the response, including explicit zeros. Missing fields are unknown.
 `reported_usage_cost` is the body's charge when available, even when a header
 or configured rates take precedence. `usage_source` identifies the observed
-chat body (`raw_chat_usage`), OpenAI chat chunk before LiteLLM normalization
+chat body exposed by the adapter (`raw_chat_usage`), OpenAI chat chunk before LiteLLM normalization
 (`chat_stream_usage`), or Responses observation (`raw_responses_usage` or
 `parsed_responses_usage`). Unsupported or ambiguous observations stay null.
 
 `cost_basis` distinguishes those usage sources, `provider_header`,
 `configured_token_rates`, `litellm_pricing`, and `ambiguous_responses_usage`.
 `response_usage` and `litellm_response_cost` identify adapter values without
-independent confirmation of a provider charge. These extra fields are
-optional when reading older captures.
+independent confirmation of a provider charge. A custom decision adapter can
+report a charge in `decision_reply`. These extra fields are optional when reading
+older captures.
+
+With capture off, `LLMResponse.provider_usage` has the same observed counters,
+body cost and provider labels. `Cost.source` identifies the selected charge.
+Completion logs include `provider_usage` when available and `cost_basis` for the
+SDK total. Older log readers can still see a zero in `cost` when pricing was
+unavailable. Check the basis before treating a zero as a provider quote.
 
 Gap kinds that stop the capture (it records nothing more until
 `capture_end`): `writer_failed` (a write or the journal failed), `spool_full`,

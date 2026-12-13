@@ -22,7 +22,6 @@ from openhands.sdk.llm import (
     ThinkingBlock,
 )
 from openhands.sdk.logger import get_logger
-from openhands.sdk.trajectory.capture import response_events
 
 
 if TYPE_CHECKING:
@@ -110,6 +109,7 @@ class ResponseDispatchMixin:
             ) = None,
             responses_reasoning_item: ReasoningItemModel | None = None,
             stream: StreamContext | None = None,
+            llm_attempt_id: str | None = None,
         ) -> ActionEvent | None: ...
 
         def _execute_actions(
@@ -172,14 +172,14 @@ class ResponseDispatchMixin:
         thought_content = [c for c in message.content if isinstance(c, TextContent)]
 
         action_events: list[ActionEvent] = []
-        emit = response_events(llm_response, on_event)
         assert message.tool_calls, "classify_response guarantees tool_calls"
         for i, tool_call in enumerate(message.tool_calls):
             action_event = self._get_action_event(
                 tool_call,
                 conversation=conversation,
                 llm_response_id=llm_response.id,
-                on_event=emit,
+                llm_attempt_id=llm_response.attempt_id,
+                on_event=on_event,
                 security_analyzer=state.security_analyzer,
                 thought=thought_content if i == 0 else [],
                 reasoning_content=(message.reasoning_content if i == 0 else None),
@@ -227,14 +227,14 @@ class ResponseDispatchMixin:
         thought_content = [c for c in message.content if isinstance(c, TextContent)]
 
         action_events: list[ActionEvent] = []
-        emit = response_events(llm_response, on_event)
         assert message.tool_calls, "classify_response guarantees tool_calls"
         for i, tool_call in enumerate(message.tool_calls):
             action_event = self._get_action_event(
                 tool_call,
                 conversation=conversation,
                 llm_response_id=llm_response.id,
-                on_event=emit,
+                llm_attempt_id=llm_response.attempt_id,
+                on_event=on_event,
                 security_analyzer=state.security_analyzer,
                 thought=thought_content if i == 0 else [],
                 reasoning_content=(message.reasoning_content if i == 0 else None),
@@ -337,7 +337,6 @@ class ResponseDispatchMixin:
         minted: dict[str, Any] = {}
         if stream is not None and (item_id := stream.claim()):
             minted["id"] = item_id
-        emit = response_events(llm_response, on_event)
         msg_event = MessageEvent(
             **minted,
             source="agent",
@@ -345,6 +344,7 @@ class ResponseDispatchMixin:
             if mask_secrets
             else message,
             llm_response_id=llm_response.id,
+            llm_attempt_id=llm_response.attempt_id,
         )
         if self.critic is not None and self.critic.mode == "finish_and_message":
             critic_result = self._evaluate_with_critic(conversation, msg_event)
@@ -352,7 +352,7 @@ class ResponseDispatchMixin:
                 msg_event = msg_event.model_copy(
                     update={"critic_result": critic_result}
                 )
-        emit(msg_event)
+        on_event(msg_event)
         # Retired only now: on_event can raise while persisting, and a slot
         # retired before that leaves the client holding it open forever.
         if stream is not None and minted:

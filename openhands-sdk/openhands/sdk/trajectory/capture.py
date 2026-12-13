@@ -3,9 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
-import itertools
-import json
 import math
 import os
 import shutil
@@ -15,12 +12,11 @@ import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
-from dataclasses import asdict, dataclass, is_dataclass
+from dataclasses import asdict, is_dataclass
 from functools import cache, wraps
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Concatenate, cast
-from weakref import ReferenceType, WeakMethod, ref
+from typing import TYPE_CHECKING, Any, Concatenate
 
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.base_llm.base_utils import type_to_response_format_param
@@ -31,7 +27,6 @@ from litellm.responses.streaming_iterator import (
 from litellm.types.decisions import DecisionsResponse
 from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.types.utils import ModelResponse
-from openai.types.chat import ChatCompletionChunk
 from pydantic import BaseModel
 
 from openhands.sdk.logger import get_logger
@@ -47,10 +42,7 @@ if TYPE_CHECKING:
     from openhands.sdk.conversation.state import ConversationState
     from openhands.sdk.event.base import Event
     from openhands.sdk.event.llm_convertible import ActionEvent
-    from openhands.sdk.llm import LLMResponse
-    from openhands.sdk.llm.utils.provider_usage import (
-        ResponsesUsageObservation,
-    )
+    from openhands.sdk.llm.utils.provider_usage import ProviderUsage
 
 
 logger = get_logger(__name__)
@@ -230,10 +222,13 @@ class TrajectoryCapture:
         event_index: int | None = None,
         state: ConversationState | None = None,
     ) -> None:
-        origin = _EVENT_ORIGIN.get()
-        attempt_id = None
-        if origin is not None and origin[:2] == (self, event.id):
-            attempt_id = origin[2]
+        from openhands.sdk.event import ActionEvent, Condensation, MessageEvent
+
+        attempt_id = (
+            event.llm_attempt_id
+            if isinstance(event, (ActionEvent, MessageEvent, Condensation))
+            else None
+        )
         child = self._conversation_id
         self._record(
             "event",
@@ -315,13 +310,6 @@ class TrajectoryCapture:
         self._record("tool_batch_interrupted", {"pending_action_ids": pending})
 
 
-@dataclass(frozen=True, slots=True)
-class _Reply:
-    response: ReferenceType[object]
-    capture: ReferenceType[TrajectoryCapture]
-    attempt_id: str
-
-
 _CAPTURE: ContextVar[TrajectoryCapture | None] = ContextVar(
     "trajectory_capture", default=None
 )
@@ -329,10 +317,6 @@ _RUN: ContextVar[tuple[JournalWriter, str] | None] = ContextVar(
     "trajectory_run", default=None
 )
 _ATTEMPT: ContextVar[_Attempt | None] = ContextVar("trajectory_attempt", default=None)
-_REPLY: ContextVar[_Reply | None] = ContextVar("trajectory_reply", default=None)
-_EVENT_ORIGIN: ContextVar[tuple[TrajectoryCapture, str, str] | None] = ContextVar(
-    "trajectory_event_origin", default=None
-)
 _ACTION: ContextVar[str | None] = ContextVar("trajectory_action", default=None)
 _SUPPRESSED: ContextVar[bool] = ContextVar("trajectory_suppressed", default=False)
 
@@ -403,38 +387,6 @@ def capture_run(
     finally:
         _RUN.reset(run_token)
         _CAPTURE.reset(capture_token)
-
-
-def response_events(
-    response: LLMResponse, on_event: Callable[[Event], None]
-) -> Callable[[Event], None]:
-    """Link emitted events to the exact reply, even for reused provider IDs."""
-    origin = _REPLY.get()
-    capture = _CAPTURE.get()
-    if (
-        origin is None
-        or capture is None
-        or origin.capture() is not capture
-        or origin.response() is not response.raw_response
-    ):
-        return on_event
-    _REPLY.set(None)
-    from openhands.sdk.event import ActionEvent, MessageEvent
-
-    def emit(event: Event) -> None:
-        if (
-            not isinstance(event, (ActionEvent, MessageEvent))
-            or event.llm_response_id != response.id
-        ):
-            on_event(event)
-            return
-        token = _EVENT_ORIGIN.set((capture, event.id, origin.attempt_id))
-        try:
-            on_event(event)
-        finally:
-            _EVENT_ORIGIN.reset(token)
-
-    return emit
 
 
 def record_gap(kind: str) -> None:
@@ -516,11 +468,16 @@ class _Attempt:
     """One provider request attempt; retries of one call share ``request_id``."""
 
     def __init__(
-        self, capture: TrajectoryCapture, usage_id: str, request_id: str, number: int
+        self,
+        capture: TrajectoryCapture,
+        usage_id: str,
+        request_id: str,
+        number: int,
+        attempt_id: str,
     ) -> None:
         self._writer = capture._writer
         self._capture = capture
-        self.id = uuid.uuid4().hex
+        self.id = attempt_id
         self._usage_id = usage_id
         self._request_id = request_id
         self._number = number
@@ -536,20 +493,10 @@ class _Attempt:
         self._cost_basis: str | None = None
         self._response_id: str | None = None
         self._response_model: str | None = None
-        self._provider_response_id: str | None = None
-        self._provider_model: str | None = None
-        self._stream_id: str | None = None
-        self._stream_model: str | None = None
-        self._stream_model_conflict = False
-        self._stream_id_conflict = False
-        self._stream_usage: dict[str, Any] | None = None
-        self._usage_conflict = False
-        self._reported_usage: dict[str, int] | None = None
-        self._reported_usage_cost: float | None = None
-        self._usage_source: str | None = None
+        self._provider_usage: ProviderUsage | None = None
 
     @_guarded
-    def start(self, kwargs: dict[str, Any], adapter: str) -> dict[str, Any] | None:
+    def start(self, kwargs: dict[str, Any], adapter: str) -> None:
         input_key = _INPUT_KEYS[adapter]
         params = {key: value for key, value in kwargs.items() if key in _PARAMS}
         omitted = [
@@ -597,62 +544,18 @@ class _Attempt:
             },
         )
         self._started = True
-        if adapter == "chat" and not kwargs.get("stream"):
-            return {**kwargs, "logger_fn": self._observe_body(kwargs.get("logger_fn"))}
-        return None
 
-    def _observe_body(self, previous: object) -> Callable[[dict[str, Any]], None]:
-        def observe(details: dict[str, Any]) -> None:
-            if details.get("log_event_type") == "post_api_call":
-                body = details.get("original_response")
-                if isinstance(body, str) and body:
-                    self._raw_response = body
-            if callable(previous):
-                previous(details)
-
-        return observe
+    @_guarded
+    def raw_response(self, body: str) -> None:
+        self._raw_response = body
 
     @_guarded
     def stream(self, stream: object) -> None:
         self._cost_header = _cost_header(stream) or self._cost_header
-        if type(stream) is CustomStreamWrapper and "chunk_creator" not in vars(stream):
-            create = WeakMethod(stream.chunk_creator)
-
-            def observe(chunk: Any) -> Any:
-                # The adapter may synthesize usage and pad missing fields with zeros.
-                if isinstance(chunk, ChatCompletionChunk):
-                    try:
-                        self._observe_chat_chunk(chunk)
-                    except Exception:
-                        self._usage_conflict = True
-                convert = create()
-                assert convert is not None
-                return convert(chunk=chunk)
-
-            stream.chunk_creator = observe
-
-    def _observe_chat_chunk(self, chunk: ChatCompletionChunk) -> None:
-        if self._stream_id is None:
-            self._stream_id = chunk.id
-        elif self._stream_id != chunk.id:
-            self._stream_id_conflict = True
-        if isinstance(chunk.model, str) and chunk.model:
-            if self._stream_model is None:
-                self._stream_model = chunk.model
-            elif self._stream_model != chunk.model:
-                self._stream_model_conflict = True
-        if chunk.usage is None:
-            return
-        usage = chunk.usage.model_dump(exclude_unset=True, warnings=False)
-        if self._stream_usage is not None and usage != self._stream_usage:
-            self._usage_conflict = True
-        self._stream_usage = usage
 
     @_guarded
     def response(self, response: object) -> None:
         self._cost_header = _cost_header(response) or self._cost_header
-        if isinstance(response, DecisionsResponse):
-            self._decision_usage(response)
         body = Payload(response)
         if isinstance(body.value, dict):
             if isinstance(response_id := body.value.get("id"), str):
@@ -663,21 +566,6 @@ class _Attempt:
             "attempt_response",
             {"attempt_id": self.id, "body": body},
         )
-
-    def _decision_usage(self, response: DecisionsResponse) -> None:
-        from openhands.sdk.llm.utils.provider_usage import reported_cost
-
-        self._cost = reported_cost(response.hidden_params.get("response_cost"))
-        if self._cost is not None:
-            self._cost_basis = "litellm_response_cost"
-        if (usage := response.usage) is not None:
-            self._usage = {
-                "prompt_tokens": usage.input_tokens,
-                "completion_tokens": usage.output_tokens,
-                "cache_read_tokens": usage.cached_tokens,
-                "cache_write_tokens": usage.cache_write_tokens,
-                "reasoning_tokens": 0,
-            }
 
     @_guarded
     def fragment(self, item: object) -> None:
@@ -718,68 +606,17 @@ class _Attempt:
     @_guarded
     def usage(
         self,
-        response: ModelResponse | ResponsesAPIResponse,
         usage: object,
         cost: float | None,
         *,
-        wire_usage: ResponsesUsageObservation | None,
+        provider_usage: ProviderUsage | None,
         cost_basis: str | None,
     ) -> None:
         if is_dataclass(usage) and not isinstance(usage, type):
             self._usage = asdict(usage)
         self._cost = cost if cost is None or math.isfinite(cost) else None
         self._cost_basis = cost_basis
-        if wire_usage is not None and wire_usage.matches(response, response.id):
-            self._provider_response_id = wire_usage.wire_response_id
-            self._provider_model = wire_usage.wire_model
-            self._reported_usage = wire_usage.tokens
-            self._reported_usage_cost = wire_usage.cost
-            self._usage_source = wire_usage.cost_source
-        elif isinstance(response, ModelResponse):
-            self._chat_usage(response.id)
-
-    def _chat_usage(self, response_id: str) -> None:
-        from openhands.sdk.llm.utils.provider_usage import (
-            reported_token_fields,
-            reported_usage_cost,
-        )
-
-        if not response_id:
-            return
-        if self._raw_response:
-            try:
-                body = json.loads(self._raw_response)
-            except (ValueError, RecursionError):
-                return
-            if not isinstance(body, dict) or body.get("id") != response_id:
-                return
-            self._provider_response_id = response_id
-            if isinstance(model := body.get("model"), str) and model:
-                self._provider_model = model
-            usage = body.get("usage")
-            source = "raw_chat_usage"
-        elif self._stream_id == response_id and not self._stream_id_conflict:
-            self._provider_response_id = response_id
-            if not self._stream_model_conflict:
-                self._provider_model = self._stream_model
-            if self._stream_usage is None or self._usage_conflict:
-                return
-            usage = self._stream_usage
-            source = "chat_stream_usage"
-        else:
-            return
-        if not isinstance(usage, dict):
-            return
-        self._usage_source = source
-        self._reported_usage = reported_token_fields(
-            usage, responses=False, primary_zero=True
-        )
-        self._reported_usage_cost = reported_usage_cost(usage)
-        if (
-            self._cost_basis == "response_usage"
-            and self._reported_usage_cost == self._cost
-        ):
-            self._cost_basis = source
+        self._provider_usage = provider_usage
 
     def _cost_source(self) -> str | None:
         if self._cost_basis in (
@@ -790,15 +627,13 @@ class _Attempt:
             return self._cost_basis
         return "usage_or_pricing" if self._cost is not None else None
 
-    def end(self, error: BaseException | None, result: object = None) -> None:
+    def end(self, error: BaseException | None) -> None:
         if self._started:
-            self._end(error, result)
+            self._end(error)
 
     @_guarded
-    def _end(self, error: BaseException | None, result: object) -> None:
+    def _end(self, error: BaseException | None) -> None:
         self._flush_fragments()
-        if isinstance(result, (ModelResponse, ResponsesAPIResponse)):
-            _REPLY.set(_Reply(ref(result), ref(self._capture), self.id))
         if error is None:
             status = "completed"
         elif isinstance(error, asyncio.CancelledError):
@@ -806,6 +641,7 @@ class _Attempt:
         else:
             status = "failed"
         raw, header = self._raw_response, self._cost_header
+        reported = self._provider_usage
         self._capture._record(
             "attempt_end",
             {
@@ -818,80 +654,67 @@ class _Attempt:
                 "cost_basis": self._cost_basis,
                 "response_id": self._response_id,
                 "response_model": self._response_model,
-                "provider_response_id": self._provider_response_id,
-                "provider_model": self._provider_model,
-                "stream_model_conflict": self._stream_model_conflict,
-                "stream_usage_conflict": self._usage_conflict,
+                "provider_response_id": reported.response_id if reported else None,
+                "provider_model": reported.model if reported else None,
+                "stream_model_conflict": reported.stream_model_conflict
+                if reported
+                else False,
+                "stream_usage_conflict": reported.stream_usage_conflict
+                if reported
+                else False,
                 "fragment_count": self._fragment_count,
-                "stream_id_conflict": self._stream_id_conflict
-                or (
-                    self._stream_id is not None
-                    and self._response_id is not None
-                    and self._stream_id != self._response_id
-                ),
-                "reported_usage": self._reported_usage,
-                "reported_usage_cost": self._reported_usage_cost,
-                "usage_source": self._usage_source,
+                "stream_id_conflict": reported.stream_id_conflict
+                if reported
+                else False,
+                "reported_usage": reported.tokens.copy()
+                if reported and reported.tokens is not None
+                else None,
+                "reported_usage_cost": reported.cost if reported else None,
+                "usage_source": reported.source if reported else None,
                 "raw_response": None if raw is None else Payload(raw, owned=True),
                 "cost_header": None if header is None else Payload(header, owned=True),
             },
         )
 
 
+@contextmanager
+def capture_model_attempt(
+    usage_id: str, request_id: str, number: int, attempt_id: str
+) -> Iterator[None]:
+    capture = _CAPTURE.get()
+    if capture is None or not capture.enabled:
+        yield
+        return
+    attempt = _Attempt(capture, usage_id, request_id, number, attempt_id)
+    token = _ATTEMPT.set(attempt)
+    try:
+        yield
+    except BaseException as error:
+        attempt.end(error)
+        raise
+    else:
+        attempt.end(None)
+    finally:
+        _ATTEMPT.reset(token)
+
+
 def capture_attempt[**P, R](
     usage_id: str,
 ) -> Callable[[Callable[P, R]], Callable[P, R]]:
-    """Record each call of the decorated function as one attempt of one request."""
-    capture = _CAPTURE.get()
-    if capture is None or not capture.enabled:
-        return lambda fn: fn
-    request_id = uuid.uuid4().hex
-    numbers = itertools.count(1)
+    from openhands.sdk.llm._request import LLMRequest
 
-    def decorate(fn: Callable[P, R]) -> Callable[P, R]:
-        if inspect.iscoroutinefunction(fn):
-
-            @wraps(fn)
-            async def run_async(*args: P.args, **kwargs: P.kwargs) -> Any:
-                attempt = _Attempt(capture, usage_id, request_id, next(numbers))
-                token = _ATTEMPT.set(attempt)
-                try:
-                    result = await fn(*args, **kwargs)
-                except BaseException as error:
-                    attempt.end(error)
-                    raise
-                finally:
-                    _ATTEMPT.reset(token)
-                attempt.end(None, result)
-                return result
-
-            return cast(Callable[P, R], run_async)
-
-        @wraps(fn)
-        def run(*args: P.args, **kwargs: P.kwargs) -> R:
-            attempt = _Attempt(capture, usage_id, request_id, next(numbers))
-            token = _ATTEMPT.set(attempt)
-            try:
-                result = fn(*args, **kwargs)
-            except BaseException as error:
-                attempt.end(error)
-                raise
-            finally:
-                _ATTEMPT.reset(token)
-            attempt.end(None, result)
-            return result
-
-        return run
-
-    return decorate
+    return LLMRequest(usage_id).attempt
 
 
 def record_request(kwargs: dict[str, Any], adapter: str) -> dict[str, Any]:
-    """Record the attempt's request; return the kwargs to send."""
-    attempt = _ATTEMPT.get()
-    if attempt is not None and (observed := attempt.start(kwargs, adapter)):
-        return observed
+    if (attempt := _ATTEMPT.get()) is not None:
+        attempt.start(kwargs, adapter)
     return kwargs
+
+
+def raw_response_recorder() -> Callable[[str], None] | None:
+    attempt = _ATTEMPT.get()
+    return attempt.raw_response if attempt is not None else None
 
 
 def record_stream(stream: object) -> None:
@@ -914,18 +737,11 @@ def capturing_attempt() -> bool:
 
 
 def record_usage(
-    response: ModelResponse | ResponsesAPIResponse,
     usage: object,
     cost: float | None,
     *,
-    wire_usage: ResponsesUsageObservation | None,
+    provider_usage: ProviderUsage | None = None,
     cost_basis: str | None,
 ) -> None:
     if (attempt := _ATTEMPT.get()) is not None:
-        attempt.usage(
-            response,
-            usage,
-            cost,
-            wire_usage=wire_usage,
-            cost_basis=cost_basis,
-        )
+        attempt.usage(usage, cost, provider_usage=provider_usage, cost_basis=cost_basis)

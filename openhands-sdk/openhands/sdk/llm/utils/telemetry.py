@@ -5,7 +5,7 @@ import traceback
 import uuid
 import warnings
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Any, ClassVar, Self
 
 from litellm.cost_calculator import completion_cost as litellm_completion_cost
@@ -26,6 +26,7 @@ from openhands.sdk.llm.utils.openhands_provider import litellm_call_kwargs
 from openhands.sdk.llm.utils.provider_usage import (
     AMBIGUOUS_RESPONSES_USAGE,
     ObservedCostHeader,
+    ProviderUsage,
     ResponsesUsageObservation,
     is_ambiguous_responses_cost,
     is_unverified_responses_unit_cost,
@@ -99,17 +100,19 @@ def normalize_usage(
             and "cache_creation_tokens" in prompt_details.model_fields_set
             and hasattr(prompt_details, "cache_creation_tokens")
         ):
-            cache_write = int(prompt_details.cache_creation_tokens or 0)
+            cache_write = (
+                _reported_token_count(prompt_details.cache_creation_tokens) or 0
+            )
         return UsageSnapshot(
-            prompt_tokens=int(usage.prompt_tokens or 0),
-            completion_tokens=int(usage.completion_tokens or 0),
+            prompt_tokens=_reported_token_count(usage.prompt_tokens) or 0,
+            completion_tokens=_reported_token_count(usage.completion_tokens) or 0,
             reasoning_tokens=(
-                int(completion_details.reasoning_tokens or 0)
+                _reported_token_count(completion_details.reasoning_tokens) or 0
                 if completion_details is not None
                 else 0
             ),
             cache_read_tokens=(
-                int(prompt_details.cached_tokens or 0)
+                _reported_token_count(prompt_details.cached_tokens) or 0
                 if prompt_details is not None
                 else 0
             ),
@@ -120,15 +123,15 @@ def normalize_usage(
         input_details = usage.input_tokens_details
         output_details = usage.output_tokens_details
         return UsageSnapshot(
-            prompt_tokens=int(usage.input_tokens or 0),
-            completion_tokens=int(usage.output_tokens or 0),
+            prompt_tokens=_reported_token_count(usage.input_tokens) or 0,
+            completion_tokens=_reported_token_count(usage.output_tokens) or 0,
             reasoning_tokens=(
-                int(output_details.reasoning_tokens or 0)
+                _reported_token_count(output_details.reasoning_tokens) or 0
                 if output_details is not None
                 else 0
             ),
             cache_read_tokens=(
-                int(input_details.cached_tokens or 0)
+                _reported_token_count(input_details.cached_tokens) or 0
                 if input_details is not None
                 else 0
             ),
@@ -145,7 +148,7 @@ def normalize_usage(
     if isinstance(usage, Mapping):
         prompt = _reported_token_count(usage.get("input_tokens"))
         completion = _reported_token_count(usage.get("output_tokens"))
-        if prompt is None or completion is None:
+        if prompt is None and completion is None:
             return None
         input_details = usage.get("input_tokens_details")
         output_details = usage.get("output_tokens_details")
@@ -158,8 +161,8 @@ def normalize_usage(
             else None
         )
         return UsageSnapshot(
-            prompt_tokens=prompt,
-            completion_tokens=completion,
+            prompt_tokens=prompt or 0,
+            completion_tokens=completion or 0,
             reasoning_tokens=_reported_token_count(reasoning) or 0,
             cache_read_tokens=_reported_token_count(cached) or 0,
             cache_write_tokens=_reported_token_count(written) or 0,
@@ -327,6 +330,8 @@ class Telemetry(BaseModel):
         *,
         wire_cost_header: ObservedCostHeader | None = None,
         wire_usage: ResponsesUsageObservation | None = None,
+        attempt_id: str | None = None,
+        provider_usage: ProviderUsage | None = None,
     ) -> Metrics:
         """
         Side-effects:
@@ -337,7 +342,10 @@ class Telemetry(BaseModel):
         self._last_latency = time.time() - (self._req_start or time.time())
         response_id = resp.id
         self.metrics.add_response_latency(
-            self._last_latency, response_id, model_name=self.model_name
+            self._last_latency,
+            response_id,
+            model_name=self.model_name,
+            attempt_id=attempt_id,
         )
 
         # 2) cost
@@ -346,6 +354,7 @@ class Telemetry(BaseModel):
             provider_info=provider_info,
             wire_cost_header=wire_cost_header,
             wire_usage=wire_usage,
+            provider_usage=provider_usage,
         )
         ambiguous_cost = cost_basis == AMBIGUOUS_RESPONSES_USAGE
         cost_estimate = None
@@ -355,22 +364,27 @@ class Telemetry(BaseModel):
             )
         # A confirmed zero charge is different from unavailable pricing.
         if cost is not None:
-            self.metrics.add_cost(cost, model_name=self.model_name)
+            self.metrics.add_cost(
+                cost,
+                model_name=self.model_name,
+                response_id=response_id,
+                attempt_id=attempt_id,
+                source=cost_basis,
+            )
 
         # 3) tokens - normalize the provider's usage shape exactly once
         usage = normalize_usage(_response_usage(resp))
         if capturing_attempt():
             record_usage(
-                resp,
-                usage,
-                cost,
-                wire_usage=wire_usage,
-                cost_basis=cost_basis,
+                usage, cost, provider_usage=provider_usage, cost_basis=cost_basis
             )
 
         if usage is not None and usage.has_tokens:
             self._record_usage(
-                usage, response_id, self._req_ctx.get("context_window", 0)
+                usage,
+                response_id,
+                self._req_ctx.get("context_window", 0),
+                attempt_id=attempt_id,
             )
 
         # 4) optional logging
@@ -379,6 +393,9 @@ class Telemetry(BaseModel):
                 resp,
                 cost,
                 raw_resp=raw_resp,
+                attempt_id=attempt_id,
+                cost_basis=cost_basis,
+                provider_usage=provider_usage,
                 ambiguous_cost=ambiguous_cost,
                 cost_estimate=cost_estimate,
             )
@@ -441,7 +458,12 @@ class Telemetry(BaseModel):
 
     # ---------- Helpers ----------
     def _record_usage(
-        self, usage: UsageSnapshot, response_id: str, context_window: int
+        self,
+        usage: UsageSnapshot,
+        response_id: str,
+        context_window: int,
+        *,
+        attempt_id: str | None = None,
     ) -> None:
         """Record an already-normalized usage snapshot into ``metrics``."""
         self.metrics.add_token_usage(
@@ -452,6 +474,7 @@ class Telemetry(BaseModel):
             reasoning_tokens=usage.reasoning_tokens,
             context_window=context_window,
             response_id=response_id,
+            attempt_id=attempt_id,
             model_name=self.model_name,
         )
 
@@ -562,6 +585,7 @@ class Telemetry(BaseModel):
         *,
         wire_cost_header: ObservedCostHeader | None = None,
         wire_usage: ResponsesUsageObservation | None = None,
+        provider_usage: ProviderUsage | None = None,
     ) -> tuple[float | None, str | None]:
         """Return the selected cost and its basis."""
         header = wire_cost_header
@@ -580,6 +604,15 @@ class Telemetry(BaseModel):
                 return 1.0, AMBIGUOUS_RESPONSES_USAGE
         elif _ambiguous_responses_cost(resp, wire_usage):
             return None, AMBIGUOUS_RESPONSES_USAGE
+        if (
+            rates is None
+            and isinstance(resp, ModelResponse)
+            and provider_usage is not None
+            and provider_usage.response_id == resp.id
+            and provider_usage.cost is not None
+            and provider_usage.cost > 0
+        ):
+            return provider_usage.cost, provider_usage.source
         return self._priced_cost(resp, provider_info, rates, wire_usage)
 
     def _priced_cost(
@@ -660,6 +693,9 @@ class Telemetry(BaseModel):
         raw_resp: ModelResponse | ResponsesAPIResponse | None = None,
         *,
         ambiguous_cost: bool = False,
+        attempt_id: str | None = None,
+        cost_basis: str | None = None,
+        provider_usage: ProviderUsage | None = None,
         cost_estimate: tuple[float, str] | None = None,
     ) -> None:
         # Skip if neither file logging nor callback is configured
@@ -674,6 +710,11 @@ class Telemetry(BaseModel):
             )
 
             data = self._req_ctx.copy()
+            if attempt_id is not None:
+                data["attempt_id"] = attempt_id
+            data["cost_basis"] = cost_basis
+            if provider_usage is not None:
+                data["provider_usage"] = asdict(provider_usage)
             data["response"] = (
                 resp  # ModelResponse | ResponsesAPIResponse;
                 # serialized via _safe_json

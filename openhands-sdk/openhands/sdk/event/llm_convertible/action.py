@@ -70,13 +70,13 @@ class ActionEvent(LLMConvertibleEvent):
             ", while `action` does not."
         ),
     )
+    llm_attempt_id: EventID | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="SDK attempt that produced this event.",
+    )
     llm_response_id: EventID = Field(
-        description=(
-            "Completion or Response ID of the LLM response that generated this event"
-            "E.g., Can be used to group related actions from same LLM response. "
-            "This helps in tracking and managing results of parallel function calling "
-            "from the same LLM response."
-        ),
+        description="Response ID returned by the LLM adapter. Providers may reuse IDs."
     )
 
     security_risk: risk.SecurityRisk = Field(
@@ -102,6 +102,11 @@ class ActionEvent(LLMConvertibleEvent):
             "'viewing directory structure to locate source files'"
         ),
     )
+
+    @property
+    def llm_batch_id(self) -> str:
+        """Group parallel calls, falling back to the provider ID for old events."""
+        return self.llm_attempt_id or self.llm_response_id
 
     @property
     def message(self) -> str | None:
