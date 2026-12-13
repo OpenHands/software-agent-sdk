@@ -224,7 +224,8 @@ async def test_events_link_exact_attempts_despite_reused_ids(
         body = payload(captured, event["body"])
         assert body == persisted[event["event_index"]]
         if body.get("llm_response_id"):
-            assert body["llm_attempt_id"] == event["attempt_id"]
+            output = body.get("tool_call") or body["llm_message"]
+            assert output["attempt_id"] == event["attempt_id"]
             links.append(event["attempt_id"])
         else:
             assert event.get("attempt_id") is None

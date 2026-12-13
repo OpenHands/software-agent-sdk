@@ -109,7 +109,6 @@ class ResponseDispatchMixin:
             ) = None,
             responses_reasoning_item: ReasoningItemModel | None = None,
             stream: StreamContext | None = None,
-            llm_attempt_id: str | None = None,
         ) -> ActionEvent | None: ...
 
         def _execute_actions(
@@ -175,10 +174,9 @@ class ResponseDispatchMixin:
         assert message.tool_calls, "classify_response guarantees tool_calls"
         for i, tool_call in enumerate(message.tool_calls):
             action_event = self._get_action_event(
-                tool_call,
+                tool_call.model_copy(update={"attempt_id": llm_response.attempt_id}),
                 conversation=conversation,
                 llm_response_id=llm_response.id,
-                llm_attempt_id=llm_response.attempt_id,
                 on_event=on_event,
                 security_analyzer=state.security_analyzer,
                 thought=thought_content if i == 0 else [],
@@ -230,10 +228,9 @@ class ResponseDispatchMixin:
         assert message.tool_calls, "classify_response guarantees tool_calls"
         for i, tool_call in enumerate(message.tool_calls):
             action_event = self._get_action_event(
-                tool_call,
+                tool_call.model_copy(update={"attempt_id": llm_response.attempt_id}),
                 conversation=conversation,
                 llm_response_id=llm_response.id,
-                llm_attempt_id=llm_response.attempt_id,
                 on_event=on_event,
                 security_analyzer=state.security_analyzer,
                 thought=thought_content if i == 0 else [],
@@ -337,14 +334,15 @@ class ResponseDispatchMixin:
         minted: dict[str, Any] = {}
         if stream is not None and (item_id := stream.claim()):
             minted["id"] = item_id
+        if mask_secrets:
+            message = self._mask_secrets(message, conversation)
         msg_event = MessageEvent(
             **minted,
             source="agent",
-            llm_message=self._mask_secrets(message, conversation)
-            if mask_secrets
-            else message,
+            llm_message=message.model_copy(
+                update={"attempt_id": llm_response.attempt_id}
+            ),
             llm_response_id=llm_response.id,
-            llm_attempt_id=llm_response.attempt_id,
         )
         if self.critic is not None and self.critic.mode == "finish_and_message":
             critic_result = self._evaluate_with_critic(conversation, msg_event)

@@ -33,11 +33,6 @@ class MessageEvent(LLMConvertibleEvent):
     llm_message: Message = Field(
         ..., description="The exact LLM message for this message event"
     )
-    llm_attempt_id: EventID | None = Field(
-        default=None,
-        exclude_if=lambda value: value is None,
-        description="SDK attempt that produced this event.",
-    )
     llm_response_id: EventID | None = Field(
         default=None,
         description=(
@@ -65,6 +60,10 @@ class MessageEvent(LLMConvertibleEvent):
         default=None,
         description="Optional critic evaluation of this message and preceding history.",
     )
+
+    @property
+    def llm_attempt_id(self) -> EventID | None:
+        return self.llm_message.attempt_id if self.source == "agent" else None
 
     @property
     def reasoning_content(self) -> str:

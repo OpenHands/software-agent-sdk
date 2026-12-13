@@ -307,7 +307,6 @@ class HookEventProcessor:
                 source=event.source,
                 llm_message=event.llm_message,
                 llm_response_id=event.llm_response_id,
-                llm_attempt_id=event.llm_attempt_id,
                 activated_skills=event.activated_skills,
                 extended_content=new_extended_content,
                 sender=event.sender,
