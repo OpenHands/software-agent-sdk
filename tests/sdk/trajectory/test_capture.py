@@ -566,11 +566,47 @@ def fail_writes(monkeypatch, times: int | None) -> Callable[..., None]:
     return write
 
 
-def test_transient_write_fault_records_the_gap_before_the_end(spool, monkeypatch):
+def test_transient_write_fault_retries_the_original_events(spool, monkeypatch):
+    conversation_id = uuid4()
+    capture = open_capture(conversation_id)
+    path = started_journal(spool, conversation_id)
+    fail_writes(monkeypatch, 2)
+    capture.event(message_event("retry"))
+    capture.close()
+    assert kinds(rows(path)) == ["capture_start", "event", "capture_end"]
+
+
+def test_ambiguous_commit_does_not_duplicate_or_skip_the_next_event(spool, monkeypatch):
+    conversation_id = uuid4()
+    capture = open_capture(conversation_id)
+    path = started_journal(spool, conversation_id)
+    original = Journal.write
+    fail = True
+
+    def ambiguous(self, batch):
+        nonlocal fail
+        original(self, batch)
+        if fail and any(row.kind == "event" for row in batch):
+            fail = False
+            raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(Journal, "write", ambiguous)
+    capture.event(message_event("first"))
+    wait_for(lambda: last_row(path)[0] == 2)
+    capture.event(message_event("second"))
+    capture.close()
+
+    captured = rows(path)
+    assert kinds(captured) == ["capture_start", "event", "event", "capture_end"]
+    assert [r["seq"] for r in captured] == [1, 2, 3, 4]
+    assert len({r["id"] for r in captured}) == 4
+
+
+def test_exhausted_write_retries_record_the_gap_before_the_end(spool, monkeypatch):
     conversation_id = uuid4()
     capture = open_capture(conversation_id)
     journal = started_journal(spool, conversation_id)
-    fail_writes(monkeypatch, 2)
+    fail_writes(monkeypatch, 4)
     capture.event(message_event("lost"))
     wait_for(lambda: not capture.enabled)
     capture.close()
@@ -628,6 +664,125 @@ def test_reopening_an_empty_journal_marks_the_lost_load(spool, monkeypatch):
         journal_rows[1]["data"]["sdk_version"]
         == (journal_rows[0]["data"]["sdk_version"])
     )
+
+
+def test_loss_markers_survive_until_their_gaps_commit(spool, monkeypatch):
+    conversation_id = uuid4()
+    folder = spool / conversation_id.hex
+    folder.mkdir(parents=True)
+    missing = folder / f"{uuid4().hex}.lock"
+    uncaptured = folder / f"{uuid4().hex}.not_captured"
+    for path in (missing, uncaptured):
+        path.touch()
+
+    def failing(self, rows):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(Journal, "write", failing)
+        open_capture(conversation_id).close()
+    assert missing.exists() and uncaptured.exists()
+    open_capture(conversation_id).close()
+    assert not missing.exists() and not uncaptured.exists()
+    captured = rows(journals(spool, conversation_id)[0])
+    assert kinds(captured).count("capture_gap:journal_lost") == 1
+    assert kinds(captured).count("capture_gap:load_not_captured") == 1
+
+
+def test_held_journal_keeps_its_committed_wal(spool):
+    conversation_id = uuid4()
+    capture = open_capture(conversation_id)
+    path = started_journal(spool, conversation_id)
+    capture.event(message_event("before"))
+    wait_for(lambda: last_row(path)[0] == 2)
+    expected = list(iter_rows(path))
+    held = path.with_name(f"{path.name}.held")
+    try:
+        assert trajectory_journal.set_aside(path, "held", held_ok=True)
+        assert list(iter_rows(held)) == expected
+        capture.event(message_event("after"))
+    finally:
+        capture.close()
+    assert list(iter_rows(held)) == expected
+
+
+def test_open_failure_releases_the_journal_for_the_next_load(spool, monkeypatch):
+    conversation_id = uuid4()
+
+    def failing(self, rows, lost):
+        raise PermissionError
+
+    with monkeypatch.context() as broken:
+        broken.setattr(trajectory_journal.JournalWriter, "_queue_first", failing)
+        open_capture(conversation_id).close()
+    reopened = open_capture(conversation_id)
+    reopened.event(message_event("retry"))
+    reopened.close()
+    (path,) = journals(spool, conversation_id)
+    assert kinds(rows(path)) == [
+        "capture_start",
+        "capture_gap:unclean_reopen",
+        "capture_gap:load_not_captured",
+        "event",
+        "capture_end",
+    ]
+
+
+def test_overlapping_closes_only_wait_for_older_writers(spool, monkeypatch):
+    conversation_id = uuid4()
+    ready = threading.Event()
+    open_journal = trajectory_journal.JournalWriter._open
+
+    def gated(self):
+        ready.wait(5)
+        return open_journal(self)
+
+    monkeypatch.setattr(trajectory_journal.JournalWriter, "_open", gated)
+    monkeypatch.setattr(trajectory_journal, "_CLOSE_SECONDS", 2.0)
+    first, second = open_capture(conversation_id), open_capture(conversation_id)
+    threads = [threading.Thread(target=c.close) for c in (first, second)]
+    for thread in threads:
+        thread.start()
+    try:
+        wait_for(lambda: {first._writer, second._writer} <= trajectory_journal._CLOSING)
+        ready.set()
+        wait_for(lambda: all(not t.is_alive() for t in threads), timeout=1.5)
+    finally:
+        ready.set()
+        for thread in threads:
+            thread.join(3)
+    assert len(journals(spool, conversation_id)) == 2
+
+
+@pytest.mark.parametrize("retire", ["close", "delete"])
+def test_reopen_checks_the_journal_under_lock(spool, monkeypatch, retire):
+    conversation_id = uuid4()
+    capture = open_capture(conversation_id)
+    path = started_journal(spool, conversation_id)
+    original = trajectory_journal.lock
+    released = False
+
+    def retire_before_lock(candidate, *, create=True):
+        nonlocal released
+        if candidate == path.with_suffix(".lock") and not released:
+            released = True
+            capture.close()
+            if retire == "delete":
+                path.unlink()
+                candidate.unlink()
+        return original(candidate, create=create)
+
+    monkeypatch.setattr(trajectory_journal, "lock", retire_before_lock)
+    reopened = open_capture(conversation_id)
+    reopened.event(message_event("next"))
+    reopened.close()
+    assert released
+    if retire == "close":
+        assert kinds(rows(path)) == ["capture_start", "capture_end"]
+    else:
+        assert not path.exists()
+    (new,) = [p for p in journals(spool, conversation_id) if p != path]
+    assert kinds(rows(new)) == ["capture_start", "event", "capture_end"]
 
 
 def test_unserializable_response_is_a_gap_not_a_stop(spool):
