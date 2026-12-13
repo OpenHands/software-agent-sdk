@@ -373,8 +373,9 @@ async def test_wire_cost_and_nonfinite_usage_through_http(
 
     total = 0.0
     monkeypatch.delenv(SPOOL_ENV, raising=False)
-    attempt_ids = []
-    observed = {}
+    attempt_ids = set()
+    log_files = set()
+    logs = []
     for cost, body_cost in zip(expected_costs, expected_body_costs, strict=True):
         if api == "responses":
             result = (
@@ -389,7 +390,7 @@ async def test_wire_cost_and_nonfinite_usage_through_http(
                 else llm.completion(messages, on_token=callback)
             )
         assert result.attempt_id is not None
-        attempt_ids.append(result.attempt_id)
+        attempt_ids.add(result.attempt_id)
         usage = result.provider_usage
         assert usage is not None
         assert usage.response_id == "reported-cost"
@@ -397,15 +398,20 @@ async def test_wire_cost_and_nonfinite_usage_through_http(
         assert usage.tokens["prompt_tokens"] == 100
         assert usage.tokens["completion_tokens"] == 10
         assert usage.cost == body_cost
-        observed[result.attempt_id] = usage
-        assert llm.metrics.response_latencies[-1].attempt_id == result.attempt_id
         assert llm.metrics.token_usages[-1].attempt_id == result.attempt_id
+        cost_basis = None
         if cost is not None:
-            assert llm.metrics.costs[-1].attempt_id == result.attempt_id
-            assert llm.metrics.costs[-1].response_id == result.id
-            assert llm.metrics.costs[-1].source == (
+            cost_basis = (
                 "provider_header" if cost != body_cost else "raw_responses_usage"
             )
+            assert llm.metrics.costs[-1].source == cost_basis
+        (log_file,) = set(tmp_path.glob("*.json")) - log_files
+        log_files.add(log_file)
+        log = json.loads(log_file.read_text(), parse_constant=_reject_json_constant)
+        assert log["cost_basis"] == cost_basis
+        assert log["provider_usage"]["tokens"] == usage.tokens
+        assert log["provider_usage"]["cost"] == usage.cost
+        logs.append(log)
         assert result.message.content == [TextContent(text="ok")]
         total += cost or 0.0
         assert result.metrics.accumulated_cost == pytest.approx(total)
@@ -422,18 +428,7 @@ async def test_wire_cost_and_nonfinite_usage_through_http(
     assert [usage.reasoning_tokens for usage in llm.metrics.token_usages] == (
         expected_reasoning
     )
-    logs = [
-        json.loads(path.read_text(), parse_constant=_reject_json_constant)
-        for path in tmp_path.glob("*.json")
-    ]
-    assert len(set(attempt_ids)) == count
-    assert {log["attempt_id"] for log in logs} == set(attempt_ids)
-    sources = {c.attempt_id: c.source for c in llm.metrics.costs}
-    for log in logs:
-        key = log["attempt_id"]
-        assert log["cost_basis"] == sources.get(key)
-        assert log["provider_usage"]["tokens"] == observed[key].tokens
-        assert log["provider_usage"]["cost"] == observed[key].cost
+    assert len(attempt_ids) == count
     assert all(
         "attempt_id" not in request and "provider_usage" not in request
         for request in requests

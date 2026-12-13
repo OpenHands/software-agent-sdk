@@ -118,9 +118,9 @@ the original bytes except when handling a refused row.
 reported in usage, or LiteLLM pricing), `configured_token_rates`,
 `ambiguous_responses_usage`, or null when there is no cost.
 
-The SDK assigns an `attempt_id` for every model attempt, even with capture off.
-Use it to join a request, its stream, reply and outcome. The event body
-keeps the same ID in `llm_attempt_id`. Providers
+Chat and Responses attempts receive an SDK `attempt_id` with capture on or off.
+Use it to join a request, its stream, reply and outcome. Each direct output event
+carries the same ID in `llm_attempt_id`. Providers
 can reuse response and tool-call IDs. Join tool execution to its action event
 by `action_id` within the conversation. Follow that event's `attempt_id` to
 find the provider reply. A missing link is unknown. The configured model at
