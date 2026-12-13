@@ -190,3 +190,43 @@ In the event-store bucket, never touching event objects:
   missing payloads, `capture_gap` rows. Several captures are not a problem.
 - `tests/agent_server/fixtures/trajectory/*.ndjson` are golden journals made by a
   real capture (tool call, retry, streamed call, `spool_lost`, fork).
+
+### Project LLM attempts and tool results locally
+
+```python
+from pathlib import Path
+
+from openhands.sdk.trajectory.journal import iter_rows
+from openhands.sdk.trajectory.projection import project_spans
+
+for span in project_spans(iter_rows(Path("capture.sqlite3"))):
+    print(span.name, span.status.status_code)
+```
+
+Pass one ordered v1 capture per call. Empty input yields no spans. Otherwise,
+the first row must be a `capture_start` with `conversation_id` and `capture_id`.
+If that row was rejected or either ID is missing, projection raises
+`ValueError` because the remaining rows cannot establish stable identities.
+
+The projector reads the entire capture
+before yielding OpenTelemetry `ReadableSpan` objects in first-seen order. It
+keeps payloads and operation metadata in memory. It sends nothing over the
+network. Span attributes can contain private journal content.
+
+Each conversation and capture pair identifies a trace. Within it, the
+operation's conversation, type and attempt or action ID identify a span.
+Retries get separate spans. Each operation's timestamps advance in sequence
+order. If the clock moves backwards, the previous timestamp is reused.
+Lone surrogates in span names and text attributes are escaped for OTLP.
+
+Missing end rows give an operation the status `incomplete`. A missing start
+row sets `openhands.missing_start`. A completed LLM attempt with no response
+row sets `openhands.missing_response`. An open capture sets
+`openhands.capture_open`. These flags preserve the recorded execution status.
+
+The projector sets `openhands.missing_payload` only when it cannot find a
+referenced payload needed to populate a span attribute. It does not check
+the raw stream fragments or the original cost header.
+
+Stream events include the fragment count and truncation flag. Other row
+kinds, including gaps and forks, do not yet produce spans or events.
