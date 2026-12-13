@@ -175,7 +175,14 @@ def _replacement(row: Row, reason: str, error_type: str | None = None) -> Row:
         data = {**row.data, "raw_response": None, "raw_response_omitted": reason}
         return Row(row.kind, data, row.run_id, row.id, row.time)
     data = {"kind": reason, "error_type": error_type, "row_kind": row.kind}
-    for key in ("conversation_id", "attempt_id", "event_index", "offset", "count"):
+    for key in (
+        "conversation_id",
+        "attempt_id",
+        "event_index",
+        "event_seq",
+        "offset",
+        "count",
+    ):
         if key in row.data:
             data[key] = row.data[key]
     return Row("capture_gap", data, row.run_id, row.id, row.time)
@@ -562,9 +569,13 @@ class JournalWriter:
                 start.data["capture_id"] = journal.path.stem
                 first.append(start)
             if reopened:
-                first.append(
-                    gap("unclean_reopen", sdk_version=start.data.get("sdk_version"))
-                )
+                checkpoint = {
+                    k: v
+                    for k, v in start.data.items()
+                    if k.startswith("initial_")
+                    or k in ("sdk_version", "configured_model")
+                }
+                first.append(gap("unclean_reopen", **checkpoint))
             self._queue_first(first, lost)
         except BaseException:
             journal.close()

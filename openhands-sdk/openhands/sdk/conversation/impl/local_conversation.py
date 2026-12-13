@@ -584,7 +584,7 @@ class LocalConversation(BaseConversation):
             else:
                 e = self._state._stamp_parent_id(e)
                 index = self._state.append_event(e)
-                self._trajectory.event(e, event_index=index)
+                self._trajectory.event(e, event_index=index, state=self._state)
 
         def _track_last_user_message(e):
             # Track user MessageEvent IDs here so hook callbacks (which may

@@ -215,6 +215,11 @@ async def test_responses_journal_binds_reported_usage(
     assert first["attempt_id"] != second["attempt_id"]
     assert first["cost"] == 0.03
     assert first["cost_basis"] == "provider_header"
+    payloads = {
+        key: value for row in captured for key, value in row["payloads"].items()
+    }
+    assert payloads[first["cost_header"]["$payload"]] == "0.03"
+    assert second["cost_header"] is None
     assert first["reported_usage_cost"] == 0.04
     assert second["cost"] == 0.05
     assert second["cost_basis"] == "raw_responses_usage"

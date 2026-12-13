@@ -99,10 +99,10 @@ the original bytes except when handling a refused row.
 
 | Kind | `data` |
 | --- | --- |
-| `capture_start` | `conversation_id`, `capture_id`, `sdk_version`, `reason` (`new`, `resume`), `configured_model`, `initial_event_count` |
-| `capture_end` | `execution_status`, `leaf_event_id`, `event_count` when conversation state is available |
+| `capture_start` | `conversation_id`, `capture_id`, `sdk_version`, `reason` (`new`, `resume`), `configured_model`, initial checkpoint |
+| `capture_end` | Closing checkpoint (`execution_status`, `leaf_event_id`, `event_count`, `last_event_seq`, `sdk_metrics`) when conversation state is available |
 | `run_start` / `run_end` | `run_end.status`: the conversation's execution status, `error` or `cancelled` |
-| `event` | `event_id`, `event_kind`, `event_index` (zero-based position in the conversation log), `attempt_id` for direct model outputs, `body` (the event as persisted). Row id `event:<event_id>` or `child_event:<conversation_id>:<event_id>` |
+| `event` | `event_id`, `event_kind`, `event_index` (zero-based position in the loaded log), `event_seq` (durable log sequence), `attempt_id` for direct model outputs, `body` (the event as persisted). Row id `event:<event_id>` or `child_event:<conversation_id>:<event_id>` |
 | `fork` | `source_conversation_id` (hex), `from_event_id` (null for a whole-conversation fork) |
 | `attempt_start` | `attempt_id`, `request_id` (shared by retries), `attempt` (1, 2 …), `usage_id` (the calling LLM's role), `adapter` (`chat`, `responses`, `decision`), `params`, `omitted_params` (names of transport fields not recorded, e.g. credentials), `instructions`, `tools`, `input` (one payload per message or item) |
 | `attempt_response` | `attempt_id`, `body`: the response the SDK received |
@@ -111,7 +111,7 @@ the original bytes except when handling a refused row.
 | `tool_start` / `tool_result` | Both carry `action_id` and the provider's `tool_call_id`. Start includes `tool_name`. Result includes `status` (`completed`, `failed`), `error_type`, `results` (the events the tool returned) |
 | `tool_batch_interrupted` | `pending_action_ids`: actions without a result when the batch was interrupted |
 | `tool_late_result` | `action_id`: its completion arrived after the interrupt and was discarded |
-| `child_operation` | `child_conversation_id`, `action_id` (the tool call that started it, if any), `configured_model`, `initial_event_count` |
+| `child_operation` | `child_conversation_id`, `action_id` (the tool call that started it, if any), `configured_model`, initial checkpoint |
 | `capture_gap` | `kind`, `error_type`, for replaced rows `row_kind`, for `row_rejected` the HTTP `status`, for `journal_lost` the `lost_capture_id` |
 
 `cost_source` is `provider_header`, `usage_or_pricing` (a cost the provider
@@ -126,8 +126,19 @@ load, requested model in `params`, and reply model may legitimately differ.
 `response_id` and `response_model` describe the adapter response.
 `provider_response_id` and `provider_model` preserve the provider's labels
 when an observed reply can be matched, even if the adapter rewrites them.
-Check the event indices for each conversation against the counts recorded
-on load and close. A clean close can follow an interrupted or failed run.
+
+The initial checkpoint on `capture_start`, `child_operation` or
+`unclean_reopen` uses the closing checkpoint's field names prefixed with
+`initial_`. Compare the previous close with each load. After an event file
+is lost, the surviving events can change index on reload. Use `event_seq`
+to order them across captures. Compare `event_index` with `initial_event_count`
+and `event_count` within one load. A clean close can follow a failed run.
+
+`sdk_metrics` contains cumulative SDK `cost` and `usage` alongside the numbers
+of recorded entries for responses, costs and tokens. A zero total without
+any corresponding entries stays null. Compare checkpoints to detect resets
+or missing attempts. Never sum totals across loads or treat these SDK
+values as provider-confirmed charges.
 
 Concatenate a stream's rows in journal order and check
 each `offset` and the final `fragment_count`. The writer receives a batch

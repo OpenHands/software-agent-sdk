@@ -194,11 +194,11 @@ async def test_events_link_exact_attempts_despite_reused_ids(
     start = captured[0]["data"]
     assert start["configured_model"] == "openai/gpt-4o-mini"
     assert start["initial_event_count"] == 0
-    assert captured[-1]["data"] == {
-        "event_count": len(persisted),
-        "execution_status": status,
-        "leaf_event_id": leaf,
-    }
+    summary = captured[-1]["data"]
+    assert summary["event_count"] == len(persisted)
+    assert summary["execution_status"] == status
+    assert summary["leaf_event_id"] == leaf
+    assert summary["last_event_seq"] == len(persisted) - 1
     complete = [
         r["data"]
         for r in captured
@@ -206,6 +206,11 @@ async def test_events_link_exact_attempts_despite_reused_ids(
     ]
     assert len(complete) == 3
     assert {attempt["response_id"] for attempt in complete} == {"chatcmpl-0"}
+    metrics = summary["sdk_metrics"]
+    assert metrics["cost_entries"] == metrics["token_entries"] == 3
+    assert metrics["cost"] == pytest.approx(sum(a["cost"] for a in complete))
+    assert metrics["usage"]["prompt_tokens"] == 33
+    assert metrics["usage"]["completion_tokens"] == 9
     events = [r["data"] for r in captured if r["kind"] == "event"]
     assert sorted(e["event_index"] for e in events) == list(range(len(persisted)))
     links = []
@@ -754,6 +759,7 @@ def test_resume_starts_a_new_capture(provider, tmp_path, spool, lose):
         conversation.send_message("One.")
         conversation.run()
     (old,) = journals(spool, conversation_id)
+    previous = rows(old)[-1]["data"]
     if lose != "nothing":
         for path in old.parent.iterdir():
             path.unlink()
@@ -768,7 +774,52 @@ def test_resume_starts_a_new_capture(provider, tmp_path, spool, lose):
     journal_rows = rows(new)
     assert journal_rows[0]["kind"] == "capture_start"
     assert journal_rows[0]["data"]["reason"] == "resume"
+    start = journal_rows[0]["data"]
+    assert start["initial_sdk_metrics"] == previous["sdk_metrics"]
+    assert start["initial_leaf_event_id"] == previous["leaf_event_id"]
+    assert start["initial_last_event_seq"] == previous["last_event_seq"]
+    assert start["initial_sdk_metrics"]["cost_entries"] == 1
+    assert journal_rows[-1]["data"]["sdk_metrics"]["cost_entries"] == 2
     assert ("capture_gap:spool_lost" in kinds(journal_rows)) == (lose == "folder")
+
+
+def test_durable_sequence_survives_a_missing_event_file(provider, tmp_path, spool):
+    conversation_id = uuid4()
+    provider.script(text_reply("first"))
+    with opened(provider, tmp_path, conversation_id) as conversation:
+        conversation.send_message("One.")
+        conversation.run()
+        original_count = len(conversation.state.events)
+    (old,) = journals(spool, conversation_id)
+    (lost,) = (tmp_path / "conversations").rglob("event-00001-*")
+    lost.unlink()
+    with opened(provider, tmp_path, conversation_id) as conversation:
+        conversation.send_message("Two.")
+
+    (new,) = set(journals(spool, conversation_id)) - {old}
+    captured = rows(new)
+    start = captured[0]["data"]
+    assert start["initial_event_count"] == original_count - 1
+    assert start["initial_last_event_seq"] == original_count - 1
+    event = next(r["data"] for r in captured if r["kind"] == "event")
+    assert event["event_index"] == original_count - 1
+    assert event["event_seq"] == original_count
+    assert captured[-1]["data"]["last_event_seq"] == original_count
+
+
+def test_metrics_differentiate_missing_from_explicit_zero(provider, tmp_path, spool):
+    conversation_id = uuid4()
+    provider.script(text_reply("first", cost="0"))
+    with opened(provider, tmp_path, conversation_id) as conversation:
+        conversation.send_message("One.")
+        conversation.run()
+    captured = rows(journals(spool, conversation_id)[0])
+    start = captured[0]["data"]["initial_sdk_metrics"]
+    end = captured[-1]["data"]["sdk_metrics"]
+    assert start["cost_entries"] == 0
+    assert start["cost"] is start["usage"] is None
+    assert end["cost_entries"] == 1
+    assert end["cost"] == 0.0
 
 
 async def test_interrupted_batch_records_late_results(tmp_path, spool):

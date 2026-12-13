@@ -86,6 +86,46 @@ def capture_enabled() -> bool:
     return bool(os.environ.get(SPOOL_ENV)) and sys.platform != "win32"
 
 
+def _checkpoint(state: ConversationState | None) -> dict[str, Any]:
+    if state is None:
+        return {}
+    summary: dict[str, Any] = {}
+    try:
+        events = state.events
+        summary.update(
+            execution_status=state.execution_status.value,
+            leaf_event_id=state.leaf_event_id,
+            event_count=len(events),
+            last_event_seq=events.get_seq(-1) if events else None,
+        )
+        metrics = state.stats.get_combined_metrics()
+        cost = metrics.accumulated_cost
+        tokens = metrics.accumulated_token_usage
+        usage = (
+            tokens.model_dump(
+                include={
+                    "prompt_tokens",
+                    "completion_tokens",
+                    "cache_read_tokens",
+                    "cache_write_tokens",
+                    "reasoning_tokens",
+                }
+            )
+            if tokens is not None
+            else {}
+        )
+        summary["sdk_metrics"] = {
+            "response_entries": len(metrics.response_latencies),
+            "cost_entries": len(metrics.costs),
+            "token_entries": len(metrics.token_usages),
+            "cost": cost if math.isfinite(cost) and (metrics.costs or cost) else None,
+            "usage": usage if metrics.token_usages or any(usage.values()) else None,
+        }
+    except Exception as error:
+        logger.warning("Incomplete trajectory checkpoint (%s)", type(error).__name__)
+    return summary
+
+
 def _guarded[S: TrajectoryCapture | _Attempt, **P, R](
     method: Callable[Concatenate[S, P], R],
 ) -> Callable[Concatenate[S, P], R | None]:
@@ -132,14 +172,9 @@ class TrajectoryCapture:
             return None
         parent = _CAPTURE.get()
         try:
-            metadata = (
-                {
-                    "configured_model": state.agent.llm.model,
-                    "initial_event_count": len(state.events),
-                }
-                if state is not None
-                else {}
-            )
+            metadata = {f"initial_{k}": v for k, v in _checkpoint(state).items()}
+            if state is not None:
+                metadata["configured_model"] = state.agent.llm.model
             if delegated and parent is not None:
                 return parent._delegate(conversation_id, metadata)
             conversation_hex = uuid.UUID(conversation_id).hex
@@ -163,16 +198,7 @@ class TrajectoryCapture:
 
     def close(self, state: ConversationState | None = None) -> None:
         if self._conversation_id is None:
-            summary = (
-                {
-                    "execution_status": state.execution_status.value,
-                    "leaf_event_id": state.leaf_event_id,
-                    "event_count": len(state.events),
-                }
-                if state is not None
-                else {}
-            )
-            self._writer.close(summary)
+            self._writer.close(_checkpoint(state))
 
     def _record(
         self, kind: str, data: dict[str, Any], row_id: str | None = None
@@ -197,7 +223,13 @@ class TrajectoryCapture:
         return TrajectoryCapture(self._writer, child)
 
     @_guarded
-    def event(self, event: Event, *, event_index: int | None = None) -> None:
+    def event(
+        self,
+        event: Event,
+        *,
+        event_index: int | None = None,
+        state: ConversationState | None = None,
+    ) -> None:
         origin = _EVENT_ORIGIN.get()
         attempt_id = None
         if origin is not None and origin[:2] == (self, event.id):
@@ -209,6 +241,9 @@ class TrajectoryCapture:
                 "event_id": event.id,
                 "event_kind": type(event).__name__,
                 "event_index": event_index,
+                "event_seq": state.events.get_seq(event_index)
+                if state is not None and event_index is not None
+                else None,
                 "attempt_id": attempt_id,
                 "body": Payload(event),
             },
