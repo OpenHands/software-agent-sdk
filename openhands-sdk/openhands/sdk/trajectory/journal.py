@@ -1,6 +1,7 @@
 """One SQLite journal per capture, written by one thread (see README.md)."""
 
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -213,11 +214,17 @@ def _lock_folder(folder: Path) -> int | None:
 class Journal:
     """The writable journal of one capture; holds its lock until closed."""
 
-    def __init__(self, path: Path, lock_fd: int) -> None:
+    def __init__(self, path: Path, lock_fd: int, *, reopen: bool = False) -> None:
         self.path = path
         self._lock_fd = lock_fd
         try:
-            self._db = sqlite3.connect(path, isolation_level=None, timeout=5.0)
+            mode = "rw" if reopen else "rwc"
+            self._db = sqlite3.connect(
+                f"{path.absolute().as_uri()}?mode={mode}",
+                uri=True,
+                isolation_level=None,
+                timeout=5.0,
+            )
         except BaseException:
             os.close(lock_fd)
             raise
@@ -225,13 +232,16 @@ class Journal:
             self._db.execute("PRAGMA journal_mode = WAL")
             self._db.execute("PRAGMA synchronous = FULL")
             self._db.executescript(_SCHEMA)
-            self.last_seq: int = self._db.execute(
-                "SELECT COALESCE(MAX(seq), 0) FROM rows"
-            ).fetchone()[0]
             self._file = _file_id(path)
         except BaseException:
             self.close()
             raise
+
+    def tail(self) -> tuple[int, str | None]:
+        row = self._db.execute(
+            "SELECT seq, kind FROM rows ORDER BY seq DESC LIMIT 1"
+        ).fetchone()
+        return (row[0], row[1]) if row else (0, None)
 
     def moved(self) -> bool:
         """Whether the path no longer names this journal's file."""
@@ -242,12 +252,14 @@ class Journal:
 
     def write(self, rows: Sequence[Row]) -> None:
         db = self._db
-        seq = self.last_seq
         db.execute("BEGIN IMMEDIATE")
         try:
+            seq, kind = self.tail()
             for row in rows:
                 if db.execute("SELECT 1 FROM rows WHERE id = ?", (row.id,)).fetchone():
                     continue
+                if kind == "capture_end":
+                    raise ValueError("Cannot append to a closed trajectory journal")
                 seq += 1
                 kind, body, hashes = self._encode(seq, row)
                 db.execute(
@@ -262,7 +274,6 @@ class Journal:
             if db.in_transaction:
                 db.execute("ROLLBACK")
             raise
-        self.last_seq = seq
 
     def _encode(self, seq: int, row: Row) -> tuple[str, bytes, list[str]]:
         bodies: dict[str, bytes] = {}
@@ -356,6 +367,7 @@ def rejected(body: bytes, status: int | None) -> bytes:
 
 
 _CLOSING: set["JournalWriter"] = set()
+_WRITER_ORDER = itertools.count()
 
 
 class JournalWriter:
@@ -373,6 +385,7 @@ class JournalWriter:
         self._spool = spool
         self._folder = spool / conversation_hex
         self._start = Row("capture_start", start)
+        self._markers: dict[str, Path] = {}
         self._resumed = resumed
         try:
             self._max_bytes = int(os.environ[SPOOL_MAX_BYTES_ENV])
@@ -380,6 +393,7 @@ class JournalWriter:
             self._max_bytes = _DEFAULT_SPOOL_MAX_BYTES
         self._unchecked = _CHECK_BYTES
         self._pid = os.getpid()
+        self._order = next(_WRITER_ORDER)
         self._closing = False
         self._cond = threading.Condition()
         self._queue: deque[Row] = deque()
@@ -472,7 +486,7 @@ class JournalWriter:
     def _open(self) -> Journal | None:
         """Wait for this process's closing writers, then lock and open a journal."""
         for writer in list(_CLOSING):
-            if writer is not self and writer._folder == self._folder:
+            if writer._order < self._order and writer._folder == self._folder:
                 writer._thread.join(_CLOSE_SECONDS)
         existed = self._folder.is_dir()
         self._folder.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -492,10 +506,9 @@ class JournalWriter:
         return None
 
     def _open_locked(self, *, lost: bool) -> Journal | None:
-        start = self._start
         for path in sorted(self._folder.glob("*.sqlite3")):
             try:
-                seq, kind = last_row(path)
+                _, kind = last_row(path)
             except sqlite3.Error as error:
                 if not path.exists():
                     continue
@@ -509,17 +522,39 @@ class JournalWriter:
             fd = lock(path.with_suffix(".lock"))
             if fd is None:
                 return None
-            journal = Journal(path, fd)
-            first = [gap("unclean_reopen", sdk_version=start.data.get("sdk_version"))]
-            if not seq:
-                start.data["capture_id"] = path.stem
-                first.insert(0, start)
-            self._queue_first(first, lost)
-            return journal
+            if not path.exists():
+                try:
+                    path.with_suffix(".lock").unlink(missing_ok=True)
+                finally:
+                    os.close(fd)
+                continue
+            journal = Journal(path, fd, reopen=True)
+            if self._prepare(journal, lost, reopened=True):
+                return journal
         journal = self._create()
-        start.data["capture_id"] = journal.path.stem
-        self._queue_first([start], lost)
+        self._prepare(journal, lost, reopened=False)
         return journal
+
+    def _prepare(self, journal: Journal, lost: bool, *, reopened: bool) -> bool:
+        start = self._start
+        try:
+            seq, kind = journal.tail()
+            if kind == "capture_end":
+                journal.close()
+                return False
+            first = []
+            if not seq:
+                start.data["capture_id"] = journal.path.stem
+                first.append(start)
+            if reopened:
+                first.append(
+                    gap("unclean_reopen", sdk_version=start.data.get("sdk_version"))
+                )
+            self._queue_first(first, lost)
+        except BaseException:
+            journal.close()
+            raise
+        return True
 
     def _create(self) -> Journal:
         capture_id = uuid.uuid4().hex
@@ -530,15 +565,20 @@ class JournalWriter:
     def _queue_first(self, rows: list[Row], lost: bool) -> None:
         markers = list(self._folder.glob(f"*{_NOT_CAPTURED}"))
         rows += [gap("spool_lost")] if lost else []
-        rows += [gap("load_not_captured") for _ in markers]
-        rows += [gap("journal_lost", lost_capture_id=c) for c in _orphans(self._folder)]
+        for marker in [*markers, *_orphans(self._folder)]:
+            row = (
+                gap("load_not_captured")
+                if marker.suffix == _NOT_CAPTURED
+                else gap("journal_lost", lost_capture_id=marker.stem)
+            )
+            row.id = hashlib.sha256(os.fsencode(marker.name)).hexdigest()[:32]
+            self._markers[row.id] = marker
+            rows.append(row)
         for row in rows:
             row.time = self._start.time
         with self._cond:
             self._queue.extendleft(reversed(rows))
             self._bytes += sum(row.size for row in rows)
-        for marker in markers:
-            marker.unlink(missing_ok=True)
 
     def _next_batch(self) -> list[Row] | None:
         with self._cond:
@@ -564,13 +604,38 @@ class JournalWriter:
             if self.enabled and self._over_budget(rows):
                 kind = "spool_full"
             else:
-                journal.write(rows)
+                self._commit(journal, rows)
         except Exception as failure:
             full = _error_name(failure) == "SQLITE_FULL"
             kind, error = "spool_full" if full else "writer_failed", failure
         if kind is None:
             return journal, []
         return journal, self._stop(journal, kind, error, rows)
+
+    def _commit(self, journal: Journal, rows: list[Row]) -> None:
+        deadline = time.monotonic() + 2.0
+        for delay in (0.02, 0.1, None):
+            try:
+                journal.write(rows)
+                break
+            except sqlite3.OperationalError as error:
+                name = _error_name(error)
+                transient = not name or name.startswith(
+                    ("SQLITE_BUSY", "SQLITE_LOCKED", "SQLITE_IOERR")
+                )
+                if (
+                    delay is None
+                    or journal.moved()
+                    or time.monotonic() >= deadline
+                    or not transient
+                ):
+                    raise
+                time.sleep(delay)
+        if self._markers:
+            for row in rows:
+                if marker := self._markers.pop(row.id, None):
+                    with suppress(OSError):
+                        marker.unlink(missing_ok=True)
 
     def _replace(self, lost: Journal, rows: list[Row]) -> tuple[Journal, list[Row]]:
         """Continue in a new capture whose first rows record the lost journal."""
@@ -630,7 +695,7 @@ class JournalWriter:
         if stopping or len(owed) + len(end) < len(rows):
             owed.append(gap(kind, error))
         try:
-            journal.write([*owed, *end])
+            self._commit(journal, [*owed, *end])
         except Exception as retry_error:
             logger.error(
                 "Could not record the gap in %s (%s)%s",
@@ -664,9 +729,14 @@ def set_aside(path: Path, suffix: str, *, held_ok: bool = False) -> bool:
     try:
         if not path.exists():
             return False
-        for name in (path.name, f"{path.name}-wal", f"{path.name}-shm"):
+        target = f"{path.name}.{suffix}"
+        if path.with_name(target).exists():
+            target = f"{path.name}.{uuid.uuid4().hex}.{suffix}"
+        for sidecar in ("", "-wal", "-shm"):
             with suppress(FileNotFoundError):
-                path.with_name(name).rename(path.with_name(f"{name}.{suffix}"))
+                path.with_name(path.name + sidecar).rename(
+                    path.with_name(target + sidecar)
+                )
         return True
     finally:
         if fd is not None:
@@ -674,8 +744,8 @@ def set_aside(path: Path, suffix: str, *, held_ok: bool = False) -> bool:
             os.close(fd)
 
 
-def _orphans(folder: Path) -> list[str]:
-    """Delete the locks no writer holds of journals that are gone; return their ids."""
+def _orphans(folder: Path) -> list[Path]:
+    """Find unheld locks whose journals have disappeared."""
     found = []
     for path in folder.glob("*.lock"):
         try:
@@ -686,8 +756,7 @@ def _orphans(folder: Path) -> list[str]:
             continue
         try:
             if not path.with_suffix(".sqlite3").exists():
-                path.unlink()
-                found.append(path.stem)
+                found.append(path)
         finally:
             os.close(fd)
     return found

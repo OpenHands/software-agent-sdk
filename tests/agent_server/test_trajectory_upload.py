@@ -280,6 +280,7 @@ async def test_cloud_ahead_moves_a_live_writer_to_a_new_capture(
 
     assert "Cloud holds rows 1..9" in caplog.text
     assert held.exists()
+    assert kinds(rows(held)) == ["capture_start", "event", "event"]
     (new_key,) = receiver.captures.keys() - {key}
     stored = [json.loads(row) for row in receiver.captures[new_key].rows()]
     assert kinds(stored) == [

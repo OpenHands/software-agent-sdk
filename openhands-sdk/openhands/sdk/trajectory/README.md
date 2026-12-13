@@ -13,13 +13,15 @@ private.
 - One SQLite (WAL) journal per capture:
   `<spool>/<conversation_hex>/<capture_hex>.sqlite3`. The writer holds an
   exclusive `flock` on `<capture_hex>.lock` for the capture's lifetime. A load
-  first waits (up to 10 s) for this process's closing writer of the same
+  first waits (up to 10 s) for this process's older closing writer of the same
   conversation; if another writer still holds the journal, that load is not
   captured: a warning names the conversation and a `*.not_captured` marker
   becomes `capture_gap{kind:"load_not_captured"}` in the next capture.
 - Rows are immutable and numbered `seq` = 1, 2, 3 … without gaps; each has an
   idempotent `id`. One writer thread per capture opens the journal and commits
-  the rows; recording never waits for the disk and never raises into the agent.
+  the rows. Recording never waits for the disk. The writer retries a short
+  burst of transient SQLite failures with the same row IDs. Only committed
+  rows survive a process kill. An interrupted write can lose the queued tail.
 - A conversation has one capture per load: it lasts from the load to the close,
   which writes `capture_end`, and records only what happens during that load.
   Several captures per conversation are normal; consumers order them by
@@ -44,7 +46,9 @@ private.
   capture whose first rows are `capture_start` and
   `capture_gap{kind:"journal_lost", lost_capture_id}`. On load, a `*.lock` that
   no writer holds and whose journal is gone records the same gap in the new
-  capture, once.
+  capture, once. The writer removes loss markers after committing their gaps.
+  When setting a journal aside, it keeps the SQLite write-ahead log and
+  shared-memory files under names matching the renamed database.
 - A fork records a `fork` row and then only its own new rows: the copied
   history lives in the source conversation's captures.
 - Sub-agent and agent-hook conversations record into their parent's journal:
