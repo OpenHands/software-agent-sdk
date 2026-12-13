@@ -16,6 +16,7 @@ from openhands.sdk.conversation.state import (
     ConversationExecutionStatus,
     ConversationState,
 )
+from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.event.llm_convertible import MessageEvent
 from openhands.sdk.llm import Message, MessageToolCall, TextContent, llm_profile_store
 from openhands.sdk.llm.llm_profile_store import LLMProfileStore
@@ -1068,3 +1069,333 @@ def test_added_model_router_route_survives_profile_change(tmp_path):
     assert reloaded.agent.llm.llms_for_routing["reviewer"].model == (
         "reviewer-model-v1"
     )
+
+
+def test_switch_llm_before_first_message_records_stats_and_matches_post_switch(
+    tmp_path, monkeypatch
+):
+    """#5639: switch_llm before first message registers stats like post-switch."""
+
+    def _fake_completion(**kwargs):
+        return create_mock_litellm_response(
+            content="ok",
+            model=kwargs["model"],
+            prompt_tokens=120,
+            completion_tokens=30,
+        )
+
+    monkeypatch.setattr("openhands.sdk.llm.llm.litellm_completion", _fake_completion)
+
+    # Pre-first-message switch
+    pre_conv = LocalConversation(
+        agent=Agent(
+            llm=LLM(model="gpt-4o", api_key=SecretStr("k"), usage_id="default"),
+            tools=[],
+        ),
+        workspace=tmp_path,
+        visualizer=None,
+    )
+    pre_conv.switch_llm(LLM(model="gpt-4o", api_key=SecretStr("k"), usage_id="early"))
+    assert "early" in pre_conv.conversation_stats.usage_to_metrics
+    metrics_before_init = pre_conv.conversation_stats.usage_to_metrics["early"]
+
+    pre_conv.send_message("hi")
+    pre_conv.run()
+
+    pre_metrics = pre_conv.conversation_stats.usage_to_metrics["early"]
+    assert pre_metrics is metrics_before_init
+    assert pre_metrics.accumulated_token_usage is not None
+    assert pre_metrics.accumulated_token_usage.prompt_tokens == 120
+    assert pre_metrics.accumulated_cost > 0
+    assert pre_conv.conversation_stats.get_combined_metrics().accumulated_cost == (
+        pytest.approx(pre_metrics.accumulated_cost)
+    )
+
+    # Post-first-message switch ordering parity for the switched usage_id
+    post_conv = LocalConversation(
+        agent=Agent(
+            llm=LLM(model="gpt-4o", api_key=SecretStr("k"), usage_id="default"),
+            tools=[],
+        ),
+        workspace=tmp_path,
+        visualizer=None,
+    )
+    post_conv.send_message("first")
+    post_conv.run()
+    post_conv.switch_llm(LLM(model="gpt-4o", api_key=SecretStr("k"), usage_id="early"))
+    post_conv.send_message("second")
+    post_conv.run()
+
+    post_metrics = post_conv.conversation_stats.usage_to_metrics["early"]
+    assert post_metrics.accumulated_token_usage is not None
+    assert post_metrics.accumulated_token_usage.prompt_tokens == (
+        pre_metrics.accumulated_token_usage.prompt_tokens
+    )
+    assert post_metrics.accumulated_cost == pytest.approx(pre_metrics.accumulated_cost)
+
+
+def test_switch_profile_before_first_message_records_stats(tmp_path, monkeypatch):
+    """#5639: switch_profile before first message records usage under profile:<name>."""
+    profile_dir = tmp_path / "profiles"
+    LLMProfileStore(profile_dir).save(
+        "fast", LLM(model="gpt-4o", api_key=SecretStr("k"))
+    )
+
+    def _fake_completion(**kwargs):
+        return create_mock_litellm_response(
+            content="ok",
+            model=kwargs["model"],
+            prompt_tokens=80,
+            completion_tokens=20,
+        )
+
+    monkeypatch.setattr("openhands.sdk.llm.llm.litellm_completion", _fake_completion)
+
+    conv = LocalConversation(
+        agent=Agent(
+            llm=LLM(model="gpt-4o", api_key=SecretStr("k"), usage_id="default"),
+            tools=[],
+        ),
+        workspace=tmp_path,
+        profile_store_dir=profile_dir,
+        visualizer=None,
+    )
+    conv.switch_profile("fast")
+    conv.send_message("hi")
+    conv.run()
+
+    assert "profile:fast" in conv.conversation_stats.usage_to_metrics
+    metrics = conv.conversation_stats.usage_to_metrics["profile:fast"]
+    assert metrics.accumulated_token_usage is not None
+    assert metrics.accumulated_token_usage.prompt_tokens == 80
+    assert metrics.accumulated_cost > 0
+    assert conv.conversation_stats.get_combined_metrics().accumulated_cost == (
+        pytest.approx(metrics.accumulated_cost)
+    )
+
+
+def test_add_model_router_route_before_first_message_records_stats(
+    tmp_path, monkeypatch
+):
+    """#5639: model-router route added and pinned before first message records stats."""
+    profile_dir = tmp_path / "profiles"
+    LLMProfileStore(profile_dir).save(
+        "reviewer", LLM(model="gpt-4o", api_key=SecretStr("k"))
+    )
+
+    def _fake_completion(**kwargs):
+        return create_mock_litellm_response(
+            content="ok",
+            model=kwargs["model"],
+            prompt_tokens=64,
+            completion_tokens=16,
+        )
+
+    monkeypatch.setattr("openhands.sdk.llm.llm.litellm_completion", _fake_completion)
+
+    conv = LocalConversation(
+        agent=Agent(
+            llm=LLM(model="gpt-4o", api_key=SecretStr("k"), usage_id="default"),
+            tools=[],
+        ),
+        workspace=tmp_path,
+        profile_store_dir=profile_dir,
+        visualizer=None,
+    )
+    conv.add_model_router_route("reviewer")
+    conv.switch_routed_llm("reviewer")
+    conv.send_message("hi")
+    conv.run()
+
+    assert "profile:reviewer" in conv.conversation_stats.usage_to_metrics
+    metrics = conv.conversation_stats.usage_to_metrics["profile:reviewer"]
+    assert metrics.accumulated_token_usage is not None
+    assert metrics.accumulated_token_usage.prompt_tokens == 64
+    assert metrics.accumulated_cost > 0
+    assert conv.conversation_stats.get_combined_metrics().accumulated_cost == (
+        pytest.approx(metrics.accumulated_cost)
+    )
+
+
+def test_direct_llm_registry_add_before_first_message_records_stats(tmp_path):
+    """#5639: direct llm_registry.add before first message wires into stats."""
+    conv = LocalConversation(
+        agent=Agent(
+            llm=LLM(model="gpt-4o", api_key=SecretStr("k"), usage_id="default"),
+            tools=[],
+        ),
+        workspace=tmp_path,
+        visualizer=None,
+    )
+    secondary = LLM(model="gpt-4o", api_key=SecretStr("k"), usage_id="secondary")
+    conv.llm_registry.add(secondary)
+    secondary.metrics.add_cost(0.14)
+
+    assert "secondary" in conv.conversation_stats.usage_to_metrics
+    assert conv.conversation_stats.get_combined_metrics().accumulated_cost == (
+        pytest.approx(0.14)
+    )
+
+    conv.send_message("hi")
+    assert conv.conversation_stats.usage_to_metrics["secondary"] is secondary.metrics
+    assert conv.conversation_stats.get_combined_metrics().accumulated_cost == (
+        pytest.approx(0.14)
+    )
+
+
+def test_switch_llm_before_first_message_enforces_max_budget_per_run(
+    tmp_path, monkeypatch
+):
+    """#5639: spend on a pre-first-message switched LLM counts toward budget cap."""
+    events_received: list = []
+
+    def _fake_completion(**kwargs):
+        from litellm.types.utils import (
+            ChatCompletionMessageToolCall,
+            Choices,
+            Function,
+            Message as LiteLLMMessage,
+            ModelResponse,
+            Usage,
+        )
+
+        # Return an unknown tool call so the loop proceeds to the budget check
+        # instead of terminating as FINISHED on a text-only response.
+        tool_call = ChatCompletionMessageToolCall(
+            id="call_1",
+            type="function",
+            function=Function(name="nonexistent_tool", arguments="{}"),
+        )
+        return ModelResponse(
+            id="resp-budget",
+            choices=[
+                Choices(
+                    finish_reason="tool_calls",
+                    index=0,
+                    message=LiteLLMMessage(
+                        role="assistant",
+                        content=None,
+                        tool_calls=[tool_call],
+                    ),
+                )
+            ],
+            created=1234567890,
+            model=kwargs["model"],
+            object="chat.completion",
+            usage=Usage(prompt_tokens=1000, completion_tokens=500, total_tokens=1500),
+        )
+
+    monkeypatch.setattr("openhands.sdk.llm.llm.litellm_completion", _fake_completion)
+
+    conv = LocalConversation(
+        agent=Agent(
+            llm=LLM(model="gpt-4o", api_key=SecretStr("k"), usage_id="default"),
+            tools=[],
+        ),
+        workspace=tmp_path,
+        visualizer=None,
+        max_iteration_per_run=5,
+        max_budget_per_run=0.0001,
+        callbacks=[events_received.append],
+    )
+    conv.switch_llm(LLM(model="gpt-4o", api_key=SecretStr("k"), usage_id="early"))
+    conv.send_message("hi")
+    conv.run()
+
+    assert conv._budget_exceeded_detail() is not None
+    assert conv.state.execution_status == ConversationExecutionStatus.ERROR
+    budget_errors = [
+        e
+        for e in events_received
+        if isinstance(e, ConversationErrorEvent) and e.code == "MaxBudgetReached"
+    ]
+    assert len(budget_errors) == 1
+    assert "maximum budget limit" in budget_errors[0].detail
+
+
+def test_switch_llm_same_usage_id_before_first_message_preserves_metrics(tmp_path):
+    """#5639: replacing the same usage_id before first message keeps metrics intact."""
+    conv = LocalConversation(
+        agent=Agent(
+            llm=LLM(model="gpt-4o", api_key=SecretStr("k"), usage_id="default"),
+            tools=[],
+        ),
+        workspace=tmp_path,
+        visualizer=None,
+    )
+    conv.switch_llm(LLM(model="gpt-4o", api_key=SecretStr("k"), usage_id="early"))
+    metrics = conv.conversation_stats.usage_to_metrics["early"]
+    metrics.add_cost(0.3)
+
+    conv.switch_llm(LLM(model="gpt-4o-mini", api_key=SecretStr("k"), usage_id="early"))
+    assert conv.conversation_stats.usage_to_metrics["early"] is metrics
+    assert conv.agent.llm.metrics is metrics
+    assert metrics.accumulated_cost == pytest.approx(0.3)
+
+    conv.send_message("hi")
+    assert conv.conversation_stats.usage_to_metrics["early"] is metrics
+    assert metrics.accumulated_cost == pytest.approx(0.3)
+
+
+def test_fork_with_copied_metrics_records_pre_first_message_switch(tmp_path):
+    """#5639: fork(reset_metrics=False) wires copied stats to the fork's registry."""
+    persist_dir = str(tmp_path / "persist")
+    src = LocalConversation(
+        agent=Agent(
+            llm=LLM(model="gpt-4o", api_key=SecretStr("k"), usage_id="default"),
+            tools=[],
+        ),
+        workspace=tmp_path,
+        persistence_dir=persist_dir,
+        visualizer=None,
+    )
+    src.send_message("seed")
+    src.llm_registry.get("default").metrics.add_cost(1.0)
+    with src.state:
+        src.state.tags = {"seeded": "1"}  # trigger autosave of updated stats
+    src_id = src.id
+    src.close()
+
+    # Resume so src._state.stats._restored_usage_ids contains "default".
+    resumed = LocalConversation(
+        agent=None,
+        workspace=tmp_path,
+        persistence_dir=persist_dir,
+        conversation_id=src_id,
+        visualizer=None,
+    )
+    resumed.send_message("resumed")
+    assert "default" in resumed.state.stats._restored_usage_ids
+
+    fork_conv = resumed.fork(reset_metrics=False)
+    try:
+        # 1. Pre-first-message switch to a new usage_id lands in fork stats only.
+        fork_conv.switch_llm(
+            LLM(model="gpt-4o", api_key=SecretStr("k"), usage_id="fork-early")
+        )
+        fork_conv.llm_registry.get("fork-early").metrics.add_cost(0.25)
+
+        assert "fork-early" in fork_conv.conversation_stats.usage_to_metrics
+        assert "fork-early" not in resumed.conversation_stats.usage_to_metrics
+        assert fork_conv.conversation_stats.get_combined_metrics().accumulated_cost == (
+            pytest.approx(1.25)
+        )
+        assert resumed.conversation_stats.get_combined_metrics().accumulated_cost == (
+            pytest.approx(1.0)
+        )
+
+        # 2. Existing copied usage_id also rebinds cleanly after clearing
+        # _restored_usage_ids on the forked stats copy.
+        fork_conv.switch_llm(
+            LLM(model="gpt-4o-mini", api_key=SecretStr("k"), usage_id="default")
+        )
+        fork_conv.llm_registry.get("default").metrics.add_cost(0.5)
+        assert fork_conv.conversation_stats.usage_to_metrics[
+            "default"
+        ].accumulated_cost == pytest.approx(1.5)
+        assert resumed.conversation_stats.usage_to_metrics[
+            "default"
+        ].accumulated_cost == pytest.approx(1.0)
+    finally:
+        fork_conv.close()
+        resumed.close()

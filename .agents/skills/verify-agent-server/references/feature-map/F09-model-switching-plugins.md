@@ -383,7 +383,7 @@ Preconditions:
   what makes forwarding a profile config, which carries `default` (also the
   `LLM` default when `usage_id` is omitted), work on a conversation that has
   received a message.
-- **Switch before the first run (`F09.switch-llm-before-first-run`), known bug.**
+- **Switch before the first run (`F09.switch-llm-before-first-run`).**
   Start from an agent whose model is unreachable, switch to DeepSeek before
   anything ran, then run.
   ```sh
@@ -394,16 +394,11 @@ Preconditions:
   control-agent-server conversation send "$BID" --text 'Reply with the single word: ok' --wait --until finished,error --timeout 240
   control-agent-server api GET "/api/conversations/$BID" --quiet --check execution_status eq finished --check agent.llm.usage_id eq qa-f09-early
   control-agent-server api GET "/api/conversations/$BID" --until-ok 20 --quiet \
-    --check stats.usage_to_metrics.qa-f09-early.accumulated_token_usage.prompt_tokens gt 0 --save F09.switch-llm-before-first-run/stats  # bug: status eq 200 && checks.0.actual eq null
+    --check stats.usage_to_metrics.qa-f09-early.accumulated_token_usage.prompt_tokens gt 0 --save F09.switch-llm-before-first-run/stats
   ```
   The run finishes, which only the switched model can do (the placeholder
-  points at a closed port). Expected: its tokens are recorded under
-  `qa-f09-early`. Today `stats.usage_to_metrics` has only `condenser`: the
-  switch registered the LLM before the registry had its stats subscriber,
-  and agent initialization skips LLMs whose `usage_id` is already
-  registered, so the switched LLM is never added to `ConversationStats` and
-  the conversation's cost and token totals miss every call it makes. The
-  same switch after one message (`F09.switch-llm-encrypted-key`) is counted.
+  points at a closed port), and its tokens are recorded under `qa-f09-early`,
+  matching a switch after one message (`F09.switch-llm-encrypted-key`).
 - **Switch during a running turn (`F09.switch-llm-mid-run`).** Start a run
   whose first action is a 20 s command, switch once that action exists,
   and let the run finish.
@@ -1334,7 +1329,7 @@ Preconditions:
   the last one). After the return to `auto`, the base router routes to its
   first route: the next turn's tokens go to `default`, `flash` does not
   grow, and `last_route_name` is `default`.
-- **A route pinned before the first run (`F09.model-router-before-first-run`), known bug #5639.**
+- **A route pinned before the first run (`F09.model-router-before-first-run`).**
   Start from a placeholder agent whose model is unreachable, add the
   `deepseek-flash` profile as route `flash` and pin it before anything
   ran, then run.
@@ -1349,15 +1344,12 @@ Preconditions:
   control-agent-server api GET "/api/conversations/$RB" --quiet --check execution_status eq finished
   control-agent-server api GET "/api/conversations/$RB/model_router" --quiet --check last_route_name eq flash
   control-agent-server api GET "/api/conversations/$RB" --until-ok 20 --quiet \
-    --check 'stats.usage_to_metrics.profile:deepseek-flash.accumulated_token_usage.prompt_tokens' gt 0 --save F09.model-router-before-first-run/stats  # bug: status eq 200 && checks.0.actual eq null
+    --check 'stats.usage_to_metrics.profile:deepseek-flash.accumulated_token_usage.prompt_tokens' gt 0 --save F09.model-router-before-first-run/stats
   ```
   The run finishes and `last_route_name` is `flash`, which only the pinned
-  route can do (the placeholder points at a closed port). Expected: its
-  tokens are recorded under `profile:deepseek-flash`, as they are when the
-  route is added after the first message (`F09.model-router-run`). Today
-  `stats.usage_to_metrics` is `{}`: the route add and the pin register the
-  LLM before the stats subscribe on the first message
-  ([#5639](https://github.com/OpenHands/software-agent-sdk/issues/5639)).
+  route can do (the placeholder points at a closed port), and its tokens are
+  recorded under `profile:deepseek-flash`, matching a route added after the
+  first message (`F09.model-router-run`).
 - **Restart (`F09.model-router-restart`).** Restart the server and read the
   router conversations back.
 
@@ -1492,10 +1484,9 @@ Preconditions:
   registered LLM, so switching back is cheap. `switch_profile` reuses the
   copy cached under `profile:<name>` at its first use
   (`F09.switch-profile-edited`).
-- Usage is accounted per `usage_id` in `stats.usage_to_metrics`, but only
-  for LLMs registered after the agent initialized
-  (`F09.switch-llm-before-first-run`); send one message (or create with an
-  initial message) before switching when costs matter.
+- Usage is accounted per `usage_id` in `stats.usage_to_metrics`, including
+  for LLMs registered before the agent initialized
+  (`F09.switch-llm-before-first-run`).
 - The model-router routes act on the conversation's agent LLM only when it
   is a `RouterLLM`: `GET .../model_router` answers `enabled: false` for any
   other LLM, `PATCH` is 400 there, and only `POST .../model_router/routes`
@@ -1507,8 +1498,7 @@ Preconditions:
   and adding the same profile twice under two route names reuses the
   conversation's cached `profile:<name>` LLM. An empty `route_name` falls back
   to the profile name. A route added or a pin set before the first message
-  is not counted in `stats` (`F09.model-router-before-first-run`), like any
-  LLM registered then.
+  is also counted in `stats` (`F09.model-router-before-first-run`).
 - The agent is initialized by the first message (`conversation send
   --no-run` is enough) or run, not by the create; ACP agents only at the
   first run, which is when the subprocess starts.
