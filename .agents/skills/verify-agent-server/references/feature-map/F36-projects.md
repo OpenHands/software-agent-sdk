@@ -380,17 +380,23 @@ Preconditions:
   conversation is not listed. A member copies its coordinator's confirmation
   policy when it starts, so this one asks for approval only after it is set.
 - **Counts for every project (`F36.summaries`).**
-  Requires: `F36.create`, `F36.attention`
+  Requires: `F36.create`, `F36.coordinator`, `F36.attention`
   ```sh
+  control-agent-server conversation wait "$CAT" --until finished --timeout 180
+  control-agent-server conversation events "$CAT" --kinds MessageEvent --contains '[Update from' --expect-min 1
   control-agent-server api GET /api/projects/summaries --expect 200 --check summaries len-eq 2 \
     --check summaries.0.project_id eq "$P1" --check summaries.0.needs_you eq 0 --check summaries.0.working eq 0 \
     --check summaries.1.project_id eq "$P2" --check summaries.1.needs_you ge 1 --check summaries.1.working eq 0 \
     --check summaries.1.last_active_at exists --save F36.summaries/list
   control-agent-server api GET /api/projects/summaries --auth none --expect 401
   ```
-  One entry per project, in the project list's order. The second project
-  counts the member waiting for approval under `needs_you` and nothing
-  under `working`; the first has no members, so both counts are 0.
+  The members' finished coordinator-started turns woke the coordinator
+  with update messages, so it runs a turn of its own; the recipe waits for
+  that turn to end (while it runs, the coordinator counts under
+  `working`). One entry per project, in the project list's order. The
+  second project counts the member waiting for approval under `needs_you`
+  and nothing under `working`; the first has no members, so both counts
+  are 0.
 - **Remove a conversation (`F36.remove-conversation`).**
   Requires: `F36.start-member`, `F36.create`
   ```sh

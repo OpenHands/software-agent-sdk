@@ -10,8 +10,12 @@ configured `headers` and the server's own session key, batches flush when
 `event_buffer_size` is reached or `flush_delay` seconds after the first queued
 event (or when the queue reaches `max_batch_bytes`), failed batches are
 retried and requeued, queue limits drop the oldest events, and queued events
-are flushed when a conversation closes. Automations and the OpenHands app server consume
-these. Separately, product telemetry ships a small allowlisted set of
+are flushed when a conversation closes. `POST /api/conversations/unload`
+closes every loaded conversation at once, posting their queues, before an
+operator revokes the server's key. Automations and the OpenHands app server consume
+these. With `OPENHANDS_TRAJECTORY_SPOOL` and `OPENHANDS_TRAJECTORY_CLOUD_URL`
+set, the server also uploads each conversation's trajectory journal to that
+URL (OpenHands Cloud in production); unload and delete upload it first. Separately, product telemetry ships a small allowlisted set of
 sanitized diagnostic events (`agent_server.server_started`,
 `conversation_created`, `conversation_finished`, ...) to an exporter, but only
 when an exporter is configured *and* consent is granted (by settings or the
@@ -20,13 +24,13 @@ With `OH_LLM_GATEWAY_ATTRIBUTION` in the server's environment, the server's
 LLM calls to an allowlisted OpenAI-compatible gateway also carry the
 conversation's id and its allowlisted tags as `x-openhands-*` headers.
 
-Source: `openhands-agent-server/openhands/agent_server/conversation_service.py`, `openhands-agent-server/openhands/agent_server/pub_sub.py`, `openhands-agent-server/openhands/agent_server/config.py`, `openhands-agent-server/openhands/agent_server/env_parser.py`, `openhands-agent-server/openhands/agent_server/telemetry/`, `openhands-agent-server/openhands/agent_server/init_router.py`, `openhands-agent-server/openhands/agent_server/settings_router.py`, `openhands-agent-server/openhands/agent_server/api.py`, `openhands-sdk/openhands/sdk/llm/call_context.py`
+Source: `openhands-agent-server/openhands/agent_server/conversation_service.py`, `openhands-agent-server/openhands/agent_server/pub_sub.py`, `openhands-agent-server/openhands/agent_server/config.py`, `openhands-agent-server/openhands/agent_server/env_parser.py`, `openhands-agent-server/openhands/agent_server/telemetry/`, `openhands-agent-server/openhands/agent_server/init_router.py`, `openhands-agent-server/openhands/agent_server/settings_router.py`, `openhands-agent-server/openhands/agent_server/api.py`, `openhands-sdk/openhands/sdk/llm/call_context.py`, `openhands-agent-server/openhands/agent_server/trajectory_upload.py`, `openhands-sdk/openhands/sdk/trajectory/`
 
 Needs: `llm`
 
 Launch: `--webhook-sink`
 
-Routes: none
+Routes: `POST /api/conversations/unload`
 
 ## Sub-features
 
@@ -39,6 +43,10 @@ Routes: none
 - `F32.custom-headers`: a webhook's `headers` and a `base_url` path prefix apply to both event and conversation posts.
 - `F32.buffer-size`: once `event_buffer_size` events are queued they are posted at once, without waiting for `flush_delay`.
 - `F32.buffer-stranded`: events that arrive while a batch is in flight are posted as soon as the buffer is full again, not held until `flush_delay` (see Gotchas).
+- `F32.unload`: `POST /api/conversations/unload` closes every loaded conversation without stopping the server and answers 200 `{unloaded, trajectories_pending}`; an attached events WebSocket closes with code 1012, and each conversation's queued webhook events are posted before the response.
+- `F32.unload-validation`: `timeout_seconds` 0 or above 60 answers 422 and unloads nothing (no post, the lease stays).
+- `F32.unload-reload`: an unloaded conversation loads again on its next request with the same events and accepts a new message, and a second unload closes it again.
+- `F32.trajectory-upload`: with `OPENHANDS_TRAJECTORY_SPOOL` and `OPENHANDS_TRAJECTORY_CLOUD_URL`, each conversation's journal is uploaded to `{url}/trajectories/<conversation hex>/<capture hex>` (GET, then POST `?first=N` NDJSON rows with the session key); unload sends it through `capture_end` before it returns and counts a journal the receiver has not acknowledged in `trajectories_pending`; deleting a conversation uploads its journal, then removes it.
 - `F32.flush-delay`: a partial buffer is posted `flush_delay` seconds after its first event; later events do not restart the timer.
 - `F32.webhook-spec-docs`: the `WebhookSpec` field descriptions published in the OpenAPI schema (the item type of `POST /api/init`'s `webhooks`) state the real event path and flush timer (see Gotchas).
 - `F32.flush-on-close`: deleting a conversation posts its queued events before the `DELETE` returns, and a graceful server stop posts every conversation's queue.
@@ -103,6 +111,15 @@ Routes: none
   becomes the telemetry `distinct_id`, and `X-OpenHands-Telemetry-Distinct-Id`
   attributes `request_failed` events. Receivers are the automation service
   and the OpenHands app server (`/events/{id}` and `/conversations`).
+- REST: `POST /api/conversations/unload` with `{"timeout_seconds": N}`
+  (default 10, `0 < N <= 60`), answering `{unloaded, trajectories_pending}`.
+  OpenHands Cloud calls it before it revokes a sandbox's key and pauses or
+  deletes it; no SDK or TypeScript client method wraps it.
+- Trajectory upload: `OPENHANDS_TRAJECTORY_SPOOL` (journal directory) and
+  `OPENHANDS_TRAJECTORY_CLOUD_URL` (receiver base URL) in the server's
+  environment (`launch --env`); the protocol is
+  `openhands-sdk/openhands/sdk/trajectory/README.md`. The recipe's receiver
+  is an `http-sink`.
 
 ## Driving it with control-agent-server
 
@@ -287,6 +304,84 @@ Preconditions:
   `last_user_message_id` update) were posted in one batch, and the graceful
   stop of the second `restart` posted the other conversation's queue, which
   still exists afterwards.
+- **Unload every conversation (`F32.unload`, `F32.unload-validation`, `F32.unload-reload`).**
+  A second server whose one webhook holds events (buffer 100, 600 s timer),
+  so only a close posts them. Its conversation has an events socket
+  attached. Two invalid timeouts come first and must leave no trace.
+  ```sh
+  U=$(control-agent-server launch --new --name f32-unload --config-json "{\"webhooks\": [{\"base_url\": \"$WH/qa-f32-u\", \"event_buffer_size\": 100, \"flush_delay\": 600}]}" --print-run)
+  trap 'control-agent-server stop --run "$U" >/dev/null' EXIT
+  UC=$(control-agent-server conversation start --run "$U" --placeholder-agent --no-run --prompt QA_F32_UNLOAD --no-autotitle --print-id)
+  NU=$(control-agent-server api GET "/api/conversations/$UC/events/count" --run "$U" --field .)
+  test "$NU" -ge 2
+  control-agent-server ws start "/sockets/events/$UC" --run "$U" --name qa-f32-unload --duration 120
+  control-agent-server state ls --run "$U" --conversation "$UC" owner_lease.json --expect-count 1
+  sleep 2
+  control-agent-server sink read --path /qa-f32-u/events/ --expect-max 0
+  control-agent-server api POST /api/conversations/unload --run "$U" --json '{"timeout_seconds": 0}' --expect 422 --save F32.unload-validation/zero
+  control-agent-server api POST /api/conversations/unload --run "$U" --json '{"timeout_seconds": 61}' --expect 422 --save F32.unload-validation/above-max
+  control-agent-server sink read --path /qa-f32-u/events/ --expect-max 0
+  control-agent-server state ls --run "$U" --conversation "$UC" owner_lease.json --expect-count 1
+  control-agent-server api POST /api/conversations/unload --run "$U" --json '{}' --expect 200 --check unloaded eq 1 --check trajectories_pending eq 0 --save F32.unload/unload
+  control-agent-server sink read --path "/qa-f32-u/events/${UC//-/}" --contains QA_F32_UNLOAD --expect-min 1 --expect-max 1 --save F32.unload/events-posted
+  control-agent-server ws stop qa-f32-unload --run "$U" --expect-close 1012 --wait 10 --save F32.unload/socket
+  control-agent-server state ls --run "$U" --conversation "$UC" owner_lease.json --expect-count 0
+  control-agent-server api GET "/api/conversations/$UC/events/count" --run "$U" --check . eq "$NU" --save F32.unload-reload/events-after-reload
+  control-agent-server state ls --run "$U" --conversation "$UC" owner_lease.json --expect-count 1
+  control-agent-server conversation events "$UC" --run "$U" --kinds MessageEvent --contains QA_F32_UNLOAD --expect-count 1
+  control-agent-server conversation send "$UC" --run "$U" --text QA_F32_RELOADED --no-run
+  control-agent-server conversation events "$UC" --run "$U" --kinds MessageEvent --contains QA_F32_RELOADED --expect-count 1
+  control-agent-server api POST /api/conversations/unload --run "$U" --json '{"timeout_seconds": 5}' --expect 200 --check unloaded eq 1 --save F32.unload-reload/second-unload
+  control-agent-server sink read --path "/qa-f32-u/events/${UC//-/}" --contains QA_F32_RELOADED --expect-min 1 --save F32.unload-reload/events-posted
+  control-agent-server api GET "/api/conversations/$UC" --run "$U" --expect 200 --check execution_status eq idle
+  control-agent-server stop --run "$U"
+  ```
+  Nothing was posted after 2 s. `timeout_seconds` 0 and 61 are 422 and the
+  conversation stays loaded (lease present, nothing posted). The valid
+  unload answers `unloaded: 1`, `trajectories_pending: 0` (no trajectory
+  upload configured), and when it returns the queued events, the prompt
+  among them, are already at the sink (read without waiting); the socket
+  was closed with 1012 ("Server shutting down": clients reconnect) and the
+  lease deleted. The events count then loads the conversation again (new
+  lease) with the same events; a new message is stored, and a second unload
+  closes it again and posts it.
+- **Trajectory journals reach the receiver (`F32.trajectory-upload`).**
+  A second server with a trajectory spool in its run directory and the
+  upload URL pointing at an `http-sink` that answers every request
+  `409 {"acked_through": 0}`: the protocol's "the receiver holds nothing
+  yet" reply, so the server keeps sending from row 1 and the journal stays
+  pending (no local receiver here acknowledges rows; see Gotchas).
+  ```sh
+  TRJ=$(control-agent-server fixture http-sink --name qa-f32-trajectories --status 409 --body '{"acked_through": 0}' --print-path)
+  T=$(control-agent-server launch --new --name f32-trajectory --env "OPENHANDS_TRAJECTORY_SPOOL=$AGENT_SERVER_VERIFY_RUN/qa-f32-spool" --env "OPENHANDS_TRAJECTORY_CLOUD_URL=$TRJ" --print-run)
+  trap 'control-agent-server stop --run "$T" >/dev/null' EXIT
+  TC=$(control-agent-server conversation start --run "$T" --placeholder-agent --no-run --prompt QA_F32_TRAJECTORY --no-autotitle --print-id)
+  ls "$AGENT_SERVER_VERIFY_RUN/qa-f32-spool/${TC//-/}/"*.sqlite3
+  control-agent-server sink read --name qa-f32-trajectories --path "/trajectories/${TC//-/}/" --contains '"method": "GET"' --expect-min 1 --wait 20
+  control-agent-server sink read --name qa-f32-trajectories --path "/trajectories/${TC//-/}/" --contains capture_end --expect-max 0
+  control-agent-server api POST /api/conversations/unload --run "$T" --json '{"timeout_seconds": 2}' --expect 200 --check unloaded eq 1 --check trajectories_pending eq 1 --save F32.trajectory-upload/unload
+  control-agent-server sink read --name qa-f32-trajectories --path "/trajectories/${TC//-/}/" --contains capture_end --expect-min 1 --save F32.trajectory-upload/after-unload
+  control-agent-server sink read --name qa-f32-trajectories --path "/trajectories/${TC//-/}/" --contains 'first=1' --expect-min 1
+  control-agent-server sink read --name qa-f32-trajectories --path "/trajectories/${TC//-/}/" --contains QA_F32_TRAJECTORY --expect-min 1
+  control-agent-server sink read --name qa-f32-trajectories --path "/trajectories/${TC//-/}/" --contains application/x-ndjson --expect-min 1
+  NT=$(control-agent-server sink read --name qa-f32-trajectories | jq .requests)
+  control-agent-server sink read --name qa-f32-trajectories --contains "\"X-Session-API-Key\": \"$(cat "$T/private/session_api_key")\"" --expect-min "$NT"
+  DC=$(control-agent-server conversation start --run "$T" --placeholder-agent --no-run --prompt QA_F32_TRAJ_DELETE --no-autotitle --print-id)
+  ls "$AGENT_SERVER_VERIFY_RUN/qa-f32-spool/${DC//-/}/"*.sqlite3
+  control-agent-server sink read --name qa-f32-trajectories --path "/trajectories/${DC//-/}/" --contains capture_end --expect-max 0
+  control-agent-server api DELETE "/api/conversations/$DC" --run "$T" --expect 200
+  control-agent-server sink read --name qa-f32-trajectories --path "/trajectories/${DC//-/}/" --contains capture_end --expect-min 1 --save F32.trajectory-upload/after-delete
+  test ! -e "$AGENT_SERVER_VERIFY_RUN/qa-f32-spool/${DC//-/}"
+  control-agent-server stop --run "$T"
+  ```
+  The journal exists as soon as the conversation loads and the uploader
+  asks the receiver what it holds (`GET`) within seconds, but `capture_end`
+  is sent only once the conversation closes. Unload closed it, sent the
+  rows from `?first=1` through `capture_end` (the prompt among them) as
+  `application/x-ndjson` with the server's session key before returning,
+  and reports `trajectories_pending: 1` because the receiver acknowledged
+  nothing. `DELETE` sent the deleted conversation's journal through
+  `capture_end` before it answered, then removed its spool directory.
 - **Flush timer from the first event (`F32.flush-delay`).** Restart with a
   6 s timer and a large buffer. The second event arrives 3 s after the first;
   a timer reset by it would post at about 9 s, a timer from the first event
@@ -763,6 +858,23 @@ Preconditions:
   while mapping this family, a `last_user_message_id` update was posted
   before the `MessageEvent` it names, although the event store (and
   `timestamp`) has the message first.
+- **Unload and trajectory upload (`F32.unload`, `F32.trajectory-upload`).**
+  Unload closes running conversations too, as a shutdown does; each one
+  loads again on the next request that needs it (the events search or
+  count, a message, `/run`), while `GET /api/conversations/{id}` answers
+  from the catalog without loading it. `timeout_seconds` bounds only the
+  trajectory uploads: closing every conversation (and its webhook flush)
+  always finishes first, so a slow webhook receiver can make unload take
+  longer than the timeout. Without `OPENHANDS_TRAJECTORY_CLOUD_URL` and
+  `OPENHANDS_TRAJECTORY_SPOOL` there is no uploader and
+  `trajectories_pending` is always 0. The `http-sink` stand-in cannot
+  acknowledge rows (it replies with one fixed body), so the recipe proves
+  delivery and the pending count, not the receiver-acknowledged path
+  (`trajectories_pending: 0`, journal deleted after `capture_end` is
+  acknowledged): that needs a receiver that answers `acked_through` with
+  the last stored `seq`, such as Cloud's `trajectory_router`. Replying
+  `200 {"acked_through": 0}` instead of 409 makes the uploader resend
+  without pause; do not use it.
 - **Events during an in-flight POST (`F32.buffer-stranded`).** When the
   buffer fills, the batch is posted by a background task while `_post_lock` is held; an
   event published during that POST only starts the flush timer and returns.

@@ -12,6 +12,10 @@ import uvicorn
 from uvicorn import Config
 
 from openhands.agent_server.auth import auth_enabled
+from openhands.agent_server.canvas_extensions.windows_launcher import (
+    LAUNCHER_FLAG,
+    run_backend,
+)
 from openhands.agent_server.logging_config import LOGGING_CONFIG
 from openhands.sdk.logger import DEBUG, get_logger
 
@@ -247,6 +251,9 @@ def _setup_crash_diagnostics() -> None:
 
 
 def main() -> None:
+    if sys.argv[1:2] == [LAUNCHER_FLAG]:
+        raise SystemExit(run_backend(sys.argv[2:]))
+
     # Set up crash diagnostics early, before any other initialization
     _setup_crash_diagnostics()
 
@@ -331,7 +338,8 @@ def main() -> None:
             sys.exit(
                 f"Refusing to start on {host} without a credential: the agent "
                 "server would be unauthenticated and reachable from the network. "
-                "Set SESSION_API_KEY (or OH_SESSION_API_KEYS_0), bind to a "
+                "Set SESSION_API_KEY (or OH_SESSION_API_KEYS_0, or "
+                "OH_SESSION_API_KEY_HASHES_0), bind to a "
                 "loopback address with --host, or set OH_AUTH_DISABLED=true to "
                 "run unauthenticated deliberately."
             )

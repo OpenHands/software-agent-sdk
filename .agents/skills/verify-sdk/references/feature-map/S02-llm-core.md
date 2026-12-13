@@ -114,7 +114,7 @@ The scripted bullets point a real `LLM` (`openai/...`, `anthropic/...`) at `prog
   control-sdk program S02/llm_calls --arg responses-stream \
     --check chat_cache_write eq 600 --check responses_cache_read eq 200 --check responses_cache_write eq 600
   ```
-  Expected: `TokenUsage.cache_write_tokens` is 600 on both paths. Known failure (reproduced 2026-11-17, [#6691](https://github.com/OpenHands/software-agent-sdk/issues/6691)): the Responses path records 0 (`normalize_usage` reads only `cached_tokens` from `input_tokens_details`); the chat path records 600.
+  `TokenUsage.cache_write_tokens` is 600 on both paths: `normalize_usage` reads `cache_write_tokens` from the Responses `input_tokens_details` next to `cached_tokens`.
 - **Timeouts (`S02.timeouts`).** A reply slower than `timeout=1`, a stream that stalls longer than `stream_idle_timeout=1` on `acompletion`, and the same stall inside `await conversation.arun()`. Then an endpoint that never answers, with `timeout=1` and `num_retries=5`, on `completion` and on a streamed `acompletion`; and a stream that stalls on every attempt with `stream_idle_timeout=0.3`, `timeout=30` and `num_retries=3`.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)

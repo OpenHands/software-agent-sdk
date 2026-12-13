@@ -102,7 +102,7 @@ class APIRemoteWorkspace(RemoteWorkspace):
                 pool=10.0,
             )
             client = httpx.Client(
-                base_url=self.host, timeout=timeout, headers=self._headers
+                base_url=self.host, timeout=timeout, **self._client_options
             )
             self._client = client
         return client

@@ -37,8 +37,12 @@ from openhands.sdk.trajectory.capture import (
 from openhands.sdk.trajectory.journal import (
     SPOOL_ENV,
     SPOOL_MAX_BYTES_ENV,
+    Journal,
     Payload,
+    Row,
+    iter_rows,
     last_row,
+    lock,
     spool_bytes,
 )
 from tests.sdk.trajectory.support import (
@@ -744,6 +748,83 @@ def test_unreadable_journal_is_set_aside_and_reported_once(spool):
     assert not broken.exists()
     assert broken.with_name(f"{broken.name}.corrupt").exists()
     assert resume() == ["capture_start", "capture_end"]
+
+
+@pytest.mark.parametrize("lose", ["spool", "files", "replaced"])
+def test_writer_goes_on_in_a_new_capture_when_its_journal_is_removed(spool, lose):
+    conversation_id = uuid4()
+    capture = open_capture(conversation_id)
+    capture.event(message_event("before"))
+    old = started_journal(spool, conversation_id)
+    wait_for(lambda: last_row(old)[0] == 2)
+    if lose == "spool":
+        shutil.rmtree(spool)
+    elif lose == "files":
+        for path in old.parent.glob(f"{old.name}*"):
+            path.unlink()
+    else:
+        shutil.copyfile(old, old.with_name("copy"))
+        old.with_name("copy").replace(old)
+    capture.event(message_event("after"))
+    capture.close()
+
+    (new,) = set(journals(spool, conversation_id)) - {old}
+    journal_rows = rows(new)
+    assert kinds(journal_rows) == [
+        "capture_start",
+        "capture_gap:journal_lost",
+        "event",
+        "capture_end",
+    ]
+    assert journal_rows[0]["data"]["capture_id"] == new.stem
+    assert journal_rows[1]["data"]["lost_capture_id"] == old.stem
+    assert not old.with_suffix(".lock").exists()
+
+
+def test_journal_removed_between_loads_is_reported_once(spool):
+    conversation_id = uuid4()
+    first = open_capture(conversation_id)
+    first.event(message_event("lost"))
+    first.close()
+    (old,) = journals(spool, conversation_id)
+    for path in old.parent.glob(f"{old.name}*"):
+        path.unlink()
+
+    def resume() -> list[dict]:
+        before = set(journals(spool, conversation_id))
+        capture = TrajectoryCapture.for_conversation(str(conversation_id), resumed=True)
+        assert capture is not None
+        capture.close()
+        (new,) = set(journals(spool, conversation_id)) - before
+        return rows(new)
+
+    journal_rows = resume()
+    assert kinds(journal_rows) == [
+        "capture_start",
+        "capture_gap:journal_lost",
+        "capture_end",
+    ]
+    assert journal_rows[1]["data"]["lost_capture_id"] == old.stem
+    assert kinds(resume()) == ["capture_start", "capture_end"]
+
+
+def test_row_and_its_newline_fit_the_row_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr(trajectory_journal, "MAX_ROW_BYTES", 4096)
+    path = tmp_path / "journal.sqlite3"
+    fd = lock(path.with_suffix(".lock"))
+    assert fd is not None
+    journal = Journal(path, fd)
+    try:
+        journal.write([Row("event", {"body": Payload("a")})])
+        (small,) = iter_rows(path)
+        filler = "b" * (4096 - len(small) + 1)
+        journal.write([Row("event", {"body": Payload(filler)})])
+    finally:
+        journal.close()
+
+    written = list(iter_rows(path))
+    assert all(len(row) + len(b"\n") <= 4096 for row in written)
+    assert json.loads(written[1])["data"]["kind"] == "row_too_large"
 
 
 @pytest.mark.parametrize("branch", [False, True])

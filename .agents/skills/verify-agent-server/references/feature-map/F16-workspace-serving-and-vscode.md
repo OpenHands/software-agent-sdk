@@ -7,7 +7,9 @@ with a `Content-Type` guessed from its extension (plus `ETag`, `Last-Modified`
 and byte ranges), a directory serves its `index.html` or 404, and anything that
 resolves outside the workspace (encoded `..`, absolute paths, symlinks) is 400.
 These two routes sit in their own auth group: they accept the
-`X-Session-API-Key` header or the `oh_workspace_session_key` cookie, so Agent
+`X-Session-API-Key` header, an `api`-scope JWT as `Authorization: Bearer` when
+public keys are configured, or the `oh_workspace_session_key` cookie (a random
+token from an in-memory session store, minted from either credential), so Agent
 Canvas can embed agent-made HTML, images and PDFs in `<iframe>` and `<img>`.
 The VS Code routes report whether the bundled editor (code-server) is enabled
 and running, and build its URL (`tkn` is the editor's own random token, `folder` the
@@ -17,7 +19,7 @@ The URL opens the editor's own port, where a proxy in front of code-server
 exchanges the `tkn` for an editor cookie and serves every other request only
 with that cookie.
 
-Source: `openhands-agent-server/openhands/agent_server/workspace_router.py`, `openhands-agent-server/openhands/agent_server/vscode_router.py`, `openhands-agent-server/openhands/agent_server/vscode_service.py`, `openhands-agent-server/openhands/agent_server/code_server_proxy.cjs`, `openhands-agent-server/openhands/agent_server/vscode_extensions/`, `openhands-agent-server/openhands/agent_server/runtime_router.py`, `openhands-agent-server/openhands/agent_server/dependencies.py`, `openhands-agent-server/openhands/agent_server/docker_runtime/routers.py`, `clients/typescript/src/client/vscode-client.ts`, `clients/typescript/src/workspace/remote-workspace.ts`
+Source: `openhands-agent-server/openhands/agent_server/workspace_router.py`, `openhands-agent-server/openhands/agent_server/vscode_router.py`, `openhands-agent-server/openhands/agent_server/vscode_service.py`, `openhands-agent-server/openhands/agent_server/code_server_proxy.cjs`, `openhands-agent-server/openhands/agent_server/vscode_extensions/`, `openhands-agent-server/openhands/agent_server/runtime_router.py`, `openhands-agent-server/openhands/agent_server/dependencies.py`, `openhands-agent-server/openhands/agent_server/workspace_session.py`, `openhands-agent-server/openhands/agent_server/docker_runtime/routers.py`, `clients/typescript/src/client/vscode-client.ts`, `clients/typescript/src/workspace/remote-workspace.ts`
 
 Needs: `llm`, `git`
 
@@ -42,8 +44,9 @@ Routes: `GET /api/conversations/{conversation_id}/workspace`,
 - `F16.deleted-conversation`: after `DELETE /api/conversations/{id}` its workspace is no longer served (404 `Conversation not found`), although the files stay on disk.
 - `F16.worktree-served`: a `worktree: true` conversation is served from its own git worktree: files written there and the committed content, not the source checkout's uncommitted edit or untracked file.
 - `F16.auth`: without a key or with a wrong one both routes are 401 (also for an unknown conversation); the header works, and so does the workspace cookie alone, but not a cookie with a wrong value.
+- `F16.jwt-cookie`: on a server with public keys, an `api`-scope JWT in `Authorization: Bearer` opens both workspace routes and mints a workspace cookie whose `Max-Age` is the token's remaining lifetime; the cookie alone loads files until the token expires, then 401.
 - `F16.agent-artifact`: an HTML file the agent writes with the file editor is served at the conversation's workspace URL, and the events socket shows the observation that created it.
-- `F16.restart`: after a server restart the same conversation's workspace is served again, with the header and with the cookie minted before the restart.
+- `F16.restart`: after a server restart the same conversation's workspace is served again with the header; the cookie minted before the restart is 401 and a newly minted one works.
 - `F16.vscode-disabled`: with VS Code off (the launcher's default), both status routes answer `{"running": false, "enabled": false, "message": "VSCode is disabled in configuration"}` and both URL routes 503.
 - `F16.vscode-scoped-guards`: the conversation-scoped VS Code routes answer 404 for an unknown conversation, 422 for a non-UUID id, and 422 `workspace_dir must be inside the conversation workspace` for a relative or outside folder, before looking at VS Code.
 - `F16.vscode-auth`: all four VS Code routes need the header (401 otherwise), and the workspace cookie, whose path covers the scoped routes, does not open them.
@@ -62,7 +65,8 @@ Routes: `GET /api/conversations/{conversation_id}/workspace`,
 
 - REST: `GET /api/conversations/{conversation_id}/workspace` (the root's
   `index.html`) and `GET /api/conversations/{conversation_id}/workspace/{file_path}`
-  (any file, or a directory's `index.html`). Auth: `X-Session-API-Key`, or the
+  (any file, or a directory's `index.html`). Auth: `X-Session-API-Key`, an
+  `api`-scope JWT as `Authorization: Bearer` (public keys configured), or the
   `oh_workspace_session_key` cookie minted by `POST /api/auth/workspace-session`
   (that route and the cookie's attributes belong to the auth family, F02; here
   the cookie is only the credential). `api --jar` plays the browser.
@@ -316,6 +320,63 @@ Preconditions:
   Missing and wrong keys are 401 `Unauthorized` before the conversation is
   looked up; the header and the cookie alone (no header) each open both
   routes, and a cookie whose value is not a session key is 401.
+- **A JWT opens the workspace and mints the cookie (`F16.jwt-cookie`).** A
+  second server gets an EC P-384 public key (`OH_AUTH_PUBLIC_KEYS_0_*`, the
+  same configuration as `F02.jwt-bearer`) beside its session key. `jwt.py`
+  (run with the checkout's Python and its `joserfc`) generates the key pair
+  and mints an ES384 `scope: api` token living the given number of seconds.
+  ```sh
+  mkdir -p "$F/jwt"
+  cat > "$F/jwt.py" <<'EOF'
+  # jwt.py keygen DIR | jwt.py token DIR LIFETIME_SECONDS
+  import json, sys, time
+  from pathlib import Path
+  from joserfc import jwk, jwt
+  cmd, d = sys.argv[1], Path(sys.argv[2])
+  if cmd == "keygen":
+      key = jwk.ECKey.generate_key("P-384")
+      (d / "ec.private.json").write_text(json.dumps(key.as_dict(private=True)))
+      (d / "ec.public.pem").write_bytes(key.as_pem(private=False))
+      sys.exit(0)
+  now = int(time.time())
+  claims = {"iss": "https://qa-f16-issuer.example", "aud": "qa-f16", "sub": "qa-f16-user", "scope": "api", "nbf": now - 5, "exp": now + int(sys.argv[3])}
+  key = jwk.import_key(json.loads((d / "ec.private.json").read_text()))
+  print(jwt.encode({"alg": "ES384", "kid": "qa-f16"}, claims, key, algorithms=["ES384"]))
+  EOF
+  QA_F16_PYTHON="$(jq -r .checkout "$AGENT_SERVER_VERIFY_RUN/run.json")/.venv/bin/python"
+  "$QA_F16_PYTHON" -I -W ignore "$F/jwt.py" keygen "$F/jwt"
+  JWTRUN=$(control-agent-server launch --new --name f16-jwt --env OH_AUTH_PUBLIC_KEYS_0_KID=qa-f16 \
+    --env "OH_AUTH_PUBLIC_KEYS_0_PUBLIC_KEY=$(cat "$F/jwt/ec.public.pem")" \
+    --env OH_AUTH_PUBLIC_KEYS_0_ISSUER=https://qa-f16-issuer.example --env OH_AUTH_PUBLIC_KEYS_0_AUDIENCE=qa-f16 --print-run)
+  trap 'control-agent-server stop --run "$JWTRUN" >/dev/null' EXIT
+  JCID=$(control-agent-server conversation start --run "$JWTRUN" --no-run --tools none --no-autotitle --placeholder-agent --workspace "$F/ws" --print-id)
+  TOK=$("$QA_F16_PYTHON" -I -W ignore "$F/jwt.py" token "$F/jwt" 300)
+  control-agent-server api GET "/api/conversations/$JCID/workspace" --run "$JWTRUN" --auth none --header "Authorization: Bearer $TOK" --expect 200 \
+    --check . contains qa-f16-root --save F16.jwt-cookie/bearer-root
+  control-agent-server api GET "/api/conversations/$JCID/workspace/data.json" --run "$JWTRUN" --auth none --header "Authorization: Bearer $TOK" --expect 200 --check qa eq f16
+  control-agent-server api GET "/api/conversations/$JCID/workspace/data.json" --run "$JWTRUN" --auth none --header 'Authorization: Bearer qa-f16-not-a-jwt' --expect 401
+  control-agent-server api POST /api/auth/workspace-session --run "$JWTRUN" --auth none --header "Authorization: Bearer $TOK" --jar qa-f16-jwt --expect 204 \
+    --save F16.jwt-cookie/mint | jq -e '.response.headers["set-cookie"] | startswith("oh_workspace_session_key=") and contains("HttpOnly")
+      and (capture("Max-Age=(?<a>[0-9]+)").a | tonumber | . > 200 and . <= 300)'
+  control-agent-server api GET "/api/conversations/$JCID/workspace/data.json" --run "$JWTRUN" --auth none --jar qa-f16-jwt --expect 200 --check qa eq f16 --save F16.jwt-cookie/cookie-file
+  SHORT=$("$QA_F16_PYTHON" -I -W ignore "$F/jwt.py" token "$F/jwt" 8)
+  control-agent-server api POST /api/auth/workspace-session --run "$JWTRUN" --auth none --header "Authorization: Bearer $SHORT" --jar qa-f16-jwt-short --expect 204
+  SHORT_COOKIE=$(jq -r .oh_workspace_session_key.value "$JWTRUN/fixtures/jars/qa-f16-jwt-short.json")
+  control-agent-server api GET "/api/conversations/$JCID/workspace/data.json" --run "$JWTRUN" --auth none --cookie "oh_workspace_session_key=$SHORT_COOKIE" --expect 200 --check qa eq f16
+  sleep 12  # the token's own expiry is under test
+  control-agent-server api GET "/api/conversations/$JCID/workspace/data.json" --run "$JWTRUN" --auth none --cookie "oh_workspace_session_key=$SHORT_COOKIE" \
+    --expect 401 --save F16.jwt-cookie/expired-cookie
+  control-agent-server api GET "/api/conversations/$JCID/workspace/data.json" --run "$JWTRUN" --auth none --jar qa-f16-jwt --expect 200 --check qa eq f16
+  control-agent-server stop --run "$JWTRUN"
+  unset TOK SHORT SHORT_COOKIE
+  ```
+  The bearer token alone opens the workspace root and a file (a malformed
+  one is 401), and exchanges for a cookie whose `Max-Age` is the token's
+  remaining lifetime rather than the ten years a session key gets. That
+  cookie alone (no header) loads files. A cookie minted from an 8-second
+  token, replayed by value so the jar's own expiry does not hide it, loads
+  files at first and is 401 once the token has expired: the server ends the
+  session with the token. The cookie from the 300-second token still loads.
 - **The agent's own artifact (`F16.agent-artifact`).** A tiny model run
   writes an HTML file; the events socket is captured live and the workspace
   route serves the file.
@@ -338,12 +399,15 @@ Preconditions:
   ```sh
   control-agent-server restart
   control-agent-server api GET "/api/conversations/$CID/workspace/data.json" --expect 200 --check qa eq f16 --save F16.restart/header
+  control-agent-server api GET "/api/conversations/$CID/workspace" --auth none --jar qa-f16 --expect 401 --save F16.restart/old-cookie
+  control-agent-server api POST /api/auth/workspace-session --jar qa-f16 --expect 204 --check-header set-cookie contains oh_workspace_session_key=
   control-agent-server api GET "/api/conversations/$CID/workspace" --auth none --jar qa-f16 --expect 200 --check . contains qa-f16-root --save F16.restart/cookie
   control-agent-server doctor
   ```
   The conversation is restored from persistence and its workspace is
-  served; the cookie minted before the restart still works (its value is the
-  unchanged session key).
+  served with the header. The cookie minted before the restart is 401
+  (workspace sessions live in the server's memory), and a cookie minted
+  after it loads the workspace again; later bullets use that one.
 - **VS Code disabled (`F16.vscode-disabled`).** The launcher's default.
   ```sh
   control-agent-server config | jq -e '.config_file.enable_vscode == false'
