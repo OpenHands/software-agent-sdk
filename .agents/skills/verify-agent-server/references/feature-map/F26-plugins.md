@@ -988,3 +988,30 @@ Preconditions:
   including hook commands.
 - Error 500s carry the exception text in an `exception` field; the
   `known bug` bullets save it as evidence.
+- A plugin attached at create (`StartConversationRequest.plugins`) is fetched
+  on the first message. When its source cannot be fetched,
+  `POST /api/conversations/{id}/events` answers 500 with `exception`
+  `Failed to fetch plugin from <source>` (the same failure is 400 on
+  `load_plugin`) and stores no user message; every resend fails the same way
+  until the source is reachable, then it answers 200 and the plugin's hooks
+  run. `PATCH` with `plugins` answers 200 and changes nothing, so a wrong
+  source cannot be corrected. A create with an `initial_message` answers the
+  same 500 but keeps the conversation, whose id the caller never gets
+  ([#7107](https://github.com/OpenHands/software-agent-sdk/issues/7107)).
+- An auto-load marketplace in the agent's
+  `agent_context.registered_marketplaces` that cannot be fetched at the first
+  message leaves one `MarketplaceLoadError` `ConversationErrorEvent` and is
+  not fetched again while that conversation stays loaded: after the source
+  is back, later messages still run without its plugins' hooks and skills
+  until the conversation is loaded anew (a restart)
+  ([#7100](https://github.com/OpenHands/software-agent-sdk/issues/7100)).
+- A refresh, install or uninstall whose `.installed.json` save fails (a full
+  disk) has already changed the plugin folder: `POST
+  /api/plugins/installed/{plugin_name}/refresh` answers 500 with the save's
+  `OSError` while the new code is live, the previous copy is gone and the list
+  still reports the old version; a failed fresh install leaves an untracked
+  folder that the next list adopts as `source: "local"`. The same order holds
+  for skill refresh (F25) and Canvas extension apply (F28). Reproduced
+  in-process with a one-shot save failure (`S08.installation-manager`); a
+  server cannot be made to fail that save without patching it
+  ([#7193](https://github.com/OpenHands/software-agent-sdk/issues/7193)).

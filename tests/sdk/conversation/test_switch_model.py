@@ -728,7 +728,7 @@ def test_load_profile_llm_decrypts_with_cipher(tmp_path, monkeypatch):
     monkeypatch.setattr(llm_profile_store, "_DEFAULT_PROFILE_DIR", profile_dir)
 
     cipher = Cipher("test-key-for-load-profile-llm")
-    store = LLMProfileStore(base_dir=profile_dir)
+    store = LLMProfileStore(base_dir=profile_dir, cipher=cipher)
     store.save(
         "encrypted",
         LLM(
@@ -737,7 +737,6 @@ def test_load_profile_llm_decrypts_with_cipher(tmp_path, monkeypatch):
             api_key=SecretStr("plaintext-secret"),
         ),
         include_secrets=True,
-        cipher=cipher,
     )
 
     conv = LocalConversation(
@@ -772,13 +771,28 @@ def test_load_profile_llm_custom_store_dir(tmp_path, monkeypatch):
         llm_profile_store, "_DEFAULT_PROFILE_DIR", tmp_path / "default-profiles"
     )
     custom_dir = tmp_path / "custom-profiles"
-    store = LLMProfileStore(base_dir=custom_dir)
-    store.save("custom", _make_llm("custom-model", "custom"), include_secrets=True)
+    cipher = Cipher("test-key-for-custom-store")
+    store = LLMProfileStore(base_dir=custom_dir, cipher=cipher)
+    store.save(
+        "custom",
+        LLM(
+            model="custom-model",
+            usage_id="custom",
+            api_key=SecretStr("plaintext-secret"),
+        ),
+        include_secrets=True,
+    )
 
-    conv = _make_conversation()
+    conv = LocalConversation(
+        agent=Agent(llm=_make_llm("default-model", "test-llm"), tools=[]),
+        workspace=Path.cwd(),
+        cipher=cipher,
+    )
 
     llm = conv.load_profile_llm("custom", profile_store_dir=str(custom_dir))
     assert llm.model == "custom-model"
+    assert isinstance(llm.api_key, SecretStr)
+    assert llm.api_key.get_secret_value() == "plaintext-secret"
 
     with pytest.raises(FileNotFoundError, match="not found"):
         conv.load_profile_llm("custom")

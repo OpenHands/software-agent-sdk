@@ -72,6 +72,7 @@ export interface ConversationInfo {
   title?: string;
   created_at?: string;
   updated_at?: string;
+  archived_at?: string | null;
   tags?: Record<string, string>;
   /**
    * HEAD of the conversation tree: the parent of the next appended event.
@@ -186,6 +187,7 @@ export interface ConversationSearchRequest {
   limit?: number;
   status?: ConversationExecutionStatus;
   sort_order?: ConversationSortOrder;
+  archived?: boolean;
   tag?: string[];
 }
 
@@ -238,14 +240,25 @@ export type ConversationEventCountOptions = Omit<
   'page_id' | 'limit' | 'sort_order'
 >;
 
+export interface BrokenConversationInfo {
+  id: ConversationID;
+  title?: string | null;
+  created_at: string;
+  updated_at: string;
+  tags?: Record<string, string>;
+  reason: 'metadata' | 'state';
+}
+
 export interface ConversationSearchResponse {
   items: ConversationInfo[];
+  broken_items?: BrokenConversationInfo[];
   next_page_id?: string;
   total_count?: number;
 }
 
 export interface ACPConversationSearchResponse {
   items: ACPConversationInfo[];
+  broken_items?: BrokenConversationInfo[];
   next_page_id?: string;
   total_count?: number;
 }

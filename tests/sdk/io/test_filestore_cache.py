@@ -7,6 +7,7 @@ This module tests:
 4. Handling of large numbers of events without OOM
 """
 
+import gc
 import logging
 import os
 import tempfile
@@ -34,44 +35,32 @@ def test_cache_basic_functionality():
 
 
 def test_cache_hit_performance():
-    """Test that cache hits are significantly faster than disk reads."""
+    """Test that cache hits are faster than disk reads."""
     with tempfile.TemporaryDirectory() as temp_dir:
         store = LocalFileStore(temp_dir, cache_limit_size=100)
-
-        # Create a larger test file to make timing more measurable
         test_content = "x" * 100000  # 100KB
         store.write("large_file.txt", test_content)
 
-        # Warm up and do multiple reads to get more stable timing
-        num_reads = 10
+        def fastest_read(clear_cache: bool) -> float:
+            timings = []
+            for _ in range(20):
+                if clear_cache:
+                    store.cache.clear()
+                start = time.perf_counter()
+                content = store.read("large_file.txt")
+                timings.append(time.perf_counter() - start)
+                assert content == test_content
+            return min(timings)
 
-        # First pass - from disk (cache miss + subsequent cache hits)
-        # Clear cache first
-        store.cache.clear()
-        content1 = ""
-        start = time.perf_counter()
-        for _ in range(num_reads):
-            content1 = store.read("large_file.txt")
-        first_pass_time = time.perf_counter() - start
+        # The fastest of many runs, without GC pauses, ignores scheduler noise.
+        gc.disable()
+        try:
+            disk = fastest_read(clear_cache=True)
+            cached = fastest_read(clear_cache=False)
+        finally:
+            gc.enable()
 
-        # Second pass - all from cache (all cache hits)
-        content2 = ""
-        start = time.perf_counter()
-        for _ in range(num_reads):
-            content2 = store.read("large_file.txt")
-        second_pass_time = time.perf_counter() - start
-
-        # Verify correctness
-        assert content1 == test_content
-        assert content2 == test_content
-
-        # The first pass includes one disk read, so should be noticeably slower
-        # This is a more lenient check since timing can vary on different systems
-        print(
-            f"First pass: {first_pass_time:.6f}s, Second pass: {second_pass_time:.6f}s"
-        )
-        # Just verify cache is working - second pass should not be much slower
-        assert second_pass_time < first_pass_time * 2
+        assert cached < disk
 
 
 def test_cache_lru_eviction():

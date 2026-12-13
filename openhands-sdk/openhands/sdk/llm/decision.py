@@ -42,6 +42,11 @@ from openhands.sdk.llm.llm import LLM_RETRY_EXCEPTIONS
 from openhands.sdk.llm.utils.metrics import Metrics, MetricsSnapshot
 from openhands.sdk.llm.utils.retry_mixin import RetryMixin, transient_error_condition
 from openhands.sdk.logger import get_logger
+from openhands.sdk.trajectory.capture import (
+    capture_attempt,
+    record_request,
+    record_response,
+)
 from openhands.sdk.utils.pydantic_secrets import SecretField
 
 
@@ -270,6 +275,7 @@ class DecisionModel(BaseModel, RetryMixin):
         """
 
         @self._retry_decorator()
+        @capture_attempt(self.model)
         def _one_attempt() -> DecisionResult:
             with self._observed_call(questions) as finish:
                 started = time.time()
@@ -290,6 +296,7 @@ class DecisionModel(BaseModel, RetryMixin):
         """Async :meth:`decide`."""
 
         @self._retry_decorator()
+        @capture_attempt(self.model)
         async def _one_attempt() -> DecisionResult:
             with self._observed_call(questions) as finish:
                 started = time.time()
@@ -311,14 +318,20 @@ class DecisionModel(BaseModel, RetryMixin):
         provider. Raise ``LLMRateLimitError``, ``LLMTimeoutError`` or
         ``LLMServiceUnavailableError`` for failures worth retrying.
         """
-        response = litellm_systemone(**self._litellm_kwargs(state, questions))
+        response = litellm_systemone(
+            **record_request(self._litellm_kwargs(state, questions), "decision")
+        )
+        record_response(response)
         return _reply_from_litellm(response)
 
     async def asend(
         self, state: Any, questions: Mapping[str, Question]
     ) -> DecisionReply:
         """Async :meth:`send`, used by :meth:`adecide`."""
-        response = await litellm_asystemone(**self._litellm_kwargs(state, questions))
+        response = await litellm_asystemone(
+            **record_request(self._litellm_kwargs(state, questions), "decision")
+        )
+        record_response(response)
         return _reply_from_litellm(response)
 
     def _litellm_kwargs(
