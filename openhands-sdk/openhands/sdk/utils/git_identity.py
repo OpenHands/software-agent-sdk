@@ -64,9 +64,10 @@ def _terminal_tools(tools: "list[Tool]") -> "list[Tool]":
 
 def identity_from_agent(agent: "AgentBase") -> GitIdentity | None:
     """Return the identity an agent applies to its terminals, if any."""
-    identity = getattr(agent, "git_identity", None)
-    if identity is not None:
-        return identity
+    from openhands.sdk.agent.acp_agent import ACPAgent
+
+    if isinstance(agent, ACPAgent) and agent.git_identity is not None:
+        return agent.git_identity
     for tool in _terminal_tools(agent.tools):
         env = tool.params.get("env") or {}
         name = env.get("GIT_AUTHOR_NAME") or env.get("GIT_COMMITTER_NAME")
