@@ -100,7 +100,7 @@ the original bytes except when handling a refused row.
 | `attempt_start` | `attempt_id`, `request_id` (shared by retries), `attempt` (1, 2 …), `usage_id` (the calling LLM's role), `adapter` (`chat`, `responses`, `decision`), `params`, `omitted_params` (names of transport fields not recorded, e.g. credentials), `instructions`, `tools`, `input` (one payload per message or item) |
 | `attempt_response` | `attempt_id`, `body`: the response the SDK received |
 | `stream_fragment` | `attempt_id`, zero-based `offset`, `count`, `truncated`, `fragments` (a batch of streamed chunks) |
-| `attempt_end` | `attempt_id`, `status` (`completed`, `failed`, `cancelled`), `error_type`, `response_id`, `response_model`, `fragment_count`, `stream_id_conflict`, `usage`, `reported_usage`, `reported_usage_cost`, `usage_source`, `cost`, `cost_source`, `cost_basis`, `raw_response` (buffered chat body), `cost_header` (raw `x-litellm-response-cost` when available) |
+| `attempt_end` | `attempt_id`, `status` (`completed`, `failed`, `cancelled`), `error_type`, `response_id`, `response_model`, `provider_response_id`, `provider_model`, `fragment_count`, `stream_id_conflict`, `stream_model_conflict`, `stream_usage_conflict`, `usage`, `reported_usage`, `reported_usage_cost`, `usage_source`, `cost`, `cost_source`, `cost_basis`, `raw_response` (buffered chat body), `cost_header` (raw `x-litellm-response-cost` when available) |
 | `tool_start` / `tool_result` | Both carry `action_id` and the provider's `tool_call_id`. Start includes `tool_name`. Result includes `status` (`completed`, `failed`), `error_type`, `results` (the events the tool returned) |
 | `tool_batch_interrupted` | `pending_action_ids`: actions without a result when the batch was interrupted |
 | `tool_late_result` | `action_id`: its completion arrived after the interrupt and was discarded |
@@ -116,6 +116,9 @@ can reuse response and tool-call IDs. Join tool execution to its action event
 by `action_id` within the conversation. Follow that event's `attempt_id` to
 find the provider reply. A missing link is unknown. The configured model at
 load, requested model in `params`, and reply model may legitimately differ.
+`response_id` and `response_model` describe the adapter response.
+`provider_response_id` and `provider_model` preserve the provider's labels
+when an observed reply can be matched, even if the adapter rewrites them.
 Check the event indices for each conversation against the counts recorded
 on load and close. A clean close can follow an interrupted or failed run.
 
@@ -123,7 +126,9 @@ Concatenate a stream's rows in journal order and check
 each `offset` and the final `fragment_count`. The writer receives a batch
 every 128 chunks, near 1 MiB, or on a chunk arriving after two seconds.
 Older captures have one row without an offset and can truncate at 4096.
-`stream_id_conflict` flags inconsistent observed chat IDs.
+`stream_id_conflict` flags inconsistent observed chat IDs. Conflicting
+model labels or usage reports set `stream_model_conflict` or
+`stream_usage_conflict` and leave the affected provider fields unknown.
 
 `usage` and `cost` are the SDK's accounting values. They can include
 estimates and default zeros. `reported_usage` contains only observed counters

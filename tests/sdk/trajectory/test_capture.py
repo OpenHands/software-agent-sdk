@@ -383,6 +383,46 @@ def test_distinguishes_provider_usage_from_normalization(
             assert end["cost_basis"] in ("litellm_pricing", "response_usage")
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_provider_model_is_observed_even_without_usage(
+    provider, tmp_path, spool, stream
+):
+    conversation_id = uuid4()
+    reply = streamed_reply("ok") if stream else text_reply("ok")
+    for body in reply.chunks or [reply.body]:
+        body["model"] = "served-version"
+        body.pop("usage", None)
+    provider.script(reply)
+    with opened(provider, tmp_path, conversation_id, stream=stream) as conversation:
+        conversation.send_message("Hi.")
+        conversation.run()
+
+    captured = rows(journals(spool, conversation_id)[0])
+    (end,) = [row["data"] for row in captured if row["kind"] == "attempt_end"]
+    assert end["provider_model"] == "served-version"
+    assert end["provider_response_id"] == ("chatcmpl-s" if stream else "chatcmpl-0")
+    assert end["reported_usage"] is None
+    assert captured[0]["data"]["configured_model"] == "openai/gpt-4o-mini"
+
+
+def test_inconsistent_stream_models_leave_model_unbound(provider, tmp_path, spool):
+    conversation_id = uuid4()
+    reply = streamed_reply("ok")
+    assert reply.chunks is not None
+    reply.chunks[1]["model"] = "another-model"
+    provider.script(reply)
+    with opened(provider, tmp_path, conversation_id, stream=True) as conversation:
+        conversation.send_message("Hi.")
+        conversation.run()
+
+    captured = rows(journals(spool, conversation_id)[0])
+    (end,) = [row["data"] for row in captured if row["kind"] == "attempt_end"]
+    assert end["status"] == "completed"
+    assert end["stream_model_conflict"] is True
+    assert end["provider_model"] is None
+    assert end["provider_response_id"] == "chatcmpl-s"
+
+
 def test_zero_header_and_usage_charge_remain_separate(provider, tmp_path, spool):
     conversation_id = uuid4()
     reply = text_reply("ok", cost="0")
@@ -420,6 +460,10 @@ def test_unbound_stream_usage_stays_unknown(provider, tmp_path, spool, conflict)
     assert end["status"] == "completed"
     assert end["reported_usage"] is None
     assert end["stream_id_conflict"] is (conflict == "other_response")
+    assert end["stream_usage_conflict"] is (conflict == "two_totals")
+    if conflict == "other_response":
+        assert end["provider_response_id"] is None
+        assert end["provider_model"] is None
 
 
 def test_configured_rates_do_not_replace_reported_evidence(provider, tmp_path, spool):

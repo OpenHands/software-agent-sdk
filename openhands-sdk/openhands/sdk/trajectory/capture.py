@@ -501,9 +501,13 @@ class _Attempt:
         self._cost_basis: str | None = None
         self._response_id: str | None = None
         self._response_model: str | None = None
+        self._provider_response_id: str | None = None
+        self._provider_model: str | None = None
         self._stream_id: str | None = None
+        self._stream_model: str | None = None
+        self._stream_model_conflict = False
         self._stream_id_conflict = False
-        self._stream_usage: tuple[str, dict[str, Any]] | None = None
+        self._stream_usage: dict[str, Any] | None = None
         self._usage_conflict = False
         self._reported_usage: dict[str, int] | None = None
         self._reported_usage_cost: float | None = None
@@ -597,13 +601,17 @@ class _Attempt:
             self._stream_id = chunk.id
         elif self._stream_id != chunk.id:
             self._stream_id_conflict = True
+        if isinstance(chunk.model, str) and chunk.model:
+            if self._stream_model is None:
+                self._stream_model = chunk.model
+            elif self._stream_model != chunk.model:
+                self._stream_model_conflict = True
         if chunk.usage is None:
             return
         usage = chunk.usage.model_dump(exclude_unset=True, warnings=False)
-        seen = (chunk.id, usage)
-        if self._stream_usage is not None and seen != self._stream_usage:
+        if self._stream_usage is not None and usage != self._stream_usage:
             self._usage_conflict = True
-        self._stream_usage = seen
+        self._stream_usage = usage
 
     @_guarded
     def response(self, response: object) -> None:
@@ -687,6 +695,8 @@ class _Attempt:
         self._cost = cost if cost is None or math.isfinite(cost) else None
         self._cost_basis = cost_basis
         if wire_usage is not None and wire_usage.matches(response, response.id):
+            self._provider_response_id = wire_usage.wire_response_id
+            self._provider_model = wire_usage.wire_model
             self._reported_usage = wire_usage.tokens
             self._reported_usage_cost = wire_usage.cost
             self._usage_source = wire_usage.cost_source
@@ -699,6 +709,8 @@ class _Attempt:
             reported_usage_cost,
         )
 
+        if not response_id:
+            return
         if self._raw_response:
             try:
                 body = json.loads(self._raw_response)
@@ -706,18 +718,22 @@ class _Attempt:
                 return
             if not isinstance(body, dict) or body.get("id") != response_id:
                 return
+            self._provider_response_id = response_id
+            if isinstance(model := body.get("model"), str) and model:
+                self._provider_model = model
             usage = body.get("usage")
             source = "raw_chat_usage"
-        elif self._stream_usage is not None and not (
-            self._usage_conflict or self._stream_id_conflict
-        ):
-            observed_id, usage = self._stream_usage
-            if observed_id != response_id:
+        elif self._stream_id == response_id and not self._stream_id_conflict:
+            self._provider_response_id = response_id
+            if not self._stream_model_conflict:
+                self._provider_model = self._stream_model
+            if self._stream_usage is None or self._usage_conflict:
                 return
+            usage = self._stream_usage
             source = "chat_stream_usage"
         else:
             return
-        if not response_id or not isinstance(usage, dict):
+        if not isinstance(usage, dict):
             return
         self._usage_source = source
         self._reported_usage = reported_token_fields(
@@ -767,6 +783,10 @@ class _Attempt:
                 "cost_basis": self._cost_basis,
                 "response_id": self._response_id,
                 "response_model": self._response_model,
+                "provider_response_id": self._provider_response_id,
+                "provider_model": self._provider_model,
+                "stream_model_conflict": self._stream_model_conflict,
+                "stream_usage_conflict": self._usage_conflict,
                 "fragment_count": self._fragment_count,
                 "stream_id_conflict": self._stream_id_conflict
                 or (

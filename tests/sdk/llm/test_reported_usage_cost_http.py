@@ -221,6 +221,8 @@ async def test_responses_journal_binds_reported_usage(
     for end in (first, second):
         assert end["reported_usage"] == {"prompt_tokens": 100, "completion_tokens": 10}
         assert end["usage_source"] == "raw_responses_usage"
+        assert end["provider_model"] == "gpt-4o"
+        assert end["provider_response_id"] == "reported-cost"
 
 
 @pytest.mark.asyncio
