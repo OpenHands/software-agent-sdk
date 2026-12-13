@@ -79,13 +79,13 @@ class Receiver:
                 or row["data"]["capture_id"] != capture
             ):
                 return httpx.Response(422)
-        existing = stored.segments.get((first, last))
-        if existing is not None:
-            if existing != body:
-                return httpx.Response(422)
-            return httpx.Response(200, json={"acked_through": stored.acked_through})
         if first != stored.acked_through + 1:
             return httpx.Response(409, json={"acked_through": stored.acked_through})
+        existing = stored.segments.get((first, last))
+        if existing is not None and existing != body:
+            return httpx.Response(
+                422, json={"detail": "Trajectory rows differ from the stored range"}
+            )
         stored.segments[(first, last)] = body
         stored.acked_through = last
         return httpx.Response(200, json={"acked_through": last})

@@ -574,6 +574,48 @@ async def test_invalid_ack_backs_off_without_advancing(spool, receiver, status, 
         assert path.exists()
 
 
+@pytest.mark.parametrize("matching", [True, False])
+async def test_segment_written_before_head_update(spool, receiver, matching):
+    conversation_id = uuid4()
+    capture(conversation_id, 1)
+    path = journal(spool, conversation_id)
+    original = list(iter_rows(path))
+    body = b"\n".join(original) + b"\n"
+    stored = receiver.captures[f"{conversation_id.hex}/{path.stem}"]
+    orphan = body if matching else body.replace(b"message 0", b"alternate")
+    assert (body == orphan) is matching
+    stored.segments[(1, 3)] = orphan
+    async with httpx.AsyncClient(transport=receiver.transport) as client:
+        uploader = TrajectoryUploader(spool, "http://cloud.test", client)
+        assert await uploader.flush(3) == (0 if matching else 1)
+        assert await uploader.flush(1) == (0 if matching else 1)
+    assert not path.exists()
+    assert stored.acked_through == (3 if matching else 0)
+    assert stored.segments == {(1, 3): orphan}
+    assert [first for _, _, first in receiver.requests] == [None, 1]
+    if not matching:
+        assert list(iter_rows(path.with_name(path.name + ".held"))) == original
+
+
+@pytest.mark.parametrize("status", [403, 413, 422])
+async def test_single_refusal_does_not_discard_an_event(spool, receiver, status):
+    conversation_id = uuid4()
+    capture(conversation_id, 1)
+    path = journal(spool, conversation_id)
+    written = [row + b"\n" for row in iter_rows(path)]
+    stored = receiver.captures[f"{conversation_id.hex}/{path.stem}"]
+    stored.acked_through = 1
+    stored.segments[(1, 1)] = written[0]
+    receiver.faults.append(httpx.Response(status))
+    async with httpx.AsyncClient(transport=receiver.transport) as client:
+        uploader = TrajectoryUploader(spool, "http://cloud.test", client)
+        current = trajectory_upload._Capture(path, acked=1, max_rows=1)
+        await uploader._sync(current, final=True)
+        assert current.retry_at > time.monotonic()
+        await uploader._sync(current, final=True)
+    assert stored.rows() == written
+
+
 @pytest.mark.parametrize("status", [403, 413, 422])
 async def test_refused_gap_backs_off_and_retries_original(spool, receiver, status):
     conversation_id = uuid4()
@@ -587,7 +629,7 @@ async def test_refused_gap_backs_off_and_retries_original(spool, receiver, statu
 
     async with httpx.AsyncClient(transport=receiver.transport) as client:
         uploader = TrajectoryUploader(spool, "http://cloud.test", client)
-        current = trajectory_upload._Capture(path, acked=1, max_rows=1)
+        current = trajectory_upload._Capture(path, acked=1, max_rows=1, suspect=2)
         await uploader._sync(current, final=True)
         await uploader._sync(current, final=True)
         assert current.retry_at > time.monotonic()
@@ -791,6 +833,55 @@ async def test_cancel_before_first_step_does_not_block_next_flush(spool, receive
             await step
         assert await uploader.flush(1) == 0
         assert not path.exists()
+
+
+async def test_shutdown_reuses_a_step_scheduled_during_scan(spool, receiver):
+    conversation_id = uuid4()
+    capture(conversation_id, 1)
+    path = journal(spool, conversation_id)
+    async with httpx.AsyncClient(transport=receiver.transport) as client:
+        uploader = TrajectoryUploader(spool, "http://cloud.test", client)
+        current = trajectory_upload._Capture(path)
+        uploader._captures[path] = current
+        step = uploader._schedule(current, final=True)
+        second = uploader._schedule(current, final=True)
+        await asyncio.gather(step, second)
+        assert second is step
+    assert [first for _, _, first in receiver.requests] == [None, 1]
+
+
+@pytest.mark.parametrize("after", ["GET", "POST"])
+async def test_same_path_replacement_cannot_inherit_an_ack(
+    spool, receiver, after, tmp_path
+):
+    conversation_id = uuid4()
+    capture(conversation_id, 1)
+    path = journal(spool, conversation_id)
+    replacement = tmp_path / "replacement.sqlite3"
+    with sqlite3.connect(path) as source, sqlite3.connect(replacement) as dest:
+        source.backup(dest)
+        dest.execute(
+            "UPDATE rows SET body = CAST(replace(body, 'message 0', 'different') "
+            "AS BLOB) WHERE seq=2"
+        )
+    source.close()
+    dest.close()
+    replaced = list(iter_rows(replacement))
+    assert replaced != list(iter_rows(path))
+
+    async def swap(request: httpx.Request) -> httpx.Response:
+        response = await receiver.handle(request)
+        if request.method == after:
+            replacement.replace(path)
+        return response
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(swap)) as client:
+        uploader = TrajectoryUploader(spool, "http://cloud.test", client)
+        assert await uploader.flush(2) == 1
+    assert list(iter_rows(path.with_name(path.name + ".held"))) == replaced
+    assert [r[0] for r in receiver.requests] == (
+        ["GET"] if after == "GET" else ["GET", "POST"]
+    )
 
 
 async def test_backoff_survives_extended_outages(spool, receiver):

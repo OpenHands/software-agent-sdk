@@ -37,8 +37,10 @@ private.
     `CORRUPT`), the new capture's second row is `capture_gap{kind:"spool_lost"}`.
     The uploader keeps the folder after it deletes delivered journals, so a
     delivered capture is not reported as lost.
-- The writer renames a corrupt journal `*.corrupt`; the uploader renames one
-  Cloud holds more rows of `*.held`. Neither is read, written or sent again;
+- The writer renames a corrupt journal `*.corrupt`. The uploader renames a
+  journal `*.held` if Cloud holds more rows, reports different stored bytes for
+  a range, or the file changes identity during upload. Held journals count as
+  pending during unload. Neither kind is read, written or sent again;
   both are kept for inspection, count against the spool budget and are deleted
   only with their conversation.
 - Before each write the writer checks that its path still names its journal.
@@ -173,7 +175,8 @@ Base URL `OPENHANDS_TRAJECTORY_CLOUD_URL` (`<web_url>/api/v1/webhooks`), header
 | `200 {"acked_through": M}` | stored (M ≥ L) | advance to L+1 when M = L, verify M > L by GET, back off for M < L |
 | `409 {"acked_through": M}` | N ≠ M+1 (lost ack, re-batching) | resume from M+1, verify M > L by GET, back off for M = N−1 |
 | `410` | stop: capture off in Cloud, unsupported storage, conversation without owner | stop this capture for the process lifetime; delete the journal once it has `capture_end` |
-| `403`, `413`, `422` to a `POST` | refused batch | honor `Retry-After` if present, otherwise halve the batch down to one row. Retry an isolated `403` before substituting a gap. Grow batches after each success |
+| `422` with detail `Trajectory rows differ from the stored range` | conflicting segment | set the journal aside without sending overlapping segments |
+| other `403`, `413`, `422` to a `POST` | refused batch | honor `Retry-After` if present, otherwise halve the batch down to one row. Retry an isolated refusal before substituting a gap. Grow batches after each success |
 | `401`, `429`, `5xx`, a `403` to a `GET`, a refusal of a boundary or replacement gap, network | transient | retry the original rows with exponential backoff and jitter, cap 5 min, honor `Retry-After` |
 | other `4xx` | sender error | log the status and back off 1 h |
 
