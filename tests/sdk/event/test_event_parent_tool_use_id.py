@@ -92,4 +92,6 @@ def test_parent_tool_use_id_is_not_corrupted_by_secret_masking():
     )
     masked = registry.mask_secrets_in_model(event)
     assert masked.parent_tool_use_id == f"{secret}_call_1"
-    assert "<secret-hidden>" in masked.llm_message.content[0].text
+    first_part = masked.llm_message.content[0]
+    assert isinstance(first_part, TextContent)
+    assert "<secret-hidden>" in first_part.text

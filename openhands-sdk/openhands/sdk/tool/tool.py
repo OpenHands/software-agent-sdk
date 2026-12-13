@@ -15,6 +15,7 @@ from typing import (
     Protocol,
     Self,
     TypeVar,
+    cast,
 )
 
 from jsonschema import Draft202012Validator
@@ -280,6 +281,16 @@ class DeclaredResources:
 
     keys: tuple[str, ...]
     declared: bool
+
+
+class _ParentToolUseExecutor(Protocol):
+    def __call__(
+        self,
+        action: Any,
+        conversation: Any = None,
+        *,
+        parent_tool_use_id: str | None = None,
+    ) -> Any: ...
 
 
 class ToolExecutor[ActionT, ObservationT](ABC):
@@ -649,7 +660,7 @@ class ToolDefinition[ActionT, ObservationT](DiscriminatedUnionMixin, ABC):
         # accept it so existing tool executors and test doubles stay unaffected.
         executor_params = inspect.signature(self.executor.__call__).parameters
         if "parent_tool_use_id" in executor_params:
-            result = self.executor(
+            result = cast(_ParentToolUseExecutor, self.executor)(
                 action, conversation, parent_tool_use_id=parent_tool_use_id
             )
         else:

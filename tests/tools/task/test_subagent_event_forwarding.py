@@ -3,7 +3,7 @@
 import json
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import patch
 
 import pytest
@@ -133,7 +133,7 @@ def test_builtin_subagent_forwards_tagged_events_without_polluting_parent_contex
             _text_msg("Confirmed: alpha is 42."),
         ]
 
-    llm_off = PromptRecordingLLM.from_messages(build_script())
+    llm_off = cast(PromptRecordingLLM, PromptRecordingLLM.from_messages(build_script()))
     conv_off = LocalConversation(
         agent=Agent(
             llm=llm_off,
@@ -154,7 +154,7 @@ def test_builtin_subagent_forwards_tagged_events_without_polluting_parent_contex
     forwarded: list[Event] = []
     parent_live_stream: list[Event] = []
 
-    llm_on = PromptRecordingLLM.from_messages(build_script())
+    llm_on = cast(PromptRecordingLLM, PromptRecordingLLM.from_messages(build_script()))
     conv_on = LocalConversation(
         agent=Agent(
             llm=llm_on,
@@ -164,9 +164,12 @@ def test_builtin_subagent_forwards_tagged_events_without_polluting_parent_contex
         visualizer=None,
         callbacks=[parent_live_stream.append],
     )
-    conv_on.state.set_sub_event_sink(
-        lambda ev: (forwarded.append(ev), parent_live_stream.append(ev))
-    )
+
+    def _record_forwarded(ev: Event) -> None:
+        forwarded.append(ev)
+        parent_live_stream.append(ev)
+
+    conv_on.state.set_sub_event_sink(_record_forwarded)
     conv_on.send_message("Find alpha in notes.txt")
     conv_on.run()
     parent_events_on = list(conv_on.state.events)
