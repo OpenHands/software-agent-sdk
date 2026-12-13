@@ -62,8 +62,8 @@ private.
 
 ## Row format
 
-One JSON object per line (UTF-8, `\n`-terminated); the uploaded bytes and the
-stored rows are identical:
+Each line holds one UTF-8 JSON object and ends with `\n`. The uploader sends
+the original bytes except when handling a refused row.
 
 ```
 {"v":1,"seq":N,"id":"...","kind":"...","time":"<RFC3339 UTC>","run_id":<str|null>,
@@ -131,16 +131,25 @@ Base URL `OPENHANDS_TRAJECTORY_CLOUD_URL` (`<web_url>/api/v1/webhooks`), header
 
 | Response | Meaning | Sender does |
 |---|---|---|
-| `200 {"acked_through": M}` | stored (M ≥ L) | continue from M+1 |
-| `409 {"acked_through": M}` | N ≠ M+1 (lost ack, re-batching) | continue from M+1 |
+| `200 {"acked_through": M}` | stored (M ≥ L) | advance to L+1 when M = L, verify M > L by GET, back off for M < L |
+| `409 {"acked_through": M}` | N ≠ M+1 (lost ack, re-batching) | resume from M+1, verify M > L by GET, back off for M = N−1 |
 | `410` | stop: capture off in Cloud, unsupported storage, conversation without owner | stop this capture for the process lifetime; delete the journal once it has `capture_end` |
-| `403`, `413`, `422` to a `POST` | refused rows: an edge WAF in front of Cloud blocked the content, an oversized or malformed batch, or different bytes for an already stored range | halve the batch and send again, down to one row; send a row refused alone as `capture_gap{kind:"row_rejected", row_kind, status}` with its `seq` and nothing of its content; grow batches back after each success |
-| other `4xx`, and `413`, `422` to a refused row's gap | sender bug | log an error, back off 1 h |
-| `401`, `429`, `5xx`, a `403` to a `GET` or to a refused row's gap, network | transient (a busy receiver answers `503` with `Retry-After: 5`) | exponential backoff with jitter, cap 5 min, honor `Retry-After` |
+| `403`, `413`, `422` to a `POST` | refused batch | honor `Retry-After` if present, otherwise halve the batch down to one row. Retry an isolated `403` before substituting a gap. Grow batches after each success |
+| `401`, `429`, `5xx`, a `403` to a `GET`, a refusal of a boundary or replacement gap, network | transient | retry the original rows with exponential backoff and jitter, cap 5 min, honor `Retry-After` |
+| other `4xx` | sender error | log the status and back off 1 h |
 
-The receiver rejects blank lines (422) and a body that takes longer than 60 s
-to arrive (503), and answers 410 for capture-off or unsupported storage before
-any lookup.
+The uploader preserves `capture_start` and `capture_end`. A refused interior
+row becomes a content-free `row_rejected` gap at the same sequence number.
+If a later request independently references a payload first defined by the
+refused row, the first such request carries that payload. A local SQLite
+table tracks only hashes and sequence numbers so retries and restarts can
+reconstruct the same bytes. The local rows stay unchanged. A reconstructed
+row over the single-row limit becomes a `row_too_large` gap.
+
+The receiver checks v1 envelopes, contiguous sequence numbers, and the
+identity of the capture in row 1. It rejects blank lines (422) and a body
+that takes longer than 60 s to arrive (503). It answers 410 for capture-off
+or unsupported storage before any lookup.
 
 One uploader per agent-server scans the spool, independent of which
 conversations are loaded. It keeps one request in flight per capture and a
@@ -173,17 +182,16 @@ In the event-store bucket, never touching event objects:
 - `users/<owner>/trajectories/<conversation_hex>/<capture_hex>/head.json`:
   `{"acked_through": M}`, advanced by compare-and-swap only when N == M+1.
   Missing means 0.
-- Write the segment, then swap the head. An orphan segment from a crash in
-  between is harmless: rows are immutable per `seq`, readers deduplicate by
-  `seq`. The receiver treats rows as opaque bytes (size, line count, trailing
-  newline only) and imports nothing from the SDK.
+- Write the segment, then swap the head. A crash in between can leave a
+  segment beyond the acknowledged head. Readers should use the committed
+  prefix and check overlapping rows for byte equality.
 
 ## Export
 
-- Cloud: list `segments/`, read them, deduplicate rows by `seq`, check `seq`
-  is contiguous from 1, resolve payload references.
+- Cloud readers use `head.json`, list `segments/`, deduplicate identical rows
+  by `seq`, check continuity from 1 to the head, and resolve payload references.
 - Local: `python -m openhands.sdk.trajectory export
-  <journal.sqlite3> [-o rows.ndjson]` writes the same rows.
+  <journal.sqlite3> [-o rows.ndjson]` writes the original local rows.
 - A conversation's captures are stitched in `capture_start` order (events
   deduplicated by `event_id`); a fork links to its source conversation.
 - Problems are tags, never errors: no `capture_end` (open capture), `seq` gaps,

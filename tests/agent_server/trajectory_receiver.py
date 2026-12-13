@@ -69,8 +69,16 @@ class Receiver:
             return httpx.Response(413)
         first = int(request.url.params["first"])
         last = first + len(lines) - 1
-        if [json.loads(line)["seq"] for line in lines] != list(range(first, last + 1)):
-            return httpx.Response(422)
+        conversation, capture = request.url.path.rsplit("/", 2)[-2:]
+        for seq, line in enumerate(lines, first):
+            row = json.loads(line)
+            if row["seq"] != seq or (row["kind"] == "capture_start") != (seq == 1):
+                return httpx.Response(422)
+            if seq == 1 and (
+                row["data"]["conversation_id"] != conversation
+                or row["data"]["capture_id"] != capture
+            ):
+                return httpx.Response(422)
         existing = stored.segments.get((first, last))
         if existing is not None:
             if existing != body:

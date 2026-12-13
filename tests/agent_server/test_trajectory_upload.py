@@ -14,7 +14,13 @@ from openhands.agent_server.trajectory_upload import (
     TrajectoryUploader,
 )
 from openhands.sdk.trajectory import journal as trajectory_journal
-from openhands.sdk.trajectory.capture import TrajectoryCapture
+from openhands.sdk.trajectory.capture import (
+    TrajectoryCapture,
+    bind_capture,
+    capture_attempt,
+    record_request,
+    record_response,
+)
 from openhands.sdk.trajectory.journal import (
     SPOOL_ENV,
     iter_rows,
@@ -381,24 +387,212 @@ async def test_refused_row_is_sent_as_a_gap_and_the_rest_delivered(
     assert all(marker.encode() not in row for row in stored)
 
 
-@pytest.mark.parametrize("status", [413, 422])
-async def test_refused_gap_backs_off(spool, receiver, status):
+@pytest.mark.parametrize("status", [403, 413, 422])
+@pytest.mark.parametrize("head", [0, 2])
+async def test_refusal_preserves_capture_boundaries(spool, receiver, status, head):
+    conversation_id = uuid4()
+    capture(conversation_id, 1)
+    path = journal(spool, conversation_id)
+    written = [row + b"\n" for row in iter_rows(path)]
+    stored = receiver.captures[f"{conversation_id.hex}/{path.stem}"]
+    if head:
+        stored.acked_through = head
+        stored.segments[(1, head)] = b"".join(written[:head])
+    receiver.faults.extend(
+        [
+            httpx.Response(200, json={"acked_through": head}),
+            *[httpx.Response(status)] * (1 if head else 2),
+        ]
+    )
+    uploader = start(receiver)
+    try:
+        await until(lambda: not path.exists(), timeout=4)
+    finally:
+        await uploader.close()
+    assert stored.rows() == written
+
+
+def repeated_prompt(spool) -> Path:
+    conversation_id = uuid4()
+    opened = capture(conversation_id, 0, close=False)
+
+    def generate(text):
+        record_request(
+            {
+                "model": "sample",
+                "messages": [
+                    {"role": "system", "content": "shared"},
+                    {"role": "user", "content": text},
+                ],
+            },
+            "chat",
+        )
+        record_response({"id": "ok"})
+
+    with bind_capture(opened):
+        for text in ("rejected", "second", "safe"):
+            capture_attempt("agent")(generate)(text)
+    opened.close()
+    return journal(spool, conversation_id)
+
+
+def test_rejected_dependencies_survive_retries_and_restart(spool):
+    path = repeated_prompt(spool)
+    original = list(iter_rows(path))
+    starts = [row for row in rows(path) if row["kind"] == "attempt_start"]
+    first, second, third = [row["seq"] for row in starts]
+    assert len(starts[1]["payloads"]) == 1
+    for seq in (first, second):
+        gap = trajectory_upload._batch(path, seq, 1, 403)
+        assert json.loads(gap)["payloads"] == {}
+        assert b'"content":"rejected"' not in gap
+        restored = trajectory_upload._batch(path, seq + 1, 0, None)
+        assert trajectory_upload._batch(path, seq + 1, 0, None) == restored
+        assert b"rejected" not in restored
+        later = [
+            json.loads(body)
+            for body in restored.splitlines()
+            if json.loads(body)["kind"] == "attempt_start"
+        ]
+        assert len(later[0]["payloads"]) == 3
+        assert len(later[-1]["payloads"]) == (1 if seq == first else 3)
+    final = trajectory_upload._batch(path, third, 1, None)
+    assert b"second" not in final
+    assert b"shared" in final
+    assert b"sample" in final
+    assert list(iter_rows(path)) == original
+
+
+def test_restored_row_obeys_batch_and_single_row_limits(spool, monkeypatch):
+    path = repeated_prompt(spool)
+    original = list(iter_rows(path))
+    first, second, third = (
+        row["seq"] for row in rows(path) if row["kind"] == "attempt_start"
+    )
+    trajectory_upload._batch(path, first, 1, 422)
+    monkeypatch.setattr(
+        trajectory_upload,
+        "_MAX_BYTES",
+        len(original[second - 2]) + len(original[second - 1]) + 2,
+    )
+    batch = trajectory_upload._batch(path, second - 1, 2, None)
+    assert batch == original[second - 2] + b"\n"
+    restored = trajectory_upload._batch(path, second, 1, None)
+    assert b'"content":"shared"' in restored
+    with monkeypatch.context() as limited:
+        limited.setattr(trajectory_journal, "MAX_ROW_BYTES", len(restored) - 1)
+        gap = trajectory_upload._batch(path, second, 1, None)
+        assert json.loads(gap)["data"]["kind"] == "row_too_large"
+    assert b'"content":"shared"' in trajectory_upload._batch(path, third, 1, None)
+    assert list(iter_rows(path)) == original
+
+
+def test_read_back_original_after_a_refused_gap(spool):
+    path = repeated_prompt(spool)
+    original = list(iter_rows(path))
+    first = next(row["seq"] for row in rows(path) if row["kind"] == "attempt_start")
+    trajectory_upload._batch(path, first, 1, 403)
+    for seq in range(first, len(original) + 1):
+        assert trajectory_upload._batch(path, seq, 1, None) == original[seq - 1] + b"\n"
+
+
+def test_missing_local_sequence_does_not_send_misnumbered_rows(spool):
+    path = repeated_prompt(spool)
+    with sqlite3.connect(path) as db:
+        db.execute("DELETE FROM rows WHERE seq=2")
+    db.close()
+    with pytest.raises(ValueError, match="Non-contiguous"):
+        trajectory_upload._batch(path, 1, 0, None)
+
+
+async def test_only_shared_payloads_are_redelivered(spool, receiver, monkeypatch):
+    path = repeated_prompt(spool)
+    monkeypatch.setattr(trajectory_upload, "_MAX_ROWS", 2)
+    receiver.waf_marker = b'"content":"rejected"'
+    uploader = start(receiver)
+    try:
+        await until(lambda: not path.exists())
+    finally:
+        await uploader.close()
+    stored = receiver.captures[f"{path.parent.name}/{path.stem}"].rows()
+    assert receiver.waf_marker not in b"".join(stored)
+    delivered = [json.loads(body) for body in stored]
+    assert kinds(delivered).count("capture_gap:row_rejected") == 1
+    available = {}
+    for row in delivered:
+        assert not available.keys() & row["payloads"].keys()
+        available.update(row["payloads"])
+        if row["kind"] == "attempt_start":
+            data = row["data"]
+            for ref in [data["params"], *data["input"]]:
+                assert ref["$payload"] in available
+
+
+@pytest.mark.parametrize("status", [200, 409])
+async def test_ack_beyond_post_is_confirmed_by_get(
+    spool, receiver, monkeypatch, status
+):
+    monkeypatch.setattr(trajectory_upload, "_MAX_ROWS", 2)
+    conversation_id = uuid4()
+    capture(conversation_id, 2)
+    path = journal(spool, conversation_id)
+    written = [row + b"\n" for row in iter_rows(path)]
+    receiver.faults.extend(
+        [
+            httpx.Response(200, json={"acked_through": 0}),
+            httpx.Response(status, json={"acked_through": 4}),
+        ]
+    )
+    uploader = start(receiver)
+    try:
+        await until(lambda: not path.exists())
+    finally:
+        await uploader.close()
+    assert [first for _, _, first in receiver.requests] == [None, 1, None, 1, 3]
+    assert receiver.captures[f"{conversation_id.hex}/{path.stem}"].rows() == written
+
+
+@pytest.mark.parametrize(("status", "ack"), [(200, 0), (200, 2), (409, 0)])
+async def test_invalid_ack_backs_off_without_advancing(spool, receiver, status, ack):
     conversation_id = uuid4()
     capture(conversation_id, 1)
     path = journal(spool, conversation_id)
     receiver.faults.extend(
-        [httpx.Response(200, json={"acked_through": 0}), *[httpx.Response(status)] * 3]
+        [
+            httpx.Response(200, json={"acked_through": 0}),
+            httpx.Response(status, json={"acked_through": ack}),
+        ]
     )
+    async with httpx.AsyncClient(transport=receiver.transport) as client:
+        uploader = TrajectoryUploader(spool, "http://cloud.test", client)
+        current = trajectory_upload._Capture(path)
+        await uploader._sync(current, final=True)
+        assert current.retry_at > time.monotonic()
+        assert current.acked == 0
+        assert len(receiver.requests) == 2
+        assert path.exists()
 
-    uploader = start(receiver)
-    try:
-        await until(lambda: len(receiver.requests) == 4)
-        await asyncio.sleep(0.5)
-    finally:
-        await uploader.close()
 
-    assert receiver.requests[1:] == [("POST", receiver.requests[0][1], 1)] * 3
-    assert path.exists()
+@pytest.mark.parametrize("status", [403, 413, 422])
+async def test_refused_gap_backs_off_and_retries_original(spool, receiver, status):
+    conversation_id = uuid4()
+    capture(conversation_id, 1)
+    path = journal(spool, conversation_id)
+    written = [row + b"\n" for row in iter_rows(path)]
+    stored = receiver.captures[f"{conversation_id.hex}/{path.stem}"]
+    stored.acked_through = 1
+    stored.segments[(1, 1)] = written[0]
+    receiver.faults.extend([httpx.Response(422), httpx.Response(status)])
+
+    async with httpx.AsyncClient(transport=receiver.transport) as client:
+        uploader = TrajectoryUploader(spool, "http://cloud.test", client)
+        current = trajectory_upload._Capture(path, acked=1, max_rows=1)
+        await uploader._sync(current, final=True)
+        await uploader._sync(current, final=True)
+        assert current.retry_at > time.monotonic()
+        assert path.exists()
+        await uploader._sync(current, final=True)
+        assert stored.rows() == written
 
 
 @pytest.mark.parametrize("status", [401, 429])
@@ -580,6 +774,31 @@ async def test_flush_is_bounded_and_reports_what_is_left(spool, receiver):
         assert time.monotonic() - started < 1
     finally:
         await uploader.close()
+
+
+async def test_cancel_before_first_step_does_not_block_next_flush(spool, receiver):
+    conversation_id = uuid4()
+    capture(conversation_id, 1)
+    path = journal(spool, conversation_id)
+    async with httpx.AsyncClient(transport=receiver.transport) as client:
+        uploader = TrajectoryUploader(spool, "http://cloud.test", client)
+        current = trajectory_upload._Capture(path)
+        uploader._captures[path] = current
+        step = uploader._schedule(current)
+        step.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await step
+        assert await uploader.flush(1) == 0
+        assert not path.exists()
+
+
+async def test_backoff_survives_extended_outages(spool, receiver):
+    async with httpx.AsyncClient(transport=receiver.transport) as client:
+        uploader = TrajectoryUploader(spool, "http://cloud.test", client)
+        current = trajectory_upload._Capture(spool, failures=1024)
+        uploader._back_off(current, "inf", "busy")
+        delay = current.retry_at - time.monotonic()
+        assert 0 < delay <= trajectory_upload._MAX_BACKOFF_SECONDS
 
 
 async def test_flush_never_sends_a_range_twice_with_the_loop(spool, receiver):

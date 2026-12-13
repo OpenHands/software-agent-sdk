@@ -339,15 +339,16 @@ def _line(
     )
 
 
-def rejected(body: bytes, status: int) -> bytes:
-    """Return the ``capture_gap`` sent in place of a row Cloud refused."""
+def rejected(body: bytes, status: int | None) -> bytes:
+    """Replace a refused or oversized delivery with a content-free gap."""
     row = json.loads(body)
     data = {
-        "kind": "row_rejected",
+        "kind": "row_too_large" if status is None else "row_rejected",
         "error_type": None,
         "row_kind": row["kind"],
-        "status": status,
     }
+    if status is not None:
+        data["status"] = status
     row_id = hashlib.sha256(body).hexdigest()[:32]
     return _line(
         row["seq"], row_id, "capture_gap", row["time"], row["run_id"], _dumps(data)
@@ -733,19 +734,128 @@ def iter_rows(path: Path) -> Iterator[bytes]:
             yield body
 
 
-def read_rows(path: Path, first: int, *, max_rows: int, max_bytes: int) -> list[bytes]:
-    """Return the rows of one upload: at most ``max_rows`` and ``max_bytes``."""
+def _references(value: Any) -> Iterator[str]:
+    if isinstance(value, dict):
+        if len(value) == 1 and isinstance(key := value.get("$payload"), str):
+            yield key
+        else:
+            for item in value.values():
+                yield from _references(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _references(item)
+
+
+def _deferred(db: sqlite3.Connection, first: int) -> dict[str, int]:
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='deferred'").fetchone():
+        return {}
+    # An offered body is delivered only when the receiver's head passes it.
+    return dict(
+        db.execute(
+            "SELECT hash, source FROM deferred WHERE offered IS NULL OR offered >= ?",
+            (first,),
+        )
+    )
+
+
+def _save_delivery(
+    path: Path, dropped: dict[str, int], offered: dict[str, int], refused: int | None
+) -> None:
+    uri = f"{path.absolute().as_uri()}?mode=rw"
+    with closing(sqlite3.connect(uri, uri=True)) as db, db:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS deferred "
+            "(hash TEXT PRIMARY KEY, source INTEGER NOT NULL, offered INTEGER)"
+        )
+        if refused is not None:
+            db.execute("UPDATE deferred SET offered=NULL WHERE offered=?", (refused,))
+        db.executemany(
+            "INSERT OR REPLACE INTO deferred VALUES (?, ?, NULL)", dropped.items()
+        )
+        db.executemany(
+            "UPDATE deferred SET offered=? WHERE hash=?",
+            ((seq, key) for key, seq in offered.items()),
+        )
+
+
+def _restore(
+    db: sqlite3.Connection, body: bytes, needed: dict[str, int]
+) -> bytes | None:
+    row = json.loads(body)
+    payloads = row["payloads"]
+    size = len(body) + 1
+    sources: dict[int, list[str]] = {}
+    for key, source in needed.items():
+        if key not in payloads:
+            sources.setdefault(source, []).append(key)
+    if not sources:
+        return body
+    for source, keys in sources.items():
+        original = db.execute("SELECT body FROM rows WHERE seq=?", (source,)).fetchone()
+        values = json.loads(original[0])["payloads"]
+        for key in keys:
+            value = values[key]
+            encoded = canonical(value)
+            if hashlib.sha256(encoded).hexdigest() != key:
+                raise ValueError("Invalid deferred trajectory payload")
+            size += len(encoded) + len(key) + (4 if payloads else 3)
+            if size > MAX_ROW_BYTES:
+                return None
+            payloads[key] = value
+    return _line(
+        row["seq"],
+        row["id"],
+        row["kind"],
+        row["time"],
+        row["run_id"],
+        _dumps(row["data"]),
+        _dumps(payloads)[1:-1],
+    )
+
+
+def read_rows(
+    path: Path, first: int, *, max_rows: int, max_bytes: int, refused: int | None = None
+) -> list[bytes]:
+    """Prepare a bounded upload and persist any changes in payload placement."""
     rows: list[bytes] = []
     total = 0
+    skipped: int | None = None
+    dropped: dict[str, int] = {}
+    offered: dict[str, int] = {}
     with _read(path) as db:
-        for (body,) in db.execute(
-            "SELECT body FROM rows WHERE seq >= ? ORDER BY seq LIMIT ?",
+        deferred = _deferred(db, first)
+        for seq, original in db.execute(
+            "SELECT seq, body FROM rows WHERE seq >= ? ORDER BY seq LIMIT ?",
             (first, max_rows),
         ):
+            if seq != first + len(rows):
+                raise ValueError("Non-contiguous trajectory journal")
+            needed: dict[str, int] = {}
+            body: bytes | None = original
+            if refused is not None:
+                body = None
+            elif deferred:
+                data = json.loads(original)["data"]
+                needed = {
+                    key: deferred[key] for key in _references(data) if key in deferred
+                }
+                if needed:
+                    body = _restore(db, original, needed)
+            if body is None:
+                if not rows:
+                    skipped = seq
+                    dropped = {key: seq for key in json.loads(original)["payloads"]}
+                    rows.append(rejected(original, refused))
+                break
             if rows and total + len(body) + 1 > max_bytes:
                 break
             rows.append(body)
             total += len(body) + 1
+            for key in needed:
+                del deferred[key]
+                offered[key] = seq
+    if skipped is not None or offered:
+        _save_delivery(path, dropped, offered, skipped)
     return rows
 
 
