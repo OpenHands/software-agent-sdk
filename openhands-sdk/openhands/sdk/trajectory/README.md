@@ -121,7 +121,7 @@ find the provider reply. A missing link is unknown. The configured model at
 load, requested model in `params`, and reply model may legitimately differ.
 `response_id` and `response_model` describe the adapter response.
 `provider_response_id` and `provider_model` preserve the provider's labels
-when an observed reply can be matched, even if the adapter rewrites them.
+when the observed reply can be matched to the adapter response.
 
 The initial checkpoint on `capture_start`, `child_operation` or
 `unclean_reopen` uses the closing checkpoint's field names prefixed with
