@@ -323,6 +323,9 @@ def test_fragment_size_limit_and_bad_chunk_keep_other_chunks(spool, monkeypatch)
     capture.close()
     captured = rows(journals(spool, conversation_id)[0])
     assert kinds(captured).count("capture_gap:row_unencodable") == 1
+    (gap,) = [row["data"] for row in captured if row["kind"] == "capture_gap"]
+    assert gap["attempt_id"] == captured[-2]["data"]["attempt_id"]
+    assert (gap["offset"], gap["count"]) == (2, 1)
     parts = [r["data"] for r in captured if r["kind"] == "stream_fragment"]
     assert [p["offset"] for p in parts] == [0, 1, 3]
     assert [payload(captured, p["fragments"]) for p in parts] == [
@@ -826,6 +829,62 @@ def open_capture(conversation_id: UUID) -> TrajectoryCapture:
     capture = TrajectoryCapture.for_conversation(str(conversation_id), resumed=False)
     assert capture is not None
     return capture
+
+
+@pytest.mark.parametrize("reason", ["row_too_large", "row_queue_limit"])
+def test_oversized_reply_keeps_accounting_and_next_turn(
+    provider, tmp_path, spool, monkeypatch, reason
+):
+    monkeypatch.setattr(trajectory_journal, "MAX_ROW_BYTES", 64 * 1024)
+    if reason == "row_queue_limit":
+        monkeypatch.setattr(trajectory_journal, "_QUEUE_BYTES", 128 * 1024)
+    conversation_id = uuid4()
+    provider.script(text_reply("big " * 65536), text_reply("done"))
+    with opened(provider, tmp_path, conversation_id) as conversation:
+        for message in ("Hi.", "Continue."):
+            conversation.send_message(message)
+            conversation.run()
+
+    captured = rows(journals(spool, conversation_id)[0])
+    assert "capture_gap:queue_overflow" not in kinds(captured)
+    first, second = [r["data"] for r in captured if r["kind"] == "attempt_end"]
+    assert first["status"] == second["status"] == "completed"
+    assert first["reported_usage"] == {"prompt_tokens": 11, "completion_tokens": 3}
+    assert first["cost"] == 0.0005
+    assert first["raw_response"] is None
+    assert first["raw_response_omitted"] == reason
+    assert "done" in payload(captured, second["raw_response"])
+    gaps = [r["data"] for r in captured if r["kind"] == "capture_gap"]
+    assert any(
+        g["row_kind"] == "attempt_response"
+        and g["attempt_id"] == first["attempt_id"]
+        and g["kind"] == reason
+        for g in gaps
+    )
+    assert kinds(captured)[-2:] == ["run_end", "capture_end"]
+
+
+def test_oversized_rows_in_flight_do_not_disable_smaller_rows(spool, monkeypatch):
+    monkeypatch.setattr(trajectory_journal, "MAX_ROW_BYTES", 64 * 1024)
+    monkeypatch.setattr(trajectory_journal, "_QUEUE_BYTES", 128 * 1024)
+    conversation_id = uuid4()
+    capture = open_capture(conversation_id)
+    path = started_journal(spool, conversation_id)
+    blocker = sqlite3.connect(path)
+    try:
+        blocker.execute("BEGIN IMMEDIATE")
+        for value in ("a" * 80000, "b" * 80000, "after"):
+            capture.event(message_event(value))
+    finally:
+        blocker.close()
+        capture.close()
+    assert kinds(rows(path)) == [
+        "capture_start",
+        "capture_gap:row_too_large",
+        "capture_gap:row_queue_limit",
+        "event",
+        "capture_end",
+    ]
 
 
 def test_queue_overflow_stops_the_capture(spool, monkeypatch):

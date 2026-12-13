@@ -91,6 +91,11 @@ the original bytes except when handling a refused row.
 - A row, with its newline, is at most 32 MiB; a larger row is replaced by
   `capture_gap{kind:"row_too_large", row_kind}` with the same `id`, and a row
   that cannot be encoded by `capture_gap{kind:"row_unencodable", row_kind}`.
+  An oversized row that cannot fit in the writer's queue becomes a
+  `row_queue_limit` gap. These gaps include the attempt ID, fragment range or
+  event index where available. If dropping the buffered chat body lets an
+  `attempt_end` fit, the writer keeps the outcome and accounting fields,
+  sets `raw_response` to null and gives the reason in `raw_response_omitted`.
 
 | Kind | `data` |
 | --- | --- |
@@ -151,7 +156,7 @@ Gap kinds that stop the capture (it records nothing more until
 `capture_end`): `writer_failed` (a write or the journal failed), `spool_full`,
 `queue_overflow` (more than 64 MiB waiting) and `hook_failed` (a recording hook
 raised). Gap kinds that do not: `spool_lost`, `unclean_reopen`,
-`load_not_captured`, `journal_lost`, `row_too_large`, `row_unencodable` and
+`load_not_captured`, `journal_lost`, `row_too_large`, `row_queue_limit`, `row_unencodable` and
 `acp_unobserved` (an ACP agent turn: its model calls happen in a subprocess).
 `row_rejected` is never in the journal: the uploader sends it in place of a row
 Cloud refused. `capture_end` is written only after the gap covering

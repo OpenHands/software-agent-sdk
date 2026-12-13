@@ -170,6 +170,17 @@ def gap(kind: str, error: BaseException | None = None, **data: Any) -> Row:
     return Row("capture_gap", {"kind": kind, "error_type": error_type, **data})
 
 
+def _replacement(row: Row, reason: str, error_type: str | None = None) -> Row:
+    if row.kind == "attempt_end" and row.data.get("raw_response") is not None:
+        data = {**row.data, "raw_response": None, "raw_response_omitted": reason}
+        return Row(row.kind, data, row.run_id, row.id, row.time)
+    data = {"kind": reason, "error_type": error_type, "row_kind": row.kind}
+    for key in ("conversation_id", "attempt_id", "event_index", "offset", "count"):
+        if key in row.data:
+            data[key] = row.data[key]
+    return Row("capture_gap", data, row.run_id, row.id, row.time)
+
+
 def _payloads(value: Any) -> Iterator[Payload]:
     if isinstance(value, Payload):
         yield value
@@ -289,7 +300,9 @@ class Journal:
         try:
             data = _dumps(row.data, default=reference)
         except Exception as error:
-            return self._replace(seq, row, "row_unencodable", type(error).__name__)
+            return self._encode(
+                seq, _replacement(row, "row_unencodable", type(error).__name__)
+            )
         new = {key: body for key, body in bodies.items() if not self._stored(key)}
         payloads = b",".join(
             b'"%s":%s' % (key.encode(), body) for key, body in new.items()
@@ -298,18 +311,12 @@ class Journal:
             seq, row.id, row.kind, _timestamp(row.time), row.run_id, data, payloads
         )
         if len(body) + len(b"\n") > MAX_ROW_BYTES:
-            return self._replace(seq, row, "row_too_large", None)
+            return self._encode(seq, _replacement(row, "row_too_large"))
         return row.kind, body, list(new)
 
     def _stored(self, key: str) -> bool:
         found = self._db.execute("SELECT 1 FROM payloads WHERE hash = ?", (key,))
         return found.fetchone() is not None
-
-    def _replace(
-        self, seq: int, row: Row, kind: str, error_type: str | None
-    ) -> tuple[str, bytes, list[str]]:
-        data = {"kind": kind, "error_type": error_type, "row_kind": row.kind}
-        return self._encode(seq, Row("capture_gap", data, row.run_id, row.id, row.time))
 
     def close(self, *, release: bool = False) -> None:
         """Close the journal; ``release`` also deletes its lock file."""
@@ -407,6 +414,14 @@ class JournalWriter:
         with self._cond:
             if not self.enabled or self._closing or os.getpid() != self._pid:
                 return
+            if self._bytes + row.size > _QUEUE_BYTES and (
+                row.size > min(_QUEUE_BYTES, MAX_ROW_BYTES)
+                or (
+                    row.kind == "attempt_end"
+                    and row.data.get("raw_response") is not None
+                )
+            ):
+                row = _replacement(row, "row_queue_limit")
             overflow = self._bytes + row.size > _QUEUE_BYTES
             if overflow:
                 self.enabled = False
