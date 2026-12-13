@@ -1,10 +1,12 @@
 import json
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 from weakref import WeakMethod
 
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+from litellm.types.utils import ModelResponse
 from openai.types.chat import ChatCompletionChunk
 
 from openhands.sdk.llm.utils.provider_usage import (
@@ -12,6 +14,19 @@ from openhands.sdk.llm.utils.provider_usage import (
     reported_token_fields,
     reported_usage_cost,
 )
+
+
+_OLLAMA_FINGERPRINT = "fp_ollama"
+_OLLAMA_NORMALIZED_ID = re.compile(
+    r"chatcmpl-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
+)
+
+
+def _expects_ollama_normalization(fingerprint: object, fields: object) -> bool:
+    return fingerprint == _OLLAMA_FINGERPRINT and not (
+        isinstance(fields, Mapping)
+        and isinstance(fields.get("original_response_id"), str)
+    )
 
 
 @dataclass(slots=True)
@@ -24,6 +39,7 @@ class ChatTransport:
     _id_conflict: bool = False
     _model_conflict: bool = False
     _usage_conflict: bool = False
+    _wire_expects_ollama_normalization: bool = False
 
     def observe_request(self, kwargs: dict[str, Any]) -> dict[str, Any]:
         if kwargs.get("stream"):
@@ -50,6 +66,9 @@ class ChatTransport:
             return
         response_id = body.get("id")
         self._response_id = response_id if isinstance(response_id, str) else None
+        self._wire_expects_ollama_normalization = _expects_ollama_normalization(
+            body.get("system_fingerprint"), body.get("provider_specific_fields")
+        )
         model = body.get("model")
         self._model = model if isinstance(model, str) and model else None
         usage = body.get("usage")
@@ -82,6 +101,10 @@ class ChatTransport:
             self._id_conflict = True
         elif self._response_id is None:
             self._response_id = chunk.id
+            self._wire_expects_ollama_normalization = _expects_ollama_normalization(
+                chunk.system_fingerprint,
+                (chunk.model_extra or {}).get("provider_specific_fields"),
+            )
         elif self._response_id != chunk.id:
             self._id_conflict = True
         if isinstance(chunk.model, str) and chunk.model:
@@ -97,15 +120,30 @@ class ChatTransport:
         self._usage = usage
         self._source = "chat_stream_usage"
 
-    def bind(self, response_id: str) -> ProviderUsage | None:
-        mismatch = self._response_id and response_id != self._response_id
-        if self._id_conflict or (mismatch and self._source != "raw_chat_usage"):
+    def _matches_ollama_normalization(self, response: ModelResponse) -> bool:
+        fields = (response.model_extra or {}).get("provider_specific_fields")
+        return (
+            self._wire_expects_ollama_normalization
+            and response.system_fingerprint == _OLLAMA_FINGERPRINT
+            and isinstance(fields, Mapping)
+            and fields.get("original_response_id") == self._response_id
+            and _OLLAMA_NORMALIZED_ID.fullmatch(response.id) is not None
+        )
+
+    def bind(self, response: ModelResponse) -> ProviderUsage | None:
+        response_id = self._response_id
+        matches = response.id == response_id or self._matches_ollama_normalization(
+            response
+        )
+        if self._id_conflict or (
+            response_id and not matches and self._source != "raw_chat_usage"
+        ):
             return ProviderUsage(
                 stream_id_conflict=True,
                 stream_model_conflict=self._model_conflict,
                 stream_usage_conflict=self._usage_conflict,
             )
-        if not response_id or response_id != self._response_id:
+        if not response_id or not matches:
             return None
         usage = None if self._usage_conflict else self._usage
         return ProviderUsage(

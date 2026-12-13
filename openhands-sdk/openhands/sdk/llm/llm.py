@@ -2021,7 +2021,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 enable_streaming=enable_streaming,
                 on_token=on_token,
             )
-            request.provider_usage = transport.bind(resp.id)
+            request.provider_usage = transport.bind(resp)
             resp = self._validate_chat_response(
                 resp,
                 use_mock_tools=use_mock_tools,
@@ -2153,7 +2153,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 enable_streaming=enable_streaming,
                 on_token=on_token,
             )
-            request.provider_usage = transport.bind(resp.id)
+            request.provider_usage = transport.bind(resp)
             resp = self._validate_chat_response(
                 resp,
                 use_mock_tools=use_mock_tools,
