@@ -327,6 +327,7 @@ class Telemetry(BaseModel):
         *,
         wire_cost_header: ObservedCostHeader | None = None,
         wire_usage: ResponsesUsageObservation | None = None,
+        attempt_id: str | None = None,
     ) -> Metrics:
         """
         Side-effects:
@@ -337,7 +338,10 @@ class Telemetry(BaseModel):
         self._last_latency = time.time() - (self._req_start or time.time())
         response_id = resp.id
         self.metrics.add_response_latency(
-            self._last_latency, response_id, model_name=self.model_name
+            self._last_latency,
+            response_id,
+            model_name=self.model_name,
+            attempt_id=attempt_id,
         )
 
         # 2) cost
@@ -354,7 +358,12 @@ class Telemetry(BaseModel):
             )
         # A confirmed zero charge is different from unavailable pricing.
         if cost is not None:
-            self.metrics.add_cost(cost, model_name=self.model_name)
+            self.metrics.add_cost(
+                cost,
+                model_name=self.model_name,
+                response_id=response_id,
+                attempt_id=attempt_id,
+            )
 
         # 3) tokens - normalize the provider's usage shape exactly once
         usage = normalize_usage(_response_usage(resp))
@@ -371,7 +380,10 @@ class Telemetry(BaseModel):
 
         if usage is not None and usage.has_tokens:
             self._record_usage(
-                usage, response_id, self._req_ctx.get("context_window", 0)
+                usage,
+                response_id,
+                self._req_ctx.get("context_window", 0),
+                attempt_id=attempt_id,
             )
 
         # 4) optional logging
@@ -380,6 +392,7 @@ class Telemetry(BaseModel):
                 resp,
                 cost,
                 raw_resp=raw_resp,
+                attempt_id=attempt_id,
                 ambiguous_cost=ambiguous_cost,
                 cost_estimate=cost_estimate,
             )
@@ -442,7 +455,12 @@ class Telemetry(BaseModel):
 
     # ---------- Helpers ----------
     def _record_usage(
-        self, usage: UsageSnapshot, response_id: str, context_window: int
+        self,
+        usage: UsageSnapshot,
+        response_id: str,
+        context_window: int,
+        *,
+        attempt_id: str | None = None,
     ) -> None:
         """Record an already-normalized usage snapshot into ``metrics``."""
         self.metrics.add_token_usage(
@@ -453,6 +471,7 @@ class Telemetry(BaseModel):
             reasoning_tokens=usage.reasoning_tokens,
             context_window=context_window,
             response_id=response_id,
+            attempt_id=attempt_id,
             model_name=self.model_name,
         )
 
@@ -661,6 +680,7 @@ class Telemetry(BaseModel):
         raw_resp: ModelResponse | ResponsesAPIResponse | None = None,
         *,
         ambiguous_cost: bool = False,
+        attempt_id: str | None = None,
         cost_estimate: tuple[float, str] | None = None,
     ) -> None:
         # Skip if neither file logging nor callback is configured
@@ -675,6 +695,8 @@ class Telemetry(BaseModel):
             )
 
             data = self._req_ctx.copy()
+            if attempt_id is not None:
+                data["attempt_id"] = attempt_id
             data["response"] = (
                 resp  # ModelResponse | ResponsesAPIResponse;
                 # serialized via _safe_json

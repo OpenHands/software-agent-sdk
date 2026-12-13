@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
-import itertools
 import math
 import os
 import shutil
@@ -17,7 +15,7 @@ from dataclasses import asdict, is_dataclass
 from functools import cache, wraps
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Concatenate, cast
+from typing import TYPE_CHECKING, Any, Concatenate
 
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.base_llm.base_utils import type_to_response_format_param
@@ -392,11 +390,16 @@ class _Attempt:
     """One provider request attempt; retries of one call share ``request_id``."""
 
     def __init__(
-        self, capture: TrajectoryCapture, usage_id: str, request_id: str, number: int
+        self,
+        capture: TrajectoryCapture,
+        usage_id: str,
+        request_id: str,
+        number: int,
+        attempt_id: str,
     ) -> None:
         self._writer = capture._writer
         self._capture = capture
-        self.id = uuid.uuid4().hex
+        self.id = attempt_id
         self._usage_id = usage_id
         self._request_id = request_id
         self._number = number
@@ -562,52 +565,33 @@ class _Attempt:
         )
 
 
+@contextmanager
+def capture_model_attempt(
+    usage_id: str, request_id: str, number: int, attempt_id: str
+) -> Iterator[None]:
+    capture = _CAPTURE.get()
+    if capture is None or not capture.enabled:
+        yield
+        return
+    attempt = _Attempt(capture, usage_id, request_id, number, attempt_id)
+    token = _ATTEMPT.set(attempt)
+    try:
+        yield
+    except BaseException as error:
+        attempt.end(error)
+        raise
+    else:
+        attempt.end(None)
+    finally:
+        _ATTEMPT.reset(token)
+
+
 def capture_attempt[**P, R](
     usage_id: str,
 ) -> Callable[[Callable[P, R]], Callable[P, R]]:
-    """Record each call of the decorated function as one attempt of one request."""
-    capture = _CAPTURE.get()
-    if capture is None or not capture.enabled:
-        return lambda fn: fn
-    request_id = uuid.uuid4().hex
-    numbers = itertools.count(1)
+    from openhands.sdk.llm._request import LLMRequest
 
-    def decorate(fn: Callable[P, R]) -> Callable[P, R]:
-        if inspect.iscoroutinefunction(fn):
-
-            @wraps(fn)
-            async def run_async(*args: P.args, **kwargs: P.kwargs) -> Any:
-                attempt = _Attempt(capture, usage_id, request_id, next(numbers))
-                token = _ATTEMPT.set(attempt)
-                try:
-                    result = await fn(*args, **kwargs)
-                except BaseException as error:
-                    attempt.end(error)
-                    raise
-                finally:
-                    _ATTEMPT.reset(token)
-                attempt.end(None)
-                return result
-
-            return cast(Callable[P, R], run_async)
-
-        @wraps(fn)
-        def run(*args: P.args, **kwargs: P.kwargs) -> R:
-            attempt = _Attempt(capture, usage_id, request_id, next(numbers))
-            token = _ATTEMPT.set(attempt)
-            try:
-                result = fn(*args, **kwargs)
-            except BaseException as error:
-                attempt.end(error)
-                raise
-            finally:
-                _ATTEMPT.reset(token)
-            attempt.end(None)
-            return result
-
-        return run
-
-    return decorate
+    return LLMRequest(usage_id).attempt
 
 
 def record_request(kwargs: dict[str, Any], adapter: str) -> dict[str, Any]:

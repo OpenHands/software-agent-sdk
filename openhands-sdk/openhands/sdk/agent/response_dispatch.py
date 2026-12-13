@@ -109,6 +109,7 @@ class ResponseDispatchMixin:
             ) = None,
             responses_reasoning_item: ReasoningItemModel | None = None,
             stream: StreamContext | None = None,
+            llm_attempt_id: str | None = None,
         ) -> ActionEvent | None: ...
 
         def _execute_actions(
@@ -177,6 +178,7 @@ class ResponseDispatchMixin:
                 tool_call,
                 conversation=conversation,
                 llm_response_id=llm_response.id,
+                llm_attempt_id=llm_response.attempt_id,
                 on_event=on_event,
                 security_analyzer=state.security_analyzer,
                 thought=thought_content if i == 0 else [],
@@ -231,6 +233,7 @@ class ResponseDispatchMixin:
                 tool_call,
                 conversation=conversation,
                 llm_response_id=llm_response.id,
+                llm_attempt_id=llm_response.attempt_id,
                 on_event=on_event,
                 security_analyzer=state.security_analyzer,
                 thought=thought_content if i == 0 else [],
@@ -341,6 +344,7 @@ class ResponseDispatchMixin:
             if mask_secrets
             else message,
             llm_response_id=llm_response.id,
+            llm_attempt_id=llm_response.attempt_id,
         )
         if self.critic is not None and self.critic.mode == "finish_and_message":
             critic_result = self._evaluate_with_critic(conversation, msg_event)

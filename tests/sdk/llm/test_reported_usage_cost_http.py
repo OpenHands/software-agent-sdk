@@ -233,6 +233,7 @@ async def test_wire_cost_and_nonfinite_usage_through_http(
     callback = (lambda _: None) if streaming else None
 
     total = 0.0
+    attempt_ids = []
     for cost in expected_costs:
         if api == "responses":
             result = (
@@ -246,6 +247,13 @@ async def test_wire_cost_and_nonfinite_usage_through_http(
                 if use_async
                 else llm.completion(messages, on_token=callback)
             )
+        assert result.attempt_id is not None
+        attempt_ids.append(result.attempt_id)
+        assert llm.metrics.response_latencies[-1].attempt_id == result.attempt_id
+        assert llm.metrics.token_usages[-1].attempt_id == result.attempt_id
+        if cost is not None:
+            assert llm.metrics.costs[-1].attempt_id == result.attempt_id
+            assert llm.metrics.costs[-1].response_id == result.id
         assert result.message.content == [TextContent(text="ok")]
         total += cost or 0.0
         assert result.metrics.accumulated_cost == pytest.approx(total)
@@ -266,6 +274,8 @@ async def test_wire_cost_and_nonfinite_usage_through_http(
         json.loads(path.read_text(), parse_constant=_reject_json_constant)
         for path in tmp_path.glob("*.json")
     ]
+    assert len(set(attempt_ids)) == count
+    assert {log["attempt_id"] for log in logs} == set(attempt_ids)
     assert sorted(log["cost"] for log in logs) == sorted(
         cost or 0.0 for cost in expected_costs
     )

@@ -1489,6 +1489,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         thinking_blocks: list[ThinkingBlock | RedactedThinkingBlock] | None = None,
         responses_reasoning_item: ReasoningItemModel | None = None,
         stream: StreamContext | None = None,
+        llm_attempt_id: str | None = None,
         validation_errors: list[ToolValidationError] | None = None,
     ) -> None:
         try:
@@ -1519,6 +1520,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             tool_name=tool_call.name,
             tool_call_id=tool_call.id,
             llm_response_id=llm_response_id,
+            llm_attempt_id=llm_attempt_id,
             action=None,
         )
         on_event(tc_event)
@@ -1553,6 +1555,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         thinking_blocks: list[ThinkingBlock | RedactedThinkingBlock] | None = None,
         responses_reasoning_item: ReasoningItemModel | None = None,
         stream: StreamContext | None = None,
+        llm_attempt_id: str | None = None,
     ) -> ActionEvent | None:
         """Converts a tool call into an ActionEvent, validating arguments.
 
@@ -1590,6 +1593,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                     conversation=conversation,
                     tool_call=tool_call,
                     llm_response_id=llm_response_id,
+                    llm_attempt_id=llm_attempt_id,
                     on_event=on_event,
                     thought=thought,
                     reasoning_content=reasoning_content,
@@ -1653,6 +1657,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                 conversation=conversation,
                 tool_call=tool_call,
                 llm_response_id=llm_response_id,
+                llm_attempt_id=llm_attempt_id,
                 on_event=on_event,
                 thought=thought,
                 reasoning_content=reasoning_content,
@@ -1692,6 +1697,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             tool_call_id=normalized_tool_call.id,
             tool_call=normalized_tool_call,
             llm_response_id=llm_response_id,
+            llm_attempt_id=llm_attempt_id,
             security_risk=security_risk,
             summary=summary,
         )
