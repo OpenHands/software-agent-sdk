@@ -841,20 +841,50 @@ def _references(value: Any) -> Iterator[str]:
             yield from _references(item)
 
 
-def _deferred(db: sqlite3.Connection, first: int) -> dict[str, int]:
-    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='deferred'").fetchone():
-        return {}
+def _delivery(
+    db: sqlite3.Connection, first: int
+) -> tuple[dict[str, int], tuple[int, int] | None]:
+    tables = {
+        name
+        for (name,) in db.execute(
+            "SELECT name FROM sqlite_master WHERE name IN ('deferred','refusals')"
+        )
+    }
+    refusal = None
+    if "refusals" in tables:
+        refusal = db.execute(
+            "SELECT seq,status FROM refusals WHERE seq >= ? ORDER BY seq LIMIT 1",
+            (first,),
+        ).fetchone()
+    if "deferred" not in tables:
+        return {}, refusal
     # An offered body is delivered only when the receiver's head passes it.
-    return dict(
+    deferred = dict(
         db.execute(
             "SELECT hash, source FROM deferred WHERE offered IS NULL OR offered >= ?",
             (first,),
         )
     )
+    return deferred, refusal
+
+
+def retry_original(path: Path, seq: int) -> bool:
+    """Forget a replacement only after Cloud explicitly refuses it."""
+    uri = f"{path.absolute().as_uri()}?mode=rw"
+    with closing(sqlite3.connect(uri, uri=True)) as db, db:
+        if not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='refusals'"
+        ).fetchone():
+            return False
+        return db.execute("DELETE FROM refusals WHERE seq=?", (seq,)).rowcount > 0
 
 
 def _save_delivery(
-    path: Path, dropped: dict[str, int], offered: dict[str, int], refused: int | None
+    path: Path,
+    dropped: dict[str, int],
+    offered: dict[str, int],
+    skipped: int | None,
+    status: int | None,
 ) -> None:
     uri = f"{path.absolute().as_uri()}?mode=rw"
     with closing(sqlite3.connect(uri, uri=True)) as db, db:
@@ -862,8 +892,16 @@ def _save_delivery(
             "CREATE TABLE IF NOT EXISTS deferred "
             "(hash TEXT PRIMARY KEY, source INTEGER NOT NULL, offered INTEGER)"
         )
-        if refused is not None:
-            db.execute("UPDATE deferred SET offered=NULL WHERE offered=?", (refused,))
+        if skipped is not None:
+            db.execute("UPDATE deferred SET offered=NULL WHERE offered=?", (skipped,))
+            if status is not None:
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS refusals "
+                    "(seq INTEGER PRIMARY KEY, status INTEGER NOT NULL)"
+                )
+                db.execute(
+                    "INSERT OR REPLACE INTO refusals VALUES (?,?)", (skipped, status)
+                )
         db.executemany(
             "INSERT OR REPLACE INTO deferred VALUES (?, ?, NULL)", dropped.items()
         )
@@ -918,13 +956,18 @@ def read_rows(
     dropped: dict[str, int] = {}
     offered: dict[str, int] = {}
     with _read(path) as db:
-        deferred = _deferred(db, first)
+        deferred, refusal = _delivery(db, first)
+        if refusal is not None and refusal[0] > first:
+            max_rows = min(max_rows, refusal[0] - first)
         for seq, original in db.execute(
             "SELECT seq, body FROM rows WHERE seq >= ? ORDER BY seq LIMIT ?",
             (first, max_rows),
         ):
             if seq != first + len(rows):
                 raise ValueError("Non-contiguous trajectory journal")
+            # A segment may exist even if the receiver never advanced its head.
+            if refusal is not None and refusal[0] == first:
+                return [rejected(original, refusal[1])]
             needed: dict[str, int] = {}
             body: bytes | None = original
             if refused is not None:
@@ -950,7 +993,7 @@ def read_rows(
                 del deferred[key]
                 offered[key] = seq
     if skipped is not None or offered:
-        _save_delivery(path, dropped, offered, skipped)
+        _save_delivery(path, dropped, offered, skipped, refused)
     return rows
 
 

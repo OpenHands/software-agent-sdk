@@ -488,11 +488,35 @@ def test_restored_row_obeys_batch_and_single_row_limits(spool, monkeypatch):
     assert list(iter_rows(path)) == original
 
 
+async def test_restart_after_storing_a_gap_before_updating_the_head(spool, receiver):
+    path = repeated_prompt(spool)
+    original = list(iter_rows(path))
+    stored = receiver.captures[f"{path.parent.name}/{path.stem}"]
+    stored.acked_through = 1
+    stored.segments[(1, 1)] = original[0] + b"\n"
+    gap = trajectory_upload._batch(path, 2, 1, 403)
+    stored.segments[(2, 2)] = gap
+    assert list(iter_rows(path)) == original
+
+    async with httpx.AsyncClient(transport=receiver.transport) as client:
+        uploader = TrajectoryUploader(spool, "http://cloud.test", client)
+        assert await uploader.flush(3) == 0
+    delivered = stored.rows()
+    assert len(delivered) == stored.acked_through == len(original)
+    assert delivered[1] == gap
+    assert b'"content":"rejected"' not in b"".join(delivered)
+    assert b'"content":"shared"' in b"".join(delivered)
+    assert [json.loads(row)["seq"] for row in delivered] == list(
+        range(1, len(original) + 1)
+    )
+
+
 def test_read_back_original_after_a_refused_gap(spool):
     path = repeated_prompt(spool)
     original = list(iter_rows(path))
     first = next(row["seq"] for row in rows(path) if row["kind"] == "attempt_start")
     trajectory_upload._batch(path, first, 1, 403)
+    assert trajectory_journal.retry_original(path, first)
     for seq in range(first, len(original) + 1):
         assert trajectory_upload._batch(path, seq, 1, None) == original[seq - 1] + b"\n"
 

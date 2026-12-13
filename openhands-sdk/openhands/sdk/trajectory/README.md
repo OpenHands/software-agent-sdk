@@ -199,9 +199,11 @@ Base URL `OPENHANDS_TRAJECTORY_CLOUD_URL` (`<web_url>/api/v1/webhooks`), header
 The uploader preserves `capture_start` and `capture_end`. A refused interior
 row becomes a content-free `row_rejected` gap at the same sequence number.
 If a later request independently references a payload first defined by the
-refused row, the first such request carries that payload. A local SQLite
-table tracks only hashes and sequence numbers so retries and restarts can
-reconstruct the same bytes. The local rows stay unchanged. A reconstructed
+refused row, the first such request carries that payload. Local SQLite
+tables track payload hashes, sequence numbers and refusal status codes.
+An interrupted gap upload resumes as the same single-row segment. If Cloud
+explicitly refuses the gap, the sender retries the original row.
+The local rows stay unchanged. A reconstructed
 row over the single-row limit becomes a `row_too_large` gap.
 
 The receiver checks v1 envelopes, contiguous sequence numbers, and the

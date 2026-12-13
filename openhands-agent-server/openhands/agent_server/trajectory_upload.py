@@ -20,6 +20,7 @@ from openhands.sdk.trajectory.journal import (
     lock,
     progress,
     read_rows,
+    retry_original,
     set_aside,
 )
 
@@ -347,7 +348,9 @@ class TrajectoryUploader:
                 status,
             )
             capture.backlog = True
-            if capture.refused is not None:
+            if rows == 1 and await asyncio.to_thread(
+                retry_original, capture.path, first
+            ):
                 capture.refused = capture.suspect = None
                 self._back_off(capture, retry_after, "gap refused")
             elif retry_after is not None:
