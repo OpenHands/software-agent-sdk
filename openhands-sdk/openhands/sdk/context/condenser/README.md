@@ -35,3 +35,11 @@ Condensation is not always possible. The LLM expects a certain structure to the 
 When that happens, the condenser has to determine if condensation is _needed_ right now or if we're just trying to maintain our upper bound on the size of the context. In the latter situation the condenser just returns the view uncondensed. Since the resource limit condensation trigger is still satisfied, the condenser will just try again the next time the agent takes a step. These condensation triggers are "soft".
 
 If condensation is explicitly requested, the conversation is often in a state that cannot proceed without condensation (e.g., context window exceptions). Skipping and trying on the next step is not an option: there won't _be_ a next step. These are "hard" condensation triggers, and when our balanced condensation isn't an option we forget-and-summarize the entire view in a hard context reset (see [`LLMSummarizingCondenser.hard_context_reset`](llm_summarizing_condenser.py) for an implementation).
+
+## Agent-Controlled Reset
+
+`AgentResetCondenser` hands the decision to the agent. It never condenses on its own: as the context fills up, the agent step records advisory `ContextWarningEvent`s (by default at 75, 80, 85 and 90 percent of the model's input limit, once per threshold per context window), and the agent gets a `condense` tool. The agent saves whatever it wants to keep with its usual tools, then calls `condense`, optionally with a `message_to_future_self`.
+
+On the next step the condenser turns a successful, sole `condense` call into an ordinary `Condensation`: it forgets the earlier active history (the call included) and inserts a notice that carries the agent's message verbatim. The system prompt and any user messages the agent has not answered yet stay. No model writes a summary on this path, and the reset replays from the event log like any other condensation.
+
+With `hard_condenser=LLMSummarizingCondenser(...)`, a context-window error (or `conversation.condense()`) falls back to that summarizer's hard context reset, behind an emergency notice and keeping unanswered user input verbatim. Without it, such errors end the run with history intact.

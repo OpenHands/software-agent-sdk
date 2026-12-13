@@ -22,7 +22,7 @@ from pydantic import (
 )
 
 from openhands.sdk.context.agent_context import AgentContext
-from openhands.sdk.context.condenser import CondenserBase
+from openhands.sdk.context.condenser import AgentResetCondenser, CondenserBase
 from openhands.sdk.context.prompts.presets import PromptPreset, create_registry
 from openhands.sdk.context.prompts.prompt import render_template
 from openhands.sdk.context.prompts.section import Platform, PromptContext, SecretInfo
@@ -43,7 +43,7 @@ from openhands.sdk.tool import (
     ToolDefinition,
     resolve_tool,
 )
-from openhands.sdk.tool.builtins import InvokeSkillTool
+from openhands.sdk.tool.builtins import CondenseTool, InvokeSkillTool
 from openhands.sdk.tool.builtins.vision_inspect import (
     VisionInspectTool,
     has_vision_profile_available,
@@ -633,6 +633,12 @@ class AgentBase(DiscriminatedUnionMixin, ABC):
                 "Auto-attached %s (vision profile available for non-vision model)",
                 VisionInspectTool.__name__,
             )
+
+        if (
+            isinstance(self.condenser, AgentResetCondenser)
+            and CondenseTool.__name__ not in default_tool_names
+        ):
+            default_tool_names.append(CondenseTool.__name__)
 
         for tool_name in default_tool_names:
             tool_class = BUILT_IN_TOOL_CLASSES.get(tool_name)
