@@ -23,7 +23,11 @@ from openhands.sdk import (
     validate_agent_settings,
 )
 from openhands.sdk.agent.acp_agent import ACP_SENTINEL_USAGE_ID, ACPAgent
-from openhands.sdk.context.condenser import LLMSummarizingCondenser, NoOpCondenser
+from openhands.sdk.context.condenser import (
+    AgentResetCondenser,
+    LLMSummarizingCondenser,
+    NoOpCondenser,
+)
 from openhands.sdk.critic.base import IterativeRefinementConfig
 from openhands.sdk.critic.impl.api import APIBasedCritic
 from openhands.sdk.mcp.config import MCPServer, coerce_mcp_config, dump_mcp_config
@@ -32,6 +36,7 @@ from openhands.sdk.security.confirmation_policy import AlwaysConfirm, ConfirmRis
 from openhands.sdk.security.llm_analyzer import LLMSecurityAnalyzer
 from openhands.sdk.settings import (
     AGENT_SETTINGS_SCHEMA_VERSION,
+    AgentResetCondenserSettings,
     CondenserSettings,
     LLMSummarizingCondenserSettings,
     NoOpCondenserSettings,
@@ -132,7 +137,7 @@ def test_llm_agent_settings_export_schema_groups_sections() -> None:
     assert condenser_fields["condenser.condenser_kind"].default == "llm_summarizing"
     assert [
         choice.value for choice in condenser_fields["condenser.condenser_kind"].choices
-    ] == ["llm_summarizing", "no_op"]
+    ] == ["llm_summarizing", "no_op", "agent_reset"]
     assert condenser_fields["condenser.max_size"].depends_on == ["condenser.enabled"]
     assert condenser_fields["condenser.max_size"].prominence is SettingProminence.MINOR
     assert condenser_fields["condenser.max_tokens"].default is None
@@ -1885,6 +1890,40 @@ def test_llm_create_agent_builds_no_op_condenser_variant() -> None:
     agent = settings.create_agent()
 
     assert isinstance(agent.condenser, NoOpCondenser)
+
+
+def test_openhands_agent_settings_dispatches_agent_reset_condenser_payload() -> None:
+    settings = OpenHandsAgentSettings.model_validate(
+        {
+            "condenser": {
+                "condenser_kind": "agent_reset",
+                "warning_thresholds": [0.7, 0.9],
+                "emergency_summary": False,
+            }
+        }
+    )
+
+    assert isinstance(settings.condenser, AgentResetCondenserSettings)
+    agent = settings.create_agent()
+    assert isinstance(agent.condenser, AgentResetCondenser)
+    assert agent.condenser.warning_thresholds == (0.7, 0.9)
+    assert agent.condenser.hard_condenser is None
+
+
+def test_agent_reset_condenser_settings_default_to_an_emergency_summary() -> None:
+    agent = OpenHandsAgentSettings(
+        llm=LLM(model="m", api_key=SecretStr("k")),
+        condenser=AgentResetCondenserSettings(),
+    ).create_agent()
+
+    assert isinstance(agent.condenser, AgentResetCondenser)
+    assert agent.condenser.hard_condenser is not None
+    assert agent.condenser.hard_condenser.llm.usage_id == "condenser"
+
+
+def test_agent_reset_condenser_settings_reject_unordered_thresholds() -> None:
+    with pytest.raises(ValidationError):
+        AgentResetCondenserSettings(warning_thresholds=[0.9, 0.8])
 
 
 def test_llm_create_agent_builds_critic_when_enabled() -> None:

@@ -30,6 +30,7 @@ from openhands.sdk.agent.utils import (
     parse_tool_call_arguments,
     prepare_llm_messages,
 )
+from openhands.sdk.context.condenser import AgentResetCondenser
 from openhands.sdk.context.prompts.presets import PromptPreset, create_registry
 from openhands.sdk.conversation import (
     CancellationToken,
@@ -784,6 +785,18 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         preset = self._prompt_preset or PromptPreset.DEFAULT
         return create_registry(preset).build(ctx).dynamic
 
+    def _emit_context_warning(
+        self, state: ConversationState, on_event: ConversationCallbackType
+    ) -> bool:
+        """Record an advisory context warning, if one is due for this request."""
+        if not isinstance(self.condenser, AgentResetCondenser):
+            return False
+        warning = self.condenser.context_warning(state.view, self.llm)
+        if warning is None:
+            return False
+        on_event(warning)
+        return True
+
     @staticmethod
     def _mark_conversation_finished(state: ConversationState) -> None:
         state.transition(ConversationExecutionStatus.FINISHED, "agent finished")
@@ -926,6 +939,8 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             return
 
         _messages = _messages_or_condensation
+        if self._emit_context_warning(state, on_event):
+            _messages = prepare_llm_messages(state.view, llm=self.llm)
 
         if _should_handle_non_multimodal_image_input(self.llm, _messages):
             if VISION_INSPECT_TOOL_NAME in self.tools_map:
@@ -1143,6 +1158,8 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             return
 
         _messages = _messages_or_condensation
+        if self._emit_context_warning(state, on_event):
+            _messages = prepare_llm_messages(state.view, llm=self.llm)
 
         if _should_handle_non_multimodal_image_input(self.llm, _messages):
             if VISION_INSPECT_TOOL_NAME in self.tools_map:
