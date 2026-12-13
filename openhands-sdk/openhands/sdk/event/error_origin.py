@@ -50,8 +50,11 @@ _OPENHANDS_MODULES = (
 )
 
 
-def error_origin_fields(exc: BaseException) -> ErrorOriginFields:
+def error_origin_fields(exc: BaseException | None) -> ErrorOriginFields:
     """Build optional diagnostic fields for the deepest OpenHands frame."""
+    if exc is None:
+        return {}
+
     origin = None
     for frame in iter_traceback_frames(exc.__traceback__):
         if not any(

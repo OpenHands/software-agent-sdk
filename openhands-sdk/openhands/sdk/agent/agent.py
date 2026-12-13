@@ -1528,7 +1528,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             stream.commit()
         error_event = AgentErrorEvent(
             error=error,
-            **(error_origin_fields(exc) if exc is not None else {}),
+            **error_origin_fields(exc),
             action_id=tc_event.id,
             tool_name=tool_name,
             tool_call_id=tool_call.id,
