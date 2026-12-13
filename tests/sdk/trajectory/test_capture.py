@@ -393,6 +393,49 @@ def test_distinguishes_provider_usage_from_normalization(
 
 
 @pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("pre_normalized", [False, True])
+async def test_ollama_usage_keeps_the_wire_response_id(
+    provider, tmp_path, spool, stream, use_async, pre_normalized
+):
+    conversation_id = uuid4()
+    wire_id = "chatcmpl-synthetic-ollama"
+    reply = streamed_reply("ok") if stream else text_reply("ok")
+    reply.cost = None
+    for body in reply.chunks or [reply.body]:
+        body.update(id=wire_id, system_fingerprint="fp_ollama")
+        if pre_normalized:
+            body["provider_specific_fields"] = {"original_response_id": "claimed-id"}
+    usage = {
+        "prompt_tokens": 7,
+        "completion_tokens": 1,
+        "total_tokens": 8,
+        "cost": 0.02,
+    }
+    if reply.chunks is None:
+        reply.body["usage"] = usage
+    else:
+        reply.chunks.append({**reply.chunks[0], "choices": [], "usage": usage})
+    provider.script(reply)
+    with opened(provider, tmp_path, conversation_id, stream=stream) as conversation:
+        conversation.send_message("Hi.")
+        if use_async:
+            await conversation.arun()
+        else:
+            conversation.run()
+
+    captured = rows(journals(spool, conversation_id)[0])
+    (end,) = [row["data"] for row in captured if row["kind"] == "attempt_end"]
+    assert end["status"] == "completed"
+    assert end["response_id"].startswith("chatcmpl-")
+    assert (end["response_id"] == wire_id) is pre_normalized
+    assert end["provider_response_id"] == wire_id
+    assert end["stream_id_conflict"] is False
+    assert end["reported_usage"] == {"prompt_tokens": 7, "completion_tokens": 1}
+    assert end["reported_usage_cost"] == end["cost"] == 0.02
+
+
+@pytest.mark.parametrize("stream", [False, True])
 def test_provider_model_is_observed_even_without_usage(
     provider, tmp_path, spool, stream
 ):
@@ -449,10 +492,16 @@ def test_zero_header_and_usage_charge_remain_separate(provider, tmp_path, spool)
 
 
 @pytest.mark.parametrize("conflict", ["other_response", "two_totals"])
-def test_unbound_stream_usage_stays_unknown(provider, tmp_path, spool, conflict):
+@pytest.mark.parametrize("ollama", [False, True])
+def test_unbound_stream_usage_stays_unknown(
+    provider, tmp_path, spool, conflict, ollama
+):
     conversation_id = uuid4()
     reply = streamed_reply("ok")
     assert reply.chunks is not None
+    if ollama:
+        for packet in reply.chunks:
+            packet["system_fingerprint"] = "fp_ollama"
     usage = {"prompt_tokens": 7, "completion_tokens": 1, "total_tokens": 8}
     chunk = {**reply.chunks[0], "choices": [], "usage": usage}
     if conflict == "other_response":
