@@ -5,6 +5,7 @@ import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from pydantic import Field, PrivateAttr, ValidationError, model_validator
@@ -474,17 +475,38 @@ class _ActionBatch:
         conversation: LocalConversation,
         on_event: ConversationCallbackType,
     ) -> None:
-        """Emit all events in original action order."""
+        """Emit all events in original action order.
+
+        Re-stamps events at emit time so log order stays timestamp order even
+        when parallel tools finish out of action order (or a hook-blocked
+        rejection is built after worker threads completed).
+        """
+        last_ts: str | None = None
+
+        def _stamp[E: Event](event: E) -> E:
+            nonlocal last_ts
+            if conversation.state.events:
+                tail_ts = conversation.state.events[-1].timestamp
+                if last_ts is None or tail_ts > last_ts:
+                    last_ts = tail_ts
+            now = datetime.now().isoformat()
+            if last_ts is not None and now < last_ts:
+                now = last_ts
+            last_ts = now
+            return event.model_copy(update={"timestamp": now})
+
         for ae in self.action_events:
             reason = self.blocked_reasons.get(ae.id)
             if reason is not None:
                 logger.info(f"Action '{ae.tool_name}' blocked by hook: {reason}")
-                rejection = UserRejectObservation(
-                    action_id=ae.id,
-                    tool_name=ae.tool_name,
-                    tool_call_id=ae.tool_call_id,
-                    rejection_reason=reason,
-                    rejection_source="hook",
+                rejection = _stamp(
+                    UserRejectObservation(
+                        action_id=ae.id,
+                        tool_name=ae.tool_name,
+                        tool_call_id=ae.tool_call_id,
+                        rejection_reason=reason,
+                        rejection_source="hook",
+                    )
                 )
                 record_tool_result(
                     conversation,
@@ -496,7 +518,7 @@ class _ActionBatch:
                 on_event(rejection)
             else:
                 for event in self.results_by_id.get(ae.id, []):
-                    on_event(event)
+                    on_event(_stamp(event))
 
     def finalize(
         self,
