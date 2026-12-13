@@ -284,7 +284,7 @@ def test_an_acp_agent_takes_no_project_role():
     assert context is None or not context.system_message_suffix
 
 
-def test_profile_terminal_env_takes_precedence_over_launch_git_identity():
+def test_profile_terminal_env_wins_as_a_unit_over_launch_git_identity():
     original_env = {"GIT_AUTHOR_NAME": "Profile author", "EDITOR": "vi"}
     source = _settings(tools=[Tool(name="terminal", params={"env": original_env})])
     result = finalize(
@@ -295,7 +295,24 @@ def test_profile_terminal_env_takes_precedence_over_launch_git_identity():
 
     assert result.agent.tools[0].params["env"] == {
         "GIT_AUTHOR_NAME": "Profile author",
-        "GIT_COMMITTER_NAME": "Launch name",
         "EDITOR": "vi",
     }
     assert original_env == {"GIT_AUTHOR_NAME": "Profile author", "EDITOR": "vi"}
+
+
+def test_launch_git_identity_uses_the_canonical_terminal_tool_name():
+    source = _settings(tools=[Tool(name="TerminalTool")])
+    result = finalize(
+        source,
+        LaunchRuntime(),
+        additions=AgentLaunchAdditions(
+            git_identity=GitIdentity(name="Launch name", email="launch@example.test")
+        ),
+    )
+
+    assert result.agent.tools[0].params["env"] == {
+        "GIT_AUTHOR_NAME": "Launch name",
+        "GIT_COMMITTER_NAME": "Launch name",
+        "GIT_AUTHOR_EMAIL": "launch@example.test",
+        "GIT_COMMITTER_EMAIL": "launch@example.test",
+    }

@@ -40,6 +40,7 @@ from openhands.sdk.subagent.scope import (
     inherit_mcp_config,
     scope_delegation_tools,
 )
+from openhands.sdk.utils.git_identity import inherit_git_identity
 from openhands.sdk.utils.pydantic_secrets import client_context
 
 
@@ -419,6 +420,7 @@ class TaskManager:
                 "tools": scope_delegation_tools(sub_agent.tools, self._sub_agent_scope),
             }
         )
+        sub_agent = inherit_git_identity(parent.agent, sub_agent)
         return sub_agent
 
     def _run_task(self, task: Task, prompt: str) -> Task:

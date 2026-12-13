@@ -2047,7 +2047,11 @@ class ACPAgent(AgentBase):
     git_identity: GitIdentity | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
-        description="Conversation-scoped Git identity for the ACP subprocess.",
+        description=(
+            "Conversation-scoped Git identity for the ACP subprocess. Applied "
+            "above the ambient environment; conversation secrets still override "
+            "individual variables."
+        ),
     )
 
     acp_file_secrets: list[ACPFileSecretSpec] = Field(

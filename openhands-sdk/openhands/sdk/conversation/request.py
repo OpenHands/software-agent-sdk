@@ -174,7 +174,12 @@ class AgentLaunchAdditions(BaseModel):
     git_identity: GitIdentity | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
-        description="Git author and committer identity for this conversation only.",
+        description=(
+            "Git author and committer identity for this conversation only. A "
+            "terminal environment that already sets any Git identity variable "
+            "wins as a whole; ACP conversation secrets may still override "
+            "individual variables."
+        ),
     )
 
     @model_validator(mode="after")
