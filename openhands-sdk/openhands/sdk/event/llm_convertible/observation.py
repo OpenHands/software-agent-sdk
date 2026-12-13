@@ -167,6 +167,16 @@ class AgentErrorEvent(ObservationBaseEvent):
         exclude_if=lambda value: value is None,
         description="The action id that this error is responding to, when known",
     )
+    origin: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="OpenHands module and function where this failure originated.",
+    )
+    grouping_key: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Stable diagnostic key derived from origin and exception type.",
+    )
     classification: ErrorClassification | None = Field(
         default=None,
         description="Safe structured error semantics for API consumers.",

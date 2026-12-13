@@ -74,6 +74,8 @@ def test_auth_error_run_emits_friendly_detail():
         assert auth_error_event is not None, (
             "Expected a ConversationErrorEvent with code='LLMAuthenticationError'"
         )
+        assert auth_error_event.origin is not None
+        assert auth_error_event.grouping_key is not None
         assert _FRIENDLY_SUBSTRING in auth_error_event.detail, (
             f"Expected friendly message in detail, got: {auth_error_event.detail!r}"
         )
@@ -114,5 +116,7 @@ def test_auth_error_arun_emits_friendly_detail():
         assert auth_error_event is not None, (
             "Expected a ConversationErrorEvent with code='LLMAuthenticationError'"
         )
+        assert auth_error_event.origin is not None
+        assert auth_error_event.grouping_key is not None
         assert _FRIENDLY_SUBSTRING in auth_error_event.detail
         assert _RAW_LITELLM_ERROR not in auth_error_event.detail
