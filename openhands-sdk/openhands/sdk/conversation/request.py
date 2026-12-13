@@ -54,6 +54,7 @@ from openhands.sdk.settings.model import (
 from openhands.sdk.skills import Skill
 from openhands.sdk.subagent.schema import AgentDefinition
 from openhands.sdk.tool.client_tool import ClientToolSpec
+from openhands.sdk.utils.git_identity import GitIdentity
 from openhands.sdk.utils.models import kind_of
 from openhands.sdk.workspace import LocalWorkspace
 
@@ -168,6 +169,12 @@ class AgentLaunchAdditions(BaseModel):
             "Deprecated alias for `selected_llm_profile_ref`. If both are set, "
             "they must be equal."
         ),
+    )
+
+    git_identity: GitIdentity | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Git author and committer identity for this conversation only.",
     )
 
     @model_validator(mode="after")

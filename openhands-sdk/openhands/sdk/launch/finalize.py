@@ -19,6 +19,7 @@ from openhands.sdk.settings.model import ACPAgentSettings, OpenHandsAgentSetting
 from openhands.sdk.skills import Skill
 from openhands.sdk.tool.defaults import launch_tool_specs
 from openhands.sdk.tool.spec import Tool
+from openhands.sdk.utils.git_identity import GitIdentity
 
 
 ACPSkillSourcing = Literal["native", "openhands_managed"]
@@ -112,6 +113,8 @@ def finalize(
     agent = _apply_acp_skill_sourcing(agent, runtime.acp_skill_sourcing)
     if additions and additions.skills:
         agent = _with_launch_skills(agent, additions.skills)
+    if additions and additions.git_identity:
+        agent = _with_git_identity(agent, additions.git_identity)
     if managed_secrets:
         agent = _without_context_secrets(agent, managed_secrets)
     if client_tools:
@@ -267,6 +270,26 @@ def _with_launch_skills(agent: AgentBase, skills: Sequence[Skill]) -> AgentBase:
             )
         }
     )
+
+
+def _with_git_identity(agent: AgentBase, identity: GitIdentity) -> AgentBase:
+    if isinstance(agent, ACPAgent):
+        return agent.model_copy(update={"git_identity": identity})
+    env = identity.as_env()
+    tools = [
+        tool.model_copy(
+            update={
+                "params": {
+                    **tool.params,
+                    "env": {**env, **(tool.params.get("env") or {})},
+                }
+            }
+        )
+        if tool.name in {"terminal", "TerminalTool"}
+        else tool
+        for tool in agent.tools
+    ]
+    return agent.model_copy(update={"tools": tools})
 
 
 def _without_context_secrets(agent: AgentBase, names: Collection[str]) -> AgentBase:
