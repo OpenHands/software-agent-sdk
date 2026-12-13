@@ -99,17 +99,19 @@ def normalize_usage(
             and "cache_creation_tokens" in prompt_details.model_fields_set
             and hasattr(prompt_details, "cache_creation_tokens")
         ):
-            cache_write = int(prompt_details.cache_creation_tokens or 0)
+            cache_write = (
+                _reported_token_count(prompt_details.cache_creation_tokens) or 0
+            )
         return UsageSnapshot(
-            prompt_tokens=int(usage.prompt_tokens or 0),
-            completion_tokens=int(usage.completion_tokens or 0),
+            prompt_tokens=_reported_token_count(usage.prompt_tokens) or 0,
+            completion_tokens=_reported_token_count(usage.completion_tokens) or 0,
             reasoning_tokens=(
-                int(completion_details.reasoning_tokens or 0)
+                _reported_token_count(completion_details.reasoning_tokens) or 0
                 if completion_details is not None
                 else 0
             ),
             cache_read_tokens=(
-                int(prompt_details.cached_tokens or 0)
+                _reported_token_count(prompt_details.cached_tokens) or 0
                 if prompt_details is not None
                 else 0
             ),
@@ -120,15 +122,15 @@ def normalize_usage(
         input_details = usage.input_tokens_details
         output_details = usage.output_tokens_details
         return UsageSnapshot(
-            prompt_tokens=int(usage.input_tokens or 0),
-            completion_tokens=int(usage.output_tokens or 0),
+            prompt_tokens=_reported_token_count(usage.input_tokens) or 0,
+            completion_tokens=_reported_token_count(usage.output_tokens) or 0,
             reasoning_tokens=(
-                int(output_details.reasoning_tokens or 0)
+                _reported_token_count(output_details.reasoning_tokens) or 0
                 if output_details is not None
                 else 0
             ),
             cache_read_tokens=(
-                int(input_details.cached_tokens or 0)
+                _reported_token_count(input_details.cached_tokens) or 0
                 if input_details is not None
                 else 0
             ),
@@ -145,7 +147,7 @@ def normalize_usage(
     if isinstance(usage, Mapping):
         prompt = _reported_token_count(usage.get("input_tokens"))
         completion = _reported_token_count(usage.get("output_tokens"))
-        if prompt is None or completion is None:
+        if prompt is None and completion is None:
             return None
         input_details = usage.get("input_tokens_details")
         output_details = usage.get("output_tokens_details")
@@ -158,8 +160,8 @@ def normalize_usage(
             else None
         )
         return UsageSnapshot(
-            prompt_tokens=prompt,
-            completion_tokens=completion,
+            prompt_tokens=prompt or 0,
+            completion_tokens=completion or 0,
             reasoning_tokens=_reported_token_count(reasoning) or 0,
             cache_read_tokens=_reported_token_count(cached) or 0,
             cache_write_tokens=_reported_token_count(written) or 0,

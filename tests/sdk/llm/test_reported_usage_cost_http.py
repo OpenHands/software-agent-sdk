@@ -173,6 +173,83 @@ async def test_reported_cost_through_http(
         assert tokens
 
 
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    ("api", "streaming"),
+    [
+        ("chat", False),
+        ("chat", True),
+        ("responses", False),
+        ("responses", True),
+        ("raw", False),
+    ],
+)
+async def test_invalid_counters_preserve_the_reply_and_valid_siblings(
+    reported_cost_provider, streaming, use_async, api
+):
+    base_url, requests, charges = reported_cost_provider
+    prompt, output = (
+        ("prompt_tokens", "completion_tokens")
+        if api == "chat"
+        else ("input_tokens", "output_tokens")
+    )
+    charges.extend(
+        [
+            ("0.03", {prompt: -1}),
+            ("0.04", {output: -1}),
+            (
+                "0.02",
+                {
+                    f"{prompt}_details": {
+                        "cached_tokens": -2,
+                        "cache_write_tokens": -1,
+                    },
+                    f"{output}_details": {"reasoning_tokens": -3},
+                },
+            ),
+        ]
+    )
+    llm = LLM(
+        model="openai/raw-cost-auto" if api == "raw" else "openai/gpt-4o",
+        api_key="synthetic-only",
+        base_url=base_url,
+        stream=streaming,
+        num_retries=0,
+        max_output_tokens=32,
+    )
+    messages = [Message(role="user", content=[TextContent(text="Say ok.")])]
+    callback = (lambda _: None) if streaming else None
+    for _ in range(3):
+        if api != "chat":
+            reply = (
+                await llm.aresponses(messages, on_token=callback)
+                if use_async
+                else llm.responses(messages, on_token=callback)
+            )
+        else:
+            reply = (
+                await llm.acompletion(messages, on_token=callback)
+                if use_async
+                else llm.completion(messages, on_token=callback)
+            )
+        assert reply.message.content == [TextContent(text="ok")]
+    assert len(requests) == 3
+    assert [cost.cost for cost in llm.metrics.costs] == [0.03, 0.04, 0.02]
+    usages = llm.metrics.token_usages
+    assert [(u.prompt_tokens, u.completion_tokens) for u in usages] == [
+        (0, 10),
+        (100, 0),
+        (100, 10),
+    ]
+    last = usages[-1]
+    assert (
+        last.cache_read_tokens == last.cache_write_tokens == last.reasoning_tokens == 0
+    )
+    assert llm.metrics.accumulated_token_usage is not None
+    assert llm.metrics.accumulated_token_usage.prompt_tokens == 200
+    assert llm.metrics.accumulated_token_usage.completion_tokens == 20
+
+
 def _reject_json_constant(value):
     raise ValueError(f"Invalid JSON constant {value}")
 

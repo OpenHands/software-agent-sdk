@@ -369,6 +369,26 @@ def test_answer_accessor_rejects_wrong_type_and_unknown_name(provider):
         result.noul("nope")
 
 
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_negative_decision_usage_keeps_answer_and_valid_counters(
+    provider, use_async
+):
+    base_url, replies, requests = provider
+    usage = {"input_tokens": 1000, "output_tokens": -1, "cached_tokens": -5}
+    replies.append((200, {**REPLY, "usage": usage}))
+    model = _model(base_url, num_retries=0)
+    result = (
+        await model.adecide({}, QUESTIONS) if use_async else model.decide({}, QUESTIONS)
+    )
+    assert len(requests) == 1
+    assert result.noul("urgent").probability == 0.93
+    assert result.raw_response.usage.output_tokens == -1
+    counts = result.metrics.accumulated_token_usage
+    assert counts is not None
+    assert counts.prompt_tokens == 1000
+    assert counts.completion_tokens == counts.cache_read_tokens == 0
+
+
 def test_missing_answer_raises_without_retry_and_keeps_usage(provider):
     base_url, replies, requests = provider
     answers = {k: v for k, v in REPLY["answers"].items() if k != "team"}
