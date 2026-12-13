@@ -9,6 +9,7 @@ class Cost(BaseModel):
     model: str
     cost: float = Field(ge=0.0, description="Cost must be non-negative")
     timestamp: float = Field(default_factory=time.time)
+    source: str | None = Field(default=None, exclude_if=lambda value: value is None)
     response_id: str | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -199,6 +200,7 @@ class Metrics(MetricsSnapshot):
         model_name: str | None = None,
         response_id: str | None = None,
         attempt_id: str | None = None,
+        source: str | None = None,
     ) -> None:
         if value < 0:
             raise ValueError("Added cost cannot be negative.")
@@ -209,6 +211,7 @@ class Metrics(MetricsSnapshot):
                 model=model_name or self.model_name,
                 response_id=response_id,
                 attempt_id=attempt_id,
+                source=source,
             )
         )
         target = self.rolls_up_into
@@ -218,6 +221,7 @@ class Metrics(MetricsSnapshot):
                 model_name=model_name,
                 response_id=response_id,
                 attempt_id=attempt_id,
+                source=source,
             )
 
     def add_response_latency(

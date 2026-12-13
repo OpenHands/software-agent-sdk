@@ -5,7 +5,7 @@ import traceback
 import uuid
 import warnings
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Any, ClassVar, Self
 
 from litellm.cost_calculator import completion_cost as litellm_completion_cost
@@ -26,6 +26,7 @@ from openhands.sdk.llm.utils.openhands_provider import litellm_call_kwargs
 from openhands.sdk.llm.utils.provider_usage import (
     AMBIGUOUS_RESPONSES_USAGE,
     ObservedCostHeader,
+    ProviderUsage,
     ResponsesUsageObservation,
     is_ambiguous_responses_cost,
     is_unverified_responses_unit_cost,
@@ -328,6 +329,7 @@ class Telemetry(BaseModel):
         wire_cost_header: ObservedCostHeader | None = None,
         wire_usage: ResponsesUsageObservation | None = None,
         attempt_id: str | None = None,
+        provider_usage: ProviderUsage | None = None,
     ) -> Metrics:
         """
         Side-effects:
@@ -350,6 +352,7 @@ class Telemetry(BaseModel):
             provider_info=provider_info,
             wire_cost_header=wire_cost_header,
             wire_usage=wire_usage,
+            provider_usage=provider_usage,
         )
         ambiguous_cost = cost_basis == AMBIGUOUS_RESPONSES_USAGE
         cost_estimate = None
@@ -364,17 +367,14 @@ class Telemetry(BaseModel):
                 model_name=self.model_name,
                 response_id=response_id,
                 attempt_id=attempt_id,
+                source=cost_basis,
             )
 
         # 3) tokens - normalize the provider's usage shape exactly once
         usage = normalize_usage(_response_usage(resp))
         if capturing_attempt():
             record_usage(
-                resp,
-                usage,
-                cost,
-                wire_usage=wire_usage,
-                cost_basis=cost_basis,
+                usage, cost, provider_usage=provider_usage, cost_basis=cost_basis
             )
 
         if usage is not None and usage.has_tokens:
@@ -392,6 +392,8 @@ class Telemetry(BaseModel):
                 cost,
                 raw_resp=raw_resp,
                 attempt_id=attempt_id,
+                cost_basis=cost_basis,
+                provider_usage=provider_usage,
                 ambiguous_cost=ambiguous_cost,
                 cost_estimate=cost_estimate,
             )
@@ -581,6 +583,7 @@ class Telemetry(BaseModel):
         *,
         wire_cost_header: ObservedCostHeader | None = None,
         wire_usage: ResponsesUsageObservation | None = None,
+        provider_usage: ProviderUsage | None = None,
     ) -> tuple[float | None, str | None]:
         """Return the selected cost and its basis."""
         header = wire_cost_header
@@ -599,6 +602,15 @@ class Telemetry(BaseModel):
                 return 1.0, AMBIGUOUS_RESPONSES_USAGE
         elif _ambiguous_responses_cost(resp, wire_usage):
             return None, AMBIGUOUS_RESPONSES_USAGE
+        if (
+            rates is None
+            and isinstance(resp, ModelResponse)
+            and provider_usage is not None
+            and provider_usage.response_id == resp.id
+            and provider_usage.cost is not None
+            and provider_usage.cost > 0
+        ):
+            return provider_usage.cost, provider_usage.source
         return self._priced_cost(resp, provider_info, rates, wire_usage)
 
     def _priced_cost(
@@ -680,6 +692,8 @@ class Telemetry(BaseModel):
         *,
         ambiguous_cost: bool = False,
         attempt_id: str | None = None,
+        cost_basis: str | None = None,
+        provider_usage: ProviderUsage | None = None,
         cost_estimate: tuple[float, str] | None = None,
     ) -> None:
         # Skip if neither file logging nor callback is configured
@@ -696,6 +710,9 @@ class Telemetry(BaseModel):
             data = self._req_ctx.copy()
             if attempt_id is not None:
                 data["attempt_id"] = attempt_id
+            data["cost_basis"] = cost_basis
+            if provider_usage is not None:
+                data["provider_usage"] = asdict(provider_usage)
             data["response"] = (
                 resp  # ModelResponse | ResponsesAPIResponse;
                 # serialized via _safe_json
