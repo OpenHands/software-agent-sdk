@@ -46,7 +46,7 @@ Routes: none of its own (the flag's routes are F18's; the tools read routes mapp
   them.
 - REST: `GET /api/settings/experimental` and
   `PATCH /api/settings/experimental/{key}` (owned by F18) switch the flag.
-- Configuration: `OH_RUNTIME_EXPERIMENTAL_FEATURES` (F37's `runtime-env`)
+- Configuration: `OH_RUNTIME_EXPERIMENTAL_FEATURES` (F40's `runtime-env`)
   picks the tools of a Docker runtime's conversations the same way; there the
   tools see the conversations of that runtime's server.
 

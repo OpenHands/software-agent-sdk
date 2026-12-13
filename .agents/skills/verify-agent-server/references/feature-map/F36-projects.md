@@ -474,7 +474,6 @@ Preconditions:
 - **The user reacts in a member (`F36.reaction`).**
   Requires: `F36.turn`
   ```sh
-  control-agent-server api PATCH /api/settings/experimental/conversation_reactions --json '{"enabled": true}' --expect 200
   control-agent-server api POST "/api/conversations/$W2/reactions" --json '{"emoji": "+1"}' --expect 200 --save F36.reaction/post
   W2_HEX=$(printf %s "$W2" | tr -d -)
   for _ in $(seq 30); do
