@@ -4,6 +4,7 @@ import importlib
 import json
 import logging
 import os
+import time
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
@@ -134,6 +135,7 @@ from openhands.sdk.trajectory.capture import (
     suppress_capture,
 )
 from openhands.sdk.utils.cipher import Cipher
+from openhands.sdk.utils.files import atomic_write_text
 from openhands.sdk.utils.pydantic_secrets import cipher_context, client_context
 from openhands.sdk.workspace import LocalWorkspace
 
@@ -358,6 +360,15 @@ def _create_conversation_worktree(plan: _WorktreePlan) -> LocalWorkspace:
 logger = logging.getLogger(__name__)
 
 
+class ConversationArchivedError(ValueError):
+    """An archived conversation cannot be started or resumed.
+
+    Archiving retains history but releases the runtime; the caller must
+    unarchive before execution can be restarted. Mirrors the Docker runtime's
+    409 rejection so both runtimes reject the same operation identically.
+    """
+
+
 def _same_workspace(a: LocalWorkspace, b: LocalWorkspace) -> bool:
     return Path(a.working_dir).resolve() == Path(b.working_dir).resolve()
 
@@ -447,6 +458,7 @@ def _compose_conversation_info(
         metrics=stored.metrics,
         created_at=stored.created_at,
         updated_at=stored.updated_at,
+        archived_at=stored.archived_at,
         forked_from_conversation_id=stored.forked_from_conversation_id,
         forked_from_event_id=stored.forked_from_event_id,
         parent_conversation_id=stored.parent_conversation_id,
@@ -1223,6 +1235,7 @@ class ConversationService:
         *,
         require_runtime_bindings: bool = True,
         agent: AgentBase | None = None,
+        allow_archived: bool = False,
     ) -> EventService | None:
         event_services = self._event_services
         if event_services is None:
@@ -1237,8 +1250,25 @@ class ConversationService:
         record = self._conversation_records.get(conversation_id)
         if record is None:
             return None
+        if record.stored.archived_at is not None and not allow_archived:
+            # An archived conversation retains its history but has no runnable
+            # runtime. Deletion is the exception: it must still reach the
+            # archived conversation so it can be permanently removed.
+            return None
 
         pending_bindings = self._credential_bindings.get(conversation_id, {})
+        if require_runtime_bindings and (
+            record.stored.required_runtime_credential_bindings - pending_bindings.keys()
+        ):
+            # A cold local runtime can reconstruct canonical bindings (for
+            # example CODEX_AUTH_JSON) from its injected secrets store. Restore
+            # those bindings before enforcing admission; _start_event_service
+            # consumes the same pending map below.
+            restored = await self._resolve_credential_bindings(
+                record.stored, agent=agent
+            )
+            pending_bindings = self._credential_bindings.setdefault(conversation_id, {})
+            pending_bindings.update(restored)
         missing_bindings = (
             record.stored.required_runtime_credential_bindings - pending_bindings.keys()
         )
@@ -1313,6 +1343,7 @@ class ConversationService:
         limit: int = 100,
         execution_status: ConversationExecutionStatus | None = None,
         sort_order: ConversationSortOrder = ConversationSortOrder.CREATED_AT_DESC,
+        archived: bool = False,
     ) -> ConversationPage:
         self.ensure_active()
         await self._reconcile_active_records()
@@ -1327,7 +1358,10 @@ class ConversationService:
         records: list[tuple[UUID, _ConversationRecord | BrokenConversationInfo]] = [
             (conversation_id, record)
             for conversation_id, record in self._conversation_records.items()
-            if execution_status is None or record.execution_status == execution_status
+            if (record.stored.archived_at is not None) == archived
+            and (
+                execution_status is None or record.execution_status == execution_status
+            )
         ]
         if execution_status is None:
             records.extend(
@@ -1401,26 +1435,37 @@ class ConversationService:
     async def count_conversations(
         self,
         execution_status: ConversationExecutionStatus | None = None,
+        archived: bool = False,
     ) -> int:
-        return await self._count_conversations(execution_status=execution_status)
+        return await self._count_conversations(
+            execution_status=execution_status, archived=archived
+        )
 
     async def _count_conversations(
         self,
         execution_status: ConversationExecutionStatus | None,
+        archived: bool,
     ) -> int:
         """Count conversations matching the given filters."""
         if self._event_services is None:
             raise ServiceInactive()
         await self._reconcile_active_records()
 
-        if execution_status is None:
-            return len(self._conversation_records.keys() | self._broken_metadata.keys())
+        if execution_status is None and not archived:
+            return sum(
+                record.stored.archived_at is None
+                for record in self._conversation_records.values()
+            ) + len(self._broken_metadata.keys() - self._conversation_records.keys())
 
-        await self._refresh_execution_statuses()
+        if execution_status is not None:
+            await self._refresh_execution_statuses()
         return sum(
             1
             for record in self._conversation_records.values()
-            if record.execution_status == execution_status
+            if (record.stored.archived_at is not None) == archived
+            and (
+                execution_status is None or record.execution_status == execution_status
+            )
         )
 
     async def batch_get_conversations(
@@ -1667,6 +1712,19 @@ class ConversationService:
         conversation_id = request.conversation_id or uuid4()
         if self._has_conversation(conversation_id):
             async with self._conversation_lifecycle(conversation_id):
+                current_record = self._conversation_records.get(conversation_id)
+                if (
+                    current_record is not None
+                    and current_record.stored.archived_at is not None
+                ):
+                    # Archiving releases the runtime and retains history. A
+                    # start/resume on an archived id must fail loudly instead of
+                    # returning 200 for a conversation that never came up; the
+                    # caller unarchives first, exactly as Docker requires.
+                    raise ConversationArchivedError(
+                        "Conversation is archived; unarchive it before using "
+                        "its runtime"
+                    )
                 return await self._reuse_existing_conversation_locked(
                     conversation_id, request
                 )
@@ -1998,8 +2056,8 @@ class ConversationService:
     async def interrupt_conversation(self, conversation_id: UUID) -> bool:
         """Immediately cancel an in-flight LLM call for a conversation.
 
-        Unlike :meth:`pause_conversation`, which waits for the current
-        LLM request to finish, this cancels the running ``arun()`` task
+        Unlike :meth:`pause_conversation`, which lets the current step
+        finish, this cancels the running ``arun()`` task
         so the interruption takes effect mid-stream.
         """
         event_service = await self._get_or_load_event_service(conversation_id)
@@ -2063,7 +2121,7 @@ class ConversationService:
                         self._delete_broken_conversation_dir, conversation_id
                     ):
                         return False
-                    await _delete_journals(conversation_id)
+                    await self._upload_then_delete_journals(conversation_id)
                     event_services.pop(conversation_id, None)
                     self._broken_metadata.pop(conversation_id, None)
                     self._conversation_records.pop(conversation_id, None)
@@ -2076,6 +2134,10 @@ class ConversationService:
                 event_service = await self._get_or_load_event_service_locked(
                     conversation_id,
                     require_runtime_bindings=False,
+                    # Deletion is independent of archive state: an archived
+                    # conversation must still be permanently removable rather
+                    # than retained as archived.
+                    allow_archived=True,
                 )
             if event_service is None:
                 return False
@@ -2123,7 +2185,7 @@ class ConversationService:
                 event_service.conversation_dir,
                 f"conversation directory for {conversation_id}",
             )
-            await _delete_journals(conversation_id)
+            await self._upload_then_delete_journals(conversation_id)
             worktree_dir = self._worktree_dir(event_service.stored)
             # Forks share their source's worktree; the last one deleted removes it.
             if worktree_dir is not None and not any(
@@ -2199,6 +2261,52 @@ class ConversationService:
         )
         return True
 
+    async def set_conversation_archived(
+        self, conversation_id: UUID, *, archived: bool
+    ) -> ConversationInfo | None:
+        """Persist archive state without loading or starting a conversation runtime."""
+        async with self._conversation_lifecycle(conversation_id):
+            await self._reconcile_active_records()
+            record = self._conversation_records.get(conversation_id)
+            if record is None:
+                return None
+
+            event_service = (
+                self._event_services.get(conversation_id)
+                if self._event_services is not None
+                else None
+            )
+            live_service = (
+                event_service
+                if event_service is not None and event_service.is_open()
+                else None
+            )
+            # A live service may have replaced its stored metadata without
+            # syncing the catalog record; it is authoritative while open.
+            current = live_service.stored if live_service is not None else record.stored
+            now = utc_now()
+            archived_at = (current.archived_at or now) if archived else None
+            record.stored = current.model_copy(
+                update={"archived_at": archived_at, "updated_at": now}
+            )
+            record.cached_info = None
+
+            if live_service is not None:
+                live_service.stored = record.stored
+
+            metadata = record.stored.model_dump_json(
+                context=cipher_context(self._cipher_for(conversation_id))
+            )
+            meta_file = self.conversations_dir / conversation_id.hex / "meta.json"
+            await asyncio.to_thread(atomic_write_text, meta_file, metadata)
+
+            if archived and live_service is not None:
+                await live_service.close()
+                if self._event_services is not None:
+                    self._event_services.pop(conversation_id, None)
+
+            return await self._conversation_info(conversation_id, record)
+
     async def list_tagged_conversations(
         self, key: str, value: str | None = None
     ) -> list[tuple[StoredConversation, ConversationExecutionStatus]]:
@@ -2240,6 +2348,13 @@ class ConversationService:
         if record is None:
             return None
         return EventService.for_persisted_events(record.stored, self.conversations_dir)
+
+    async def is_conversation_archived(self, conversation_id: UUID) -> bool:
+        """Whether the catalog marks this conversation as archived."""
+        if self._event_services is None:
+            raise ValueError("inactive_service")
+        record = self._conversation_records.get(conversation_id)
+        return record is not None and record.stored.archived_at is not None
 
     async def generate_conversation_title(
         self, conversation_id: UUID, max_length: int = 50, llm: LLM | None = None
@@ -2592,6 +2707,13 @@ class ConversationService:
         except asyncio.CancelledError:
             raise
 
+    async def _upload_then_delete_journals(self, conversation_id: UUID) -> None:
+        if self._trajectory_uploader is not None:
+            await self._trajectory_uploader.flush(
+                _DELETE_UPLOAD_SECONDS, conversation_id.hex
+            )
+        await _delete_journals(conversation_id)
+
     async def _evict_idle_conversations_loop(self) -> None:
         """Periodically evict conversations idle beyond the TTL."""
         ttl = self.conversation_idle_ttl_seconds
@@ -2627,36 +2749,92 @@ class ConversationService:
                 and event_service.is_idle_evictable()
             ]
             for conversation_id in to_evict:
-                event_service = event_services.pop(conversation_id, None)
-                if event_service is None:
-                    continue
-                # Preserve runtime-only state so rehydration is faithful:
-                # sync the catalog to the current stored (switch_acp_model /
-                # secret updates replace it) and hand back credential bindings
-                # (close() clears them).
-                record = self._conversation_records.get(conversation_id)
-                if record is not None:
-                    record.stored = event_service.stored
-                    record.cached_info = None
-                bindings = dict(event_service.credential_bindings)
-                try:
-                    await event_service.__aexit__(None, None, None)
-                except Exception:
-                    logger.warning(
-                        "Failed to evict idle conversation %s",
-                        conversation_id,
-                        exc_info=True,
-                    )
-                else:
+                if await self._unload_locked(conversation_id):
                     logger.info(
                         "Evicted idle conversation %s (idle >= %.0fs)",
                         conversation_id,
                         ttl_seconds,
                     )
-                if bindings:
-                    pending = self._credential_bindings.setdefault(conversation_id, {})
-                    for secret_name, binding in bindings.items():
-                        pending.setdefault(secret_name, binding)
+
+    async def _unload_locked(self, conversation_id: UUID) -> bool:
+        """Close a loaded conversation, keeping its record so it re-hydrates."""
+        event_services = self._event_services
+        if event_services is None:
+            return False
+        event_service = event_services.pop(conversation_id, None)
+        if event_service is None:
+            return False
+        # Preserve runtime-only state so rehydration is faithful:
+        # sync the catalog to the current stored (switch_acp_model /
+        # secret updates replace it) and hand back credential bindings
+        # (close() clears them).
+        record = self._conversation_records.get(conversation_id)
+        if record is not None:
+            record.stored = event_service.stored
+            record.cached_info = None
+        bindings = dict(event_service.credential_bindings)
+        try:
+            await event_service.__aexit__(None, None, None)
+        except Exception:
+            logger.warning(
+                "Failed to unload conversation %s", conversation_id, exc_info=True
+            )
+            closed = False
+        else:
+            closed = True
+        if bindings:
+            pending = self._credential_bindings.setdefault(conversation_id, {})
+            for secret_name, binding in bindings.items():
+                pending.setdefault(secret_name, binding)
+        return closed
+
+    async def unload_conversations(self, seconds: float) -> tuple[int, int]:
+        """Close every loaded conversation and upload its trajectory journals.
+
+        Each conversation's journals are sent as soon as it closes. Returns how
+        many conversations closed and how many journals still hold rows Cloud
+        has not acknowledged. Conversations re-hydrate on access.
+        """
+        deadline = time.monotonic() + seconds
+        uploader = self._trajectory_uploader
+        sends: list[asyncio.Task[int]] = []
+
+        async def close_and_send(conversation_id: UUID) -> bool:
+            closed = await self._unload_locked(conversation_id)
+            if uploader is not None:
+                remaining = max(0.0, deadline - time.monotonic())
+                sends.append(
+                    asyncio.create_task(uploader.flush(remaining, conversation_id.hex))
+                )
+            return closed
+
+        async with self._exclusive_lifecycle():
+            event_services = self._event_services
+            if event_services is None:
+                raise ServiceInactive()
+            loaded = [
+                (conversation_id, event_service)
+                for conversation_id, event_service in event_services.items()
+                if event_service.is_open()
+            ]
+            await asyncio.gather(
+                *[
+                    event_service.close_connections(*SERVER_SHUTDOWN_WS_CLOSE)
+                    for _, event_service in loaded
+                ],
+                return_exceptions=True,
+            )
+            closed = await asyncio.gather(
+                *[close_and_send(conversation_id) for conversation_id, _ in loaded]
+            )
+        # Awaited outside the lock: loads must not wait for uploads.
+        for send in await asyncio.gather(*sends, return_exceptions=True):
+            if isinstance(send, Exception):
+                logger.error("Trajectory upload failed after unload", exc_info=send)
+        pending = 0
+        if uploader is not None:
+            pending = await uploader.flush(max(0.0, deadline - time.monotonic()))
+        return sum(closed), pending
 
     async def __aexit__(self, exc_type, exc_value, traceback):
         await self.projects.close()
@@ -2989,6 +3167,9 @@ class _EventSubscriber(Subscriber):
             return
         self.service.stored.updated_at = utc_now()
         update_last_execution_time()
+
+
+_DELETE_UPLOAD_SECONDS = 5.0
 
 
 async def _delete_journals(conversation_id: UUID) -> None:

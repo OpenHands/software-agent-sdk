@@ -1052,3 +1052,9 @@ Preconditions:
   `GET /api/settings`, the list and the files on disk.
 - The closed port `127.0.0.1:9` stands in for an unreachable provider; if
   something listens there on your machine, pick another closed port.
+- Profile fallbacks (`LLM.fallback_strategy`, whose `fallback_llms` name
+  profiles) are SDK-only: the field is excluded from serialization, so a
+  conversation started over REST with one in its `llm` shows
+  `fallback_strategy: null` and never falls back (a failing primary ends the
+  run in `error`). That the fallback decrypts an encrypted profile is an SDK
+  `LocalConversation` behavior, verified with verify-sdk, not here.

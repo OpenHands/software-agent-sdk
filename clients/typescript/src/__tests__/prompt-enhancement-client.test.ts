@@ -30,6 +30,27 @@ describe('PromptEnhancementClient', () => {
     vi.restoreAllMocks();
   });
 
+  it('refreshes bearer credentials for capability, availability and enhancement requests', async () => {
+    mockEnhancementResponse({ available: true });
+    vi.mocked(global.fetch).mockResolvedValueOnce(Response.json({ enhanced_text: 'Draft' }));
+    let count = 0;
+    const client = new PromptEnhancementClient({
+      host: 'https://agent.example.test',
+      apiKeyProvider: () => `mock-${++count}`,
+      authScheme: 'bearer',
+    });
+
+    await client.checkAvailability('default');
+    await client.enhancePrompt({ profile_name: 'default', text: 'Draft' });
+
+    const calls = vi.mocked(global.fetch).mock.calls;
+    expect(calls.map(([, init]) => new Headers(init?.headers).get('Authorization'))).toEqual([
+      'Bearer mock-1',
+      'Bearer mock-2',
+      'Bearer mock-3',
+    ]);
+  });
+
   it('returns unavailable for a backend without the capability', async () => {
     global.fetch = vi.fn().mockResolvedValue(
       new Response(JSON.stringify({ version: '1.40.0', capabilities: [] }), {

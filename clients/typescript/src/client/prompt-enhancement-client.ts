@@ -1,4 +1,5 @@
 import { HttpClient, HttpError } from './http-client';
+import type { CredentialOptions } from './credentials';
 import { getCachedAgentServerInfo } from './agent-server-compatibility';
 import type { ServerInfo } from '../types/base';
 import type {
@@ -10,9 +11,8 @@ import type {
 
 export const PROMPT_ENHANCEMENT_CAPABILITY = 'prompt_enhancement_v1';
 
-export interface PromptEnhancementClientOptions {
+export interface PromptEnhancementClientOptions extends CredentialOptions {
   host: string;
-  apiKey?: string;
   timeout?: number;
 }
 
@@ -51,6 +51,8 @@ export class PromptEnhancementClient {
     this.client = new HttpClient({
       baseUrl: this.host,
       apiKey: options.apiKey,
+      apiKeyProvider: options.apiKeyProvider,
+      authScheme: options.authScheme,
       timeout: options.timeout ?? 60000,
     });
   }

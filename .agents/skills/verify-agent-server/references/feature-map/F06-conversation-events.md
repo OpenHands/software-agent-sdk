@@ -832,8 +832,8 @@ Preconditions:
   the conversation's state lock for the whole step, so the message waits in
   an in-memory inbox and is saved once, in arrival order, when the step
   ends (after its observations, before the next model call) or when the run
-  stops, here on the interrupt. The `/pause` request still waits for the
-  running tool call (#7433, F05).
+  stops, here on the interrupt. A `/pause` sent at that point also answers
+  at once and takes effect when the step ends (`F05.pause-tool-step`).
 
 ## Gotchas
 

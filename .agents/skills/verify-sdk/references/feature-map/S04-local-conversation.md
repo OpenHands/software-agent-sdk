@@ -20,7 +20,7 @@ Examples: `examples/01_standalone_sdk/06_interactive_terminal_w_reasoning.py`, `
 - `S04.callbacks`: `callbacks=[...]` receive every event after the default callback has persisted it; a persistence failure blocks downstream callbacks; the visualizer runs in a fixed order relative to user callbacks. Unit: `tests/sdk/conversation/local/test_conversation_default_callback.py`, `tests/sdk/conversation/local/test_conversation_visualize_param.py::test_conversation_callback_order`. Example: `examples/01_standalone_sdk/10_persistence.py`. Real-LLM: none.
 - `S04.run-error`: an exception inside `run()` surfaces as `ConversationRunError` that names the conversation id, the persistence dir and the issue URL, and emits one `ConversationErrorEvent` (no duplicate when the agent already emitted one). Unit: `tests/sdk/conversation/local/test_run_exception_includes_conversation_id.py`. Example: none. Real-LLM: none.
 - `S04.close`: `close()` closes tool executors (terminal sessions), is idempotent, unregisters its atexit hook, and still closes the executors with `delete_on_close=False` (persisted files stay either way); `__del__` also closes. Unit: `tests/sdk/conversation/test_atexit_cleanup.py`, `tests/tools/terminal/test_conversation_cleanup.py`, `tests/sdk/conversation/local/test_conversation_core.py::test_close_propagates_agent_failure_and_allows_retry`. Example: none. Real-LLM: none.
-- `S04.pause`: `pause()` from another thread moves RUNNING or IDLE to PAUSED, emits exactly one `PauseEvent`, takes effect between steps (not mid-LLM-call), and a later `run()` resumes. Unit: `tests/sdk/conversation/local/test_conversation_pause_functionality.py`, `tests/sdk/conversation/local/test_agent_status_transition.py::test_execution_status_transitions_to_running_from_paused`. Example: `examples/01_standalone_sdk/09_pause_example.py`. Real-LLM: `tests/integration/tests/c04_token_condenser.py` and `c05_size_condenser.py` call `pause()`.
+- `S04.pause`: `pause()` from another thread moves RUNNING or IDLE to PAUSED, emits exactly one `PauseEvent`, takes effect between steps (not mid-LLM-call), and a later `run()` resumes. While a step is running (under a synchronous `run()` its LLM call and tool calls, under `arun()` its tool calls) `pause()` returns at once and sets `LocalConversation.pause_pending`; `execution_status` stays RUNNING until the step ends, then becomes PAUSED with exactly one `PauseEvent` however many times `pause()` was called, and no further step runs. Unit: `tests/sdk/conversation/local/test_conversation_pause_functionality.py`, `tests/sdk/conversation/local/test_pause_during_step.py`, `tests/sdk/conversation/local/test_agent_status_transition.py::test_execution_status_transitions_to_running_from_paused`. Example: `examples/01_standalone_sdk/09_pause_example.py`. Real-LLM: `tests/integration/tests/c04_token_condenser.py` and `c05_size_condenser.py` call `pause()`.
 - `S04.pause-during-startup`: a `pause()` from another thread that arrives after `run()` was called but while `run()` is still making the agent ready (plugins, MCP servers; the first `run()` of a conversation restored from `persistence_dir`) keeps the status PAUSED, makes no LLM call, and the next `run()` resumes; a conversation already PAUSED when `run()` is called is resumed by it. Unit: `tests/sdk/conversation/local/test_conversation_pause_functionality.py::TestPauseFunctionality::test_stop_during_run_startup_is_not_resumed`, `::TestPauseFunctionality::test_stop_during_arun_startup_is_not_resumed`, `::TestPauseFunctionality::test_pause_racing_resume_of_paused_conversation_is_kept`. Example: none. Real-LLM: none.
 - `S04.async-callback`: `AsyncCallbackWrapper(coro, loop)` lets a synchronous `run()` in an executor thread deliver events to a coroutine on the main loop. Unit: `tests/sdk/utils/test_async_utils.py`. Example: `examples/01_standalone_sdk/11_async.py`. Real-LLM: none.
 - `S04.arun-interrupt`: `await conversation.arun()` uses the async LLM path; `interrupt()` (safe from a signal handler or another thread) cancels it at once, even mid-LLM-call, sets PAUSED, emits an `InterruptEvent`, does not raise `CancelledError`, and the conversation can be resumed; with no `arun()` in flight it falls back to `pause()`. Unit: `tests/sdk/conversation/test_interrupt.py`. Example: `examples/01_standalone_sdk/50_async_cancellation.py`. Real-LLM: none.
@@ -168,7 +168,7 @@ Scripted bullets use the SDK's `TestLLM` (`--script`, or `make_llm(script=...)` 
     --check keep_sessions_while_open eq 1 --check keep_sessions_after_close eq 0 --check keep_files_kept eq true \
     --check del_sessions_while_open eq 1 --check del_sessions_after eq 0
   ```
-- **Pause (`S04.pause`).** A run of four `sleeper` steps is paused from another thread after the first observation; a pause while idle; a pause while an LLM call is in flight waits for that call and its action, then stops; `run()` resumes each time.
+- **Pause (`S04.pause`).** A run of four `sleeper` steps is paused from another thread after the first observation; a pause while idle; a pause while an LLM call is in flight returns at once, the status stays `running`, and the run stops after that call and its action; `run()` resumes each time.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)
   control-sdk program S04/control --arg pause \
@@ -176,9 +176,21 @@ Scripted bullets use the SDK's `TestLLM` (`--script`, or `make_llm(script=...)` 
     --check status_after_pause eq paused --check pause_events eq 2 --check steps_before_stop lt 4 \
     --check status_after_resume eq finished --check steps_after_resume eq 5 --check script_left eq 0
   control-sdk program S04/control --arg pause-mid-call \
-    --check status eq paused --check pause_returned_after_s gt 0.5 --check llm_calls eq 1 \
+    --check status_after_pause eq running --check pause_returned_after_s lt 0.5 \
+    --check status eq paused --check llm_calls eq 1 \
     --check actions eq 1 --check observations eq 1 --check pause_events eq 1 --check status_after_resume eq finished
   ```
+- **A pause during a slow tool step (`S04.pause`).** The scripted model calls `sleeper` for 3 s under a synchronous `run()`; `pause()` is called twice from another thread 0.3 s after the `ActionEvent`, while the tool runs; then `run()` again.
+  ```sh
+  export SDK_VERIFY_RUN=$(control-sdk new --field run)
+  control-sdk program S04/control --arg pause-during-tool \
+    --check pause_returned_after_s lt 0.5 --check pause_pending_after_pause eq true \
+    --check status_after_pause eq running --check observations_after_pause eq 0 --check pause_events_after_pause eq 0 \
+    --check status eq paused --check pause_pending eq false --check llm_calls eq 1 \
+    --check observations eq 1 --check pause_events eq 1 --check pause_after_observation eq true \
+    --check status_after_resume eq finished --check llm_calls_after_resume eq 2 --check pause_events_after_resume eq 1
+  ```
+  `pause()` returns without waiting for the tool; until the step ends the status is `running` with `pause_pending` set, then it is `paused` with one `PauseEvent` after the step's observation, and no second LLM call is made until `run()` resumes.
 - **A pause while `run()` is starting (`S04.pause-during-startup`).** A conversation restored from `persistence_dir` whose agent has a stdio MCP server (`S09/mcp_server.py --slow-start 2`) runs in a thread; `pause()` follows 0.5 s later, while `run()` is still starting the server. The status read under the state lock right after `pause()`, the status when `run()` returns, the LLM calls made after the pause, then a second `run()`.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)
@@ -462,7 +474,7 @@ Scripted bullets use the SDK's `TestLLM` (`--script`, or `make_llm(script=...)` 
 - The terminal-session tests need `tmux`; they are slow (about 40 s for the two interactive cases).
 - No failing tests were found in this family's commands at 4cc0582.
 - The visualizer runs before the event is stored and user callbacks after it, in list order; a callback that looks the event up in `conversation.state.events` finds it, a visualizer does not.
-- `pause()` takes the state lock, so when an LLM call is in flight under a synchronous `run()` it blocks the calling thread until that call (and its tool call) finishes. `arun()` releases the lock while it awaits the model, so there `pause()` returns at once.
+- `pause()` never waits for a running step: when a step holds the state lock (a synchronous `run()` during its LLM call or tools, `arun()` during its tools) the pause is pending (`pause_pending` true, status still `running`) and lands when the step ends. `arun()` releases the lock while it awaits the model, so a pause there is PAUSED at once (and on disk, `S04.arun-pause-persisted`).
 - A damaged event file is not skipped on reload: an empty file gives `FileNotFoundError: Missing event file`, invalid JSON a `ValidationError`, and a deleted file `KeyError: 'Unknown event_id: ...'`, so the conversation cannot be reopened.
 - `update_secrets`/`secrets=` accept a `str` or a `SecretSource` subclass only; a plain `lambda` raises `ValueError: Invalid SecretValue` although the `update_secrets` docstring speaks of callables. Every `SecretSource` is resolved the first time any command output is masked, not only when a command names it.
 - With tmux available the terminal runs in a pane pool and each call first sends Ctrl+C to a command left running by a no-change timeout, so a program waiting on `input()` cannot be answered (`is_input=True` gets `No previous running command to interact with.`); the Python REPL survives only because it ignores Ctrl+C.

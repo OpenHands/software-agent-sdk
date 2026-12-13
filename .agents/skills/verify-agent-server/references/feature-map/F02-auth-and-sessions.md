@@ -4,11 +4,11 @@ How a consumer proves who it is. A server configured with session API keys
 accepts the `X-Session-API-Key` header on its `/api/*` routes and answers
 401 to everything else; a server configured with public keys also accepts a
 short-lived JWT signed by the matching private key as
-`Authorization: Bearer` there (and, with the `init` scope, on
-`POST /api/init`), but nowhere else. Its
+`Authorization: Bearer` there, on the `/v1` gateway and the workspace file
+routes (and, with the `init` scope, on `POST /api/init`). Its
 WebSockets authenticate with a first frame `{"type": "auth",
-"session_api_key": ...}` (the query parameter and header forms are deprecated
-but still work). Several keys can be valid at once, so keys can be rotated
+"session_api_key": ...}` or `{"type": "auth", "token": <JWT>}` (the query
+parameter and header forms are deprecated but still work). Several keys can be valid at once, so keys can be rotated
 without downtime, and a server with no keys is open. Browsers cannot attach a
 header to `<iframe src>` or `<img src>`, so `POST /api/auth/workspace-session`
 exchanges the header (or an `api`-scope bearer JWT) for an HttpOnly cookie
@@ -46,14 +46,17 @@ Routes: `POST /api/auth/workspace-session`, `DELETE /api/auth/workspace-session`
 - `F02.workspace-session-ipv6-loopback`: a mint reached through the IPv6 loopback (`Host: [::1]:PORT`) gets `Secure; Partitioned`, like `localhost` and `127.0.0.1`.
 - `F02.jwt-bearer`: with public keys configured (`OH_AUTH_PUBLIC_KEYS_N_KID`, `_PUBLIC_KEY`, `_ISSUER`, `_AUDIENCE`), `/api/*` routes accept `Authorization: Bearer <JWT>` signed by one of them (ES384 with a P-384 PEM key, EdDSA with an Ed25519 JWK) with matching `iss`/`aud`, `exp`/`nbf` and `scope: api`, alongside the session key; a server with only public keys requires a credential.
 - `F02.jwt-reject`: an expired or not-yet-valid token, a wrong `iss` or `aud`, an unknown `kid`, a signature from another key, `alg: none`, HS256 forged with the public key, a missing `exp` or `scope`, a scope the route or key does not allow, and a lifetime over `auth_token_max_lifetime_seconds` all get 401.
-- `F02.jwt-http-only`: a valid JWT opens only the header-authenticated `/api/*` routes: the workspace-session mint answers 401 with no cookie, the workspace file routes, the `/v1/*` gateway and WebSocket first frames refuse it.
+- `F02.jwt-http-only`: retired by #7414. It asserted that a JWT opened only the header-authenticated `/api/*` routes; the WebSockets, the workspace routes and the `/v1` gateway now accept it, see `F02.jwt-websockets`, `F02.jwt-workspace-session` and `F02.jwt-v1-gateway`.
+- `F02.jwt-websockets`: an `api`-scope JWT opens the events, session and bash-events sockets as a first frame `{"type": "auth", "token": <JWT>}` or as `Authorization: Bearer` on the upgrade; an expired or `init`-scope token in the first frame closes with 4001, a JWT sent as `session_api_key` (first frame or query parameter) is not read as a JWT, and a bad bearer header fails the handshake (HTTP 403).
+- `F02.jwt-workspace-session`: an `api`-scope JWT reads workspace files as `Authorization: Bearer` and mints a workspace cookie whose `Max-Age` is the token's remaining lifetime; the cookie alone then loads workspace files (and nothing else under `/api`), while an expired token mints nothing (401, no `Set-Cookie`).
+- `F02.jwt-v1-gateway`: the OpenAI-compatible `/v1` gateway accepts an `api`-scope JWT as its Bearer value, beside the session key; an expired or `init`-scope token is 401.
 - `F02.jwt-init-scope`: on a dormant `--deferred-init` server whose key allows `init`, `POST /api/init` accepts a JWT with `scope: init` and initializes the server; an `api`-scoped token gets 401.
 
 ## How to get to it (agent POV)
 
 - REST: every `/api/*` route takes `X-Session-API-Key` when keys are
   configured, and `Authorization: Bearer <JWT>` when public keys are. The probes and `/server_info` (F01) and `GET /api/init` need no
-  key; the OpenAI-compatible `/v1/*` gateway also accepts
+  key; the OpenAI-compatible `/v1/*` gateway takes either credential as
   `Authorization: Bearer` (its own family). An unknown `/api` path is 404 even
   without a key.
 - REST: `POST /api/auth/workspace-session` and
@@ -64,8 +67,10 @@ Routes: `POST /api/auth/workspace-session`, `DELETE /api/auth/workspace-session`
   second view).
 - WebSocket: `/sockets/events/{conversation_id}`,
   `/sockets/session/{conversation_id}` and `/sockets/bash-events` share one
-  auth helper (`_accept_authenticated_websocket` in `sockets.py`): first frame,
-  or the deprecated `?session_api_key=` / `X-Session-API-Key` header.
+  auth helper (`_accept_authenticated_websocket` in `sockets.py`): first frame
+  (`session_api_key` or a JWT `token`), or the deprecated
+  `?session_api_key=` / `X-Session-API-Key` / `Authorization: Bearer <JWT>`
+  upgrade headers.
 - SDK: `RemoteWorkspace(host=..., api_key=...)` sends the header on every
   request (`openhands-sdk/openhands/sdk/workspace/remote/remote_workspace_mixin.py`);
   `RemoteConversation`'s event socket sends the first auth frame
@@ -684,32 +689,87 @@ Preconditions:
   lifetime (the default maximum is 3600 seconds) and no `exp`. The server
   logs `Bearer token rejected: ...` with the reason at INFO; the response
   never says which check failed.
-- **JWTs reach only the header-authenticated API (`F02.jwt-http-only`).**
-  Present the `ok` token everywhere else a credential is accepted, each next
-  to a positive control with the session key.
+- **JWTs on the WebSockets (`F02.jwt-websockets`).** The `ok` token opens
+  each socket, as a first frame and as an upgrade header; the refusals come
+  after those positive controls. This bullet and the next two replace the
+  retired `F02.jwt-http-only`.
+
+  Requires: `F02.jwt-bearer`
+  Needs: `tmux`
+  ```sh
+  TOK=$("$QA_F02_PYTHON" -I -W ignore "$F02/jwt.py" token "$F02/jwt-keys" ok)
+  EXP=$("$QA_F02_PYTHON" -I -W ignore "$F02/jwt.py" token "$F02/jwt-keys" expired)
+  INIT=$("$QA_F02_PYTHON" -I -W ignore "$F02/jwt.py" token "$F02/jwt-keys" init-scope)
+  control-agent-server ws listen "/sockets/events/$CID" --auth none --send '{"type":"auth","token":"'"$TOK"'"}' \
+    --until-kind ConversationStateUpdateEvent --duration 15 --expect-kind ConversationStateUpdateEvent --save F02.jwt-websockets/events-first-frame
+  control-agent-server ws listen "/sockets/session/$CID" --auth none --send '{"type":"auth","token":"'"$TOK"'"}' \
+    --count 1 --expect-kind sync --expect-open --save F02.jwt-websockets/session-first-frame
+  control-agent-server ws listen /sockets/bash-events --auth none --send '{"type":"auth","token":"'"$TOK"'"}' \
+    --send '{"command":"echo qa-f02-jwt-bash"}' --until-kind BashOutput --duration 20 --expect-kind BashCommand --save F02.jwt-websockets/bash-first-frame
+  control-agent-server ws listen "/sockets/events/$CID" --auth none --header "Authorization: Bearer $TOK" \
+    --until-kind ConversationStateUpdateEvent --duration 15 --expect-kind ConversationStateUpdateEvent --save F02.jwt-websockets/events-bearer-header
+  control-agent-server ws listen "/sockets/session/$CID" --auth none --send '{"type":"auth","token":"'"$EXP"'"}' --duration 10 \
+    --expect-close 4001 --expect-frames 0 --save F02.jwt-websockets/expired-first-frame
+  control-agent-server ws listen "/sockets/events/$CID" --auth none --send '{"type":"auth","token":"'"$INIT"'"}' --duration 10 --expect-close 4001
+  control-agent-server ws listen "/sockets/events/$CID" --auth none --send '{"type":"auth","session_api_key":"'"$TOK"'"}' --duration 10 \
+    --expect-close 4001 --save F02.jwt-websockets/token-as-session-key
+  control-agent-server ws listen "/sockets/events/$CID" --auth none --header "Authorization: Bearer $EXP" --duration 5 --expect-reject 403
+  control-agent-server ws listen "/sockets/events/$CID" --auth none --query "session_api_key=$TOK" --duration 5 --expect-reject 403 \
+    --save F02.jwt-websockets/token-in-query
+  unset TOK EXP INIT
+  ```
+  `{"type": "auth", "token": <JWT>}` authenticates all three sockets: the
+  events socket replays its `ConversationStateUpdateEvent`, the session
+  socket sends `sync`, and the bash socket runs the command that follows
+  (`BashCommand`, `BashOutput`). `Authorization: Bearer <JWT>` on the upgrade
+  works too (deprecated like the other upgrade credentials). An expired or
+  `init`-scope token in the first frame closes with 4001 (the expired one
+  before any frame);
+  the same token sent as `session_api_key` is compared with the session keys
+  only, so it fails the same way (4001 in a first frame, a handshake 403 in
+  the query parameter), as does an expired bearer header (403).
+- **JWTs mint and use the workspace cookie (`F02.jwt-workspace-session`).**
+  A browser jar (`--jar qa-f02-jwt`) that starts empty.
 
   Requires: `F02.jwt-bearer`
   ```sh
   TOK=$("$QA_F02_PYTHON" -I -W ignore "$F02/jwt.py" token "$F02/jwt-keys" ok)
-  control-agent-server api GET /api/conversations/count --auth none --header "Authorization: Bearer $TOK" --expect 200
-  control-agent-server api POST /api/auth/workspace-session --auth none --header "Authorization: Bearer $TOK" --expect 401 --check detail eq Unauthorized \
-    --check-header set-cookie missing --save F02.jwt-http-only/mint
-  control-agent-server api POST /api/auth/workspace-session --expect 204 --check-header set-cookie contains oh_workspace_session_key=
-  control-agent-server api GET "/api/conversations/$CID/workspace/qa-f02.html" --auth none --header "Authorization: Bearer $TOK" --expect 401 --save F02.jwt-http-only/workspace-file
-  control-agent-server api GET "/api/conversations/$CID/workspace/qa-f02.html" --expect 200
-  control-agent-server api GET /v1/models --auth none --header "Authorization: Bearer $TOK" --expect 401 --save F02.jwt-http-only/v1-models
+  EXP=$("$QA_F02_PYTHON" -I -W ignore "$F02/jwt.py" token "$F02/jwt-keys" expired)
+  control-agent-server api GET "/api/conversations/$CID/workspace/qa-f02.html" --auth none --header "Authorization: Bearer $TOK" --expect 200 \
+    --save F02.jwt-workspace-session/file-bearer
+  control-agent-server api POST /api/auth/workspace-session --auth none --header "Authorization: Bearer $EXP" --expect 401 \
+    --check-header set-cookie missing --save F02.jwt-workspace-session/expired-mint
+  control-agent-server api GET "/api/conversations/$CID/workspace/qa-f02.html" --auth none --jar qa-f02-jwt --expect 401
+  control-agent-server api POST /api/auth/workspace-session --auth none --header "Authorization: Bearer $TOK" --jar qa-f02-jwt --expect 204 \
+    --check-header set-cookie contains oh_workspace_session_key= --check-header set-cookie matches 'Max-Age=([1-9][0-9]|[12][0-9][0-9]|300);' \
+    --save F02.jwt-workspace-session/mint
+  control-agent-server api GET "/api/conversations/$CID/workspace/qa-f02.html" --auth none --jar qa-f02-jwt --expect 200 \
+    --save F02.jwt-workspace-session/file-cookie
+  control-agent-server api GET /api/conversations/count --auth none --jar qa-f02-jwt --expect 401
+  unset TOK EXP
+  ```
+  The token reads the workspace file directly. An expired token mints
+  nothing (401, no `Set-Cookie`), and the empty jar is refused. The `ok`
+  token mints a cookie whose `Max-Age` is what is left of its five-minute
+  lifetime, not the ten years a session-key cookie gets; the cookie alone
+  then loads the file and still opens no other `/api` route.
+- **JWTs on the `/v1` gateway (`F02.jwt-v1-gateway`).**
+
+  Requires: `F02.jwt-bearer`
+  ```sh
+  TOK=$("$QA_F02_PYTHON" -I -W ignore "$F02/jwt.py" token "$F02/jwt-keys" ok)
+  control-agent-server api GET /v1/models --auth none --header "Authorization: Bearer $TOK" --expect 200 --check object eq list \
+    --save F02.jwt-v1-gateway/models
   control-agent-server api GET /v1/models --auth bearer --expect 200
-  control-agent-server ws listen "/sockets/events/$CID" --auth none --send '{"type":"auth","session_api_key":"'"$TOK"'"}' --expect-close 4001 --duration 10 --save F02.jwt-http-only/ws-first-frame
-  control-agent-server ws listen "/sockets/events/$CID" --until-kind ConversationStateUpdateEvent --duration 15
+  control-agent-server api GET /v1/models --auth none --header "Authorization: Bearer $("$QA_F02_PYTHON" -I -W ignore "$F02/jwt.py" token "$F02/jwt-keys" expired)" \
+    --expect 401 --save F02.jwt-v1-gateway/expired
+  control-agent-server api GET /v1/models --auth none --header "Authorization: Bearer $("$QA_F02_PYTHON" -I -W ignore "$F02/jwt.py" token "$F02/jwt-keys" init-scope)" --expect 401
+  control-agent-server api GET /v1/models --auth none --expect 401
   unset TOK
   ```
-  The token that reads the API is refused everywhere else: the cookie mint
-  answers 401 with no `Set-Cookie` (a JWT caller has no session key to turn
-  into a cookie), the workspace file routes (header or cookie only) answer
-  401, the `/v1` gateway reads its Bearer value as a session key and answers
-  401, and a WebSocket first frame carrying the token is closed with 4001.
-  The session key opens each of them. A server configured with only public
-  keys therefore has no usable WebSocket or workspace cookie.
+  The gateway's Bearer value is checked as a session key or an `api`-scope
+  JWT: the `ok` token and the session key both list the models, while an
+  expired token, an `init`-scope token and no credential are 401.
 - **The `init` scope opens `POST /api/init` (`F02.jwt-init-scope`).** A
   second, dormant server whose EC key allows both scopes.
 

@@ -78,7 +78,6 @@ def mock_llm() -> LLM:
     mock_llm.aws_bedrock_runtime_endpoint = None
     mock_llm.metrics = None
     mock_llm.model = "test-model"
-    mock_llm.log_completions = False
     mock_llm.log_completions_to_file = False
     mock_llm.log_completions_folder = None
     mock_llm.custom_tokenizer = None

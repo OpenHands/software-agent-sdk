@@ -154,6 +154,8 @@ export type { BashWebSocketClientOptions } from './events/bash-websocket-client'
 
 // HTTP client
 export { HttpClient, HttpError, isHttpError } from './client/http-client';
+export { CredentialRefreshError } from './client/credentials';
+export type { ApiKeyProvider, AuthScheme, CredentialOptions } from './client/credentials';
 export { HooksClient } from './client/hooks-client';
 export { MCPClient } from './client/mcp-client';
 export { WorkspacesClient } from './client/workspaces-client';
@@ -274,6 +276,17 @@ export type {
 // deriveSwitchPlan — pure profile-switch decision helper
 export { deriveSwitchPlan } from './profiles/derive-switch-plan';
 export type { SwitchPlan } from './profiles/derive-switch-plan';
+
+// Conversation lifecycle
+export {
+  normalizeCloudConversationLifecycle,
+  normalizeConversationLifecycle,
+} from './models/conversation-lifecycle';
+export type {
+  ConversationLifecycle,
+  ConversationLifecycleFields,
+  LegacyCloudConversationLifecycleFields,
+} from './models/conversation-lifecycle';
 
 // Conversation models
 export type {

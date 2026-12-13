@@ -1329,7 +1329,7 @@ Preconditions:
   same size as before.
 - **Restart (`F34.restart-reload`).** A restart, then a fresh client.
 
-  Requires: `F34.conversation-create`
+  Requires: `F34.conversation-create`, `F34.conversation-run`, `F34.conversation-controls`
   ```sh
   TOTAL=$(control-agent-server api GET "/api/conversations/$CID/events/count" --field .)
   control-agent-server restart
@@ -1610,7 +1610,7 @@ Preconditions:
   with the delivered session key reads `ready` through `init` and counts
   zero conversations, and a second `initialize` is a 400 `already in state:
   ready`. REST agrees, and the delivered key opens `/api/settings`.
-- **Endpoint audit against this checkout (`F34.endpoint-audit`), known bug #7442.** The
+- **Endpoint audit against this checkout (`F34.endpoint-audit`).** The
   client's own drift tooling, offline, in a fixture directory (nothing is
   written into `clients/typescript`).
   ```sh
@@ -1624,7 +1624,7 @@ Preconditions:
     clients/typescript/endpoint-audit.config.json > "$A/endpoint-audit.config.json"
   control-agent-server exec --cwd "$A" --env AGENT_SERVER_OPENAPI_PATH="$A/openapi.json" --timeout 120 \
     --expect-output 'endpoint audit passed' --save F34.endpoint-audit/audit -- node "$PWD/clients/typescript/scripts/endpoint-audit.mjs"
-  jq -e '.clientOnly == [] and .client > 100' "$A/.audit/endpoint-audit.json"  # bug: exit 1
+  jq -e '.clientOnly == [] and .client > 100' "$A/.audit/endpoint-audit.json"
   jq -e '[.allowedClientOnly[].endpoint | select(test(" /api/projects($|/)") | not)] == ["GET /", "GET /alive", "GET /health", "GET /ready", "GET /server_info"]' "$A/.audit/endpoint-audit.json"
   jq -e '.allowedClientOnly | map(.endpoint) | index("GET /api/projects") != null and index("POST /api/projects") != null' "$A/.audit/endpoint-audit.json"
   jq -r '.serverOnly[]' "$A/.audit/endpoint-audit.json" > "$A/server-only.txt"
@@ -1646,18 +1646,16 @@ Preconditions:
   (meta-profiles, profile validation) are checked too; the report-only
   gate never fails on client-only calls, which is why the recipe asserts
   `clientOnly == []` on the JSON itself. Expected: no client-only call
-  (every handwritten call exists on this checkout or is allowed). Known bug
-  [#7442](https://github.com/OpenHands/software-agent-sdk/issues/7442), fix
-  proposed in [#7444](https://github.com/OpenHands/software-agent-sdk/pull/7444):
-  `clientOnly` is `["GET /api/projects/summaries"]`, because the client
-  calls it but the experimental Projects group of `allowClientOnly` does
-  not list it.
+  (every handwritten call exists on this checkout or is allowed; the
+  experimental Projects group of `allowClientOnly` lists
+  `GET /api/projects/summaries` too).
   `server-only.txt` lists the operations without a literal client
-  call (42 on this checkout: the conversation-scoped bash, file, git and VS
+  call (47 on this checkout: the conversation-scoped bash, file, git and VS
   Code aliases the client reaches by rewriting paths at runtime, the canvas
   extension routes, whose backend calls a helper builds, provider
   connections, `create_directory`, pull-request status, the skills catalog,
-  `plugins/fetch`, conversation `children` and `mcp`). `/api/init`, the
+  `plugins/fetch`, conversation `children` and `mcp`, and
+  `POST /api/conversations/unload`, which only Cloud calls). `/api/init`, the
   global archive and commits routes and `load_plugin` have typed methods
   now and are not in it; the `GET .../events` batch is listed under
   `explicitlyCoveredServerOperations`, covered by `batchGetEvents` through
