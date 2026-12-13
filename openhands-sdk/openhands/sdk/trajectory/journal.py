@@ -409,14 +409,14 @@ class JournalWriter:
             self._push(gap(kind, error))
         self._log_stop(kind, error)
 
-    def close(self) -> None:
+    def close(self, summary: dict[str, Any] | None = None) -> None:
         with self._cond:
             if self._closing:
                 return
             self._closing = True
             _CLOSING.add(self)
             if os.getpid() == self._pid:
-                self._push(Row("capture_end", {}))
+                self._push(Row("capture_end", summary or {}))
         self._thread.join(_CLOSE_SECONDS)
         if self._thread.is_alive():
             logger.error(

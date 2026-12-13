@@ -5,6 +5,7 @@ from collections import deque
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
+from uuid import uuid4
 
 import pytest
 from litellm import exceptions as litellm_exceptions
@@ -34,6 +35,8 @@ from openhands.sdk.llm.exceptions import (
     LLMServiceUnavailableError,
     LLMTimeoutError,
 )
+from openhands.sdk.trajectory.capture import TrajectoryCapture, bind_capture
+from openhands.sdk.trajectory.journal import SPOOL_ENV, iter_rows
 
 
 MODEL = "typesafe/jev-latest"
@@ -183,6 +186,32 @@ async def test_decide_sends_questions_and_returns_typed_answers(provider, use_as
     assert (usage.prompt_tokens, usage.completion_tokens) == (1000, 3)
     assert result.metrics.accumulated_cost > 0
     assert model.metrics.accumulated_cost == result.metrics.accumulated_cost
+
+
+def test_decision_usage_is_journaled_without_promoting_estimates(
+    provider, monkeypatch, tmp_path
+):
+    monkeypatch.setenv(SPOOL_ENV, str(tmp_path))
+    base_url, replies, _ = provider
+    replies.append((200, REPLY))
+    model = _model(base_url)
+    conversation_id = uuid4()
+    capture = TrajectoryCapture.for_conversation(str(conversation_id), resumed=False)
+    assert capture is not None
+    try:
+        with bind_capture(capture):
+            result = model.decide({"ticket": "question"}, QUESTIONS)
+    finally:
+        capture.close()
+    (path,) = (tmp_path / conversation_id.hex).glob("*.sqlite3")
+    recorded = [json.loads(row) for row in iter_rows(path)]
+    (end,) = [r["data"] for r in recorded if r["kind"] == "attempt_end"]
+    assert end["usage"]["prompt_tokens"] == 1000
+    assert end["usage"]["completion_tokens"] == 3
+    assert end["response_model"] == result.model
+    assert end["cost"] == result.metrics.accumulated_cost
+    assert end["cost_basis"] == "litellm_response_cost"
+    assert end["reported_usage_cost"] is None
 
 
 def test_structured_instructions_and_criteria_are_sent_as_given(provider):

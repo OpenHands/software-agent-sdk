@@ -3,6 +3,7 @@
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
+from uuid import uuid4
 
 import pytest
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
@@ -11,6 +12,8 @@ from pydantic import SecretStr
 from openhands.sdk import LLM, Agent, Conversation
 from openhands.sdk.conversation.types import ConversationID
 from openhands.sdk.llm import Message, TextContent
+from openhands.sdk.trajectory.capture import TrajectoryCapture, bind_capture
+from openhands.sdk.trajectory.journal import SPOOL_ENV, iter_rows
 
 
 @pytest.fixture
@@ -175,6 +178,49 @@ async def test_reported_cost_through_http(
 
 def _reject_json_constant(value):
     raise ValueError(f"Invalid JSON constant {value}")
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_responses_journal_binds_reported_usage(
+    reported_cost_provider, tmp_path, monkeypatch, streaming, use_async
+):
+    monkeypatch.setenv(SPOOL_ENV, str(tmp_path))
+    base_url, _, charges = reported_cost_provider
+    charges.extend([("0.03", {"cost": 0.04}), (None, {"cost": 0.05})])
+    llm = LLM(
+        model="openai/gpt-4o",
+        api_key=SecretStr("synthetic-only"),
+        base_url=base_url,
+        stream=streaming,
+        num_retries=0,
+    )
+    messages = [Message(role="user", content=[TextContent(text="Say ok.")])]
+    callback = (lambda _: None) if streaming else None
+    conversation_id = uuid4()
+    capture = TrajectoryCapture.for_conversation(str(conversation_id), resumed=False)
+    assert capture is not None
+    try:
+        with bind_capture(capture):
+            for _ in range(2):
+                if use_async:
+                    await llm.aresponses(messages, on_token=callback)
+                else:
+                    llm.responses(messages, on_token=callback)
+    finally:
+        capture.close()
+    (path,) = (tmp_path / conversation_id.hex).glob("*.sqlite3")
+    captured = [json.loads(row) for row in iter_rows(path)]
+    first, second = [r["data"] for r in captured if r["kind"] == "attempt_end"]
+    assert first["attempt_id"] != second["attempt_id"]
+    assert first["cost"] == 0.03
+    assert first["cost_basis"] == "provider_header"
+    assert first["reported_usage_cost"] == 0.04
+    assert second["cost"] == 0.05
+    assert second["cost_basis"] == "raw_responses_usage"
+    for end in (first, second):
+        assert end["reported_usage"] == {"prompt_tokens": 100, "completion_tokens": 10}
+        assert end["usage_source"] == "raw_responses_usage"
 
 
 @pytest.mark.asyncio

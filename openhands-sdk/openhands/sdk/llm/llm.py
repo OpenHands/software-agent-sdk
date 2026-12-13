@@ -72,6 +72,7 @@ from openhands.sdk.llm.utils.runtime_metadata import (
 from openhands.sdk.settings.metadata import SettingProminence, field_meta
 from openhands.sdk.trajectory.capture import (
     capture_attempt,
+    capturing_attempt,
     record_fragment,
     record_request,
     record_response,
@@ -2264,7 +2265,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             litellm_kwargs = self._build_responses_call_kwargs(
                 input_items, instructions, resp_tools, final_kwargs
             )
-            transport = ResponsesTransport(collect_tokens=False)
+            transport = ResponsesTransport(collect_tokens=capturing_attempt())
             ret = litellm_responses(
                 **transport.with_observed_client(
                     record_request(litellm_kwargs, "responses"), use_async=False
@@ -2462,7 +2463,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 final_kwargs,
                 auth_values=auth_values,
             )
-            transport = ResponsesTransport(collect_tokens=False)
+            transport = ResponsesTransport(collect_tokens=capturing_attempt())
             ret = await litellm_aresponses(
                 **transport.with_observed_client(
                     record_request(litellm_kwargs, "responses"), use_async=True
