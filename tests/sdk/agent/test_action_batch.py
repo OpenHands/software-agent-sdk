@@ -9,6 +9,7 @@ from openhands.sdk.agent.agent import _ActionBatch
 from openhands.sdk.event import ActionEvent, ObservationEvent
 from openhands.sdk.event.llm_convertible import UserRejectObservation
 from openhands.sdk.tool.builtins import FinishTool
+from openhands.sdk.tool.schema import Observation
 
 
 def _ae(tool_name: str = "tool", action_id: str | None = None) -> ActionEvent:
@@ -129,15 +130,28 @@ def test_prepare_empty():
 # ── emit ──────────────────────────────────────────────────────────
 
 
-def _obs(label: str) -> ObservationEvent:
-    """Create a minimal ObservationEvent stub for testing."""
-    obs = MagicMock(spec=ObservationEvent)
-    obs._label = label
-    return obs  # type: ignore[return-value]
+class _StubObservation(Observation):
+    pass
+
+
+def _obs(label: str, action_id: str = "1") -> ObservationEvent:
+    """Create a minimal ObservationEvent for testing."""
+    return ObservationEvent(
+        observation=_StubObservation.from_text(label),
+        action_id=action_id,
+        tool_name="tool",
+        tool_call_id=f"tc-{action_id}",
+    )
+
+
+def _make_conversation() -> Any:
+    conversation = MagicMock()
+    conversation.state.events = []
+    return conversation
 
 
 def test_emit_results_in_order():
-    o1, o2a, o2b = _obs("o1"), _obs("o2a"), _obs("o2b")
+    o1, o2a, o2b = _obs("o1", "1"), _obs("o2a", "2"), _obs("o2b", "2")
     events = [_ae("a", "1"), _ae("b", "2")]
     batch = _ActionBatch(
         action_events=events,
@@ -145,12 +159,13 @@ def test_emit_results_in_order():
         results_by_id={"1": [o1], "2": [o2a, o2b]},
     )
     emitted: list[Any] = []
-    batch.emit(MagicMock(), emitted.append)
-    assert emitted == [o1, o2a, o2b]
+    batch.emit(_make_conversation(), emitted.append)
+    assert [e.id for e in emitted] == [o1.id, o2a.id, o2b.id]
+    assert [e.timestamp for e in emitted] == sorted(e.timestamp for e in emitted)
 
 
 def test_emit_blocked_produces_rejection():
-    o2 = _obs("o2")
+    o2 = _obs("o2", "2")
     events = [_ae("a", "1"), _ae("b", "2")]
     batch = _ActionBatch(
         action_events=events,
@@ -159,12 +174,13 @@ def test_emit_blocked_produces_rejection():
         results_by_id={"2": [o2]},
     )
     emitted: list[Any] = []
-    batch.emit(MagicMock(), emitted.append)
+    batch.emit(_make_conversation(), emitted.append)
 
     assert len(emitted) == 2
     assert isinstance(emitted[0], UserRejectObservation)
     assert emitted[0].rejection_reason == "policy"
-    assert emitted[1] is o2
+    assert emitted[1].id == o2.id
+    assert emitted[0].timestamp <= emitted[1].timestamp
 
 
 # ── finalize ──────────────────────────────────────────────────────
