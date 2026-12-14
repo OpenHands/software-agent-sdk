@@ -182,6 +182,21 @@ async def test_every_conversation_is_counted_in_its_group(client, service, tmp_p
 
 
 @pytest.mark.asyncio
+async def test_an_archived_conversation_leaves_the_inbox(client, service, tmp_path):
+    kept = await _start(service, tmp_path, "kept", Status.FINISHED)
+    archived = await _start(service, tmp_path, "archived", Status.FINISHED)
+
+    await service.set_conversation_archived(archived, archived=True)
+    while_archived = (await client.get("/api/inbox", params={"group": "idle"})).json()
+    await service.set_conversation_archived(archived, archived=False)
+    after = (await client.get("/api/inbox", params={"group": "idle"})).json()
+
+    assert while_archived["counts"]["idle"] == 1
+    assert [i["conversation_id"] for i in while_archived["items"]] == [kept.hex]
+    assert after["counts"]["idle"] == 2
+
+
+@pytest.mark.asyncio
 async def test_a_group_is_listed_page_by_page(client, service, tmp_path):
     for n in range(5):
         await _start(service, tmp_path, f"idle {n}")

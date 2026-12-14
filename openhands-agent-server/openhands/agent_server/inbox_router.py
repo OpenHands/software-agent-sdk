@@ -172,11 +172,14 @@ async def get_inbox(
 ) -> InboxPage:
     """Count every conversation by inbox group, and list one group's page.
 
-    One pass over the conversation catalog; no event log is read.
+    One pass over the conversation catalog; no event log is read. Archived
+    conversations are left out, as the ordinary conversation search does.
     """
     counts: Counter[InboxGroup] = Counter()
     members: list[InboxConversation] = []
     for stored, execution_status in await service.list_cataloged_conversations():
+        if stored.archived_at is not None:
+            continue
         item_group = inbox_group(attention_of(execution_status, stored.tags))
         counts[item_group] += 1
         if item_group == group:

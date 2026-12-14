@@ -49,7 +49,7 @@ jobs:
                   version: latest
                   python-version: '3.13'
             - name: Install dependencies
-              run: uv sync --dev
+              run: uv sync --frozen --group dev
 
             - name: Build binary (Unix)
               if: runner.os != 'Windows'
@@ -59,7 +59,16 @@ jobs:
             - name: Build binary (Windows)
               if: runner.os == 'Windows'
               shell: bash
-              run: uv run pyinstaller openhands-agent-server/openhands/agent_server/agent-server.spec
+              run: uv run --frozen pyinstaller openhands-agent-server/openhands/agent_server/agent-server.spec
+
+            - name: Test packaged Windows App backend launcher
+              if: runner.os == 'Windows'
+              env:
+                  OPENHANDS_TEST_SERVER_BINARY: ${{ github.workspace }}/dist/openhands-agent-server.exe
+              run: >-
+                  uv run --frozen python -m pytest -v --timeout=120
+                  tests/agent_server/canvas_extensions/test_canvas_extension_backend_windows.py
+                  -k "frozen_launcher or server_crash"
 
             - name: Test binary
               shell: bash
@@ -904,7 +913,7 @@ jobs:
               id: generate_description
               env:
                   BUILD_SUMMARY_JSON: ${{ needs.consolidate-build-info.outputs.build_summary }}
-              run: |
+              run: |-
                   echo "Event: ${{ github.event_name }}"
                   echo "PR number: ${{ github.event.number }}"
                   echo "Run attempt: ${{ github.run_attempt }}"
@@ -924,7 +933,8 @@ jobs:
                   VARIANTS_TABLE=""
 
                   # Process each build
-                  VARIANTS=$(echo "$BUILD_SUMMARY" | jq -r '.variants[] | @base64')
+                  VARIANTS=$(echo "$BUILD_SUMMARY" | jq -r '.v
+iants[] | @base64')
                   echo "DEBUG: Found builds (base64 encoded):"
                   echo "$VARIANTS"
                   echo "DEBUG: Number of builds: $(echo "$VARIANTS" | wc -l)"
