@@ -1,7 +1,7 @@
 # state.py
 import json
 import threading
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import AbstractContextManager
 from enum import Enum
 from pathlib import Path
@@ -437,16 +437,26 @@ class ConversationState(OpenHandsModel):
 
         Like ``get_unmatched_actions`` on the active branch, but it reads back
         only through the agent's latest batch of tool calls, never the whole
-        log: a step answers its calls before the agent samples again. A batch
-        is the calls of one LLM response (one ``llm_response_id``); other
-        events can sit between its calls (a malformed call's error, a hook's
-        record). The walk ends before the batch, at a message or a result, or
-        at the agent's latest message (a step with no tool calls) when no
-        call came after it.
+        log: a step answers its calls before the agent samples again. See
+        :meth:`latest_batch_window` for where the walk ends.
+        """
+        return self.get_unmatched_actions(self.latest_batch_window(self.walk_back()))
+
+    @staticmethod
+    def latest_batch_window(events_newest_first: Iterable[Event]) -> list[Event]:
+        """The events from the agent's latest batch of tool calls to the tip.
+
+        Takes a walk back (``walk_back()``), reads it only as far as the
+        latest batch, never the whole log, and returns those events
+        root-first. A batch is the calls of one LLM response (one
+        ``llm_response_id``); other events can sit between its calls (a
+        malformed call's error, a hook's record). The walk ends before the
+        batch, at a message or a result, or at the agent's latest message (a
+        step with no tool calls) when no call came after it.
         """
         batch_events: list[Event] = []
         batch: str | None = None
-        for event in self.walk_back():
+        for event in events_newest_first:
             if isinstance(event, ActionEvent):
                 if batch is None:
                     batch = event.llm_response_id
@@ -462,7 +472,7 @@ class ConversationState(OpenHandsModel):
                 break
             batch_events.append(event)
         batch_events.reverse()
-        return self.get_unmatched_actions(batch_events)
+        return batch_events
 
     def _stamp_parent_id(self, event: Event) -> Event:
         """Return ``event`` with ``parent_id`` set to the active leaf if unset."""

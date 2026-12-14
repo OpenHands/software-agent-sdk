@@ -1657,7 +1657,13 @@ class EventService:
                 ),
                 None,
             )
-            branch = state.events.path_to_root(parent_id) if parent_id else []
+            # Read back only through the latest batch of tool calls: the
+            # interrupted calls are in it, and the log can be very long.
+            branch = (
+                ConversationState.latest_batch_window(state.events.walk_back(parent_id))
+                if parent_id
+                else []
+            )
             actions = [event for event in branch if isinstance(event, ActionEvent)]
             if actions:
                 batch_id = actions[-1].llm_response_id
