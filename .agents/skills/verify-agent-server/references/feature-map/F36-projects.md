@@ -380,17 +380,23 @@ Preconditions:
   conversation is not listed. A member copies its coordinator's confirmation
   policy when it starts, so this one asks for approval only after it is set.
 - **Counts for every project (`F36.summaries`).**
-  Requires: `F36.create`, `F36.attention`
+  Requires: `F36.create`, `F36.coordinator`, `F36.attention`
   ```sh
+  control-agent-server conversation wait "$CAT" --until finished --timeout 180
+  control-agent-server conversation events "$CAT" --kinds MessageEvent --contains '[Update from' --expect-min 1
   control-agent-server api GET /api/projects/summaries --expect 200 --check summaries len-eq 2 \
     --check summaries.0.project_id eq "$P1" --check summaries.0.needs_you eq 0 --check summaries.0.working eq 0 \
     --check summaries.1.project_id eq "$P2" --check summaries.1.needs_you ge 1 --check summaries.1.working eq 0 \
     --check summaries.1.last_active_at exists --save F36.summaries/list
   control-agent-server api GET /api/projects/summaries --auth none --expect 401
   ```
-  One entry per project, in the project list's order. The second project
-  counts the member waiting for approval under `needs_you` and nothing
-  under `working`; the first has no members, so both counts are 0.
+  The members' finished coordinator-started turns woke the coordinator
+  with update messages, so it runs a turn of its own; the recipe waits for
+  that turn to end (while it runs, the coordinator counts under
+  `working`). One entry per project, in the project list's order. The
+  second project counts the member waiting for approval under `needs_you`
+  and nothing under `working`; the first has no members, so both counts
+  are 0.
 - **Remove a conversation (`F36.remove-conversation`).**
   Requires: `F36.start-member`, `F36.create`
   ```sh
@@ -914,8 +920,8 @@ Preconditions:
   source named as a mention), calls `read_conversation` and so sees the
   source's codeword. The note also suggests saving what is useful to project
   memory; whether it does is the model's call, so the recipe does not assert
-  it. The source keeps its tags. Here the `conversation_mentions` feature is
-  off: Projects alone gives the coordinator `read_conversation`.
+  it. The source keeps its tags. The coordinator's
+  agent profile does not pick `read_conversation`: Projects alone gives it.
 - **Model-backed: no approval by message (`F36.tool-message-refuses-confirmation`).**
   Requires: `F36.attention`, `F36.tool-start-and-list`
   Needs: `llm`, `tmux`

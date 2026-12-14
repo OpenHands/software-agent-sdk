@@ -1,14 +1,15 @@
 # Authentication and workspace sessions
 
 How a consumer proves who it is. A server configured with session API keys
+(in plaintext, or only as their SHA-256 hashes so it never holds the keys)
 accepts the `X-Session-API-Key` header on its `/api/*` routes and answers
 401 to everything else; a server configured with public keys also accepts a
 short-lived JWT signed by the matching private key as
-`Authorization: Bearer` there (and, with the `init` scope, on
-`POST /api/init`), but nowhere else. Its
+`Authorization: Bearer` there, on the `/v1` gateway and the workspace file
+routes (and, with the `init` scope, on `POST /api/init`). Its
 WebSockets authenticate with a first frame `{"type": "auth",
-"session_api_key": ...}` (the query parameter and header forms are deprecated
-but still work). Several keys can be valid at once, so keys can be rotated
+"session_api_key": ...}` or `{"type": "auth", "token": <JWT>}` (the query
+parameter and header forms are deprecated but still work). Several keys can be valid at once, so keys can be rotated
 without downtime, and a server with no keys is open. Browsers cannot attach a
 header to `<iframe src>` or `<img src>`, so `POST /api/auth/workspace-session`
 exchanges the header (or an `api`-scope bearer JWT) for an HttpOnly cookie
@@ -16,7 +17,7 @@ holding a random session token (no expiry for a session key, the JWT's expiry fo
 honor, and `DELETE` clears it. CORS decides which browser origins may
 call the API with credentials.
 
-Source: `openhands-agent-server/openhands/agent_server/auth_router.py`, `openhands-agent-server/openhands/agent_server/dependencies.py`, `openhands-agent-server/openhands/agent_server/middleware.py`, `openhands-agent-server/openhands/agent_server/sockets.py`, `openhands-agent-server/openhands/agent_server/config.py`, `openhands-agent-server/openhands/agent_server/env_parser.py`, `openhands-agent-server/openhands/agent_server/__main__.py`, `openhands-sdk/openhands/sdk/utils/command.py`, `openhands-agent-server/openhands/agent_server/auth.py`, `openhands-agent-server/openhands/agent_server/jwt_auth.py`, `openhands-sdk/openhands/sdk/utils/internal_credential.py`
+Source: `openhands-agent-server/openhands/agent_server/auth_router.py`, `openhands-agent-server/openhands/agent_server/dependencies.py`, `openhands-agent-server/openhands/agent_server/middleware.py`, `openhands-agent-server/openhands/agent_server/sockets.py`, `openhands-agent-server/openhands/agent_server/config.py`, `openhands-agent-server/openhands/agent_server/env_parser.py`, `openhands-agent-server/openhands/agent_server/__main__.py`, `openhands-sdk/openhands/sdk/utils/command.py`, `openhands-agent-server/openhands/agent_server/auth.py`, `openhands-agent-server/openhands/agent_server/jwt_auth.py`, `openhands-sdk/openhands/sdk/utils/internal_credential.py`, `openhands-agent-server/openhands/agent_server/session_key_hash.py`
 
 Routes: `POST /api/auth/workspace-session`, `DELETE /api/auth/workspace-session`
 
@@ -46,14 +47,19 @@ Routes: `POST /api/auth/workspace-session`, `DELETE /api/auth/workspace-session`
 - `F02.workspace-session-ipv6-loopback`: a mint reached through the IPv6 loopback (`Host: [::1]:PORT`) gets `Secure; Partitioned`, like `localhost` and `127.0.0.1`.
 - `F02.jwt-bearer`: with public keys configured (`OH_AUTH_PUBLIC_KEYS_N_KID`, `_PUBLIC_KEY`, `_ISSUER`, `_AUDIENCE`), `/api/*` routes accept `Authorization: Bearer <JWT>` signed by one of them (ES384 with a P-384 PEM key, EdDSA with an Ed25519 JWK) with matching `iss`/`aud`, `exp`/`nbf` and `scope: api`, alongside the session key; a server with only public keys requires a credential.
 - `F02.jwt-reject`: an expired or not-yet-valid token, a wrong `iss` or `aud`, an unknown `kid`, a signature from another key, `alg: none`, HS256 forged with the public key, a missing `exp` or `scope`, a scope the route or key does not allow, and a lifetime over `auth_token_max_lifetime_seconds` all get 401.
-- `F02.jwt-http-only`: a valid JWT opens only the header-authenticated `/api/*` routes: the workspace-session mint answers 401 with no cookie, the workspace file routes, the `/v1/*` gateway and WebSocket first frames refuse it.
+- `F02.jwt-http-only`: retired by #7414. It asserted that a JWT opened only the header-authenticated `/api/*` routes; the WebSockets, the workspace routes and the `/v1` gateway now accept it, see `F02.jwt-websockets`, `F02.jwt-workspace-session` and `F02.jwt-v1-gateway`.
+- `F02.jwt-websockets`: an `api`-scope JWT opens the events, session and bash-events sockets as a first frame `{"type": "auth", "token": <JWT>}` or as `Authorization: Bearer` on the upgrade; an expired or `init`-scope token in the first frame closes with 4001, a JWT sent as `session_api_key` (first frame or query parameter) is not read as a JWT, and a bad bearer header fails the handshake (HTTP 403).
+- `F02.jwt-workspace-session`: an `api`-scope JWT reads workspace files as `Authorization: Bearer` and mints a workspace cookie whose `Max-Age` is the token's remaining lifetime; the cookie alone then loads workspace files (and nothing else under `/api`), while an expired token mints nothing (401, no `Set-Cookie`).
+- `F02.jwt-v1-gateway`: the OpenAI-compatible `/v1` gateway accepts an `api`-scope JWT as its Bearer value, beside the session key; an expired or `init`-scope token is 401.
 - `F02.jwt-init-scope`: on a dormant `--deferred-init` server whose key allows `init`, `POST /api/init` accepts a JWT with `scope: init` and initializes the server; an `api`-scoped token gets 401.
+- `F02.hashed-keys`: a server configured only with `OH_SESSION_API_KEY_HASHES_0=sha256:<hex>` accepts the key whose SHA-256 matches on `/api/*` (`X-Session-API-Key`), as a WebSocket first frame, to mint a workspace cookie and as the `/v1` gateway's Bearer value, and rejects no key, a wrong key and the hash string itself; a plaintext key added beside it works too.
+- `F02.hashed-keys-config`: a hash-only server counts as authenticated (without `--host` it binds `0.0.0.0`, and `--host 0.0.0.0` starts without `OH_AUTH_DISABLED`), while a malformed `OH_SESSION_API_KEY_HASHES_N` entry is a configuration error that stops startup.
 
 ## How to get to it (agent POV)
 
 - REST: every `/api/*` route takes `X-Session-API-Key` when keys are
   configured, and `Authorization: Bearer <JWT>` when public keys are. The probes and `/server_info` (F01) and `GET /api/init` need no
-  key; the OpenAI-compatible `/v1/*` gateway also accepts
+  key; the OpenAI-compatible `/v1/*` gateway takes either credential as
   `Authorization: Bearer` (its own family). An unknown `/api` path is 404 even
   without a key.
 - REST: `POST /api/auth/workspace-session` and
@@ -64,8 +70,10 @@ Routes: `POST /api/auth/workspace-session`, `DELETE /api/auth/workspace-session`
   second view).
 - WebSocket: `/sockets/events/{conversation_id}`,
   `/sockets/session/{conversation_id}` and `/sockets/bash-events` share one
-  auth helper (`_accept_authenticated_websocket` in `sockets.py`): first frame,
-  or the deprecated `?session_api_key=` / `X-Session-API-Key` header.
+  auth helper (`_accept_authenticated_websocket` in `sockets.py`): first frame
+  (`session_api_key` or a JWT `token`), or the deprecated
+  `?session_api_key=` / `X-Session-API-Key` / `Authorization: Bearer <JWT>`
+  upgrade headers.
 - SDK: `RemoteWorkspace(host=..., api_key=...)` sends the header on every
   request (`openhands-sdk/openhands/sdk/workspace/remote/remote_workspace_mixin.py`);
   `RemoteConversation`'s event socket sends the first auth frame
@@ -77,7 +85,9 @@ Routes: `POST /api/auth/workspace-session`, `DELETE /api/auth/workspace-session`
   `ConversationEventStream` authenticates with the first frame, while
   `BashWebSocketClient` still uses the deprecated query parameter.
 - Configuration: `OH_SESSION_API_KEYS_0..N` (or `session_api_keys` in the
-  config file), legacy `SESSION_API_KEY`; JWT public keys:
+  config file), legacy `SESSION_API_KEY`; `OH_SESSION_API_KEY_HASHES_0..N`
+  (`session_api_key_hashes`, each `sha256:<64 hex>`, upper-case hex accepted
+  and lower-cased) for keys the server verifies without holding; JWT public keys:
   `OH_AUTH_PUBLIC_KEYS_N_KID`, `_PUBLIC_KEY` (PEM or one JWK as JSON; EC
   P-384 or Ed25519/Ed448, private keys refused), `_ISSUER`, `_AUDIENCE`,
   `_SCOPES_M` (default `api`; `init` for `POST /api/init`), plus
@@ -684,32 +694,87 @@ Preconditions:
   lifetime (the default maximum is 3600 seconds) and no `exp`. The server
   logs `Bearer token rejected: ...` with the reason at INFO; the response
   never says which check failed.
-- **JWTs reach only the header-authenticated API (`F02.jwt-http-only`).**
-  Present the `ok` token everywhere else a credential is accepted, each next
-  to a positive control with the session key.
+- **JWTs on the WebSockets (`F02.jwt-websockets`).** The `ok` token opens
+  each socket, as a first frame and as an upgrade header; the refusals come
+  after those positive controls. This bullet and the next two replace the
+  retired `F02.jwt-http-only`.
+
+  Requires: `F02.jwt-bearer`
+  Needs: `tmux`
+  ```sh
+  TOK=$("$QA_F02_PYTHON" -I -W ignore "$F02/jwt.py" token "$F02/jwt-keys" ok)
+  EXP=$("$QA_F02_PYTHON" -I -W ignore "$F02/jwt.py" token "$F02/jwt-keys" expired)
+  INIT=$("$QA_F02_PYTHON" -I -W ignore "$F02/jwt.py" token "$F02/jwt-keys" init-scope)
+  control-agent-server ws listen "/sockets/events/$CID" --auth none --send '{"type":"auth","token":"'"$TOK"'"}' \
+    --until-kind ConversationStateUpdateEvent --duration 15 --expect-kind ConversationStateUpdateEvent --save F02.jwt-websockets/events-first-frame
+  control-agent-server ws listen "/sockets/session/$CID" --auth none --send '{"type":"auth","token":"'"$TOK"'"}' \
+    --count 1 --expect-kind sync --expect-open --save F02.jwt-websockets/session-first-frame
+  control-agent-server ws listen /sockets/bash-events --auth none --send '{"type":"auth","token":"'"$TOK"'"}' \
+    --send '{"command":"echo qa-f02-jwt-bash"}' --until-kind BashOutput --duration 20 --expect-kind BashCommand --save F02.jwt-websockets/bash-first-frame
+  control-agent-server ws listen "/sockets/events/$CID" --auth none --header "Authorization: Bearer $TOK" \
+    --until-kind ConversationStateUpdateEvent --duration 15 --expect-kind ConversationStateUpdateEvent --save F02.jwt-websockets/events-bearer-header
+  control-agent-server ws listen "/sockets/session/$CID" --auth none --send '{"type":"auth","token":"'"$EXP"'"}' --duration 10 \
+    --expect-close 4001 --expect-frames 0 --save F02.jwt-websockets/expired-first-frame
+  control-agent-server ws listen "/sockets/events/$CID" --auth none --send '{"type":"auth","token":"'"$INIT"'"}' --duration 10 --expect-close 4001
+  control-agent-server ws listen "/sockets/events/$CID" --auth none --send '{"type":"auth","session_api_key":"'"$TOK"'"}' --duration 10 \
+    --expect-close 4001 --save F02.jwt-websockets/token-as-session-key
+  control-agent-server ws listen "/sockets/events/$CID" --auth none --header "Authorization: Bearer $EXP" --duration 5 --expect-reject 403
+  control-agent-server ws listen "/sockets/events/$CID" --auth none --query "session_api_key=$TOK" --duration 5 --expect-reject 403 \
+    --save F02.jwt-websockets/token-in-query
+  unset TOK EXP INIT
+  ```
+  `{"type": "auth", "token": <JWT>}` authenticates all three sockets: the
+  events socket replays its `ConversationStateUpdateEvent`, the session
+  socket sends `sync`, and the bash socket runs the command that follows
+  (`BashCommand`, `BashOutput`). `Authorization: Bearer <JWT>` on the upgrade
+  works too (deprecated like the other upgrade credentials). An expired or
+  `init`-scope token in the first frame closes with 4001 (the expired one
+  before any frame);
+  the same token sent as `session_api_key` is compared with the session keys
+  only, so it fails the same way (4001 in a first frame, a handshake 403 in
+  the query parameter), as does an expired bearer header (403).
+- **JWTs mint and use the workspace cookie (`F02.jwt-workspace-session`).**
+  A browser jar (`--jar qa-f02-jwt`) that starts empty.
 
   Requires: `F02.jwt-bearer`
   ```sh
   TOK=$("$QA_F02_PYTHON" -I -W ignore "$F02/jwt.py" token "$F02/jwt-keys" ok)
-  control-agent-server api GET /api/conversations/count --auth none --header "Authorization: Bearer $TOK" --expect 200
-  control-agent-server api POST /api/auth/workspace-session --auth none --header "Authorization: Bearer $TOK" --expect 401 --check detail eq Unauthorized \
-    --check-header set-cookie missing --save F02.jwt-http-only/mint
-  control-agent-server api POST /api/auth/workspace-session --expect 204 --check-header set-cookie contains oh_workspace_session_key=
-  control-agent-server api GET "/api/conversations/$CID/workspace/qa-f02.html" --auth none --header "Authorization: Bearer $TOK" --expect 401 --save F02.jwt-http-only/workspace-file
-  control-agent-server api GET "/api/conversations/$CID/workspace/qa-f02.html" --expect 200
-  control-agent-server api GET /v1/models --auth none --header "Authorization: Bearer $TOK" --expect 401 --save F02.jwt-http-only/v1-models
+  EXP=$("$QA_F02_PYTHON" -I -W ignore "$F02/jwt.py" token "$F02/jwt-keys" expired)
+  control-agent-server api GET "/api/conversations/$CID/workspace/qa-f02.html" --auth none --header "Authorization: Bearer $TOK" --expect 200 \
+    --save F02.jwt-workspace-session/file-bearer
+  control-agent-server api POST /api/auth/workspace-session --auth none --header "Authorization: Bearer $EXP" --expect 401 \
+    --check-header set-cookie missing --save F02.jwt-workspace-session/expired-mint
+  control-agent-server api GET "/api/conversations/$CID/workspace/qa-f02.html" --auth none --jar qa-f02-jwt --expect 401
+  control-agent-server api POST /api/auth/workspace-session --auth none --header "Authorization: Bearer $TOK" --jar qa-f02-jwt --expect 204 \
+    --check-header set-cookie contains oh_workspace_session_key= --check-header set-cookie matches 'Max-Age=([1-9][0-9]|[12][0-9][0-9]|300);' \
+    --save F02.jwt-workspace-session/mint
+  control-agent-server api GET "/api/conversations/$CID/workspace/qa-f02.html" --auth none --jar qa-f02-jwt --expect 200 \
+    --save F02.jwt-workspace-session/file-cookie
+  control-agent-server api GET /api/conversations/count --auth none --jar qa-f02-jwt --expect 401
+  unset TOK EXP
+  ```
+  The token reads the workspace file directly. An expired token mints
+  nothing (401, no `Set-Cookie`), and the empty jar is refused. The `ok`
+  token mints a cookie whose `Max-Age` is what is left of its five-minute
+  lifetime, not the ten years a session-key cookie gets; the cookie alone
+  then loads the file and still opens no other `/api` route.
+- **JWTs on the `/v1` gateway (`F02.jwt-v1-gateway`).**
+
+  Requires: `F02.jwt-bearer`
+  ```sh
+  TOK=$("$QA_F02_PYTHON" -I -W ignore "$F02/jwt.py" token "$F02/jwt-keys" ok)
+  control-agent-server api GET /v1/models --auth none --header "Authorization: Bearer $TOK" --expect 200 --check object eq list \
+    --save F02.jwt-v1-gateway/models
   control-agent-server api GET /v1/models --auth bearer --expect 200
-  control-agent-server ws listen "/sockets/events/$CID" --auth none --send '{"type":"auth","session_api_key":"'"$TOK"'"}' --expect-close 4001 --duration 10 --save F02.jwt-http-only/ws-first-frame
-  control-agent-server ws listen "/sockets/events/$CID" --until-kind ConversationStateUpdateEvent --duration 15
+  control-agent-server api GET /v1/models --auth none --header "Authorization: Bearer $("$QA_F02_PYTHON" -I -W ignore "$F02/jwt.py" token "$F02/jwt-keys" expired)" \
+    --expect 401 --save F02.jwt-v1-gateway/expired
+  control-agent-server api GET /v1/models --auth none --header "Authorization: Bearer $("$QA_F02_PYTHON" -I -W ignore "$F02/jwt.py" token "$F02/jwt-keys" init-scope)" --expect 401
+  control-agent-server api GET /v1/models --auth none --expect 401
   unset TOK
   ```
-  The token that reads the API is refused everywhere else: the cookie mint
-  answers 401 with no `Set-Cookie` (a JWT caller has no session key to turn
-  into a cookie), the workspace file routes (header or cookie only) answer
-  401, the `/v1` gateway reads its Bearer value as a session key and answers
-  401, and a WebSocket first frame carrying the token is closed with 4001.
-  The session key opens each of them. A server configured with only public
-  keys therefore has no usable WebSocket or workspace cookie.
+  The gateway's Bearer value is checked as a session key or an `api`-scope
+  JWT: the `ok` token and the session key both list the models, while an
+  expired token, an `init`-scope token and no credential are 401.
 - **The `init` scope opens `POST /api/init` (`F02.jwt-init-scope`).** A
   second, dormant server whose EC key allows both scopes.
 
@@ -742,6 +807,76 @@ Preconditions:
   does not, and no credential is 401: the public keys from the boot
   environment still apply after init.
 
+- **Hashed session keys (`F02.hashed-keys`).** A second server whose only
+  credential is the hash of `qa-f02-hashed-key`
+  (`OH_SESSION_API_KEY_HASHES_0`, no plaintext key), restarted later with a
+  plaintext key beside it; stopped at the end of the bullet.
+
+  Needs: `tmux`
+  ```sh
+  HKEY=qa-f02-hashed-key
+  HHASH="sha256:$(printf %s "$HKEY" | sha256sum | cut -d' ' -f1)"
+  HASHED=$(control-agent-server launch --new --no-auth --name f02-hashed --env "OH_SESSION_API_KEY_HASHES_0=$HHASH" --print-run)
+  trap 'control-agent-server stop --run "$HASHED" >/dev/null' EXIT
+  control-agent-server api GET /api/conversations/count --run "$HASHED" --auth none --header "X-Session-API-Key: $HKEY" --expect 200 --check . ge 0 \
+    --save F02.hashed-keys/key
+  control-agent-server api GET /api/conversations/count --run "$HASHED" --auth none --expect 401 --check detail eq Unauthorized --save F02.hashed-keys/no-key
+  control-agent-server api GET /api/conversations/count --run "$HASHED" --auth none --header 'X-Session-API-Key: qa-f02-not-hashed' --expect 401
+  control-agent-server api GET /api/conversations/count --run "$HASHED" --auth none --header "X-Session-API-Key: $HHASH" --expect 401 \
+    --check detail eq Unauthorized --save F02.hashed-keys/hash-as-key
+  control-agent-server ws listen /sockets/bash-events --run "$HASHED" --auth none --send '{"type":"auth","session_api_key":"'"$HKEY"'"}' \
+    --send '{"command":"echo qa-f02-hashed-ws"}' --until-kind BashOutput --duration 20 --expect-kind BashCommand --save F02.hashed-keys/ws-key
+  control-agent-server ws listen /sockets/bash-events --run "$HASHED" --auth none --send '{"type":"auth","session_api_key":"'"$HHASH"'"}' \
+    --send '{"command":"echo qa-f02-hash-refused"}' --expect-close 4001 --expect-no-kind BashOutput --duration 10 --save F02.hashed-keys/ws-hash-as-key
+  control-agent-server api POST /api/auth/workspace-session --run "$HASHED" --auth none --header "X-Session-API-Key: $HKEY" --expect 204 \
+    --check-header set-cookie contains oh_workspace_session_key= --check-header set-cookie not-contains "$HKEY" --save F02.hashed-keys/mint
+  control-agent-server api POST /api/auth/workspace-session --run "$HASHED" --auth none --header "X-Session-API-Key: $HHASH" --expect 401 \
+    --check-header set-cookie missing
+  control-agent-server api GET /v1/models --run "$HASHED" --auth none --header "Authorization: Bearer $HKEY" --expect 200 --check object eq list \
+    --save F02.hashed-keys/v1-key
+  control-agent-server api GET /v1/models --run "$HASHED" --auth none --header "Authorization: Bearer $HHASH" --expect 401
+  control-agent-server restart --run "$HASHED" --env OH_SESSION_API_KEYS_0=qa-f02-plain-beside-hash
+  control-agent-server api GET /api/conversations/count --run "$HASHED" --auth none --header 'X-Session-API-Key: qa-f02-plain-beside-hash' --expect 200 \
+    --save F02.hashed-keys/mixed-plain
+  control-agent-server api GET /api/conversations/count --run "$HASHED" --auth none --header "X-Session-API-Key: $HKEY" --expect 200 --save F02.hashed-keys/mixed-hashed
+  control-agent-server api GET /api/conversations/count --run "$HASHED" --auth none --expect 401
+  control-agent-server stop --run "$HASHED"
+  unset HKEY HHASH
+  ```
+  The server holds only `sha256:<hex>`, yet `qa-f02-hashed-key` reads
+  `/api/*`, authenticates the bash socket's first frame (the command after
+  it runs), mints a workspace cookie (a random token, not the key) and lists
+  the `/v1` models as a Bearer value. No key and a wrong key are 401, and
+  the configured hash string presented as a key is refused everywhere it is
+  tried (401 on HTTP with no cookie minted, 4001 on the socket with the
+  following command never run): the server hashes what it receives and
+  compares digests. After the restart adds a plaintext key, both the
+  plaintext and the hashed key work, and no key is still 401.
+- **Hashed keys at startup (`F02.hashed-keys-config`).** Three operator
+  starts through `bind.sh` (from `Preconditions:`), each in its own private
+  network namespace: a hash and no `--host`, a hash with `--host 0.0.0.0`,
+  and a malformed hash.
+  ```sh
+  QA_F02_PYTHON="$(jq -r .checkout "$AGENT_SERVER_VERIFY_RUN/run.json")/.venv/bin/python"
+  HHASH="sha256:$(printf %s qa-f02-hashed-key | sha256sum | cut -d' ' -f1)"
+  control-agent-server exec --save F02.hashed-keys-config/default-host --expect-output 'Starting OpenHands Agent Server on 0.0.0.0:8000' \
+    --expect-output 'listening on 0.0.0.0:8000' --reject-output 'Binding to all interfaces' -- \
+    unshare -rn env -i PATH="$PATH" QA_F02_PYTHON="$QA_F02_PYTHON" OH_SESSION_API_KEY_HASHES_0="$HHASH" bash "$F02/bind.sh" "$F02/bind-hash"
+  control-agent-server exec --save F02.hashed-keys-config/wildcard-host --expect-output 'listening on 0.0.0.0:8000' \
+    --reject-output 'Refusing to start' --reject-output 'OH_AUTH_DISABLED is set' -- \
+    unshare -rn env -i PATH="$PATH" QA_F02_PYTHON="$QA_F02_PYTHON" OH_SESSION_API_KEY_HASHES_0="$HHASH" bash "$F02/bind.sh" "$F02/bind-hash-wildcard" --host 0.0.0.0
+  control-agent-server exec --save F02.hashed-keys-config/malformed \
+    --expect-output "session API key hashes must look like 'sha256:<64 hex characters>'" --expect-output 'bind.sh exit 1' --reject-output 'listening on' -- \
+    unshare -rn env -i PATH="$PATH" QA_F02_PYTHON="$QA_F02_PYTHON" bash -c 'OH_SESSION_API_KEY_HASHES_0=sha256:abc bash "$1/bind.sh" "$1/bind-hash-malformed" 2>&1; echo "bind.sh exit $?"' _ "$F02"
+  unset HHASH
+  ```
+  A hash is a configured credential: with no `--host` the server binds every
+  interface, as it does for a plaintext key (`F02.default-bind`), and an
+  explicit `--host 0.0.0.0` starts without the `Refusing to start ...
+  without a credential` exit or the `OH_AUTH_DISABLED` warning. `sha256:abc`
+  fails `Config` validation (`session API key hashes must look like
+  'sha256:<64 hex characters>'`) and nothing listens.
+
 ## Gotchas
 
 - The cookie value is a random token from an in-memory session store
@@ -771,6 +906,11 @@ Preconditions:
   `--jar` reach the same cases inside the CLI.
 - Stripping the key variables from command environments is defense in depth:
   commands run as the server's user and can read `/proc/<server pid>/environ`.
+- A hash-only run (`F02.hashed-keys`) holds no plaintext key, so the CLI
+  cannot authenticate for it: `doctor` fails its `auth-accepts-key` check
+  (401), and every call passes the key with `--auth none --header`. A hash is `sha256:` plus the hex SHA-256 of the key's UTF-8
+  bytes (`printf %s KEY | sha256sum`); it is never accepted as a key itself
+  and never used as an encryption key.
 - `restart --env` values persist for later restarts of the same run; this
   family leaves `OH_SESSION_API_KEYS_1` and the CORS variables on its run.
 - `bind.sh` sets `LITELLM_LOCAL_MODEL_COST_MAP=True` because the private

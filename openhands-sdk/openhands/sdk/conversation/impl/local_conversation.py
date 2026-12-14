@@ -6,7 +6,7 @@ import json
 import os
 import threading
 import uuid
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from datetime import datetime
 from os import getenv
@@ -180,6 +180,16 @@ ACP_STOP_HOOK_FEEDBACK_PREFIX = "[Stop hook feedback]"
 ASK_AGENT_LLM_USAGE_ID: Final[str] = "ask-agent-llm"
 
 
+@contextlib.contextmanager
+def _recording_run_error() -> Iterator[None]:
+    """Record a run failure best-effort: a failed write (e.g. a full disk) must
+    not replace the error being reported."""
+    try:
+        yield
+    except Exception:
+        logger.exception("Failed to record the conversation run error")
+
+
 def _agent_already_surfaced_error(events: Sequence[Event], since: int = 0) -> bool:
     """Whether the agent's own step already emitted a typed ConversationErrorEvent.
 
@@ -296,6 +306,7 @@ class LocalConversation(BaseConversation):
     _mcp_startup_budget: float | None
     _late_mcp_lock: threading.Lock
     _late_mcp_ready: list[threading.Event]
+    _failed_mcp_servers: set[str]
     _mcp_config_from_parent: bool
     _llm_call_context: LLMCallContext
 
@@ -420,6 +431,7 @@ class LocalConversation(BaseConversation):
         self._cleanup_initiated = False
         self._late_mcp_lock = threading.Lock()
         self._late_mcp_ready = []
+        self._failed_mcp_servers = set()
         self._cleanup_complete = False
         self._trajectory: TrajectoryCapture | None = None
         self._arun_task = None
@@ -1833,6 +1845,7 @@ class LocalConversation(BaseConversation):
             try:
                 tools.extend(future.result())
             except Exception as exc:
+                self._failed_mcp_servers.add(name)
                 logger.warning(
                     "MCP server startup failed for %s; continuing without its "
                     "tools: %s",
@@ -1880,6 +1893,7 @@ class LocalConversation(BaseConversation):
             try:
                 tools = started.result()
             except Exception as exc:
+                self._failed_mcp_servers.add(name)
                 logger.warning(
                     "MCP server startup failed for %s; continuing without its "
                     "tools: %s",
@@ -1939,8 +1953,10 @@ class LocalConversation(BaseConversation):
         """Add modern MCP servers to this conversation without legacy session reuse.
 
         Raises:
-            ValueError: The servers cannot be added (SSE transport, a name the
-                agent already has, or an agent without OpenHands MCP support).
+            ValueError: The servers cannot be added (SSE transport, the name of
+                a server that is running or starting, or an agent without
+                OpenHands MCP support). A configured server whose startup failed
+                can be added again; that retries it with the given config.
             MCPServerStartError: A server failed to start; nothing is added and
                 the servers already started are closed. ``server_name`` names
                 it and the original error is the ``__cause__``.
@@ -1957,7 +1973,7 @@ class LocalConversation(BaseConversation):
                 )
 
         with self._state:
-            duplicates = mcp_config.keys() & self.agent.mcp_config.keys()
+            duplicates = self._running_mcp_servers() & mcp_config.keys()
             if duplicates:
                 raise ValueError(f"MCP server already exists: {sorted(duplicates)}")
             agent_ready = self._agent_ready
@@ -1985,7 +2001,7 @@ class LocalConversation(BaseConversation):
                     ) from exc
 
         with self._state:
-            duplicates = mcp_config.keys() & self.agent.mcp_config.keys()
+            duplicates = self._running_mcp_servers() & mcp_config.keys()
             if duplicates:
                 self._close_runtime_tools(runtime_tools)
                 raise ValueError(f"MCP server already exists: {sorted(duplicates)}")
@@ -1998,11 +2014,21 @@ class LocalConversation(BaseConversation):
                 self._close_runtime_tools(runtime_tools)
                 raise
             self.agent = self._state.agent = updated_agent
+            self._failed_mcp_servers.difference_update(mcp_config)
             if started:
                 self._state.runtime_mcp_servers = [
                     *self._state.runtime_mcp_servers,
-                    *mcp_config,
+                    *(
+                        n
+                        for n in mcp_config
+                        if n not in self._state.runtime_mcp_servers
+                    ),
                 ]
+
+    def _running_mcp_servers(self) -> set[str]:
+        """Configured servers, minus those whose startup failed: adding one of
+        those again retries it with the given config."""
+        return self.agent.mcp_config.keys() - self._failed_mcp_servers
 
     def _mcp_start_failure_reason(self, exc: Exception) -> str:
         """One line saying why a server did not start, without its secrets."""
@@ -3091,7 +3117,7 @@ class LocalConversation(BaseConversation):
                         )
                         break
         except LLMAuthenticationError as e:
-            with self._state:
+            with _recording_run_error(), self._state:
                 self._state.transition(
                     ConversationExecutionStatus.ERROR, "LLM authentication failed"
                 )
@@ -3105,10 +3131,15 @@ class LocalConversation(BaseConversation):
                     )
                 )
             raise ConversationRunError(
-                self._state.id, e, persistence_dir=self._state.persistence_dir
+                self._state.id,
+                e,
+                persistence_dir=self._state.persistence_dir,
+                conversation_error=_latest_conversation_error(
+                    self._state.events, _run_start_event_count
+                ),
             ) from e
         except Exception as e:
-            with self._state:
+            with _recording_run_error(), self._state:
                 self._state.transition(
                     ConversationExecutionStatus.ERROR,
                     f"run failed with {type(e).__name__}",
@@ -3672,7 +3703,7 @@ class LocalConversation(BaseConversation):
                 )
                 self._on_event(InterruptEvent())
         except LLMAuthenticationError as e:
-            with self._state:
+            with _recording_run_error(), self._state:
                 self._state.transition(
                     ConversationExecutionStatus.ERROR, "LLM authentication failed"
                 )
@@ -3686,10 +3717,15 @@ class LocalConversation(BaseConversation):
                     )
                 )
             raise ConversationRunError(
-                self._state.id, e, persistence_dir=self._state.persistence_dir
+                self._state.id,
+                e,
+                persistence_dir=self._state.persistence_dir,
+                conversation_error=_latest_conversation_error(
+                    self._state.events, _run_start_event_count
+                ),
             ) from e
         except Exception as e:
-            with self._state:
+            with _recording_run_error(), self._state:
                 updated_agent_state = dict(self._state.agent_state)
                 updated_agent_state.pop(ACP_INFLIGHT_PROMPT_USER_MESSAGE_ID, None)
                 updated_agent_state.pop(ACP_SUPERSEDE_INFLIGHT_PROMPT, None)
