@@ -38,6 +38,7 @@ from openhands.agent_server.persistence import PersistedSettings, ServerStores
 from openhands.agent_server.persistence.models import ProjectItem
 from openhands.agent_server.project_board import (
     AGENT_RESOLVE_NOTE,
+    SUMMARY_TAG_KEY,
     ConversationOutcomeSubscriber,
 )
 from openhands.agent_server.project_memory import MEMORY_INDEX, ProjectMemoryStore
@@ -117,9 +118,13 @@ PROJECT_COORDINATOR_TOOLS = (
 """Tools the server adds to a coordinator it starts with a new project."""
 
 
-RESERVED_TAG_KEYS = BOARD_TAG_KEYS | {PROJECT_TAG_KEY, PULL_REQUESTS_TAG_KEY}
-"""Tags the server owns on a project's members: membership, the board's state
-and the pull requests a member opened.
+RESERVED_TAG_KEYS = BOARD_TAG_KEYS | {
+    PROJECT_TAG_KEY,
+    PULL_REQUESTS_TAG_KEY,
+    SUMMARY_TAG_KEY,
+}
+"""Tags the server owns on a project's members: membership, the board's state,
+the pull requests a member opened and the helper's summary line.
 
 Only on a conversation whose ``project`` tag names an existing project, with
 Projects on (:meth:`ProjectService.member_of`). There a client's tag ``PATCH``

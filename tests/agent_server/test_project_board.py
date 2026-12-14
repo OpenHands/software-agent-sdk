@@ -16,6 +16,7 @@ from openhands.agent_server.models import (
 )
 from openhands.agent_server.persistence import PersistedProjects, ProjectItem
 from openhands.agent_server.project_board import (
+    SUMMARY_TAG_KEY,
     ConversationOutcomeSubscriber,
     merge_pull_requests,
 )
@@ -1483,6 +1484,11 @@ def test_the_oldest_pull_requests_drop_off_a_full_tag():
 
 def test_the_pull_requests_tag_is_server_owned():
     assert PULL_REQUESTS_TAG_KEY in RESERVED_TAG_KEYS
+
+
+def test_the_summary_tag_is_server_owned():
+    # A client cannot set the helper's line, and removing a member clears it.
+    assert SUMMARY_TAG_KEY in RESERVED_TAG_KEYS
 
 
 def test_tracker_tells_the_pull_requests_the_agent_opened():

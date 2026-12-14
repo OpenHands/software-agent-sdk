@@ -301,17 +301,10 @@ def test_parse_replies_keeps_three_short_distinct_lines(text, expected):
     assert parse_replies(text) == expected
 
 
-async def test_summary_is_plain_text(monkeypatch):
+def _finished_turn():
     from openhands.agent_server.project_turns import TurnEnded
 
-    async def helper(*_args, **_kwargs):
-        return "  `count.py` **done** and tested.\n"
-
-    async def context():
-        return "write count.py", []
-
-    monkeypatch.setattr(intelligent_ui, "ask_helper", helper)
-    ended = TurnEnded(
+    return TurnEnded(
         turn="finished",
         ask=None,
         score=None,
@@ -320,8 +313,52 @@ async def test_summary_is_plain_text(monkeypatch):
         sender_known=False,
         judged=None,
     )
-    line = await intelligent_ui.summarize_turn(lambda: object(), context, None, ended)  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_summary_is_plain_text(server_stores, monkeypatch):
+    _turn_on(server_stores, IntelligentUISettings(helper_profile="small"))
+
+    async def helper(*_args, **_kwargs):
+        return "  `count.py` **done** and tested.\n"
+
+    async def context():
+        return "write count.py", []
+
+    monkeypatch.setattr(intelligent_ui, "ask_helper", helper)
+    line = await intelligent_ui.summarize_turn(
+        lambda: server_stores, context, None, _finished_turn()
+    )
     assert line == "count.py done and tested"
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        # Switch off, with a helper picked while it was on.
+        PersistedSettings(intelligent_ui=IntelligentUISettings(helper_profile="small")),
+        # Switch on, no helper picked.
+        PersistedSettings(experimental_features={"intelligent_ui": True}),
+    ],
+)
+@pytest.mark.asyncio
+async def test_summary_reads_nothing_while_the_switch_or_helper_is_off(
+    server_stores, calls, settings
+):
+    _save_profile(server_stores, "small", "deepseek/deepseek-chat")
+    server_stores.settings.save(settings)
+    scanned: list[bool] = []
+
+    async def context():
+        scanned.append(True)
+        return "write count.py", []
+
+    line = await intelligent_ui.summarize_turn(
+        lambda: server_stores, context, None, _finished_turn()
+    )
+    assert line is None
+    assert scanned == []
+    assert calls == []
 
 
 def test_short_error_keeps_the_providers_sentence():

@@ -321,6 +321,10 @@ async def summarize_turn(
     server_stores = stores()
     if server_stores is None or not ended.text:
         return None
+    # The switch and the helper first: with either off, nothing is read.
+    settings = await settings_in_effect(server_stores)
+    if settings is None or settings.helper_profile is None:
+        return None
     task, _earlier = await context()
     request = ended.judged.request if ended.judged is not None else None
     parts = [
