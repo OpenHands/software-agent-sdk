@@ -56,6 +56,7 @@ from openhands.sdk.event import (
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.event.conversation_state import FULL_STATE_KEY
 from openhands.sdk.llm import Message, MessageToolCall, TextContent
+from openhands.sdk.mcp.definition import MCPToolObservation
 from openhands.sdk.tool.builtins.finish import FinishAction
 from openhands.sdk.tool.builtins.think import ThinkAction
 from openhands.sdk.workspace import LocalWorkspace
@@ -1475,6 +1476,8 @@ async def test_a_member_records_the_pull_requests_it_opens():
         "https://api.github.com/repos/acme/app/pulls -d @pr.json",
         "curl -fsSL https://api.github.com/repos/acme/app/pulls --data '{}'",
         "curl -s --json @pr.json https://api.github.com/repos/acme/app/pulls",
+        "curl -sd @pr.json https://api.github.com/repos/acme/app/pulls",
+        "gh api repos/acme/app/pulls \\\n  -f head=fix \\\n  -f base=main",
     ],
 )
 def test_shell_commands_that_open_a_pull_request(command):
@@ -1490,6 +1493,8 @@ def test_shell_commands_that_open_a_pull_request(command):
         "curl -f https://api.github.com/repos/acme/app/pulls",
         # curl -G sends its data as a query string: a listing.
         "curl -G https://api.github.com/repos/acme/app/pulls -d state=open",
+        "curl -sG https://api.github.com/repos/acme/app/pulls -d state=open",
+        "curl -Gs --get https://api.github.com/repos/acme/app/pulls -d state=open",
         # Commenting on or reviewing one pull request opens none.
         "gh api repos/acme/app/pulls/7/comments -f body=Thanks",
         "curl -X POST https://api.github.com/repos/acme/app/pulls/7/reviews -d '{}'",
@@ -1591,6 +1596,43 @@ async def test_one_call_that_opens_two_pull_requests_records_both():
         ),
     )
     assert store.tags["prs"] == "acme/app#42,acme/lib#43"
+
+
+@pytest.mark.asyncio
+async def test_one_call_that_opens_by_gh_and_by_rest_records_both():
+    store = _Tags({"project": "p1"})
+    opened = _terminal(
+        "gh pr create --fill && curl -s -X POST "
+        "https://api.github.com/repos/acme/lib/pulls -d @pr.json",
+        "c1",
+    )
+    reply = json.dumps({"html_url": "https://github.com/acme/lib/pull/43"})
+    await _feed(
+        _subscriber(store),
+        opened,
+        _result(opened, f"https://github.com/acme/app/pull/42\n{reply}\n"),
+    )
+    assert store.tags["prs"] == "acme/app#42,acme/lib#43"
+
+
+def test_a_create_pr_tool_result_names_its_pull_request():
+    opened = _action("create_pr", "")
+    result = ObservationEvent(
+        source="environment",
+        observation=MCPToolObservation(
+            content=[
+                TextContent(text="[Tool 'create_pr' executed.]"),
+                TextContent(text="https://github.com/acme/app/pull/42"),
+            ],
+            tool_name="create_pr",
+        ),
+        action_id=opened.id,
+        tool_name="create_pr",
+        tool_call_id=opened.tool_call_id,
+    )
+    assert _signals(TurnTracker(), opened, result) == [
+        PullRequestsOpened(["acme/app#42"])
+    ]
 
 
 @pytest.mark.asyncio

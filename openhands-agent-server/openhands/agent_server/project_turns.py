@@ -133,15 +133,17 @@ _CREATES_PULL_REQUEST = re.compile(r"\bgh\s+pr\s+create\b")
 # A REST call on a repository's pull request list (not one pull request) ...
 _PULLS_ENDPOINT = re.compile(r"\brepos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pulls\b(?!/)")
 # ... that sends data, so it creates one: a body (``curl -d``, ``gh api -f``)
-# or an explicit POST. ``-f`` only counts for ``gh api``: for curl it means
-# "fail quietly".
+# or an explicit POST. Short flags may be grouped (``-sd``). ``-f`` only counts
+# for ``gh api``: for curl it means "fail quietly".
 _POSTS = re.compile(
-    r"(?:^|\s)(?:-d|--data(?:-raw|-binary)?|--json|-F|--field|--raw-field|--input)"
-    r"(?:\s|=|$)|(?:-X|--request|--method)[\s=]*POST\b"
+    r"(?:^|\s)(?:-[A-Za-z]*[dF]|--data(?:-raw|-binary)?|--json|--field|--raw-field"
+    r"|--input)(?:\s|=|$)|(?:-X|--request|--method)[\s=]*POST\b"
 )
-_GH_API_FIELD = re.compile(r"\bgh\s+api\b.*\s-f(?:\s|=|$)")
-# ``curl -G`` sends its ``-d`` data as a query string: still a GET.
-_GETS = re.compile(r"(?:-X|--request|--method)[\s=]*GET\b|(?:^|\s)(?:-G|--get)(?:\s|$)")
+_GH_API_FIELD = re.compile(r"\bgh\s+api\b[\s\S]*\s-f(?:\s|=|$)")
+# ``curl -G`` (also grouped, ``-sG``) sends its data as a query: still a GET.
+_GETS = re.compile(
+    r"(?:-X|--request|--method)[\s=]*GET\b|(?:^|\s)(?:-[A-Za-z]*G[A-Za-z]*|--get)(?:\s|$)"
+)
 _PULL_REQUEST_URL = re.compile(
     r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/(\d+)\b"
 )
@@ -170,25 +172,33 @@ def creates_pull_request(event: ActionEvent) -> bool:
     )
 
 
-# The REST API answers with the new pull request as JSON: its top-level
-# ``html_url``. Inside its ``body`` string the quotes are escaped, so a link
-# there never matches.
-_HTML_URL = re.compile(r'"html_url":\s*"(https://github\.com/[^"]+/pull/\d+)"')
+# Where a call that opens a pull request puts its URL: alone on a line
+# (``gh pr create``, ``create_pr``) or as a JSON ``html_url``/``url`` (the REST
+# API, the GitHub MCP server). A link inside a JSON string, such as the new
+# pull request's ``body``, has its quotes escaped, so it never matches.
+_CREATED_URL = re.compile(
+    r'"(?:html_)?url":\s*"(https://github\.com/[^"\s]+/pull/\d+)"'
+    r"|^\s*(https://github\.com/\S+/pull/\d+)\s*$",
+    re.MULTILINE,
+)
 
 
 def pull_request_refs(observation: Observation) -> list[str]:
     """The ``owner/repo#number`` of each pull request a successful call that
-    opens pull requests returned, in order, once each: the ``html_url`` of a
-    REST response, else every pull request URL (``gh pr create`` and the
-    tools print just the URL). A failed call opened none, even when its error
-    names an existing pull request."""
+    opens pull requests returned (see :data:`_CREATED_URL`), in order, once
+    each. A failed call opened none, even when its error names an existing
+    pull request."""
     if observation.is_error or (getattr(observation, "exit_code", None) or 0) > 0:
         return []
-    text = observation.text
-    urls = _HTML_URL.findall(text) or [text]
-    refs = [
-        f"{o}/{r}#{n}" for url in urls for o, r, n in _PULL_REQUEST_URL.findall(url)
-    ]
+    refs = []
+    # Each content block on its own: an MCP result starts with a header block.
+    for block in observation.content:
+        if not isinstance(block, TextContent):
+            continue
+        for match in _CREATED_URL.finditer(block.text):
+            url = _PULL_REQUEST_URL.match(match.group(1) or match.group(2))
+            if url:
+                refs.append("{}/{}#{}".format(*url.groups()))
     return list(dict.fromkeys(refs))
 
 
