@@ -920,8 +920,8 @@ Preconditions:
   source named as a mention), calls `read_conversation` and so sees the
   source's codeword. The note also suggests saving what is useful to project
   memory; whether it does is the model's call, so the recipe does not assert
-  it. The source keeps its tags. Here the `conversation_mentions` feature is
-  off: Projects alone gives the coordinator `read_conversation`.
+  it. The source keeps its tags. The coordinator's
+  agent profile does not pick `read_conversation`: Projects alone gives it.
 - **Model-backed: no approval by message (`F36.tool-message-refuses-confirmation`).**
   Requires: `F36.attention`, `F36.tool-start-and-list`
   Needs: `llm`, `tmux`
