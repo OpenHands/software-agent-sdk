@@ -2152,10 +2152,12 @@ class EventService:
             return
 
         def _snapshot_and_judge() -> GoalStep:
-            # Snapshot events under the conversation lock, then judge (an LLM
-            # call) with the lock released -- both on this worker thread.
+            # Snapshot the active branch under the conversation lock, then judge
+            # (an LLM call) with the lock released -- both on this worker
+            # thread. Not the whole log: a branch abandoned by /navigate may
+            # end on a question that is no longer asked.
             with conversation._state:
-                events = list(conversation._state.events)
+                events = conversation._state.active_branch()
             with bind_capture(conversation):
                 return controller.on_run_finished(events)
 

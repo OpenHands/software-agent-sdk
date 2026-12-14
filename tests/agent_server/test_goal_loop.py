@@ -904,3 +904,61 @@ async def test_goal_resume_waits_for_a_real_answer(
         assert event_service._goal_loop_outcome.status == "complete"
     finally:
         await event_service.close()
+
+
+@pytest.mark.asyncio
+async def test_goal_loop_judges_past_a_question_on_an_abandoned_branch(
+    event_service, tmp_path
+):
+    # #6907: /navigate back before an unanswered question leaves it on an
+    # abandoned branch; the goal's round is judged, not stopped on that question.
+    assert isinstance(event_service.agent, Agent)
+    event_service.agent.tools.append(Tool(name=AskUserTool.name))
+    await _start(event_service, tmp_path)
+    conversation = event_service.get_conversation()
+    conversation.switch_llm(
+        TestLLM.from_messages(
+            [
+                Message(
+                    role="assistant",
+                    tool_calls=[
+                        MessageToolCall(
+                            id="ask",
+                            name="ask_user",
+                            arguments=json.dumps(QUESTION),
+                            origin="completion",
+                        )
+                    ],
+                ),
+                Message(role="assistant", content=[TextContent(text="Shipped")]),
+            ],
+            usage_id="asking-agent",
+        )
+    )
+    await event_service.send_message(
+        Message(role="user", content=[TextContent(text="Fix the login bug")]),
+        run=True,
+    )
+    run_task = event_service._run_task
+    assert run_task is not None
+    await asyncio.wait_for(run_task, timeout=15)
+    assert find_pending_ask(conversation._state.events) is not None
+    first = next(
+        e
+        for e in conversation._state.events
+        if isinstance(e, MessageEvent) and e.source == "user"
+    )
+    conversation.navigate_to(first.id)
+
+    judge = _scripted(_DONE, usage_id="judge")
+    try:
+        await event_service.start_goal_loop("Ship the fix", judge_llm=judge)
+        await asyncio.wait_for(event_service._goal_loop_task, timeout=15)
+
+        updates = _goal_status_updates(event_service)
+        assert updates[-1]["status"] == "complete"
+        assert updates[-1]["verdict"]["complete"] is True
+        outcome = event_service._goal_loop_outcome
+        assert outcome is not None and outcome.status == "complete"
+    finally:
+        await event_service.close()

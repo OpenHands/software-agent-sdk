@@ -331,7 +331,7 @@ Scripted bullets use the SDK's `TestLLM` (`--script`, or `make_llm(script=...)` 
     --check outcome.kind eq GoalOutcome --check outcome.status eq complete \
     --check outcome.objective_sent eq true --check outcome.agent_calls eq 2 --check outcome.judge_calls eq 1
   ```
-  Expected: the objective is sent with `sender="goal"`, the agent runs (its second call) and the judge says complete. Known failure (reproduced 2026-11-17, [#6907](https://github.com/OpenHands/software-agent-sdk/issues/6907)): `run_goal` returns `GoalAsked` for the abandoned question at once (`outcome.kind` is `GoalAsked`, `objective_sent` false, `agent_calls` 1, `judge_calls` 0): its pending-question check, and the controller's check after each round, read `conversation.state.events`, the whole log with abandoned branches, instead of the active branch.
+  Expected: the objective is sent with `sender="goal"`, the agent runs (its second call) and the judge says complete. Before the fix for [#6907](https://github.com/OpenHands/software-agent-sdk/issues/6907), `run_goal` returned `GoalAsked` for the abandoned question at once (`objective_sent` false, `agent_calls` 1, `judge_calls` 0), because it read `conversation.state.events`, the whole log, instead of the active branch.
 - **Interactive terminal (`S04.interactive-terminal`).** With `no_change_timeout_seconds=3`, `python3` waits for input after 3 s and the next commands are typed into the REPL; a callback collects every LLM message, tool results included. A program waiting on `input()` is then answered the way the terminal tool tells the model to: `is_input=True`.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)
@@ -462,7 +462,7 @@ Scripted bullets use the SDK's `TestLLM` (`--script`, or `make_llm(script=...)` 
 ## Gotchas
 
 - `RemoteConversation.send_message(..., sender=...)` does not record the sender: the server saves the message with `sender: null` ([#7004](https://github.com/OpenHands/software-agent-sdk/issues/7004)); `S04.conversation-sender` holds for local conversations only. Over REST only a conversation sender is recorded (agent-server `F06.send-sender-conversation`).
-- `run_goal` and `GoalController.on_run_finished` look for a pending `ask_user` question in the whole event log, not the active branch, so a question left on an abandoned branch still stops a goal ([#6907](https://github.com/OpenHands/software-agent-sdk/issues/6907), `S04.goal-asked-branch`).
+- `run_goal` hands `GoalController.on_run_finished` the active branch of a local conversation. A `RemoteConversation`'s state has no active branch, so there it still reads every cached event; use the server's `/goal` instead (`S04.goal-asked-branch`).
 - `examples/01_standalone_sdk/06_interactive_terminal_w_reasoning.py` is in `_EXCLUDED_EXAMPLES` in `tests/examples/test_examples.py`, so the `test-examples` label never runs it; it also prints no `EXAMPLE_COST:` line, which that harness would require.
 - Examples run under the harness with `uv run pytest tests/examples/test_examples.py --run-examples -k <name>`; without `--run-examples` every case is skipped.
 - `10_persistence.py` and `14_context_condenser.py` write `./.conversations` relative to the current directory; reruns pile up conversation folders there. Example 10 starts `uvx ... mcp-server-fetch` and fetches github.com, so it needs `uvx` and network.

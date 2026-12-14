@@ -242,7 +242,7 @@ Preconditions:
   The round ends on the question; the loop stops `interrupted` without a
   verdict and without a follow-up message. Starting or resuming is refused
   until the user answers; then the resumed loop is judged `complete`.
-- **A question left on an abandoned branch (`F40.goal-abandoned-branch`), known bug #6907.**
+- **A question left on an abandoned branch (`F40.goal-abandoned-branch`).**
   The agent answers a first message, then asks a question; the conversation
   navigates back to the first message (no question on the active branch) and
   starts a goal with a new objective.
@@ -260,16 +260,13 @@ Preconditions:
     --expect 200 --save F40.goal-abandoned-branch/start
   control-agent-server ws read f40-nb --contains '"key": "goal", "value": {"active": false' --wait 400
   control-agent-server ws stop f40-nb
-  control-agent-server conversation events "$NB" --key goal --show 1 --save F40.goal-abandoned-branch/goal | control-agent-server assert --check events.0.value matches '"status": "(complete|capped)"' # bug: value.events.0.value contains interrupted
+  control-agent-server conversation events "$NB" --key goal --show 1 --save F40.goal-abandoned-branch/goal | control-agent-server assert --check events.0.value matches '"status": "(complete|capped)"'
   ```
   Expected: the start guard sees no question on the active branch, the round
-  runs, and the judge records `complete` or `capped` with a verdict. Instead
-  the loop stops `interrupted` with `verdict: null` right after its first
-  round: its post-round check reads the whole event log, abandoned branch
-  included, and the goal message has `sender: goal`, so the old question
-  still looks unanswered
-  ([#6907](https://github.com/OpenHands/software-agent-sdk/issues/6907), the
-  server side of the same defect in the SDK's `run_goal`).
+  runs, and the judge records `complete` or `capped` with a verdict. Before
+  the fix for [#6907](https://github.com/OpenHands/software-agent-sdk/issues/6907)
+  the loop stopped `interrupted` with `verdict: null` after its first round,
+  because its post-round check read the whole log, abandoned branch included.
 - **TypeScript client (`F40.ts-client`).** A program answers a fresh
   question with `ConversationClient.answerAskUser`, then tries again.
   Needs: `node`
@@ -345,9 +342,9 @@ Preconditions:
 - The goal loop's own messages carry `sender: goal` and never answer a
   question; after a goal stops on a question, the user answers and then calls
   `/goal/resume` (the server does not resume by itself).
-- `/goal` and `/goal/resume` check only the active branch before starting,
-  but the loop's check after each round reads the whole log, so a question
-  left on an abandoned branch stops the loop after its first round (#6907,
+- `/goal`, `/goal/resume` and the loop's check after each round read only
+  the active branch: a question left on an abandoned branch neither blocks a
+  goal nor stops it after a round, and the judge never sees it (#6907,
   `F40.goal-abandoned-branch`).
 - The answer route needs the feature on even for a conversation started under
   it; a conversation started before the flag was on has no `ask_user` and so
