@@ -74,7 +74,8 @@ Preconditions:
   control-agent-server api GET /api/settings/experimental --check . not-contains conversation_mentions
   ```
   The standard set leaves both tools out, a conversation with no tools gets
-  none added, naming them gives both, and no switch exists any more.
+  none added, naming them gives both, and the experimental list has no
+  switch for them.
 - **Model-backed: the agent finds and links a conversation (`F38.find`).**
   Needs: `llm`
   Requires: `F38.picked`
@@ -114,7 +115,8 @@ Preconditions:
   server sets to its own address when it starts (the seam
   `start_child_conversation` uses). A tool call that cannot reach the server
   points at that variable.
-- A conversation started while the `conversation_mentions` experimental
-  switch existed and was on keeps both tools; a `conversation_mentions` key
-  left in `settings.json` is ignored.
-- Agent Canvas renders mentions as links and offers a `#` picker in the composer (OpenHands/OpenHands#19921); an agent can read a picked mention only if it has `read_conversation`.
+- A conversation has the tools saved with its agent, so one saved with
+  both tools keeps them after a restart. A `conversation_mentions` key in
+  `settings.json` `experimental_features` is ignored: it adds no tool and is
+  not listed.
+- Agent Canvas renders mentions as links and offers a `#` picker in the composer (OpenHands/OpenHands#19921); an agent can read a picked mention only if it has `read_conversation`. Canvas shows the links and the picker only while a `conversation_mentions` experimental switch is on, and this server lists no such switch, so on this server Canvas shows mentions as plain text and the picker never opens (outside Projects). The Canvas follow-up is OpenHands/OpenHands#20697 (PR OpenHands/OpenHands#20698).

@@ -51,6 +51,7 @@ Routes: `GET /api/conversations/{conversation_id}/events/search`,
 - `F06.ws-snapshot`: the first frame after authentication is a transient `full_state` `ConversationStateUpdateEvent` that never appears in search; without `resend_mode` nothing else is replayed.
 - `F06.ws-handshake`: the socket accepts first-frame, deprecated query and deprecated header keys; a wrong first-frame key, a first frame that is not an auth frame, or no auth frame within 10 s closes with 4001, a wrong deprecated query or header key is refused at the upgrade (HTTP 403), and an unknown conversation closes with 4004.
 - `F06.ws-delete-close`: deleting a conversation closes the sockets that follow it.
+- `F06.archived-history`: an archived conversation's history stays readable (search, count, get-one and batch-get return the same events), while `POST .../events` answers 404 `Conversation not found`, appends nothing, and the events and session sockets close with 4004; after unarchiving, a message is appended again.
 - `F06.ws-replay-all`: `resend_mode=all` (and the deprecated `resend_all=true`) replays the persisted log in search order after the snapshot.
 - `F06.ws-replay-since`: `resend_mode=since` with `after_timestamp` replays exactly the events at or after that timestamp; without `after_timestamp` it replays nothing.
 - `F06.ws-bad-frame`: an invalid inbound frame returns a `ServerErrorEvent` (`ValidationError`, `AssertionError`, `JSONDecodeError` for text that is not JSON), appends nothing and leaves the socket open; a redundant auth frame is ignored.
@@ -473,6 +474,43 @@ Preconditions:
   which closes each `_WebSocketSubscriber`'s socket, before the DELETE
   answers, so the close has arrived by the time the capture is stopped. The
   SDK treats 4004 as final and stops instead of reconnecting.
+- **History of an archived conversation (`F06.archived-history`).** A
+  conversation with one message is archived (`POST .../archive`, owned by
+  F04), its history is read through every read route, a send and a socket
+  are refused, and unarchiving makes it writable again.
+  ```sh
+  QA_ARC=$(control-agent-server conversation start --no-autotitle --tools none --print-id)
+  control-agent-server api POST "/api/conversations/$QA_ARC/events" \
+    --json '{"role":"user","content":[{"type":"text","text":"QA_F06_ARCHIVED"}],"run":false}' --expect 200 --quiet
+  N_ARC=$(control-agent-server api GET "/api/conversations/$QA_ARC/events/count" --field .)
+  ARC_EID=$(control-agent-server api GET "/api/conversations/$QA_ARC/events/search" --query body=QA_F06_ARCHIVED --field items.0.id)
+  control-agent-server api POST "/api/conversations/$QA_ARC/archive" --expect 200 --check archived_at exists --quiet
+  control-agent-server api GET "/api/conversations/$QA_ARC/events/count" --check . eq "$N_ARC" --save F06.archived-history/count
+  control-agent-server api GET "/api/conversations/$QA_ARC/events/search" --query body=QA_F06_ARCHIVED \
+    --check items len-eq 1 --check items.0.id eq "$ARC_EID" --quiet --save F06.archived-history/search
+  control-agent-server api GET "/api/conversations/$QA_ARC/events/$ARC_EID" --check id eq "$ARC_EID" --quiet
+  control-agent-server api POST "/api/conversations/$QA_ARC/events/batch" --json "[\"$ARC_EID\"]" \
+    --check . len-eq 1 --check 0.id eq "$ARC_EID" --quiet
+  control-agent-server api POST "/api/conversations/$QA_ARC/events" \
+    --json '{"role":"user","content":[{"type":"text","text":"QA_F06_ARCHIVED_SEND"}],"run":false}' \
+    --expect 404 --check detail contains 'Conversation not found' --save F06.archived-history/send
+  control-agent-server ws listen "/sockets/events/$QA_ARC" --query resend_mode=all --expect-close 4004 --duration 5 \
+    --save F06.archived-history/socket
+  control-agent-server ws listen "/sockets/session/$QA_ARC" --expect-close 4004 --duration 5
+  control-agent-server api GET "/api/conversations/$QA_ARC/events/count" --check . eq "$N_ARC"
+  control-agent-server api POST "/api/conversations/$QA_ARC/unarchive" --expect 200 --check archived_at eq null --quiet
+  control-agent-server api POST "/api/conversations/$QA_ARC/events" \
+    --json '{"role":"user","content":[{"type":"text","text":"QA_F06_UNARCHIVED_SEND"}],"run":false}' --expect 200 --quiet
+  control-agent-server api GET "/api/conversations/$QA_ARC/events/count" --query body=QA_F06_UNARCHIVED_SEND --check . eq 1
+  ```
+  The read routes resolve the conversation from its persisted log, so all
+  four answer 200 with the same events while it is archived. Archiving
+  releases the runtime, so the write route and the socket treat it as
+  absent: `POST .../events` is 404 `Conversation not found: <id>` and the
+  count is unchanged, and `/sockets/events/{id}` closes with 4004
+  `Conversation not found`, as does `/sockets/session/{id}` (F07); the
+  run/pause/interrupt routes answer 404 too (`F05.archived-refused`). `POST .../unarchive`
+  answers `archived_at: null` and the next message is appended.
 - **Replay everything (`F06.ws-replay-all`).**
   ```sh
   IDS=$(control-agent-server api GET "/api/conversations/$CID/events/search" --field items | jq -c '[.[].id]')

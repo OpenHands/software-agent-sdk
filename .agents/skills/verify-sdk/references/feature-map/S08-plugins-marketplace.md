@@ -362,7 +362,7 @@ The programs build every plugin, marketplace and git repository inside the run (
     --check bad_gateway_pinned.code eq source_unavailable --check bad_gateway_pinned.status eq 502 \
     --check bad_gateway_pinned_preflight.code eq source_unavailable --check bad_gateway_pinned_preflight.status eq 502
   ```
-  Expected: a network error is `source_unavailable` (502) whether or not a ref is pinned, since the ref was never looked at. Known failure (reproduced 2026-12-04, [#7260](https://github.com/OpenHands/software-agent-sdk/issues/7260), fix in [#7261](https://github.com/OpenHands/software-agent-sdk/pull/7261)): unpinned it is `source_unavailable`/502, but pinned to `v1` (both `fetch_plugin_strict` and `preflight_plugin`) it is `ref_not_found`/422 with the message `fatal: unable to access 'http://127.0.0.1:<port>/p.git/': The requested URL returned error: 502`. `_classify_git_error` has no pattern for "unable to access" or "returned error", so the `git fetch` falls back to its default code, which is `ref_not_found` whenever a ref is given. A closed port is classified correctly ("Failed to connect").
+  Expected: a network error is `source_unavailable` (502) whether or not a ref is pinned, since the ref was never looked at.
 - **Marketplace import path (`S08.marketplace-import-path`).**
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)

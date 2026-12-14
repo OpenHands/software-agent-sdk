@@ -29,13 +29,14 @@ Routes: `GET /api/settings/agent-schema`, `GET /api/settings/conversation-schema
 
 - `F18.get-defaults`: on a fresh persistence directory `GET /api/settings` returns OpenHands defaults (no API key, `llm_api_key_is_set: false`, every pointer null, empty `misc_settings`) without creating `settings.json`.
 - `F18.agent-schema`: `GET /api/settings/agent-schema` returns the `AgentSettings` form schema with shared, `openhands` and `acp` sections, secret fields flagged, and every OpenHands field key present in `agent_settings`.
-- `F18.conversation-schema`: `GET /api/settings/conversation-schema` returns the `ConversationSettings` schema whose ten field keys and defaults match `conversation_settings` on a fresh server.
+- `F18.conversation-schema`: `GET /api/settings/conversation-schema` returns the `ConversationSettings` schema whose eleven field keys and defaults match `conversation_settings` on a fresh server; its `general` section lists `max_iterations` and `max_budget_per_run`.
 - `F18.auth-required`: with a session key configured, every settings and secrets route answers 401 to a missing or wrong `X-Session-API-Key`, whatever `X-Expose-Secrets` says.
 - `F18.patch-llm`: a PATCH of `agent_settings_diff.llm` stores the model and key, flips `llm_api_key_is_set`, creates `settings.json`, and answers redacted even when `X-Expose-Secrets: plaintext` is sent.
 - `F18.expose-modes`: GET redacts secrets as `**********` by default, returns the raw value with `plaintext`, a Fernet token with `encrypted` (and the legacy `true`), and 400 for any other value.
 - `F18.roundtrip`: posting back the encrypted token keeps the real key; posting back the redacted placeholder clears it.
 - `F18.agent-diff-merge`: an `agent_settings_diff` merges sparsely (siblings such as the key survive) and a `null` unsets a field (RFC 7386).
 - `F18.conversation-diff`: a `conversation_settings_diff` updates only the named fields; a top-level `null` or an out-of-range value is 422 and changes nothing.
+- `F18.conversation-budget`: `conversation_settings.max_budget_per_run` (a default cost limit in USD for new conversations, `null` by default) stores a positive number in `settings.json`, `0`, a negative value or a string is 422 `Settings validation failed` and changes nothing, and `null` clears it. Same promise: `S19.conversation-budget`.
 - `F18.misc-settings-merge`: `misc_settings_diff` deep-merges nested objects, replaces lists, removes a nested key on `null`, and stores a top-level `null` as `null`.
 - `F18.patch-validation`: an empty or unknown-keys-only PATCH is 400, an invalid value is 422 `Settings validation failed` without echoing the posted secret, malformed pointers are 422, and nothing is stored.
 - `F18.active-profile-pointer`: PATCH `active_profile` applies that LLM profile to `agent_settings.llm`, an unknown profile is 404, an explicit `llm` diff wins over the profile, and `null` clears only the pointer.
@@ -241,7 +242,7 @@ Preconditions:
   assert.equal(convSchema.model_name, 'ConversationSettings');
   assert.deepEqual(convSchema.sections.flatMap((s) => s.fields.map((f) => f.key)).sort(),
     ['confirmation_mode', 'container_browser', 'container_cpus', 'container_memory', 'default_runtime',
-      'max_iterations', 'security_analyzer', 'worktree_base', 'worktree_base_ref', 'worktree_branch_prefix']);
+      'max_budget_per_run', 'max_iterations', 'security_analyzer', 'worktree_base', 'worktree_base_ref', 'worktree_branch_prefix']);
 
   assert.equal((await client.getSettings()).agent_settings.llm.api_key, '**********');
   const plain = await client.getSettings({ exposeSecrets: 'plaintext' });
@@ -313,10 +314,13 @@ Preconditions:
   ```sh
   control-agent-server api GET /api/settings/conversation-schema --expect 200 --raw-out "$F18/conversation-schema.json" \
     --check model_name eq ConversationSettings --save F18.conversation-schema/schema
-  jq -e --slurpfile s "$F18/settings-defaults.json" '[.sections[].fields[] | .key as $k | .default == $s[0].conversation_settings[$k]] | (all and length == 10)' "$F18/conversation-schema.json"
-  jq -e '[.sections[].fields[].key] | sort == ["confirmation_mode", "container_browser", "container_cpus", "container_memory", "default_runtime", "max_iterations", "security_analyzer", "worktree_base", "worktree_base_ref", "worktree_branch_prefix"]' "$F18/conversation-schema.json"
+  jq -e --slurpfile s "$F18/settings-defaults.json" '[.sections[].fields[] | .key as $k | .default == $s[0].conversation_settings[$k]] | (all and length == 11)' "$F18/conversation-schema.json"
+  jq -e '[.sections[].fields[].key] | sort == ["confirmation_mode", "container_browser", "container_cpus", "container_memory", "default_runtime", "max_budget_per_run", "max_iterations", "security_analyzer", "worktree_base", "worktree_base_ref", "worktree_branch_prefix"]' "$F18/conversation-schema.json"
+  jq -e '.sections[] | select(.key == "general") | [.fields[] | [.key, .value_type, .default]] == [["max_iterations", "integer", 500], ["max_budget_per_run", "number", null]]' "$F18/conversation-schema.json"
   ```
-  The schema has exactly ten fields: `max_iterations` (`general`),
+  The schema has exactly eleven fields: `max_iterations` (an integer,
+  default `500`) and `max_budget_per_run` (a number in USD, default `null`,
+  labelled `Default budget per conversation (USD)`) in `general`,
   `confirmation_mode` and `security_analyzer` (`verification`), and the seven
   `runtime` fields `default_runtime`, `worktree_base`, `worktree_base_ref`,
   `worktree_branch_prefix`, `container_memory`, `container_cpus` and
@@ -414,6 +418,32 @@ Preconditions:
   ```
   The untouched `security_analyzer` keeps `llm`; both rejected PATCHes are 422
   and the GET still shows `77` and `true` (restored in `F18.persist-restart`).
+- **Default budget per conversation (`F18.conversation-budget`).** Set a
+  budget, try values the model refuses, then clear it.
+  ```sh
+  S="$AGENT_SERVER_VERIFY_RUN/home/.openhands/settings.json"
+  MI=$(control-agent-server api GET /api/settings --check conversation_settings.max_budget_per_run eq null --field conversation_settings.max_iterations)
+  control-agent-server api PATCH /api/settings --json '{"conversation_settings_diff": {"max_budget_per_run": 2.5}}' \
+    --expect 200 --check conversation_settings.max_budget_per_run eq 2.5 --check conversation_settings.max_iterations eq "$MI" \
+    --save F18.conversation-budget/set
+  jq -e '.conversation_settings.max_budget_per_run == 2.5' "$S"
+  for V in 0 -1 '"cheap"'; do
+    control-agent-server api PATCH /api/settings --json "{\"conversation_settings_diff\": {\"max_budget_per_run\": $V}}" \
+      --expect 422 --check detail eq 'Settings validation failed' --quiet
+  done
+  control-agent-server api GET /api/settings --check conversation_settings.max_budget_per_run eq 2.5 --save F18.conversation-budget/after-refusals
+  control-agent-server api PATCH /api/settings --json '{"conversation_settings_diff": {"max_budget_per_run": null}}' \
+    --expect 200 --check conversation_settings.max_budget_per_run eq null
+  control-agent-server api GET /api/settings --check conversation_settings.max_budget_per_run eq null \
+    --check conversation_settings.max_iterations eq "$MI" --save F18.conversation-budget/cleared
+  jq -e '.conversation_settings.max_budget_per_run == null' "$S"
+  ```
+  The budget is stored in `settings.json` next to the other conversation
+  settings (the untouched `max_iterations` keeps its value), `0`, `-1` and a string are each 422 and leave `2.5` in place,
+  and `null` removes the limit. Only conversations created from the saved
+  settings get it (the OpenAI gateway's, `F30.chat-settings-budget`);
+  a conversation started with its own `StartConversationRequest` keeps the
+  request's `max_budget_per_run`.
 - **Opaque misc settings (`F18.misc-settings-merge`).** Merge twice, then null
   the whole key.
   ```sh
@@ -756,7 +786,7 @@ Preconditions:
   jq '.experimental_features.projects = false' "$S" > "$F18/qa-flags.json"
   cat "$F18/qa-flags.json" > "$S"
   control-agent-server api GET /api/projects --expect 404 --check detail eq 'Projects are turned off' --save F18.experimental-file-changes/edited-off
-  control-agent-server api GET /api/settings/experimental --check 5.key eq projects --check 5.enabled eq false
+  control-agent-server api GET /api/settings/experimental --check 4.key eq projects --check 4.enabled eq false
   jq '.experimental_features.projects = true' "$S" > "$F18/qa-flags.json"
   cat "$F18/qa-flags.json" > "$S"
   control-agent-server api GET /api/projects --expect 200 --save F18.experimental-file-changes/edited-on

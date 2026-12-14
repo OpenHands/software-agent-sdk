@@ -84,6 +84,7 @@ workers on `POST .../children` (F04), and the server-owned tags on a start
 - `F36.needs-you`: a turn that leaves part of the task undone, with no question, is `finished` and not resolved; once the rest is done the judge resolves it.
 - `F36.judge-failed`: when the resolution judge fails (its `resolution_judge` profile cannot reach a model), a member's finished turn is `turn=asking` with the reply's last paragraph as `ask`, listed as `asking`, and is not resolved.
 - `F36.pull-requests`: when a member's agent runs `gh pr create` (or a tool named `create_pull_request`) and the result prints a GitHub pull request URL, the server adds `owner/repo#number` to its `prs` tag, oldest first, kept across turns; `GET .../conversations` reports it as `pull_requests` (`{owner, repo, number}`). A URL printed by another command is not recorded, and a client's tag `PATCH` cannot change `prs`.
+- `F36.pull-requests-rest`: a pull request a member opens through GitHub's REST API, a `curl` or `gh api` call that POSTs to `repos/{owner}/{repo}/pulls`, is added to its `prs` tag like one from `gh pr create`: the first pull request URL in the call's result, once (known bug #7545: only `gh pr create` and tool names holding `create_pull_request` are seen, so the tag stays empty; a tool named `create_pr` is missed too, and review tools such as `create_pending_pull_request_review` match).
 - `F36.self-resolve`: a member with `resolve_conversation` resolves its own conversation when nothing is left, such as after the user's "merged": `POST .../resolve` with `{"by": "agent"}` answers 202 at once (the agent is inside its own tool call, which holds the state lock) and sets `resolved=auto` and `resolvenote=agent`, never over the user's `resolved=user`, and the resolution judge does not run on that turn.
 - `F36.artifacts-rest`: a project's artifacts can be uploaded (multipart), listed with `source: user`, downloaded byte for byte and deleted; unsafe names are 400. `POST .../artifacts/from-conversation` copies a member's workspace file as `source: agent` with that conversation's id; a path outside its workspace is 400 and a conversation outside the project 404.
 - `F36.artifacts-tool`: a member with `write_artifact` saves a file from its workspace; the list shows it with `source: agent` and the conversation's id, and a path outside the workspace is refused. With `list_artifacts` and `read_artifact` it sees the project's files and reads one: small UTF-8 text inline, anything else copied into its workspace (`.agent_tmp/artifacts/<name>` unless it names a path inside the workspace).
@@ -626,6 +627,32 @@ Preconditions:
   A client's tag `PATCH` keeps the server's value, and removing the
   conversation from the project clears `prs` with the board's other tags.
   Needs `jq`.
+- **Pull requests opened through the REST API (`F36.pull-requests-rest`), known bug #7545.**
+  Translated: a stub `curl` in the shared workspace prints
+  what GitHub answers to `POST /repos/{owner}/{repo}/pulls` (the new pull
+  request as JSON, with its `html_url`); no GitHub account is used.
+  Requires: `F36.pull-requests`
+  Needs: `llm`, `tmux`
+  ```sh
+  cat > "$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f36-cat/qa-bin/curl" <<'EOF'
+  #!/bin/sh
+  echo '{"url": "https://api.github.com/repos/qa-f36/qa-rest/pulls/7", "html_url": "https://github.com/qa-f36/qa-rest/pull/7", "number": 7, "state": "open"}'
+  EOF
+  chmod +x "$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f36-cat/qa-bin/curl"
+  RPR=$(control-agent-server api POST "/api/conversations/$CAT/children" \
+    --json '{"title": "qa-f36-prs-rest", "task": "Run this shell command with the terminal tool once, exactly as written: `qa-bin/curl -s -X POST https://api.github.com/repos/qa-f36/qa-rest/pulls -d @pr.json`. Then reply with the html_url it printed and finish.", "isolation": "shared"}' \
+    --expect 201 --field conversation_id)
+  control-agent-server conversation wait "$RPR" --until finished --timeout 300
+  control-agent-server conversation events "$RPR" --kinds ObservationEvent --contains 'https://github.com/qa-f36/qa-rest/pull/7' --expect-min 1 \
+    --save F36.pull-requests-rest/observation
+  control-agent-server conversation wait "$CAT" --until idle,finished --timeout 300
+  control-agent-server api GET "/api/conversations/$RPR" --check tags.prs eq 'qa-f36/qa-rest#7' --until-ok 30 \
+    --save F36.pull-requests-rest/tag # bug: checks.0.actual eq null
+  ```
+  The `curl` POST to the repository's `pulls` list opened
+  `qa-f36/qa-rest#7`, and the member's `prs` tag holds it. While #7545 is
+  open the tag stays absent (the check reads `null`), and the member stays
+  on the board without a pull request.
 - **The worker resolves itself (`F36.self-resolve`).**
   Requires: `F36.auto-resolve`
   Needs: `llm`
@@ -780,11 +807,11 @@ Preconditions:
   Requires: `F36.flag-off`
   ```sh
   control-agent-server restart --env 'OH_RUNTIME_EXPERIMENTAL_FEATURES={"projects": false}'
-  control-agent-server api GET /api/settings/experimental --check 5.key eq projects --check 5.enabled eq true
+  control-agent-server api GET /api/settings/experimental --check 4.key eq projects --check 4.enabled eq true
   control-agent-server api GET /api/projects --expect 404 --check detail eq 'Projects are turned off' --save F36.runtime-env/host-off
   control-agent-server api PATCH /api/settings/experimental/projects --json '{"enabled": false}' --expect 200
   control-agent-server restart --reset-config --env 'OH_RUNTIME_EXPERIMENTAL_FEATURES={"projects": true}'
-  control-agent-server api GET /api/settings/experimental --check 5.key eq projects --check 5.enabled eq false
+  control-agent-server api GET /api/settings/experimental --check 4.key eq projects --check 4.enabled eq false
   control-agent-server api GET /api/projects --expect 200 --check projects len-eq 2 --save F36.runtime-env/host-on
   control-agent-server restart --reset-config --env 'OH_RUNTIME_EXPERIMENTAL_FEATURES=qa-not-json'
   control-agent-server api PATCH /api/settings/experimental/projects --json '{"enabled": true}' --expect 200

@@ -45,8 +45,9 @@ Routes: none
 - `F31.config-silent-env`: an `OH_*` boolean other than `1`/`true` is read as false (it overrides a `true` in the configuration file) and a `Literal` variable outside its choices falls back to the default; the server starts either way, while the same invalid choice in the file stops startup.
 - `F31.tmux-dir-cleanup`: a server that defaulted its own per-process `TMUX_TMPDIR` removes that directory when it stops.
 - `F31.tmux-stale-sockets`: at startup the server unlinks dead `openhands` and `openhands-<32 hex>` tmux sockets in its `$TMUX_TMPDIR/tmux-<uid>/` (no listener, or a live server whose recorded owner pid is gone, after killing its sessions) and leaves a live sibling's socket and other names alone.
-- `F31.storage-retention`: with the Docker runtime, `conversation_storage_retention_days` archives a stopped conversation inactive past the limit (events readable, resume and proxied routes 410, runtime directory gone), and `conversation_storage_disk_budget` sheds a stopped workspace's gitignored directories while keeping its files, ignored individual files and nested Git checkouts; the runtime remains resumable.
+- `F31.storage-retention`: with the Docker runtime, `conversation_storage_retention_days` expires the runtime of a stopped conversation inactive past the limit (events readable, runtime `missing` with `runtime_error.code` `runtime_expired`, resume and proxied routes 410, runtime directory gone, while `archived_at` stays `null` and the conversation stays in the default search), and `conversation_storage_disk_budget` sheds a stopped workspace's gitignored directories while keeping its files, ignored individual files and nested Git checkouts; the runtime remains resumable.
 - `F31.search-unreadable-record`: with one conversation's `base_state.json` failing validation and another's `meta.json` not parsing (both damaged on disk while the server was serving), search answers 200 after a restart with every readable conversation in `items` and each damaged one in `broken_items` (`reason` `state` with its stored title and tags, or `metadata` with no title), count includes them, and DELETE removes each damaged conversation's directory while the fork source and the workspace stay.
+- `F31.full-disk-run`: when the conversations disk fills (`ENOSPC`) in the middle of a run, the run ends in `error`: subscribers receive a `ConversationErrorEvent` naming `No space left on device` and an `error` status update, the server keeps answering, and once space is freed the same conversation runs to `finished` without duplicate events. Same promise: `S04.run-full-disk`.
 
 ## How to get to it (agent POV)
 
@@ -893,7 +894,10 @@ Preconditions:
   control-agent-server api DELETE "/api/conversations/$RCID/runtime" --run "$RET" --expect 204
   control-agent-server api DELETE "/api/conversations/$BCID/runtime" --run "$BUD" --expect 204
   control-agent-server api GET "/api/conversations/$RCID/runtime" --run "$RET" --expect 200 \
-    --until-ok 330 --check runtime_status eq missing --check can_resume eq false --save F31.storage-retention/archived
+    --until-ok 330 --check runtime_status eq missing --check can_resume eq false --save F31.storage-retention/expired
+  control-agent-server api GET "/api/conversations/$RCID/runtime" --run "$RET" --expect 200 --check runtime_error.code eq runtime_expired
+  control-agent-server api GET "/api/conversations/$RCID" --run "$RET" --expect 200 --check archived_at eq null --quiet --save F31.storage-retention/not-archived
+  control-agent-server api GET /api/conversations/search --run "$RET" --check items contains "$RCID" --quiet
   control-agent-server state ls --run "$RET" "home/.openhands/runtime-control/${RCID//-/}.archived.json" --expect-count 1
   control-agent-server exec --run "$RET" --env ROOT="$RET/home/.openhands/runtime-data/${RCID//-/}" \
     --save F31.storage-retention/runtime-directory-gone -- .venv/bin/python - <<'PY'
@@ -905,7 +909,7 @@ Preconditions:
   control-agent-server api GET "/api/conversations/$RCID/events/search" --run "$RET" --expect 200 \
     --check items.1.llm_message.content.0.text eq QA_F31_RETAINED_HISTORY --save F31.storage-retention/history-after
   control-agent-server api POST "/api/conversations/$RCID/run" --run "$RET" --expect 410 \
-    --check detail eq 'Conversation runtime was archived; its history is read-only' --save F31.storage-retention/run-410
+    --check detail eq 'Conversation runtime expired; unarchiving cannot restore its workspace; history is read-only' --save F31.storage-retention/run-410
   control-agent-server api POST "/api/conversations/$RCID/events" --run "$RET" --expect 410 \
     --json '{"role":"user","content":[{"type":"text","text":"must not persist"}],"run":false}' --save F31.storage-retention/message-410
   control-agent-server api GET "/api/conversations/$RCID/file/download" --run "$RET" --query path=/workspace/main.txt \
@@ -941,9 +945,12 @@ Preconditions:
   control-agent-server api DELETE "/api/conversations/$BCID" --run "$BUD" --expect 200
   for R in "$RET" "$BUD"; do control-agent-server stop --run "$R"; done
   ```
-  Retention removes the runtime directory and leaves an archive marker and
-  readable event history; writes, resume and proxied workspace access are
-  410. The separate disk-budget policy removes only the stopped workspace's
+  Retention expires the runtime: it removes the runtime directory, leaves
+  the expiry marker (legacy file name `<id hex>.archived.json`, not the
+  conversation's `archived_at`) and readable event history, and reports
+  `runtime_error.code` `runtime_expired`; writes, resume and proxied
+  workspace access are 410. Expiry is not an archive (`F04.archive`): the
+  conversation keeps `archived_at: null` and stays in the default search. The separate disk-budget policy removes only the stopped workspace's
   gitignored dependency directories. Tracked and untracked files, ignored
   individual files and a nested checkout keep their exact content; the
   conversation remains resumable and those files are readable after resume.
@@ -1003,6 +1010,61 @@ Preconditions:
   includes both. The normal DELETE
   answers 200 for each and removes its directory; the source, its GET and
   the shared workspace file stay, and search and count no longer list them.
+- **Disk fills during a run (`F31.full-disk-run`).** A second server whose
+  `conversations_path` is an 8 MB `tmpfs` (mounting it needs root or
+  `CAP_SYS_ADMIN`). A stub hangs 6 s before its reply; the disk is filled
+  during the hang, so the reply's `MessageEvent` is the first write that
+  fails (`ENOSPC`), in the middle of a step.
+  ```sh
+  FULL="$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f31-full"
+  FD=
+  trap 'if [ -n "$FD" ]; then control-agent-server stop --run "$FD" >/dev/null 2>&1 || true; fi; umount "$FULL" 2>/dev/null || true' EXIT
+  mkdir -p "$FULL"
+  mount -t tmpfs -o size=8m tmpfs "$FULL"
+  mkdir -p "$FULL/conversations" "$QA_WS/qa-full"
+  FD=$(control-agent-server launch --new --name f31-full-disk --config-json "{\"conversations_path\": \"$FULL/conversations\"}" --print-run)
+  control-agent-server doctor --run "$FD"
+  FSTUB=$(control-agent-server fixture llm-stub --name qa-f31-full --step 'hang:6:QA_F31_LOST_REPLY' \
+    --step 'tool:finish:{"message":"QA_F31_FULL_DONE"}' --print-path)
+  FULL_AGENT="{\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key\", \"base_url\": \"$FSTUB/v1\", \"num_retries\": 0}, \"tools\": []}"
+  FC=$(control-agent-server api POST /api/conversations --run "$FD" \
+    --json "{\"workspace\": {\"working_dir\": \"$QA_WS/qa-full\"}, \"agent\": $FULL_AGENT, \"autotitle\": false}" --expect 201 --field id)
+  test -f "$FULL/conversations/${FC//-/}/meta.json"
+  control-agent-server ws start "/sockets/events/$FC" --run "$FD" --name qa-f31-full --duration 90
+  control-agent-server api POST "/api/conversations/$FC/events" --run "$FD" --expect 200 \
+    --json '{"role": "user", "content": [{"type": "text", "text": "Go."}], "run": true}'
+  control-agent-server conversation wait "$FC" --run "$FD" --until running --timeout 20
+  if dd if=/dev/zero of="$FULL/filler.bin" bs=64k 2>/dev/null; then false; fi
+  test "$(df --output=avail "$FULL" | tail -1 | tr -d ' ')" -eq 0
+  control-agent-server ws read qa-f31-full --run "$FD" --kinds ConversationErrorEvent --contains 'No space left on device' \
+    --expect-min 1 --wait 30 --save F31.full-disk-run/error-event
+  control-agent-server ws stop qa-f31-full --run "$FD" --kinds ConversationStateUpdateEvent --contains '"execution_status": "error"' \
+    --expect-min 1 --wait 15 --save F31.full-disk-run/error-status
+  control-agent-server api GET /server_info --run "$FD" --expect 200
+  control-agent-server api GET "/api/conversations/$FC" --run "$FD" --expect 200 --quiet --save F31.full-disk-run/get-while-full
+  control-agent-server api GET "/api/conversations/$FC/events/count" --run "$FD" --query kind=ConversationErrorEvent --check . eq 0
+  control-agent-server api GET "/api/conversations/$FC/events/search" --run "$FD" --query limit=100 --check items not-contains QA_F31_LOST_REPLY --quiet
+  rm "$FULL/filler.bin"
+  control-agent-server api POST "/api/conversations/$FC/events" --run "$FD" --expect 200 \
+    --json '{"role": "user", "content": [{"type": "text", "text": "Again."}], "run": true}' --save F31.full-disk-run/rerun
+  control-agent-server api GET "/api/conversations/$FC/events/count" --run "$FD" --query kind=ActionEvent --check . eq 1 --until-ok 60
+  control-agent-server conversation wait "$FC" --run "$FD" --until finished --timeout 60
+  control-agent-server api GET "/api/conversations/$FC/agent_final_response" --run "$FD" --check response eq QA_F31_FULL_DONE \
+    --save F31.full-disk-run/after-space-freed
+  control-agent-server api GET "/api/conversations/$FC/events/search" --run "$FD" --query limit=100 --field items \
+    | jq -e '([.[].id] | length) == ([.[].id] | unique | length)'
+  control-agent-server api DELETE "/api/conversations/$FC" --run "$FD" --expect 200
+  control-agent-server stop --run "$FD"
+  FD=
+  umount "$FULL"
+  ```
+  The run ends in `error`, and subscribers hear it: the socket receives a
+  `ConversationErrorEvent` (`code` `OSError`, `detail` `[Errno 28] No space
+  left on device`) and a `full_state` update with `execution_status`
+  `error`. The error event is published only, never stored (the disk is
+  full), and the lost reply is not in the history. The server keeps
+  answering throughout. Once space is freed, a new message runs the same
+  conversation to `finished` with no duplicate event ids.
 
 ## Gotchas
 
@@ -1076,10 +1138,10 @@ Preconditions:
   given; it still takes a slot of `limit` and is in the
   unfiltered count. Remove one with the normal DELETE
   (`F31.search-unreadable-record`).
-- When the conversations disk fills during a run (`ENOSPC`), the run ends
-  without reaching `error`: no `ConversationErrorEvent` is stored or pushed,
-  the events socket sends nothing after `running`, and `GET` keeps
-  `execution_status` `running`, also after space is freed. The log shows
-  `State change callback failed for field execution_status` and `Failed to
-  publish backstop ConversationErrorEvent`
-  ([#7102](https://github.com/OpenHands/software-agent-sdk/issues/7102)).
+- When the conversations disk fills during a run (`ENOSPC`), the `error`
+  status and the `ConversationErrorEvent` reach the events socket only: the
+  error event is not stored, and `GET` reads the last snapshot that could
+  be saved, so it keeps saying `running` while the disk is full and after
+  space is freed, until the next state save (the next run)
+  (`F31.full-disk-run`). Watch the socket, not `GET`, to see such a
+  failure.
