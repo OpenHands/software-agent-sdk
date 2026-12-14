@@ -1221,7 +1221,7 @@ export type ActionEvent = {
   /**
    * Llm Response Id
    *
-   * Completion or Response ID of the LLM response that generated this eventE.g., Can be used to group related actions from same LLM response. This helps in tracking and managing results of parallel function calling from the same LLM response.
+   * Response ID returned by the LLM adapter. Providers may reuse IDs.
    */
   llm_response_id: string;
   /**
@@ -10981,6 +10981,12 @@ export type MaterializeAgentProfileRequest = {
  */
 export type Message = {
   /**
+   * Attempt Id
+   *
+   * Local SDK attempt ID, omitted from model requests.
+   */
+  attempt_id?: string | null;
+  /**
    * Content
    */
   content?: Array<TextContent | ImageContent>;
@@ -11155,6 +11161,12 @@ export type MessageToolCall = {
    * JSON string of arguments
    */
   arguments: string;
+  /**
+   * Attempt Id
+   *
+   * Local SDK attempt ID, omitted from model requests.
+   */
+  attempt_id?: string | null;
   /**
    * Id
    *
@@ -16547,6 +16559,10 @@ export type TokenEvent = {
  * Metric tracking detailed token usage per completion call.
  */
 export type TokenUsage = {
+  /**
+   * Attempt Id
+   */
+  attempt_id?: string | null;
   /**
    * Cache Read Tokens
    *
