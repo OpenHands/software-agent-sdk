@@ -173,6 +173,149 @@ async def test_reported_cost_through_http(
         assert tokens
 
 
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    ("api", "streaming"),
+    [
+        ("chat", False),
+        ("chat", True),
+        ("responses", False),
+        ("responses", True),
+        ("raw", False),
+    ],
+)
+async def test_invalid_counters_preserve_the_reply_and_valid_siblings(
+    reported_cost_provider, streaming, use_async, api
+):
+    base_url, requests, charges = reported_cost_provider
+    prompt, output = (
+        ("prompt_tokens", "completion_tokens")
+        if api == "chat"
+        else ("input_tokens", "output_tokens")
+    )
+    charges.extend(
+        [
+            ("0.03", {prompt: -1}),
+            ("0.04", {output: -1}),
+            (
+                "0.02",
+                {
+                    f"{prompt}_details": {
+                        "cached_tokens": -2,
+                        "cache_write_tokens": -1,
+                    },
+                    f"{output}_details": {"reasoning_tokens": -3},
+                },
+            ),
+        ]
+    )
+    llm = LLM(
+        model="openai/raw-cost-auto" if api == "raw" else "openai/gpt-4o",
+        api_key="synthetic-only",
+        base_url=base_url,
+        stream=streaming,
+        num_retries=0,
+        max_output_tokens=32,
+    )
+    messages = [Message(role="user", content=[TextContent(text="Say ok.")])]
+    callback = (lambda _: None) if streaming else None
+    for _ in range(3):
+        if api != "chat":
+            reply = (
+                await llm.aresponses(messages, on_token=callback)
+                if use_async
+                else llm.responses(messages, on_token=callback)
+            )
+        else:
+            reply = (
+                await llm.acompletion(messages, on_token=callback)
+                if use_async
+                else llm.completion(messages, on_token=callback)
+            )
+        assert reply.message.content == [TextContent(text="ok")]
+    assert len(requests) == 3
+    assert [cost.cost for cost in llm.metrics.costs] == [0.03, 0.04, 0.02]
+    usages = llm.metrics.token_usages
+    assert [(u.prompt_tokens, u.completion_tokens) for u in usages] == [
+        (0, 10),
+        (100, 0),
+        (100, 10),
+    ]
+    last = usages[-1]
+    assert (
+        last.cache_read_tokens == last.cache_write_tokens == last.reasoning_tokens == 0
+    )
+    assert llm.metrics.accumulated_token_usage is not None
+    assert llm.metrics.accumulated_token_usage.prompt_tokens == 200
+    assert llm.metrics.accumulated_token_usage.completion_tokens == 20
+
+
+@pytest.mark.parametrize("input_tokens", [-1, "invalid", 0])
+def test_usage_evidence_keeps_unknown_and_reported_zero_distinct(
+    reported_cost_provider, tmp_path, monkeypatch, input_tokens
+):
+    from uuid import uuid4
+
+    from openhands.sdk.trajectory.capture import (
+        TrajectoryCapture,
+        bind_capture,
+        capture_enabled,
+    )
+    from openhands.sdk.trajectory.journal import SPOOL_ENV, iter_rows
+
+    spool = tmp_path / "spool"
+    monkeypatch.setenv(SPOOL_ENV, str(spool))
+    if not capture_enabled():
+        pytest.skip("Trajectory capture is disabled on this platform")
+
+    base_url, _, charges = reported_cost_provider
+    charges.append(
+        (
+            "0.01",
+            {
+                "input_tokens": input_tokens,
+                "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": -2},
+                "output_tokens_details": {"reasoning_tokens": 4},
+            },
+        )
+    )
+    cid = uuid4()
+    capture = TrajectoryCapture.for_conversation(str(cid), resumed=False)
+    assert capture is not None
+    llm = LLM(
+        model="openai/gpt-4o",
+        api_key="synthetic-only",
+        base_url=base_url,
+        log_completions_to_file=True,
+        log_completions_folder=str(tmp_path),
+        num_retries=0,
+    )
+    try:
+        with bind_capture(capture):
+            llm.responses([Message(role="user", content=[TextContent(text="ok")])])
+    finally:
+        capture.close()
+
+    (usage,) = llm.metrics.token_usages
+    assert (usage.prompt_tokens, usage.completion_tokens) == (0, 10)
+    (log,) = tmp_path.glob("*.json")
+    logged = json.loads(log.read_bytes())["usage_summary"]
+    (journal,) = (spool / cid.hex).glob("*.sqlite3")
+    (attempt,) = [
+        row["data"]
+        for row in map(json.loads, iter_rows(journal))
+        if row["kind"] == "attempt_end"
+    ]
+    expected = {
+        "prompt_tokens": 0 if input_tokens == 0 else None,
+        "completion_tokens": 10,
+        "reasoning_tokens": 4,
+        "cache_read_tokens": 0,
+    }
+    assert logged == expected
+    assert attempt["usage"] == {**expected, "cache_write_tokens": None}
+
+
 def _reject_json_constant(value):
     raise ValueError(f"Invalid JSON constant {value}")
 

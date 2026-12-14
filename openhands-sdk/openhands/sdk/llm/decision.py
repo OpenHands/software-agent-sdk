@@ -26,6 +26,7 @@ from pydantic import (
     Field,
     PrivateAttr,
     SecretStr,
+    field_validator,
     model_validator,
 )
 
@@ -163,6 +164,13 @@ class DecisionUsage(BaseModel):
     output_tokens: int = 0
     cache_read_tokens: int = 0
     cache_write_tokens: int = 0
+
+    @field_validator(
+        "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"
+    )
+    @classmethod
+    def _nonnegative_count(cls, value: int) -> int:
+        return max(0, value)
 
 
 class DecisionReply(BaseModel):
