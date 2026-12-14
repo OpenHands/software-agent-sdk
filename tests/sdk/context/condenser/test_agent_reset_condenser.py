@@ -250,6 +250,45 @@ def test_reset_keeps_user_input_the_agent_has_not_answered():
     assert AgentResetCondenser().condense(view) is view
 
 
+def test_reset_keeps_user_input_sent_while_condense_runs():
+    """A message recorded between the condense call and its result (a callback
+    on the action can send one) comes after the reset notice."""
+    action, observation = _condense_pair()
+    during = _user("sent while condense ran")
+    events = [_system(), _user("old task"), _agent("done"), action, during]
+    events += [observation]
+
+    condensation = AgentResetCondenser().condense(View.from_events(events))
+
+    assert isinstance(condensation, Condensation)
+    view = View.from_events([*events, condensation])
+    assert [type(e).__name__ for e in view.events] == [
+        "SystemPromptEvent",
+        "CondensationSummaryEvent",
+        "MessageEvent",
+    ]
+    assert view.events[2].id == during.id
+
+
+def test_follow_up_sent_from_a_callback_on_condense_reaches_the_model():
+    llm = RecordingLLM.from_messages([_condense("handoff"), _say("On it.")])
+    assert isinstance(llm, RecordingLLM)
+    agent = Agent(llm=llm, tools=[], condenser=AgentResetCondenser())
+    holder: list[LocalConversation] = []
+
+    def follow_up(event: Any) -> None:
+        if isinstance(event, ActionEvent) and event.tool_name == "condense":
+            holder[0].send_message("Also check the release notes.")
+
+    conversation = Conversation(agent=agent, callbacks=[follow_up])
+    assert isinstance(conversation, LocalConversation)
+    holder.append(conversation)
+    conversation.send_message("Reset now.")
+    conversation.run()
+
+    assert _text(llm.requests[-1]).count("Also check the release notes.") == 1
+
+
 def test_failed_condense_call_does_not_reset():
     action, _ = _condense_pair()
     failed = ObservationEvent(
