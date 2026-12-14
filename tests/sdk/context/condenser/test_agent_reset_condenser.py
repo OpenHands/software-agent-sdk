@@ -248,6 +248,80 @@ def _agent(text: str) -> MessageEvent:
     )
 
 
+@pytest.mark.parametrize("first_tool", [False, True])
+async def test_reset_keeps_input_sent_during_preceding_request(monkeypatch, first_tool):
+    first = (
+        _calls(_tool_call("think", '{"thought":"ALPHA"}', "call_think"))
+        if first_tool
+        else _say("ALPHA")
+    )
+    conversation, llm = _conversation([first, _condense("checkpoint"), _say("Done.")])
+    original = RecordingLLM.acompletion
+    pending = ["Also say BRAVO493.", "Then say CHARLIE123."]
+
+    async def inject(self, messages, *args, **kwargs):
+        if not self.requests:
+            # The prompt is fixed, but the response has not yet been recorded.
+            for text in pending:
+                await asyncio.to_thread(conversation.send_message, text)
+        return await original(self, messages, *args, **kwargs)
+
+    monkeypatch.setattr(RecordingLLM, "acompletion", inject)
+    try:
+        conversation.send_message("Say ALPHA.")
+        await conversation.arun()
+        before, deciding, after = map(_text, llm.requests)
+        assert "Say ALPHA." in before and "Say ALPHA." not in after
+        for text in pending:
+            assert text not in before and deciding.count(text) == 1
+            assert after.count(text) == 1
+        assert (
+            after.index(pending[0])
+            < after.index(pending[1])
+            < after.index(AGENT_RESET_NOTICE)
+        )
+
+        # Recompute the decision from persisted events *before* the reset.
+        events = list(conversation.state.events)
+        reset = next(e for e in events if isinstance(e, Condensation))
+        restored = [
+            Event.model_validate_json(e.model_dump_json())
+            for e in events[: events.index(reset)]
+        ]
+        replay = AgentResetCondenser().condense(View.from_events(restored))
+        assert isinstance(replay, Condensation)
+        assert replay.forgotten_event_ids == reset.forgotten_event_ids
+        assert replay.summary_offset == reset.summary_offset
+    finally:
+        conversation.close()
+
+
+def test_later_reply_retires_previously_unseen_input():
+    first, follow_up = _user("first"), _user("follow-up")
+    reply = _agent("first answer").model_copy(
+        update={"unseen_user_message_ids": (follow_up.id,)}
+    )
+    events = [_system(), first, follow_up, reply, _agent("second answer")]
+    events.extend(_condense_pair())
+    reset = AgentResetCondenser().condense(View.from_events(events))
+    assert isinstance(reset, Condensation)
+    assert follow_up.id in reset.forgotten_event_ids
+
+
+def test_legacy_response_before_reset_uses_event_order():
+    old, answered, pending = _user("old"), _agent("done"), _user("pending")
+    events = [_system(), old, answered, pending, *_condense_pair()]
+    restored = []
+    for event in events:
+        payload = event.model_dump_json()
+        assert "unseen_user_message_ids" not in payload
+        restored.append(Event.model_validate_json(payload))
+    reset = AgentResetCondenser().condense(View.from_events(restored))
+    assert isinstance(reset, Condensation)
+    assert old.id in reset.forgotten_event_ids
+    assert pending.id not in reset.forgotten_event_ids
+
+
 def test_reset_keeps_user_input_the_agent_has_not_answered():
     """A message recorded while the condense call was in flight, and one that
     arrived after its result, both survive the reset."""

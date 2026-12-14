@@ -1196,6 +1196,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             f"{json.dumps([m.model_dump() for m in _messages[1:]], indent=2)}"
         )
 
+        request_end = len(state.events)
         try:
             # Release the state lock for just the network wait so send_message()
             # and state snapshots aren't blocked for the whole response. No-op
@@ -1302,6 +1303,34 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                     )
                 if sources == state.secret_registry.secret_sources:
                     break
+
+        # User messages can land during generation or secret masking. Attach
+        # their IDs to this response so a later reset can distinguish them
+        # from input the response actually saw, even after a reload.
+        if (
+            isinstance(self.condenser, AgentResetCondenser)
+            and len(state.events) > request_end
+        ):
+            unseen = tuple(
+                e.id
+                for e in state.events[request_end:]
+                if isinstance(e, MessageEvent) and e.source == "user"
+            )
+            if unseen:
+                emit = on_event
+
+                def record_response(event: Event) -> None:
+                    if (
+                        isinstance(event, (MessageEvent, ActionEvent))
+                        and event.source == "agent"
+                        and event.llm_response_id == llm_response.id
+                    ):
+                        event = event.model_copy(
+                            update={"unseen_user_message_ids": unseen}
+                        )
+                    emit(event)
+
+                on_event = record_response
 
         match response_type:
             case LLMResponseType.TOOL_CALLS:

@@ -87,28 +87,27 @@ def _is_user_message(event: LLMConvertibleEvent) -> bool:
     return isinstance(event, MessageEvent) and event.source == "user"
 
 
-def _is_agent_response(event: LLMConvertibleEvent) -> bool:
-    return isinstance(event, ActionEvent) or (
-        isinstance(event, MessageEvent) and event.source == "agent"
-    )
-
-
 def _unanswered_user_messages(
     events: Sequence[LLMConvertibleEvent],
 ) -> list[LLMConvertibleEvent]:
-    """User messages after the last agent response in ``events``.
+    """Keep input after the last response plus any input its request missed.
 
-    The model may not have seen them: a message sent while an async LLM call is
-    in flight is recorded before that call's response.
+    Older events have no request boundary and retain their event-order behavior.
     """
-    pending: list[LLMConvertibleEvent] = []
-    for event in reversed(events):
-        if _is_agent_response(event):
-            break
-        if _is_user_message(event):
-            pending.append(event)
-    pending.reverse()
-    return pending
+    for index in range(len(events) - 1, -1, -1):
+        event = events[index]
+        if isinstance(event, ActionEvent) or (
+            isinstance(event, MessageEvent) and event.source == "agent"
+        ):
+            unseen = set(event.unseen_user_message_ids)
+            if not unseen:
+                return [e for e in events[index + 1 :] if _is_user_message(e)]
+            return [
+                e
+                for i, e in enumerate(events)
+                if _is_user_message(e) and (i > index or e.id in unseen)
+            ]
+    return [e for e in events if _is_user_message(e)]
 
 
 def _agent_reset(view: View) -> Condensation | None:
