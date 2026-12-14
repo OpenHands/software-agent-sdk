@@ -913,7 +913,7 @@ jobs:
               id: generate_description
               env:
                   BUILD_SUMMARY_JSON: ${{ needs.consolidate-build-info.outputs.build_summary }}
-              run: |-
+              run: |
                   echo "Event: ${{ github.event_name }}"
                   echo "PR number: ${{ github.event.number }}"
                   echo "Run attempt: ${{ github.run_attempt }}"
@@ -933,8 +933,7 @@ jobs:
                   VARIANTS_TABLE=""
 
                   # Process each build
-                  VARIANTS=$(echo "$BUILD_SUMMARY" | jq -r '.v
-iants[] | @base64')
+                  VARIANTS=$(echo "$BUILD_SUMMARY" | jq -r '.variants[] | @base64')
                   echo "DEBUG: Found builds (base64 encoded):"
                   echo "$VARIANTS"
                   echo "DEBUG: Number of builds: $(echo "$VARIANTS" | wc -l)"
