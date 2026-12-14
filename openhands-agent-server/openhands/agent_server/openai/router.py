@@ -56,20 +56,24 @@ def check_openai_api_key(
     session_api_key: str | None = Depends(_SESSION_API_KEY_HEADER),
     authorization: HTTPAuthorizationCredentials | None = Depends(_AUTHORIZATION_HEADER),
 ) -> None:
-    """Accept the same session key through OpenHands and OpenAI auth shapes.
+    """Accept the same credentials through OpenHands and OpenAI auth shapes.
 
     ``X-Session-API-Key`` preserves compatibility with existing agent-server
     clients, while ``Authorization: Bearer`` lets OpenAI-compatible clients use
-    their standard API-key header. Both forms validate against
-    ``config.session_api_keys``; this does not introduce a second credential
-    system. When no session keys are configured, the local server remains
-    unauthenticated like the existing agent-server API.
+    their standard API-key header. The bearer value is either a session key
+    from ``config.session_api_keys`` or a signed ``api``-scope JWT; the header
+    shape does not introduce a second credential system. When no credentials
+    are configured, the local server remains unauthenticated like the existing
+    agent-server API.
 
     Reads the config at request time so that keys delivered via
     ``POST /api/init`` take effect immediately.
     """
     bearer_token = authorization.credentials if authorization else None
-    if authenticate(config, session_api_key, bearer_token) is None:
+    if (
+        authenticate(config, session_api_key, bearer_token, bearer_token=bearer_token)
+        is None
+    ):
         raise Unauthenticated()
 
 

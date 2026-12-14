@@ -12,6 +12,39 @@ The OpenHands Agent Server is a minimal REST API and WebSocket server that provi
 - **Webhooks**: Configurable webhook notifications for events
 - **Auto-reload**: Development mode with automatic code reloading
 
+
+## Conversation lifecycle
+
+Conversation metadata separates retained history from runtime availability:
+
+- `runtime_status` reports whether execution infrastructure is available; it does not imply archive state.
+- `POST /api/conversations/{id}/archive` sets `archived_at`, hides the conversation from the default search, and stops only runtime infrastructure owned by this server. It does not delete history or workspace files; separately configured runtime retention still applies.
+- `POST /api/conversations/{id}/unarchive` clears `archived_at` without provisioning infrastructure or starting agent execution.
+- `GET /api/conversations/search?archived=true` returns archived conversations; the default `archived=false` returns active conversations. `GET /api/conversations/count` accepts the same `archived` filter and default.
+- `DELETE /api/conversations/{id}` permanently removes the conversation rather than retaining it as archived.
+
+Runtime retention is **expiration**, not conversation archive. When
+`conversation_storage_retention_days` is configured, an inactive Docker runtime
+can expire: its server-owned home and workspace are deleted, while conversation
+history and its encryption identity remain readable. Caller-owned workspaces are
+not deleted. Expiration does not change `archived_at` or search membership.
+The runtime reports `runtime_status: "missing"`, `can_resume: false`, and
+`runtime_error.code: "runtime_expired"`; unarchive cannot restore expired storage,
+and resume/reprovision returns HTTP 410. The legacy `.archived.json` runtime marker
+is retained on disk for rollback compatibility; it is not the conversation's
+`meta.json.archived_at` field. Retention is disabled by default.
+
+`can_resume` describes runtime recovery capability, not permission to execute now:
+an explicitly archived conversation must first be unarchived even when
+`can_resume` is true. Unarchive only restores catalog visibility; it does not
+start compute or guarantee that runtime storage is still available.
+
+Search and count select disjoint archive partitions. A UI's "Show archived", a
+backup inventory, or a bulk-cleanup client that needs **all** conversations must
+query both `archived=false` and `archived=true` and paginate each independently.
+Do not infer archive intent from a missing runtime or substitute a provider's
+destructive sandbox-delete operation for a history-preserving archive.
+
 ## Quick Start
 
 ### Prerequisites
@@ -103,6 +136,92 @@ Create a JSON configuration file (default: `workspace/openhands_agent_server_con
 
 **Note**: Directory configuration (`working_dir`) will be handled at the conversation level rather than globally. These directories are specified when starting a conversation through the API.
 
+### Authentication
+
+A server accepts a **session API key** (`session_api_keys`) and/or signed **JWTs**
+verified against configured public keys (`auth_public_keys`). A JWT must carry the
+`api` scope to reach the surfaces below; an `init`-scope token only reaches
+`POST /api/init`. Which credential each surface accepts:
+
+| Surface | Session API key | `api`-scope JWT |
+|---|---|---|
+| `/api/*` REST routes | `X-Session-API-Key` header | `Authorization: Bearer <jwt>` |
+| OpenAI gateway (`/v1/*`) | `X-Session-API-Key` header or `Authorization: Bearer <key>` | `Authorization: Bearer <jwt>` |
+| WebSockets (`/sockets/*`) | First frame `{"type":"auth","session_api_key":"..."}`. Deprecated: `X-Session-API-Key` header or `session_api_key` query parameter | First frame `{"type":"auth","token":"<jwt>"}`. Deprecated: `Authorization: Bearer <jwt>` header |
+| Workspace files (`/api/conversations/{id}/workspace/*`) | Header, or the workspace cookie | Bearer header, or the workspace cookie |
+| Canvas App backend sessions (`/app-backends/{name}/session`) | `X-Session-API-Key` header | `Authorization: Bearer <jwt>` |
+| VSCode | `GET /api/vscode/url` takes either credential and returns a URL carrying code-server's own random token; the session key is never the editor's credential | same |
+
+The workspace cookie (`oh_workspace_session_key`) exists because browsers cannot
+attach headers to `<iframe src>` or `<img src>` requests. A caller holding either
+credential calls `POST /api/auth/workspace-session` and receives an HttpOnly cookie
+whose value is a random token. A session-key caller's token does not expire, like
+the key itself; a JWT caller's token expires with the JWT. It is not a credential:
+only the workspace routes accept it, and it is kept in memory, so a server restart
+(or the JWT's expiry) makes the workspace routes answer `401` until the client
+mints a new one. A cookie holding the session key itself, as older servers minted
+it, is still accepted by the workspace routes (and only by them).
+
+Credentials sent on the WebSocket upgrade request (query parameter or headers) are
+deprecated in favor of first-frame auth, because browsers cannot set headers on a
+WebSocket and a URL ends up in access logs. A socket authenticated with a JWT is
+not closed when the JWT expires; it stays open until the client disconnects.
+
+#### Short-lived tokens in clients
+
+JWTs expire, so a long session cannot hand the SDK a fixed `api_key`. Pass a
+callable that returns the current token instead; it is called for every HTTP
+request and every WebSocket (re)connect:
+
+```python
+workspace = RemoteWorkspace(
+    host="https://agent.example.com",
+    working_dir="/workspace",
+    api_key_provider=lambda: token_source.current(),  # e.g. a cached, auto-refreshing JWT
+    auth_scheme="bearer",  # or "session_api_key" (the default)
+)
+```
+
+`api_key_provider` takes precedence over `api_key` and is accepted by
+`RemoteWorkspace`, `AsyncRemoteWorkspace`, `Workspace(host=...)`, and the
+Docker, Apptainer, remote API and Cloud workspaces, which pass it to
+`RemoteConversation`. A provider that raises or returns an empty value fails the
+request with `CredentialProviderError`; the WebSocket client logs the error and
+retries with backoff. The TypeScript client exposes the same options as
+`apiKeyProvider` and `authScheme` (`'session-api-key' | 'bearer'`) on its HTTP
+and WebSocket clients, and throws `CredentialRefreshError`.
+
+`RemoteWorkspace.get_secrets()` copies the credential header in use at that moment
+into each persisted `LookupSecret`. With short-lived tokens that copy expires, so
+the orchestrator must replace those secrets (for example on resume) with
+`POST /api/conversations/{id}/secrets`. `LookupSecret` header semantics are
+unchanged.
+
+#### Warm pools: bootstrap key, then a key bound to one server
+
+Dormant (`deferred_init`) servers of a pool can share one configuration: a single
+public key whose `audience` is pool-wide (for example `dormant`) and whose
+`scopes` are `["init"]`. The runtime API signs an `init`-scope JWT for that
+audience and sends it to `POST /api/init`. The body delivers the credentials of
+the initialized server, which replace the pool's key:
+
+```json
+{
+  "auth_public_keys": [
+    {"kid": "orchestrator-1", "public_key": "<PEM or JWK>",
+     "issuer": "https://runtime-api.example", "audience": "server-42"}
+  ]
+}
+```
+
+Each delivered key has its own `issuer` and `audience`, so giving the server a
+unique audience (such as its ID) makes it reject tokens intended for any other
+server or for the pool. When `auth_public_keys` or `session_api_keys` is
+delivered, the pool's keys are dropped; an init that would leave a server with
+public keys without any credential is rejected with `422`. An init that delivers
+neither keeps the dormant keys. A pool token stays valid for every dormant server
+that shares the key until it expires, so keep its lifetime short.
+
 ### Telemetry
 
 The agent server can emit a small set of **product-analytics** events to PostHog.
@@ -123,12 +242,10 @@ SDK programs. Its default is `false`. Tracing is enabled separately through
 observability configuration, such as an OTLP endpoint or Laminar initialization.
 Completion logging remains useful for debugging with a folder or callback.
 
-`log_completions` is a deprecated alias for `log_completions_to_file`. Internally,
-`Telemetry.completion_logging_enabled` replaces `Telemetry.log_enabled`. Both old
-names remain accepted during the deprecation period. The SDK keeps old and new
-values synchronized and includes the old keys in serialized settings for older
-SDK/server consumers. Supplying conflicting values for both names raises an
-error. Deprecation begins in v1.63.0, with removal scheduled for v1.68.0.
+The old `LLM.log_completions` and `Telemetry.log_enabled` keys were removed in
+v1.68.0. Payloads that still carry them load: the value maps onto
+`log_completions_to_file` / `Telemetry.completion_logging_enabled` unless the new
+key is also present.
 
 #### Consent
 
@@ -370,7 +487,8 @@ The executable must be inside `{artifact_dir}`. The generic `{port}`,
 `{data_dir}`, and `{artifact_dir}` placeholders let launchers use the prepared
 artifact while the process working directory remains the installed package.
 Preparation verifies the selected platform archive's SHA-256, safely extracts
-regular files and directories into a content-addressed read-only location, and
+regular files and directories into a content-addressed read-only location,
+materializes contained file links as regular copies, and
 records approval for the exact installed revision. Updating or replacing the
 App invalidates that approval.
 
@@ -386,16 +504,47 @@ client must call `prepare` and then `start`, each with the revision returned by
 - `DELETE .../backend/data`
 
 Status is one of `missing`, `stopped`, `starting`, `ready`, `unhealthy`, or
-`unsupported`. Linux amd64 and arm64 are supported when the matching artifact
-is declared. The server runs one owned process group per installed App, drains
-bounded logs continuously, and stops it on disable, uninstall, failed startup,
-or server shutdown. Disable and uninstall preserve mutable data; only the
-separate data endpoint deletes it.
+`unsupported`. Supported targets are Linux amd64/arm64, macOS amd64/arm64,
+and native Windows amd64. Keep Linux entries in `artifacts`; add
+`darwin-amd64`, `darwin-arm64`, or `windows-amd64` entries in the optional
+`additional_artifacts` map, using the same artifact shape. Canonical entries
+win overlaps and unknown platform keys are ignored. Schema 1 still requires
+at least one Linux entry; this preserves the published response contract.
+A missing artifact for the current platform reports `unsupported` and never
+falls back to an artifact for another OS.
+
+The server owns one process tree per installed App, drains bounded logs, and
+stops the tree on disable, uninstall, failed startup, or server shutdown.
+Navigating away from an App does not stop its backend. Disable and uninstall
+preserve mutable data; only the separate data endpoint deletes it.
+
+Windows artifacts must contain a native `.exe` entrypoint, with all required
+runtime files bundled beside it. The shared `argv` is expanded without a shell;
+`.bat` and `.cmd` launchers are not supported. Archives cannot contain Windows
+reserved names, alternate data streams, or case-colliding paths.
+
+On Linux/macOS, ownership uses POSIX process groups. On Windows, an unnamed,
+non-inheritable Job Object owns the launcher and its descendants. The launcher
+waits for a pipe handshake before executing backend code: the server first
+assigns the job and records ownership, then grants launch. If assignment fails,
+startup fails without running backend code. If the server dies before the
+handshake, pipe EOF releases the waiting launcher; after assignment,
+`KILL_ON_JOB_CLOSE` terminates the entire tree. Recovery drops stale Windows
+records without signaling PIDs from disk. Hosts that prohibit nested Job Objects
+fail startup rather than silently weakening process ownership.
+
+The same launch path is included in the packaged Windows Agent Server. Native
+Windows CI covers lifecycle, crash cleanup, failure paths and the packaged
+launcher; Mac CI runs the full suite on Mac runners. These platform capabilities
+do not supply Windows binaries for extensions whose upstream releases lack them:
+code-server currently publishes only Linux/macOS standalone artifacts.
 
 Backends receive no ambient agent-server environment. A manifest may inherit
 only the supported non-credential variables (`LANG`, `LC_ALL`, `LC_CTYPE`,
-`PATH`, `TMPDIR`, and `TZ`). Backend subprocesses are owned and constrained by
-these launch rules, but they are not OS-isolated; use a sandboxed Agent Server
+`PATH`, `TMPDIR`, and `TZ`). Windows additionally receives non-secret host
+variables (`SYSTEMROOT`, `WINDIR`, `SYSTEMDRIVE`, `COMSPEC`, `PATHEXT`), while
+`USERPROFILE`, `TEMP` and `TMP` point into the App's data directory.
+Backend subprocesses are owned and constrained by these launch rules, but they are not OS-isolated; use a sandboxed Agent Server
 when operating untrusted code. Authenticated HTTP/WebSocket routing to a ready
 backend is intentionally outside this lifecycle contract.
 

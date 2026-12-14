@@ -76,7 +76,7 @@ def server_launch_stores(
     cipher: Cipher | None,
     registered_marketplaces: Sequence[MarketplaceRegistration],
 ) -> LaunchStores:
-    llm_store = stores.llm_profiles
+    llm_store = stores.llm_profiles.with_cipher(cipher)
     verification = getattr(settings.agent_settings, "verification", None)
     return LaunchStores(
         llm_profiles=llm_store,
@@ -87,7 +87,6 @@ def server_launch_stores(
         critic_api_key=verification.critic_api_key if verification else None,
         agent_profiles=stores.agent_profiles,
         meta_profiles=MetaProfileStore(base_dir=default_meta_profile_dir()),
-        cipher=cipher,
         registered_marketplaces=conversation_marketplaces(
             settings, registered_marketplaces
         ),

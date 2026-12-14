@@ -1,0 +1,850 @@
+import asyncio
+import json
+import os
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import textwrap
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+from uuid import UUID, uuid4
+
+import pytest
+from pydantic import BaseModel
+
+from openhands.sdk import Agent, Tool
+from openhands.sdk.conversation import LocalConversation
+from openhands.sdk.event import ObservationEvent
+from openhands.sdk.llm import Message, MessageToolCall
+from openhands.sdk.testing import TestLLM
+from openhands.sdk.trajectory import (
+    capture as trajectory_capture,
+    journal as trajectory_journal,
+)
+from openhands.sdk.trajectory.capture import (
+    TrajectoryCapture,
+    bind_capture,
+    capture_attempt,
+    capture_run,
+    record_fragment,
+    record_request,
+    record_response,
+)
+from openhands.sdk.trajectory.journal import (
+    SPOOL_ENV,
+    SPOOL_MAX_BYTES_ENV,
+    Journal,
+    Payload,
+    Row,
+    iter_rows,
+    last_row,
+    lock,
+    spool_bytes,
+)
+from tests.sdk.trajectory.support import (
+    Provider,
+    WaitExecutor,
+    WaitTool,
+    error_reply,
+    journals,
+    kinds,
+    message_event,
+    opened,
+    payload,
+    rows,
+    started_journal,
+    streamed_reply,
+    text_reply,
+    tool_reply,
+    wait_for,
+)
+
+
+@pytest.fixture
+def provider():
+    provider = Provider()
+    yield provider
+    provider.close()
+
+
+@pytest.fixture
+def spool(tmp_path, monkeypatch):
+    path = tmp_path / "spool"
+    monkeypatch.setenv(SPOOL_ENV, str(path))
+    return path
+
+
+def test_capture_off_changes_nothing(provider, tmp_path, monkeypatch):
+    conversation_id = uuid4()
+
+    def run(name: str) -> tuple[list, list, set[str]]:
+        provider.requests.clear()
+        provider.script(tool_reply("hello"), text_reply("done"))
+        with opened(
+            provider,
+            tmp_path / name,
+            conversation_id,
+            workspace=tmp_path / "workspace",
+        ) as conversation:
+            conversation.send_message("Say hello.")
+            conversation.run()
+            threads = {thread.name for thread in threading.enumerate()}
+            events = [
+                (type(event).__name__, event.source)
+                for event in conversation.state.events
+            ]
+        return events, list(provider.requests), threads
+
+    monkeypatch.delenv(SPOOL_ENV, raising=False)
+    off_events, off_requests, off_threads = run("off")
+    assert list(tmp_path.rglob("*.sqlite3")) == []
+
+    monkeypatch.setenv(SPOOL_ENV, str(tmp_path / "spool"))
+    on_events, on_requests, on_threads = run("on")
+
+    assert on_events == off_events
+    assert on_requests == off_requests
+    assert "trajectory-writer" not in off_threads
+    assert "trajectory-writer" in on_threads
+
+
+def test_records_a_conversation(provider, tmp_path, spool):
+    conversation_id = uuid4()
+    provider.script(tool_reply("hello"), text_reply("done"))
+    with opened(provider, tmp_path, conversation_id) as conversation:
+        conversation.send_message("Say hello.")
+        conversation.run()
+
+    (journal,) = journals(spool, conversation_id)
+    journal_rows = rows(journal)
+    assert [row["seq"] for row in journal_rows] == list(range(1, len(journal_rows) + 1))
+    kind_list = kinds(journal_rows)
+    assert kind_list[0] == "capture_start"
+    assert kind_list[-1] == "capture_end"
+    assert kind_list.count("attempt_start") == kind_list.count("attempt_end") == 2
+    assert kind_list.count("run_start") == kind_list.count("run_end") == 1
+    assert kind_list.index("tool_start") < kind_list.index("tool_result")
+
+    start = journal_rows[0]["data"]
+    assert start["conversation_id"] == conversation_id.hex
+    assert start["capture_id"] == journal.stem
+    assert start["reason"] == "new"
+    run_id = next(row["run_id"] for row in journal_rows if row["kind"] == "run_start")
+    assert {
+        row["run_id"]
+        for row in journal_rows
+        if row["kind"].startswith(("attempt_", "tool_"))
+    } == {run_id}
+
+    ends = [row["data"] for row in journal_rows if row["kind"] == "attempt_end"]
+    assert [end["status"] for end in ends] == ["completed", "completed"]
+    assert ends[1]["cost"] == 0.0005
+    assert ends[1]["cost_source"] == "provider_header"
+    assert ends[1]["usage"]["prompt_tokens"] == 11
+    assert payload(journal_rows, ends[1]["cost_header"]) == "0.0005"
+    assert '"done"' in payload(journal_rows, ends[1]["raw_response"])
+
+    first, second = (
+        row["data"] for row in journal_rows if row["kind"] == "attempt_start"
+    )
+    assert first["usage_id"] == "agent"
+    assert second["request_id"] != first["request_id"]
+    assert second["input"][: len(first["input"])] == first["input"]
+    assert len(second["input"]) > len(first["input"])
+    assert "api_key" in first["omitted_params"]
+    assert "model" in payload(journal_rows, first["params"])
+    stored = [key for row in journal_rows for key in row["payloads"]]
+    assert len(stored) == len(set(stored))
+
+    result = next(row["data"] for row in journal_rows if row["kind"] == "tool_result")
+    (observation,) = [payload(journal_rows, ref) for ref in result["results"]]
+    assert observation["observation"]["content"][0]["text"] == "hello"
+
+
+def test_retry_and_stream_are_recorded(provider, tmp_path, spool):
+    conversation_id = uuid4()
+    provider.script(error_reply(), streamed_reply("all done"))
+    with opened(provider, tmp_path, conversation_id, stream=True) as conversation:
+        conversation.send_message("Hi.")
+        conversation.run()
+
+    journal_rows = rows(journals(spool, conversation_id)[0])
+    starts = [row["data"] for row in journal_rows if row["kind"] == "attempt_start"]
+    ends = [row["data"] for row in journal_rows if row["kind"] == "attempt_end"]
+    assert [start["attempt"] for start in starts] == [1, 2]
+    assert starts[0]["request_id"] == starts[1]["request_id"]
+    assert [end["status"] for end in ends] == ["failed", "completed"]
+    assert ends[0]["error_type"]
+    (fragment,) = [
+        row["data"] for row in journal_rows if row["kind"] == "stream_fragment"
+    ]
+    assert fragment["attempt_id"] == starts[1]["attempt_id"]
+    assert "done" in json.dumps(payload(journal_rows, fragment["fragments"]))
+    assert payload(journal_rows, ends[1]["cost_header"]) == "0.0007"
+
+
+def test_unencodable_row_becomes_a_gap_and_capture_goes_on(
+    provider, tmp_path, spool, monkeypatch
+):
+    encode = trajectory_journal.canonical
+
+    def failing(value):
+        if isinstance(value, dict) and value.get("role") == "user":
+            raise RuntimeError("encoder broke")
+        return encode(value)
+
+    monkeypatch.setattr(trajectory_journal, "canonical", failing)
+    conversation_id = uuid4()
+    provider.script(tool_reply("hello"), text_reply("done"))
+    with opened(provider, tmp_path, conversation_id) as conversation:
+        conversation.send_message("Say hello.")
+        conversation.run()
+
+    assert len(provider.requests) == 2
+    journal_rows = rows(journals(spool, conversation_id)[0])
+    kind_list = kinds(journal_rows)
+    assert "attempt_start" not in kind_list
+    replaced = [
+        row["data"]
+        for row in journal_rows
+        if row["kind"] == "capture_gap" and row["data"]["kind"] == "row_unencodable"
+    ]
+    assert [gap["row_kind"] for gap in replaced] == ["attempt_start"] * 2
+    assert {gap["error_type"] for gap in replaced} == {"RuntimeError"}
+    assert kind_list.count("attempt_end") == 2
+    assert "tool_result" in kind_list
+    assert kind_list[-1] == "capture_end"
+
+
+def test_lone_surrogate_is_recorded_as_its_escape(spool):
+    conversation_id = uuid4()
+    capture = TrajectoryCapture.for_conversation(str(conversation_id), resumed=False)
+    assert capture is not None
+    capture.event(message_event("half \ud800 pair"))
+    capture.close()
+
+    journal_rows = rows(journals(spool, conversation_id)[0])
+    assert kinds(journal_rows) == ["capture_start", "event", "capture_end"]
+    body = payload(journal_rows, journal_rows[1]["data"]["body"])
+    assert body["llm_message"]["content"][0]["text"] == "half \ud800 pair"
+
+
+def test_hook_failure_leaves_the_agent_alone(provider, tmp_path, spool, monkeypatch):
+    def failing(source):
+        raise RuntimeError("hook broke")
+
+    monkeypatch.setattr(trajectory_capture, "_cost_header", failing)
+    conversation_id = uuid4()
+    provider.script(tool_reply("hello"), text_reply("done"))
+    with opened(provider, tmp_path, conversation_id) as conversation:
+        conversation.send_message("Say hello.")
+        conversation.run()
+        observations = [
+            event
+            for event in conversation.state.events
+            if isinstance(event, ObservationEvent)
+        ]
+
+    assert len(provider.requests) == 2
+    assert len(observations) == 1
+    kind_list = kinds(rows(journals(spool, conversation_id)[0]))
+    assert kind_list.count("capture_gap:hook_failed") == 1
+    assert kind_list.index("capture_gap:hook_failed") == len(kind_list) - 2
+    assert kind_list[-1] == "capture_end"
+
+
+def test_full_spool_mid_run_records_a_gap(provider, tmp_path, spool, monkeypatch):
+    monkeypatch.setenv(SPOOL_MAX_BYTES_ENV, str(3 * 1024 * 1024 // 2))
+    conversation_id = uuid4()
+    provider.script(tool_reply("x" * (3 * 1024 * 1024)), text_reply("done"))
+    with opened(provider, tmp_path, conversation_id) as conversation:
+        conversation.send_message("Echo a lot.")
+        conversation.run()
+        status = conversation.state.execution_status.value
+
+    assert status == "finished"
+    assert len(provider.requests) == 2
+    kind_list = kinds(rows(journals(spool, conversation_id)[0]))
+    assert "capture_gap:spool_full" in kind_list
+    assert kind_list[-1] == "capture_end"
+
+
+def test_reopen_after_kill_marks_the_crash(spool):
+    conversation_id = uuid4()
+    script = textwrap.dedent(
+        f"""
+        import time
+        from openhands.sdk.event import MessageEvent
+        from openhands.sdk.llm import Message, TextContent
+        from openhands.sdk.trajectory.capture import TrajectoryCapture
+
+        capture = TrajectoryCapture.for_conversation(
+            "{conversation_id}", resumed=False
+        )
+        for text in ("one", "two", "three"):
+            capture.event(MessageEvent(
+                source="user",
+                llm_message=Message(role="user", content=[TextContent(text=text)]),
+            ))
+        print("ready", flush=True)
+        time.sleep(60)
+        """
+    )
+    environment = {
+        **os.environ,
+        SPOOL_ENV: str(spool),
+        "OPENHANDS_SUPPRESS_BANNER": "1",
+    }
+    child = subprocess.Popen(
+        [sys.executable, "-c", script], stdout=subprocess.PIPE, env=environment
+    )
+    try:
+        assert child.stdout is not None
+        assert child.stdout.readline().strip() == b"ready"
+        journal = started_journal(spool, conversation_id)
+        wait_for(lambda: last_row(journal)[0] == 4, timeout=30)
+    finally:
+        child.send_signal(signal.SIGKILL)
+        child.wait()
+
+    capture = TrajectoryCapture.for_conversation(str(conversation_id), resumed=True)
+    assert capture is not None
+    capture.close()
+
+    assert journals(spool, conversation_id) == [journal]
+    journal_rows = rows(journal)
+    assert kinds(journal_rows) == [
+        "capture_start",
+        "event",
+        "event",
+        "event",
+        "capture_gap:unclean_reopen",
+        "capture_end",
+    ]
+    assert (
+        journal_rows[4]["data"]["sdk_version"]
+        == (journal_rows[0]["data"]["sdk_version"])
+    )
+
+
+async def test_stalled_writer_does_not_block_the_loop(provider, tmp_path, spool):
+    conversation_id = uuid4()
+    provider.script(tool_reply("hello"), text_reply("done"))
+    with opened(provider, tmp_path, conversation_id) as conversation:
+        journal = started_journal(spool, conversation_id)
+        blocker = sqlite3.connect(journal, isolation_level=None)
+        blocker.execute("BEGIN EXCLUSIVE")
+        written_before = last_row(journal)[0]
+        lag = 0.0
+
+        async def ticker() -> None:
+            nonlocal lag
+            while True:
+                started = time.monotonic()
+                await asyncio.sleep(0.01)
+                lag = max(lag, time.monotonic() - started - 0.01)
+
+        ticking = asyncio.create_task(ticker())
+        conversation.send_message("Say hello.")
+        await conversation.arun()
+        written_while_stalled = last_row(journal)[0]
+        ticking.cancel()
+        blocker.execute("COMMIT")
+        blocker.close()
+
+    assert written_while_stalled == written_before
+    # Well under SQLite's 5 s busy timeout: a loop blocked on the writer fails.
+    assert lag < 2.0
+    kind_list = kinds(rows(journal))
+    assert kind_list[0] == "capture_start"
+    assert kind_list.count("attempt_end") == 2
+    assert kind_list[-1] == "capture_end"
+
+
+def test_second_writer_does_not_capture(spool, caplog):
+    conversation_id = uuid4()
+    first = TrajectoryCapture.for_conversation(str(conversation_id), resumed=False)
+    assert first is not None
+    journal = started_journal(spool, conversation_id)
+    second = TrajectoryCapture.for_conversation(str(conversation_id), resumed=False)
+    assert second is not None
+    wait_for(lambda: not second.enabled)
+    second.event(message_event("lost"))
+    second.close()
+    first.close()
+
+    assert journals(spool, conversation_id) == [journal]
+    assert kinds(rows(journal)) == ["capture_start", "capture_end"]
+    assert f"{conversation_id.hex} is not captured" in caplog.text
+    reopened = TrajectoryCapture.for_conversation(str(conversation_id), resumed=True)
+    assert reopened is not None
+    reopened.close()
+    (new,) = [path for path in journals(spool, conversation_id) if path != journal]
+    assert kinds(rows(new)) == [
+        "capture_start",
+        "capture_gap:load_not_captured",
+        "capture_end",
+    ]
+    again = TrajectoryCapture.for_conversation(str(conversation_id), resumed=True)
+    assert again is not None
+    again.close()
+    (last,) = set(journals(spool, conversation_id)) - {journal, new}
+    assert kinds(rows(last)) == ["capture_start", "capture_end"]
+
+
+def test_starting_a_capture_does_not_wait_for_the_disk(spool, monkeypatch):
+    journal_init = trajectory_journal.Journal.__init__
+
+    def slow_disk(self, *args, **kwargs):
+        time.sleep(1.0)
+        journal_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(trajectory_journal.Journal, "__init__", slow_disk)
+    conversation_id = uuid4()
+    capture_event = message_event("queued while opening")
+    started = time.monotonic()
+    capture = TrajectoryCapture.for_conversation(str(conversation_id), resumed=False)
+    assert capture is not None
+    capture.event(capture_event)
+    assert time.monotonic() - started < 0.5
+    capture.close()
+
+    journal_rows = rows(journals(spool, conversation_id)[0])
+    assert kinds(journal_rows) == ["capture_start", "event", "capture_end"]
+    assert journal_rows[1]["data"]["event_id"] == capture_event.id
+
+
+def test_reload_waits_for_the_closing_writer(spool):
+    conversation_id = uuid4()
+    first = TrajectoryCapture.for_conversation(str(conversation_id), resumed=False)
+    assert first is not None
+    journal = started_journal(spool, conversation_id)
+    blocker = sqlite3.connect(journal, isolation_level=None)
+    blocker.execute("BEGIN EXCLUSIVE")
+    first.event(message_event("one"))
+    closing = threading.Thread(target=first.close)
+    closing.start()
+    time.sleep(0.2)
+    second = TrajectoryCapture.for_conversation(str(conversation_id), resumed=True)
+    assert second is not None
+    time.sleep(0.3)
+    blocker.execute("COMMIT")
+    blocker.close()
+    closing.join(10)
+    second.event(message_event("two"))
+    second.close()
+
+    (new,) = [path for path in journals(spool, conversation_id) if path != journal]
+    assert kinds(rows(journal)) == ["capture_start", "event", "capture_end"]
+    assert kinds(rows(new)) == ["capture_start", "event", "capture_end"]
+
+
+@pytest.mark.parametrize("lose", ["folder", "journal", "nothing"])
+def test_resume_starts_a_new_capture(provider, tmp_path, spool, lose):
+    conversation_id = uuid4()
+    provider.script(text_reply("first"), text_reply("second"))
+    with opened(provider, tmp_path, conversation_id) as conversation:
+        conversation.send_message("One.")
+        conversation.run()
+    (old,) = journals(spool, conversation_id)
+    if lose != "nothing":
+        for path in old.parent.iterdir():
+            path.unlink()
+    if lose == "folder":
+        old.parent.rmdir()
+
+    with opened(provider, tmp_path, conversation_id) as conversation:
+        conversation.send_message("Two.")
+        conversation.run()
+
+    (new,) = [path for path in journals(spool, conversation_id) if path != old]
+    journal_rows = rows(new)
+    assert journal_rows[0]["kind"] == "capture_start"
+    assert journal_rows[0]["data"]["reason"] == "resume"
+    assert ("capture_gap:spool_lost" in kinds(journal_rows)) == (lose == "folder")
+
+
+async def test_interrupted_batch_records_late_results(tmp_path, spool):
+    call = MessageToolCall(
+        id="wait",
+        name=WaitTool.name,
+        arguments='{"text": "late"}',
+        origin="completion",
+    )
+    conversation_id = uuid4()
+    conversation = LocalConversation(
+        agent=Agent(
+            llm=TestLLM.from_messages(
+                [Message(role="assistant", content=[], tool_calls=[call])]
+            ),
+            tools=[Tool(name=WaitTool.name)],
+        ),
+        workspace=tmp_path / "workspace",
+        conversation_id=conversation_id,
+        visualizer=None,
+    )
+    conversation.send_message("Wait.")
+    executor = conversation.agent.tools_map[WaitTool.name].executor
+    assert isinstance(executor, WaitExecutor)
+    try:
+        run = asyncio.create_task(conversation.arun())
+        assert await asyncio.to_thread(executor.started.wait, 5)
+        conversation.interrupt()
+        await asyncio.wait_for(run, 5)
+        executor.release.set()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+            if "tool_late_result" in kinds(rows(journals(spool, conversation_id)[0])):
+                break
+    finally:
+        executor.release.set()
+        conversation.close()
+
+    journal_rows = rows(journals(spool, conversation_id)[0])
+    kind_list = kinds(journal_rows)
+    assert kind_list.index("tool_start") < kind_list.index("tool_batch_interrupted")
+    assert kind_list.index("run_end") < kind_list.index("tool_result")
+    assert kind_list.index("tool_result") < kind_list.index("tool_late_result")
+    (run_id,) = {row["run_id"] for row in journal_rows if row["kind"] == "run_start"}
+    assert run_id is not None
+    tool_rows = [row for row in journal_rows if row["kind"].startswith("tool_")]
+    assert {row["run_id"] for row in tool_rows} == {run_id}
+
+
+def test_unset_spool_opens_nothing(tmp_path, monkeypatch):
+    monkeypatch.delenv(SPOOL_ENV, raising=False)
+    assert TrajectoryCapture.for_conversation(str(uuid4()), resumed=False) is None
+    assert list(Path(tmp_path).iterdir()) == []
+
+
+def open_capture(conversation_id: UUID) -> TrajectoryCapture:
+    capture = TrajectoryCapture.for_conversation(str(conversation_id), resumed=False)
+    assert capture is not None
+    return capture
+
+
+def test_queue_overflow_stops_the_capture(spool, monkeypatch):
+    monkeypatch.setattr(trajectory_journal, "_QUEUE_BYTES", 1024 * 1024)
+    conversation_id = uuid4()
+    capture = open_capture(conversation_id)
+    journal = started_journal(spool, conversation_id)
+    blocker = sqlite3.connect(journal, isolation_level=None)
+    blocker.execute("BEGIN EXCLUSIVE")
+    try:
+        for index in range(20):
+            capture.event(message_event(f"{index}" + "x" * 100_000))
+        assert not capture.enabled
+    finally:
+        blocker.execute("COMMIT")
+        blocker.close()
+    capture.close()
+
+    kind_list = kinds(rows(journal))
+    assert 0 < kind_list.count("event") < 20
+    assert kind_list[-2:] == ["capture_gap:queue_overflow", "capture_end"]
+
+
+def fail_writes(monkeypatch, times: int | None) -> Callable[..., None]:
+    """From the first write of an event on, fail ``times`` writes (None: all)."""
+    write = trajectory_journal.Journal.write
+    state = {"failing": False, "left": times}
+
+    def flaky(self, rows):
+        state["failing"] = state["failing"] or any(r.kind == "event" for r in rows)
+        if state["failing"] and state["left"] != 0:
+            if state["left"] is not None:
+                state["left"] -= 1
+            raise sqlite3.OperationalError("disk I/O error")
+        write(self, rows)
+
+    monkeypatch.setattr(trajectory_journal.Journal, "write", flaky)
+    return write
+
+
+def test_transient_write_fault_records_the_gap_before_the_end(spool, monkeypatch):
+    conversation_id = uuid4()
+    capture = open_capture(conversation_id)
+    journal = started_journal(spool, conversation_id)
+    fail_writes(monkeypatch, 2)
+    capture.event(message_event("lost"))
+    wait_for(lambda: not capture.enabled)
+    capture.close()
+
+    assert kinds(rows(journal)) == [
+        "capture_start",
+        "capture_gap:writer_failed",
+        "capture_end",
+    ]
+
+
+def test_persistent_write_fault_withholds_the_end(spool, monkeypatch):
+    conversation_id = uuid4()
+    capture = open_capture(conversation_id)
+    journal = started_journal(spool, conversation_id)
+    write = fail_writes(monkeypatch, None)
+    capture.event(message_event("lost"))
+    capture.close()
+
+    assert kinds(rows(journal)) == ["capture_start"]
+    monkeypatch.setattr(trajectory_journal.Journal, "write", write)
+    reopened = TrajectoryCapture.for_conversation(str(conversation_id), resumed=True)
+    assert reopened is not None
+    reopened.close()
+    assert kinds(rows(journal)) == [
+        "capture_start",
+        "capture_gap:unclean_reopen",
+        "capture_end",
+    ]
+
+
+def test_reopening_an_empty_journal_marks_the_lost_load(spool, monkeypatch):
+    def failing(self, rows):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    write = trajectory_journal.Journal.write
+    monkeypatch.setattr(trajectory_journal.Journal, "write", failing)
+    conversation_id = uuid4()
+    open_capture(conversation_id).close()
+    (journal,) = journals(spool, conversation_id)
+    assert rows(journal) == []
+
+    monkeypatch.setattr(trajectory_journal.Journal, "write", write)
+    reopened = TrajectoryCapture.for_conversation(str(conversation_id), resumed=True)
+    assert reopened is not None
+    reopened.close()
+    journal_rows = rows(journal)
+    assert kinds(journal_rows) == [
+        "capture_start",
+        "capture_gap:unclean_reopen",
+        "capture_end",
+    ]
+    assert journal_rows[0]["data"]["capture_id"] == journal.stem
+    assert (
+        journal_rows[1]["data"]["sdk_version"]
+        == (journal_rows[0]["data"]["sdk_version"])
+    )
+
+
+def test_unserializable_response_is_a_gap_not_a_stop(spool):
+    class Broken(BaseModel):
+        def model_dump(self, *args, **kwargs):
+            raise RuntimeError("cannot dump")
+
+    conversation_id = uuid4()
+    capture = open_capture(conversation_id)
+    with bind_capture(capture):
+
+        @capture_attempt("agent")
+        def call() -> None:
+            record_request({"messages": [], "stream": True}, "chat")
+            record_fragment(Broken())
+            record_response(Broken())
+
+        call()
+    assert capture.enabled
+    capture.event(message_event("after"))
+    capture.close()
+
+    journal_rows = rows(journals(spool, conversation_id)[0])
+    replaced = [
+        (row["data"]["kind"], row["data"]["row_kind"])
+        for row in journal_rows
+        if row["kind"] == "capture_gap"
+    ]
+    assert replaced == [
+        ("row_unencodable", "attempt_response"),
+        ("row_unencodable", "stream_fragment"),
+    ]
+    assert kinds(journal_rows)[-3:] == ["attempt_end", "event", "capture_end"]
+    path = journals(spool, conversation_id)[0]
+    db = sqlite3.connect(path)
+    column = [kind for (kind,) in db.execute("SELECT kind FROM rows ORDER BY seq")]
+    db.close()
+    assert column == [row["kind"] for row in journal_rows]
+
+
+def test_sub_agent_rows_carry_the_parent_run_id(spool):
+    parent_id, child_id = uuid4(), uuid4()
+    parent = open_capture(parent_id)
+    with capture_run(parent, lambda: "finished"):
+        child = TrajectoryCapture.for_conversation(
+            str(child_id), resumed=False, delegated=True
+        )
+        assert child is not None
+        child.event(message_event("task"))
+    parent.close()
+
+    journal_rows = rows(journals(spool, parent_id)[0])
+    (run_id,) = [row["run_id"] for row in journal_rows if row["kind"] == "run_start"]
+    (event,) = [row for row in journal_rows if row["kind"] == "event"]
+    assert event["data"]["conversation_id"] == child_id.hex
+    assert event["run_id"] == run_id
+
+
+def test_a_model_encodes_the_same_borrowed_or_owned():
+    event = message_event("same")
+    borrowed = Payload(event).encode()
+    assert borrowed == Payload(event, owned=True).encode()
+    assert "null" not in borrowed.decode()
+
+
+def test_spool_budget_is_shared_by_concurrent_journals(spool, monkeypatch):
+    monkeypatch.setenv(SPOOL_MAX_BYTES_ENV, str(2 * 1024 * 1024))
+    monkeypatch.setattr(trajectory_journal, "_CHECK_BYTES", 64 * 1024)
+    conversation_ids = [uuid4() for _ in range(3)]
+    captures = [open_capture(conversation_id) for conversation_id in conversation_ids]
+    for index in range(8):
+        for capture in captures:
+            capture.event(message_event(f"{index}" + "x" * 128 * 1024))
+        time.sleep(0.05)
+    for capture in captures:
+        capture.close()
+
+    kind_lists = [kinds(rows(journals(spool, id_)[0])) for id_ in conversation_ids]
+    assert any("capture_gap:spool_full" in kind_list for kind_list in kind_lists)
+    assert all(kind_list[-1] == "capture_end" for kind_list in kind_lists)
+    assert sum(kind_list.count("event") for kind_list in kind_lists) < 24
+    assert spool_bytes(spool) < 4 * 1024 * 1024
+
+
+def test_low_free_space_stops_the_capture(spool, monkeypatch):
+    disk_usage = shutil.disk_usage
+    monkeypatch.setattr(
+        shutil, "disk_usage", lambda path: disk_usage(path)._replace(free=1024**2)
+    )
+    conversation_id = uuid4()
+    capture = open_capture(conversation_id)
+    capture.event(message_event("lost"))
+    capture.close()
+
+    assert kinds(rows(journals(spool, conversation_id)[0])) == [
+        "capture_start",
+        "capture_gap:spool_full",
+        "capture_end",
+    ]
+
+
+def test_unreadable_journal_is_set_aside_and_reported_once(spool):
+    conversation_id = uuid4()
+    folder = spool / conversation_id.hex
+    folder.mkdir(parents=True)
+    broken = folder / f"{uuid4().hex}.sqlite3"
+    broken.write_bytes(b"not a database" * 100)
+
+    def resume() -> list[str]:
+        before = set(journals(spool, conversation_id))
+        capture = TrajectoryCapture.for_conversation(str(conversation_id), resumed=True)
+        assert capture is not None
+        capture.close()
+        (new,) = set(journals(spool, conversation_id)) - before
+        return kinds(rows(new))
+
+    assert resume() == ["capture_start", "capture_gap:spool_lost", "capture_end"]
+    assert not broken.exists()
+    assert broken.with_name(f"{broken.name}.corrupt").exists()
+    assert resume() == ["capture_start", "capture_end"]
+
+
+@pytest.mark.parametrize("lose", ["spool", "files", "replaced"])
+def test_writer_goes_on_in_a_new_capture_when_its_journal_is_removed(spool, lose):
+    conversation_id = uuid4()
+    capture = open_capture(conversation_id)
+    capture.event(message_event("before"))
+    old = started_journal(spool, conversation_id)
+    wait_for(lambda: last_row(old)[0] == 2)
+    if lose == "spool":
+        shutil.rmtree(spool)
+    elif lose == "files":
+        for path in old.parent.glob(f"{old.name}*"):
+            path.unlink()
+    else:
+        shutil.copyfile(old, old.with_name("copy"))
+        old.with_name("copy").replace(old)
+    capture.event(message_event("after"))
+    capture.close()
+
+    (new,) = set(journals(spool, conversation_id)) - {old}
+    journal_rows = rows(new)
+    assert kinds(journal_rows) == [
+        "capture_start",
+        "capture_gap:journal_lost",
+        "event",
+        "capture_end",
+    ]
+    assert journal_rows[0]["data"]["capture_id"] == new.stem
+    assert journal_rows[1]["data"]["lost_capture_id"] == old.stem
+    assert not old.with_suffix(".lock").exists()
+
+
+def test_journal_removed_between_loads_is_reported_once(spool):
+    conversation_id = uuid4()
+    first = open_capture(conversation_id)
+    first.event(message_event("lost"))
+    first.close()
+    (old,) = journals(spool, conversation_id)
+    for path in old.parent.glob(f"{old.name}*"):
+        path.unlink()
+
+    def resume() -> list[dict]:
+        before = set(journals(spool, conversation_id))
+        capture = TrajectoryCapture.for_conversation(str(conversation_id), resumed=True)
+        assert capture is not None
+        capture.close()
+        (new,) = set(journals(spool, conversation_id)) - before
+        return rows(new)
+
+    journal_rows = resume()
+    assert kinds(journal_rows) == [
+        "capture_start",
+        "capture_gap:journal_lost",
+        "capture_end",
+    ]
+    assert journal_rows[1]["data"]["lost_capture_id"] == old.stem
+    assert kinds(resume()) == ["capture_start", "capture_end"]
+
+
+def test_row_and_its_newline_fit_the_row_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr(trajectory_journal, "MAX_ROW_BYTES", 4096)
+    path = tmp_path / "journal.sqlite3"
+    fd = lock(path.with_suffix(".lock"))
+    assert fd is not None
+    journal = Journal(path, fd)
+    try:
+        journal.write([Row("event", {"body": Payload("a")})])
+        (small,) = iter_rows(path)
+        filler = "b" * (4096 - len(small) + 1)
+        journal.write([Row("event", {"body": Payload(filler)})])
+    finally:
+        journal.close()
+
+    written = list(iter_rows(path))
+    assert all(len(row) + len(b"\n") <= 4096 for row in written)
+    assert json.loads(written[1])["data"]["kind"] == "row_too_large"
+
+
+@pytest.mark.parametrize("branch", [False, True])
+def test_fork_records_only_a_fork_row(provider, tmp_path, spool, branch):
+    conversation_id = uuid4()
+    provider.script(text_reply("first"))
+    with opened(provider, tmp_path, conversation_id) as conversation:
+        conversation.send_message("One.")
+        conversation.run()
+        from_event_id = conversation.state.events[0].id if branch else None
+        fork = conversation.fork(from_event_id=from_event_id)
+        fork.close()
+    (source,) = journals(spool, conversation_id)
+
+    (journal,) = journals(spool, fork.id)
+    journal_rows = rows(journal)
+    assert kinds(journal_rows) == ["capture_start", "fork", "capture_end"]
+    assert journal_rows[0]["data"]["reason"] == "new"
+    assert journal_rows[1]["data"] == {
+        "source_conversation_id": conversation_id.hex,
+        "from_event_id": from_event_id,
+    }
+    assert "fork" not in kinds(rows(source))

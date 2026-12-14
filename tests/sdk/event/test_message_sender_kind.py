@@ -3,8 +3,12 @@ and the migration that gives it to events saved before the field existed."""
 
 import pytest
 
+from openhands.sdk.agent import Agent
+from openhands.sdk.conversation import Conversation
+from openhands.sdk.conversation.impl.local_conversation import LocalConversation
 from openhands.sdk.event import Event, MessageEvent
 from openhands.sdk.llm import Message, TextContent
+from openhands.sdk.testing import TestLLM
 
 
 SENDER = "conversation:" + "ab" * 16
@@ -73,3 +77,28 @@ def test_a_saved_kind_round_trips():
 
     assert isinstance(again, MessageEvent)
     assert again.sender_kind == "update"
+
+
+def test_message_parked_during_a_step_keeps_its_sender_kind(tmp_path):
+    """A message queued while a step holds the state lock keeps its kind."""
+    agent = Agent(llm=TestLLM.from_messages([]), tools=[])
+    convo = Conversation(
+        agent=agent, persistence_dir=str(tmp_path), workspace=str(tmp_path)
+    )
+    assert isinstance(convo, LocalConversation)
+
+    convo._step_holds_state_lock = True
+    convo.send_message(
+        "[Update from worker]", sender="conversation:abc", sender_kind="update"
+    )
+    assert len(convo._inbox) == 1
+
+    convo._step_holds_state_lock = False
+    convo._drain_inbox()
+
+    saved = [
+        e
+        for e in convo.state.events
+        if isinstance(e, MessageEvent) and e.sender == "conversation:abc"
+    ]
+    assert [e.sender_kind for e in saved] == ["update"]

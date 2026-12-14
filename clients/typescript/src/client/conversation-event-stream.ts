@@ -1,9 +1,20 @@
+import { resolveCredential, webSocketAuthFrame } from './credentials';
+import type { ApiKeyProvider, AuthScheme } from './credentials';
+
 /** Browser transport for the Agent Server conversation event socket. */
 export interface ConversationEventStreamOptions {
   /** Full event socket URL, including any reverse-proxy prefix. */
   url: string;
   queryParams?: Record<string, string | boolean>;
   sessionApiKey?: string | null;
+  /**
+   * Called on every (re)connect for the credential to present in the auth
+   * frame, so a refreshed token is used. Overrides `sessionApiKey`. The stream
+   * reports as connected only once the auth frame is sent.
+   */
+  apiKeyProvider?: ApiKeyProvider;
+  /** How the credential is sent in the auth frame. Defaults to `session-api-key`. */
+  authScheme?: AuthScheme;
   /** Optional WebSocket constructor adapter for environments without the native API. */
   createWebSocket?: (url: string) => WebSocket;
   onOpen?: (event: Event) => void;
@@ -149,10 +160,29 @@ export class ConversationEventStream {
         if (this.socket !== socket || !this.active) return;
         opened = true;
         clearTimeout(this.handshakeTimer);
-        const key = this.options.sessionApiKey;
-        if (key) socket.send(JSON.stringify({ type: 'auth', session_api_key: key }));
-        this.update({ isConnected: true, isReconnecting: false, attemptCount: 0, error: null });
-        this.options.onOpen?.(event);
+        const ready = (): void => {
+          this.update({ isConnected: true, isReconnecting: false, attemptCount: 0, error: null });
+          this.options.onOpen?.(event);
+        };
+        const { sessionApiKey, apiKeyProvider, authScheme } = this.options;
+        if (!apiKeyProvider) {
+          if (sessionApiKey) socket.send(webSocketAuthFrame(sessionApiKey, authScheme));
+          ready();
+          return;
+        }
+        // Nothing may be sent before the auth frame, so connect only once it is out.
+        resolveCredential({ apiKey: sessionApiKey ?? undefined, apiKeyProvider }).then(
+          (credential) => {
+            if (this.socket !== socket || !this.active) return;
+            if (credential) socket.send(webSocketAuthFrame(credential, authScheme));
+            ready();
+          },
+          (error: unknown) => {
+            if (this.socket !== socket || !this.active) return;
+            failHandshake(error instanceof Error ? error : new Error(String(error)), event);
+            socket.close();
+          }
+        );
       };
       socket.onmessage = (event) => {
         if (this.socket === socket && this.active) this.options.onMessage?.(event);

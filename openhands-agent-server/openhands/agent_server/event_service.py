@@ -119,6 +119,7 @@ from openhands.sdk.mcp.utils import MCPToolProvider
 from openhands.sdk.security.analyzer import SecurityAnalyzerBase
 from openhands.sdk.security.confirmation_policy import ConfirmationPolicyBase
 from openhands.sdk.tool.registry import is_tool_available
+from openhands.sdk.trajectory.capture import bind_capture
 from openhands.sdk.utils.async_utils import AsyncCallbackWrapper
 from openhands.sdk.utils.cipher import Cipher
 from openhands.sdk.utils.files import atomic_write_text
@@ -909,11 +910,15 @@ class EventService:
         """
         if not self._conversation:
             return
-        with self._conversation._state as state:
-            if state.execution_status != ConversationExecutionStatus.ERROR:
-                state.transition(
-                    ConversationExecutionStatus.ERROR, "run failed outside the run loop"
-                )
+        try:
+            with self._conversation._state as state:
+                if state.execution_status != ConversationExecutionStatus.ERROR:
+                    state.transition(
+                        ConversationExecutionStatus.ERROR,
+                        "run failed outside the run loop",
+                    )
+        except Exception:
+            logger.exception("Failed to mark the conversation as ERROR")
 
     def _publish_error_event_sync(self, exc: BaseException) -> None:
         """Emit a ConversationErrorEvent so the UI sees the failure detail.
@@ -1942,6 +1947,16 @@ class EventService:
                     # own event, so skip it there to avoid duplicating the error.
                     if not isinstance(exc, ConversationRunError):
                         await self.run_state_op(self._publish_error_event_sync, exc)
+                    elif exc.conversation_error is None:
+                        # run() could not record its error (e.g. the disk is
+                        # full). Notify subscribers without persisting it.
+                        await self._pub_sub(
+                            ConversationErrorEvent(
+                                source="environment",
+                                code=type(exc.original_exception).__name__,
+                                detail=str(exc.original_exception),
+                            )
+                        )
                     await self.run_state_op(self._mark_error_status_sync)
                 finally:
                     # Backstop for exit paths that skip both branches above
@@ -2149,7 +2164,8 @@ class EventService:
             # call) with the lock released -- both on this worker thread.
             with conversation._state:
                 events = list(conversation._state.events)
-            return controller.on_run_finished(events)
+            with bind_capture(conversation):
+                return controller.on_run_finished(events)
 
         def _user(text: str) -> Message:
             return Message(role="user", content=[TextContent(text=text)])
@@ -2461,8 +2477,9 @@ class EventService:
             self._rerun_requested = False
             self._acp_internal_rerun_requested = False
             await self.run_state_op(self._conversation.pause)
-            # Publish state update after pause to ensure stats are updated
-            await self._publish_state_update()
+            # A pending pause changes no state yet; publishing would wait for the step.
+            if not self._conversation.pause_pending:
+                await self._publish_state_update()
 
     async def interrupt(self, *, internal_acp_rerun: bool = False):
         """Immediately cancel an in-flight async LLM call.

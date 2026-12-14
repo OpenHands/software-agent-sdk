@@ -61,7 +61,20 @@ export type ErrorClassification = AgentServerErrorClassification;
 export type HookExecutionEvent = AgentServerHookExecutionEvent;
 export type HookExecutionEventType = NonNullable<HookExecutionEvent['hook_event_type']>;
 export type LLMCompletionLogEvent = AgentServerLlmCompletionLogEvent;
-export type MessageEvent = AgentServerMessageEvent;
+/**
+ * What kind of message another conversation sent: set by the server next to
+ * `sender` (`conversation:<id hex>`), so clients need not parse the header
+ * line. Older events get it filled in when the server loads them.
+ */
+export type SenderKind =
+  'agent_message' | 'update' | 'reply_to_user' | 'user_message' | 'user_reaction' | 'paused';
+/**
+ * The pinned Agent Server schema predates `sender_kind`; add it here until the
+ * generated schema carries it.
+ */
+export type MessageEvent = AgentServerMessageEvent & {
+  sender_kind?: SenderKind | null;
+};
 export type MessageToolCall = AgentServerMessageToolCall;
 /** Local conversations expose tool observations as opaque JSON values. */
 export type ObservationEvent = Omit<AgentServerObservationEvent, 'observation'> & {
@@ -252,7 +265,8 @@ export interface MessageEditEvent extends BaseEvent {
  * Union type of all conversation events
  */
 export type ConversationEvent =
-  | AgentServerEvent
+  | Exclude<AgentServerEvent, AgentServerMessageEvent>
+  | MessageEvent
   | ReactionEvent
   | AskUserAnswerEvent
   | MessageEditEvent
