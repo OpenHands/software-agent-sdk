@@ -9959,16 +9959,25 @@ class TestACPDataDirIsolation:
         assert data_dir.is_dir()
         assert data_dir.stat().st_mode & 0o777 == 0o700
 
-    def test_gemini_sets_home_to_conversation_root(self, tmp_path):
+    @pytest.mark.parametrize("windows", [False, True])
+    def test_gemini_sets_home_to_conversation_root(self, tmp_path, windows):
         agent = self._agent(["npx", "-y", "@google/gemini-cli", "--acp"])
         state = self._H._state(tmp_path)
         persist = state.persistence_dir
         assert persist is not None
-        with patch.dict("os.environ", {}, clear=True):
+        profile = str(tmp_path / "profile")
+        with (
+            patch.dict("os.environ", {"USERPROFILE": profile}, clear=True),
+            patch.object(acp_agent_module, "_WINDOWS", windows),
+            patch.object(
+                acp_agent_module, "which_on_windows_path", return_value=WINDOWS_NPX
+            ),
+        ):
             env = self._H._run_start(
                 agent, state, conn=self._H._make_conn(agent_name="gemini-cli")
             )
         assert Path(env["HOME"]) == Path(persist) / "acp" / "gemini-cli"
+        assert env["USERPROFILE"] == (env["HOME"] if windows else profile)
 
     def test_disabled_by_default_leaves_home_shared(self, tmp_path):
         # Same codex command, isolation OFF (the default): no CODEX_HOME injected.
@@ -10579,25 +10588,29 @@ def _fake_which(found: dict[str, str]):
     return which, calls
 
 
-def test_spawnable_resolves_bare_name_on_child_path():
-    which, calls = _fake_which({"npx": WINDOWS_NPX})
+def test_spawnable_searches_absolute_child_path_entries_in_order():
+    which, calls = _fake_which({r"C:\nodejs\npx": WINDOWS_NPX})
     with (
         patch.object(acp_agent_module, "_WINDOWS", True),
         patch("shutil.which", which),
     ):
-        assert _spawnable("npx", {"PATH": r"C:\nodejs"}) == WINDOWS_NPX
-    assert calls == [("npx", r"C:\nodejs")]
+        path = r".;bin;\rooted;C:relative;;C:\first;C:\nodejs;C:\last"
+        assert _spawnable("npx", {"PATH": path}) == WINDOWS_NPX
+    assert calls == [(r"C:\first\npx", None), (r"C:\nodejs\npx", None)]
 
 
-def test_spawnable_keeps_directory_and_unresolvable_names():
+def test_spawnable_keeps_explicit_paths_and_rejects_missing_bare_names():
     which, calls = _fake_which({})
     with (
         patch.object(acp_agent_module, "_WINDOWS", True),
         patch("shutil.which", which),
     ):
-        assert _spawnable("bin/codex-acp", {}) == "bin/codex-acp"
-        assert _spawnable("missing-acp", {}) == "missing-acp"
-    assert calls == [("missing-acp", None)]
+        assert _spawnable(r".\codex-acp.cmd", {}) == r".\codex-acp.cmd"
+        with pytest.raises(FileNotFoundError, match="missing-acp"):
+            _spawnable("missing-acp", {"PATH": r"C:\nodejs"})
+        with pytest.raises(FileNotFoundError, match="missing-acp"):
+            _spawnable("missing-acp", {})
+    assert calls == [(r"C:\nodejs\missing-acp", None)]
 
 
 def test_spawnable_is_a_no_op_off_windows():
@@ -10612,9 +10625,10 @@ def test_spawnable_is_a_no_op_off_windows():
 
 @pytest.mark.parametrize("pinned_binary", [False, True])
 def test_codex_preset_spawns_resolved_shim_on_windows(tmp_path, pinned_binary):
-    found = {"npx": WINDOWS_NPX}
+    found = {r"C:\nodejs\npx": WINDOWS_NPX}
     if pinned_binary:
         found["codex-acp"] = WINDOWS_CODEX_ACP
+        found[r"C:\npm\codex-acp"] = WINDOWS_CODEX_ACP
     which, _ = _fake_which(found)
     process = MagicMock()
     process.pid = 54321
@@ -10627,6 +10641,7 @@ def test_codex_preset_spawns_resolved_shim_on_windows(tmp_path, pinned_binary):
     with (
         patch.object(acp_agent_module, "_WINDOWS", True),
         patch("shutil.which", which),
+        patch.dict("os.environ", {"PATH": r"C:\nodejs;C:\npm"}),
     ):
         agent = settings.create_agent()
         agent._executor = AsyncExecutor()
