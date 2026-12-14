@@ -172,7 +172,7 @@ MIN_CONTAINER_CPUS = 0.01
 """The smallest `docker run --cpus` value Docker accepts."""
 
 
-type CondenserKind = Literal["llm_summarizing", "no_op"]
+type CondenserKind = Literal["llm_summarizing", "no_op", "agent_reset"]
 
 
 class CondenserSettings(BaseModel):
@@ -349,6 +349,84 @@ class NoOpCondenserSettings(CondenserSettings):
         return NoOpCondenser()
 
 
+class AgentResetCondenserSettings(CondenserSettings):
+    """Settings for agent-controlled context reset.
+
+    The agent gets advisory context warnings and a ``condense`` tool, and
+    decides itself when to start a fresh context with a message to its future
+    self.
+    """
+
+    max_size: ClassVar[int] = 240  # type: ignore[reportIncompatibleVariableOverride]
+    condenser_kind: Literal["agent_reset"] = Field(  # type: ignore[reportIncompatibleVariableOverride]
+        default="agent_reset",
+        description=(
+            "Discriminator for the condenser settings union. ``'agent_reset'`` "
+            "lets the agent decide when to condense, with the ``condense`` tool."
+        ),
+        json_schema_extra={SETTINGS_METADATA_KEY: SettingsFieldMetadata().model_dump()},
+    )
+    warning_thresholds: list[float] = Field(
+        default_factory=lambda: [0.75, 0.80, 0.85, 0.90],
+        description=(
+            "Fractions of the model's input-token limit at which the agent gets "
+            "an advisory context warning."
+        ),
+        json_schema_extra={
+            SETTINGS_METADATA_KEY: SettingsFieldMetadata(
+                label="Context warning thresholds",
+                prominence=SettingProminence.MINOR,
+                depends_on=("enabled",),
+            ).model_dump()
+        },
+    )
+    emergency_summary: bool = Field(
+        default=True,
+        description=(
+            "When the provider rejects the context as too long, summarize the "
+            "old history with the agent's LLM instead of ending the run."
+        ),
+        json_schema_extra={
+            SETTINGS_METADATA_KEY: SettingsFieldMetadata(
+                label="Emergency summary",
+                prominence=SettingProminence.MINOR,
+                depends_on=("enabled",),
+            ).model_dump()
+        },
+    )
+
+    @field_validator("warning_thresholds")
+    @classmethod
+    def _validate_warning_thresholds(cls, value: list[float]) -> list[float]:
+        from openhands.sdk.context.condenser.agent_reset_condenser import (
+            validate_warning_thresholds,
+        )
+
+        return list(validate_warning_thresholds(tuple(value)))
+
+    def build_condenser(self, llm: LLM) -> CondenserBase | None:
+        """Create a condenser from these settings, or ``None`` if disabled."""
+        if not self.enabled:
+            return None
+
+        from openhands.sdk.context.condenser import (
+            AgentResetCondenser,
+            LLMSummarizingCondenser,
+        )
+
+        hard_condenser = (
+            LLMSummarizingCondenser(
+                llm=llm.model_copy(update={"usage_id": "condenser"})
+            )
+            if self.emergency_summary
+            else None
+        )
+        return AgentResetCondenser(
+            warning_thresholds=tuple(self.warning_thresholds),
+            hard_condenser=hard_condenser,
+        )
+
+
 def _condenser_settings_discriminator(value: Any) -> str:
     """Discriminator for :data:`CondenserSettingsConfig`.
 
@@ -365,7 +443,8 @@ def _condenser_settings_discriminator(value: Any) -> str:
 
 CondenserSettingsConfig = Annotated[
     Annotated[LLMSummarizingCondenserSettings, Tag("llm_summarizing")]
-    | Annotated[NoOpCondenserSettings, Tag("no_op")],
+    | Annotated[NoOpCondenserSettings, Tag("no_op")]
+    | Annotated[AgentResetCondenserSettings, Tag("agent_reset")],
     Discriminator(_condenser_settings_discriminator),
 ]
 """Discriminated union over the condenser-settings variants."""

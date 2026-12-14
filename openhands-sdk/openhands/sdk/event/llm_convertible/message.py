@@ -33,6 +33,14 @@ class MessageEvent(LLMConvertibleEvent):
     llm_message: Message = Field(
         ..., description="The exact LLM message for this message event"
     )
+    unseen_user_message_ids: tuple[EventID, ...] = Field(
+        default=(),
+        exclude_if=lambda ids: not ids,
+        description=(
+            "IDs of user messages logged before this response but after its "
+            "request was prepared. Used to preserve pending input across resets."
+        ),
+    )
     llm_response_id: EventID | None = Field(
         default=None,
         description=(

@@ -130,3 +130,42 @@ class CondensationSummaryEvent(LLMConvertibleEvent):
             role="user",
             content=[TextContent(text=self.summary)],
         )
+
+
+class ContextWarningEvent(LLMConvertibleEvent):
+    """An advisory note that the agent's context window is filling up.
+
+    Emitted by agents whose condenser is ``AgentResetCondenser`` when a warning
+    threshold is first crossed in the current context window. The agent decides
+    whether and when to act on it; the warning itself never condenses anything.
+    """
+
+    source: SourceType = "environment"
+
+    threshold: float = Field(
+        gt=0.0, le=1.0, description="The warning threshold that was crossed."
+    )
+    input_tokens: int = Field(
+        ge=0, description="Estimated input tokens of the next request."
+    )
+    input_limit: int = Field(gt=0, description="The model's input-token limit.")
+
+    @property
+    def text(self) -> str:
+        percent = f"{self.threshold * 100:g}%"
+        return (
+            f"Context warning: the {percent} input-budget threshold has been "
+            f"reached ({self.input_tokens} input tokens / {self.input_limit} "
+            "input-token budget). You need to help your future self and then "
+            "decide when to condense. Your future self will start with the "
+            "message you sent it, so include what it needs to know. "
+            "Save useful state in your notes, then call condense when you are "
+            "ready, with any message you want your future self to receive."
+        )
+
+    def to_llm_message(self) -> Message:
+        return Message(role="user", content=[TextContent(text=self.text)])
+
+    @property
+    def visualize(self) -> Text:
+        return Text(self.text, style="yellow")
