@@ -129,26 +129,52 @@ def card_text(event: ActionEvent) -> tuple[str, str] | None:
 
 
 _CREATES_PULL_REQUEST = re.compile(r"\bgh\s+pr\s+create\b")
+# A REST call on a repository's pull request list (not one pull request) ...
+_PULLS_ENDPOINT = re.compile(r"\brepos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pulls\b(?!/)")
+# ... that sends data, so it creates one: a body (``curl -d``, ``gh api -f``)
+# or an explicit POST. ``-f`` only counts for ``gh api``: for curl it means
+# "fail quietly".
+_POSTS = re.compile(
+    r"(?:^|\s)(?:-d|--data(?:-raw|-binary)?|-F|--field|--raw-field|--input)"
+    r"(?:\s|=|$)|(?:-X|--request|--method)[\s=]*POST\b"
+)
+_GH_API_FIELD = re.compile(r"\bgh\s+api\b.*\s-f(?:\s|=|$)")
+_GETS = re.compile(r"(?:-X|--request|--method)[\s=]*GET\b")
 _PULL_REQUEST_URL = re.compile(
     r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/(\d+)\b"
 )
+_PULL_REQUEST_TOOLS = ("create_pull_request", "create_pr")
+"""Tools that open a pull request: the GitHub MCP server's, and the OpenHands
+app server's MCP server's."""
 
 
 def creates_pull_request(event: ActionEvent) -> bool:
-    """Whether an agent's tool call opens a GitHub pull request: ``gh pr
-    create`` in a shell command, or a tool named for it (the GitHub MCP
-    server's ``create_pull_request``)."""
-    if "create_pull_request" in event.tool_name:
+    """Whether an agent's tool call opens a GitHub pull request: a tool for it
+    (:data:`_PULL_REQUEST_TOOLS`), or a shell command that runs ``gh pr
+    create`` or sends data to ``repos/{owner}/{repo}/pulls`` (``curl``, ``gh
+    api``). A pull request opened any other way, such as from a script, is
+    not seen."""
+    if any(event.tool_name.endswith(name) for name in _PULL_REQUEST_TOOLS):
         return True
     command = getattr(event.action, "command", None)
-    return isinstance(command, str) and bool(_CREATES_PULL_REQUEST.search(command))
+    if not isinstance(command, str):
+        return False
+    if _CREATES_PULL_REQUEST.search(command):
+        return True
+    return bool(
+        _PULLS_ENDPOINT.search(command)
+        and (_POSTS.search(command) or _GH_API_FIELD.search(command))
+        and not _GETS.search(command)
+    )
 
 
-def pull_request_refs(text: str) -> list[str]:
-    """The ``owner/repo#number`` of each GitHub pull request URL in ``text``,
-    in order, once each."""
-    refs = [f"{o}/{r}#{n}" for o, r, n in _PULL_REQUEST_URL.findall(text)]
-    return list(dict.fromkeys(refs))
+def pull_request_ref(text: str) -> str | None:
+    """The ``owner/repo#number`` of the first GitHub pull request URL in
+    ``text``: what a call that opens one pull request returned. Later URLs
+    can be links in the new pull request's own body (the REST API echoes
+    it)."""
+    match = _PULL_REQUEST_URL.search(text)
+    return "{}/{}#{}".format(*match.groups()) if match else None
 
 
 _TURN_ACTIONS_KEPT: Final[int] = 20
@@ -353,8 +379,8 @@ class TurnTracker:
         if event.action_id not in self._pull_request_calls:
             return []
         self._pull_request_calls.discard(event.action_id)
-        refs = pull_request_refs(event.observation.text)
-        return [PullRequestsOpened(refs)] if refs else []
+        ref = pull_request_ref(event.observation.text)
+        return [PullRequestsOpened([ref])] if ref else []
 
     def _state(self, event: ConversationStateUpdateEvent) -> list[TurnSignal]:
         status = _status(event)

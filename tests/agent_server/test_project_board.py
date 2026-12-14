@@ -29,6 +29,7 @@ from openhands.agent_server.project_turns import (
     TurnTracker,
     UserWrote,
     ask_line,
+    creates_pull_request,
 )
 from openhands.agent_server.project_wake import conversation_context
 from openhands.sdk import LLM, Agent
@@ -1461,6 +1462,80 @@ async def test_a_member_records_the_pull_requests_it_opens():
     )
 
     assert store.tags["prs"] == "acme/app#412,acme/lib#9"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh pr create --fill",
+        "cd app && gh pr create -t Fix -b ''",
+        "gh api repos/acme/app/pulls -f head=fix -f base=main -f title=Fix",
+        "gh api --method POST /repos/acme/app/pulls --input pr.json",
+        "curl -s -X POST -H 'Authorization: Bearer $GITHUB_TOKEN' "
+        "https://api.github.com/repos/acme/app/pulls -d @pr.json",
+        "curl -fsSL https://api.github.com/repos/acme/app/pulls --data '{}'",
+    ],
+)
+def test_shell_commands_that_open_a_pull_request(command):
+    assert creates_pull_request(_terminal(command, "c1"))
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh pr view 7",
+        "gh api repos/acme/app/pulls",
+        "gh api -X GET repos/acme/app/pulls -f state=open",
+        "curl -f https://api.github.com/repos/acme/app/pulls",
+        # Commenting on or reviewing one pull request opens none.
+        "gh api repos/acme/app/pulls/7/comments -f body=Thanks",
+        "curl -X POST https://api.github.com/repos/acme/app/pulls/7/reviews -d '{}'",
+    ],
+)
+def test_shell_commands_that_open_no_pull_request(command):
+    assert not creates_pull_request(_terminal(command, "c1"))
+
+
+@pytest.mark.parametrize(
+    ("tool", "opens"),
+    [
+        ("create_pull_request", True),
+        ("github_create_pull_request", True),
+        ("create_pr", True),
+        ("create_pending_pull_request_review", False),
+        ("create_and_submit_pull_request_review", False),
+    ],
+)
+def test_tools_that_open_a_pull_request(tool, opens):
+    assert creates_pull_request(_action(tool, "")) is opens
+
+
+@pytest.mark.asyncio
+async def test_a_pull_request_opened_through_the_rest_api_is_recorded():
+    store = _Tags({"project": "p1"})
+    by_api = _terminal(
+        "curl -s -X POST https://api.github.com/repos/acme/app/pulls -d @pr.json",
+        "c1",
+    )
+    by_cli = _terminal("gh pr create --fill", "c2")
+    # The API echoes the new pull request, its body's links included.
+    reply = json.dumps(
+        {
+            "url": "https://api.github.com/repos/acme/app/pulls/1",
+            "html_url": "https://github.com/acme/app/pull/1",
+            "body": "Follows https://github.com/acme/app/pull/0",
+        }
+    )
+
+    await _feed(
+        _subscriber(store),
+        by_api,
+        _result(by_api, reply),
+        by_cli,
+        _result(by_cli, "https://github.com/acme/app/pull/2\n"),
+    )
+
+    assert store.tags["prs"] == "acme/app#1,acme/app#2"
 
 
 @pytest.mark.asyncio
