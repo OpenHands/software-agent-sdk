@@ -29,6 +29,12 @@ import type {
   UpdateSecretsRequest,
 } from '../models/conversation';
 import type { ConfirmationPolicyBase } from '../types/base';
+import {
+  applyConversationTagPatch,
+  assertConversationTagPatchApplied,
+  type ConversationTagPatch,
+  validateConversationTagPatch,
+} from './conversation-tags';
 import type { AskUserAnswerEvent, ReactionEmoji, ReactionEvent } from '../events/types';
 import type {
   AgentServerBatchEventsResponse,
@@ -604,6 +610,28 @@ export class ConversationClient {
   ): Promise<TConversation> {
     await this.client.patch<Success>(`/api/conversations/${conversationId}`, update);
     return this.getConversation<TConversation>(conversationId);
+  }
+
+  /**
+   * Set (string) or delete (`null`) some tags and resolve with the
+   * conversation as read back; other tags are kept. The server's `PATCH`
+   * replaces all tags, so this reads them, merges `patch` and writes the
+   * result. That is not atomic: another client's edit made in between is lost.
+   * Rejects with `ConversationTagsNotAppliedError` when the read-back does not
+   * show an edit, such as a server-owned Projects tag.
+   */
+  async updateConversationTags(
+    conversationId: string,
+    patch: ConversationTagPatch
+  ): Promise<ConversationInfo> {
+    validateConversationTagPatch(patch);
+    const current = await this.getConversation(conversationId);
+    if (Object.keys(patch).length === 0) return current;
+    const updated = await this.updateConversation(conversationId, {
+      tags: applyConversationTagPatch(current.tags ?? {}, patch),
+    });
+    assertConversationTagPatchApplied(patch, updated.tags ?? {});
+    return updated;
   }
 
   close(): void {
