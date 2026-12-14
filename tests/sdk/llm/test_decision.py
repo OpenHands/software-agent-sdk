@@ -35,7 +35,11 @@ from openhands.sdk.llm.exceptions import (
     LLMServiceUnavailableError,
     LLMTimeoutError,
 )
-from openhands.sdk.trajectory.capture import TrajectoryCapture, bind_capture
+from openhands.sdk.trajectory.capture import (
+    TrajectoryCapture,
+    bind_capture,
+    record_request,
+)
 from openhands.sdk.trajectory.journal import SPOOL_ENV, iter_rows
 
 
@@ -544,6 +548,7 @@ class ScriptedDecisionModel(DecisionModel):
         return self._next("asend", state, questions)
 
     def _next(self, method, state, questions):
+        record_request({"model": self.model}, "decision")
         self._calls.append((method, state, dict(questions)))
         step = self._script.popleft()
         if isinstance(step, Exception):
@@ -1127,15 +1132,31 @@ def test_unknown_answer_type_from_litellm_is_rejected():
 
 
 @pytest.mark.parametrize("cost", [0.0, -1.0])
-def test_zero_or_negative_cost_is_not_added_to_metrics(lmnr_exporter, cost):
+def test_zero_or_negative_cost_is_not_recorded(
+    lmnr_exporter, monkeypatch, tmp_path, cost
+):
     from lmnr import Laminar
 
     model = _scripted(CUSTOM_REPLY.model_copy(update={"cost": cost}))
+    monkeypatch.setenv(SPOOL_ENV, str(tmp_path))
+    cid = uuid4()
+    capture = TrajectoryCapture.for_conversation(str(cid), resumed=False)
+    assert capture is not None
+    try:
+        with bind_capture(capture), Laminar.start_as_current_span(name="agent-step"):
+            model.decide("x", QUESTIONS)
+    finally:
+        capture.close()
 
-    with Laminar.start_as_current_span(name="agent-step"):
-        result = model.decide("x", QUESTIONS)
-
-    assert result.metrics.accumulated_cost == 0
+    assert not model.metrics.costs
+    (path,) = (tmp_path / cid.hex).glob("*.sqlite3")
+    (end,) = [
+        row["data"]
+        for row in map(json.loads, iter_rows(path))
+        if row["kind"] == "attempt_end"
+    ]
+    assert end["cost"] is None
+    assert end["cost_basis"] is None
     (span,) = _decision_spans(lmnr_exporter, "decision.acme-decider")
     assert "gen_ai.usage.cost" not in _attrs(span)
 

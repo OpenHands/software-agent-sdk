@@ -484,7 +484,7 @@ def test_zero_header_and_usage_charge_remain_separate(provider, tmp_path, spool)
     assert end["reported_usage_cost"] == 0.003
 
 
-@pytest.mark.parametrize("conflict", ["other_response", "two_totals"])
+@pytest.mark.parametrize("conflict", ["other_response", "counter_decreased"])
 def test_unbound_stream_usage_stays_unknown(provider, tmp_path, spool, conflict):
     conversation_id = uuid4()
     reply = streamed_reply("ok")
@@ -494,7 +494,9 @@ def test_unbound_stream_usage_stays_unknown(provider, tmp_path, spool, conflict)
     if conflict == "other_response":
         reply.chunks.append({**chunk, "id": "different-id"})
     else:
-        reply.chunks.extend([chunk, {**chunk, "usage": {**usage, "prompt_tokens": 9}}])
+        reply.chunks.extend(
+            [chunk, {**chunk, "usage": {**usage, "completion_tokens": 0}}]
+        )
     provider.script(reply)
     with opened(provider, tmp_path, conversation_id, stream=True) as conversation:
         conversation.send_message("Hi.")
@@ -505,10 +507,48 @@ def test_unbound_stream_usage_stays_unknown(provider, tmp_path, spool, conflict)
     assert end["status"] == "completed"
     assert end["reported_usage"] is None
     assert end["stream_id_conflict"] is (conflict == "other_response")
-    assert end["stream_usage_conflict"] is (conflict == "two_totals")
+    assert end["stream_usage_conflict"] is (conflict == "counter_decreased")
     if conflict == "other_response":
         assert end["provider_response_id"] is None
         assert end["provider_model"] is None
+
+
+@pytest.mark.parametrize("blank_id", ["", " "])
+def test_stream_accepts_blank_initial_id_and_cumulative_usage(
+    provider, tmp_path, spool, blank_id
+):
+    conversation_id = uuid4()
+    reply = streamed_reply("ok")
+    assert reply.chunks is not None
+    reply.chunks.insert(0, {**reply.chunks[0], "id": blank_id, "choices": []})
+    for completion in (1, 2, 3):
+        reply.chunks.append(
+            {
+                **reply.chunks[-1],
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": 7,
+                    "completion_tokens": completion,
+                    "total_tokens": 7 + completion,
+                    "cost": completion / 1000,
+                },
+            }
+        )
+    provider.script(reply)
+    with opened(provider, tmp_path, conversation_id, stream=True) as conversation:
+        conversation.send_message("Hi.")
+        conversation.run()
+
+    (end,) = [
+        r["data"]
+        for r in rows(journals(spool, conversation_id)[0])
+        if r["kind"] == "attempt_end"
+    ]
+    assert end["provider_response_id"] == "chatcmpl-s"
+    assert end["reported_usage"] == {"prompt_tokens": 7, "completion_tokens": 3}
+    assert end["reported_usage_cost"] == 0.003
+    assert not end["stream_id_conflict"]
+    assert not end["stream_usage_conflict"]
 
 
 def test_configured_rates_do_not_replace_reported_evidence(provider, tmp_path, spool):
@@ -973,6 +1013,33 @@ def test_oversized_rows_in_flight_do_not_disable_smaller_rows(spool, monkeypatch
         "event",
         "capture_end",
     ]
+
+
+@pytest.mark.parametrize(
+    ("kind", "ids"),
+    [
+        ("tool_start", {"action_id": "a", "tool_call_id": "call"}),
+        ("tool_result", {"action_id": "a", "tool_call_id": "call"}),
+        ("child_operation", {"action_id": "a", "child_conversation_id": "child"}),
+    ],
+)
+def test_gap_preserves_tool_and_child_links(spool, kind, ids):
+    conversation_id = uuid4()
+    capture = open_capture(conversation_id)
+    capture._writer.submit(Row(kind, {**ids, "payload": object()}))
+    capture.close()
+
+    (gap,) = [
+        r["data"]
+        for r in rows(journals(spool, conversation_id)[0])
+        if r["kind"] == "capture_gap"
+    ]
+    assert gap == {
+        "kind": "row_unencodable",
+        "row_kind": kind,
+        "error_type": "TypeError",
+        **ids,
+    }
 
 
 def test_queue_overflow_stops_the_capture(spool, monkeypatch):

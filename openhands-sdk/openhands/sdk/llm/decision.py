@@ -441,8 +441,8 @@ class DecisionModel(BaseModel, RetryMixin):
             )
             if usage is not None
             else None,
-            charge,
-            cost_basis=basis if charge is not None else None,
+            cost,
+            cost_basis=basis if cost is not None else None,
         )
         if usage is not None:
             self._metrics.add_token_usage(

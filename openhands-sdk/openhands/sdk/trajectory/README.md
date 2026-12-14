@@ -106,7 +106,8 @@ stored rows are identical:
 | `tool_batch_interrupted` | `pending_action_ids`: actions without a result when the batch was interrupted |
 | `tool_late_result` | `action_id`: its completion arrived after the interrupt and was discarded |
 | `child_operation` | `child_conversation_id`, `action_id` (the tool call that started it, if any), `configured_model`, initial checkpoint |
-| `capture_gap` | `kind`, `error_type`, for replaced rows `row_kind`, for `row_rejected` the HTTP `status`, for `journal_lost` the `lost_capture_id` |
+| `child_close` | `conversation_id` (the delegated conversation), closing checkpoint |
+| `capture_gap` | `kind`, `error_type`, for replaced rows `row_kind` and available action, tool call, or child conversation IDs, for `row_rejected` the HTTP `status`, for `journal_lost` the `lost_capture_id` |
 
 `cost_source` is `provider_header`, `usage_or_pricing` (a cost the provider
 reported in usage, or LiteLLM pricing), `configured_token_rates`,
@@ -126,9 +127,10 @@ load, requested model in `params`, and reply model may legitimately differ.
 `provider_response_id` and `provider_model` preserve the provider's labels
 when the observed reply can be matched to the adapter response.
 
-The initial checkpoint on `capture_start`, `child_operation` or
-`unclean_reopen` uses the closing checkpoint's field names prefixed with
-`initial_`. Compare the previous close with each load. After an event file
+The initial checkpoint on `capture_start` or `child_operation` uses the closing
+checkpoint's field names prefixed with `initial_`. The parent closes with
+`capture_end` and a delegated conversation closes with `child_close`.
+Compare the previous close with each load. After an event file
 is lost, the surviving events can change index on reload. Use `event_seq`
 to order them across captures. Compare `event_index` with `initial_event_count`
 and `event_count` within one load. A clean close can follow a failed run.
@@ -143,8 +145,9 @@ Concatenate a stream's rows in journal order and check
 each `offset` and the final `fragment_count`. The writer receives a batch
 every 128 chunks, near 1 MiB, or on a chunk arriving after two seconds.
 Older captures have one row without an offset and can truncate at 4096.
-`stream_id_conflict` flags inconsistent observed chat IDs. Conflicting
-model labels or usage reports set `stream_model_conflict` or
+`stream_id_conflict` flags distinct non-blank observed chat IDs. The last
+usage report is used if the reported counters did not decrease. Conflicting
+model labels or decreasing counters set `stream_model_conflict` or
 `stream_usage_conflict` and leave the affected provider fields unknown.
 
 `usage` and `cost` are the SDK's accounting values. They can include

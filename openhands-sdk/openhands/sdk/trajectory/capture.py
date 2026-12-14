@@ -193,6 +193,8 @@ class TrajectoryCapture:
     def close(self, state: ConversationState | None = None) -> None:
         if self._conversation_id is None:
             self._writer.close(_checkpoint(state))
+        else:
+            self._record("child_close", _checkpoint(state))
 
     def _record(
         self, kind: str, data: dict[str, Any], row_id: str | None = None

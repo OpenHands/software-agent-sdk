@@ -1,6 +1,6 @@
 import json
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from weakref import WeakMethod
 
@@ -24,6 +24,7 @@ class ChatTransport:
     _id_conflict: bool = False
     _model_conflict: bool = False
     _usage_conflict: bool = False
+    _stream_counts: dict[str, int] = field(default_factory=dict)
 
     def observe_request(self, kwargs: dict[str, Any]) -> dict[str, Any]:
         if kwargs.get("stream"):
@@ -78,12 +79,11 @@ class ChatTransport:
         stream.chunk_creator = observe
 
     def _observe_chunk(self, chunk: ChatCompletionChunk) -> None:
-        if not isinstance(chunk.id, str) or not chunk.id:
-            self._id_conflict = True
-        elif self._response_id is None:
-            self._response_id = chunk.id
-        elif self._response_id != chunk.id:
-            self._id_conflict = True
+        if isinstance(chunk.id, str) and chunk.id.strip():
+            if self._response_id is None:
+                self._response_id = chunk.id
+            elif self._response_id != chunk.id:
+                self._id_conflict = True
         if isinstance(chunk.model, str) and chunk.model:
             if self._model is None:
                 self._model = chunk.model
@@ -92,12 +92,23 @@ class ChatTransport:
         if chunk.usage is None:
             return
         usage = chunk.usage.model_dump(exclude_unset=True, warnings=False)
-        if self._usage is not None and usage != self._usage:
+        counts = reported_token_fields(usage, responses=False, primary_zero=True)
+        total = usage.get("total_tokens")
+        if type(total) is int and total >= 0:
+            counts["total_tokens"] = total
+        if not counts and reported_usage_cost(usage) is None:
+            return
+        if any(
+            value < self._stream_counts.get(key, 0) for key, value in counts.items()
+        ):
             self._usage_conflict = True
+        self._stream_counts.update(counts)
         self._usage = usage
         self._source = "chat_stream_usage"
 
     def bind(self, response_id: str) -> ProviderUsage | None:
+        if self._source == "chat_stream_usage" and not response_id.strip():
+            response_id = self._response_id or ""
         mismatch = self._response_id and response_id != self._response_id
         if self._id_conflict or (mismatch and self._source != "raw_chat_usage"):
             return ProviderUsage(

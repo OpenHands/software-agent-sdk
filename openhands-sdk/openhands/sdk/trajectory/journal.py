@@ -177,6 +177,9 @@ def _replacement(row: Row, reason: str, error_type: str | None = None) -> Row:
     for key in (
         "conversation_id",
         "attempt_id",
+        "action_id",
+        "tool_call_id",
+        "child_conversation_id",
         "event_index",
         "event_seq",
         "offset",
