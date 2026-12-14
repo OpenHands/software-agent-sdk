@@ -1041,7 +1041,7 @@ Preconditions:
   control-agent-server ws stop qa-f31-full --run "$FD" --kinds ConversationStateUpdateEvent --contains '"execution_status": "error"' \
     --expect-min 1 --wait 15 --save F31.full-disk-run/error-status
   control-agent-server api GET /server_info --run "$FD" --expect 200
-  control-agent-server api GET "/api/conversations/$FC" --run "$FD" --expect 200 --quiet --save F31.full-disk-run/get-while-full
+  control-agent-server api GET "/api/conversations/$FC" --run "$FD" --expect 200 --check execution_status eq running --quiet --save F31.full-disk-run/get-while-full
   control-agent-server api GET "/api/conversations/$FC/events/count" --run "$FD" --query kind=ConversationErrorEvent --check . eq 0
   control-agent-server api GET "/api/conversations/$FC/events/search" --run "$FD" --query limit=100 --check items not-contains QA_F31_LOST_REPLY --quiet
   rm "$FULL/filler.bin"
@@ -1141,7 +1141,6 @@ Preconditions:
 - When the conversations disk fills during a run (`ENOSPC`), the `error`
   status and the `ConversationErrorEvent` reach the events socket only: the
   error event is not stored, and `GET` reads the last snapshot that could
-  be saved, so it keeps saying `running` while the disk is full and after
-  space is freed, until the next state save (the next run)
+  be saved, so it keeps saying `running` while the disk is full
   (`F31.full-disk-run`). Watch the socket, not `GET`, to see such a
   failure.

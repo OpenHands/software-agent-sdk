@@ -1201,7 +1201,6 @@ EOF
   the workspace; while archived, proxied routes, `/run`, reprovision and a
   create with the same id are 409. Unarchive starts nothing (still
   `missing`); a reprovision then brings the runtime and the file back.
-  Not yet run on a machine with Docker.
 - **Search at scale (`F04.search-at-scale`).** Its own run, so the 2,000
   conversations stay out of the main catalog. A helper seeds them over
   `POST /api/conversations` (eight at a time, offline agent, no first
@@ -1421,8 +1420,7 @@ EOF
   so a client that needs all of them queries both partitions. While
   archived, only catalog reads (GET, the batch get, search, count), event
   reads (search, count, get), archive, unarchive and DELETE work; PATCH
-  (title and tags) is 404 too, so unarchive before renaming. An events
-  socket opened before the archive is not closed by it.
+  (title and tags) is 404 too, so unarchive before renaming.
 - A create that reuses an archived conversation's id is 409, not the 200
   of `F04.create-idempotent`; unarchive first. Unarchive starts nothing:
   the next message or `/run` loads the conversation.
