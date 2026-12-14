@@ -36,6 +36,7 @@ from openhands.workspace import AgentSandboxWorkspace
 
 WARMPOOL = os.environ.get("AGENT_SANDBOX_WARMPOOL", "openhands-pool")
 NAMESPACE = os.environ.get("AGENT_SANDBOX_NAMESPACE", "default")
+SESSION_API_KEY = os.environ["AGENT_SANDBOX_SESSION_API_KEY"]
 
 
 def main() -> None:
@@ -50,7 +51,9 @@ def main() -> None:
     )
     register_default_tools(enable_browser=False)
 
-    with AgentSandboxWorkspace(warmpool=WARMPOOL, namespace=NAMESPACE) as ws:
+    with AgentSandboxWorkspace(
+        warmpool=WARMPOOL, namespace=NAMESPACE, api_key=SESSION_API_KEY
+    ) as ws:
         print("connected:", ws.host)
         agent = Agent(
             llm=llm,

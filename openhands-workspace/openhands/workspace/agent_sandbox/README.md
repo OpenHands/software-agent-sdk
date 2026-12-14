@@ -29,7 +29,13 @@ client used to create and manage the sandbox.
 2. A `SandboxTemplate` running the agent server, and a `SandboxWarmPool` that
    references it. Ready-to-apply manifests live in [`deploy/`](deploy/):
 
+   The agent server only binds all interfaces when a session API key is set, so
+   create the Secret the template reads first:
+
    ```bash
+   export AGENT_SANDBOX_SESSION_API_KEY="$(openssl rand -hex 32)"
+   kubectl create secret generic openhands-agent-server \
+     --from-literal=session-api-key="$AGENT_SANDBOX_SESSION_API_KEY"
    kubectl apply -f deploy/sandboxtemplate.yaml
    kubectl apply -f deploy/sandboxwarmpool.yaml
    ```
@@ -37,11 +43,17 @@ client used to create and manage the sandbox.
 ## Usage
 
 ```python
+import os
+
 from openhands.sdk import Conversation
 from openhands.tools.preset.default import get_default_agent
 from openhands.workspace import AgentSandboxWorkspace
 
-with AgentSandboxWorkspace(warmpool="openhands-pool", namespace="default") as workspace:
+with AgentSandboxWorkspace(
+    warmpool="openhands-pool",
+    namespace="default",
+    api_key=os.environ["AGENT_SANDBOX_SESSION_API_KEY"],
+) as workspace:
     result = workspace.execute_command("echo hello && pwd")
     print(result.stdout)
 
@@ -55,9 +67,14 @@ with AgentSandboxWorkspace(warmpool="openhands-pool", namespace="default") as wo
 * `connection="port_forward"` (default) spawns `kubectl port-forward` to the pod.
   This works from a laptop against local kind or minikube, and against any cluster
   your kubeconfig can reach. `host_port` picks a free local port for you.
+* `connection="in_cluster"` connects to the claimed pod's IP, read from the
+  Sandbox status after the claim and again after each resume. Use it when the
+  caller runs inside the cluster. The controller's default NetworkPolicy admits
+  only the `sandbox-router`, so add an `ingress` rule for the caller to the
+  template's `networkPolicy` (see the comment in
+  [`deploy/sandboxtemplate.yaml`](deploy/sandboxtemplate.yaml)).
 * `connection="direct"` means you supply `host` yourself: a `sandbox-router` or
-  Gateway URL, or the in-cluster DNS name when OpenHands runs in the cluster. No
-  port-forward is started.
+  Gateway URL. No port-forward is started.
 
 ### Testing
 
