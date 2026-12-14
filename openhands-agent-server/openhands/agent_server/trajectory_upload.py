@@ -18,6 +18,7 @@ from openhands.sdk.trajectory.journal import (
     lock,
     progress,
     read_rows,
+    rejected,
     set_aside,
 )
 
@@ -35,6 +36,7 @@ _FLUSH_RETRY_SECONDS = 0.2
 _CONCURRENCY = 4
 _MAX_ROWS = 1000
 _MAX_BYTES = 4 * 1024 * 1024
+_REFUSED = (403, 413, 422)
 _TIMEOUT = httpx.Timeout(60.0, connect=10.0)
 
 
@@ -48,6 +50,8 @@ class _Capture:
     sent_at: float = field(default_factory=time.monotonic)
     retry_at: float = 0.0
     failures: int = 0
+    max_rows: int = 0
+    refused: int | None = None
     backlog: bool = False
     ended: bool = False
     gone: bool = False
@@ -222,7 +226,7 @@ class TrajectoryUploader:
             if not capture.gone and capture.acked and last_seq < capture.acked:
                 logger.error(
                     "Cloud holds rows 1..%d of %s but the journal ends at %d: "
-                    "setting it aside, never to be sent again",
+                    "setting it aside; its writer goes on in a new capture",
                     capture.acked,
                     capture.path,
                     last_seq,
@@ -239,7 +243,9 @@ class TrajectoryUploader:
                 return
             assert capture.acked is not None
             first = capture.acked + 1
-            body = await asyncio.to_thread(_batch, capture.path, first)
+            body = await asyncio.to_thread(
+                _batch, capture.path, first, capture.max_rows, capture.refused
+            )
             if await self._send(capture, first=first, body=body):
                 capture.sent_at = time.monotonic()
             elif not capture.gone:
@@ -247,7 +253,7 @@ class TrajectoryUploader:
 
     async def _set_aside(self, capture: _Capture) -> None:
         capture.seen = capture.stamp
-        if await asyncio.to_thread(set_aside, capture.path, "held"):
+        if await asyncio.to_thread(set_aside, capture.path, "held", held_ok=True):
             self._captures.pop(capture.path, None)
 
     async def _send(
@@ -273,10 +279,26 @@ class TrajectoryUploader:
             capture.acked = acked
             capture.backlog = status == 409 or acked < capture.last_seq
             capture.failures = 0
+            capture.refused = None
+            capture.max_rows *= 2
+            if capture.max_rows >= _MAX_ROWS:
+                capture.max_rows = 0
             return status == 200
         if status == 410:
             capture.gone = True
             logger.info("Cloud stopped the trajectory upload of %s", capture.path)
+        elif first is not None and status in _REFUSED and capture.refused is None:
+            rows = body.count(b"\n")
+            logger.warning(
+                "Cloud refused rows %d..%d of %s: %d",
+                first,
+                first + rows - 1,
+                capture.path,
+                status,
+            )
+            capture.max_rows = rows // 2 or 1
+            capture.refused = status if rows == 1 else None
+            capture.backlog = True
         elif 400 <= status < 500 and status not in (401, 403, 409, 429):
             logger.error(
                 "Cloud rejected the trajectory rows of %s: %d %s",
@@ -344,8 +366,11 @@ def _unacked(capture: _Capture) -> bool:
     return capture.acked is None or last_seq > capture.acked
 
 
-def _batch(path: Path, first: int) -> bytes:
-    rows = read_rows(path, first, max_rows=_MAX_ROWS, max_bytes=_MAX_BYTES)
+def _batch(path: Path, first: int, max_rows: int, refused: int | None) -> bytes:
+    """Read the rows from ``first``; a refused row is sent as a gap instead."""
+    rows = read_rows(path, first, max_rows=max_rows or _MAX_ROWS, max_bytes=_MAX_BYTES)
+    if refused is not None:
+        rows = [rejected(row, refused) for row in rows[:1]]
     return b"".join(row + b"\n" for row in rows)
 
 

@@ -29,6 +29,7 @@ import socket
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 import warnings
 from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -37,7 +38,7 @@ from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, NoReturn
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlparse
 
 import httpx
 import psutil
@@ -2718,7 +2719,36 @@ def fixture_mcp_server(run: Run, name: str) -> dict[str, Any]:
 
 
 def serve_http_sink(port: int, out: Path) -> None:
-    """Hidden helper process: record every request as one JSONL line."""
+    """Hidden helper process: record every request as one JSONL line.
+
+    With QA_SINK_TRAJECTORY set it answers as a trajectory receiver (protocol
+    v1: GET gives the stored head, POST ?first=N stores the rows that follow
+    it); with QA_SINK_REFUSE set, a request whose body contains that text gets
+    a 403 HTML page, as an edge WAF in front of Cloud answers.
+    """
+    trajectory = bool(os.environ.get("QA_SINK_TRAJECTORY"))
+    refuse = os.environ.get("QA_SINK_REFUSE", "").encode()
+    heads: dict[str, int] = {}
+    heads_lock = threading.Lock()
+
+    def receive(method: str, path: str, raw: bytes) -> tuple[int, bytes, str]:
+        if refuse and refuse in raw:
+            return 403, b"<html>Forbidden</html>", "text/html"
+        if not trajectory:
+            status = int(os.environ.get("QA_SINK_STATUS", "200"))
+            reply = os.environ.get("QA_SINK_BODY", '{"ok": true}').encode()
+            return status, reply, "application/json"
+        url = urlparse(path)
+        with heads_lock:
+            head = heads.get(url.path, 0)
+            if method == "POST":
+                first = int(parse_qs(url.query).get("first", ["0"])[0])
+                rows = raw.count(b"\n")
+                if first != head + 1:
+                    reply = json.dumps({"acked_through": head}).encode()
+                    return 409, reply, "application/json"
+                head = heads[url.path] = head + rows
+        return 200, json.dumps({"acked_through": head}).encode(), "application/json"
 
     class Handler(BaseHTTPRequestHandler):
         def _record(self) -> None:
@@ -2728,6 +2758,7 @@ def serve_http_sink(port: int, out: Path) -> None:
                 body: Any = json.loads(raw) if raw else None
             except ValueError:
                 body = raw.decode(errors="replace")
+            status, reply, content_type = receive(self.command, self.path, raw)
             entry = {
                 "at": now_iso(),
                 "method": self.command,
@@ -2735,15 +2766,12 @@ def serve_http_sink(port: int, out: Path) -> None:
                 "headers": dict(self.headers.items()),
                 "body": body,
             }
-            status = int(os.environ.get("QA_SINK_STATUS", "200"))
-            reply = os.environ.get("QA_SINK_BODY", '{"ok": true}').encode()
-            if os.environ.get("QA_SINK_MODE") == "trajectory":
-                status, reply = trajectory_reply(self.command, self.path, raw, entry)
-            entry["status"] = status
+            if trajectory or refuse:
+                entry["status"] = status
             with out.open("a") as handle:
                 handle.write(json.dumps(entry, default=str) + "\n")
             self.send_response(status)
-            self.send_header("content-type", "application/json")
+            self.send_header("content-type", content_type)
             self.send_header("content-length", str(len(reply)))
             self.end_headers()
             self.wfile.write(reply)
@@ -2756,65 +2784,14 @@ def serve_http_sink(port: int, out: Path) -> None:
     ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
 
 
-TRAJECTORY_HEADS: dict[str, int] = {}
-TRAJECTORY_LOCK = __import__("threading").Lock()
-TRAJECTORY_PATH = re.compile(
-    r"^(?P<capture>/trajectories/[0-9a-f]{32}/[0-9a-f]{32})(\?.*)?$"
-)
-
-
-def trajectory_reply(
-    method: str, path: str, raw: bytes, entry: dict[str, Any]
-) -> tuple[int, bytes]:
-    """The Cloud trajectory receiver's contract (openhands/sdk/trajectory/README.md).
-
-    GET answers the stored head; POST ?first=N stores rows N.. when N is the
-    head + 1 (200) and otherwise answers 409 with the head, so the sender
-    re-batches. Rows are read only for their `seq`.
-    """
-    match = TRAJECTORY_PATH.match(path)
-    if not match:
-        return 404, b'{"detail": "not a trajectory capture path"}'
-    with TRAJECTORY_LOCK:
-        return _trajectory_reply(method, match, raw, entry)
-
-
-def _trajectory_reply(
-    method: str, match: re.Match[str], raw: bytes, entry: dict[str, Any]
-) -> tuple[int, bytes]:
-    capture = match.group("capture")
-    head = TRAJECTORY_HEADS.get(capture, 0)
-    if method == "POST":
-        query = dict(
-            part.split("=", 1)
-            for part in (match.group(2) or "?")[1:].split("&")
-            if "=" in part
-        )
-        try:
-            first = int(query.get("first", ""))
-            seqs = [json.loads(line)["seq"] for line in raw.splitlines()]
-        except (ValueError, KeyError, TypeError):
-            entry["trajectory"] = {"rejected": True}
-            return 422, b'{"detail": "malformed batch"}'
-        entry["trajectory"] = {"first": first, "rows": len(seqs)}
-        entry["body"] = [
-            maybe_json(line.decode(errors="replace")) for line in raw.splitlines()
-        ]
-        if first != head + 1 or seqs != list(range(first, first + len(seqs))):
-            entry["trajectory"]["acked_through"] = head
-            return 409, json.dumps({"acked_through": head}).encode()
-        head = first + len(seqs) - 1
-        TRAJECTORY_HEADS[capture] = head
-    entry.setdefault("trajectory", {})["acked_through"] = head
-    return 200, json.dumps({"acked_through": head}).encode()
-
-
 def start_http_sink(
     run: Run,
     name: str,
     status: int = 200,
     body: str | None = None,
-    mode: str = "record",
+    *,
+    trajectory: bool = False,
+    refuse: str | None = None,
 ) -> dict[str, Any]:
     for proc in run.processes():
         if proc.get("name") == name and not proc.get("stopped_at"):
@@ -2839,7 +2816,8 @@ def start_http_sink(
             **os.environ,
             "QA_SINK_STATUS": str(status),
             "QA_SINK_BODY": body or '{"ok": true}',
-            "QA_SINK_MODE": mode,
+            "QA_SINK_TRAJECTORY": "1" if trajectory else "",
+            "QA_SINK_REFUSE": refuse or "",
         },
     )
     deadline = time.monotonic() + 10
@@ -2849,7 +2827,7 @@ def start_http_sink(
     run.data.setdefault("processes", []).append(
         {
             "name": name,
-            "kind": "http-sink" if mode == "record" else f"{mode}-sink",
+            "kind": "http-sink",
             "pid": process.pid,
             "pgid": os.getpgid(process.pid),
             "url": url,
@@ -3461,15 +3439,14 @@ def cmd_fixture(args: argparse.Namespace) -> dict[str, Any]:
             raise SystemExit(0)
         return {"ok": True, "kind": args.kind, **info}
     if args.kind == "http-sink":
-        info = start_http_sink(run, args.name or "sink", args.status, args.body)
-        if args.print_path:
-            print(info["url"])
-            raise SystemExit(0)
-        return {"ok": True, "kind": args.kind, **info}
-    if args.kind == "trajectory-sink":
-        info = start_http_sink(run, args.name or "trajectories", mode="trajectory")
-        info.pop("config_json", None)
-        info["env"] = {"OPENHANDS_TRAJECTORY_CLOUD_URL": info["url"]}
+        info = start_http_sink(
+            run,
+            args.name or "sink",
+            args.status,
+            args.body,
+            trajectory=args.trajectory,
+            refuse=args.refuse,
+        )
         if args.print_path:
             print(info["url"])
             raise SystemExit(0)
@@ -6658,8 +6635,7 @@ Without --body-json agent fields, the agent comes from GET /api/settings
   {CLI} fixture canvas-app --name qa-backend --backend ok   # plus backend/linux.tar.gz with its sha256 in the manifest
   {CLI} fixture http-sink --name telemetry          # records every request; `sink read --name telemetry`
   {CLI} fixture http-sink --name creds --body '{{"token": "qa"}}' --status 200
-  TRJ=$({CLI} fixture trajectory-sink --name qa-trj --print-path)   # acknowledges journal uploads like Cloud
-  {CLI} launch --new --env "OPENHANDS_TRAJECTORY_SPOOL=$PWD/spool" --env "OPENHANDS_TRAJECTORY_CLOUD_URL=$TRJ"
+  {CLI} fixture http-sink --name cloud --trajectory --refuse QA_WAF   # trajectory receiver behind a WAF
   {CLI} fixture llm-stub --name qa-stub --step 'tool:finish:{{"message":"done"}}'
   {CLI} fixture llm-stub --name qa-stub --step status:500      # rewrites the script of a running stub
   {CLI} fixture llm-stub --name qa-slow --step 'hang:20:Slow title'   # replies 'Slow title' after 20 s
@@ -6676,26 +6652,17 @@ hangs, an exact tool call); happy paths use a real model. Its requests are
 readable with `sink read --name <stub>`; each record holds the request's
 path, body and headers (`Authorization` and API-key headers left out).
 
-trajectory-sink is the trajectory receiver's protocol on 127.0.0.1: `GET
-/trajectories/<conversation hex>/<capture hex>` answers `{{"acked_through": M}}`
-(0 when nothing is stored); `POST ...?first=N` with NDJSON rows N..L stores
-them and answers 200 `{{"acked_through": L}}` when N is M+1, else 409 with M;
-a body that is not NDJSON rows with a `seq` is 422. Point a server at it with
-`OPENHANDS_TRAJECTORY_CLOUD_URL`. Each request is recorded for `sink read`
-like an http-sink, with the parsed rows as `body` and `trajectory` holding
-`first`, `rows` and the `acked_through` it answered.""",
+http-sink --trajectory answers as a trajectory receiver (protocol v1 in
+openhands-sdk/openhands/sdk/trajectory/README.md): per URL path, GET answers
+200 {{"acked_through": M}}, and POST ?first=N stores its rows and answers 200
+with the new M when N is M+1, else 409 with M. --refuse TEXT answers 403 with
+an HTML page to any request whose body contains TEXT, as an edge WAF does.
+With either, each record also holds the reply's `status`.""",
         cmd_fixture,
     )
     p.add_argument(
         "kind",
-        choices=[
-            *sorted(FIXTURES),
-            "canvas-app",
-            "http-sink",
-            "trajectory-sink",
-            "llm-stub",
-            "list",
-        ],
+        choices=[*sorted(FIXTURES), "canvas-app", "http-sink", "llm-stub", "list"],
     )
     p.add_argument("--name")
     p.add_argument("--print-path", action="store_true")
@@ -6706,6 +6673,16 @@ like an http-sink, with the parsed rows as `body` and `trajectory` holding
     )
     p.add_argument("--status", type=int, default=200, help="http-sink reply status")
     p.add_argument("--body", help="http-sink reply body (JSON text)")
+    p.add_argument(
+        "--trajectory",
+        action="store_true",
+        help="http-sink: answer as a trajectory receiver (acked_through per path)",
+    )
+    p.add_argument(
+        "--refuse",
+        metavar="TEXT",
+        help="http-sink: answer 403 (HTML) to a request whose body contains TEXT",
+    )
     p.add_argument(
         "--step",
         action="append",

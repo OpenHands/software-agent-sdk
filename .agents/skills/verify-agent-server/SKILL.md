@@ -154,10 +154,11 @@ control-agent-server stop                       # stops only this run; evidence 
   A status step can include a provider error body, for example
   `--step 'status:429:{"error":{"message":"Quota exceeded","type":"insufficient_quota","code":"insufficient_quota"}}'`,
   so quota exhaustion and transient rate limiting can be distinguished.
-  `fixture trajectory-sink` is a local receiver for trajectory journal
-  uploads that speaks the Cloud protocol (`acked_through`, 409 when a batch
-  does not start where it left off): point `OPENHANDS_TRAJECTORY_CLOUD_URL`
-  at it and read what arrived with `sink read`.
+  `fixture http-sink --trajectory` is a local receiver for trajectory
+  journal uploads that speaks the Cloud protocol (`acked_through`, 409 when
+  a batch does not start where it left off; `--refuse TEXT` adds an edge
+  WAF's 403): point `OPENHANDS_TRAJECTORY_CLOUD_URL` at it and read what
+  arrived with `sink read`.
   A recipe-local process that later bullets use (an HTTP fixture server, a
   proxy) runs under `helper start --name NAME -- CMD`, not `CMD &`: `map run`
   ends each bullet's process group when the bullet ends.
