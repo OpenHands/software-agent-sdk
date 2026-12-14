@@ -4647,6 +4647,18 @@ export type CombinedMarketplaceCatalog = {
  */
 export type Condensation = {
   /**
+   * Chars After
+   *
+   * Character length of the replacement summary after condensation.
+   */
+  chars_after?: number | null;
+  /**
+   * Chars Before
+   *
+   * Total character length of the forgotten events before condensation.
+   */
+  chars_before?: number | null;
+  /**
    * Forgotten Event Ids
    *
    * The IDs of the events that are being forgotten (removed from the `View` given to the LLM).
@@ -4696,6 +4708,18 @@ export type Condensation = {
    * Event timestamp
    */
   timestamp?: string;
+  /**
+   * Tokens After
+   *
+   * Token count of the replacement summary message after condensation, when an LLM tokenizer is available.
+   */
+  tokens_after?: number | null;
+  /**
+   * Tokens Before
+   *
+   * Token count of the forgotten events before condensation, when an LLM tokenizer is available.
+   */
+  tokens_before?: number | null;
 };
 
 /**
@@ -4742,6 +4766,12 @@ export type CondensationRequest = {
  */
 export type CondensationSummaryEvent = {
   /**
+   * Forgotten Event Count
+   *
+   * Number of conversation events replaced by this summary, when known.
+   */
+  forgotten_event_count?: number | null;
+  /**
    * Id
    *
    * Unique event id (ULID/UUID)
@@ -4765,6 +4795,12 @@ export type CondensationSummaryEvent = {
    * Summary
    */
   summary: string;
+  /**
+   * Summary Offset
+   *
+   * Zero-based view index where the condensed span begins, when known.
+   */
+  summary_offset?: number | null;
   /**
    * Timestamp
    *

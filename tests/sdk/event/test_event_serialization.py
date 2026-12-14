@@ -381,16 +381,17 @@ def test_condensation_legacy_and_enriched_serialization_compat() -> None:
     assert restored.tokens_after == 12
 
 
-def test_condensation_size_fields_appear_in_agent_server_openapi() -> None:
-    """New optional Condensation fields are exposed in agent-server OpenAPI schema."""
-    from openhands.agent_server.api import create_app
-    from openhands.agent_server.config import Config
+def test_condensation_and_summary_fields_appear_in_json_schema() -> None:
+    """Optional Condensation and CondensationSummaryEvent fields appear in schema."""
+    from openhands.sdk.event.condenser import Condensation, CondensationSummaryEvent
 
-    app = create_app(Config(session_api_keys=["test-key"], enable_vscode=False))
-    schema = app.openapi()
-    condensation_props = schema["components"]["schemas"]["Condensation"]["properties"]
+    condensation_props = Condensation.model_json_schema()["properties"]
     for field_name in ("chars_before", "chars_after", "tokens_before", "tokens_after"):
         assert field_name in condensation_props
+
+    summary_props = CondensationSummaryEvent.model_json_schema()["properties"]
+    for field_name in ("forgotten_event_count", "summary_offset"):
+        assert field_name in summary_props
 
 
 def test_condensation_summary_str_preserves_full_summary_beyond_preview_limit() -> None:
