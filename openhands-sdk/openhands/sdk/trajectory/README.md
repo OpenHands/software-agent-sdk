@@ -141,8 +141,8 @@ Base URL `OPENHANDS_TRAJECTORY_CLOUD_URL` (`<web_url>/api/v1/webhooks`), header
 | `409 {"acked_through": M}` | N ≠ M+1 (lost ack, re-batching) | resume from M+1, verify M > L by GET, back off for M = N−1 |
 | `410` | stop: capture off in Cloud, unsupported storage, conversation without owner | stop this capture for the process lifetime; delete the journal once it has `capture_end` |
 | `422` with detail `Trajectory rows differ from the stored range` | conflicting segment | set the journal aside without sending overlapping segments |
-| other `403`, `413`, `422` to a `POST` | refused batch | honor `Retry-After` if present, otherwise halve the batch down to one row. Retry an isolated refusal before substituting a gap. Grow batches after each success |
-| `401`, `429`, `5xx`, a `403` to a `GET`, a refusal of a boundary or replacement gap, network | transient | retry the original rows with exponential backoff and jitter, cap 5 min, honor `Retry-After` |
+| other `403`, `413`, `422` to a `POST` | refused batch | halve the batch down to one row and use `Retry-After` for the delay if present. Retry an isolated refusal before substituting a gap. Grow batches after each success |
+| `401`, `429`, `5xx`, a `403` to a `GET`, a refusal of a boundary or replacement gap, network | transient | retry the original rows with exponential backoff and jitter, cap both backoff and `Retry-After` at 5 min |
 | other `4xx` | sender error | log the status and back off 1 h |
 
 The uploader preserves `capture_start` and `capture_end`. A refused interior
@@ -153,7 +153,8 @@ tables track payload hashes, sequence numbers and refusal status codes.
 An interrupted gap upload resumes as the same single-row segment. If Cloud
 explicitly refuses the gap, the sender retries the original row.
 The local rows stay unchanged. A reconstructed
-row over the single-row limit becomes a `row_too_large` gap.
+row over the single-row limit becomes a `row_too_large` gap. A missing or
+invalid deferred payload becomes a `payload_unavailable` gap.
 
 The receiver checks v1 envelopes, contiguous sequence numbers, and the
 identity of the capture in row 1. It rejects blank lines (422) and a body

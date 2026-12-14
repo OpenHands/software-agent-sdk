@@ -350,11 +350,13 @@ def _line(
     )
 
 
-def rejected(body: bytes, status: int | None) -> bytes:
-    """Replace a refused or oversized delivery with a content-free gap."""
+def rejected(
+    body: bytes, status: int | None, *, reason: str = "row_too_large"
+) -> bytes:
+    """Replace an undeliverable row with a gap."""
     row = json.loads(body)
     data = {
-        "kind": "row_too_large" if status is None else "row_rejected",
+        "kind": reason if status is None else "row_rejected",
         "error_type": None,
         "row_kind": row["kind"],
     }
@@ -889,6 +891,33 @@ def _save_delivery(
         )
 
 
+def _encoded_payloads(body: bytes, keys: list[str]) -> Iterator[tuple[str, bytes]]:
+    # Payload hashes cover the stored JSON bytes, including key order and escapes.
+    data = body.split(b',"data":', 1)[1].decode()
+    decode = json.JSONDecoder().raw_decode
+    _, end = decode(data)
+    marker = ',"payloads":{'
+    if not data.startswith(marker, end):
+        raise ValueError("Missing trajectory payloads")
+    index = end + len(marker)
+    remaining = set(keys)
+    while data[index] != "}":
+        key, end = decode(data, index)
+        index = end + 1
+        _, end = decode(data, index)
+        if key in remaining:
+            encoded = data[index:end].encode()
+            if hashlib.sha256(encoded).hexdigest() != key:
+                raise ValueError("Invalid deferred trajectory payload")
+            yield key, encoded
+            remaining.remove(key)
+            if not remaining:
+                return
+        index = end + (data[end] == ",")
+    if remaining:
+        raise ValueError("Missing deferred trajectory payload")
+
+
 def _restore(
     db: sqlite3.Connection, body: bytes, needed: dict[str, int]
 ) -> bytes | None:
@@ -901,27 +930,18 @@ def _restore(
             sources.setdefault(source, []).append(key)
     if not sources:
         return body
+    extra = []
     for source, keys in sources.items():
         original = db.execute("SELECT body FROM rows WHERE seq=?", (source,)).fetchone()
-        values = json.loads(original[0])["payloads"]
-        for key in keys:
-            value = values[key]
-            encoded = canonical(value)
-            if hashlib.sha256(encoded).hexdigest() != key:
-                raise ValueError("Invalid deferred trajectory payload")
-            size += len(encoded) + len(key) + (4 if payloads else 3)
+        if original is None:
+            raise ValueError("Missing deferred trajectory row")
+        for key, encoded in _encoded_payloads(original[0], keys):
+            addition = b'"%s":%s' % (key.encode(), encoded)
+            size += len(addition) + bool(payloads or extra)
             if size > MAX_ROW_BYTES:
                 return None
-            payloads[key] = value
-    return _line(
-        row["seq"],
-        row["id"],
-        row["kind"],
-        row["time"],
-        row["run_id"],
-        _dumps(row["data"]),
-        _dumps(payloads)[1:-1],
-    )
+            extra.append(addition)
+    return body[:-2] + (b"," if payloads else b"") + b",".join(extra) + b"}}"
 
 
 def read_rows(
@@ -948,6 +968,7 @@ def read_rows(
                 return [rejected(original, refusal[1])]
             needed: dict[str, int] = {}
             body: bytes | None = original
+            reason = "row_too_large"
             if refused is not None:
                 body = None
             elif deferred:
@@ -956,12 +977,16 @@ def read_rows(
                     key: deferred[key] for key in _references(data) if key in deferred
                 }
                 if needed:
-                    body = _restore(db, original, needed)
+                    try:
+                        body = _restore(db, original, needed)
+                    except (ValueError, KeyError, IndexError, RecursionError):
+                        body = None
+                        reason = "payload_unavailable"
             if body is None:
                 if not rows:
                     skipped = seq
                     dropped = {key: seq for key in json.loads(original)["payloads"]}
-                    rows.append(rejected(original, refused))
+                    rows.append(rejected(original, refused, reason=reason))
                 break
             if rows and total + len(body) + 1 > max_bytes:
                 break

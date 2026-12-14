@@ -165,7 +165,7 @@ class TrajectoryUploader:
                 await asyncio.wait([step])
             if self._captures.get(capture.path) is not capture:
                 return
-            await self._schedule(capture, final=True)
+            await asyncio.wait([self._schedule(capture, final=True)])
             if (
                 self._captures.get(capture.path) is not capture
                 or not capture.pending
@@ -230,7 +230,12 @@ class TrajectoryUploader:
                     capture.held = True
                 if capture.held:
                     await self._set_aside(capture)
+        except FileNotFoundError:
+            self._captures.pop(capture.path, None)
         except sqlite3.Error as error:
+            if not capture.path.exists():
+                self._captures.pop(capture.path, None)
+                return
             logger.debug("Cannot read %s (%s)", capture.path, error)
             delay = _REJECTED_SECONDS if corrupt(error) else _UNREADABLE_SECONDS
             capture.retry_at = time.monotonic() + delay
@@ -353,19 +358,21 @@ class TrajectoryUploader:
             ):
                 capture.refused = capture.suspect = None
                 self._back_off(capture, retry_after, "gap refused")
-            elif retry_after is not None:
-                self._back_off(capture, retry_after, str(status))
             elif rows > 1:
                 capture.max_rows = rows // 2
+                if retry_after is not None:
+                    self._back_off(capture, retry_after, str(status))
             elif first == 1 or (capture.ended and first == capture.last_seq):
-                self._back_off(capture, None, "capture boundary refused")
+                self._back_off(capture, retry_after, "capture boundary refused")
             elif capture.suspect != first:
                 capture.suspect = first
                 capture.max_rows = 1
-                self._back_off(capture, None, "possible temporary refusal")
+                self._back_off(capture, retry_after, "possible temporary refusal")
             else:
                 capture.max_rows = 1
                 capture.refused = status
+                if retry_after is not None:
+                    self._back_off(capture, retry_after, str(status))
         elif 400 <= status < 500 and status not in (401, 403, 409, 429):
             logger.error(
                 "Cloud rejected the trajectory rows of %s: %d",
@@ -388,7 +395,7 @@ class TrajectoryUploader:
             with suppress(ValueError):
                 value = float(retry_after)
                 if math.isfinite(value) and value >= 0:
-                    delay = value
+                    delay = min(value, _MAX_BACKOFF_SECONDS)
         capture.retry_at = time.monotonic() + delay
         log = logger.warning if capture.failures in (1, 10) else logger.debug
         log("Trajectory upload of %s will retry (%s)", capture.path, reason)
@@ -403,7 +410,7 @@ class TrajectoryUploader:
             capture = self._observe(path, stamp)
             if capture.retry_at <= rejected_until:
                 steps.append(self._schedule(capture, final=True))
-        await asyncio.gather(*steps)
+        await asyncio.gather(*steps, return_exceptions=True)
 
 
 def _segment_conflict(response: httpx.Response) -> bool:
@@ -477,15 +484,20 @@ def _batch(
 
 def _delete(path: Path, file_id: tuple[int, ...]) -> bool:
     """Delete an ended journal unless a writer still holds it."""
-    fd = lock(path.with_suffix(".lock"))
+    lock_path = path.with_suffix(".lock")
+    try:
+        fd = lock(lock_path)
+    except FileNotFoundError:
+        return True
     if fd is None:
         return False
     try:
-        _check_file(path, file_id)
-        path.unlink(missing_ok=True)
+        with suppress(FileNotFoundError):
+            _check_file(path, file_id)
+            path.unlink(missing_ok=True)
         for suffix in ("-wal", "-shm"):
             path.with_name(f"{path.name}{suffix}").unlink(missing_ok=True)
-        path.with_suffix(".lock").unlink(missing_ok=True)
+        lock_path.unlink(missing_ok=True)
     finally:
         os.close(fd)
     return True

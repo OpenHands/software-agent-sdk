@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import sqlite3
 import time
@@ -347,8 +348,9 @@ async def test_failed_scan_does_not_stop_uploads(spool, receiver, monkeypatch):
 
 
 @pytest.mark.parametrize("refusal", ["waf", "too_large"])
+@pytest.mark.parametrize("retry_after", [None, "0"])
 async def test_refused_row_is_sent_as_a_gap_and_the_rest_delivered(
-    spool, receiver, monkeypatch, refusal
+    spool, receiver, monkeypatch, refusal, retry_after
 ):
     marker = "blocked-by-the-edge"
     if refusal == "waf":
@@ -367,11 +369,17 @@ async def test_refused_row_is_sent_as_a_gap_and_the_rest_delivered(
     written = [row + b"\n" for row in iter_rows(path)]
     key = f"{conversation_id.hex}/{path.stem}"
 
-    uploader = start(receiver)
-    try:
-        await until(lambda: not path.exists())
-    finally:
-        await uploader.close()
+    async def with_retry_after(request):
+        response = await receiver.handle(request)
+        if response.status_code == status and retry_after is not None:
+            response.headers["Retry-After"] = retry_after
+        return response
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(with_retry_after)
+    ) as client:
+        uploader = TrajectoryUploader(spool, "http://cloud.test", client)
+        assert await uploader.flush(8) == 0
 
     stored = receiver.captures[key].rows()
     assert [json.loads(row)["seq"] for row in stored] == [1, 2, 3, 4, 5]
@@ -462,6 +470,42 @@ def test_rejected_dependencies_survive_retries_and_restart(spool):
     assert b"shared" in final
     assert b"sample" in final
     assert list(iter_rows(path)) == original
+
+
+@pytest.mark.parametrize("failure", [None, "missing", "hash_mismatch"])
+def test_deferred_payloads_keep_their_bytes_or_become_a_gap(spool, failure):
+    conversation_id = uuid4()
+    writer = trajectory_journal.JournalWriter(
+        spool, conversation_id.hex, {}, resumed=False
+    )
+    reused = trajectory_journal.Payload({"logit_bias": {9: 2, 10: 1}})
+    unique = trajectory_journal.Payload("\ud83d\ude00")
+    writer.submit(trajectory_journal.Row("event", {"body": reused}))
+    writer.submit(trajectory_journal.Row("event", {"a": reused, "b": unique}))
+    writer.close()
+    path = journal(spool, conversation_id)
+    original = list(iter_rows(path))
+
+    trajectory_upload._batch(path, 2, 1, 413)
+    key = hashlib.sha256(reused.encode()).hexdigest()
+    with sqlite3.connect(path) as db:
+        if failure == "missing":
+            db.execute("DELETE FROM rows WHERE seq=2")
+        if failure == "hash_mismatch":
+            db.execute(
+                "UPDATE rows SET body=? WHERE seq=2",
+                (original[1].replace(reused.encode(), b'{"bad":1}'),),
+            )
+
+    restored = trajectory_upload._batch(path, 3, 1, None)
+    if failure:
+        assert json.loads(restored)["data"]["kind"] == "payload_unavailable"
+    else:
+        assert b'"%s":%s' % (key.encode(), reused.encode()) in restored
+        assert unique.encode() in restored
+        assert json.loads(restored)["data"] == json.loads(original[2])["data"]
+    assert trajectory_upload._batch(path, 3, 1, None) == restored
+    assert trajectory_upload._batch(path, 4, 1, None) == original[3] + b"\n"
 
 
 def test_restored_row_obeys_batch_and_single_row_limits(spool, monkeypatch):
@@ -726,6 +770,51 @@ async def test_shutdown_is_bounded(spool, receiver):
     assert time.monotonic() - started < 4
 
 
+async def test_flush_timeout_does_not_cancel_a_step_used_by_shutdown(spool, receiver):
+    conversation_id = uuid4()
+    capture(conversation_id, 1)
+    path = journal(spool, conversation_id)
+    started, release = asyncio.Event(), asyncio.Event()
+    posts = 0
+
+    async def delayed(request):
+        nonlocal posts
+        if request.method == "POST":
+            posts += 1
+            started.set()
+            await release.wait()
+        return await receiver.handle(request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(delayed)) as client:
+        uploader = TrajectoryUploader(spool, "http://cloud.test", client)
+        flush = asyncio.create_task(uploader.flush(0.3))
+        await asyncio.wait_for(started.wait(), 2)
+        close = asyncio.create_task(uploader.close())
+        try:
+            assert await flush == 1
+            assert not close.done()
+        finally:
+            release.set()
+            await close
+
+    assert posts == 1
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("remove_folder", [False, True])
+def test_deleting_a_vanished_journal_does_not_leave_a_lock(spool, remove_folder):
+    conversation_id = uuid4()
+    capture(conversation_id, 1)
+    path = journal(spool, conversation_id)
+    stamp = trajectory_upload._journals(spool)[path][:2]
+    for entry in path.parent.iterdir():
+        entry.unlink()
+    if remove_folder:
+        path.parent.rmdir()
+    assert trajectory_upload._delete(path, stamp)
+    assert not path.with_suffix(".lock").exists()
+
+
 async def test_shutdown_sends_what_is_left(spool, receiver, monkeypatch):
     monkeypatch.setattr(trajectory_upload, "_SCAN_SECONDS", 3600)
     uploader = start(receiver)
@@ -908,11 +997,12 @@ async def test_same_path_replacement_cannot_inherit_an_ack(
     )
 
 
-async def test_backoff_survives_extended_outages(spool, receiver):
+@pytest.mark.parametrize("retry_after", ["inf", "31536000"])
+async def test_backoff_survives_extended_outages(spool, receiver, retry_after):
     async with httpx.AsyncClient(transport=receiver.transport) as client:
         uploader = TrajectoryUploader(spool, "http://cloud.test", client)
         current = trajectory_upload._Capture(spool, failures=1024)
-        uploader._back_off(current, "inf", "busy")
+        uploader._back_off(current, retry_after, "busy")
         delay = current.retry_at - time.monotonic()
         assert 0 < delay <= trajectory_upload._MAX_BACKOFF_SECONDS
 
