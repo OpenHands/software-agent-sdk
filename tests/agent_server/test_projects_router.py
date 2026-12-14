@@ -37,7 +37,6 @@ from openhands.agent_server.persistence import (
     ProjectItem,
     ServerStores,
 )
-from openhands.agent_server.project_service import COORDINATOR_ASK_USER
 from openhands.agent_server.project_wake import (
     notify_coordinator,
     notify_coordinator_of_stop,
@@ -2098,41 +2097,3 @@ def test_a_workspace_file_opens_where_files_cannot_be_nonblocking(
 
     with open_workspace_file(tmp_path, "notes.md") as file:
         assert file.read() == b"hello"
-
-
-@pytest.mark.asyncio
-async def test_a_restored_coordinator_can_pass_on_its_members_questions(
-    persistence_dir, tmp_path, stores
-):
-    """A coordinator saved without ``ask_user`` (started while decision cards
-    were a switch left off) gets the relay one when the server restores it."""
-    conversations_dir = tmp_path / "conversations"
-    project = ProjectItem(name="P")
-
-    def lead(current: PersistedProjects) -> PersistedProjects:
-        led = project.model_copy(update={"coordinator_conversation_id": cat})
-        return current.model_copy(update={"projects": [led]})
-
-    async with ConversationService(
-        conversations_dir=conversations_dir, stores=stores
-    ) as service:
-        cat = await _start(service, tmp_path)
-        stores.projects.update(
-            lambda current: current.model_copy(update={"projects": [project]})
-        )
-        await _join(service, project.id.hex, cat)
-        stores.projects.update(lead)
-        event_service = await service.get_event_service(cat)
-        assert event_service is not None and event_service._conversation
-        assert event_service._conversation.agent.tools == []
-
-    for _ in range(2):
-        async with ConversationService(
-            conversations_dir=conversations_dir, stores=stores
-        ) as service:
-            event_service = await service.get_event_service(cat)
-            assert event_service is not None
-            conversation = event_service._conversation
-            assert conversation is not None
-            assert conversation.agent.tools == [COORDINATOR_ASK_USER]
-            assert conversation.state.agent is conversation.agent

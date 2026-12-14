@@ -41,7 +41,7 @@ from openhands.agent_server.server_details_router import update_last_execution_t
 from openhands.agent_server.title_executor import TitleExecutor
 from openhands.agent_server.utils import utc_now
 from openhands.sdk import LLM, AgentBase, Event, Message, TextContent, get_logger
-from openhands.sdk.agent import ACPAgent, Agent
+from openhands.sdk.agent import ACPAgent
 from openhands.sdk.agent.acp_agent import ACTIVITY_SIGNAL_INTERVAL
 from openhands.sdk.agent.acp_file_credentials import (
     CODEX_AUTH_SECRET_NAME,
@@ -118,7 +118,6 @@ from openhands.sdk.mcp.utils import MCPToolProvider
 from openhands.sdk.security.analyzer import SecurityAnalyzerBase
 from openhands.sdk.security.confirmation_policy import ConfirmationPolicyBase
 from openhands.sdk.tool.registry import is_tool_available
-from openhands.sdk.tool.spec import Tool
 from openhands.sdk.trajectory.capture import bind_capture
 from openhands.sdk.utils.async_utils import AsyncCallbackWrapper
 from openhands.sdk.utils.cipher import Cipher
@@ -1288,30 +1287,6 @@ class EventService:
         with conversation._state:
             conversation._state.agent = agent
             conversation.agent = agent
-
-    def give_tool(self, tool: Tool) -> bool:
-        """Give the agent ``tool`` before its first step, in place of a tool of
-        the same name; returns whether the agent changed.
-
-        For a role the server owns, such as a project coordinator's, whose
-        tools can change after the conversation was saved. Only an OpenHands
-        agent not yet initialized in this process is changed, so a running
-        agent never sees its tools swapped.
-        """
-        conversation = self._conversation
-        if conversation is None or conversation._agent_ready:
-            return False
-        agent = conversation.agent
-        if not isinstance(agent, Agent) or tool in agent.tools:
-            return False
-        agent = agent.model_copy(
-            update={"tools": [*(t for t in agent.tools if t.name != tool.name), tool]}
-        )
-        # Keep the live and persisted agent the same object, as the SDK does.
-        with conversation._state:
-            conversation._state.agent = agent
-            conversation.agent = agent
-        return True
 
     def _setup_llm_log_streaming(self, conversation: LocalConversation) -> None:
         """Configure LLM log callbacks to stream logs via events.
