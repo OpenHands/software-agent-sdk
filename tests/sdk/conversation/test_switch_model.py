@@ -728,7 +728,7 @@ def test_switch_profile_decrypts_with_cipher(tmp_path, monkeypatch):
 
     cipher = Cipher("test-key-for-switch-profile")
     store = LLMProfileStore(base_dir=profile_dir)
-    store.save(
+    store.with_cipher(cipher).save(
         "encrypted",
         LLM(
             model="gpt-4o",
@@ -736,7 +736,6 @@ def test_switch_profile_decrypts_with_cipher(tmp_path, monkeypatch):
             api_key=SecretStr("plaintext-secret"),
         ),
         include_secrets=True,
-        cipher=cipher,
     )
 
     conv = LocalConversation(
