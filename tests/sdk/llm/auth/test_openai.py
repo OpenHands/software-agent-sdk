@@ -42,8 +42,17 @@ def test_subscription_config_leaves_api_key_llm_unchanged():
     refresh.assert_not_called()
 
 
-def test_subscription_config_restores_credentials():
-    llm = LLM(model="openai/gpt-5.6-sol", auth_type="subscription", usage_id="restored")
+@pytest.mark.parametrize(
+    ("settings", "expected_effort"),
+    [({}, None), ({"reasoning_effort": "high"}, "high")],
+)
+def test_subscription_config_restores_credentials(settings, expected_effort):
+    llm = LLM(
+        model="openai/custom-codex-preview",
+        auth_type="subscription",
+        usage_id="restored",
+        **settings,
+    )
     credentials = OAuthCredentials(
         vendor="openai",
         access_token="test-access",
@@ -56,7 +65,10 @@ def test_subscription_config_restores_credentials():
         restored = create_subscription_llm_from_config(llm)
         assert create_subscription_llm_from_config(restored) is restored
     refresh.assert_called_once()
+    assert restored.reasoning_effort == expected_effort
     assert restored.usage_id == "restored"
+    assert restored.model == "openai/custom-codex-preview"
+    assert restored.uses_responses_api()
     assert restored.is_subscription
     assert restored.auth_type == "subscription"
     assert restored._get_litellm_api_key_value() == "test-access"
@@ -174,22 +186,13 @@ def test_openai_subscription_auth_logout(tmp_path):
     assert auth.logout() is False
 
 
-def test_openai_subscription_auth_create_llm_invalid_model(tmp_path):
-    """Test create_llm raises error for invalid model."""
-    store = CredentialStore(credentials_dir=tmp_path)
-    auth = OpenAISubscriptionAuth(credential_store=store)
-
-    # Save valid credentials
-    creds = OAuthCredentials(
-        vendor="openai",
-        access_token="test",
-        refresh_token="test",
-        expires_at=int(time.time() * 1000) + 3600_000,
+@pytest.mark.parametrize("model", ["", "  ", "openai/", "other/model", "bad id"])
+def test_openai_subscription_auth_create_llm_invalid_model(tmp_path, model):
+    auth = OpenAISubscriptionAuth(
+        credential_store=CredentialStore(credentials_dir=tmp_path)
     )
-    store.save(creds)
-
-    with pytest.raises(ValueError, match="not supported for subscription access"):
-        auth.create_llm(model="gpt-4o-mini")
+    with pytest.raises(ValueError, match="OpenAI model ID"):
+        auth.create_llm(model=model)
 
 
 def test_openai_subscription_auth_create_llm_no_credentials(tmp_path):
@@ -201,7 +204,9 @@ def test_openai_subscription_auth_create_llm_no_credentials(tmp_path):
         auth.create_llm(model="gpt-5.6-sol")
 
 
-@pytest.mark.parametrize("model", sorted(OPENAI_CODEX_MODELS))
+@pytest.mark.parametrize(
+    "model", [*sorted(OPENAI_CODEX_MODELS), "custom-codex-preview"]
+)
 def test_openai_subscription_auth_create_llm_success(tmp_path, model):
     """Test create_llm creates LLM with correct configuration."""
     store = CredentialStore(credentials_dir=tmp_path)

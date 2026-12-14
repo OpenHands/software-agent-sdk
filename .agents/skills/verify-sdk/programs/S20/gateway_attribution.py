@@ -17,7 +17,7 @@ case, as a deployment sets it in the SDK's environment:
   invalid     the variable is not a valid allowlist (an upper-case tag key);
               the SDK logs a warning and ignores it.
   provider    the endpoint is allowlisted, but the LLM is `hosted_vllm/...`,
-              a provider outside openai / openai_like / litellm_proxy.
+              a provider outside openai / openai_like / litellm_proxy / anthropic.
 
 For each request the program reports the `x-litellm-session-id` header, the
 `x-openhands-root-session-id` header and every `x-openhands-tag-*` header.
