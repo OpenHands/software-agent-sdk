@@ -19,6 +19,11 @@ from openhands.tools.preset.default import get_default_tools
 
 logger = get_logger(__name__)
 
+IMAGE_URL = (
+    "https://raw.githubusercontent.com/OpenHands/OpenHands/"
+    "f20b38343062d4b8c6237109483537f5b12b6f1a/public/android-chrome-512x512.png"
+)
+
 # Configure LLM
 api_key = os.getenv("LLM_API_KEY")
 assert api_key is not None, "LLM_API_KEY environment variable is not set."
@@ -73,9 +78,7 @@ conversation.send_message(
     message=Message(
         role="user",
         content=[
-            ImageContent(
-                image_urls=["http://images.cocodataset.org/val2017/000000039769.jpg"]
-            ),
+            ImageContent(image_urls=[IMAGE_URL]),
             TextContent(text=("What do you see in the image above?")),
         ],
     )

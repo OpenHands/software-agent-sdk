@@ -235,6 +235,16 @@ def test_openhands_haiku_uses_full_infra_name():
     assert "claude-haiku-4-5-20251001" in VERIFIED_MODELS["anthropic"]
 
 
+def test_openhands_glm_models_are_ones_the_proxy_serves():
+    """The OpenHands proxy rejects ``glm-5.3`` and ``glm-5.3-flashx`` with
+    "Invalid model name", so they must not be offered under the OpenHands
+    provider. Direct GLM keeps them.
+    """
+    openhands_glm = {m for m in VERIFIED_OPENHANDS_MODELS if m.startswith("glm-")}
+    assert openhands_glm == {"glm-5.3-flash", "glm-5.2"}
+    assert {"glm-5.3", "glm-5.3-flashx"} <= set(VERIFIED_MODELS["glm"])
+
+
 def test_verified_lists_keep_two_latest_versions_per_line():
     """Check the curation rule for every provider: the two latest versions of a
     line are present and the version before them is gone (see the module
@@ -243,7 +253,14 @@ def test_verified_lists_keep_two_latest_versions_per_line():
     """
     expectations = {
         "openai": (
-            {"gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6-astra", "gpt-5.6"},
+            {
+                "gpt-6.3-astra",
+                "gpt-6.2-sol",
+                "gpt-6.2-astra",
+                "gpt-6.1-terra",
+                "gpt-6-astra",
+                "gpt-5.6",
+            },
             {"gpt-5.5", "gpt-5.4", "gpt-4o", "o3"},
         ),
         "anthropic": (
@@ -260,7 +277,16 @@ def test_verified_lists_keep_two_latest_versions_per_line():
             {"devstral-2512", "devstral-medium-2512"},
             {"devstral-medium-2507"},
         ),
-        "gemini": ({"gemini-4-argon", "gemini-3.8-flash"}, {"gemini-3.6-flash"}),
+        "gemini": (
+            {
+                "gemini-4-argon",
+                "gemini-4-carbon",
+                "gemini-4-hydrogen",
+                "gemini-4-neon",
+                "gemini-3.8-flash",
+            },
+            {"gemini-3.6-flash"},
+        ),
         "deepseek": ({"deepseek-v4-pro", "deepseek-v3.2-reasoner"}, set()),
         "moonshot": ({"kimi-k3.1-pro", "kimi-k3", "kimi-k2.7-code"}, {"kimi-k2.6"}),
         "minimax": (
@@ -272,12 +298,13 @@ def test_verified_lists_keep_two_latest_versions_per_line():
             {
                 "nemotron-3.5-lightning-30b-a3b",
                 "nemotron-3.5-super-vl-120b-a12b",
+                "nemotron-3.5-bolt-e4b",
                 "nemotron-3-nano",
             },
             set(),
         ),
         "qwen": (
-            {"qwen3.8-max", "qwen3.7-max", "qwen3.8-omni-flash"},
+            {"qwen4-max", "qwen3.8-max", "qwen3.7-max", "qwen3.8-omni-flash"},
             {"qwen3-max", "qwen3-6-plus"},
         ),
         # OpenRouter routes other vendors' models, so entries are namespaced

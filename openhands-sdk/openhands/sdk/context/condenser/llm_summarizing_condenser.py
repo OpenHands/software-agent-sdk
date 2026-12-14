@@ -250,6 +250,7 @@ class LLMSummarizingCondenser(RollingCondenser):
         summary: str | None,
         summary_offset: int,
         llm_response_id: str,
+        llm_attempt_id: str | None = None,
         agent_llm: LLM | None = None,
     ) -> Condensation:
         chars_before = sum(len(str(event)) for event in forgotten_events)
@@ -280,6 +281,7 @@ class LLMSummarizingCondenser(RollingCondenser):
             summary=summary,
             summary_offset=summary_offset,
             llm_response_id=llm_response_id,
+            llm_attempt_id=llm_attempt_id,
             chars_before=chars_before,
             chars_after=chars_after,
             tokens_before=tokens_before,
@@ -339,6 +341,7 @@ class LLMSummarizingCondenser(RollingCondenser):
             summary=summary,
             summary_offset=summary_offset,
             llm_response_id=llm_response.id,
+            llm_attempt_id=llm_response.attempt_id,
             agent_llm=agent_llm,
         )
 
@@ -357,6 +360,10 @@ class LLMSummarizingCondenser(RollingCondenser):
 
         Returns:
             A tuple of (events to forget, summary_offset).
+
+        Raises:
+            NoCondensationAvailableException: If the range to forget holds only
+                previous summaries.
         """
         reasons = self.get_condensation_reasons(view, agent_llm=agent_llm)
         assert reasons != set(), "No condensation reasons found."
@@ -414,6 +421,17 @@ class LLMSummarizingCondenser(RollingCondenser):
 
         # Extract events to forget using boundary-aware indices
         forgotten_events = view[forgetting_start:forgetting_end]
+
+        # Replacing a summary with a new summary frees no room, so under token
+        # pressure the same range would be selected again on every step. Report
+        # that nothing can be condensed and let the caller fall back to a hard
+        # context reset.
+        if forgotten_events and all(
+            isinstance(event, CondensationSummaryEvent) for event in forgotten_events
+        ):
+            raise NoCondensationAvailableException(
+                "The selected range contains only previous summaries."
+            )
 
         # Summary offset is the same as forgetting_start
         return forgotten_events, forgetting_start
@@ -546,6 +564,7 @@ class LLMSummarizingCondenser(RollingCondenser):
             summary=summary,
             summary_offset=summary_offset,
             llm_response_id=llm_response.id,
+            llm_attempt_id=llm_response.attempt_id,
             agent_llm=agent_llm,
         )
 

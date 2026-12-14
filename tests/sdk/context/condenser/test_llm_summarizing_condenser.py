@@ -78,7 +78,6 @@ def mock_llm() -> LLM:
     mock_llm.aws_bedrock_runtime_endpoint = None
     mock_llm.metrics = None
     mock_llm.model = "test-model"
-    mock_llm.log_completions = False
     mock_llm.log_completions_to_file = False
     mock_llm.log_completions_folder = None
     mock_llm.custom_tokenizer = None
@@ -1068,6 +1067,60 @@ def _system_prompt_event(
     text: str = "You are a helpful assistant.",
 ) -> SystemPromptEvent:
     return SystemPromptEvent(system_prompt=TextContent(text=text), tools=[])
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_token_condensation_resets_when_only_a_summary_can_be_forgotten(
+    mock_llm: LLM, asynchronous: bool
+) -> None:
+    condenser = LLMSummarizingCondenser(
+        llm=mock_llm, max_size=1000, max_tokens=100, keep_first=2
+    )
+    cast(Any, mock_llm).set_mock_response_content("S" * 40)
+    agent_llm = MagicMock(spec=LLM)
+    agent_llm.effective_max_input_tokens = None
+
+    def count_tokens(messages, **_kwargs):
+        return (
+            sum(
+                len(content.text)
+                for message in messages
+                for content in message.content
+                if isinstance(content, TextContent)
+            )
+            // 4
+        )
+
+    agent_llm.get_token_count.side_effect = count_tokens
+
+    async def condense(view: View) -> View | Condensation:
+        if asynchronous:
+            return await condenser.acondense(view, agent_llm=agent_llm)
+        return condenser.condense(view, agent_llm=agent_llm)
+
+    # The protected prefix fits by itself, but the inserted summary pushes it
+    # back over the token limit after the first condensation.
+    prompt = _system_prompt_event("sys")
+    first_user_message = message_event("U" * 396)
+    history: list[Event] = [
+        prompt,
+        first_user_message,
+        *[message_event("x" * 40) for _ in range(6)],
+    ]
+    first = await condense(View.from_events(history))
+    assert isinstance(first, Condensation)
+    assert first.summary_offset == 2
+    history.append(first)
+
+    reset = await condense(View.from_events(history))
+    assert isinstance(reset, Condensation)
+    assert reset.summary_offset == 1
+    assert first_user_message.id in reset.forgotten_event_ids
+    assert prompt.id not in reset.forgotten_event_ids
+    history.append(reset)
+
+    settled_view = View.from_events(history)
+    assert await condense(settled_view) is settled_view
 
 
 def _applied_messages(condensation: Condensation, view: View) -> list[Message]:

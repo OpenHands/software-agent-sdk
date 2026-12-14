@@ -221,7 +221,7 @@ class OpenHandsCloudWorkspace(RemoteWorkspace):
                 pool=10.0,
             )
             client = httpx.Client(
-                base_url=self.host, timeout=timeout, headers=self._headers
+                base_url=self.host, timeout=timeout, **self._client_options
             )
             self._client = client
         return client
@@ -1011,8 +1011,7 @@ class OpenHandsCloudWorkspace(RemoteWorkspace):
         }
 
         headers: dict[str, str] = {"Content-Type": "application/json"}
-        if self._session_api_key:
-            headers["X-Session-API-Key"] = self._session_api_key
+        headers.update(self._headers)
 
         # Use retry logic for transient failures
         @tenacity.retry(
