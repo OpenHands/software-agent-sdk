@@ -14,7 +14,7 @@ If the provider still rejects a request as too long, an optional
 unanswered user input verbatim.
 """
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Final
 
 from pydantic import Field, field_validator
@@ -111,6 +111,25 @@ def _unanswered_user_messages(
     return pending
 
 
+def _last_index(
+    events: Sequence[LLMConvertibleEvent],
+    match: Callable[[LLMConvertibleEvent], bool],
+    stop: Callable[[LLMConvertibleEvent], bool],
+    end: int | None = None,
+) -> int | None:
+    """Index of the last event before ``end`` that matches.
+
+    Reads back only until a ``stop`` event, so a step never walks the history.
+    """
+    start = len(events) if end is None else end
+    for index in range(start - 1, -1, -1):
+        if match(events[index]):
+            return index
+        if stop(events[index]):
+            return None
+    return None
+
+
 def _agent_reset(view: View) -> Condensation | None:
     """The condensation a successful ``condense`` call asks for, if one is due.
 
@@ -120,14 +139,13 @@ def _agent_reset(view: View) -> Condensation | None:
     removed, which Anthropic rejects.
     """
     events = view.events
-    observation_index = next(
-        (
-            index
-            for index in range(len(events) - 1, -1, -1)
-            if isinstance(event := events[index], ObservationEvent)
+    observation_index = _last_index(
+        events,
+        lambda event: (
+            isinstance(event, ObservationEvent)
             and event.tool_name == CONDENSE_TOOL_NAME
         ),
-        None,
+        stop=lambda event: not _is_user_message(event),
     )
     if observation_index is None:
         return None
@@ -135,13 +153,11 @@ def _agent_reset(view: View) -> Condensation | None:
     assert isinstance(observation, ObservationEvent)
     if observation.observation.is_error:
         return None
-    action_index = next(
-        (
-            index
-            for index in range(observation_index)
-            if events[index].id == observation.action_id
-        ),
-        None,
+    action_index = _last_index(
+        events,
+        lambda event: event.id == observation.action_id,
+        stop=_is_agent_response,
+        end=observation_index,
     )
     if action_index is None:
         return None

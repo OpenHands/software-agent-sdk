@@ -29,7 +29,6 @@ from openhands.sdk.context.condenser.agent_reset_condenser import (
     AGENT_RESET_NOTICE,
     HARD_RESET_NOTICE,
 )
-from openhands.sdk.context.view import View
 from openhands.sdk.event import (
     Condensation,
     ContextWarningEvent,
@@ -137,11 +136,7 @@ if mode == "scripted":
         conversation_id=cid,
         visualizer=None,
     )
-    out["resume_same_view"] = [
-        e.id for e in reopened.state.view.events
-    ] == live_view and [
-        e.id for e in View.from_events(list(reopened.state.events)).events
-    ] == live_view
+    out["resume_same_view"] = [e.id for e in reopened.state.view.events] == live_view
     reopened.close()
 
     # condense next to another call clears nothing

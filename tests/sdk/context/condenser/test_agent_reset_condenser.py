@@ -35,6 +35,7 @@ from openhands.sdk.testing import TestLLM
 from openhands.sdk.tool.builtins.condense import (
     CONDENSE_NOT_SOLE,
     CondenseAction,
+    CondenseExecutor,
     CondenseObservation,
 )
 
@@ -402,3 +403,39 @@ def test_condense_works_on_the_async_path():
     last = _text(llm.requests[-1])
     assert "Noted." not in last
     assert f"{AGENT_RESET_NOTICE}\n\nMessage from your past self:\nPELICAN" in last
+
+
+def test_condense_tool_reads_only_the_tail_of_a_long_log(monkeypatch):
+    conversation, _ = _conversation([])
+    conversation._ensure_agent_ready()
+    events = conversation.state.events
+    for index in range(2_000):
+        events.append(
+            MessageEvent(
+                source="user",
+                llm_message=Message(
+                    role="user", content=[TextContent(text=f"old {index}")]
+                ),
+            )
+        )
+    action, _ = _condense_pair()
+    events.append(action)
+    assert isinstance(action.action, CondenseAction)
+
+    log_type = type(events)
+    read = log_type.__getitem__
+    reads: list[Any] = []
+
+    def counting_getitem(self, idx):
+        reads.append(idx)
+        return read(self, idx)
+
+    def no_iteration(self):
+        pytest.fail("the condense tool walked the whole event log")
+
+    monkeypatch.setattr(log_type, "__getitem__", counting_getitem)
+    monkeypatch.setattr(log_type, "__iter__", no_iteration)
+    observation = CondenseExecutor()(action.action, conversation)
+
+    assert not observation.is_error
+    assert len(reads) <= 3

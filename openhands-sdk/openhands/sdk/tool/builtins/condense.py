@@ -96,29 +96,22 @@ def _is_sole_call(action: CondenseAction, conversation: "LocalConversation") -> 
     """Whether ``action`` is the only tool call of the response that made it.
 
     The agent records every action of a response before running any of them, so
-    the response's actions are all in the log by now.
+    the response's actions are the last run of actions in the log. Only that
+    tail is read: the log can hold tens of thousands of events.
     """
-    from openhands.sdk.event import ActionEvent
+    from openhands.sdk.event import ActionEvent, LLMConvertibleEvent
 
     events = conversation.state.events
+    batch: list[ActionEvent] = []
     for index in range(len(events) - 1, -1, -1):
         event = events[index]
-        if (
-            isinstance(event, ActionEvent)
-            and event.tool_name == CONDENSE_TOOL_NAME
-            and event.action is not None
-            and event.action == action
-        ):
-            response_id = event.llm_response_id
-            siblings = 0
-            for other in events:
-                if (
-                    isinstance(other, ActionEvent)
-                    and other.llm_response_id == response_id
-                ):
-                    siblings += 1
-            return siblings == 1
-    return False
+        if isinstance(event, ActionEvent):
+            if batch and event.llm_response_id != batch[0].llm_response_id:
+                break
+            batch.append(event)
+        elif batch and isinstance(event, LLMConvertibleEvent):
+            break
+    return len(batch) == 1 and batch[0].action == action
 
 
 class CondenseExecutor(ToolExecutor):
