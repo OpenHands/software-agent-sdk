@@ -287,11 +287,10 @@ async def test_server_resolved_tool_modules_are_persisted(tmp_path):
 def _encrypted_profile_subagent(tmp_path: Path, cipher: Cipher) -> AgentDefinition:
     """Save profile ``enc`` encrypted at rest and return a sub-agent that uses it."""
     profiles = tmp_path / "profiles"
-    LLMProfileStore(base_dir=profiles).save(
+    LLMProfileStore(base_dir=profiles, cipher=cipher).save(
         "enc",
         LLM(model="gpt-4o", api_key=SecretStr("sk-profile-secret"), usage_id="enc"),
         include_secrets=True,
-        cipher=cipher,
     )
     return AgentDefinition(
         name="profile-subagent", model="enc", profile_store_dir=str(profiles)
@@ -4954,7 +4953,7 @@ class TestAutoTitle:
         cipher = Cipher("title-cipher-test-key")
 
         profile_dir = tmp_path / "profiles"
-        LLMProfileStore(base_dir=profile_dir).save(
+        LLMProfileStore(base_dir=profile_dir, cipher=cipher).save(
             "title-encrypted",
             LLM(
                 usage_id="title-llm",
@@ -4962,7 +4961,6 @@ class TestAutoTitle:
                 api_key=SecretStr("plaintext-title-key"),
             ),
             include_secrets=True,
-            cipher=cipher,
         )
 
         service = self._make_service(title_llm_profile="title-encrypted")

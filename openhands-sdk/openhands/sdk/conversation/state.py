@@ -438,7 +438,7 @@ class ConversationState(OpenHandsModel):
         Like ``get_unmatched_actions`` on the active branch, but it reads back
         only through the agent's latest batch of tool calls, never the whole
         log: a step answers its calls before the agent samples again. A batch
-        is the calls of one LLM response (one ``llm_response_id``); other
+        is the calls of one LLM response (one ``llm_batch_id``); other
         events can sit between its calls (a malformed call's error, a hook's
         record). The walk ends before the batch, at a message or a result, or
         at the agent's latest message (a step with no tool calls) when no
@@ -449,8 +449,8 @@ class ConversationState(OpenHandsModel):
         for event in self.walk_back():
             if isinstance(event, ActionEvent):
                 if batch is None:
-                    batch = event.llm_response_id
-                elif event.llm_response_id != batch:
+                    batch = event.llm_batch_id
+                elif event.llm_batch_id != batch:
                     break
             elif batch is not None and isinstance(
                 event, (ObservationEvent, UserRejectObservation)
