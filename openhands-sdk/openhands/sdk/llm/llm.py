@@ -36,9 +36,11 @@ from pydantic import (
     PrivateAttr,
     SecretStr,
     computed_field,
+    model_serializer,
     model_validator,
 )
 from pydantic.json_schema import SkipJsonSchema
+from pydantic_core import PydanticSerializationError
 
 from openhands.sdk.llm._chat_transport import ChatTransport
 from openhands.sdk.llm._response_stream import (
@@ -3678,6 +3680,30 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 if isinstance(parsed_arguments, dict):
                     function["arguments"] = parsed_arguments
         return template_messages
+
+    @model_serializer(mode="wrap")
+    def _serialize_explicit_null_reasoning_effort(self, handler, info):
+        try:
+            data = handler(self)
+        except PydanticSerializationError as exc:
+            # Pydantic can drop the original cause across wrap serializers; restore
+            # it so API routes keep translating missing ciphers to 503 responses.
+            if "MissingCipherError:" in str(exc):
+                from openhands.sdk.utils.pydantic_secrets import MissingCipherError
+
+                raise MissingCipherError(
+                    "Cannot encrypt secret: no cipher configured. "
+                    "Set OH_SECRET_KEY environment variable."
+                ) from exc
+            raise
+        if (
+            isinstance(data, dict)
+            and info.exclude_none
+            and self.reasoning_effort is None
+            and "reasoning_effort" in self.model_fields_set
+        ):
+            data["reasoning_effort"] = None
+        return data
 
     @classmethod
     def from_persisted(
