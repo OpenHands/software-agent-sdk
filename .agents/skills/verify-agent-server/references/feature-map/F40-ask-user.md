@@ -100,7 +100,7 @@ Preconditions:
 - **The feature flag (`F40.flag-gates`).**
   ```sh
   control-agent-server api GET /api/settings/experimental \
-    --check 1.key eq ask_user --check 1.label eq 'Decision cards' --check 1.enabled eq false --save F40.flag-gates/list
+    --check 0.key eq ask_user --check 0.label eq 'Decision cards' --check 0.enabled eq false --save F40.flag-gates/list
   OFF=$(control-agent-server conversation start --no-autotitle --tools none --print-id)
   control-agent-server api GET "/api/conversations/$OFF" --check agent.tools len-eq 0
   control-agent-server api POST "/api/conversations/$OFF/ask_user/answer" --json '{"ask_id": "qa-f40", "option_index": 0}' \
@@ -314,7 +314,7 @@ Preconditions:
   ```sh
   control-agent-server api PATCH /api/settings/experimental/ask_user --json '{"enabled": false}' --expect 200
   control-agent-server restart --env 'OH_RUNTIME_EXPERIMENTAL_FEATURES={"ask_user": true}'
-  control-agent-server api GET /api/settings/experimental --check 1.key eq ask_user --check 1.enabled eq false
+  control-agent-server api GET /api/settings/experimental --check 0.key eq ask_user --check 0.enabled eq false
   RT=$(control-agent-server conversation start --no-autotitle --tools none --print-id)
   control-agent-server api GET "/api/conversations/$RT" --check agent.tools len-eq 1 --check agent.tools.0.name eq ask_user \
     --save F40.runtime-env/tools
