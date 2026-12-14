@@ -779,11 +779,11 @@ Preconditions:
   Requires: `F36.flag-off`
   ```sh
   control-agent-server restart --env 'OH_RUNTIME_EXPERIMENTAL_FEATURES={"projects": false}'
-  control-agent-server api GET /api/settings/experimental --check 4.key eq projects --check 4.enabled eq true
+  control-agent-server api GET /api/settings/experimental --check 3.key eq projects --check 3.enabled eq true
   control-agent-server api GET /api/projects --expect 404 --check detail eq 'Projects are turned off' --save F36.runtime-env/host-off
   control-agent-server api PATCH /api/settings/experimental/projects --json '{"enabled": false}' --expect 200
   control-agent-server restart --reset-config --env 'OH_RUNTIME_EXPERIMENTAL_FEATURES={"projects": true}'
-  control-agent-server api GET /api/settings/experimental --check 4.key eq projects --check 4.enabled eq false
+  control-agent-server api GET /api/settings/experimental --check 3.key eq projects --check 3.enabled eq false
   control-agent-server api GET /api/projects --expect 200 --check projects len-eq 2 --save F36.runtime-env/host-on
   control-agent-server restart --reset-config --env 'OH_RUNTIME_EXPERIMENTAL_FEATURES=qa-not-json'
   control-agent-server api PATCH /api/settings/experimental/projects --json '{"enabled": true}' --expect 200
@@ -919,8 +919,8 @@ Preconditions:
   source named as a mention), calls `read_conversation` and so sees the
   source's codeword. The note also suggests saving what is useful to project
   memory; whether it does is the model's call, so the recipe does not assert
-  it. The source keeps its tags. Here the `conversation_mentions` feature is
-  off: Projects alone gives the coordinator `read_conversation`.
+  it. The source keeps its tags. The coordinator's
+  agent profile does not pick `read_conversation`: Projects alone gives it.
 - **Model-backed: no approval by message (`F36.tool-message-refuses-confirmation`).**
   Requires: `F36.attention`, `F36.tool-start-and-list`
   Needs: `llm`, `tmux`
