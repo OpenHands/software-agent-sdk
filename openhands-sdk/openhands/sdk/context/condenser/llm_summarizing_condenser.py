@@ -3,7 +3,7 @@ from collections.abc import Sequence
 from enum import Enum
 from typing import Final
 
-from pydantic import Field, model_validator
+from pydantic import Field, SerializeAsAny, model_validator
 
 from openhands.sdk.context.condenser.base import (
     CondensationRequirement,
@@ -60,7 +60,7 @@ class LLMSummarizingCondenser(RollingCondenser):
     it is the same as the one defined in this condenser.
     """
 
-    llm: LLM
+    llm: SerializeAsAny[LLM]
     max_size: int = Field(default=240, gt=0)
     max_tokens: int | None = None
 
@@ -85,6 +85,25 @@ class LLMSummarizingCondenser(RollingCondenser):
     """When performing hard context reset, if the summarization fails, reduce the max
     size of each event string by this factor and retry.
     """
+
+    @model_validator(mode="before")
+    @classmethod
+    def _restore_router_llm(cls, data):
+        """Reconstruct RouterLLM from a serialized dict.
+
+        When the condenser is deserialized (e.g. from a conversation snapshot),
+        the ``llm`` field arrives as a plain dict. If it contains router-specific
+        fields (``llms_for_routing``), we must reconstruct the correct RouterLLM
+        subclass rather than letting pydantic coerce it into a base LLM.
+        """
+        if not isinstance(data, dict):
+            return data
+        llm = data.get("llm")
+        if isinstance(llm, dict) and "llms_for_routing" in llm:
+            from openhands.sdk.llm.router import RouterLLM
+
+            data["llm"] = RouterLLM.model_validate_router(llm)
+        return data
 
     @model_validator(mode="after")
     def validate_keep_first_vs_max_size(self):
