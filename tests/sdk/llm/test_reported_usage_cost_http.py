@@ -1,10 +1,8 @@
 """Exercise custom-alias cost accounting through real SDK HTTP transports."""
 
 import json
-import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
-from uuid import uuid4
 
 import pytest
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
@@ -13,8 +11,6 @@ from pydantic import SecretStr
 from openhands.sdk import LLM, Agent, Conversation
 from openhands.sdk.conversation.types import ConversationID
 from openhands.sdk.llm import Message, TextContent
-from openhands.sdk.trajectory.capture import TrajectoryCapture, bind_capture
-from openhands.sdk.trajectory.journal import SPOOL_ENV, iter_rows
 
 
 @pytest.fixture
@@ -254,13 +250,24 @@ async def test_invalid_counters_preserve_the_reply_and_valid_siblings(
     assert llm.metrics.accumulated_token_usage.completion_tokens == 20
 
 
-@pytest.mark.skipif(
-    sys.platform == "win32", reason="Trajectory capture is off on Windows"
-)
 @pytest.mark.parametrize("input_tokens", [-1, "invalid", 0])
 def test_usage_evidence_keeps_unknown_and_reported_zero_distinct(
     reported_cost_provider, tmp_path, monkeypatch, input_tokens
 ):
+    from uuid import uuid4
+
+    from openhands.sdk.trajectory.capture import (
+        TrajectoryCapture,
+        bind_capture,
+        capture_enabled,
+    )
+    from openhands.sdk.trajectory.journal import SPOOL_ENV, iter_rows
+
+    spool = tmp_path / "spool"
+    monkeypatch.setenv(SPOOL_ENV, str(spool))
+    if not capture_enabled():
+        pytest.skip("Trajectory capture is disabled on this platform")
+
     base_url, _, charges = reported_cost_provider
     charges.append(
         (
@@ -272,8 +279,6 @@ def test_usage_evidence_keeps_unknown_and_reported_zero_distinct(
             },
         )
     )
-    spool = tmp_path / "spool"
-    monkeypatch.setenv(SPOOL_ENV, str(spool))
     cid = uuid4()
     capture = TrajectoryCapture.for_conversation(str(cid), resumed=False)
     assert capture is not None
