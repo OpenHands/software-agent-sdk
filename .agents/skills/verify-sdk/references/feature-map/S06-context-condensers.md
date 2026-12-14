@@ -295,6 +295,14 @@ The programs under `programs/S06/` record every scripted LLM call (`recorder.py`
     --check deciding_copies eq 1 --check pending_copies eq 1 --check reset eq true \
     --check answered eq true --check reopened eq true
   ```
+- **Pending input between sibling actions (`S06.agent-reset`).** Scripted. Inject B from the first of two tool actions in one response. The synthetic HTTP transport rejects split batches and orphaned or mismatched results. It must see both results immediately after the assistant batch, followed by B. After the reset it must see B exactly once, act on B with another tool call and answer it. Reopen the saved conversation and compare the active event IDs.
+  ```sh
+  export SDK_VERIFY_RUN=$(control-sdk new --field run)
+  control-sdk program S06/agent_reset_inflight --arg batch \
+    --check status eq finished --check ordered eq true --check first_saw_a_only eq true \
+    --check deciding_copies eq 1 --check pending_copies eq 1 --check reset eq true \
+    --check paired_batches eq 2 --check answered eq true --check reopened eq true
+  ```
 - **Follow-up during a reset, scripted (`S06.agent-reset`).** The first file contains a prefix. A callback sends the suffix as soon as the SDK records the `condense` action, before its observation. Check both file reads by call ID and compare the active view with a rebuild from the event log. The disk reopen check is in the scripted reset recipe above.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)
@@ -315,6 +323,16 @@ The programs under `programs/S06/` record every scripted LLM call (`recorder.py`
     --check deepseek eq true --check provider_calls_match eq true --check shrank eq true
   ```
   Expect a successful observation after the injected user event. The next request must be smaller, omit the old file history, and carry the handoff followed by the exact user instruction once. The final request must contain the new read and its matching result.
+- **Follow-up between parallel file reads with DeepSeek (`S06.agent-reset`).** Live. Require two reads in the first model response. The first action's callback injects a pending suffix. Check that the next HTTP request has both results together before the suffix, then the model calls `condense` with the prefix alone. After the reset, require the exact follow-up once and a successful direct read using both pieces. A model that serializes the two initial reads fails this check.
+  ```sh
+  export SDK_VERIFY_RUN=$(control-sdk new --llm deepseek-flash --field run)
+  control-sdk program S06/agent_reset_followup --arg batch \
+    --check status eq finished --check requests eq 4 --check resets eq 1 --check ordered eq true \
+    --check before_pair eq true --check discarded eq true --check system_first eq true \
+    --check exact_handoff eq true --check pending_copies eq 1 --check after_pair eq true \
+    --check answered eq true --check replay_matches eq true \
+    --check deepseek eq true --check provider_calls_match eq true --check shrank eq true
+  ```
 - **Summaries from a real model (`S06.summarizing-size`, `S06.manual-condense`, `S06.view-atomicity`).** Live: the agent and the summary LLM are the run's model.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --llm deepseek-flash --field run)

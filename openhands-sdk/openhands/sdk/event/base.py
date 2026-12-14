@@ -115,6 +115,7 @@ class LLMConvertibleEvent(Event, ABC):
         """
         from openhands.sdk.event.llm_convertible import ActionEvent, AgentErrorEvent
 
+        events = _defer_batch_input(events)
         messages = []
         i = 0
 
@@ -176,6 +177,49 @@ class LLMConvertibleEvent(Event, ABC):
                 i += 1
 
         return messages
+
+
+def _defer_batch_input(events: list[LLMConvertibleEvent]) -> list[LLMConvertibleEvent]:
+    """Project user input after a complete tool batch without changing the log.
+
+    Callbacks can append messages between sibling actions, or between results.
+    Providers expect one assistant turn followed immediately by its tool results.
+    Leave incomplete batches in their original order.
+    """
+    from openhands.sdk.event.llm_convertible import (
+        ActionEvent,
+        MessageEvent,
+        ObservationBaseEvent,
+    )
+
+    ordered = events
+    pending: set[str] = set()
+    batch = None
+    first_user = None
+    for index, event in enumerate(events):
+        if isinstance(event, ActionEvent):
+            if event.llm_response_id != batch:
+                batch = event.llm_response_id
+                pending.clear()
+                first_user = None
+            pending.add(event.tool_call_id)
+        elif pending and isinstance(event, MessageEvent) and event.source == "user":
+            if first_user is None:
+                first_user = index
+        elif isinstance(event, ObservationBaseEvent) and event.tool_call_id in pending:
+            pending.remove(event.tool_call_id)
+            if not pending and first_user is not None:
+                if ordered is events:
+                    ordered = list(events)
+                span = events[first_user : index + 1]
+                ordered[first_user : index + 1] = [
+                    e for e in span if not isinstance(e, MessageEvent)
+                ] + [e for e in span if isinstance(e, MessageEvent)]
+                first_user = None
+        else:
+            pending.clear()
+            first_user = None
+    return ordered
 
 
 def _is_plain_user_message(message: Message) -> bool:

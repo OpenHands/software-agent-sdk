@@ -785,6 +785,51 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         preset = self._prompt_preset or PromptPreset.DEFAULT
         return create_registry(preset).build(ctx).dynamic
 
+    @staticmethod
+    def _restore_resumed_batch(
+        state: ConversationState, actions: list[ActionEvent]
+    ) -> None:
+        """Navigation and cold load filter incomplete calls out of the view.
+
+        Once their results exist, rebuild only if the cached view lost a call.
+        """
+        pending = {action.id for action in actions}
+        for event in reversed(state.view.events):
+            pending.discard(event.id)
+            if not pending:
+                return
+        state.rebuild_view()
+
+    def _track_request_input(
+        self, state: ConversationState, on_event: ConversationCallbackType
+    ) -> ConversationCallbackType:
+        """Record input that arrived after this step prepared its request."""
+        if not isinstance(self.condenser, AgentResetCondenser):
+            return on_event
+
+        request_end = len(state.events)
+        unseen: tuple[EventID, ...] | None = None
+
+        def record_response(event: Event) -> None:
+            nonlocal unseen
+            if (
+                isinstance(event, (MessageEvent, ActionEvent))
+                and event.source == "agent"
+            ):
+                # Snapshot once, just before the first response event. All
+                # sibling calls came from the same request.
+                if unseen is None:
+                    unseen = tuple(
+                        e.id
+                        for e in state.events[request_end:]
+                        if isinstance(e, MessageEvent) and e.source == "user"
+                    )
+                if unseen:
+                    event = event.model_copy(update={"unseen_user_message_ids": unseen})
+            on_event(event)
+
+        return record_response
+
     def _emit_context_warning(
         self, state: ConversationState, on_event: ConversationCallbackType
     ) -> bool:
@@ -900,6 +945,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                 len(pending_actions),
             )
             self._execute_actions(conversation, pending_actions, on_event)
+            self._restore_resumed_batch(state, pending_actions)
             return
 
         # Check if the last user message was blocked by a UserPromptSubmit hook
@@ -977,6 +1023,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             f"{json.dumps([m.model_dump() for m in _messages[1:]], indent=2)}"
         )
 
+        on_event = self._track_request_input(state, on_event)
         try:
             llm_response = self.llm.generate(
                 messages=_messages,
@@ -1124,6 +1171,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                 len(pending_actions),
             )
             await self._aexecute_actions(conversation, pending_actions, on_event)
+            self._restore_resumed_batch(state, pending_actions)
             return
 
         if state.last_user_message_id is not None:
@@ -1196,7 +1244,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             f"{json.dumps([m.model_dump() for m in _messages[1:]], indent=2)}"
         )
 
-        request_end = len(state.events)
+        on_event = self._track_request_input(state, on_event)
         try:
             # Release the state lock for just the network wait so send_message()
             # and state snapshots aren't blocked for the whole response. No-op
@@ -1303,34 +1351,6 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                     )
                 if sources == state.secret_registry.secret_sources:
                     break
-
-        # User messages can land during generation or secret masking. Attach
-        # their IDs to this response so a later reset can distinguish them
-        # from input the response actually saw, even after a reload.
-        if (
-            isinstance(self.condenser, AgentResetCondenser)
-            and len(state.events) > request_end
-        ):
-            unseen = tuple(
-                e.id
-                for e in state.events[request_end:]
-                if isinstance(e, MessageEvent) and e.source == "user"
-            )
-            if unseen:
-                emit = on_event
-
-                def record_response(event: Event) -> None:
-                    if (
-                        isinstance(event, (MessageEvent, ActionEvent))
-                        and event.source == "agent"
-                        and event.llm_response_id == llm_response.id
-                    ):
-                        event = event.model_copy(
-                            update={"unseen_user_message_ids": unseen}
-                        )
-                    emit(event)
-
-                on_event = record_response
 
         match response_type:
             case LLMResponseType.TOOL_CALLS:

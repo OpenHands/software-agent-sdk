@@ -100,9 +100,8 @@ def _is_sole_call(action: CondenseAction, conversation: "LocalConversation") -> 
     """
     from openhands.sdk.event import ActionEvent
 
-    events = conversation.state.events
-    for index in range(len(events) - 1, -1, -1):
-        event = events[index]
+    events = conversation.state.active_branch()
+    for event in reversed(events):
         if (
             isinstance(event, ActionEvent)
             and event.tool_name == CONDENSE_TOOL_NAME

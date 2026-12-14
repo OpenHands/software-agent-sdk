@@ -92,22 +92,33 @@ def _unanswered_user_messages(
 ) -> list[LLMConvertibleEvent]:
     """Keep input after the last response plus any input its request missed.
 
-    Older events have no request boundary and retain their event-order behavior.
+    For legacy events, only the order of messages and response batches is known.
     """
-    for index in range(len(events) - 1, -1, -1):
-        event = events[index]
-        if isinstance(event, ActionEvent) or (
-            isinstance(event, MessageEvent) and event.source == "agent"
-        ):
+    pending: list[LLMConvertibleEvent] = []
+    batch_id: str | None = None
+    for event in events:
+        if _is_user_message(event):
+            pending.append(event)
+            continue
+        if isinstance(event, ActionEvent):
+            # A callback between sibling actions can add input. Only the first
+            # action of the response marks a new request.
+            if event.llm_response_id == batch_id:
+                continue
+            batch_id = event.llm_response_id
+        elif isinstance(event, MessageEvent) and event.source == "agent":
+            batch_id = None
+        else:
+            if isinstance(event, ObservationEvent):
+                batch_id = None
+            continue
+
+        if event.unseen_user_message_ids:
             unseen = set(event.unseen_user_message_ids)
-            if not unseen:
-                return [e for e in events[index + 1 :] if _is_user_message(e)]
-            return [
-                e
-                for i, e in enumerate(events)
-                if _is_user_message(e) and (i > index or e.id in unseen)
-            ]
-    return [e for e in events if _is_user_message(e)]
+            pending = [e for e in pending if e.id in unseen]
+        else:
+            pending.clear()
+    return pending
 
 
 def _agent_reset(view: View) -> Condensation | None:
@@ -253,7 +264,10 @@ class AgentResetCondenser(CondenserBase):
         ]
         # Summarizing only an earlier summary frees nothing; the provider would
         # reject the next request again and every retry would be a paid call.
-        if all(isinstance(event, CondensationSummaryEvent) for event in eligible):
+        if all(
+            isinstance(event, (CondensationSummaryEvent, ContextWarningEvent))
+            for event in eligible
+        ):
             raise NoCondensationAvailableException(
                 "The context is still too long after emergency condensation and "
                 "there is no older history left to summarize. History is intact."

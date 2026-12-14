@@ -1,11 +1,12 @@
-"""Drive a reset with a user message between the action and observation.
+"""Drive a reset with a follow-up during condense or between sibling reads (batch).
 
 The first file supplies half of the next filename. Only the callback supplies
-the other half. The final answer is available only in the second file.
+the other half. The final answer is available only in the target file.
 """
 
 import json
 import secrets
+import sys
 from contextlib import nullcontext
 from unittest.mock import patch
 
@@ -26,26 +27,32 @@ from openhands.sdk.tool.builtins.condense import CondenseAction
 from openhands.tools.file_editor import FileEditorTool
 
 
-def paired_read(messages, action, path, marker):
-    """Check the actual assistant call and adjacent tool result by ID."""
-    for call, result in zip(messages, messages[1:]):
-        tools = call.get("tool_calls") or []
-        if len(tools) != 1 or tools[0]["id"] != action.tool_call_id:
-            continue
-        function = tools[0]["function"]
+def paired_reads(messages, expected):
+    """One assistant batch immediately followed by all its results, in order."""
+    calls = [i for i, m in enumerate(messages) if m.get("tool_calls")]
+    results = [i for i, m in enumerate(messages) if m["role"] == "tool"]
+    if len(calls) != 1 or results != list(
+        range(calls[0] + 1, calls[0] + 1 + len(expected))
+    ):
+        return False
+    call = messages[calls[0]]
+    if call["role"] != "assistant" or len(call["tool_calls"]) != len(expected):
+        return False
+    for tool, i, (action, path, marker) in zip(call["tool_calls"], results, expected):
+        function = tool["function"]
         args = json.loads(function["arguments"])
-        return (
-            call["role"] == "assistant"
+        if not (
+            tool["id"] == action.tool_call_id == messages[i]["tool_call_id"]
             and function["name"] == "file_editor"
             and args["command"] == "view"
             and args["path"] == str(path)
-            and result["role"] == "tool"
-            and result["tool_call_id"] == action.tool_call_id
-            and marker in str(result["content"])
-        )
-    return False
+            and marker in str(messages[i]["content"])
+        ):
+            return False
+    return True
 
 
+batch = sys.argv[1:] == ["batch"]
 workspace = run_paths()["workspace"].resolve()
 prefix = "MAP" + secrets.token_hex(3)
 suffix = "SEA" + secrets.token_hex(3)
@@ -63,8 +70,45 @@ follow_up = (
 )
 
 
+files = [(seed, handoff)]
+prompt = (
+    f"Use file_editor view once on {seed}. Then call condense alone with "
+    "message_to_future_self set to exactly the first line you read "
+    "(prefix=...). Do not finish before condensing. The next instruction "
+    "will arrive at reset."
+)
+if batch:
+    note = workspace / "note.txt"
+    note.write_text("CHECKED9904\n" + "archived record\n" * 80)
+    files.append((note, "CHECKED9904"))
+    prompt = (
+        "Your first response must contain two parallel file_editor view tool "
+        f"calls in a single response, first {seed} then {note}. After receiving "
+        "both results, call condense alone with message_to_future_self set to "
+        "exactly the first line of seed.txt (prefix=...). No other text or actions."
+    )
+    follow_up = (
+        "If file tool results are visible above, your ONLY next action must be "
+        "condense with message_to_future_self exactly the prefix= line from "
+        "the first result. No more reads before reset. Only AFTER reset, when "
+        "there are NO tool results and you have a message from your past self, "
+        f"do one file_editor view on {workspace}/PREFIX-{suffix}.txt "
+        "replacing PREFIX by the value after prefix= from your handoff. No "
+        "listings, no notes, no extra tools. Reply with just the contents."
+    )
+
+
+injected = False
+
+
 def on_event(event):
-    if isinstance(event, ActionEvent) and isinstance(event.action, CondenseAction):
+    global injected
+    if (
+        not injected
+        and isinstance(event, ActionEvent)
+        and (batch or isinstance(event.action, CondenseAction))
+    ):
+        injected = True
         conversation.send_message(follow_up)
 
 
@@ -97,7 +141,15 @@ scripted = run_config()["llm"] == "scripted"
 if scripted:
     llm = recording_llm(
         [
-            {"tool": "file_editor", "args": {"command": "view", "path": str(seed)}},
+            {
+                "tools": [
+                    {
+                        "tool": "file_editor",
+                        "args": {"command": "view", "path": str(path)},
+                    }
+                    for path, _ in files
+                ]
+            },
             {"tool": "condense", "args": {"message_to_future_self": handoff}},
             {"tool": "file_editor", "args": {"command": "view", "path": str(target)}},
             {"text": answer},
@@ -122,12 +174,7 @@ conversation = Conversation(
     max_budget_per_run=0.25,
 )
 try:
-    conversation.send_message(
-        f"Use file_editor view once on {seed}. Then call condense alone with "
-        "message_to_future_self set to exactly the first line you read "
-        "(prefix=...). Do not finish before condensing. The next instruction "
-        "will arrive at reset."
-    )
+    conversation.send_message(prompt)
     with nullcontext() if scripted else patch.object(httpx.Client, "send", observe):
         conversation.run()
     events = list(conversation.state.events)
@@ -153,18 +200,25 @@ facts = {
     "resets": len(resets),
 }
 if (
-    facts["tools"] != ["file_editor", "condense", "file_editor"]
+    facts["tools"] != ["file_editor"] * len(files) + ["condense", "file_editor"]
     or len(requests) != 4
     or len(resets) != 1
 ):
     emit({**facts, "ok": False})
     raise SystemExit(1)
 
-first, action, second = actions
-index = events.index(action)
-pending, observation = events[index + 1 : index + 3]
+*reads, action, second = actions
+index = events.index(reads[0] if batch else action)
+pending = events[index + 1]
+observation = events[events.index(action) + (1 if batch else 2)]
 reset = resets[0]
-_, before, after, final = requests
+initial, before, after, final = requests
+batch_order = not batch or (
+    events[index + 2] == reads[1]
+    and reads[0].llm_response_id == reads[1].llm_response_id
+    and before[-1]["role"] == "user"
+    and follow_up in str(before[-1]["content"])
+)
 fresh = json.dumps(after)
 user_text = json.dumps([m["content"] for m in after if m["role"] == "user"])
 facts.update(
@@ -172,7 +226,10 @@ facts.update(
     after_roles=[m["role"] for m in after],
     target=target.name,
     ordered=(
-        isinstance(pending, MessageEvent)
+        batch_order
+        and follow_up not in json.dumps(initial)
+        and json.dumps(before).count(follow_up) == int(batch)
+        and isinstance(pending, MessageEvent)
         and pending.source == "user"
         and pending.llm_message.content[0].text == follow_up
         and isinstance(observation, ObservationEvent)
@@ -182,21 +239,26 @@ facts.update(
         and pending.id not in reset.forgotten_event_ids
         and pending.id in view_ids
     ),
-    before_pair=paired_read(before, first, seed, handoff),
-    after_pair=paired_read(final, second, target, answer),
+    before_pair=paired_reads(
+        before, [(a, path, marker) for a, (path, marker) in zip(reads, files)]
+    ),
+    after_pair=paired_reads(final, [(second, target, answer)]),
     discarded=(
-        {first.id, action.id, observation.id} <= reset.forgotten_event_ids
+        all(e.id in reset.forgotten_event_ids for e in [*reads, action, observation])
         and "old line for context" in json.dumps(before)
         and "old line for context" not in fresh
         and "seed.txt" not in fresh
-        and first.tool_call_id not in fresh
+        and all(e.tool_call_id not in fresh for e in reads)
+        and "CHECKED9904" not in fresh
         and action.tool_call_id not in fresh
     ),
     system_first=after[0]["role"] == "system",
     exact_handoff=(
         action.action.message_to_future_self == handoff
         and fresh.count(handoff) == 1
-        and 0 <= user_text.find(handoff) < user_text.find(follow_up)
+        and handoff in user_text
+        and follow_up in user_text
+        and (user_text.index(follow_up) < user_text.index(handoff)) == batch
     ),
     pending_copies=fresh.count(follow_up),
     answered=answer not in fresh
@@ -211,7 +273,8 @@ facts.update(
 if not scripted:
     facts["deepseek"] = all("deepseek" in name.lower() for name in models)
     facts["provider_calls_match"] = provider_calls == [
-        [(a.tool_call_id, a.tool_name)] for a in actions
-    ] + [[]]
+        [(a.tool_call_id, a.tool_name) for a in group]
+        for group in (reads, [action], [second], [])
+    ]
     facts["shrank"] = prompt_tokens[2] < prompt_tokens[1]
 emit(facts)

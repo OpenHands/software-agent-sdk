@@ -4,6 +4,7 @@ import asyncio
 from typing import Any
 
 import pytest
+from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
 from pydantic import PrivateAttr, ValidationError
 
 from openhands.sdk.agent import Agent
@@ -208,6 +209,48 @@ def test_condense_alongside_other_tools_clears_nothing():
     assert "Remember PELICAN." in _text(llm.requests[-1])
 
 
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("use_async", [False, True])
+def test_resume_condense_checks_only_the_active_branch(mixed, use_async):
+    single = _condense()
+    batch = _calls(
+        _tool_call("think", '{"thought":"x"}', "call_think"),
+        _tool_call("condense", "{}", "call_condense"),
+    )
+    original, abandoned = (batch, single) if mixed else (single, batch)
+    conversation, _ = _conversation(
+        [original, _say("first"), abandoned, _say("second"), _say("resumed")]
+    )
+    try:
+        conversation.send_message("root")
+        root = conversation.state.events[-1]
+        conversation.run()
+        action = next(
+            e
+            for e in conversation.state.events
+            if isinstance(e, ActionEvent) and e.tool_name == "condense"
+        )
+        conversation.navigate_to(root.id)
+        conversation.send_message("alternative")
+        conversation.run()
+        conversation.navigate_to(action.id)
+        conversation.send_message("resume")
+        if use_async:
+            asyncio.run(conversation.arun())
+        else:
+            conversation.run()
+        active = conversation.state.active_branch()
+        result = next(
+            e
+            for e in active
+            if isinstance(e, ObservationEvent) and e.action_id == action.id
+        )
+        assert result.observation.is_error == mixed
+        assert any(isinstance(e, Condensation) for e in active) == (not mixed)
+    finally:
+        conversation.close()
+
+
 def _condense_pair(
     message: str | None = "handoff",
 ) -> tuple[ActionEvent, ObservationEvent]:
@@ -246,6 +289,98 @@ def _agent(text: str) -> MessageEvent:
         source="agent",
         llm_message=Message(role="assistant", content=[TextContent(text=text)]),
     )
+
+
+def _assert_pending_after_reset(conversation, llm, follow_up):
+    initial, deciding, fresh = map(_text, llm.requests)
+    assert follow_up not in initial
+    assert deciding.count(follow_up) == 1
+    assert fresh.count(follow_up) == 1
+    assert "original task" not in fresh
+    assert AGENT_RESET_NOTICE in fresh
+    events = [
+        Event.model_validate_json(e.model_dump_json())
+        for e in conversation.state.events
+    ]
+    reset = next(e for e in events if isinstance(e, Condensation))
+    replay = AgentResetCondenser().condense(
+        View.from_events(events[: events.index(reset)])
+    )
+    assert isinstance(replay, Condensation)
+    assert replay.forgotten_event_ids == reset.forgotten_event_ids
+    assert replay.summary_offset == reset.summary_offset
+
+
+def test_reset_keeps_user_input_from_sync_token_callback(monkeypatch):
+    follow_up = "Please check BRAVO493."
+    conversation, llm = _conversation(
+        [
+            _calls(_tool_call("think", '{"thought": "first"}', "one")),
+            _condense("checkpoint"),
+            _say("Done."),
+        ]
+    )
+    original = RecordingLLM.completion
+
+    def stream(self, messages, *args, on_token=None, **kwargs):
+        result = original(self, messages, *args, **kwargs)
+        if len(self.requests) == 1:
+            assert on_token is not None
+            on_token(
+                ModelResponseStream(
+                    choices=[
+                        StreamingChoices(
+                            delta=Delta(role="assistant", content="Thinking")
+                        )
+                    ]
+                )
+            )
+        return result
+
+    monkeypatch.setattr(RecordingLLM, "completion", stream)
+    conversation.set_token_callbacks([lambda _: conversation.send_message(follow_up)])
+    try:
+        conversation.send_message("original task")
+        conversation.run()
+        _assert_pending_after_reset(conversation, llm, follow_up)
+    finally:
+        conversation.close()
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_reset_keeps_user_input_between_sibling_actions(use_async):
+    follow_up = "Please check CHARLIE741."
+
+    def inject(event: Event) -> None:
+        if isinstance(event, ActionEvent) and event.tool_call_id == "one":
+            conversation.send_message(follow_up)
+
+    conversation, llm = _conversation(
+        [
+            _calls(
+                _tool_call("think", '{"thought": "first"}', "one"),
+                _tool_call("think", '{"thought": "second"}', "two"),
+            ),
+            _condense("checkpoint"),
+            _say("Done."),
+        ],
+        callbacks=[inject],
+    )
+    try:
+        conversation.send_message("original task")
+        if use_async:
+            asyncio.run(conversation.arun())
+        else:
+            conversation.run()
+        events = list(conversation.state.events)
+        one, two, _ = [e for e in events if isinstance(e, ActionEvent)]
+        assert one.llm_response_id == two.llm_response_id
+        between = events[events.index(one) + 1 : events.index(two)]
+        assert len(between) == 1 and isinstance(between[0], MessageEvent)
+        assert _text([between[0].llm_message]) == follow_up
+        _assert_pending_after_reset(conversation, llm, follow_up)
+    finally:
+        conversation.close()
 
 
 @pytest.mark.parametrize("first_tool", [False, True])
@@ -369,7 +504,8 @@ def test_emergency_reset_summarizes_old_history_and_keeps_pending_input():
     pending = _user("new question")
     events = [_system(), _user("old task"), _agent("old answer"), pending]
     events.append(CondensationRequest())
-    condenser = AgentResetCondenser(hard_condenser=_summarizer(_say("SUMMARY")))
+    fallback = _summarizer(_say("SUMMARY"), _say("REDUNDANT"))
+    condenser = AgentResetCondenser(hard_condenser=fallback)
 
     condensation = condenser.condense(View.from_events(events))
 
@@ -382,9 +518,12 @@ def test_emergency_reset_summarizes_old_history_and_keeps_pending_input():
 
     # Rejected again with only the summary left: stop instead of paying for a
     # summary of the summary.
-    again = View.from_events([*events, condensation, CondensationRequest()])
+    warning = ContextWarningEvent(threshold=0.75, input_tokens=900, input_limit=1000)
+    again = View.from_events([*events, condensation, warning, CondensationRequest()])
     with pytest.raises(NoCondensationAvailableException):
         condenser.condense(again)
+    assert isinstance(fallback.llm, TestLLM)
+    assert fallback.llm.remaining_responses == 1
 
 
 def test_emergency_reset_requires_a_usable_summary():
