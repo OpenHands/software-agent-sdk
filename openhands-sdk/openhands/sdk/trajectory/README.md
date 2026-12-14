@@ -141,8 +141,8 @@ Base URL `OPENHANDS_TRAJECTORY_CLOUD_URL` (`<web_url>/api/v1/webhooks`), header
 | `409 {"acked_through": M}` | N ≠ M+1 (lost ack, re-batching) | resume from M+1, verify M > L by GET, back off for M = N−1 |
 | `410` | stop: capture off in Cloud, unsupported storage, conversation without owner | stop this capture for the process lifetime; delete the journal once it has `capture_end` |
 | `422` with detail `Trajectory rows differ from the stored range` | conflicting segment | set the journal aside without sending overlapping segments |
-| other `403`, `413`, `422` to a `POST` | refused batch | halve the batch down to one row and use `Retry-After` for the delay if present. Retry an isolated refusal before substituting a gap. Grow batches after each success |
-| `401`, `429`, `5xx`, a `403` to a `GET`, a refusal of a boundary or replacement gap, network | transient | retry the original rows with exponential backoff and jitter, cap both backoff and `Retry-After` at 5 min |
+| other `403`, `413`, `422` to a `POST` | refused batch | halve the batch down to one row, ignoring `Retry-After`. Retry an isolated refusal before substituting a gap. Grow batches after each success |
+| `401`, `429`, `5xx`, a `403` to a `GET`, a refusal of a boundary or replacement gap, network | transient | retry the original rows with exponential backoff and jitter, or after `Retry-After` on a `429` or `503`; cap both at 5 min |
 | other `4xx` | sender error | log the status and back off 1 h |
 
 The uploader preserves `capture_start` and `capture_end`. A refused interior

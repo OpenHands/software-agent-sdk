@@ -39,6 +39,7 @@ _CONCURRENCY = 4
 _MAX_ROWS = 1000
 _MAX_BYTES = 4 * 1024 * 1024
 _REFUSED = (403, 413, 422)
+_THROTTLED = (429, 503)
 _TIMEOUT = httpx.Timeout(60.0, connect=10.0)
 
 
@@ -312,7 +313,6 @@ class TrajectoryUploader:
             self._back_off(capture, None, type(error).__name__)
             return False
         status = response.status_code
-        retry_after = response.headers.get("Retry-After")
         if status in (200, 409) and (acked := _acked_through(response)) is not None:
             if first is not None:
                 last = first + body.count(b"\n") - 1
@@ -322,10 +322,10 @@ class TrajectoryUploader:
                     capture.backlog = True
                     return False
                 if (status == 200 and acked != last) or acked == first - 1:
-                    self._back_off(capture, retry_after, "invalid acknowledgement")
+                    self._back_off(capture, None, "invalid acknowledgement")
                     return False
             elif status != 200:
-                self._back_off(capture, retry_after, str(status))
+                self._back_off(capture, None, str(status))
                 return False
             capture.acked = acked
             capture.backlog = status == 409 or acked < capture.last_seq
@@ -357,22 +357,18 @@ class TrajectoryUploader:
                 retry_original, capture.path, first
             ):
                 capture.refused = capture.suspect = None
-                self._back_off(capture, retry_after, "gap refused")
+                self._back_off(capture, None, "gap refused")
             elif rows > 1:
                 capture.max_rows = rows // 2
-                if retry_after is not None:
-                    self._back_off(capture, retry_after, str(status))
             elif first == 1 or (capture.ended and first == capture.last_seq):
-                self._back_off(capture, retry_after, "capture boundary refused")
+                self._back_off(capture, None, "capture boundary refused")
             elif capture.suspect != first:
                 capture.suspect = first
                 capture.max_rows = 1
-                self._back_off(capture, retry_after, "possible temporary refusal")
+                self._back_off(capture, None, "possible temporary refusal")
             else:
                 capture.max_rows = 1
                 capture.refused = status
-                if retry_after is not None:
-                    self._back_off(capture, retry_after, str(status))
         elif 400 <= status < 500 and status not in (401, 403, 409, 429):
             logger.error(
                 "Cloud rejected the trajectory rows of %s: %d",
@@ -381,6 +377,8 @@ class TrajectoryUploader:
             )
             capture.retry_at = time.monotonic() + _REJECTED_SECONDS
         else:
+            throttled = status in _THROTTLED
+            retry_after = response.headers.get("Retry-After") if throttled else None
             self._back_off(capture, retry_after, str(status))
         return False
 

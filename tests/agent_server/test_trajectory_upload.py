@@ -348,7 +348,7 @@ async def test_failed_scan_does_not_stop_uploads(spool, receiver, monkeypatch):
 
 
 @pytest.mark.parametrize("refusal", ["waf", "too_large"])
-@pytest.mark.parametrize("retry_after", [None, "0"])
+@pytest.mark.parametrize("retry_after", [None, "100000"])
 async def test_refused_row_is_sent_as_a_gap_and_the_rest_delivered(
     spool, receiver, monkeypatch, refusal, retry_after
 ):
@@ -819,7 +819,6 @@ async def test_transient_errors_retry_and_honor_retry_after(spool, receiver):
         [
             httpx.Response(503, headers={"Retry-After": "0"}),
             httpx.Response(429, headers={"Retry-After": "0"}),
-            httpx.Response(403, headers={"Retry-After": "0"}),
         ]
     )
 
@@ -833,9 +832,27 @@ async def test_transient_errors_retry_and_honor_retry_after(spool, receiver):
         "GET",
         "GET",
         "GET",
-        "GET",
         "POST",
     ]
+
+
+@pytest.mark.parametrize("status", [429, 503])
+@pytest.mark.parametrize(("retry_after", "delay"), [("60", 60), ("100000", 300)])
+async def test_throttled_batch_waits_for_retry_after_up_to_a_cap(
+    spool, receiver, status, retry_after, delay
+):
+    conversation_id = uuid4()
+    capture(conversation_id, 1)
+    path = journal(spool, conversation_id)
+    receiver.faults.append(httpx.Response(status, headers={"Retry-After": retry_after}))
+
+    async with httpx.AsyncClient(transport=receiver.transport) as client:
+        uploader = TrajectoryUploader(spool, "http://cloud.test", client)
+        current = trajectory_upload._Capture(path, acked=0)
+        await uploader._sync(current, final=True)
+
+    assert delay - 1 < current.retry_at - time.monotonic() <= delay
+    assert receiver.requests == [("POST", f"{conversation_id.hex}/{path.stem}", 1)]
 
 
 async def test_shutdown_is_bounded(spool, receiver):
