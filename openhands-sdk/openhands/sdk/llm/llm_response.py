@@ -35,6 +35,8 @@ class LLMResponse(BaseModel):
     Attributes:
         message: The completion message converted to OpenHands Message type
         metrics: Snapshot of metrics from the completion request
+        attempt_id: SDK-generated ID shared by this attempt, its token usage and
+            the events it produced. Use it when a provider reuses response IDs.
         raw_response: The original LiteLLM response (ModelResponse or
             ResponsesAPIResponse) for internal use
     """
@@ -42,6 +44,7 @@ class LLMResponse(BaseModel):
     message: Message
     metrics: MetricsSnapshot
     raw_response: ModelResponse | ResponsesAPIResponse
+    attempt_id: str | None = None
 
     model_config: ClassVar[ConfigDict] = ConfigDict(arbitrary_types_allowed=True)
 

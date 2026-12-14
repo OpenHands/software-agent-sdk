@@ -326,6 +326,7 @@ class Telemetry(BaseModel):
         *,
         wire_cost_header: ObservedCostHeader | None = None,
         wire_usage: ResponsesUsageObservation | None = None,
+        attempt_id: str | None = None,
     ) -> Metrics:
         """
         Side-effects:
@@ -370,7 +371,10 @@ class Telemetry(BaseModel):
 
         if usage is not None and usage.has_tokens:
             self._record_usage(
-                usage, response_id, self._req_ctx.get("context_window", 0)
+                usage,
+                response_id,
+                self._req_ctx.get("context_window", 0),
+                attempt_id=attempt_id,
             )
 
         # 4) optional logging
@@ -441,7 +445,12 @@ class Telemetry(BaseModel):
 
     # ---------- Helpers ----------
     def _record_usage(
-        self, usage: UsageSnapshot, response_id: str, context_window: int
+        self,
+        usage: UsageSnapshot,
+        response_id: str,
+        context_window: int,
+        *,
+        attempt_id: str | None = None,
     ) -> None:
         """Record an already-normalized usage snapshot into ``metrics``."""
         self.metrics.add_token_usage(
@@ -453,6 +462,7 @@ class Telemetry(BaseModel):
             context_window=context_window,
             response_id=response_id,
             model_name=self.model_name,
+            attempt_id=attempt_id,
         )
 
     # ---------- Observability span ----------

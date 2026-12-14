@@ -633,6 +633,17 @@ def record_response(response: object) -> None:
         attempt.response(response)
 
 
+def captured_attempt_id() -> str | None:
+    attempt = _ATTEMPT.get()
+    if (
+        attempt is not None
+        and attempt._capture is _CAPTURE.get()
+        and attempt._capture.enabled
+    ):
+        return attempt.id
+    return None
+
+
 def capturing_attempt() -> bool:
     return _ATTEMPT.get() is not None
 

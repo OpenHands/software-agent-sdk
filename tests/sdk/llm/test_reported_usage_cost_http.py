@@ -376,6 +376,7 @@ async def test_wire_cost_and_nonfinite_usage_through_http(
     callback = (lambda _: None) if streaming else None
 
     total = 0.0
+    attempt_ids = set()
     for cost in expected_costs:
         if api == "responses":
             result = (
@@ -390,10 +391,14 @@ async def test_wire_cost_and_nonfinite_usage_through_http(
                 else llm.completion(messages, on_token=callback)
             )
         assert result.message.content == [TextContent(text="ok")]
+        assert result.attempt_id is not None
+        assert llm.metrics.token_usages[-1].attempt_id == result.attempt_id
+        attempt_ids.add(result.attempt_id)
         total += cost or 0.0
         assert result.metrics.accumulated_cost == pytest.approx(total)
 
     count = len(expected_costs)
+    assert len(attempt_ids) == count
     assert [bool(request.get("stream")) for request in requests] == [streaming] * count
     assert [cost.cost for cost in llm.metrics.costs] == [
         cost for cost in expected_costs if cost is not None
