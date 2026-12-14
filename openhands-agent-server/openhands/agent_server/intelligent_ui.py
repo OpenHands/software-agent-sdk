@@ -241,72 +241,6 @@ def _call(llm: LLM, system: str, user: str) -> tuple[str, float]:
     return _reply_text(response.message), response.metrics.accumulated_cost
 
 
-class _Admissions:
-    """Calls in flight on one server, so concurrent niceties cannot all pass
-    the daily limit before any of them records its cost.
-
-    A call is admitted with an estimate of its cost reserved: the model's
-    typical price, else today's average use. Without either, it waits until
-    no other call is in flight. Reservations count toward the limit until
-    the call settles.
-    """
-
-    def __init__(self) -> None:
-        self.changed = asyncio.Condition()
-        self.in_flight = 0
-        self.reserved = 0.0
-
-
-_admissions: dict[tuple[int, Path], _Admissions] = {}
-
-
-def _admissions_for(book: HelperLedger) -> _Admissions:
-    key = (id(asyncio.get_running_loop()), book.path)
-    found = _admissions.get(key)
-    if found is None:
-        found = _admissions[key] = _Admissions()
-    return found
-
-
-def _estimate(model: str, today: DayUsage) -> float | None:
-    typical = cost_per_use(model)
-    if typical is not None:
-        return typical
-    return today.cost / today.uses if today.uses else None
-
-
-async def _admit(
-    book: HelperLedger, limit: float, model: str
-) -> tuple[_Admissions, float] | None:
-    """Reserve room under ``limit`` for one call, waiting for calls in flight
-    when the room is unclear; None when today's limit is spent."""
-    admissions = _admissions_for(book)
-    async with admissions.changed:
-        while True:
-            usage = await asyncio.to_thread(book.read)
-            today = usage.today(datetime.now(UTC).astimezone().date())
-            committed = today.cost + admissions.reserved
-            if committed >= limit:
-                if not admissions.in_flight:
-                    return None
-            else:
-                estimate = _estimate(model, today)
-                fits = estimate is not None and committed + estimate <= limit
-                if not admissions.in_flight or fits:
-                    reserved = estimate or 0.0
-                    admissions.in_flight += 1
-                    admissions.reserved += reserved
-                    return admissions, reserved
-            await admissions.changed.wait()
-
-
-async def _settle(admissions: _Admissions, reserved: float) -> None:
-    async with admissions.changed:
-        admissions.in_flight -= 1
-        admissions.reserved -= reserved
-        admissions.changed.notify_all()
-
-
 async def ask_helper(
     stores: ServerStores,
     purpose: str,
@@ -335,15 +269,6 @@ async def ask_helper(
         loaded = await asyncio.to_thread(
             stores.llm_profiles.load, settings.helper_profile
         )
-    except Exception as error:
-        message = short_error(error)
-        logger.warning("Helper profile for %s failed to load: %s", purpose, message)
-        await asyncio.to_thread(book.record_failure, message, datetime.now(UTC))
-        return None
-    admitted = await _admit(book, settings.daily_limit, loaded.model)
-    if admitted is None:
-        return None
-    try:
         llm = loaded.model_copy(
             update={
                 "usage_id": f"{HELPER_USAGE_PREFIX}:{purpose}",
@@ -358,13 +283,10 @@ async def ask_helper(
         logger.warning("Helper call for %s failed: %s", purpose, message)
         await asyncio.to_thread(book.record_failure, message, datetime.now(UTC))
         return None
-    else:
-        await asyncio.to_thread(
-            book.record_success, cost, now.astimezone().date(), datetime.now(UTC)
-        )
-        return text or None
-    finally:
-        await _settle(*admitted)
+    await asyncio.to_thread(
+        book.record_success, cost, now.astimezone().date(), datetime.now(UTC)
+    )
+    return text or None
 
 
 _ERROR_PREFIX = re.compile(r"^(?:[\w.]*(?:Error|Exception)\s*[:-]\s*)+")

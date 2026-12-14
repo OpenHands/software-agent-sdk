@@ -1,8 +1,5 @@
 """Tests for the intelligent interface's helper model and its settings."""
 
-import asyncio
-import threading
-import time
 from collections.abc import AsyncIterator
 from datetime import UTC, date, datetime, timedelta
 
@@ -105,73 +102,6 @@ async def test_helper_pauses_once_the_daily_limit_is_spent(server_stores, calls)
     assert await ask_helper(server_stores, "b", "s", "u") == "ok"
     assert await ask_helper(server_stores, "c", "s", "u") is None
     assert len(calls) == 2
-
-
-@pytest.mark.asyncio
-async def test_concurrent_calls_cannot_overspend_the_daily_limit(
-    server_stores, monkeypatch
-):
-    # A model with no known price and no spend yet: nothing to estimate from.
-    _save_profile(server_stores, "local", "custom/unpriced-model")
-    _turn_on(
-        server_stores, IntelligentUISettings(helper_profile="local", daily_limit=0.01)
-    )
-    started = 0
-
-    def slow_call(llm: LLM, system: str, user: str) -> tuple[str, float]:
-        nonlocal started
-        started += 1
-        time.sleep(0.05)
-        return "ok", 0.01
-
-    monkeypatch.setattr(intelligent_ui, "_call", slow_call)
-
-    replies = await asyncio.gather(
-        *(ask_helper(server_stores, f"p{i}", "s", "u") for i in range(3))
-    )
-
-    assert replies.count("ok") == 1 and replies.count(None) == 2
-    assert started == 1
-    today = datetime.now(UTC).astimezone().date()
-    assert ledger(server_stores).read().today(today).cost == pytest.approx(0.01)
-
-
-@pytest.mark.asyncio
-async def test_a_known_price_lets_calls_run_together_within_the_limit(
-    server_stores, monkeypatch
-):
-    _save_profile(server_stores, "small", "deepseek/deepseek-chat")
-    _turn_on(
-        server_stores, IntelligentUISettings(helper_profile="small", daily_limit=1.0)
-    )
-    monkeypatch.setattr(intelligent_ui, "cost_per_use", lambda model: 0.3)
-    lock = threading.Lock()
-    three_running = threading.Event()
-    running = 0
-    most = 0
-
-    def slow_call(llm: LLM, system: str, user: str) -> tuple[str, float]:
-        nonlocal running, most
-        with lock:
-            running += 1
-            most = max(most, running)
-            if running == 3:
-                three_running.set()
-        three_running.wait(timeout=2)
-        with lock:
-            running -= 1
-        return "ok", 0.3
-
-    monkeypatch.setattr(intelligent_ui, "_call", slow_call)
-
-    replies = await asyncio.gather(
-        *(ask_helper(server_stores, f"p{i}", "s", "u") for i in range(4))
-    )
-
-    # Three fit under $1 at $0.30 each; the fourth waits, then finds $0.90
-    # spent and runs as the last one admitted (the limit pauses once reached).
-    assert replies.count("ok") == 4
-    assert most == 3
 
 
 @pytest.mark.asyncio
