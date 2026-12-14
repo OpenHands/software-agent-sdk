@@ -738,7 +738,7 @@ Preconditions:
   done
   control-agent-server api GET /api/settings/experimental --expect 200 --check . not-contains '"enabled": true' \
     --save F18.experimental-switch/all-off
-  jq -e '[.experimental_features[]] == [false, false, false, false, false, false]' "$S"
+  jq -e '[.experimental_features[]] == [false, false, false, false, false]' "$S"
   control-agent-server api GET /api/projects --expect 404
   ```
   `factories` alone adds no tool to a new conversation. Each switch is
@@ -755,7 +755,7 @@ Preconditions:
   jq '.experimental_features.projects = false' "$S" > "$F18/qa-flags.json"
   cat "$F18/qa-flags.json" > "$S"
   control-agent-server api GET /api/projects --expect 404 --check detail eq 'Projects are turned off' --save F18.experimental-file-changes/edited-off
-  control-agent-server api GET /api/settings/experimental --check 5.key eq projects --check 5.enabled eq false
+  control-agent-server api GET /api/settings/experimental --check 3.key eq projects --check 3.enabled eq false
   jq '.experimental_features.projects = true' "$S" > "$F18/qa-flags.json"
   cat "$F18/qa-flags.json" > "$S"
   control-agent-server api GET /api/projects --expect 200 --save F18.experimental-file-changes/edited-on
