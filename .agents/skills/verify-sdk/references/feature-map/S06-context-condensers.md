@@ -37,8 +37,8 @@ Examples: `examples/01_standalone_sdk/14_context_condenser.py`, `examples/01_sta
 - `S06.condenser-resume`: the state's cached `View` applies condensations incrementally and matches a full rebuild, and the resume path rebuilds it from the reloaded `Condensation` events. Unit: `tests/sdk/conversation/test_state_view_cache.py`. Example: `examples/01_standalone_sdk/14_context_condenser.py`. Real-LLM: none.
 - `S06.noop-condenser`: `NoOpCondenser` returns the view unchanged, with or without an agent LLM. Unit: `tests/sdk/context/condenser/test_no_op_condenser.py`. Example: none. Real-LLM: none.
 - `S06.pipeline-condenser`: `PipelineCondenser(condensers=[...])` runs condensers in order, stops at the first `Condensation`, and handles requests if any member does. Unit: **none (untested)**. Example: none. Real-LLM: none.
-- `S06.agent-reset`: `AgentResetCondenser()` attaches a `condense` tool (`message_to_future_self`, optional, up to 16,384 characters) and otherwise leaves the view alone; a successful sole `condense` call is turned into a `Condensation` on the next step that forgets the earlier active history, including the call itself, and inserts a notice carrying the message verbatim, keeping the system prompt and user messages the agent has not answered (sent while the call was in flight or after its result); `condense` next to other calls returns an error and clears nothing; the reset replays like any condensation, so a reopened conversation has the same view. Unit: `tests/sdk/context/condenser/test_agent_reset_condenser.py`. Example: none. Real-LLM: none.
-- `S06.context-warnings`: with `AgentResetCondenser(warning_thresholds=(0.75, 0.8, 0.85, 0.9))` the agent step records a `ContextWarningEvent` (a user-role advisory with the threshold, the estimated input tokens and the model's input limit) before a request that crosses a new threshold, once per threshold per context window; a reset starts a new window; no limit known means no warning; thresholds must ascend within (0, 1]. Unit: `tests/sdk/context/condenser/test_agent_reset_condenser.py::test_context_warning_reports_the_highest_new_threshold_once`, `::test_agent_step_records_warning_before_the_request`. Example: none. Real-LLM: none.
+- `S06.agent-reset`: `AgentResetCondenser()` attaches a `condense` tool (`message_to_future_self`, optional, up to 16,384 characters) and otherwise leaves the view alone; a successful sole `condense` call is turned into a `Condensation` on the next step that forgets the earlier active history, including the call itself, and inserts a notice carrying the message verbatim, keeping the system prompt and user messages the agent has not answered (sent while the call was in flight or after its result); `condense` next to other calls returns an error and clears nothing; the reset replays like any condensation, so a reopened conversation has the same view. Unit: `tests/sdk/context/condenser/test_agent_reset_condenser.py`. Example: none. Real-LLM: none. The Verify recipes below run both scripted and live DeepSeek checks, including an in-flight user message.
+- `S06.context-warnings`: with `AgentResetCondenser(warning_thresholds=(0.75, 0.8, 0.85, 0.9))` the agent step records a `ContextWarningEvent` (a user-role advisory with the threshold, the estimated input tokens and the model's input limit) before a request that crosses a new threshold, once per threshold per context window; a reset starts a new window; no limit known means no warning; thresholds must ascend within (0, 1]. Unit: `tests/sdk/context/condenser/test_agent_reset_condenser.py::test_context_warning_reports_the_highest_new_threshold_once`, `::test_agent_step_records_warning_before_the_request`. Example: none. Real-LLM: none. The live DeepSeek Verify recipe checks warnings in a short context window.
 - `S06.agent-reset-emergency`: with `hard_condenser=LLMSummarizingCondenser(...)`, a context-window error or `conversation.condense()` summarizes the old history (`hard_context_reset`) behind an emergency notice and keeps unanswered user input verbatim; when only an earlier summary is left it raises instead of paying for another; without `hard_condenser` the error ends the run and `condense()` raises `ValueError`. Settings: `AgentResetCondenserSettings(warning_thresholds=..., emergency_summary=True)`. Unit: `tests/sdk/context/condenser/test_agent_reset_condenser.py`, `tests/sdk/test_settings.py::test_openhands_agent_settings_dispatches_agent_reset_condenser_payload`. Example: none. Real-LLM: none.
 
 ## How to get to it (agent POV)
@@ -287,6 +287,26 @@ The programs under `programs/S06/` record every scripted LLM call (`recorder.py`
     --check message_to_future_self eq true --check files_done len-eq 12 --check notes_exist eq true
   ```
   Seen 2026-12-13 (deepseek-flash): one warning at 60% (9,868 of 16,384 tokens), then the agent updated its notes and condensed after item 7 with a handoff listing the remaining items; the reset forgot 36 events and the agent finished items 8 to 12 from its notes.
+- **Follow-up during a reset, scripted (`S06.agent-reset`).** The first file contains a prefix. A callback sends the suffix as soon as the SDK records the `condense` action, before its observation. Check both file reads by call ID and compare the active view with a rebuild from the event log. The disk reopen check is in the scripted reset recipe above.
+  ```sh
+  export SDK_VERIFY_RUN=$(control-sdk new --field run)
+  control-sdk program S06/agent_reset_followup \
+    --check status eq finished --check requests eq 4 --check resets eq 1 --check ordered eq true \
+    --check before_pair eq true --check discarded eq true --check system_first eq true \
+    --check exact_handoff eq true --check pending_copies eq 1 --check after_pair eq true \
+    --check answered eq true --check replay_matches eq true
+  ```
+- **Follow-up during a reset with DeepSeek (`S06.agent-reset`).** Live. DeepSeek must read the prefix, call `condense` with the exact first line, combine that handoff with the pending suffix to read the second file directly, then report its random contents. The program observes non-streaming Chat Completions messages and response tool IDs in memory. It reports token counts, event order and the synthetic filename. Extra tool calls fail this four-request check.
+  ```sh
+  export SDK_VERIFY_RUN=$(control-sdk new --llm deepseek-flash --field run)
+  control-sdk program S06/agent_reset_followup \
+    --check status eq finished --check requests eq 4 --check resets eq 1 --check ordered eq true \
+    --check before_pair eq true --check discarded eq true --check system_first eq true \
+    --check exact_handoff eq true --check pending_copies eq 1 --check after_pair eq true \
+    --check answered eq true --check replay_matches eq true \
+    --check deepseek eq true --check provider_calls_match eq true --check shrank eq true
+  ```
+  Expect a successful observation after the injected user event. The next request must be smaller, omit the old file history, and carry the handoff followed by the exact user instruction once. The final request must contain the new read and its matching result.
 - **Summaries from a real model (`S06.summarizing-size`, `S06.manual-condense`, `S06.view-atomicity`).** Live: the agent and the summary LLM are the run's model.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --llm deepseek-flash --field run)
