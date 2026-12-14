@@ -7,8 +7,8 @@ the condenser's `llm`. The program reports what the condenser's LLM is after a
 `model_dump()`/`model_validate()` round trip (alone and inside the agent), and
 after a persisted conversation is reopened from disk (`agent=None`), and what
 `conversation.condense()` does there; then the same agent condenses in a
-conversation that is never reopened (the control). The agent's own LLM is a plain `LLM` on
-the same endpoint; the cipher keeps both API keys across the reopen.
+conversation that is never reopened (the control). The agent's own LLM is a
+plain `LLM` on the same endpoint; the cipher keeps both API keys across the reopen.
 """
 
 import uuid
@@ -96,9 +96,7 @@ with FakeProvider(script) as server:
         out["condense_error"] = f"{type(exc).__name__}: {exc}"[:300]
     out["summary_requests"] = len(server.requests) - before
     out["condensations"] = [
-        e.summary
-        for e in reopened.state.events
-        if isinstance(e, Condensation)
+        e.summary for e in reopened.state.events if isinstance(e, Condensation)
     ]
     reopened.close()
 

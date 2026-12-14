@@ -155,7 +155,9 @@ elif mode == "retry":
     out["tools_after_same_config"] = mcp_tools(conv)
     out["retry_error"] = refusal(conv, {"broken": server()})
     out["tools_after_retry"] = mcp_tools(conv)
-    out["retry_command_is_python"] = conv.agent.mcp_config["broken"].command == sys.executable
+    out["retry_command_is_python"] = (
+        conv.agent.mcp_config["broken"].command == sys.executable
+    )
     out["runtime_mcp_servers"] = list(conv.state.runtime_mcp_servers)
     out["running_duplicate_error"] = refusal(conv, {"broken": server()})
     conv.run()
