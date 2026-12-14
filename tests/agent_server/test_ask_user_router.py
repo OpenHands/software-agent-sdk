@@ -46,19 +46,6 @@ async def service(tmp_path) -> AsyncIterator[ConversationService]:
         yield service
 
 
-def _set_feature(stores: ServerStores, enabled: bool) -> None:
-    def apply(settings: PersistedSettings) -> PersistedSettings:
-        settings.experimental_features = {"ask_user": enabled}
-        return settings
-
-    stores.settings.update(apply)
-
-
-@pytest.fixture(autouse=True)
-def feature_on(server_stores: ServerStores):
-    _set_feature(server_stores, True)
-
-
 @pytest.fixture(autouse=True)
 def model():
     """The run an answer starts gets a short reply instead of a real model."""
@@ -206,19 +193,26 @@ async def test_answers_to_no_pending_question_are_refused(client, service, tmp_p
 
 
 @pytest.mark.asyncio
-async def test_answers_are_refused_while_the_feature_is_off(
-    client, service, tmp_path, server_stores
+async def test_an_old_switch_left_off_does_not_refuse_answers(
+    client, service, tmp_path, server_stores: ServerStores
 ):
+    """Decision cards graduated: an ``ask_user`` key in saved settings is
+    ignored, and the user can always answer a question the agent asked."""
     cid, ask_id = await _conversation_with_question(service, tmp_path)
-    _set_feature(server_stores, False)
+
+    def switch_off(settings: PersistedSettings) -> PersistedSettings:
+        settings.experimental_features = {"ask_user": False}
+        return settings
+
+    server_stores.settings.update(switch_off)
 
     response = await client.post(
         f"/api/conversations/{cid}/ask_user/answer",
         json={"ask_id": ask_id, "option_index": 0},
     )
 
-    assert response.status_code == 409
-    assert find_pending_ask(await _events(service, cid)) is not None
+    assert response.status_code == 200
+    assert find_pending_ask(await _events(service, cid)) is None
 
 
 @pytest.mark.asyncio

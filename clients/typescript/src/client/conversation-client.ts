@@ -310,7 +310,7 @@ export class ConversationClient {
    * Answer the agent's pending `ask_user` question and run the agent: pick an
    * option (`optionIndex`, from 0), give words (`text`), or both. The server
    * answers 400 when `askId` is not the pending question (already answered by
-   * a tap or a chat reply) and 409 while the `ask_user` feature is off.
+   * a tap or a chat reply).
    */
   async answerAskUser(
     conversationId: string,

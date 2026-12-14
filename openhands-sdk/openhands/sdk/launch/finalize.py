@@ -245,7 +245,11 @@ def _with_project_role(agent: AgentBase, role: ProjectRole) -> AgentBase:
             }
         )
     if role.tools:
-        agent = _with_client_tools(agent, role.tools)
+        # The role's tools win over same-named ones the profile picked: the
+        # coordinator's ask_user, for one, takes parameters a picked one lacks.
+        names = {tool.name for tool in role.tools}
+        kept = [tool for tool in agent.tools if tool.name not in names]
+        agent = agent.model_copy(update={"tools": [*kept, *role.tools]})
     return agent
 
 

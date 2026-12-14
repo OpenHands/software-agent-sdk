@@ -20,10 +20,7 @@ from weakref import WeakValueDictionary
 
 from openhands.agent_server.event_service import EventService
 from openhands.agent_server.exceptions import ServiceInactive
-from openhands.agent_server.experimental_features import (
-    ASK_USER,
-    feature_enabled_now,
-)
+from openhands.agent_server.experimental_features import feature_enabled_now
 from openhands.agent_server.launch import LaunchFailure
 from openhands.agent_server.models import (
     ConversationInfo,
@@ -99,10 +96,15 @@ project's memory, and read a conversation the user or the coordinator
 mentions, such as one outside the project the user turned into it."""
 
 
-PROJECT_WORKER_TOOLS = (*PROJECT_MEMBER_TOOLS, "resolve_conversation")
+PROJECT_WORKER_TOOLS = (
+    *PROJECT_MEMBER_TOOLS,
+    "resolve_conversation",
+    ASK_USER_TOOL_NAME,
+)
 """Tools the server adds to a conversation a project member starts. Workers
 also resolve their own conversation when nothing is left in it; the
-coordinator is not on the board, so it does not."""
+coordinator is not on the board, so it does not. A worker's ``ask_user``
+question reaches the user on the coordinator's card."""
 
 
 PROJECT_COORDINATOR_TOOLS = (
@@ -623,13 +625,10 @@ class ProjectService:
             autotitle=title is None,
         )
         tools = [Tool(name=name) for name in PROJECT_COORDINATOR_TOOLS]
-        if await feature_enabled_now(ASK_USER.key, stores.settings if stores else None):
-            # Its ask_user also passes on the members' questions, so the user
-            # answers them all in the coordinator's conversation. It takes the
-            # place of the plain ask_user the feature gives every conversation.
-            tools.append(
-                Tool(name=ASK_USER_TOOL_NAME, params={"for_conversations": True})
-            )
+        # Its ask_user also passes on the members' questions, so the user
+        # answers them all in the coordinator's conversation. It takes the
+        # place of a plain ask_user the agent profile may have picked.
+        tools.append(Tool(name=ASK_USER_TOOL_NAME, params={"for_conversations": True}))
         try:
             info, _ = await self.conversations.start_conversation(
                 start,

@@ -217,7 +217,6 @@ export interface AskUserObservation {
  * follows it; an ordinary chat reply counts too. This answer event alone
  * does not close the question: a crash before its following user message
  * is saved leaves it retryable. The agent reads that message, not this event.
- * Needs the `ask_user` feature.
  */
 export interface AskUserAnswerEvent extends BaseEvent {
   kind: 'AskUserAnswerEvent';

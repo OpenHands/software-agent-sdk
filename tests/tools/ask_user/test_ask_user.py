@@ -155,8 +155,15 @@ def test_options_are_checked():
         )
 
 
-def test_the_tool_is_given_by_the_feature_not_picked_in_settings():
-    assert AskUserTool.user_selectable is False
+def test_users_pick_the_tool_for_an_agent_profile():
+    """Selectable in the catalog, but not in the standard set: off by default."""
+    from openhands.sdk.tool.registry import list_tool_catalog
+
+    entry = {e.name: e for e in list_tool_catalog(check_usable=False)}["ask_user"]
+
+    assert entry.user_selectable
+    assert entry.description
+    assert not entry.in_default_set
     assert AskUserTool.ends_turn is True
 
 

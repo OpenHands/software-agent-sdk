@@ -170,7 +170,6 @@ async def test_every_feature_is_listed_and_off(client):
 
     assert [(f["key"], f["enabled"]) for f in response.json()] == [
         ("conversation_reactions", False),
-        ("ask_user", False),
         ("message_edits", False),
         ("factories", False),
         ("projects", False),
@@ -180,9 +179,6 @@ async def test_every_feature_is_listed_and_off(client):
 
 def test_feature_tools_follow_the_flags():
     assert experimental_feature_tools({}) == []
-    assert [t.name for t in experimental_feature_tools({"ask_user": True})] == [
-        "ask_user"
-    ]
     assert [
         t.name for t in experimental_feature_tools({"conversation_reactions": True})
     ] == [
@@ -196,8 +192,10 @@ def test_feature_tools_follow_the_flags():
             {"conversation_reactions": True, "message_edits": True}
         )
     ] == ["react", "unreact", "edit_message"]
-    # Mentions graduated: a switch left on in old settings gives nothing.
+    # Mentions and decision cards graduated: a switch left on in old
+    # settings gives nothing.
     assert experimental_feature_tools({"conversation_mentions": True}) == []
+    assert experimental_feature_tools({"ask_user": True}) == []
     assert [t.name for t in experimental_feature_tools({"message_edits": True})] == [
         "edit_message"
     ]

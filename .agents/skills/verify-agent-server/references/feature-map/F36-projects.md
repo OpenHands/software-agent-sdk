@@ -100,7 +100,7 @@ workers on `POST .../children` (F04), and the server-owned tags on a start
 - `F36.read`: `GET .../conversations/{conversation_id}/messages` lists a member's latest messages (with senders) and `finish`, oldest first; the `read_worker` tool reads it.
 - `F36.tool-message`: `message_worker` delivers a follow-up to a finished conversation and requests a run: the conversation gets a second user message, sent by the coordinator (`sender` and a header line saying it is not the user), and runs again.
 - `F36.mention`: tools and headers name conversations as mentions, `[Title](conversation:<id hex>)`: `list_workers` lists each conversation that way, and a coordinator asked which conversation handles a task answers with that mention.
-- `F36.restore`: after a server restart a coordinator and a worker keep their prompt, `<PROJECT>` block and project tools, and use a project tool on their next turn; restore is main's, from the agent saved with the conversation.
+- `F36.restore`: after a server restart a coordinator and a worker keep their prompt, `<PROJECT>` block and project tools (`ask_user` included, with no switch on), and use a project tool on their next turn; restore is main's, from the agent saved with the conversation.
 - `F36.tool-message-refuses-confirmation`: `message_worker` refuses a conversation waiting for confirmation with an error observation; the conversation stays waiting and gets no new message.
 
 ## How to get to it (agent POV)
@@ -780,11 +780,11 @@ Preconditions:
   Requires: `F36.flag-off`
   ```sh
   control-agent-server restart --env 'OH_RUNTIME_EXPERIMENTAL_FEATURES={"projects": false}'
-  control-agent-server api GET /api/settings/experimental --check 5.key eq projects --check 5.enabled eq true
+  control-agent-server api GET /api/settings/experimental --check 3.key eq projects --check 3.enabled eq true
   control-agent-server api GET /api/projects --expect 404 --check detail eq 'Projects are turned off' --save F36.runtime-env/host-off
   control-agent-server api PATCH /api/settings/experimental/projects --json '{"enabled": false}' --expect 200
   control-agent-server restart --reset-config --env 'OH_RUNTIME_EXPERIMENTAL_FEATURES={"projects": true}'
-  control-agent-server api GET /api/settings/experimental --check 5.key eq projects --check 5.enabled eq false
+  control-agent-server api GET /api/settings/experimental --check 3.key eq projects --check 3.enabled eq false
   control-agent-server api GET /api/projects --expect 200 --check projects len-eq 2 --save F36.runtime-env/host-on
   control-agent-server restart --reset-config --env 'OH_RUNTIME_EXPERIMENTAL_FEATURES=qa-not-json'
   control-agent-server api PATCH /api/settings/experimental/projects --json '{"enabled": true}' --expect 200
@@ -943,10 +943,11 @@ Preconditions:
   control-agent-server restart
   control-agent-server api GET "/api/conversations/$CAT" --check agent.system_prompt_filename eq system_prompt_project_coordinator.j2 \
     --check agent.agent_context.project_context contains "You are this project's coordinator" \
-    --check agent.tools contains message_worker --save F36.restore/coordinator
+    --check agent.tools contains message_worker --check agent.tools contains ask_user --save F36.restore/coordinator
   control-agent-server api GET "/api/conversations/$CHILD" --check agent.system_prompt_filename eq system_prompt_project_worker.j2 \
     --check agent.agent_context.project_context contains 'the coordinator of this project' \
-    --check agent.tools contains resolve_conversation --check agent.tools not-contains message_worker --save F36.restore/worker
+    --check agent.tools contains resolve_conversation --check agent.tools contains ask_user \
+    --check agent.tools not-contains message_worker --save F36.restore/worker
   BEFORE=$(control-agent-server conversation events "$CAT" --kinds ActionEvent --contains list_workers --expect-min 0 | jq .matching)
   control-agent-server conversation send "$CAT" --wait --timeout 300 --text 'Call list_workers once and tell me how many conversations it lists. Do nothing else.'
   control-agent-server conversation events "$CAT" --kinds ActionEvent --contains list_workers --expect-min $((BEFORE + 1)) --save F36.restore/coordinator-acts

@@ -527,7 +527,7 @@ ask_user_router = APIRouter(
         {
             Invalid: "That question is not waiting for an answer",
             NotFound: "Item not found",
-            Conflict: "Decision cards are turned off",
+            Conflict: "Gateway run in progress; answer not saved",
             RateLimited: "Answer saved but server run capacity is full",
         }
     ),
@@ -535,7 +535,6 @@ ask_user_router = APIRouter(
 async def answer_ask_user(
     request: AskUserAnswerRequest,
     event_service: EventService = Depends(get_event_service),
-    settings_store: FileSettingsStore = Depends(get_settings_store),
 ) -> AskUserAnswerEvent:
     """Answer the agent's pending `ask_user` question, and run the agent.
 
@@ -544,12 +543,8 @@ async def answer_ask_user(
     answered, followed by a user message the agent reads; then the agent runs.
     `ask_id` must be the pending question: one the user already answered,
     by a tap or by writing in the chat, is refused (400). There is no field
-    for another conversation to answer on the user's behalf. Needs the
-    `ask_user` feature on; this check follows the switch at once.
+    for another conversation to answer on the user's behalf.
     """
-    await require_feature_enabled(
-        settings_store, "ask_user", "Decision cards are turned off"
-    )
     _refuse_during_gateway_run(event_service)
     async with event_service._gateway_run_lock:
         _refuse_during_gateway_run(event_service)
