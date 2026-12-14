@@ -543,6 +543,18 @@
           "unknown"
         ]
       ]
+    },
+    {
+      "category": "external-catalog",
+      "reason": "Catalog JSON of an MCP server, App or automation template, passed through unchanged; its schema is owned by the OpenHands/extensions catalogs.",
+      "owner": "VascoSch92",
+      "entries": [
+        [
+          "models/api.d.ts::interface:MarketplaceCatalogEntry/property:manifest::unknown",
+          "unknown",
+          "Record<string, unknown> | null"
+        ]
+      ]
     }
   ]
 }

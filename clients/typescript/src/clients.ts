@@ -24,6 +24,7 @@ export { MetaProfilesClient } from './client/meta-profiles-client';
 export { SettingsClient } from './client/settings-client';
 export { SkillsClient } from './client/skills-client';
 export { SubAgentsClient } from './client/sub-agents-client';
+export { MarketplacesClient } from './client/marketplaces-client';
 export { PluginsClient } from './client/plugins-client';
 export { ToolClient } from './client/tool-client';
 export { VSCodeClient } from './client/vscode-client';
@@ -31,12 +32,23 @@ export { SharedClient } from './client/shared-client';
 export { WorkspacesClient } from './client/workspaces-client';
 export { AgentServerClient, OpenHandsClient } from './client/openhands-client';
 export { CloudClient } from './client/cloud-client';
+export { ConversationTagsNotAppliedError } from './client/conversation-tags';
+export type { ConversationTagPatch } from './client/conversation-tags';
 export {
   DeviceFlowError,
   isOpenHandsCloudHost,
   pollForToken,
   startDeviceFlow,
 } from './client/device-flow-client';
+export {
+  normalizeCloudConversationLifecycle,
+  normalizeConversationLifecycle,
+} from './models/conversation-lifecycle';
+export type {
+  ConversationLifecycle,
+  ConversationLifecycleFields,
+  LegacyCloudConversationLifecycleFields,
+} from './models/conversation-lifecycle';
 export {
   AGENT_SERVER_VERSION_ERROR_CODE,
   AgentServerFeatureRequirements,
@@ -96,6 +108,8 @@ export type {
   ProjectMemoryFileContent,
   ProjectMemoryResponse,
   ProjectPullRequest,
+  ProjectSummariesResponse,
+  ProjectSummary,
   ProjectsClientOptions,
   ProjectsListResponse,
   ProjectTranscriptMessage,
@@ -115,6 +129,7 @@ export type {
 } from './client/settings-client';
 export type { SkillsClientOptions } from './client/skills-client';
 export type { SubAgentsClientOptions } from './client/sub-agents-client';
+export type { MarketplacesClientOptions } from './client/marketplaces-client';
 export type { PluginsClientOptions } from './client/plugins-client';
 export type { ToolClientOptions } from './client/tool-client';
 export type { VSCodeClientOptions, GetVSCodeUrlOptions } from './client/vscode-client';
@@ -184,6 +199,7 @@ export type {
   StdioMCPServer,
 } from './models/mcp-settings';
 export type {
+  AgentServerClientOptions,
   OpenHandsClientKind,
   OpenHandsClientOptions,
   OpenHandsRequestAuthMode,

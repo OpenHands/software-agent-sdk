@@ -11,7 +11,7 @@ from openhands.agent_server.models import StartConversationRequest
 from openhands.agent_server.persistence import ServerStores
 from openhands.sdk.credential import CredentialAuthorizationRejected
 from openhands.sdk.profiles.agent_profile import ACPAgentProfile
-from openhands.sdk.secret import StaticSecret
+from openhands.sdk.secret import LookupSecret, StaticSecret
 from openhands.sdk.utils.cipher import Cipher
 from openhands.sdk.workspace import LocalWorkspace
 
@@ -110,4 +110,53 @@ async def test_profile_scope_filters_resume_supplied_codex_secret(
             {"CODEX_AUTH_JSON": StaticSecret(value=SecretStr("updated-dummy"))}
         )
         state = await event_service.get_state()
-        assert set(state.secret_registry.secret_sources) == expected
+        assert set(state.secret_registry.secret_sources) == {"CODEX_AUTH_JSON"}
+
+
+@pytest.mark.asyncio
+async def test_update_secrets_extends_only_launched_profile_scope(
+    tmp_path, scoped_credentials
+):
+    stores, cipher = scoped_credentials
+    profile = ACPAgentProfile(
+        name="scoped-conversation", acp_server="codex", secret_refs=["INITIAL_TOKEN"]
+    )
+    stores.agent_profiles.save(profile)
+    request = StartConversationRequest(
+        agent_profile_id=profile.id,
+        workspace=LocalWorkspace(working_dir=tmp_path / "workspace"),
+    )
+    async with ConversationService(
+        conversations_dir=tmp_path / "conversations", stores=stores, cipher=cipher
+    ) as service:
+        info, _ = await service.start_conversation(request)
+        event_service = await service.get_event_service(info.id)
+        assert event_service is not None
+
+        await event_service.update_secrets(
+            {
+                "STATIC_TOKEN": StaticSecret(value=SecretStr("static-value")),
+                "LOOKUP_TOKEN": LookupSecret(url="https://example.test/secret"),
+            }
+        )
+
+        state = await event_service.get_state()
+        assert set(state.secret_registry.secret_sources) == {
+            "STATIC_TOKEN",
+            "LOOKUP_TOKEN",
+        }
+        launched = event_service.stored.launched_agent_profile
+        assert launched is not None
+        assert launched.secret_refs == ["INITIAL_TOKEN", "STATIC_TOKEN", "LOOKUP_TOKEN"]
+
+    stored_profile = stores.agent_profiles.load(profile.name)
+    assert stored_profile.secret_refs == ["INITIAL_TOKEN"]
+
+    async with ConversationService(
+        conversations_dir=tmp_path / "conversations", stores=stores, cipher=cipher
+    ) as service:
+        event_service = await service.get_event_service(info.id)
+        assert event_service is not None
+        launched = event_service.stored.launched_agent_profile
+        assert launched is not None
+        assert launched.secret_refs == ["INITIAL_TOKEN", "STATIC_TOKEN", "LOOKUP_TOKEN"]
