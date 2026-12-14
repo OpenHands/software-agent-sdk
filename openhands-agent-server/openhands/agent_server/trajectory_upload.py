@@ -1,8 +1,10 @@
 """Upload trajectory journals from the spool to OpenHands Cloud (see trajectory.md)."""
 
 import asyncio
+import math
 import os
 import random
+import re
 import sqlite3
 import time
 from contextlib import suppress
@@ -18,7 +20,7 @@ from openhands.sdk.trajectory.journal import (
     lock,
     progress,
     read_rows,
-    rejected,
+    retry_original,
     set_aside,
 )
 
@@ -37,7 +39,12 @@ _CONCURRENCY = 4
 _MAX_ROWS = 1000
 _MAX_BYTES = 4 * 1024 * 1024
 _REFUSED = (403, 413, 422)
+_THROTTLED = (429, 503)
 _TIMEOUT = httpx.Timeout(60.0, connect=10.0)
+
+
+class _JournalReplaced(Exception):
+    pass
 
 
 @dataclass
@@ -45,12 +52,14 @@ class _Capture:
     path: Path
     acked: int | None = None
     last_seq: int = 0
+    file_id: tuple[int, ...] = ()
     stamp: tuple[int, ...] = ()
     seen: tuple[int, ...] = ()
     sent_at: float = field(default_factory=time.monotonic)
     retry_at: float = 0.0
     failures: int = 0
     max_rows: int = 0
+    suspect: int | None = None
     refused: int | None = None
     backlog: bool = False
     ended: bool = False
@@ -112,37 +121,44 @@ class TrajectoryUploader:
         except Exception:
             logger.exception("Trajectory upload failed at shutdown")
         finally:
-            for step in list(self._steps.values()):
+            steps = list(self._steps.values())
+            for step in steps:
                 step.cancel()
+            await asyncio.gather(*steps, return_exceptions=True)
             await self._client.aclose()
 
     async def flush(self, seconds: float, conversation: str | None = None) -> int:
-        """Send what is pending, retrying for ``seconds``; return how many
-        journals still hold rows Cloud has not acknowledged."""
-        found = await asyncio.to_thread(_journals, self._spool)
+        """Retry for ``seconds`` and count unacknowledged and held journals."""
+        if conversation is not None and not re.fullmatch("[0-9a-f]{32}", conversation):
+            return 0
+        folder = conversation or "*"
+        found = await asyncio.to_thread(_journals, self._spool, folder)
         rejected_until = time.monotonic() + _MAX_BACKOFF_SECONDS
-        captures = []
-        for path, stamp in found.items():
-            if conversation is not None and path.parent.name != conversation:
-                continue
-            capture = self._captures.setdefault(path, _Capture(path))
-            capture.stamp = stamp
-            captures.append(capture)
+        captures = [self._observe(path, stamp) for path, stamp in found.items()]
         flushes = [
             asyncio.create_task(self._flush(capture))
             for capture in captures
             if capture.retry_at <= rejected_until
         ]
         if flushes:
-            _, late = await asyncio.wait(flushes, timeout=seconds)
-            for flush in late:
-                flush.cancel()
+            try:
+                await asyncio.wait(flushes, timeout=seconds)
+            finally:
+                for flush in flushes:
+                    flush.cancel()
+                await asyncio.gather(*flushes, return_exceptions=True)
         unacked = [
             asyncio.to_thread(_unacked, capture)
             for capture in captures
             if self._captures.get(capture.path) is capture and not capture.gone
         ]
-        return sum(await asyncio.gather(*unacked))
+        held = asyncio.to_thread(_held_count, self._spool, folder)
+        return sum(await asyncio.gather(held, *unacked))
+
+    def _observe(self, path: Path, stamp: tuple[int, ...]) -> _Capture:
+        capture = self._captures.setdefault(path, _Capture(path, file_id=stamp[:2]))
+        capture.stamp = stamp
+        return capture
 
     async def _flush(self, capture: _Capture) -> None:
         while True:
@@ -150,9 +166,7 @@ class TrajectoryUploader:
                 await asyncio.wait([step])
             if self._captures.get(capture.path) is not capture:
                 return
-            step = asyncio.create_task(self._step(capture, final=True))
-            self._steps[capture.path] = step
-            await step
+            await asyncio.wait([self._schedule(capture, final=True)])
             if (
                 self._captures.get(capture.path) is not capture
                 or not capture.pending
@@ -179,16 +193,27 @@ class TrajectoryUploader:
             del self._captures[path]
         now = time.monotonic()
         for path, stamp in found.items():
-            capture = self._captures.setdefault(path, _Capture(path))
-            capture.stamp = stamp
+            capture = self._observe(path, stamp)
             if self._due(capture, now):
-                self._steps[path] = asyncio.create_task(self._step(capture))
+                self._schedule(capture)
+
+    def _schedule(
+        self, capture: _Capture, *, final: bool = False
+    ) -> asyncio.Task[None]:
+        path = capture.path
+        if step := self._steps.get(path):
+            return step
+        step = asyncio.create_task(self._step(capture, final=final))
+        self._steps[path] = step
+        # A step cancelled before it starts never enters its own finally block.
+        step.add_done_callback(lambda _: self._steps.pop(path, None))
+        return step
 
     def _due(self, capture: _Capture, now: float) -> bool:
         if capture.path in self._steps or now < capture.retry_at:
             return False
         if capture.held:
-            return capture.stamp != capture.seen
+            return True
         if capture.stamp != capture.seen or (capture.ended and not capture.pending):
             return True
         return capture.pending and (
@@ -198,21 +223,28 @@ class TrajectoryUploader:
     async def _step(self, capture: _Capture, *, final: bool = False) -> None:
         try:
             async with self._limit:
-                await self._sync(capture, final=final)
+                try:
+                    if not capture.held:
+                        await self._sync(capture, final=final)
+                except _JournalReplaced:
+                    logger.error("Journal %s changed during upload", capture.path)
+                    capture.held = True
+                if capture.held:
+                    await self._set_aside(capture)
+        except FileNotFoundError:
+            self._captures.pop(capture.path, None)
         except sqlite3.Error as error:
+            if not capture.path.exists():
+                self._captures.pop(capture.path, None)
+                return
             logger.debug("Cannot read %s (%s)", capture.path, error)
             delay = _REJECTED_SECONDS if corrupt(error) else _UNREADABLE_SECONDS
             capture.retry_at = time.monotonic() + delay
         except Exception:
             logger.exception("Trajectory upload failed for %s", capture.path)
             capture.retry_at = time.monotonic() + _MAX_BACKOFF_SECONDS
-        finally:
-            self._steps.pop(capture.path, None)
 
     async def _sync(self, capture: _Capture, *, final: bool) -> None:
-        if capture.held:
-            await self._set_aside(capture)
-            return
         if capture.acked is None and not capture.gone:
             await self._send(capture)
             if capture.acked is None and not capture.gone:
@@ -232,10 +264,11 @@ class TrajectoryUploader:
                     last_seq,
                 )
                 capture.held = True
-                await self._set_aside(capture)
                 return
             if not capture.pending:
-                if ended and await asyncio.to_thread(_delete, capture.path):
+                if ended and await asyncio.to_thread(
+                    _delete, capture.path, capture.file_id
+                ):
                     self._captures.pop(capture.path, None)
                 return
             due = run_ended or capture.backlog or final
@@ -244,7 +277,12 @@ class TrajectoryUploader:
             assert capture.acked is not None
             first = capture.acked + 1
             body = await asyncio.to_thread(
-                _batch, capture.path, first, capture.max_rows, capture.refused
+                _batch,
+                capture.path,
+                first,
+                capture.max_rows,
+                capture.refused,
+                capture.file_id,
             )
             if await self._send(capture, first=first, body=body):
                 capture.sent_at = time.monotonic()
@@ -259,7 +297,7 @@ class TrajectoryUploader:
     async def _send(
         self, capture: _Capture, *, first: int | None = None, body: bytes = b""
     ) -> bool:
-        """Send one request; apply the reply and return whether it was a 200."""
+        """Return whether the next batch can be sent immediately."""
         url = self._base_url + capture.url_path
         try:
             if first is None:
@@ -276,9 +314,24 @@ class TrajectoryUploader:
             return False
         status = response.status_code
         if status in (200, 409) and (acked := _acked_through(response)) is not None:
+            if first is not None:
+                last = first + body.count(b"\n") - 1
+                if acked > last:
+                    # Confirm another sender's progress before retiring local rows.
+                    capture.acked = None
+                    capture.backlog = True
+                    return False
+                if (status == 200 and acked != last) or acked == first - 1:
+                    self._back_off(capture, None, "invalid acknowledgement")
+                    return False
+            elif status != 200:
+                self._back_off(capture, None, str(status))
+                return False
             capture.acked = acked
             capture.backlog = status == 409 or acked < capture.last_seq
             capture.failures = 0
+            capture.retry_at = 0.0
+            capture.suspect = None
             capture.refused = None
             capture.max_rows *= 2
             if capture.max_rows >= _MAX_ROWS:
@@ -287,7 +340,10 @@ class TrajectoryUploader:
         if status == 410:
             capture.gone = True
             logger.info("Cloud stopped the trajectory upload of %s", capture.path)
-        elif first is not None and status in _REFUSED and capture.refused is None:
+        elif status == 422 and first is not None and _segment_conflict(response):
+            logger.error("Stored trajectory rows conflict with %s", capture.path)
+            capture.held = True
+        elif first is not None and status in _REFUSED:
             rows = body.count(b"\n")
             logger.warning(
                 "Cloud refused rows %d..%d of %s: %d",
@@ -296,19 +352,34 @@ class TrajectoryUploader:
                 capture.path,
                 status,
             )
-            capture.max_rows = rows // 2 or 1
-            capture.refused = status if rows == 1 else None
             capture.backlog = True
+            if rows == 1 and await asyncio.to_thread(
+                retry_original, capture.path, first
+            ):
+                capture.refused = capture.suspect = None
+                self._back_off(capture, None, "gap refused")
+            elif rows > 1:
+                capture.max_rows = rows // 2
+            elif first == 1 or (capture.ended and first == capture.last_seq):
+                self._back_off(capture, None, "capture boundary refused")
+            elif capture.suspect != first:
+                capture.suspect = first
+                capture.max_rows = 1
+                self._back_off(capture, None, "possible temporary refusal")
+            else:
+                capture.max_rows = 1
+                capture.refused = status
         elif 400 <= status < 500 and status not in (401, 403, 409, 429):
             logger.error(
-                "Cloud rejected the trajectory rows of %s: %d %s",
+                "Cloud rejected the trajectory rows of %s: %d",
                 capture.path,
                 status,
-                response.text[:200],
             )
             capture.retry_at = time.monotonic() + _REJECTED_SECONDS
         else:
-            self._back_off(capture, response.headers.get("Retry-After"), str(status))
+            throttled = status in _THROTTLED
+            retry_after = response.headers.get("Retry-After") if throttled else None
+            self._back_off(capture, retry_after, str(status))
         return False
 
     def _back_off(
@@ -316,11 +387,13 @@ class TrajectoryUploader:
     ) -> None:
         capture.failures += 1
         capture.backlog = True
-        delay = min(_MAX_BACKOFF_SECONDS, 2.0**capture.failures)
+        delay = min(_MAX_BACKOFF_SECONDS, 2.0 ** min(capture.failures, 10))
         delay *= random.uniform(0.5, 1.0)
         if retry_after is not None:
             with suppress(ValueError):
-                delay = max(0.0, float(retry_after))
+                value = float(retry_after)
+                if math.isfinite(value) and value >= 0:
+                    delay = min(value, _MAX_BACKOFF_SECONDS)
         capture.retry_at = time.monotonic() + delay
         log = logger.warning if capture.failures in (1, 10) else logger.debug
         log("Trajectory upload of %s will retry (%s)", capture.path, reason)
@@ -332,30 +405,42 @@ class TrajectoryUploader:
         rejected_until = time.monotonic() + _MAX_BACKOFF_SECONDS
         steps = []
         for path, stamp in found.items():
-            capture = self._captures.setdefault(path, _Capture(path))
-            capture.stamp = stamp
+            capture = self._observe(path, stamp)
             if capture.retry_at <= rejected_until:
-                steps.append(self._step(capture, final=True))
-        await asyncio.gather(*steps)
+                steps.append(self._schedule(capture, final=True))
+        await asyncio.gather(*steps, return_exceptions=True)
+
+
+def _segment_conflict(response: httpx.Response) -> bool:
+    try:
+        detail = response.json()["detail"]
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return False
+    return detail == "Trajectory rows differ from the stored range"
 
 
 def _acked_through(response: httpx.Response) -> int | None:
     try:
         acked = response.json()["acked_through"]
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError, RecursionError):
         return None
     return acked if type(acked) is int and acked >= 0 else None
 
 
-def _journals(spool: Path) -> dict[Path, tuple[int, ...]]:
+def _journals(spool: Path, folder: str = "*") -> dict[Path, tuple[int, ...]]:
     found: dict[Path, tuple[int, ...]] = {}
-    for path in spool.glob("*/*.sqlite3"):
+    for path in spool.glob(f"{folder}/*.sqlite3"):
         with suppress(OSError):
-            stamp = [path.stat().st_mtime_ns]
+            stat = path.stat()
+            stamp = [stat.st_dev, stat.st_ino, stat.st_mtime_ns]
             with suppress(OSError):
                 stamp.append(path.with_name(f"{path.name}-wal").stat().st_mtime_ns)
             found[path] = tuple(stamp)
     return found
+
+
+def _held_count(spool: Path, folder: str) -> int:
+    return sum(1 for _ in spool.glob(f"{folder}/*.sqlite3*.held"))
 
 
 def _unacked(capture: _Capture) -> bool:
@@ -366,24 +451,51 @@ def _unacked(capture: _Capture) -> bool:
     return capture.acked is None or last_seq > capture.acked
 
 
-def _batch(path: Path, first: int, max_rows: int, refused: int | None) -> bytes:
+def _check_file(path: Path, file_id: tuple[int, ...]) -> None:
+    if file_id:
+        stat = path.stat()
+        if (stat.st_dev, stat.st_ino) != file_id:
+            raise _JournalReplaced
+
+
+def _batch(
+    path: Path,
+    first: int,
+    max_rows: int,
+    refused: int | None,
+    file_id: tuple[int, ...] = (),
+) -> bytes:
     """Read the rows from ``first``; a refused row is sent as a gap instead."""
-    rows = read_rows(path, first, max_rows=max_rows or _MAX_ROWS, max_bytes=_MAX_BYTES)
-    if refused is not None:
-        rows = [rejected(row, refused) for row in rows[:1]]
+    _check_file(path, file_id)
+    rows = read_rows(
+        path,
+        first,
+        max_rows=max_rows or _MAX_ROWS,
+        max_bytes=_MAX_BYTES,
+        refused=refused,
+    )
+    if not rows:
+        raise ValueError("Missing trajectory rows")
+    _check_file(path, file_id)
     return b"".join(row + b"\n" for row in rows)
 
 
-def _delete(path: Path) -> bool:
+def _delete(path: Path, file_id: tuple[int, ...]) -> bool:
     """Delete an ended journal unless a writer still holds it."""
-    fd = lock(path.with_suffix(".lock"))
+    lock_path = path.with_suffix(".lock")
+    try:
+        fd = lock(lock_path)
+    except FileNotFoundError:
+        return True
     if fd is None:
         return False
     try:
-        path.unlink(missing_ok=True)
+        with suppress(FileNotFoundError):
+            _check_file(path, file_id)
+            path.unlink(missing_ok=True)
         for suffix in ("-wal", "-shm"):
             path.with_name(f"{path.name}{suffix}").unlink(missing_ok=True)
-        path.with_suffix(".lock").unlink(missing_ok=True)
+        lock_path.unlink(missing_ok=True)
     finally:
         os.close(fd)
     return True
