@@ -38,6 +38,7 @@ from openhands.sdk.event.ask_user import (
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.event.conversation_state import FULL_STATE_KEY
 from openhands.sdk.llm.message import TextContent
+from openhands.sdk.tool import Observation
 from openhands.sdk.tool.builtins.finish import FinishAction
 
 
@@ -135,11 +136,12 @@ _PULLS_ENDPOINT = re.compile(r"\brepos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pulls\b(?
 # or an explicit POST. ``-f`` only counts for ``gh api``: for curl it means
 # "fail quietly".
 _POSTS = re.compile(
-    r"(?:^|\s)(?:-d|--data(?:-raw|-binary)?|-F|--field|--raw-field|--input)"
+    r"(?:^|\s)(?:-d|--data(?:-raw|-binary)?|--json|-F|--field|--raw-field|--input)"
     r"(?:\s|=|$)|(?:-X|--request|--method)[\s=]*POST\b"
 )
 _GH_API_FIELD = re.compile(r"\bgh\s+api\b.*\s-f(?:\s|=|$)")
-_GETS = re.compile(r"(?:-X|--request|--method)[\s=]*GET\b")
+# ``curl -G`` sends its ``-d`` data as a query string: still a GET.
+_GETS = re.compile(r"(?:-X|--request|--method)[\s=]*GET\b|(?:^|\s)(?:-G|--get)(?:\s|$)")
 _PULL_REQUEST_URL = re.compile(
     r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/(\d+)\b"
 )
@@ -168,13 +170,26 @@ def creates_pull_request(event: ActionEvent) -> bool:
     )
 
 
-def pull_request_ref(text: str) -> str | None:
-    """The ``owner/repo#number`` of the first GitHub pull request URL in
-    ``text``: what a call that opens one pull request returned. Later URLs
-    can be links in the new pull request's own body (the REST API echoes
-    it)."""
-    match = _PULL_REQUEST_URL.search(text)
-    return "{}/{}#{}".format(*match.groups()) if match else None
+# The REST API answers with the new pull request as JSON: its top-level
+# ``html_url``. Inside its ``body`` string the quotes are escaped, so a link
+# there never matches.
+_HTML_URL = re.compile(r'"html_url":\s*"(https://github\.com/[^"]+/pull/\d+)"')
+
+
+def pull_request_refs(observation: Observation) -> list[str]:
+    """The ``owner/repo#number`` of each pull request a successful call that
+    opens pull requests returned, in order, once each: the ``html_url`` of a
+    REST response, else every pull request URL (``gh pr create`` and the
+    tools print just the URL). A failed call opened none, even when its error
+    names an existing pull request."""
+    if observation.is_error or (getattr(observation, "exit_code", None) or 0) > 0:
+        return []
+    text = observation.text
+    urls = _HTML_URL.findall(text) or [text]
+    refs = [
+        f"{o}/{r}#{n}" for url in urls for o, r, n in _PULL_REQUEST_URL.findall(url)
+    ]
+    return list(dict.fromkeys(refs))
 
 
 _TURN_ACTIONS_KEPT: Final[int] = 20
@@ -379,8 +394,8 @@ class TurnTracker:
         if event.action_id not in self._pull_request_calls:
             return []
         self._pull_request_calls.discard(event.action_id)
-        ref = pull_request_ref(event.observation.text)
-        return [PullRequestsOpened([ref])] if ref else []
+        refs = pull_request_refs(event.observation)
+        return [PullRequestsOpened(refs)] if refs else []
 
     def _state(self, event: ConversationStateUpdateEvent) -> list[TurnSignal]:
         status = _status(event)
