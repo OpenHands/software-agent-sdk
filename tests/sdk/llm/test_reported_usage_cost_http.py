@@ -1,8 +1,10 @@
 """Exercise custom-alias cost accounting through real SDK HTTP transports."""
 
 import json
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
+from uuid import uuid4
 
 import pytest
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
@@ -11,6 +13,14 @@ from pydantic import SecretStr
 from openhands.sdk import LLM, Agent, Conversation
 from openhands.sdk.conversation.types import ConversationID
 from openhands.sdk.llm import Message, TextContent
+from openhands.sdk.trajectory.capture import TrajectoryCapture, bind_capture
+from openhands.sdk.trajectory.journal import SPOOL_ENV, iter_rows
+from tests.sdk.trajectory.support import (
+    Provider,
+    llm as chat_llm,
+    streamed_reply,
+    text_reply,
+)
 
 
 @pytest.fixture
@@ -320,6 +330,56 @@ def _reject_json_constant(value):
     raise ValueError(f"Invalid JSON constant {value}")
 
 
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_responses_journal_binds_reported_usage(
+    reported_cost_provider, tmp_path, monkeypatch, streaming, use_async
+):
+    monkeypatch.setenv(SPOOL_ENV, str(tmp_path))
+    base_url, _, charges = reported_cost_provider
+    charges.extend([("0.03", {"cost": 0.04}), (None, {"cost": 0.05})])
+    llm = LLM(
+        model="openai/gpt-4o",
+        api_key=SecretStr("synthetic-only"),
+        base_url=base_url,
+        stream=streaming,
+        num_retries=0,
+    )
+    messages = [Message(role="user", content=[TextContent(text="Say ok.")])]
+    callback = (lambda _: None) if streaming else None
+    conversation_id = uuid4()
+    capture = TrajectoryCapture.for_conversation(str(conversation_id), resumed=False)
+    assert capture is not None
+    try:
+        with bind_capture(capture):
+            for _ in range(2):
+                if use_async:
+                    await llm.aresponses(messages, on_token=callback)
+                else:
+                    llm.responses(messages, on_token=callback)
+    finally:
+        capture.close()
+    (path,) = (tmp_path / conversation_id.hex).glob("*.sqlite3")
+    captured = [json.loads(row) for row in iter_rows(path)]
+    first, second = [r["data"] for r in captured if r["kind"] == "attempt_end"]
+    assert first["attempt_id"] != second["attempt_id"]
+    assert first["cost"] == 0.03
+    assert first["cost_basis"] == "provider_header"
+    payloads = {
+        key: value for row in captured for key, value in row["payloads"].items()
+    }
+    assert payloads[first["cost_header"]["$payload"]] == "0.03"
+    assert second["cost_header"] is None
+    assert first["reported_usage_cost"] == 0.04
+    assert second["cost"] == 0.05
+    assert second["cost_basis"] == "raw_responses_usage"
+    for end in (first, second):
+        assert end["reported_usage"] == {"prompt_tokens": 100, "completion_tokens": 10}
+        assert end["usage_source"] == "raw_responses_usage"
+        assert end["provider_model"] == "gpt-4o"
+        assert end["provider_response_id"] == "reported-cost"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("api", ["chat", "responses"])
 @pytest.mark.parametrize("streaming", [False, True])
@@ -339,6 +399,7 @@ async def test_wire_cost_and_nonfinite_usage_through_http(
         ]
     )
     expected_costs = [None, None, 0.0, 0.03, None, 0.02]
+    expected_body_costs = [None, None, 0.04, 0.04, None, None]
     expected_reasoning = [0] * 6
     if api == "responses":
         charges.extend(
@@ -355,6 +416,7 @@ async def test_wire_cost_and_nonfinite_usage_through_http(
             ]
         )
         expected_costs.extend([0.04, 0.08])
+        expected_body_costs.extend([0.04, 0.08])
         expected_reasoning.extend([0, 4])
     monkeypatch.setattr(
         "openhands.sdk.llm.utils.telemetry.litellm_completion_cost", lambda **_: "n/a"
@@ -376,8 +438,11 @@ async def test_wire_cost_and_nonfinite_usage_through_http(
     callback = (lambda _: None) if streaming else None
 
     total = 0.0
+    monkeypatch.delenv(SPOOL_ENV, raising=False)
     attempt_ids = set()
-    for cost in expected_costs:
+    log_files = set()
+    logs = []
+    for cost, body_cost in zip(expected_costs, expected_body_costs, strict=True):
         if api == "responses":
             result = (
                 await llm.aresponses(messages, on_token=callback)
@@ -390,15 +455,34 @@ async def test_wire_cost_and_nonfinite_usage_through_http(
                 if use_async
                 else llm.completion(messages, on_token=callback)
             )
-        assert result.message.content == [TextContent(text="ok")]
         assert result.attempt_id is not None
-        assert llm.metrics.token_usages[-1].attempt_id == result.attempt_id
         attempt_ids.add(result.attempt_id)
+        usage = result.provider_usage
+        assert usage is not None
+        assert usage.response_id == "reported-cost"
+        assert usage.tokens is not None
+        assert usage.tokens["prompt_tokens"] == 100
+        assert usage.tokens["completion_tokens"] == 10
+        assert usage.cost == body_cost
+        assert llm.metrics.token_usages[-1].attempt_id == result.attempt_id
+        cost_basis = None
+        if cost is not None:
+            cost_basis = (
+                "provider_header" if cost != body_cost else "raw_responses_usage"
+            )
+            assert llm.metrics.costs[-1].source == cost_basis
+        (log_file,) = set(tmp_path.glob("*.json")) - log_files
+        log_files.add(log_file)
+        log = json.loads(log_file.read_text(), parse_constant=_reject_json_constant)
+        assert log["cost_basis"] == cost_basis
+        assert log["provider_usage"]["tokens"] == usage.tokens
+        assert log["provider_usage"]["cost"] == usage.cost
+        logs.append(log)
+        assert result.message.content == [TextContent(text="ok")]
         total += cost or 0.0
         assert result.metrics.accumulated_cost == pytest.approx(total)
 
     count = len(expected_costs)
-    assert len(attempt_ids) == count
     assert [bool(request.get("stream")) for request in requests] == [streaming] * count
     assert [cost.cost for cost in llm.metrics.costs] == [
         cost for cost in expected_costs if cost is not None
@@ -410,10 +494,11 @@ async def test_wire_cost_and_nonfinite_usage_through_http(
     assert [usage.reasoning_tokens for usage in llm.metrics.token_usages] == (
         expected_reasoning
     )
-    logs = [
-        json.loads(path.read_text(), parse_constant=_reject_json_constant)
-        for path in tmp_path.glob("*.json")
-    ]
+    assert len(attempt_ids) == count
+    assert all(
+        "attempt_id" not in request and "provider_usage" not in request
+        for request in requests
+    )
     assert sorted(log["cost"] for log in logs) == sorted(
         cost or 0.0 for cost in expected_costs
     )
@@ -662,3 +747,54 @@ def test_reported_false_responses_cost_falls_back_to_pricing(
     llm.responses(messages, on_token=(lambda _: None) if streaming else None)
     assert [row.cost for row in llm.metrics.costs] == pytest.approx([0.00035])
     assert "cost_status" not in logs[-1]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_chat_usage_before_normalization_without_capture(
+    monkeypatch, streaming, use_async
+):
+    monkeypatch.delenv(SPOOL_ENV, raising=False)
+    messages = [Message(role="user", content=[TextContent(text="Say ok.")])]
+    callback = (lambda _: None) if streaming else None
+    with closing(Provider()) as provider:
+        model = chat_llm(provider, stream=streaming, num_retries=0)
+        zero = {"prompt_tokens": 0, "completion_tokens": 0}
+        partial = {"prompt_tokens": 7}
+        full = {**partial, "completion_tokens": 3}
+        for body, counters in (
+            (None, None),
+            (zero, zero),
+            (partial, partial),
+            ({**full, "total_tokens": 10, "cost": {"total_cost": 0.081}}, full),
+        ):
+            reply = streamed_reply("ok") if streaming else text_reply("ok")
+            reply.cost = None
+            if reply.chunks is not None:
+                if body is not None:
+                    reply.chunks.append(
+                        {**reply.chunks[0], "choices": [], "usage": body}
+                    )
+            elif body is not None:
+                reply.body["usage"] = body
+            else:
+                del reply.body["usage"]
+            provider.script(reply)
+            result = (
+                await model.acompletion(messages, on_token=callback)
+                if use_async
+                else model.completion(messages, on_token=callback)
+            )
+            usage = result.provider_usage
+            assert usage is not None
+            assert usage.response_id == result.id
+            assert usage.tokens == counters
+        assert usage.cost == 0.081
+        assert len(provider.requests) == 4
+        selected = model.metrics.costs[-1]
+        assert selected.cost == usage.cost
+        assert (
+            selected.source
+            == usage.source
+            == ("chat_stream_usage" if streaming else "raw_chat_usage")
+        )

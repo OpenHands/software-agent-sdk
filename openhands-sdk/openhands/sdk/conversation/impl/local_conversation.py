@@ -583,8 +583,8 @@ class LocalConversation(BaseConversation):
                 self._state.append_event(e)
             else:
                 e = self._state._stamp_parent_id(e)
-                self._state.append_event(e)
-                self._trajectory.event(e)
+                index = self._state.append_event(e)
+                self._trajectory.event(e, event_index=index, state=self._state)
 
         def _track_last_user_message(e):
             # Track user MessageEvent IDs here so hook callbacks (which may
@@ -734,6 +734,7 @@ class LocalConversation(BaseConversation):
             str(self._state.id),
             resumed=len(self._state.events) > 0,
             delegated=_parent_llm_call_context is not None,
+            state=self._state,
         )
         atexit.register(self.close)
         self._start_observability_span(
@@ -1235,7 +1236,7 @@ class LocalConversation(BaseConversation):
             event_count = len(source_events)
 
         fork_conv._trajectory = TrajectoryCapture.for_conversation(
-            str(fork_id), resumed=False
+            str(fork_id), resumed=False, state=fork_conv._state
         )
         if fork_conv._trajectory is not None:
             fork_conv._trajectory.fork(str(self.id), from_event_id)
@@ -3961,7 +3962,7 @@ class LocalConversation(BaseConversation):
             self._close()
         finally:
             if self._trajectory is not None:
-                self._trajectory.close()
+                self._trajectory.close(self._state)
 
     @captured
     def _close(self) -> None:

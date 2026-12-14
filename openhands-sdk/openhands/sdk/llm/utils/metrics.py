@@ -9,6 +9,7 @@ class Cost(BaseModel):
     model: str
     cost: float = Field(ge=0.0, description="Cost must be non-negative")
     timestamp: float = Field(default_factory=time.time)
+    source: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @field_validator("cost")
     @classmethod
@@ -187,14 +188,26 @@ class Metrics(MetricsSnapshot):
         except AttributeError:  # never attached: the slot is still empty
             return None
 
-    def add_cost(self, value: float, *, model_name: str | None = None) -> None:
+    def add_cost(
+        self,
+        value: float,
+        *,
+        model_name: str | None = None,
+        source: str | None = None,
+    ) -> None:
         if value < 0:
             raise ValueError("Added cost cannot be negative.")
         self.accumulated_cost += value
-        self.costs.append(Cost(cost=value, model=model_name or self.model_name))
+        self.costs.append(
+            Cost(
+                cost=value,
+                model=model_name or self.model_name,
+                source=source,
+            )
+        )
         target = self.rolls_up_into
         if target is not None:
-            target.add_cost(value, model_name=model_name)
+            target.add_cost(value, model_name=model_name, source=source)
 
     def add_response_latency(
         self, value: float, response_id: str, *, model_name: str | None = None

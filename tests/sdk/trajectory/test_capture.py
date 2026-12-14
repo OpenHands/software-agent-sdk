@@ -14,12 +14,14 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
+from litellm.types.utils import ModelResponse
 from pydantic import BaseModel
 
 from openhands.sdk import Agent, Tool
 from openhands.sdk.conversation import LocalConversation
 from openhands.sdk.event import ObservationEvent
 from openhands.sdk.llm import Message, MessageToolCall
+from openhands.sdk.llm.llm import litellm_completion
 from openhands.sdk.testing import TestLLM
 from openhands.sdk.trajectory import (
     capture as trajectory_capture,
@@ -144,6 +146,10 @@ def test_records_a_conversation(provider, tmp_path, spool):
     assert [end["status"] for end in ends] == ["completed", "completed"]
     assert ends[1]["cost"] == 0.0005
     assert ends[1]["cost_source"] == "provider_header"
+    assert ends[1]["cost_basis"] == "provider_header"
+    assert ends[1]["response_id"] == "chatcmpl-0"
+    assert ends[1]["response_model"] == "gpt-4o-mini"
+    assert ends[1]["reported_usage"] == {"prompt_tokens": 11, "completion_tokens": 3}
     assert ends[1]["usage"]["prompt_tokens"] == 11
     assert payload(journal_rows, ends[1]["cost_header"]) == "0.0005"
     assert '"done"' in payload(journal_rows, ends[1]["raw_response"])
@@ -163,6 +169,91 @@ def test_records_a_conversation(provider, tmp_path, spool):
     result = next(row["data"] for row in journal_rows if row["kind"] == "tool_result")
     (observation,) = [payload(journal_rows, ref) for ref in result["results"]]
     assert observation["observation"]["content"][0]["text"] == "hello"
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_events_link_exact_attempts_despite_reused_ids(
+    provider, tmp_path, spool, use_async
+):
+    conversation_id = uuid4()
+    provider.script(
+        error_reply(), tool_reply("one"), tool_reply("two"), text_reply("ok")
+    )
+    with opened(provider, tmp_path, conversation_id) as conversation:
+        conversation.send_message("Use both tools.")
+        if use_async:
+            await conversation.arun()
+        else:
+            conversation.run()
+        persisted = [
+            json.loads(e.model_dump_json(exclude_none=True))
+            for e in conversation.state.events
+        ]
+        status = conversation.state.execution_status.value
+        leaf = conversation.state.leaf_event_id
+        usage_ids = [
+            usage.attempt_id
+            for usage in conversation.state.stats.get_combined_metrics().token_usages
+        ]
+
+    captured = rows(journals(spool, conversation_id)[0])
+    start = captured[0]["data"]
+    assert start["configured_model"] == "openai/gpt-4o-mini"
+    assert start["initial_event_count"] == 0
+    summary = captured[-1]["data"]
+    assert summary["event_count"] == len(persisted)
+    assert summary["execution_status"] == status
+    assert summary["leaf_event_id"] == leaf
+    assert summary["last_event_seq"] == len(persisted) - 1
+    complete = [
+        r["data"]
+        for r in captured
+        if r["kind"] == "attempt_end" and r["data"]["status"] == "completed"
+    ]
+    assert len(complete) == 3
+    assert {attempt["response_id"] for attempt in complete} == {"chatcmpl-0"}
+    metrics = summary["sdk_metrics"]
+    assert metrics["cost_entries"] == metrics["token_entries"] == 3
+    assert metrics["cost"] == pytest.approx(sum(a["cost"] for a in complete))
+    assert metrics["usage"]["prompt_tokens"] == 33
+    assert metrics["usage"]["completion_tokens"] == 9
+    events = [r["data"] for r in captured if r["kind"] == "event"]
+    assert sorted(e["event_index"] for e in events) == list(range(len(persisted)))
+    links = []
+    for event in events:
+        body = payload(captured, event["body"])
+        assert body == persisted[event["event_index"]]
+        if body.get("llm_response_id"):
+            output = body.get("tool_call") or body["llm_message"]
+            assert output["attempt_id"] == event["attempt_id"]
+            links.append(event["attempt_id"])
+        else:
+            assert event.get("attempt_id") is None
+    assert links == usage_ids == [attempt["attempt_id"] for attempt in complete]
+    actions = [e for e in events if e["event_kind"] == "ActionEvent"]
+    for kind in ("tool_start", "tool_result"):
+        tools = [r["data"] for r in captured if r["kind"] == kind]
+        assert [t["tool_call_id"] for t in tools] == ["call_1", "call_1"]
+        assert [t["action_id"] for t in tools] == [e["event_id"] for e in actions]
+
+
+def test_queued_events_are_snapshots(spool):
+    conversation_id = uuid4()
+    capture = open_capture(conversation_id)
+    path = started_journal(spool, conversation_id)
+    event = message_event("original")
+    persisted = json.loads(event.model_dump_json(exclude_none=True))
+    blocker = sqlite3.connect(path)
+    try:
+        blocker.execute("BEGIN IMMEDIATE")
+        capture.event(event)
+        assert isinstance(event.llm_message.content, list)
+        event.llm_message.content.clear()
+    finally:
+        blocker.close()
+        capture.close()
+    captured = rows(path)
+    assert payload(captured, captured[1]["data"]["body"]) == persisted
 
 
 def test_retry_and_stream_are_recorded(provider, tmp_path, spool):
@@ -185,6 +276,300 @@ def test_retry_and_stream_are_recorded(provider, tmp_path, spool):
     assert fragment["attempt_id"] == starts[1]["attempt_id"]
     assert "done" in json.dumps(payload(journal_rows, fragment["fragments"]))
     assert payload(journal_rows, ends[1]["cost_header"]) == "0.0007"
+    assert ends[1]["reported_usage"] is None
+
+
+def test_long_stream_is_committed_before_the_response_and_survives_cancel(spool):
+    conversation_id = uuid4()
+    capture = open_capture(conversation_id)
+    path = started_journal(spool, conversation_id)
+    count = 4203
+    try:
+        with bind_capture(capture):
+
+            @capture_attempt("agent")
+            def interrupted():
+                record_request({"stream": True, "messages": []}, "chat")
+                for index in range(count):
+                    record_fragment({"index": index})
+                wait_for(lambda: last_row(path)[0] > 2, timeout=2.0)
+                raise asyncio.CancelledError
+
+            with pytest.raises(asyncio.CancelledError):
+                interrupted()
+    finally:
+        capture.close()
+    captured = rows(path)
+    parts = [r["data"] for r in captured if r["kind"] == "stream_fragment"]
+    (end,) = [r["data"] for r in captured if r["kind"] == "attempt_end"]
+    assert end["status"] == "cancelled"
+    assert end["fragment_count"] == count
+    indices = []
+    for part in parts:
+        assert part["attempt_id"] == end["attempt_id"]
+        assert part["offset"] == len(indices)
+        assert not part["truncated"]
+        chunks = payload(captured, part["fragments"])
+        assert part["count"] == len(chunks)
+        indices.extend(chunk["index"] for chunk in chunks)
+    assert indices == list(range(count))
+
+
+def test_fragment_size_limit_and_bad_chunk_keep_other_chunks(spool, monkeypatch):
+    class Broken(BaseModel):
+        def model_dump(self, *args, **kwargs):
+            raise ValueError
+
+    conversation_id = uuid4()
+    capture = open_capture(conversation_id)
+    monkeypatch.setattr(trajectory_capture, "_FRAGMENT_BYTES", 40)
+    with bind_capture(capture):
+
+        @capture_attempt("agent")
+        def complete():
+            record_request({"stream": True, "messages": []}, "chat")
+            for value in ("a" * 24, "b" * 24, Broken(), "end"):
+                record_fragment(value)
+            record_response({"id": "result"})
+
+        complete()
+    capture.close()
+    captured = rows(journals(spool, conversation_id)[0])
+    assert kinds(captured).count("capture_gap:row_unencodable") == 1
+    (gap,) = [row["data"] for row in captured if row["kind"] == "capture_gap"]
+    assert gap["attempt_id"] == captured[-2]["data"]["attempt_id"]
+    assert (gap["offset"], gap["count"]) == (2, 1)
+    parts = [r["data"] for r in captured if r["kind"] == "stream_fragment"]
+    assert [p["offset"] for p in parts] == [0, 1, 3]
+    assert [payload(captured, p["fragments"]) for p in parts] == [
+        ["a" * 24],
+        ["b" * 24],
+        ["end"],
+    ]
+    assert captured[-2]["data"]["fragment_count"] == 4
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_distinguishes_provider_usage_from_normalization(
+    provider, tmp_path, spool, stream
+):
+    examples = [
+        (None, None),
+        (
+            {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            {"prompt_tokens": 0, "completion_tokens": 0},
+        ),
+        ({"prompt_tokens": 7}, {"prompt_tokens": 7}),
+        (
+            {
+                "prompt_tokens": 7,
+                "completion_tokens": 1,
+                "total_tokens": 8,
+                "cost": 0.02,
+            },
+            {"prompt_tokens": 7, "completion_tokens": 1},
+        ),
+    ]
+    for given, expected in examples:
+        conversation_id = uuid4()
+        reply = streamed_reply("ok") if stream else text_reply("ok")
+        reply.cost = None
+        if reply.chunks is not None:
+            if given is not None:
+                reply.chunks.append({**reply.chunks[0], "choices": [], "usage": given})
+        elif given is not None:
+            reply.body["usage"] = given
+        else:
+            del reply.body["usage"]
+        provider.script(reply)
+        with opened(provider, tmp_path, conversation_id, stream=stream) as conversation:
+            conversation.send_message("Hi.")
+            conversation.run()
+
+        captured = rows(journals(spool, conversation_id)[0])
+        (end,) = [r["data"] for r in captured if r["kind"] == "attempt_end"]
+        assert end["reported_usage"] == expected
+        if given is not None and "cost" in given:
+            assert end["reported_usage_cost"] == end["cost"] == 0.02
+            assert end["cost_basis"] == (
+                "chat_stream_usage" if stream else "raw_chat_usage"
+            )
+        else:
+            assert end["reported_usage_cost"] is None
+            assert end["cost_basis"] in ("litellm_pricing", "response_usage")
+
+
+def test_unbound_buffered_usage_keeps_the_wire_body(
+    provider, tmp_path, spool, monkeypatch
+):
+    def rewrite_response_id(**kwargs):
+        response = litellm_completion(**kwargs)
+        assert isinstance(response, ModelResponse)
+        return response.model_copy(update={"id": "adapter-response"})
+
+    monkeypatch.setattr("openhands.sdk.llm.llm.litellm_completion", rewrite_response_id)
+    conversation_id = uuid4()
+    reply = text_reply("ok", cost=None)
+    reply.body["usage"]["cost"] = 0.02
+    provider.script(reply)
+    with opened(provider, tmp_path, conversation_id) as conversation:
+        conversation.send_message("Hi.")
+        conversation.run()
+
+    captured = rows(journals(spool, conversation_id)[0])
+    (end,) = [row["data"] for row in captured if row["kind"] == "attempt_end"]
+    assert end["status"] == "completed"
+    assert end["response_id"] == "adapter-response"
+    assert end["provider_response_id"] is None
+    assert end["reported_usage"] is None
+    assert end["reported_usage_cost"] is None
+    raw = json.loads(payload(captured, end["raw_response"]))
+    assert raw["id"] == reply.body["id"]
+    assert raw["usage"] == reply.body["usage"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_provider_model_is_observed_even_without_usage(
+    provider, tmp_path, spool, stream
+):
+    conversation_id = uuid4()
+    reply = streamed_reply("ok") if stream else text_reply("ok")
+    for body in reply.chunks or [reply.body]:
+        body["model"] = "served-version"
+        body.pop("usage", None)
+    provider.script(reply)
+    with opened(provider, tmp_path, conversation_id, stream=stream) as conversation:
+        conversation.send_message("Hi.")
+        conversation.run()
+
+    captured = rows(journals(spool, conversation_id)[0])
+    (end,) = [row["data"] for row in captured if row["kind"] == "attempt_end"]
+    assert end["provider_model"] == "served-version"
+    assert end["provider_response_id"] == ("chatcmpl-s" if stream else "chatcmpl-0")
+    assert end["reported_usage"] is None
+    assert captured[0]["data"]["configured_model"] == "openai/gpt-4o-mini"
+
+
+def test_inconsistent_stream_models_leave_model_unbound(provider, tmp_path, spool):
+    conversation_id = uuid4()
+    reply = streamed_reply("ok")
+    assert reply.chunks is not None
+    reply.chunks[1]["model"] = "another-model"
+    provider.script(reply)
+    with opened(provider, tmp_path, conversation_id, stream=True) as conversation:
+        conversation.send_message("Hi.")
+        conversation.run()
+
+    captured = rows(journals(spool, conversation_id)[0])
+    (end,) = [row["data"] for row in captured if row["kind"] == "attempt_end"]
+    assert end["status"] == "completed"
+    assert end["stream_model_conflict"] is True
+    assert end["provider_model"] is None
+    assert end["provider_response_id"] == "chatcmpl-s"
+
+
+def test_zero_header_and_usage_charge_remain_separate(provider, tmp_path, spool):
+    conversation_id = uuid4()
+    reply = text_reply("ok", cost="0")
+    reply.body["usage"]["cost"] = 0.003
+    provider.script(reply)
+    with opened(provider, tmp_path, conversation_id) as conversation:
+        conversation.send_message("Hi.")
+        conversation.run()
+
+    captured = rows(journals(spool, conversation_id)[0])
+    (end,) = [r["data"] for r in captured if r["kind"] == "attempt_end"]
+    assert end["cost"] == 0.0
+    assert end["cost_basis"] == "provider_header"
+    assert end["reported_usage_cost"] == 0.003
+
+
+@pytest.mark.parametrize("conflict", ["other_response", "counter_decreased"])
+def test_unbound_stream_usage_stays_unknown(provider, tmp_path, spool, conflict):
+    conversation_id = uuid4()
+    reply = streamed_reply("ok")
+    assert reply.chunks is not None
+    usage = {"prompt_tokens": 7, "completion_tokens": 1, "total_tokens": 8}
+    chunk = {**reply.chunks[0], "choices": [], "usage": usage}
+    if conflict == "other_response":
+        reply.chunks.append({**chunk, "id": "different-id"})
+    else:
+        reply.chunks.extend(
+            [chunk, {**chunk, "usage": {**usage, "completion_tokens": 0}}]
+        )
+    provider.script(reply)
+    with opened(provider, tmp_path, conversation_id, stream=True) as conversation:
+        conversation.send_message("Hi.")
+        conversation.run()
+
+    captured = rows(journals(spool, conversation_id)[0])
+    (end,) = [r["data"] for r in captured if r["kind"] == "attempt_end"]
+    assert end["status"] == "completed"
+    assert end["reported_usage"] is None
+    assert end["stream_id_conflict"] is (conflict == "other_response")
+    assert end["stream_usage_conflict"] is (conflict == "counter_decreased")
+    if conflict == "other_response":
+        assert end["provider_response_id"] is None
+        assert end["provider_model"] is None
+
+
+@pytest.mark.parametrize("blank_id", ["", " "])
+def test_stream_accepts_blank_initial_id_and_cumulative_usage(
+    provider, tmp_path, spool, blank_id
+):
+    conversation_id = uuid4()
+    reply = streamed_reply("ok")
+    assert reply.chunks is not None
+    reply.chunks.insert(0, {**reply.chunks[0], "id": blank_id, "choices": []})
+    for completion in (1, 2, 3):
+        reply.chunks.append(
+            {
+                **reply.chunks[-1],
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": 7,
+                    "completion_tokens": completion,
+                    "total_tokens": 7 + completion,
+                    "cost": completion / 1000,
+                },
+            }
+        )
+    provider.script(reply)
+    with opened(provider, tmp_path, conversation_id, stream=True) as conversation:
+        conversation.send_message("Hi.")
+        conversation.run()
+
+    (end,) = [
+        r["data"]
+        for r in rows(journals(spool, conversation_id)[0])
+        if r["kind"] == "attempt_end"
+    ]
+    assert end["provider_response_id"] == "chatcmpl-s"
+    assert end["reported_usage"] == {"prompt_tokens": 7, "completion_tokens": 3}
+    assert end["reported_usage_cost"] == 0.003
+    assert not end["stream_id_conflict"]
+    assert not end["stream_usage_conflict"]
+
+
+def test_configured_rates_do_not_replace_reported_evidence(provider, tmp_path, spool):
+    conversation_id = uuid4()
+    reply = text_reply("ok", cost=None)
+    reply.body["usage"]["cost"] = 0.02
+    provider.script(reply)
+    with opened(
+        provider,
+        tmp_path,
+        conversation_id,
+        input_cost_per_token=0.1,
+        output_cost_per_token=0.2,
+    ) as conversation:
+        conversation.send_message("Hi.")
+        conversation.run()
+
+    captured = rows(journals(spool, conversation_id)[0])
+    (end,) = [r["data"] for r in captured if r["kind"] == "attempt_end"]
+    assert end["cost_basis"] == "configured_token_rates"
+    assert end["reported_usage_cost"] == 0.02
 
 
 def test_unencodable_row_becomes_a_gap_and_capture_goes_on(
@@ -451,6 +836,7 @@ def test_resume_starts_a_new_capture(provider, tmp_path, spool, lose):
         conversation.send_message("One.")
         conversation.run()
     (old,) = journals(spool, conversation_id)
+    previous = rows(old)[-1]["data"]
     if lose != "nothing":
         for path in old.parent.iterdir():
             path.unlink()
@@ -465,7 +851,52 @@ def test_resume_starts_a_new_capture(provider, tmp_path, spool, lose):
     journal_rows = rows(new)
     assert journal_rows[0]["kind"] == "capture_start"
     assert journal_rows[0]["data"]["reason"] == "resume"
+    start = journal_rows[0]["data"]
+    assert start["initial_sdk_metrics"] == previous["sdk_metrics"]
+    assert start["initial_leaf_event_id"] == previous["leaf_event_id"]
+    assert start["initial_last_event_seq"] == previous["last_event_seq"]
+    assert start["initial_sdk_metrics"]["cost_entries"] == 1
+    assert journal_rows[-1]["data"]["sdk_metrics"]["cost_entries"] == 2
     assert ("capture_gap:spool_lost" in kinds(journal_rows)) == (lose == "folder")
+
+
+def test_durable_sequence_survives_a_missing_event_file(provider, tmp_path, spool):
+    conversation_id = uuid4()
+    provider.script(text_reply("first"))
+    with opened(provider, tmp_path, conversation_id) as conversation:
+        conversation.send_message("One.")
+        conversation.run()
+        original_count = len(conversation.state.events)
+    (old,) = journals(spool, conversation_id)
+    (lost,) = (tmp_path / "conversations").rglob("event-00001-*")
+    lost.unlink()
+    with opened(provider, tmp_path, conversation_id) as conversation:
+        conversation.send_message("Two.")
+
+    (new,) = set(journals(spool, conversation_id)) - {old}
+    captured = rows(new)
+    start = captured[0]["data"]
+    assert start["initial_event_count"] == original_count - 1
+    assert start["initial_last_event_seq"] == original_count - 1
+    event = next(r["data"] for r in captured if r["kind"] == "event")
+    assert event["event_index"] == original_count - 1
+    assert event["event_seq"] == original_count
+    assert captured[-1]["data"]["last_event_seq"] == original_count
+
+
+def test_metrics_differentiate_missing_from_explicit_zero(provider, tmp_path, spool):
+    conversation_id = uuid4()
+    provider.script(text_reply("first", cost="0"))
+    with opened(provider, tmp_path, conversation_id) as conversation:
+        conversation.send_message("One.")
+        conversation.run()
+    captured = rows(journals(spool, conversation_id)[0])
+    start = captured[0]["data"]["initial_sdk_metrics"]
+    end = captured[-1]["data"]["sdk_metrics"]
+    assert start["cost_entries"] == 0
+    assert start["cost"] is start["usage"] is None
+    assert end["cost_entries"] == 1
+    assert end["cost"] == 0.0
 
 
 async def test_interrupted_batch_records_late_results(tmp_path, spool):
@@ -526,6 +957,89 @@ def open_capture(conversation_id: UUID) -> TrajectoryCapture:
     capture = TrajectoryCapture.for_conversation(str(conversation_id), resumed=False)
     assert capture is not None
     return capture
+
+
+@pytest.mark.parametrize("reason", ["row_too_large", "row_queue_limit"])
+def test_oversized_reply_keeps_accounting_and_next_turn(
+    provider, tmp_path, spool, monkeypatch, reason
+):
+    monkeypatch.setattr(trajectory_journal, "MAX_ROW_BYTES", 64 * 1024)
+    if reason == "row_queue_limit":
+        monkeypatch.setattr(trajectory_journal, "_QUEUE_BYTES", 128 * 1024)
+    conversation_id = uuid4()
+    provider.script(text_reply("big " * 65536), text_reply("done"))
+    with opened(provider, tmp_path, conversation_id) as conversation:
+        for message in ("Hi.", "Continue."):
+            conversation.send_message(message)
+            conversation.run()
+
+    captured = rows(journals(spool, conversation_id)[0])
+    assert "capture_gap:queue_overflow" not in kinds(captured)
+    first, second = [r["data"] for r in captured if r["kind"] == "attempt_end"]
+    assert first["status"] == second["status"] == "completed"
+    assert first["reported_usage"] == {"prompt_tokens": 11, "completion_tokens": 3}
+    assert first["cost"] == 0.0005
+    assert first["raw_response"] is None
+    assert first["raw_response_omitted"] == reason
+    assert "done" in payload(captured, second["raw_response"])
+    gaps = [r["data"] for r in captured if r["kind"] == "capture_gap"]
+    assert any(
+        g["row_kind"] == "attempt_response"
+        and g["attempt_id"] == first["attempt_id"]
+        and g["kind"] == reason
+        for g in gaps
+    )
+    assert kinds(captured)[-2:] == ["run_end", "capture_end"]
+
+
+def test_oversized_rows_in_flight_do_not_disable_smaller_rows(spool, monkeypatch):
+    monkeypatch.setattr(trajectory_journal, "MAX_ROW_BYTES", 64 * 1024)
+    monkeypatch.setattr(trajectory_journal, "_QUEUE_BYTES", 128 * 1024)
+    conversation_id = uuid4()
+    capture = open_capture(conversation_id)
+    path = started_journal(spool, conversation_id)
+    blocker = sqlite3.connect(path)
+    try:
+        blocker.execute("BEGIN IMMEDIATE")
+        for value in ("a" * 80000, "b" * 80000, "after"):
+            capture.event(message_event(value))
+    finally:
+        blocker.close()
+        capture.close()
+    assert kinds(rows(path)) == [
+        "capture_start",
+        "capture_gap:row_too_large",
+        "capture_gap:row_queue_limit",
+        "event",
+        "capture_end",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("kind", "ids"),
+    [
+        ("tool_start", {"action_id": "a", "tool_call_id": "call"}),
+        ("tool_result", {"action_id": "a", "tool_call_id": "call"}),
+        ("child_operation", {"action_id": "a", "child_conversation_id": "child"}),
+    ],
+)
+def test_gap_preserves_tool_and_child_links(spool, kind, ids):
+    conversation_id = uuid4()
+    capture = open_capture(conversation_id)
+    capture._writer.submit(Row(kind, {**ids, "payload": object()}))
+    capture.close()
+
+    (gap,) = [
+        r["data"]
+        for r in rows(journals(spool, conversation_id)[0])
+        if r["kind"] == "capture_gap"
+    ]
+    assert gap == {
+        "kind": "row_unencodable",
+        "row_kind": kind,
+        "error_type": "TypeError",
+        **ids,
+    }
 
 
 def test_queue_overflow_stops_the_capture(spool, monkeypatch):
@@ -839,6 +1353,30 @@ def test_sub_agent_rows_carry_the_parent_run_id(spool):
     (event,) = [row for row in journal_rows if row["kind"] == "event"]
     assert event["data"]["conversation_id"] == child_id.hex
     assert event["run_id"] == run_id
+
+
+def test_parent_and_child_event_ids_have_independent_scopes(spool):
+    parent_id, child_id = uuid4(), uuid4()
+    parent = open_capture(parent_id)
+    with capture_run(parent, lambda: "finished"):
+        event = message_event("parent")
+        parent.event(event)
+        child = TrajectoryCapture.for_conversation(
+            str(child_id), resumed=False, delegated=True
+        )
+        assert child is not None
+        repeated = message_event("child").model_copy(update={"id": event.id})
+        child.event(repeated)
+        child.event(repeated)
+    parent.close()
+    captured = rows(journals(spool, parent_id)[0])
+    outer, inner = [row for row in captured if row["kind"] == "event"]
+    assert outer["id"] != inner["id"]
+    assert outer["data"]["event_id"] == inner["data"]["event_id"] == event.id
+    assert inner["data"]["conversation_id"] == child_id.hex
+    assert payload(captured, inner["data"]["body"]) == json.loads(
+        repeated.model_dump_json(exclude_none=True)
+    )
 
 
 def test_a_model_encodes_the_same_borrowed_or_owned():
