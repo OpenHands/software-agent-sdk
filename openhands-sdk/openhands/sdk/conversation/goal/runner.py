@@ -24,7 +24,11 @@ from openhands.sdk.conversation.goal.controller import (
 )
 from openhands.sdk.conversation.state import ConversationState
 from openhands.sdk.conversation.types import GOAL_LOOP_SENDER
-from openhands.sdk.event.ask_user import find_pending_ask
+from openhands.sdk.event.ask_user import (
+    PendingAsk,
+    find_pending_ask,
+    find_pending_ask_back,
+)
 from openhands.sdk.trajectory.capture import bind_capture
 
 
@@ -56,7 +60,7 @@ def run_goal(
         max_iterations: Hard cap on audit rounds before giving up.
     """
     controller = GoalController(objective, judge_llm, max_iterations=max_iterations)
-    pending = find_pending_ask(_active_branch(conversation))
+    pending = _pending_ask(conversation)
     if pending is not None:
         return GoalAsked(ask_id=pending.ask_id, question=pending.question)
     conversation.send_message(controller.start(), sender=GOAL_LOOP_SENDER)
@@ -69,6 +73,15 @@ def run_goal(
         if isinstance(step, GoalAsked):
             return step
         conversation.send_message(step.followup, sender=GOAL_LOOP_SENDER)
+
+
+def _pending_ask(conversation: BaseConversation) -> PendingAsk | None:
+    """The unanswered question on the active branch, read back only that far."""
+    state = conversation.state
+    if isinstance(state, ConversationState):
+        with state:
+            return find_pending_ask_back(state.walk_back())
+    return find_pending_ask(state.events)
 
 
 def _active_branch(conversation: BaseConversation) -> Sequence[Event]:

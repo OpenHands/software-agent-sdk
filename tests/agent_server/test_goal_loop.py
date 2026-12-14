@@ -18,8 +18,9 @@ from openhands.agent_server.event_service import EventService
 from openhands.agent_server.models import StoredConversation
 from openhands.sdk.agent import Agent
 from openhands.sdk.conversation.goal import GoalAsked, GoalController
+from openhands.sdk.conversation.goal.judge import judge_goal
 from openhands.sdk.conversation.state import ConversationExecutionStatus
-from openhands.sdk.event import MessageEvent
+from openhands.sdk.event import ActionEvent, MessageEvent
 from openhands.sdk.event.ask_user import find_pending_ask
 from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.llm import LLM, Message, MessageToolCall, TextContent
@@ -952,9 +953,15 @@ async def test_goal_loop_judges_past_a_question_on_an_abandoned_branch(
 
     judge = _scripted(_DONE, usage_id="judge")
     try:
-        await event_service.start_goal_loop("Ship the fix", judge_llm=judge)
-        await asyncio.wait_for(event_service._goal_loop_task, timeout=15)
+        with patch(
+            "openhands.sdk.conversation.goal.controller.judge_goal",
+            wraps=judge_goal,
+        ) as judged:
+            await event_service.start_goal_loop("Ship the fix", judge_llm=judge)
+            await asyncio.wait_for(event_service._goal_loop_task, timeout=15)
 
+        transcript = judged.call_args.args[2]
+        assert not any(isinstance(e, ActionEvent) for e in transcript)
         updates = _goal_status_updates(event_service)
         assert updates[-1]["status"] == "complete"
         assert updates[-1]["verdict"]["complete"] is True
