@@ -1,70 +1,91 @@
 """Tests for the outward text filter: the agent's terminal text (plain
 answers and the finish message) can be rewritten before it is stored."""
 
+import asyncio
+import json
 from pathlib import Path
+
+import pytest
 
 from openhands.sdk.agent import Agent
 from openhands.sdk.conversation.impl.local_conversation import LocalConversation
-from openhands.sdk.conversation.outward_text import filter_outward_text
-from openhands.sdk.event import ActionEvent, MessageEvent
+from openhands.sdk.conversation.outward_text import filter_outward_message
+from openhands.sdk.event import MessageEvent
 from openhands.sdk.llm import Message, MessageToolCall, TextContent, ThinkingBlock
 from openhands.sdk.testing import TestLLM
-from openhands.sdk.tool.builtins.finish import FinishAction
 
 
 def _upper(text: str) -> str:
     return text.upper()
 
 
-def _agent_message(*parts) -> MessageEvent:
-    return MessageEvent(
-        source="agent", llm_message=Message(role="assistant", content=list(parts))
+def _never_finish(_name: str) -> bool:
+    return False
+
+
+def _finish_call(arguments: str) -> MessageToolCall:
+    return MessageToolCall(
+        id="tc1", name="finish", arguments=arguments, origin="completion"
     )
 
 
-def test_agent_text_parts_are_filtered_and_the_rest_kept():
-    event = _agent_message(TextContent(text="done"), TextContent(text="  "))
-
-    filtered = filter_outward_text(event, _upper)
-
-    assert isinstance(filtered, MessageEvent)
-    assert [c.text for c in filtered.llm_message.content] == ["DONE", "  "]  # type: ignore[union-attr]
-    assert filtered.id == event.id
-
-
-def test_user_messages_and_unchanged_text_pass_through():
-    user = MessageEvent(
-        source="user",
-        llm_message=Message(role="user", content=[TextContent(text="hi")]),
+def test_answer_text_parts_are_filtered_and_the_rest_kept():
+    message = Message(
+        role="assistant",
+        content=[TextContent(text="done"), TextContent(text="  ")],
     )
-    assert filter_outward_text(user, _upper) is user
-    same = _agent_message(TextContent(text="SAME"))
-    assert filter_outward_text(same, _upper) is same
+
+    filtered = filter_outward_message(message, _upper, _never_finish)
+
+    assert [c.text for c in filtered.content] == ["DONE", "  "]  # type: ignore[union-attr]
 
 
-def test_finish_message_is_filtered():
-    event = ActionEvent(
-        thought=[TextContent(text="wrapping up")],
+def test_unchanged_text_passes_through():
+    same = Message(role="assistant", content=[TextContent(text="SAME")])
+    assert filter_outward_message(same, _upper, _never_finish) is same
+
+
+def test_finish_message_is_filtered_and_the_thought_kept():
+    message = Message(
+        role="assistant",
+        content=[TextContent(text="wrapping up")],
         thinking_blocks=[ThinkingBlock(thinking="t", signature="s")],
-        action=FinishAction(message="all done"),
-        tool_name="finish",
-        tool_call_id="tc1",
-        tool_call=MessageToolCall(
-            id="tc1", name="finish", arguments="{}", origin="completion"
-        ),
-        llm_response_id="r1",
-        source="agent",
+        tool_calls=[_finish_call('{"message": "all done", "extra": 1}')],
     )
 
-    filtered = filter_outward_text(event, _upper)
+    filtered = filter_outward_message(message, _upper, lambda n: n == "finish")
 
-    assert isinstance(filtered, ActionEvent)
-    assert isinstance(filtered.action, FinishAction)
-    assert filtered.action.message == "ALL DONE"
-    assert filtered.thought == event.thought
+    assert filtered.tool_calls is not None
+    assert json.loads(filtered.tool_calls[0].arguments) == {
+        "message": "ALL DONE",
+        "extra": 1,
+    }
+    assert filtered.content == message.content
+    assert filtered.thinking_blocks == message.thinking_blocks
 
 
-def test_conversation_stores_the_filtered_answer(tmp_path: Path):
+def test_other_tool_calls_and_unparsable_finish_calls_pass_through():
+    other = Message(
+        role="assistant",
+        content=[TextContent(text="looking")],
+        tool_calls=[
+            MessageToolCall(
+                id="t",
+                name="terminal",
+                arguments='{"message": "x"}',
+                origin="completion",
+            )
+        ],
+    )
+    assert filter_outward_message(other, _upper, lambda n: n == "finish") is other
+    broken = Message(
+        role="assistant", content=[], tool_calls=[_finish_call("{not json")]
+    )
+    assert filter_outward_message(broken, _upper, lambda n: n == "finish") is broken
+
+
+@pytest.mark.parametrize("use_arun", [False, True])
+def test_conversation_stores_the_filtered_answer(tmp_path: Path, use_arun: bool):
     agent = Agent(
         llm=TestLLM.from_messages(
             [Message(role="assistant", content=[TextContent(text="ðŸ‘ fixed")])],
@@ -81,13 +102,25 @@ def test_conversation_stores_the_filtered_answer(tmp_path: Path):
     )
     seen: list[str] = []
 
+    off_loop: list[bool] = []
+
     def repair(text: str) -> str:
         seen.append(text)
+        try:
+            asyncio.get_running_loop()
+            off_loop.append(False)
+        except RuntimeError:
+            off_loop.append(True)
         return text.replace("ðŸ‘", "👍")
 
     conversation.set_outward_text_filter(repair)
     conversation.send_message("fix it")
-    conversation.run()
+    if use_arun:
+        # arun hands the filter to a worker thread: a filter that blocks
+        # (on another model, say) must not run on the event loop.
+        asyncio.run(conversation.arun())
+    else:
+        conversation.run()
 
     answers = [
         e
@@ -95,5 +128,6 @@ def test_conversation_stores_the_filtered_answer(tmp_path: Path):
         if isinstance(e, MessageEvent) and e.source == "agent"
     ]
     assert seen == ["ðŸ‘ fixed"]
+    assert off_loop == [True]
     assert answers[-1].llm_message.content[0].text == "👍 fixed"  # type: ignore[union-attr]
     conversation.close()

@@ -26,7 +26,7 @@ from openhands.sdk.conversation.event_store import ROOT_PARENT_ID, EventLog
 from openhands.sdk.conversation.exceptions import ConversationRunError
 from openhands.sdk.conversation.outward_text import (
     OutwardTextFilter,
-    filter_outward_text,
+    filter_outward_message,
 )
 from openhands.sdk.conversation.secret_registry import SecretRegistry, SecretValue
 from openhands.sdk.conversation.state import (
@@ -153,6 +153,7 @@ from openhands.sdk.subagent import (
 )
 from openhands.sdk.tool import ToolDefinition
 from openhands.sdk.tool.builtins import InvokeSkillTool
+from openhands.sdk.tool.builtins.finish import FinishAction
 from openhands.sdk.tool.client_tool import ClientToolSpec
 from openhands.sdk.tool.schema import Action, Observation
 from openhands.sdk.trajectory.capture import (
@@ -667,9 +668,7 @@ class LocalConversation(BaseConversation):
         self._picked_up: set[EventID] = set()
         self._pickup_checked: int | None = None
         self._outward_text_filter: OutwardTextFilter | None = None
-        self._on_event = self._tree_stamping(
-            self._rules_injecting(self._outward_filtering(base_callback))
-        )
+        self._on_event = self._tree_stamping(self._rules_injecting(base_callback))
         self._on_token = (
             BaseConversation.compose_callbacks(token_callbacks)
             if token_callbacks
@@ -786,21 +785,30 @@ class LocalConversation(BaseConversation):
         """
         self._outward_text_filter = text_filter
 
-    def _outward_filtering(
-        self, inner: ConversationCallbackType
-    ) -> ConversationCallbackType:
-        """Wrap a callback so the agent's terminal text goes through the
-        outward text filter, when one is set, before ``inner`` sees it."""
+    def outward_message(self, message: Message) -> Message:
+        """``message`` (the LLM's reply) with the agent's terminal text passed
+        through the outward text filter, when one is set. May block on the
+        filter: in ``arun`` use :meth:`aoutward_message`."""
+        text_filter = self._outward_text_filter
+        if text_filter is None:
+            return message
+        tools = self.agent.tools_map
+        return filter_outward_message(
+            message,
+            text_filter,
+            lambda name: (
+                name in tools and issubclass(tools[name].action_type, FinishAction)
+            ),
+        )
 
-        def wrapped(event: Event) -> None:
-            text_filter = self._outward_text_filter
-            inner(
-                event
-                if text_filter is None
-                else filter_outward_text(event, text_filter)
-            )
-
-        return cast(ConversationCallbackType, wrapped)
+    async def aoutward_message(self, message: Message) -> Message:
+        """:meth:`outward_message` on a worker thread, with the state lock
+        released, so a slow filter holds up neither the event loop nor
+        ``send_message()``."""
+        if self._outward_text_filter is None:
+            return message
+        async with self._released_state_lock_during_io():
+            return await asyncio.to_thread(self.outward_message, message)
 
     def _rules_injecting(
         self, inner: ConversationCallbackType
@@ -1712,9 +1720,7 @@ class LocalConversation(BaseConversation):
                 visualizer=self._visualizer,
                 conversation_stats=self._state.stats,
             )
-            self._on_event = self._tree_stamping(
-                self._rules_injecting(self._outward_filtering(raw_on_event))
-            )
+            self._on_event = self._tree_stamping(self._rules_injecting(raw_on_event))
             self._hook_processor.set_conversation_state(self._state)
             self._hook_processor.run_session_start()
 
@@ -1808,9 +1814,7 @@ class LocalConversation(BaseConversation):
             visualizer=self._visualizer,
             conversation_stats=self._state.stats,
         )
-        self._on_event = self._tree_stamping(
-            self._rules_injecting(self._outward_filtering(raw_on_event))
-        )
+        self._on_event = self._tree_stamping(self._rules_injecting(raw_on_event))
         self._hook_processor.set_conversation_state(self._state)
         self._hook_processor.run_session_start()
 

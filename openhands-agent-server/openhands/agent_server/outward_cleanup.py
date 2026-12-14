@@ -2,7 +2,8 @@
 
 GLM models (any version) sometimes return garbled characters in otherwise
 sound answers. When a conversation's agent runs on GLM and the intelligent
-interface's helper is ready, each terminal message (a plain answer or the
+interface's helper is ready, and the conversation started with the switch
+on, each terminal message (a plain answer or the
 ``finish`` message) goes through the helper with the SDK's cleanup prompt
 before it is stored. It spends from the helper's daily limit like any nicety,
 and fails open: no helper,
@@ -61,8 +62,8 @@ def glm_cleanup(
 ) -> OutwardTextFilter:
     """An outward text filter for one conversation. ``model`` returns the
     agent's current model, so switching to or from GLM mid-conversation takes
-    effect on the next answer. Runs on the agent's thread and waits for the
-    Helper on ``loop``."""
+    effect on the next answer. The SDK calls it off the event loop (``arun``
+    hands it to a worker thread); it waits there for the Helper on ``loop``."""
 
     def clean(text: str) -> str:
         name = model()
