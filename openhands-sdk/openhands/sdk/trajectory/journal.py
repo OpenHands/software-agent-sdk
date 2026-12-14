@@ -185,11 +185,11 @@ def _timestamp(seconds: float) -> str:
     return stamp.removesuffix("+00:00") + "Z"
 
 
-def lock(path: Path, *, directory: bool = False) -> int | None:
+def lock(path: Path, *, create: bool = True) -> int | None:
     """Take an exclusive lock on ``path``; return its descriptor, or None if held."""
     if sys.platform == "win32":
         return None
-    fd = os.open(path, os.O_RDONLY if directory else os.O_RDWR | os.O_CREAT, 0o600)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT if create else os.O_RDONLY, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -203,7 +203,7 @@ def lock(path: Path, *, directory: bool = False) -> int | None:
 
 def _lock_folder(folder: Path) -> int | None:
     deadline = time.monotonic() + _LOCK_SECONDS
-    while (fd := lock(folder, directory=True)) is None:
+    while (fd := lock(folder, create=False)) is None:
         if time.monotonic() > deadline:
             return None
         time.sleep(0.01)
@@ -228,9 +228,17 @@ class Journal:
             self.last_seq: int = self._db.execute(
                 "SELECT COALESCE(MAX(seq), 0) FROM rows"
             ).fetchone()[0]
+            self._file = _file_id(path)
         except BaseException:
             self.close()
             raise
+
+    def moved(self) -> bool:
+        """Whether the path no longer names this journal's file."""
+        try:
+            return _file_id(self.path) != self._file
+        except FileNotFoundError:
+            return True
 
     def write(self, rows: Sequence[Row]) -> None:
         db = self._db
@@ -275,20 +283,10 @@ class Journal:
         payloads = b",".join(
             b'"%s":%s' % (key.encode(), body) for key, body in new.items()
         )
-        body = (
-            b'{"v":1,"seq":%d,"id":%s,"kind":%s,"time":%s,"run_id":%s,"data":%s,'
-            b'"payloads":{%s}}'
-            % (
-                seq,
-                _dumps(row.id),
-                _dumps(row.kind),
-                _dumps(_timestamp(row.time)),
-                _dumps(row.run_id),
-                data,
-                payloads,
-            )
+        body = _line(
+            seq, row.id, row.kind, _timestamp(row.time), row.run_id, data, payloads
         )
-        if len(body) > MAX_ROW_BYTES:
+        if len(body) + len(b"\n") > MAX_ROW_BYTES:
             return self._replace(seq, row, "row_too_large", None)
         return row.kind, body, list(new)
 
@@ -302,11 +300,58 @@ class Journal:
         data = {"kind": kind, "error_type": error_type, "row_kind": row.kind}
         return self._encode(seq, Row("capture_gap", data, row.run_id, row.id, row.time))
 
-    def close(self) -> None:
+    def close(self, *, release: bool = False) -> None:
+        """Close the journal; ``release`` also deletes its lock file."""
         try:
             self._db.close()
         finally:
+            if release:
+                self.path.with_suffix(".lock").unlink(missing_ok=True)
             os.close(self._lock_fd)
+
+
+def _file_id(path: Path) -> tuple[int, int]:
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino
+
+
+def _line(
+    seq: int,
+    row_id: str,
+    kind: str,
+    time: str,
+    run_id: str | None,
+    data: bytes,
+    payloads: bytes = b"",
+) -> bytes:
+    return (
+        b'{"v":1,"seq":%d,"id":%s,"kind":%s,"time":%s,"run_id":%s,"data":%s,'
+        b'"payloads":{%s}}'
+        % (
+            seq,
+            _dumps(row_id),
+            _dumps(kind),
+            _dumps(time),
+            _dumps(run_id),
+            data,
+            payloads,
+        )
+    )
+
+
+def rejected(body: bytes, status: int) -> bytes:
+    """Return the ``capture_gap`` sent in place of a row Cloud refused."""
+    row = json.loads(body)
+    data = {
+        "kind": "row_rejected",
+        "error_type": None,
+        "row_kind": row["kind"],
+        "status": status,
+    }
+    row_id = hashlib.sha256(body).hexdigest()[:32]
+    return _line(
+        row["seq"], row_id, "capture_gap", row["time"], row["run_id"], _dumps(data)
+    )
 
 
 _CLOSING: set["JournalWriter"] = set()
@@ -416,7 +461,7 @@ class JournalWriter:
         try:
             owed: list[Row] = []
             while (batch := self._next_batch()) is not None:
-                owed = self._write(journal, [*owed, *batch])
+                journal, owed = self._write(journal, [*owed, *batch])
                 with self._cond:
                     self._bytes -= sum(row.size for row in batch)
         finally:
@@ -470,18 +515,22 @@ class JournalWriter:
                 first.insert(0, start)
             self._queue_first(first, lost)
             return journal
+        journal = self._create()
+        start.data["capture_id"] = journal.path.stem
+        self._queue_first([start], lost)
+        return journal
+
+    def _create(self) -> Journal:
         capture_id = uuid.uuid4().hex
         fd = lock(self._folder / f"{capture_id}.lock")
         assert fd is not None
-        journal = Journal(self._folder / f"{capture_id}.sqlite3", fd)
-        start.data["capture_id"] = capture_id
-        self._queue_first([start], lost)
-        return journal
+        return Journal(self._folder / f"{capture_id}.sqlite3", fd)
 
     def _queue_first(self, rows: list[Row], lost: bool) -> None:
         markers = list(self._folder.glob(f"*{_NOT_CAPTURED}"))
         rows += [gap("spool_lost")] if lost else []
         rows += [gap("load_not_captured") for _ in markers]
+        rows += [gap("journal_lost", lost_capture_id=c) for c in _orphans(self._folder)]
         for row in rows:
             row.time = self._start.time
         with self._cond:
@@ -505,10 +554,12 @@ class JournalWriter:
                 size += row.size
             return batch
 
-    def _write(self, journal: Journal, rows: list[Row]) -> list[Row]:
-        """Write ``rows``; return the rows still owed before ``capture_end``."""
+    def _write(self, journal: Journal, rows: list[Row]) -> tuple[Journal, list[Row]]:
+        """Write ``rows``; return the journal in use and the rows still owed."""
         kind, error = None, None
         try:
+            if journal.moved():
+                journal, rows = self._replace(journal, rows)
             if self.enabled and self._over_budget(rows):
                 kind = "spool_full"
             else:
@@ -516,7 +567,31 @@ class JournalWriter:
         except Exception as failure:
             full = _error_name(failure) == "SQLITE_FULL"
             kind, error = "spool_full" if full else "writer_failed", failure
-        return [] if kind is None else self._stop(journal, kind, error, rows)
+        if kind is None:
+            return journal, []
+        return journal, self._stop(journal, kind, error, rows)
+
+    def _replace(self, lost: Journal, rows: list[Row]) -> tuple[Journal, list[Row]]:
+        """Continue in a new capture whose first rows record the lost journal."""
+        self._folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        folder_fd = _lock_folder(self._folder)
+        try:
+            journal = self._create()
+        finally:
+            if folder_fd is not None:
+                os.close(folder_fd)
+        with suppress(sqlite3.Error, OSError):
+            lost.close(release=True)
+        logger.error(
+            "Trajectory journal %s was removed or replaced; capture goes on in %s",
+            lost.path,
+            journal.path,
+        )
+        start = Row(
+            "capture_start", {**self._start.data, "capture_id": journal.path.stem}
+        )
+        first = [start, gap("journal_lost", lost_capture_id=lost.path.stem)]
+        return journal, [*first, *(row for row in rows if row.kind != "capture_start")]
 
     def _over_budget(self, rows: list[Row]) -> bool:
         incoming = sum(row.size for row in rows)
@@ -577,25 +652,44 @@ def _error_name(error: BaseException) -> str:
     return ""
 
 
-def set_aside(path: Path, suffix: str) -> bool:
-    """Rename a journal no writer holds to ``*.<suffix>``; return whether it was."""
+def set_aside(path: Path, suffix: str, *, held_ok: bool = False) -> bool:
+    """Rename a journal to ``*.<suffix>``, if no writer holds it or ``held_ok``."""
     try:
         fd = lock(path.with_suffix(".lock"))
     except FileNotFoundError:
         return False
-    if fd is None:
+    if fd is None and not held_ok:
         return False
     try:
         if not path.exists():
-            path.with_suffix(".lock").unlink(missing_ok=True)
             return False
         for name in (path.name, f"{path.name}-wal", f"{path.name}-shm"):
             with suppress(FileNotFoundError):
                 path.with_name(name).rename(path.with_name(f"{name}.{suffix}"))
-        path.with_suffix(".lock").unlink(missing_ok=True)
         return True
     finally:
-        os.close(fd)
+        if fd is not None:
+            path.with_suffix(".lock").unlink(missing_ok=True)
+            os.close(fd)
+
+
+def _orphans(folder: Path) -> list[str]:
+    """Delete the locks no writer holds of journals that are gone; return their ids."""
+    found = []
+    for path in folder.glob("*.lock"):
+        try:
+            fd = lock(path, create=False)
+        except FileNotFoundError:
+            continue
+        if fd is None:
+            continue
+        try:
+            if not path.with_suffix(".sqlite3").exists():
+                path.unlink()
+                found.append(path.stem)
+        finally:
+            os.close(fd)
+    return found
 
 
 @contextmanager

@@ -184,7 +184,7 @@ Preconditions:
   control-sdk program S13/secret_overlap --check status eq finished --check observations eq 1 \
     --check observation contains "<secret-hidden>" --check unmasked eq "a= b="
   ```
-  Expected: every character inside an occurrence of a registered value is hidden, overlapping occurrences included, and the rest of the line is unchanged (`unmasked` is `a= b=`). Known failure (reproduced 2026-12-06, [#7338](https://github.com/OpenHands/software-agent-sdk/issues/7338)): the observation is `a=<secret-hidden>ovlB b=<secret-hidden>9zz`. `SecretRegistry.mask_secrets_in_output` replaces each value with `str.replace`, longest first; replacing `ovlA1234` consumes the `1234` that `1234ovlB` needed, and `str.replace` finds only non-overlapping occurrences of `zz9zz`. Fix proposed in [#7340](https://github.com/OpenHands/software-agent-sdk/pull/7340).
+  Expected: every character inside an occurrence of a registered value is hidden, overlapping occurrences included, and the rest of the line is unchanged (`unmasked` is `a= b=`).
 - **Masking in `arun()` with a lookup the running loop serves (`S13.mask-async`).** The event loop that runs `arun()` also answers the `LookupSecret`, and while answering it registers `NESTED` on the conversation. In the first case the lookup first happens while an agent message is being masked; in the second, while a terminal observation is being masked.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)
@@ -250,7 +250,7 @@ Preconditions:
 - Choosing an analyzer does not change the confirmation policy: without `set_confirmation_policy`, the default `NeverConfirm` only records `SecurityAnalysisEvent`s.
 - With an analyzer but no risk label from the model, risk is `UNKNOWN`, and `ConfirmRisky()` asks because `confirm_unknown=True` by default.
 - Without any analyzer, `security_risk` from the model is discarded and every action is `UNKNOWN`.
-- 10 tests in `tests/sdk/security/defense_in_depth/` are strict `xfail`s for known bypasses (command substitution, ANSI-C quoting, homoglyphs, combining characters, payloads past the hard cap, thinking-block payloads); `test_shell_parser_bypasses.py` cites issue #2721. A strict xfail that starts passing fails the run.
+- 10 tests in `tests/sdk/security/defense_in_depth/` are strict `xfail`s for known bypasses and design limits (command substitution, ANSI-C quoting, homoglyphs, combining characters, payloads past the hard cap, thinking-block payloads, fetch piped to `node`); `test_shell_parser_bypasses.py` still cites #2721 for the substitution and ANSI-C cases, but that issue is closed as not planned, so no open issue tracks them. A strict xfail that starts passing fails the run.
 - 7 ToolShield tests skip unless the optional `toolshield` extra is installed; this map does not install it.
 - Masking only covers values the registry has resolved (tracked); a `LookupSecret` that was never fetched has nothing to mask yet.
 - Example 12 overlaps the conversation family; it is listed here for the secret sources and masking it shows.

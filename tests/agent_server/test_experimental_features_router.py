@@ -171,7 +171,6 @@ async def test_every_feature_is_listed_and_off(client):
     assert [(f["key"], f["enabled"]) for f in response.json()] == [
         ("conversation_reactions", False),
         ("ask_user", False),
-        ("conversation_mentions", False),
         ("message_edits", False),
         ("factories", False),
         ("projects", False),
@@ -191,16 +190,15 @@ def test_feature_tools_follow_the_flags():
         "react",
         "unreact",
     ]
-    assert [
-        t.name for t in experimental_feature_tools({"conversation_mentions": True})
-    ] == ["find_conversations", "read_conversation"]
     # Each flag adds only its own tools.
     assert [
         t.name
         for t in experimental_feature_tools(
-            {"conversation_reactions": True, "conversation_mentions": True}
+            {"conversation_reactions": True, "message_edits": True}
         )
-    ] == ["react", "unreact", "find_conversations", "read_conversation"]
+    ] == ["react", "unreact", "edit_message"]
+    # Mentions graduated: a switch left on in old settings gives nothing.
+    assert experimental_feature_tools({"conversation_mentions": True}) == []
     assert [t.name for t in experimental_feature_tools({"message_edits": True})] == [
         "edit_message"
     ]
@@ -250,15 +248,8 @@ async def test_new_conversations_get_feature_tools_only_while_on(
         server_stores.settings.update(turn_on)
         on, _ = await service.start_conversation(request())
 
-        def turn_on_mentions(settings: PersistedSettings) -> PersistedSettings:
-            settings.experimental_features = {"conversation_mentions": True}
-            return settings
-
-        server_stores.settings.update(turn_on_mentions)
-        mentions, _ = await service.start_conversation(request())
-
         tool_names = {}
-        for info in (off, on, mentions):
+        for info in (off, on):
             event_service = await service.get_event_service(info.id)
             assert event_service is not None
             agent = event_service.get_conversation().agent
@@ -266,7 +257,6 @@ async def test_new_conversations_get_feature_tools_only_while_on(
 
     assert tool_names[off.id] == []
     assert tool_names[on.id] == ["react", "unreact"]
-    assert tool_names[mentions.id] == ["find_conversations", "read_conversation"]
 
 
 def test_host_switches_are_read_only_inside_a_runtime(monkeypatch):
