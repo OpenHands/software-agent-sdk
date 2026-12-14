@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from openhands.sdk.critic.base import CriticResult
-from openhands.sdk.event import ActionEvent, LLMConvertibleEvent, MessageEvent
+from openhands.sdk.event import ActionEvent, MessageEvent
 from openhands.sdk.logger import get_logger
 from openhands.sdk.tool import Action
 from openhands.sdk.tool.builtins import FinishAction
@@ -54,11 +54,8 @@ class CriticMixin:
             return None
 
         try:
-            # Build event history including the current event
-            events = list(conversation.state.events) + [event]
-            llm_convertible_events = [
-                e for e in events if isinstance(e, LLMConvertibleEvent)
-            ]
+            # The agent's condensed context, never the whole log.
+            llm_convertible_events = [*conversation.state.view.events, event]
 
             # Evaluate without git_patch for now
             critic_result = self.critic.evaluate(

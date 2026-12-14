@@ -133,16 +133,16 @@ def _format_profiles(profile_names: Sequence[str]) -> str:
 
 
 def _conversation_image_urls(conversation: "LocalConversation") -> list[str]:
-    """All image URLs in conversation order.
+    """All image URLs in the agent's context (its view), in order.
 
     Covers user messages and tool observations (e.g. browser screenshots),
     matching the numbering ``image_index`` refers to: the agent rewrites
-    every image-bearing message, not just the latest user message.
+    every image-bearing message it sends, not just the latest user message.
     """
     from openhands.sdk.event import MessageEvent, ObservationEvent
 
     urls: list[str] = []
-    for event in conversation.state.events:
+    for event in conversation.state.view.events:
         if isinstance(event, MessageEvent):
             contents: Sequence[object] = event.llm_message.content
         elif isinstance(event, ObservationEvent):

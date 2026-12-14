@@ -13,6 +13,7 @@ overall objective.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 from openhands.sdk.conversation.goal.controller import (
@@ -21,7 +22,9 @@ from openhands.sdk.conversation.goal.controller import (
     GoalDone,
     GoalOutcome,
 )
+from openhands.sdk.conversation.state import ConversationState
 from openhands.sdk.conversation.types import GOAL_LOOP_SENDER
+from openhands.sdk.event import Event
 from openhands.sdk.event.ask_user import find_pending_ask
 from openhands.sdk.trajectory.capture import bind_capture
 
@@ -29,6 +32,14 @@ from openhands.sdk.trajectory.capture import bind_capture
 if TYPE_CHECKING:
     from openhands.sdk.conversation.base import BaseConversation
     from openhands.sdk.llm import LLM
+
+
+def _llm_context_events(conversation: BaseConversation) -> Sequence[Event]:
+    """The agent's own LLM context: the condensed view, never the whole log."""
+    state = conversation.state
+    if isinstance(state, ConversationState):
+        return state.view.events
+    return state.events
 
 
 def run_goal(
@@ -60,7 +71,7 @@ def run_goal(
     while True:
         conversation.run()
         with bind_capture(conversation):
-            step = controller.on_run_finished(conversation.state.events)
+            step = controller.on_run_finished(_llm_context_events(conversation))
         if isinstance(step, GoalDone):
             return step.outcome
         if isinstance(step, GoalAsked):
