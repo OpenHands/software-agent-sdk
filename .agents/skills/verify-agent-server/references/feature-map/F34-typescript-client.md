@@ -48,6 +48,8 @@ Routes: none
 - `F34.conversation-branching`: `fork({title})` returns a `RemoteConversation` bound to the fork (its id, the fork's workspace and agent, the copied events), `navigateTo` refreshes the cached state to the new `leaf_event_id`, and `askAgent` answers without adding a message or action to the source: the one event it adds (just after the call resolves) is a `stats` `ConversationStateUpdateEvent` that reports the call's usage under `ask-agent-llm`.
 - `F34.manager`: `ConversationManager` searches with paging, counts by status, batch-gets (unknown ids are `null`), lists all, loads a conversation with its server working directory, creates and deletes one, and an unknown id rejects with 404.
 - `F34.manager-update-result`: `ConversationManager.updateConversation` stores the new title and resolves with the updated `ConversationInfo` it is typed to return.
+- `F34.conversation-archive`: `ConversationClient.archiveConversation` and `unarchiveConversation` resolve with the server's `ConversationInfo` (`archived_at` set, then `null`), `normalizeConversationLifecycle` reads it as archived or not, `countConversations({archived})` and `searchConversations({archived: true})` on `ConversationClient` and `ConversationManager` follow the server's partitions, and an unknown id or a missing key reject with a 404 or 401 `HttpError`.
+- `F34.conversation-tags`: `ConversationClient.updateConversationTags(id, patch)` sets string values, removes `null` ones, keeps unrelated tags and resolves with the tags as read back (an empty patch writes nothing); a non-string value throws `TypeError` before any request, a bad key and an unknown id reject with the server's 422 and 404.
 - `F34.manager-create-options`: `ConversationManager.createConversation(agent, {maxIterations, stuckDetection})` creates the conversation with those settings.
 - `F34.manager-batch-over-limit`: `getConversations` on `ConversationManager`, `ConversationClient` and the ACP namespace splits a list of more than 99 ids into requests the server accepts (it refuses 100 with 422) and returns every entry in input order, `null` for unknown ids.
 - `F34.manager-acp`: `ConversationManager.acp` creates a conversation for an inline ACP agent (with its `maxIterations`) and gets, batch-gets, lists and counts it with its ACP agent fields.
@@ -94,7 +96,8 @@ Routes: none
   `searchConversations`, `countConversations`, `getConversations` (`GET
   /api/conversations?ids=`), `getAllConversations`, `getConversation`,
   `loadConversation`, `createConversation`, `updateConversation`,
-  `deleteConversation`, and the `acp` namespace (`createConversation`,
+  `deleteConversation` (`countConversations` and `searchConversations` take
+  `archived`), and the `acp` namespace (`createConversation`,
   `getConversation`, `getConversations`, `getAllConversations`,
   `countConversations`, `searchConversations`) for ACP agents. `pause`,
   condense, goals and profile or model switching are thin wrappers whose
@@ -105,6 +108,15 @@ Routes: none
   (`GET .../events/search`, `.../events/count`, `.../events/{event_id}`);
   `ConversationClient.batchGetEvents(id, ids)` (`POST .../events/batch`, the
   browser-safe form of the GET batch; `F34.events-batch-post`).
+- Archive and tags (`clients.js`): `ConversationClient.archiveConversation(id)`
+  and `unarchiveConversation(id)` (`POST .../archive`, `.../unarchive`; the
+  main entry exports `normalizeConversationLifecycle`, which reads
+  `archived_at`, `runtime_info` and `execution_status`;
+  `F34.conversation-archive`), and
+  `ConversationClient.updateConversationTags(id, patch)` (a `GET`, a
+  whole-map `PATCH` and a read-back; `F34.conversation-tags`).
+  `CloudClient.updateConversationTags` talks to the Cloud app server, not
+  to the Agent Server.
 - Plugins in a conversation: `ConversationClient.loadPlugin(id, ref)` and
   `PluginsClient.loadPluginForConversation(id, ref)` (`POST
   .../load_plugin` `{"plugin_ref": ref}`; `F34.load-plugin`).
@@ -1070,6 +1082,97 @@ Preconditions:
   ```
   Expected: the stored title and a `ConversationInfo` with the conversation's
   `id` and new title.
+- **Archive and unarchive (`F34.conversation-archive`).** `F04.archive`,
+  `F04.unarchive` and the `archived` filter reached through
+  `ConversationClient` and `ConversationManager`, on a conversation that
+  never runs.
+  ```sh
+  mkdir -p "$F34/archive"
+  ACID=$(control-agent-server conversation start --no-run --placeholder-agent --tools none --no-autotitle --workspace "$F34/archive" \
+    --prompt 'qa-f34-archive: never run' --print-id)
+  cat > "$F34/archive.mjs" <<'JS'
+  import { writeFileSync } from 'node:fs';
+  import { m, c, host, apiKey, F34, NOPE, assert } from './lib.mjs';
+  const acid = process.argv[2];
+  const client = new c.ConversationClient({ host, apiKey });
+  const manager = new m.ConversationManager({ host, apiKey });
+  const before = { active: await manager.countConversations(), archived: await client.countConversations({ archived: true }) };
+  const archived = await client.archiveConversation(acid);
+  assert.equal(archived.id, acid);
+  assert.ok(archived.archived_at);
+  const life = m.normalizeConversationLifecycle(archived);
+  assert.equal(life.isArchived, true);
+  assert.equal(life.archivedAt, archived.archived_at);
+  assert.equal(life.runtimeStatus, 'available');
+  assert.equal(await manager.countConversations(), before.active - 1);
+  assert.equal(await manager.countConversations({ archived: true }), before.archived + 1);
+  assert.ok((await client.countConversations({ archived: true, status: 'idle' })) >= 1);
+  assert.ok((await client.searchConversations({ archived: true })).items.some((x) => x.id === acid));
+  assert.ok(!(await manager.getAllConversations()).some((x) => x.id === acid));
+  assert.equal((await client.getConversation(acid)).archived_at, archived.archived_at);
+  assert.equal((await client.archiveConversation(acid)).archived_at, archived.archived_at);
+  await assert.rejects(client.archiveConversation(NOPE), (e) => m.isHttpError(e) && e.status === 404);
+  await assert.rejects(new c.ConversationClient({ host }).archiveConversation(acid), (e) => m.isHttpError(e) && e.status === 401);
+  const restored = await client.unarchiveConversation(acid);
+  assert.equal(restored.archived_at, null);
+  assert.equal(m.normalizeConversationLifecycle(restored).isArchived, false);
+  assert.ok((await manager.searchConversations({ limit: 100 })).items.some((x) => x.id === acid));
+  assert.equal(await manager.countConversations(), before.active);
+  await assert.rejects(client.unarchiveConversation(NOPE), (e) => m.isHttpError(e) && e.status === 404);
+  writeFileSync(`${F34}/archive.json`, JSON.stringify({ archived_at: archived.archived_at, restored: restored.archived_at }));
+  console.log('QA_F34_ARCHIVE_OK');
+  JS
+  control-agent-server exec --timeout 60 --expect-output QA_F34_ARCHIVE_OK --save F34.conversation-archive/program -- node "$F34/archive.mjs" "$ACID"
+  control-agent-server assert --json "$F34/archive.json" --check archived_at ne null --check restored eq null
+  control-agent-server api GET "/api/conversations/$ACID" --check archived_at eq null --check execution_status eq idle --quiet --save F34.conversation-archive/after
+  control-agent-server api GET /api/conversations/count --query archived=true --check . eq 0
+  ```
+  `archiveConversation` resolves with the server's `ConversationInfo`
+  (`archived_at` set) and `normalizeConversationLifecycle` reads it as
+  archived with an available runtime; the counts and listings move the
+  conversation between the partitions, a repeat keeps the first
+  timestamp, and an unknown id or a missing key reject with a 404 or 401
+  `HttpError`. `unarchiveConversation` resolves with `archived_at: null`
+  and REST agrees, with the conversation still `idle` (nothing ran).
+- **Edit some tags (`F34.conversation-tags`).** `ConversationClient.updateConversationTags`
+  against `PATCH /api/conversations/{id}` (`F04.patch-tags`), which
+  replaces the whole map: the client reads the tags, merges the patch,
+  writes them and reads them back. The conversation is `$ACID` from the
+  bullet above.
+
+  Requires: `F34.conversation-archive`
+  ```sh
+  control-agent-server api PATCH "/api/conversations/$ACID" --json '{"tags": {"team": "old", "keep": "yes", "stale": "x"}}' --check success eq true
+  cat > "$F34/tags.mjs" <<'JS'
+  import { writeFileSync } from 'node:fs';
+  import { m, c, host, apiKey, F34, NOPE, assert } from './lib.mjs';
+  const acid = process.argv[2];
+  const client = new c.ConversationClient({ host, apiKey });
+  const updated = await client.updateConversationTags(acid, { team: 'core', stale: null, added: 'new' });
+  assert.equal(updated.id, acid);
+  assert.deepEqual(updated.tags, { team: 'core', keep: 'yes', added: 'new' });
+  assert.deepEqual((await client.updateConversationTags(acid, {})).tags, updated.tags);
+  await assert.rejects(client.updateConversationTags(acid, { team: undefined }), TypeError);
+  await assert.rejects(client.updateConversationTags(acid, { 'Bad-Key': 'x' }), (e) => m.isHttpError(e) && e.status === 422);
+  await assert.rejects(client.updateConversationTags(NOPE, { team: 'x' }), (e) => m.isHttpError(e) && e.status === 404);
+  writeFileSync(`${F34}/tags.json`, JSON.stringify(updated.tags));
+  console.log('QA_F34_TAGS_OK');
+  JS
+  control-agent-server exec --timeout 60 --expect-output QA_F34_TAGS_OK --save F34.conversation-tags/program -- node "$F34/tags.mjs" "$ACID"
+  control-agent-server assert --json "$F34/tags.json" --check team eq core --check keep eq yes --check added eq new --check stale missing
+  control-agent-server api GET "/api/conversations/$ACID" --check tags.team eq core --check tags.keep eq yes --check tags.added eq new \
+    --check tags.stale missing --quiet --save F34.conversation-tags/after
+  control-agent-server state cat "server/workspace/conversations/${ACID//-/}/meta.json" --max-chars 200 --check tags.team eq core --check tags.stale missing
+  ```
+  The call resolves with the conversation as read back: `team` changed,
+  `stale` removed, `added` added and the unrelated `keep` kept, which REST
+  and `meta.json` confirm. An empty patch writes nothing and returns the
+  current tags; a non-string value throws `TypeError` before any request;
+  a bad key and an unknown id reject with the server's 422 and 404. The
+  `ConversationTagsNotAppliedError` path (a server-owned Projects tag) and
+  `CloudClient.updateConversationTags` (an app server's
+  `PATCH /api/v1/app-conversations/{id}` with only the edited keys) are
+  not driven here.
 - **Create options (`F34.manager-create-options`).**
   `ConversationManager.createConversation` forwards `maxIterations` and
   `stuckDetection` to `start()`, so the server stores the caller's
@@ -2001,3 +2104,7 @@ Preconditions:
   client pins together after each SDK release, as
   [OpenHands/OpenHands#19658](https://github.com/OpenHands/OpenHands/pull/19658)
   did for 1.62.0.
+- Agent Canvas still edits local tags itself (read, merge, full-map PATCH)
+  rather than through `updateConversationTags` (`F34.conversation-tags`);
+  [OpenHands/OpenHands#20622](https://github.com/OpenHands/OpenHands/pull/20622)
+  adopts the method after a client release.

@@ -48,6 +48,7 @@ Routes: `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/responses`, `PO
 - `F30.observability-headers`: `X-OpenHands-Observability-*` headers are stored on the new conversation (chat and responses); invalid values are 422 before anything runs.
 - `F30.chat-run-error-500`: a run that ends in `error` answers 500 with the rewritten body (`exception` `500: Agent run ended with status: error`), without the conversation header, and leaves the conversation in `error`.
 - `F30.chat-confirmation-409`: with confirmation mode saved in the settings, a new conversation that stops `waiting_for_confirmation` answers 409 at once.
+- `F30.chat-settings-budget`: a new gateway conversation gets the saved `conversation_settings.max_budget_per_run` as its `max_budget_per_run` (no limit while the setting is `null`). Same promise: `S19.conversation-budget`.
 - `F30.chat-reuse-confirmation`: a continued conversation that stops `waiting_for_confirmation` also answers 409 within seconds, like a new one.
 - `F30.chat-run-limit-429`: when `max_concurrent_runs` is full a new gateway conversation is refused with 429 and nothing is created; the same request succeeds once a slot is free.
 - `F30.chat-reuse-run-limit-429`: on a continued conversation a 429 also leaves nothing behind, so a client retry is safe.
@@ -890,6 +891,36 @@ control-agent-server api GET /api/settings --check conversation_settings.confirm
   The gateway answers 409 within seconds; the conversation inherited
   `AlwaysConfirm` from the saved settings and waits with the command not run.
   The settings are restored at the end.
+- **Saved budget on new conversations (`F30.chat-settings-budget`).**
+  Save a default budget, start a gateway conversation on a stub, clear the
+  budget (restored by a trap even when the bullet fails) and start another.
+  ```sh
+  trap 'control-agent-server api PATCH /api/settings --json "{\"conversation_settings_diff\": {\"max_budget_per_run\": null}}" >/dev/null || true' EXIT
+  BUDGET=$(control-agent-server fixture llm-stub --name qa-f30-budget --step 'reply:QA_F30_BUDGET' --print-path)
+  control-agent-server llm set --profile qa-f30-budget --model openai/qa-stub --base-url "$BUDGET/v1" \
+    --no-api-key --no-validate --no-activate --num-retries 0
+  control-agent-server api PATCH /api/settings --json '{"conversation_settings_diff": {"max_budget_per_run": 0.75}}' \
+    --expect 200 --check conversation_settings.max_budget_per_run eq 0.75
+  BCID=$(control-agent-server api POST /v1/chat/completions --auth bearer --timeout 180 \
+    --json '{"model": "openhands_qa-f30-budget", "messages": [{"role": "user", "content": "QA_F30_BUDGET_1"}]}' \
+    --check choices.0.message.content eq QA_F30_BUDGET --print-header X-OpenHands-ServerConversation-ID)
+  control-agent-server api GET "/api/conversations/$BCID" --check max_budget_per_run eq 0.75 --check execution_status eq finished \
+    --quiet --save F30.chat-settings-budget/with-budget
+  control-agent-server state cat base_state.json --conversation "$BCID" --check max_budget_per_run eq 0.75 --max-chars 200
+  control-agent-server api PATCH /api/settings --json '{"conversation_settings_diff": {"max_budget_per_run": null}}' \
+    --expect 200 --check conversation_settings.max_budget_per_run eq null
+  NCID=$(control-agent-server api POST /v1/chat/completions --auth bearer --timeout 180 \
+    --json '{"model": "openhands_qa-f30-budget", "messages": [{"role": "user", "content": "QA_F30_BUDGET_2"}]}' \
+    --check choices.0.message.content eq QA_F30_BUDGET --print-header X-OpenHands-ServerConversation-ID)
+  control-agent-server api GET "/api/conversations/$NCID" --check max_budget_per_run eq null --quiet \
+    --save F30.chat-settings-budget/without-budget
+  control-agent-server api GET "/api/conversations/$BCID" --check max_budget_per_run eq 0.75 --quiet
+  ```
+  The first conversation carries the saved `0.75` in its info and its
+  persisted state; after the setting is cleared, the next one has no limit
+  while the first keeps its own: the gateway builds each request with
+  `ConversationSettings.create_request()` from the settings saved at that
+  moment.
 - **Confirmation on a continued conversation (`F30.chat-reuse-confirmation`).**
   The same settings (restored by a trap even when the bullet fails); the
   stub answers the first turn with text and the second with a command.
