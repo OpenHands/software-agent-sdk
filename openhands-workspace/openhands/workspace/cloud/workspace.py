@@ -14,6 +14,7 @@ from pydantic import Field, PrivateAttr, SecretStr, ValidationError
 
 from openhands.sdk.logger import get_logger
 from openhands.sdk.mcp.config import MCPServer, MCPTransport, coerce_mcp_config
+from openhands.sdk.workspace.base import _completion_callback_error
 from openhands.sdk.workspace.remote.base import RemoteWorkspace
 from openhands.sdk.workspace.repo import CloneResult, RepoMapping, RepoSource
 
@@ -221,7 +222,7 @@ class OpenHandsCloudWorkspace(RemoteWorkspace):
                 pool=10.0,
             )
             client = httpx.Client(
-                base_url=self.host, timeout=timeout, headers=self._headers
+                base_url=self.host, timeout=timeout, **self._client_options
             )
             self._client = client
         return client
@@ -883,7 +884,9 @@ class OpenHandsCloudWorkspace(RemoteWorkspace):
         if self._automation_run_id:
             payload["run_id"] = self._automation_run_id
         if exc_val is not None:
-            payload["error"] = str(exc_val)
+            payload["error"] = _completion_callback_error(exc_val).model_dump(
+                mode="json"
+            )
 
         # Include conversation_id if one was registered
         if self._conversation_id is not None:
@@ -1011,8 +1014,7 @@ class OpenHandsCloudWorkspace(RemoteWorkspace):
         }
 
         headers: dict[str, str] = {"Content-Type": "application/json"}
-        if self._session_api_key:
-            headers["X-Session-API-Key"] = self._session_api_key
+        headers.update(self._headers)
 
         # Use retry logic for transient failures
         @tenacity.retry(
