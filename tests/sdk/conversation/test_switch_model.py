@@ -509,6 +509,49 @@ def test_switch_reasoning_effort_updates_conversation_llm(empty_profile_store):
     assert conv.llm_registry.get("reasoning").reasoning_effort == "low"
 
 
+def test_switch_reasoning_effort_clear_survives_persisted_reload(tmp_path):
+    llm = _make_llm("reasoning-model", "reasoning").model_copy(
+        update={
+            "capability_overrides": {"supports_reasoning_effort": True},
+            "reasoning_effort": "high",
+        }
+    )
+    persistence_dir = tmp_path / "persist"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    conv = LocalConversation(
+        agent=Agent(llm=llm, tools=[]),
+        workspace=workspace,
+        persistence_dir=str(persistence_dir),
+    )
+    conversation_id = conv.id
+    try:
+        conv.switch_reasoning_effort("low")
+        conv.switch_reasoning_effort(None)
+        base_state = json.loads(conv.state._fs.read(BASE_STATE))
+
+        assert conv.agent.llm.reasoning_effort is None
+        assert base_state["agent"]["llm"]["reasoning_effort"] is None
+    finally:
+        conv.close()
+
+    reloaded = LocalConversation(
+        agent=None,
+        workspace=workspace,
+        persistence_dir=str(persistence_dir),
+        conversation_id=conversation_id,
+    )
+    try:
+        assert reloaded.agent.llm.reasoning_effort is None
+        assert "reasoning_effort" in reloaded.agent.llm.model_fields_set
+
+        reloaded.switch_reasoning_effort("xhigh")
+        base_state = json.loads(reloaded.state._fs.read(BASE_STATE))
+        assert base_state["agent"]["llm"]["reasoning_effort"] == "xhigh"
+    finally:
+        reloaded.close()
+
+
 def test_switch_reasoning_effort_rejects_unsupported_level(empty_profile_store):
     conv = _make_conversation()
     llm = _make_llm("reasoning-model", "reasoning").model_copy(
