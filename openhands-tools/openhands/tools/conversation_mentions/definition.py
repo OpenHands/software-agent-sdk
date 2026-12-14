@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
 
 class FindConversationsAction(Action):
-    """Find the user's conversations by title."""
+    """Find the user's conversations by title or by a pull request they opened."""
 
     query: str = Field(
         default="",
@@ -29,15 +29,24 @@ class FindConversationsAction(Action):
             "it empty to list the latest conversations."
         ),
     )
+    pull_request: str = Field(
+        default="",
+        description=(
+            "A GitHub pull request the conversation opened: its URL, "
+            "owner/repo#number, or only its number to match any repository."
+        ),
+    )
     limit: int = Field(
         default=10, ge=1, le=50, description="Most conversations to list."
     )
 
     @property
     def visualize(self) -> Text:
-        query = self.query.strip()
+        terms = [t for t in (self.query.strip(), self.pull_request.strip()) if t]
         return Text(
-            f"Find conversations: {query}" if query else "Find conversations",
+            f"Find conversations: {', '.join(terms)}"
+            if terms
+            else "Find conversations",
             style="dim",
         )
 
@@ -73,12 +82,15 @@ user wrote, from a tool that listed the conversation, or from a conversation
 you started."""
 
 _FIND_DESCRIPTION = """\
-Find the user's other conversations on this server by title, newest activity
-first. Each line gives the conversation's mention link, its status and when it
-was last active. Use it when the user talks about another conversation ("the
-one that fixed the export button") and you need to know which one, or to link
-to it in your answer. It only reads titles; to see what a conversation said,
-use read_conversation if you have it."""
+Find the user's other conversations on this server by title, or by a GitHub
+pull request they opened, newest activity first. Each line gives the
+conversation's mention link, its status and when it was last active. Use it
+when the user talks about another conversation ("the one that fixed the export
+button", "who opened this PR?") and you need to know which one, or to link to
+it in your answer. A pull request matches exactly, and only conversations that
+record the pull requests their agent opens have them: project conversations
+do. It reads no messages; to see what a conversation said, use
+read_conversation if you have it."""
 
 _READ_DESCRIPTION = """\
 Read the latest messages of another conversation: what the user and its agent
@@ -99,11 +111,11 @@ def _read_only() -> ToolAnnotations:
 class FindConversationsTool(
     ToolDefinition[FindConversationsAction, ConversationMentionsObservation]
 ):
-    """Tool that finds the user's conversations by title."""
+    """Tool that finds the user's conversations by title or pull request."""
 
     # Off by default: the user picks it for an agent profile.
     catalog_description: ClassVar[str] = (
-        "Find your other conversations by title and link to them."
+        "Find your other conversations by title or pull request and link to them."
     )
 
     @classmethod
