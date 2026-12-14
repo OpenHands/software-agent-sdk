@@ -156,7 +156,8 @@ class ContextWarningEvent(LLMConvertibleEvent):
         return (
             f"Context warning: the {percent} input-budget threshold has been "
             f"reached ({self.input_tokens} input tokens / {self.input_limit} "
-            "input-token budget). This is advisory; you decide when to condense. "
+            "input-token budget). You need to help your future self and then decide when to condense. "
+            ”Your future self will start with the message you sent it, so include what it needs to know.”
             "Save useful state in your notes, then call condense when you are "
             "ready, with any message you want your future self to receive."
         )
