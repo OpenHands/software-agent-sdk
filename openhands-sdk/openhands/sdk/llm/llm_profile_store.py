@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 
 from filelock import FileLock, Timeout
 
-from openhands.sdk.errors import Invalid, LockTimeout
+from openhands.sdk.errors import Invalid, LockTimeout, Unprocessable
 from openhands.sdk.llm.utils.openhands_provider import (
     canonicalize_openhands_llm_payload,
 )
@@ -278,8 +278,20 @@ class LLMProfileStore:
             SecretDecryptionError: If the store has a cipher and the existing
                 profile holds a secret it cannot decrypt (a key change), so
                 overwriting it would lose that secret.
+            Unprocessable: If ``llm`` is a subscription LLM whose model is not
+                an OpenAI model ID, which ``load`` would refuse.
             TimeoutError: If the lock cannot be acquired.
         """
+        if llm.auth_type == "subscription":
+            from openhands.sdk.llm.auth.openai import (
+                normalize_openai_subscription_model,
+            )
+
+            try:
+                normalize_openai_subscription_model(llm.model)
+            except ValueError as e:
+                raise Unprocessable(f"Cannot save profile `{name}`: {e}") from e
+
         cipher = self._call_cipher("save", cipher)
         profile_path = self._get_profile_path(name)
 

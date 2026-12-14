@@ -105,6 +105,27 @@ def test_seed_references_active_llm_profile(client, default_llm_profile_store):
     assert body["profiles"][0]["llm_profile_ref"] == "my-llm"
 
 
+def test_seed_skips_default_llm_profile_it_could_not_load(
+    client, default_llm_profile_store
+):
+    """A live subscription LLM whose model is not an OpenAI model ID is not
+    mirrored into an unloadable 'default' LLM profile; seeding still works."""
+    client.patch(
+        "/api/settings",
+        json={
+            "agent_settings_diff": {
+                "llm": {"model": "anthropic/claude-x", "auth_type": "subscription"}
+            }
+        },
+    )
+
+    response = client.get("/api/agent-profiles")
+
+    assert response.status_code == 200
+    assert response.json()["profiles"][0]["llm_profile_ref"] == "default"
+    assert default_llm_profile_store.list() == []
+
+
 def test_seed_acp_when_settings_acp(client):
     """ACP agent_settings seed an ACP profile (no llm_profile_ref)."""
     client.patch(
