@@ -25,7 +25,6 @@ from openhands.sdk.profiles.agent_profile import (
 from openhands.sdk.profiles.resolver import ProfileNotFound
 from openhands.sdk.settings.model import ACPAgentSettings, OpenHandsAgentSettings
 from openhands.sdk.skills import Skill
-from openhands.sdk.utils import deprecation
 from openhands.sdk.utils.cipher import Cipher
 from tests.sdk.launch import fakes
 
@@ -466,10 +465,10 @@ def test_direct_routing_copies_every_saved_llm():
 
 
 class _OrphanedLLMs(fakes.LLMProfiles):
-    def load(self, name, *, cipher=None):
+    def load(self, name):
         if name == "orphaned":
             raise ProviderConnectionNotFound("Provider connection 'gone' not found")
-        return super().load(name, cipher=cipher)
+        return super().load(name)
 
 
 def _direct_routing_stores(llm_profiles, names) -> LaunchStores:
@@ -536,7 +535,7 @@ def _failing_llm_store(exc: Exception) -> LaunchStores:
     base = fakes.stores()
 
     class Failing:
-        def load(self, name, *, cipher=None):
+        def load(self, name):
             raise exc
 
     return LaunchStores(
@@ -573,53 +572,14 @@ def test_a_custom_acp_profile_without_a_command_is_rejected():
         resolve(ACPAgentProfile(name="a", acp_server="custom"), fakes.stores())
 
 
-@pytest.fixture
-def deprecation_active(monkeypatch):
-    monkeypatch.setattr(deprecation, "_current_version", lambda: "1.65.0")
-
-
-def test_the_deprecated_stores_cipher_still_decrypts_llm_profiles(
-    tmp_path, deprecation_active
-):
-    """``LaunchStores(cipher=...)`` was the published way to decrypt profiles."""
-    cipher = Cipher("server-key")
-    LLMProfileStore(base_dir=tmp_path, cipher=cipher).save(
+def test_launch_decrypts_llm_profiles_using_the_stores_cipher(tmp_path):
+    llm_store = LLMProfileStore(base_dir=tmp_path, cipher=Cipher("server-key"))
+    llm_store.save(
         "default", fakes.llm(api_key=SecretStr("sk-real")), include_secrets=True
     )
+    stores = LaunchStores(llm_profiles=llm_store, mcp_config={}, skills=lambda: [])
 
-    with pytest.warns(deprecation.DeprecatedWarning, match=r"LaunchStores\(cipher="):
-        stores = LaunchStores(
-            llm_profiles=LLMProfileStore(base_dir=tmp_path),
-            mcp_config={},
-            skills=lambda: [],
-            cipher=cipher,
-        )
-    with pytest.warns(deprecation.DeprecatedWarning):
-        api_key = _openhands(resolve(_profile(), stores)).llm.api_key
+    api_key = _openhands(resolve(_profile(), stores)).llm.api_key
 
     assert isinstance(api_key, SecretStr)
     assert api_key.get_secret_value() == "sk-real"
-
-
-def test_the_deprecated_stores_cipher_is_handed_to_a_custom_loader(
-    deprecation_active,
-):
-    received = []
-
-    class PerCallCipherLoader(fakes.LLMProfiles):
-        def load(self, name, *, cipher=None):
-            received.append(cipher)
-            return super().load(name)
-
-    cipher = Cipher("server-key")
-    with pytest.warns(deprecation.DeprecatedWarning):
-        stores = LaunchStores(
-            llm_profiles=PerCallCipherLoader({"default": fakes.llm()}),
-            mcp_config={},
-            skills=lambda: [],
-            cipher=cipher,
-        )
-
-    resolve(_profile(), stores)
-
-    assert received == [cipher]
