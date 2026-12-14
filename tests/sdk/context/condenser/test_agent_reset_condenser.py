@@ -20,11 +20,13 @@ from openhands.sdk.context.condenser.utils import get_total_token_count
 from openhands.sdk.context.view import View
 from openhands.sdk.conversation import Conversation
 from openhands.sdk.conversation.impl.local_conversation import LocalConversation
+from openhands.sdk.conversation.types import ConversationCallbackType
 from openhands.sdk.event import (
     ActionEvent,
     Condensation,
     CondensationRequest,
     ContextWarningEvent,
+    Event,
     MessageEvent,
     ObservationEvent,
     SystemPromptEvent,
@@ -87,7 +89,10 @@ def _text(messages: list[Message]) -> str:
 
 
 def _conversation(
-    scripted: list[Message | Exception], **condenser: Any
+    scripted: list[Message | Exception],
+    *,
+    callbacks: list[ConversationCallbackType] | None = None,
+    **condenser: Any,
 ) -> tuple[LocalConversation, RecordingLLM]:
     llm = RecordingLLM.from_messages(scripted)
     assert isinstance(llm, RecordingLLM)
@@ -97,7 +102,7 @@ def _conversation(
         include_default_tools=["FinishTool", "ThinkTool"],
         condenser=AgentResetCondenser(**condenser),
     )
-    conversation = Conversation(agent=agent)
+    conversation = Conversation(agent=agent, callbacks=callbacks)
     assert isinstance(conversation, LocalConversation)
     return conversation, llm
 
@@ -150,6 +155,24 @@ def test_condense_clears_history_and_keeps_message_verbatim():
     assert [e.id for e in rebuilt.events] == [
         e.id for e in conversation.state.view.events
     ]
+
+
+def test_reset_keeps_user_message_sent_between_condense_action_and_observation():
+    follow_up = "Please also check the release notes."
+
+    def on_event(event: Event) -> None:
+        if isinstance(event, ActionEvent) and event.tool_name == "condense":
+            conversation.send_message(follow_up)
+
+    conversation, llm = _conversation(
+        [_condense(), _say("Done.")], callbacks=[on_event]
+    )
+    conversation.send_message("Reset now.")
+    conversation.run()
+
+    after_reset = _text(llm.requests[1])
+    assert after_reset.count(follow_up) == 1
+    assert after_reset.index(AGENT_RESET_NOTICE) < after_reset.index(follow_up)
 
 
 def test_condense_without_message_uses_plain_notice():

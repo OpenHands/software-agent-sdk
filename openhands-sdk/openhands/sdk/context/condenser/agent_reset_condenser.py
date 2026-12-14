@@ -155,6 +155,11 @@ def _agent_reset(view: View) -> Condensation | None:
     system = [event for event in before if isinstance(event, SystemPromptEvent)]
     unanswered = _unanswered_user_messages(before)
     kept = {event.id for event in (*system, *unanswered)}
+    kept.update(
+        event.id
+        for event in events[action_index + 1 : observation_index]
+        if _is_user_message(event)
+    )
     kept.update(event.id for event in events[observation_index + 1 :])
     return Condensation(
         forgotten_event_ids={event.id for event in events if event.id not in kept},
