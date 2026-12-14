@@ -107,6 +107,11 @@ coordinator is not on the board, so it does not. A worker's ``ask_user``
 question reaches the user on the coordinator's card."""
 
 
+COORDINATOR_ASK_USER = Tool(name=ASK_USER_TOOL_NAME, params={"for_conversations": True})
+"""The coordinator's ``ask_user``: it also passes on the members' questions, so
+the user answers them all in the coordinator's conversation."""
+
+
 PROJECT_COORDINATOR_TOOLS = (
     "list_workers",
     "message_worker",
@@ -324,12 +329,19 @@ class ProjectService:
         conversation joins a project. A conversation that never joins one
         carries no Projects machinery. Watching the same live conversation
         twice changes nothing.
+
+        A coordinator saved before it was given ``COORDINATOR_ASK_USER``
+        (started while decision cards were an experimental switch that was
+        off) gets it here, before its first step, so it can pass on the
+        questions its workers now ask.
         """
         conversation_id = event_service.stored.id
         if self._watched.get(conversation_id) is event_service:
             return
         if await self.member_of(event_service.stored.tags) is None:
             return
+        if await self._is_coordinator(event_service):
+            event_service.give_tool(COORDINATOR_ASK_USER)
         self._watched[conversation_id] = event_service
         service = self.conversations
         board = ConversationOutcomeSubscriber(
@@ -624,11 +636,10 @@ class ProjectService:
             tags=tags,
             autotitle=title is None,
         )
+        # COORDINATOR_ASK_USER takes the place of a plain ask_user the agent
+        # profile may have picked.
         tools = [Tool(name=name) for name in PROJECT_COORDINATOR_TOOLS]
-        # Its ask_user also passes on the members' questions, so the user
-        # answers them all in the coordinator's conversation. It takes the
-        # place of a plain ask_user the agent profile may have picked.
-        tools.append(Tool(name=ASK_USER_TOOL_NAME, params={"for_conversations": True}))
+        tools.append(COORDINATOR_ASK_USER)
         try:
             info, _ = await self.conversations.start_conversation(
                 start,
