@@ -26,7 +26,7 @@ can be pointed at another model.
 import json
 import re
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Final, Literal
+from typing import Any, Final, Literal
 
 from pydantic import BaseModel, Field
 
@@ -46,11 +46,6 @@ from openhands.sdk.llm.llm_profile_store import LLMProfileStore
 from openhands.sdk.llm.llm_response import LLMResponse
 from openhands.sdk.llm.message import Message, TextContent
 from openhands.sdk.logger import get_logger
-from openhands.sdk.utils.deprecation import warn_deprecated
-
-
-if TYPE_CHECKING:
-    from openhands.sdk.utils.cipher import Cipher
 
 
 logger = get_logger(__name__)
@@ -352,8 +347,6 @@ _JUDGE_RETRIES: Final[int] = 1
 def resolution_judge(
     fallback: LLM,
     store: LLMProfileStore,
-    *,
-    cipher: "Cipher | None" = None,
 ) -> LLMDecisionModel:
     """The decision model that judges resolution, on the saved
     ``resolution_judge`` profile.
@@ -364,21 +357,10 @@ def resolution_judge(
     keeps its own timeout and retries: the profile's would nest inside the
     judge's retry loop.
 
-    ``cipher`` is deprecated: pass a store bound to it.
-
     Raises:
         Exception: Whatever the store raises when the profile can be neither
             loaded nor saved.
     """
-    if cipher is not None:
-        warn_deprecated(
-            "resolution_judge(cipher=...)",
-            deprecated_in="1.65.0",
-            removed_in="1.70.0",
-            details="Pass a store bound to the cipher: "
-            "LLMProfileStore(cipher=...) or LLMProfileStore.with_cipher(cipher).",
-        )
-        store = store.with_cipher(cipher)
     try:
         llm = store.load(RESOLUTION_JUDGE_PROFILE_NAME)
     except FileNotFoundError:

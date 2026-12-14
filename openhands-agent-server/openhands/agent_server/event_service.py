@@ -1660,7 +1660,7 @@ class EventService:
             branch = state.events.path_to_root(parent_id) if parent_id else []
             actions = [event for event in branch if isinstance(event, ActionEvent)]
             if actions:
-                batch_id = actions[-1].llm_response_id
+                batch_id = actions[-1].llm_batch_id
                 action_ids = {action.id for action in actions}
                 # Replayed observations can reference a replaced action ID.
                 dangling_calls = {
@@ -1672,7 +1672,7 @@ class EventService:
                 interrupted = [
                     action
                     for action in ConversationState.get_unmatched_actions(branch)
-                    if action.llm_response_id == batch_id
+                    if action.llm_batch_id == batch_id
                     and (action.tool_call_id, action.tool_name) not in dangling_calls
                 ]
                 for action in interrupted:
@@ -2595,6 +2595,12 @@ class EventService:
         if self._conversation is None:
             raise ServiceInactive()
         await self.run_state_op(self._conversation.load_plugin, plugin_ref)
+
+    async def switch_reasoning_effort(self, effort: str | None) -> None:
+        """Switch reasoning effort on a native OpenHands or ACP conversation."""
+        if self._conversation is None:
+            raise ServiceInactive()
+        await self.run_state_op(self._conversation.switch_reasoning_effort, effort)
 
     async def switch_acp_model(self, model: str) -> None:
         """Switch the model on an ACP conversation.
