@@ -40,7 +40,9 @@ def mock_metrics():
 @pytest.fixture
 def basic_telemetry(mock_metrics):
     """Create a basic Telemetry instance for testing."""
-    return Telemetry(model_name="gpt-4o", log_enabled=False, metrics=mock_metrics)
+    return Telemetry(
+        model_name="gpt-4o", completion_logging_enabled=False, metrics=mock_metrics
+    )
 
 
 @pytest.fixture
@@ -64,7 +66,7 @@ class TestTelemetryInitialization:
         telemetry = Telemetry(metrics=mock_metrics)
 
         assert telemetry.model_name == "unknown"
-        assert telemetry.log_enabled is False
+        assert telemetry.completion_logging_enabled is False
         assert telemetry.log_dir is None
         assert telemetry.input_cost_per_token is None
         assert telemetry.output_cost_per_token is None
@@ -74,7 +76,7 @@ class TestTelemetryInitialization:
         """Test Telemetry initialization with custom values."""
         telemetry = Telemetry(
             model_name="custom-model",
-            log_enabled=True,
+            completion_logging_enabled=True,
             log_dir="/tmp/logs",
             input_cost_per_token=0.001,
             output_cost_per_token=0.002,
@@ -82,7 +84,7 @@ class TestTelemetryInitialization:
         )
 
         assert telemetry.model_name == "custom-model"
-        assert telemetry.log_enabled is True
+        assert telemetry.completion_logging_enabled is True
         assert telemetry.log_dir == "/tmp/logs"
         assert telemetry.input_cost_per_token == 0.001
         assert telemetry.output_cost_per_token == 0.002
@@ -270,6 +272,29 @@ class TestUsageNormalization:
             cache_write_tokens=0,
         )
 
+    def test_responses_api_cache_writes_are_kept(self):
+        details = {"cached_tokens": 25, "cache_write_tokens": 2399}
+        typed = ResponseAPIUsage(
+            input_tokens=3000,
+            output_tokens=50,
+            total_tokens=3050,
+            input_tokens_details=InputTokensDetails.model_validate(details),
+        )
+        raw = {
+            "input_tokens": 3000,
+            "output_tokens": 50,
+            "input_tokens_details": details,
+        }
+
+        expected = UsageSnapshot(
+            prompt_tokens=3000,
+            completion_tokens=50,
+            cache_read_tokens=25,
+            cache_write_tokens=2399,
+        )
+        assert normalize_usage(typed) == expected
+        assert normalize_usage(raw) == expected
+
     def test_absent_usage_normalizes_to_none(self):
         assert normalize_usage(None) is None
 
@@ -305,7 +330,7 @@ class TestUsageNormalization:
         with tempfile.TemporaryDirectory() as temp_dir:
             telemetry = Telemetry(
                 model_name="gpt-4o",
-                log_enabled=True,
+                completion_logging_enabled=True,
                 log_dir=temp_dir,
                 metrics=mock_metrics,
             )
@@ -507,7 +532,7 @@ class TestTelemetryLogging:
         """Test that logging is skipped when disabled."""
         basic_telemetry.on_request({"test": "context"})
 
-        # Should not create any files when log_enabled is False
+        # Should not create any files when completion_logging_enabled is False
         with tempfile.TemporaryDirectory() as temp_dir:
             basic_telemetry.log_dir = temp_dir
             # Use on_response instead of _log_completion directly to test the full flow
@@ -519,7 +544,10 @@ class TestTelemetryLogging:
     def test_log_completion_no_directory(self, mock_metrics, mock_response):
         """Test logging when no log directory is set."""
         telemetry = Telemetry(
-            model_name="gpt-4o", log_enabled=True, log_dir=None, metrics=mock_metrics
+            model_name="gpt-4o",
+            completion_logging_enabled=True,
+            log_dir=None,
+            metrics=mock_metrics,
         )
 
         # Should return early without error
@@ -530,7 +558,7 @@ class TestTelemetryLogging:
         with tempfile.TemporaryDirectory() as temp_dir:
             telemetry = Telemetry(
                 model_name="gpt-4o",
-                log_enabled=True,
+                completion_logging_enabled=True,
                 log_dir=temp_dir,
                 metrics=mock_metrics,
             )
@@ -561,7 +589,7 @@ class TestTelemetryLogging:
         with tempfile.TemporaryDirectory() as temp_dir:
             telemetry = Telemetry(
                 model_name="gpt-4o",
-                log_enabled=True,
+                completion_logging_enabled=True,
                 log_dir=temp_dir,
                 metrics=mock_metrics,
             )
@@ -614,7 +642,7 @@ class TestTelemetryLogging:
         with tempfile.TemporaryDirectory() as temp_dir:
             telemetry = Telemetry(
                 model_name="gpt-4o",
-                log_enabled=True,
+                completion_logging_enabled=True,
                 log_dir=temp_dir,
                 metrics=mock_metrics,
             )
@@ -655,7 +683,7 @@ class TestTelemetryLogging:
         with tempfile.TemporaryDirectory() as temp_dir:
             telemetry = Telemetry(
                 model_name="gpt-4o",
-                log_enabled=True,
+                completion_logging_enabled=True,
                 log_dir=temp_dir,
                 metrics=mock_metrics,
             )
@@ -685,7 +713,7 @@ class TestTelemetryLogging:
         with tempfile.TemporaryDirectory() as temp_dir:
             telemetry = Telemetry(
                 model_name="provider/gpt-4o",
-                log_enabled=True,
+                completion_logging_enabled=True,
                 log_dir=temp_dir,
                 metrics=mock_metrics,
             )
@@ -708,7 +736,7 @@ class TestTelemetryLogging:
             bogus_path = tmp.name
             telemetry = Telemetry(
                 model_name="gpt-4o",
-                log_enabled=True,
+                completion_logging_enabled=True,
                 log_dir=bogus_path,
                 metrics=mock_metrics,
             )
@@ -741,7 +769,7 @@ class TestTelemetryIntegration:
         with tempfile.TemporaryDirectory() as temp_dir:
             telemetry = Telemetry(
                 model_name="gpt-4o",
-                log_enabled=True,
+                completion_logging_enabled=True,
                 log_dir=temp_dir,
                 input_cost_per_token=0.001,
                 output_cost_per_token=0.002,
@@ -865,7 +893,7 @@ class TestTelemetryEdgeCases:
         with tempfile.TemporaryDirectory() as temp_dir:
             telemetry = Telemetry(
                 model_name="gpt-4o",
-                log_enabled=True,
+                completion_logging_enabled=True,
                 log_dir=temp_dir,
                 metrics=mock_metrics,
             )

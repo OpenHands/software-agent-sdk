@@ -19,6 +19,7 @@ from openhands.sdk.logger import get_logger
 if TYPE_CHECKING:
     from openhands.sdk.llm.llm_session import LLMSession
     from openhands.sdk.llm.utils.litellm_provider import LLMProvider
+    from openhands.sdk.utils.cipher import Cipher
 
 
 logger = get_logger(__name__)
@@ -45,6 +46,10 @@ class LLMCallContext:
     sessions: Mapping[str, LLMSession] | None = field(
         default=None, compare=False, repr=False
     )
+    # The conversation's cipher. A fallback strategy decrypts the profiles it
+    # loads with it, so the cipher follows the call instead of living on an
+    # ``LLM`` that several conversations may share.
+    cipher: Cipher | None = field(default=None, compare=False, repr=False)
 
     root_session_id: str | None = None
     tags: tuple[tuple[str, str], ...] = field(default=(), repr=False)
@@ -55,13 +60,16 @@ class LLMCallContext:
         *,
         prompt_cache_key: str | None = None,
         sessions: Mapping[str, LLMSession] | None = None,
+        cipher: Cipher | None = None,
     ) -> LLMCallContext:
         """Derive context for a conversation while preserving inheritable fields.
 
         Conversation identity is always replaced, and so are the sessions: a
-        child conversation never records into its parent's. Any additional
-        fields added to this dataclass are inherited automatically unless this
-        method explicitly gives them conversation-local semantics.
+        child conversation never records into its parent's. A conversation
+        given no ``cipher`` keeps its parent's, so a sub-agent reads the same
+        encrypted profiles. Any additional fields added to this dataclass are
+        inherited automatically unless this method explicitly gives them
+        conversation-local semantics.
         """
         return replace(
             self,
@@ -69,6 +77,7 @@ class LLMCallContext:
             session_id=conversation_id,
             root_session_id=self.root_session_id or conversation_id,
             sessions=sessions,
+            cipher=cipher if cipher is not None else self.cipher,
         )
 
 

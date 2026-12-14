@@ -63,6 +63,13 @@ def _load_public_key(material: str) -> PublicKey:
     return key
 
 
+def require_unique_kids(keys: list["AuthPublicKey"]) -> list["AuthPublicKey"]:
+    kids = [key.kid for key in keys]
+    if len(kids) != len(set(kids)):
+        raise ValueError("auth_public_keys must have unique kid values")
+    return keys
+
+
 class AuthPublicKey(BaseModel):
     """A public key whose signed tokens the server accepts.
 
@@ -122,6 +129,7 @@ class VerifiedToken:
     issuer: str
     subject: str | None
     scopes: frozenset[str]
+    expires_at: float
 
 
 def verify_token(
@@ -178,4 +186,5 @@ def verify_token(
         issuer=configured.issuer,
         subject=subject if isinstance(subject, str) else None,
         scopes=scopes,
+        expires_at=float(claims["exp"]),
     )

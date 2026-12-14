@@ -492,6 +492,43 @@ def test_switch_llm_swaps_when_store_empty(empty_profile_store):
     assert conv.get_llm_call_context().prompt_cache_key == str(conv.id)
 
 
+def test_switch_reasoning_effort_updates_conversation_llm(empty_profile_store):
+    conv = _make_conversation()
+    llm = _make_llm("reasoning-model", "reasoning").model_copy(
+        update={
+            "capability_overrides": {"supports_reasoning_effort": True},
+            "reasoning_effort": "high",
+        }
+    )
+    conv.switch_llm(llm)
+
+    conv.switch_reasoning_effort("low")
+
+    assert conv.agent.llm.reasoning_effort == "low"
+    assert conv.state.agent.llm.reasoning_effort == "low"
+    assert conv.llm_registry.get("reasoning").reasoning_effort == "low"
+
+
+def test_switch_reasoning_effort_rejects_unsupported_level(empty_profile_store):
+    conv = _make_conversation()
+    llm = _make_llm("reasoning-model", "reasoning").model_copy(
+        update={"capability_overrides": {"supports_reasoning_effort": True}}
+    )
+    conv.switch_llm(llm)
+
+    with pytest.raises(ValueError, match="not supported"):
+        conv.switch_reasoning_effort("ultra")
+
+    assert conv.agent.llm.reasoning_effort == "high"
+
+
+def test_switch_reasoning_effort_rejects_models_without_effort(empty_profile_store):
+    conv = _make_conversation()
+
+    with pytest.raises(ValueError, match="does not support"):
+        conv.switch_reasoning_effort("low")
+
+
 def test_switch_llm_refreshes_llm_condenser_credentials(
     empty_profile_store, tmp_path, monkeypatch
 ):
@@ -945,6 +982,40 @@ def test_resume_auto_llm_routing_updates_agent_and_state(tmp_path):
     assert conv.agent.llm.selection.mode == "auto"
     assert conv.agent.llm.selection.manual_route_name is None
     assert conv.state.agent.llm is conv.agent.llm
+
+
+def test_switch_reasoning_effort_updates_only_the_pinned_route(tmp_path):
+    primary = LLM(
+        model="primary-model",
+        usage_id="primary",
+        capability_overrides={"supports_reasoning_effort": True},
+        reasoning_effort="high",
+    )
+    secondary = LLM(model="secondary-model", usage_id="secondary")
+    router = MultimodalRouter(
+        llms_for_routing={"primary": primary, "secondary": secondary}
+    ).with_manual_route("primary")
+    conv = LocalConversation(agent=Agent(llm=router, tools=[]), workspace=tmp_path)
+    try:
+        conv.send_message("Hello")  # Register the routes before switching.
+        session = conv.llm_registry.sessions["primary"]
+        conv.switch_reasoning_effort("low")
+
+        updated = conv.agent.llm
+        assert isinstance(updated, MultimodalRouter)
+        assert updated.selection == router.selection
+        assert updated.llms_for_routing["primary"].reasoning_effort == "low"
+        assert updated.llms_for_routing["secondary"] is secondary
+        assert primary.reasoning_effort == "high"
+        assert conv.state.agent.llm is updated
+        assert conv.llm_registry.get("primary") is updated.llms_for_routing["primary"]
+        assert conv.llm_registry.sessions["primary"] is session
+
+        conv.switch_reasoning_effort(None)
+        assert isinstance(conv.agent.llm, MultimodalRouter)
+        assert conv.agent.llm.llms_for_routing["primary"].reasoning_effort is None
+    finally:
+        conv.close()
 
 
 def test_switch_routed_llm_survives_state_roundtrip(tmp_path):

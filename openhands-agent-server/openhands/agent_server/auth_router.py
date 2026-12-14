@@ -5,8 +5,9 @@ top-level navigation requests, so the workspace static file server cannot
 be authenticated by the ``X-Session-API-Key`` header alone when the canvas
 frontend wants to embed workspace artifacts (HTML reports, plots, PDFs).
 
-These endpoints let a client that already has a valid session API key
-exchange it for a short-lived cookie which the browser will automatically
+These endpoints let a client that already has a valid credential (a session
+API key or an ``api``-scope JWT) exchange it for a short-lived cookie holding
+a random server-side session token, which the browser will automatically
 attach to every workspace request — including cross-site iframes, thanks
 to ``SameSite=None; Secure; Partitioned``. Over plain HTTP to non-loopback
 hosts the cookie is minted with ``SameSite=Lax`` instead, because browsers
@@ -19,18 +20,20 @@ keeping cookies off the rest of the API removes the CSRF surface that
 cookie auth would otherwise add.
 """
 
+import time
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request, Response, status
 
-from openhands.agent_server.config import Config
+from openhands.agent_server.auth import CredentialKind, Principal
 from openhands.agent_server.dependencies import (
     WORKSPACE_SESSION_COOKIE_NAME,
-    get_config,
+    check_api_credential,
+    get_workspace_session_store,
 )
 from openhands.agent_server.errors import error_responses
+from openhands.agent_server.workspace_session import WorkspaceSessionStore
 from openhands.sdk.errors import Unauthenticated
-from openhands.sdk.utils.internal_credential import is_internal_credential
 
 
 auth_router = APIRouter(prefix="/auth", tags=["Auth"])
@@ -156,36 +159,38 @@ def _append_partitioned_to_last_set_cookie(
     status_code=status.HTTP_204_NO_CONTENT,
     responses={
         204: {"description": "Cookie set"},
-        **error_responses(
-            {Unauthenticated: "Missing or invalid X-Session-API-Key header"}
-        ),
+        **error_responses({Unauthenticated: "Missing or invalid credential"}),
     },
 )
 async def create_workspace_session(
     request: Request,
     response: Response,
-    config: Annotated[Config, Depends(get_config)],
+    principal: Annotated[Principal, Depends(check_api_credential)],
+    sessions: Annotated[WorkspaceSessionStore, Depends(get_workspace_session_store)],
 ) -> Response:
     """Mint a workspace-scoped session cookie.
 
-    Caller must already be authenticated by the ``X-Session-API-Key``
-    header (enforced by the parent router's dependency). The cookie value
-    is the validated session API key itself; it is HttpOnly so JS in
-    workspace HTML cannot read it back.
+    Caller must already be authenticated by the parent router's dependency
+    (``X-Session-API-Key`` or an ``api``-scope bearer JWT). The cookie value
+    is a random token, not the caller's credential. It does not expire for a
+    session-key caller, whose key does not either, and never outlives the JWT
+    for a JWT caller. It is only honored by the workspace routes and is
+    HttpOnly so JS in workspace HTML cannot read it back.
     """
-    session_api_key = request.headers.get("x-session-api-key", "")
-    # A JWT caller has no session key to turn into a cookie.
-    credentialed = bool(config.session_api_keys or config.auth_public_keys)
-    if is_internal_credential(session_api_key) or (
-        credentialed and session_api_key not in config.session_api_keys
-    ):
+    if principal.kind is CredentialKind.INTERNAL:
         raise Unauthenticated()
+    lifetime = None
+    max_age = _COOKIE_MAX_AGE_SECONDS
+    if principal.expires_at is not None:
+        max_age = lifetime = int(principal.expires_at - time.time())
+        if lifetime <= 0:
+            raise Unauthenticated()
     _set_workspace_cookie(
         response,
-        value=session_api_key,
+        value=sessions.create(lifetime),
         path=_cookie_path(request),
         secure=_request_is_secure_context(request),
-        max_age=_COOKIE_MAX_AGE_SECONDS,
+        max_age=max_age,
     )
     response.status_code = status.HTTP_204_NO_CONTENT
     return response

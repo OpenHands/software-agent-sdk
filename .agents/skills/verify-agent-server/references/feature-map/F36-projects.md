@@ -32,7 +32,7 @@ on keep their `project` tag and tools; each project tool answers that Projects
 is turned off, and outside a project that the conversation is not part of
 one.
 
-Source: `openhands-agent-server/openhands/agent_server/projects_router.py`, `openhands-agent-server/openhands/agent_server/project_board.py`, `openhands-agent-server/openhands/agent_server/project_artifacts.py`, `openhands-agent-server/openhands/agent_server/project_profiles.py`, `openhands-agent-server/openhands/agent_server/persistence/models.py`, `openhands-agent-server/openhands/agent_server/persistence/store.py`, `openhands-tools/openhands/tools/project/`
+Source: `openhands-agent-server/openhands/agent_server/projects_router.py`, `openhands-agent-server/openhands/agent_server/project_board.py`, `openhands-agent-server/openhands/agent_server/project_artifacts.py`, `openhands-agent-server/openhands/agent_server/project_profiles.py`, `openhands-agent-server/openhands/agent_server/persistence/models.py`, `openhands-agent-server/openhands/agent_server/persistence/store.py`, `openhands-tools/openhands/tools/project/`, `openhands-agent-server/openhands/agent_server/project_prompts.py`, `openhands-agent-server/openhands/agent_server/project_service.py`, `openhands-agent-server/openhands/agent_server/project_turns.py`, `openhands-agent-server/openhands/agent_server/project_wake.py`
 
 Needs: `llm`
 
@@ -45,7 +45,7 @@ Routes: `GET /api/projects/{project_id}/artifacts`,
 `GET /api/projects/{project_id}/memory/{name}`,
 `PUT /api/projects/{project_id}/memory/{name}`,
 `DELETE /api/projects/{project_id}/memory/{name}`,
-`GET /api/projects`, `POST /api/projects`,
+`GET /api/projects`, `POST /api/projects`, `GET /api/projects/summaries`,
 `GET /api/projects/{project_id}`, `PATCH /api/projects/{project_id}`,
 `DELETE /api/projects/{project_id}`, `GET /api/projects/{project_id}/conversations`,
 `DELETE /api/projects/{project_id}/conversations/{conversation_id}`,
@@ -73,10 +73,12 @@ workers on `POST .../children` (F04), and the server-owned tags on a start
 - `F36.start-member`: only the coordinator starts conversations in its project: its `POST .../children` starts a member tagged `project=<id>`, and a member's own `POST .../children` is 409.
 - `F36.client-tags`: a client cannot start or fork a conversation whose `project` tag names an existing project: 422, and nothing is created. The other project keys (`turn`, `ask`, `resolved`, `resolvenote`, `prs`), or a `project` tag naming no project, are ordinary client tags.
 - `F36.attention`: conversations are grouped `needs_you` (waiting for confirmation), then `working`, `idle` (finished or never run), newest-updated first within a group; non-members are left out.
+- `F36.summaries`: `GET /api/projects/summaries` returns one `{project_id, needs_you, working, last_active_at}` per project, oldest first, in one request: `needs_you` counts the members (coordinator included) whose attention is `needs_you` or `asking`, `working` those whose attention is `working`.
 - `F36.remove-conversation`: `DELETE .../conversations/{conversation_id}` clears the `project` tag and the board tags (`resolved`, `resolvenote`, `turn`, `ask`, and `prs` per `F36.pull-requests`), and no other tag; a second delete, or a delete through another project, is 404.
 - `F36.remove-coordinator`: removing the coordinator from the project is 409.
 - `F36.message-rest`: `POST /api/conversations/{id}/events` saves the message and starts a run. Without `sender_conversation_id` the message has no `sender`; a member sending to a conversation outside its project is 422.
 - `F36.turn`: when a member's run finishes, its `turn` tag says whether the agent's last message asked something (`asking`, attention `asking`) or not (`finished`), and an `asking` turn saves the question, in one line of at most 200 characters, as the `ask` tag (reported as `ask`); a new user message clears both.
+- `F36.reaction`: a reaction the user leaves in a member reaches the coordinator as a copy for its awareness (`[Reaction from the user in ...`, sender the member, then the reaction as the member's agent sees it) without running it.
 - `F36.resolved`: a `resolved` tag (`user` or `auto`) puts a member in the `resolved` group, reported as `resolved`; a new user message clears it. Children do not copy `resolved` or `turn`. `POST .../resolve` and `.../reopen` set and clear it (204, 404 for a non-member), and a client's tag `PATCH` cannot change `project`, `turn`, `ask`, `resolved`, `resolvenote` or `prs`.
 - `F36.auto-resolve`: the resolution judge, on the `resolution_judge` LLM profile the first judged turn creates from the conversation's LLM, resolves a member's plain answer (`resolved=auto`, `resolvenote` like `1.00 nothing`, shown as `resolve_note`) and makes a hand-off `turn=asking` with the reply's last paragraph as `ask`; over that question the member's `{"by": "agent"}` resolve is 409 and a coordinator's message leaves it asking.
 - `F36.needs-you`: a turn that leaves part of the task undone, with no question, is `finished` and not resolved; once the rest is done the judge resolves it.
@@ -377,6 +379,24 @@ Preconditions:
   finished one follows (`resolved` when the judge resolved it); the untagged
   conversation is not listed. A member copies its coordinator's confirmation
   policy when it starts, so this one asks for approval only after it is set.
+- **Counts for every project (`F36.summaries`).**
+  Requires: `F36.create`, `F36.coordinator`, `F36.attention`
+  ```sh
+  control-agent-server conversation wait "$CAT" --until finished --timeout 180
+  control-agent-server conversation events "$CAT" --kinds MessageEvent --contains '[Update from' --expect-min 1
+  control-agent-server api GET /api/projects/summaries --expect 200 --check summaries len-eq 2 \
+    --check summaries.0.project_id eq "$P1" --check summaries.0.needs_you eq 0 --check summaries.0.working eq 0 \
+    --check summaries.1.project_id eq "$P2" --check summaries.1.needs_you ge 1 --check summaries.1.working eq 0 \
+    --check summaries.1.last_active_at exists --save F36.summaries/list
+  control-agent-server api GET /api/projects/summaries --auth none --expect 401
+  ```
+  The members' finished coordinator-started turns woke the coordinator
+  with update messages, so it runs a turn of its own; the recipe waits for
+  that turn to end (while it runs, the coordinator counts under
+  `working`). One entry per project, in the project list's order. The
+  second project counts the member waiting for approval under `needs_you`
+  and nothing under `working`; the first has no members, so both counts
+  are 0.
 - **Remove a conversation (`F36.remove-conversation`).**
   Requires: `F36.start-member`, `F36.create`
   ```sh
@@ -451,6 +471,24 @@ Preconditions:
   `asking`; the answer reopens the conversation and the next run
   finishes as `finished`, without an `ask`. The coordinator gets a copy of
   each of the user's messages and of each reply, and is not run.
+- **The user reacts in a member (`F36.reaction`).**
+  Requires: `F36.turn`
+  ```sh
+  control-agent-server api PATCH /api/settings/experimental/conversation_reactions --json '{"enabled": true}' --expect 200
+  control-agent-server api POST "/api/conversations/$W2/reactions" --json '{"emoji": "+1"}' --expect 200 --save F36.reaction/post
+  W2_HEX=$(printf %s "$W2" | tr -d -)
+  for _ in $(seq 30); do
+    control-agent-server conversation events "$CAT" --kinds MessageEvent --contains "[Reaction from the user in" >/dev/null 2>&1 && break
+    sleep 1
+  done
+  control-agent-server conversation events "$CAT" --kinds MessageEvent --contains "conversation:$W2_HEX), a conversation in your project. For your awareness: that conversation already sees it" --expect-min 1 \
+    --save F36.reaction/coordinator-copy
+  control-agent-server conversation events "$CAT" --kinds MessageEvent --contains "The user reacted" --expect-min 1
+  control-agent-server api GET "/api/conversations/$CAT" --check execution_status matches '^(idle|finished)$'
+  control-agent-server api GET "/api/conversations/$W2" --check tags.turn eq finished
+  ```
+  The coordinator gets the reaction, with the end of the reacted message,
+  and is not run; the member's turn is unchanged.
 - **Resolved (`F36.resolved`).**
   Requires: `F36.turn`
   Needs: `llm`
@@ -722,6 +760,7 @@ Preconditions:
   control-agent-server api GET "/api/projects/$P2/conversations" --expect 404 --check detail eq 'Projects are turned off'
   control-agent-server api GET "/api/projects/$P2/memory/MEMORY.md" --expect 404 --check detail eq 'Projects are turned off'
   control-agent-server api GET "/api/projects/$P2/artifacts" --expect 404 --check detail eq 'Projects are turned off'
+  control-agent-server api GET /api/projects/summaries --expect 404 --check detail eq 'Projects are turned off'
   control-agent-server api POST /api/projects --json '{"name": "qa-f36-while-off"}' --expect 404 --save F36.flag-off/create
   control-agent-server state cat "$PJ" --check projects len-eq 2 --not-contains qa-f36-while-off
   control-agent-server api GET "/api/conversations/$CAT" --check tags.project eq "$P2"
@@ -881,8 +920,8 @@ Preconditions:
   source named as a mention), calls `read_conversation` and so sees the
   source's codeword. The note also suggests saving what is useful to project
   memory; whether it does is the model's call, so the recipe does not assert
-  it. The source keeps its tags. Here the `conversation_mentions` feature is
-  off: Projects alone gives the coordinator `read_conversation`.
+  it. The source keeps its tags. The coordinator's
+  agent profile does not pick `read_conversation`: Projects alone gives it.
 - **Model-backed: no approval by message (`F36.tool-message-refuses-confirmation`).**
   Requires: `F36.attention`, `F36.tool-start-and-list`
   Needs: `llm`, `tmux`
@@ -960,6 +999,10 @@ Preconditions:
 
 ## Gotchas
 
+- Agent Canvas's Projects sidebar does not call `GET /api/projects/summaries`
+  yet: it sends one `GET /api/projects/{id}/conversations` per project on
+  each refresh. Follow-up:
+  [OpenHands/OpenHands#20504](https://github.com/OpenHands/OpenHands/issues/20504).
 - Membership is the `project` tag, but a client's `PATCH /api/conversations/{id}`
   cannot change it (nor `turn`, `ask`, `resolved`, `resolvenote`): a `tags` body that
   omits `project` keeps the conversation in its project. Use the project

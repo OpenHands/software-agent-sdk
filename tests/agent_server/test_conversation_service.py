@@ -27,6 +27,7 @@ from openhands.agent_server.conversation_lease import (
 from openhands.agent_server.conversation_router import conversation_router
 from openhands.agent_server.conversation_service import (
     AutoTitleSubscriber,
+    ConversationArchivedError,
     ConversationService,
     _compose_conversation_info,
     _ConversationRecord,
@@ -46,6 +47,7 @@ from openhands.agent_server.models import (
     StoredConversation,
     UpdateConversationRequest,
 )
+from openhands.agent_server.title_executor import TitleExecutor
 from openhands.agent_server.utils import safe_rmtree as _safe_rmtree
 from openhands.sdk import LLM, Agent, AgentBase, Message, Tool
 from openhands.sdk.agent.acp_agent import ACPAgent
@@ -1705,6 +1707,249 @@ class TestConversationServiceSearchConversations:
         assert result.items[0].id == conversation_id
         assert result.items[0].execution_status == ConversationExecutionStatus.IDLE
         assert result.next_page_id is None
+
+    @pytest.mark.asyncio
+    async def test_archive_filter_is_independent_from_runtime(
+        self, conversation_service, sample_stored_conversation
+    ):
+        conversation_id = sample_stored_conversation.id
+        state = ConversationState(
+            id=conversation_id,
+            agent=_sample_agent(),
+            workspace=sample_stored_conversation.workspace,
+            execution_status=ConversationExecutionStatus.IDLE,
+            confirmation_policy=sample_stored_conversation.confirmation_policy,
+        )
+        directory = conversation_service.conversations_dir / conversation_id.hex
+        directory.mkdir(parents=True)
+        (directory / "meta.json").write_text(
+            sample_stored_conversation.model_dump_json()
+        )
+        (directory / "base_state.json").write_text(state.model_dump_json())
+
+        mock_service = AsyncMock(spec=EventService)
+        mock_service.stored = sample_stored_conversation
+        mock_service.get_state.return_value = state
+        conversation_service._event_services[conversation_id] = mock_service
+        await conversation_service._reconcile_active_records()
+        conversation_service._event_services.pop(conversation_id)
+
+        archived = await conversation_service.set_conversation_archived(
+            conversation_id, archived=True
+        )
+        assert archived is not None
+        assert archived.archived_at is not None
+        assert conversation_id not in conversation_service._event_services
+        assert (await conversation_service.search_conversations()).items == []
+        assert [
+            item.id
+            for item in (
+                await conversation_service.search_conversations(archived=True)
+            ).items
+        ] == [conversation_id]
+        assert await conversation_service.count_conversations() == 0
+        assert await conversation_service.count_conversations(archived=True) == 1
+        assert (
+            await conversation_service.count_conversations(
+                ConversationExecutionStatus.IDLE, archived=True
+            )
+            == 1
+        )
+
+        restored = await conversation_service.set_conversation_archived(
+            conversation_id, archived=False
+        )
+        assert restored is not None
+        assert restored.archived_at is None
+        assert conversation_id not in conversation_service._event_services
+        assert [
+            item.id
+            for item in (await conversation_service.search_conversations()).items
+        ] == [conversation_id]
+        assert await conversation_service.count_conversations() == 1
+        assert await conversation_service.count_conversations(archived=True) == 0
+
+    @pytest.mark.asyncio
+    async def test_archive_keeps_metadata_replaced_by_live_service(
+        self, conversation_service, sample_stored_conversation
+    ):
+        conversation_id = sample_stored_conversation.id
+        state = ConversationState(
+            id=conversation_id,
+            agent=_sample_agent(),
+            workspace=sample_stored_conversation.workspace,
+            execution_status=ConversationExecutionStatus.IDLE,
+            confirmation_policy=sample_stored_conversation.confirmation_policy,
+        )
+        directory = conversation_service.conversations_dir / conversation_id.hex
+        directory.mkdir(parents=True)
+        (directory / "base_state.json").write_text(state.model_dump_json())
+        live_service = AsyncMock(spec=EventService)
+        live_service.stored = sample_stored_conversation
+        live_service.get_state.return_value = state
+        live_service.is_open.return_value = True
+        conversation_service._event_services[conversation_id] = live_service
+        await conversation_service._reconcile_active_records()
+        # e.g. switch_acp_model or credential scrubbing replace the live copy
+        # without syncing the catalog record.
+        live_service.stored = sample_stored_conversation.model_copy(
+            update={"title": "Live title"}
+        )
+
+        archived = await conversation_service.set_conversation_archived(
+            conversation_id, archived=True
+        )
+
+        assert archived is not None and archived.title == "Live title"
+        assert live_service.stored.title == "Live title"
+        assert live_service.stored.archived_at is not None
+        live_service.close.assert_awaited_once()
+        persisted = json.loads((directory / "meta.json").read_text())
+        assert persisted["title"] == "Live title"
+
+    @pytest.mark.asyncio
+    async def test_archived_conversation_is_still_deletable(
+        self, conversation_service, sample_stored_conversation
+    ):
+        """``DELETE`` must reach archived conversations, not 400 on them."""
+        conversation_id = sample_stored_conversation.id
+        state = ConversationState(
+            id=conversation_id,
+            agent=_sample_agent(),
+            workspace=sample_stored_conversation.workspace,
+            execution_status=ConversationExecutionStatus.IDLE,
+            confirmation_policy=sample_stored_conversation.confirmation_policy,
+        )
+        directory = conversation_service.conversations_dir / conversation_id.hex
+        directory.mkdir(parents=True)
+        (directory / "meta.json").write_text(
+            sample_stored_conversation.model_dump_json()
+        )
+        (directory / "base_state.json").write_text(state.model_dump_json())
+
+        mock_service = AsyncMock(spec=EventService)
+        mock_service.stored = sample_stored_conversation
+        mock_service.get_state.return_value = state
+        mock_service.conversation_dir = directory
+        mock_service.is_open.return_value = False
+        conversation_service._event_services[conversation_id] = mock_service
+        await conversation_service._reconcile_active_records()
+        conversation_service._event_services.pop(conversation_id)
+
+        archived = await conversation_service.set_conversation_archived(
+            conversation_id, archived=True
+        )
+        assert archived is not None and archived.archived_at is not None
+
+        assert await conversation_service.delete_conversation(conversation_id) is True
+        assert conversation_id not in conversation_service._conversation_records
+        assert not directory.exists()
+
+    @pytest.mark.asyncio
+    async def test_start_on_archived_conversation_raises_instead_of_succeeding(
+        self, conversation_service, sample_stored_conversation, tmp_path
+    ):
+        """Resuming an archived id must fail, not return 200 for a dead runtime.
+
+        Before this guard, ``_start_conversation`` composed the record into a
+        ``ConversationInfo`` and reported success while leaving the archived
+        conversation unstarted.
+        """
+        conversation_id = sample_stored_conversation.id
+        state = ConversationState(
+            id=conversation_id,
+            agent=_sample_agent(),
+            workspace=sample_stored_conversation.workspace,
+            execution_status=ConversationExecutionStatus.IDLE,
+            confirmation_policy=sample_stored_conversation.confirmation_policy,
+        )
+        directory = conversation_service.conversations_dir / conversation_id.hex
+        directory.mkdir(parents=True)
+        (directory / "meta.json").write_text(
+            sample_stored_conversation.model_dump_json()
+        )
+        (directory / "base_state.json").write_text(state.model_dump_json())
+
+        mock_service = AsyncMock(spec=EventService)
+        mock_service.stored = sample_stored_conversation
+        mock_service.get_state.return_value = state
+        mock_service.is_open.return_value = False
+        conversation_service._event_services[conversation_id] = mock_service
+        await conversation_service._reconcile_active_records()
+        conversation_service._event_services.pop(conversation_id)
+
+        assert (
+            await conversation_service.set_conversation_archived(
+                conversation_id, archived=True
+            )
+            is not None
+        )
+
+        workspace_dir = tmp_path / "resume-workspace"
+        workspace_dir.mkdir()
+        request = StartConversationRequest(
+            agent=_sample_agent(),
+            workspace=LocalWorkspace(working_dir=str(workspace_dir)),
+            confirmation_policy=NeverConfirm(),
+            conversation_id=conversation_id,
+        )
+
+        with pytest.raises(ConversationArchivedError):
+            await conversation_service.start_conversation(request)
+
+        # The failed start must not leave a runtime behind.
+        assert conversation_id not in conversation_service._event_services
+        assert len(conversation_service._conversation_records) == 1
+
+    @pytest.mark.asyncio
+    async def test_archived_history_remains_readable(
+        self, conversation_service, sample_stored_conversation, tmp_path
+    ):
+        """Archiving releases the runtime but must not hide event history."""
+        conversation_id = sample_stored_conversation.id
+        state = ConversationState(
+            id=conversation_id,
+            agent=_sample_agent(),
+            workspace=sample_stored_conversation.workspace,
+            execution_status=ConversationExecutionStatus.IDLE,
+            confirmation_policy=sample_stored_conversation.confirmation_policy,
+        )
+        directory = conversation_service.conversations_dir / conversation_id.hex
+        directory.mkdir(parents=True)
+        (directory / "meta.json").write_text(
+            sample_stored_conversation.model_dump_json()
+        )
+        (directory / "base_state.json").write_text(state.model_dump_json())
+
+        mock_service = AsyncMock(spec=EventService)
+        mock_service.stored = sample_stored_conversation
+        mock_service.get_state.return_value = state
+        mock_service.is_open.return_value = False
+        conversation_service._event_services[conversation_id] = mock_service
+        await conversation_service._reconcile_active_records()
+        conversation_service._event_services.pop(conversation_id)
+
+        assert (
+            await conversation_service.set_conversation_archived(
+                conversation_id, archived=True
+            )
+            is not None
+        )
+
+        assert await conversation_service.is_conversation_archived(conversation_id)
+        # No runtime is handed out for an archived conversation...
+        assert await conversation_service.get_event_service(conversation_id) is None
+        # ...but the persisted log is still openable for reads.
+        persisted = await conversation_service.get_persisted_event_service(
+            conversation_id
+        )
+        assert persisted is not None
+
+    @pytest.mark.asyncio
+    async def test_is_conversation_archived_is_false_for_unknown_id(
+        self, conversation_service
+    ):
+        assert not await conversation_service.is_conversation_archived(uuid4())
 
     @pytest.mark.asyncio
     async def test_search_conversations_with_critic_redacts_api_key(
@@ -3984,6 +4229,13 @@ class TestAutoTitle:
         )
 
     @staticmethod
+    def _profile_store() -> MagicMock:
+        """A store double; the subscriber binds it to the service's cipher."""
+        store = MagicMock(spec=LLMProfileStore)
+        store.with_cipher.return_value = store
+        return store
+
+    @staticmethod
     async def _drain_title_task(
         predicate=lambda: True, max_iterations: int = 50, step: float = 0.02
     ) -> None:
@@ -4400,7 +4652,7 @@ class TestAutoTitle:
         service = self._make_service(title_llm_profile="cheap-model")
         mock_llm = LLM(model="gpt-3.5-turbo", usage_id="title-llm")
 
-        profile_store = MagicMock(spec=LLMProfileStore)
+        profile_store = self._profile_store()
 
         with (
             patch(
@@ -4416,9 +4668,8 @@ class TestAutoTitle:
             await subscriber(self._user_message_event())
             await self._drain_title_task(lambda: service.stored.title is not None)
 
-            mock_store_instance.load.assert_called_once_with(
-                "cheap-model", cipher=service.cipher
-            )
+            profile_store.with_cipher.assert_called_once_with(service.cipher)
+            mock_store_instance.load.assert_called_once_with("cheap-model")
             # Profile-loaded LLM wins over agent.llm
             assert mock_generate_title.called
             assert mock_generate_title.call_args.args[1].usage_id == mock_llm.usage_id
@@ -4432,7 +4683,7 @@ class TestAutoTitle:
         service = self._make_service(title_llm_profile="nonexistent-profile")
         agent_llm = service._conversation.agent.llm
 
-        profile_store = MagicMock(spec=LLMProfileStore)
+        profile_store = self._profile_store()
 
         with (
             patch(
@@ -4483,7 +4734,7 @@ class TestAutoTitle:
         service = self._make_service(title_llm_profile="corrupted-profile")
         agent_llm = service._conversation.agent.llm
 
-        profile_store = MagicMock(spec=LLMProfileStore)
+        profile_store = self._profile_store()
 
         with (
             patch(
@@ -4537,7 +4788,7 @@ class TestAutoTitle:
         service._conversation.agent.llm = ACPAgentSettings().create_agent().llm
         profile_llm = LLM(model="gpt-3.5-turbo", usage_id="title-llm")
 
-        profile_store = MagicMock(spec=LLMProfileStore)
+        profile_store = self._profile_store()
 
         with (
             patch(
@@ -4553,6 +4804,45 @@ class TestAutoTitle:
 
         assert mock_llm_title.call_args.args[1].usage_id == profile_llm.usage_id
         assert service.stored.title == "Profile Title"
+
+    @pytest.mark.asyncio
+    async def test_autotitle_uses_dedicated_executor_not_default_pool(self):
+        """Blocked auto-title LLM calls must not starve asyncio's default pool."""
+        started = threading.Event()
+        release = threading.Event()
+        worker_threads: list[str] = []
+
+        def slow_title(*_args, **_kwargs) -> str:
+            worker_threads.append(threading.current_thread().name)
+            started.set()
+            release.wait(timeout=5.0)
+            return "Slow Title"
+
+        service = self._make_service()
+        executor = TitleExecutor(max_workers=1)
+        service._title_executor = executor
+        service._title_jobs = {}
+        try:
+            with patch(self._TITLE_WITH_LLM_PATH, side_effect=slow_title):
+                subscriber = AutoTitleSubscriber(service=service)
+                await subscriber(self._user_message_event())
+                assert await asyncio.to_thread(started.wait, 2.0)
+
+                # Default pool remains responsive while auto-title is blocked.
+                result = await asyncio.wait_for(
+                    asyncio.to_thread(lambda: "default-pool-ok"), timeout=1.0
+                )
+                assert result == "default-pool-ok"
+                assert worker_threads and worker_threads[0].startswith(
+                    "conversation-title"
+                )
+
+                release.set()
+                await self._drain_title_task(lambda: service.stored.title is not None)
+                assert service.stored.title == "Slow Title"
+        finally:
+            release.set()
+            executor.shutdown(wait=True)
 
     @pytest.mark.asyncio
     async def test_autotitle_integration_routes_through_profile_store(
