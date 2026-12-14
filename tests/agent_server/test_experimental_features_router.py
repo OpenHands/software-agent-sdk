@@ -182,15 +182,13 @@ def test_feature_tools_follow_the_flags():
     assert [t.name for t in experimental_feature_tools({"ask_user": True})] == [
         "ask_user"
     ]
-    assert [
-        t.name for t in experimental_feature_tools({"message_edits": True})
-    ] == ["edit_message"]
+    assert [t.name for t in experimental_feature_tools({"message_edits": True})] == [
+        "edit_message"
+    ]
     # Each flag adds only its own tools.
     assert [
         t.name
-        for t in experimental_feature_tools(
-            {"ask_user": True, "message_edits": True}
-        )
+        for t in experimental_feature_tools({"ask_user": True, "message_edits": True})
     ] == ["ask_user", "edit_message"]
     # Graduated features: a switch left on in old settings gives nothing.
     assert experimental_feature_tools({"conversation_reactions": True}) == []
