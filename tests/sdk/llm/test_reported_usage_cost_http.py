@@ -1,8 +1,10 @@
 """Exercise custom-alias cost accounting through real SDK HTTP transports."""
 
 import json
+import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
+from uuid import uuid4
 
 import pytest
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
@@ -11,6 +13,8 @@ from pydantic import SecretStr
 from openhands.sdk import LLM, Agent, Conversation
 from openhands.sdk.conversation.types import ConversationID
 from openhands.sdk.llm import Message, TextContent
+from openhands.sdk.trajectory.capture import TrajectoryCapture, bind_capture
+from openhands.sdk.trajectory.journal import SPOOL_ENV, iter_rows
 
 
 @pytest.fixture
@@ -248,6 +252,63 @@ async def test_invalid_counters_preserve_the_reply_and_valid_siblings(
     assert llm.metrics.accumulated_token_usage is not None
     assert llm.metrics.accumulated_token_usage.prompt_tokens == 200
     assert llm.metrics.accumulated_token_usage.completion_tokens == 20
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="Trajectory capture is off on Windows"
+)
+@pytest.mark.parametrize("input_tokens", [-1, "invalid", 0])
+def test_usage_evidence_keeps_unknown_and_reported_zero_distinct(
+    reported_cost_provider, tmp_path, monkeypatch, input_tokens
+):
+    base_url, _, charges = reported_cost_provider
+    charges.append(
+        (
+            "0.01",
+            {
+                "input_tokens": input_tokens,
+                "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": -2},
+                "output_tokens_details": {"reasoning_tokens": 4},
+            },
+        )
+    )
+    spool = tmp_path / "spool"
+    monkeypatch.setenv(SPOOL_ENV, str(spool))
+    cid = uuid4()
+    capture = TrajectoryCapture.for_conversation(str(cid), resumed=False)
+    assert capture is not None
+    llm = LLM(
+        model="openai/gpt-4o",
+        api_key="synthetic-only",
+        base_url=base_url,
+        log_completions_to_file=True,
+        log_completions_folder=str(tmp_path),
+        num_retries=0,
+    )
+    try:
+        with bind_capture(capture):
+            llm.responses([Message(role="user", content=[TextContent(text="ok")])])
+    finally:
+        capture.close()
+
+    (usage,) = llm.metrics.token_usages
+    assert (usage.prompt_tokens, usage.completion_tokens) == (0, 10)
+    (log,) = tmp_path.glob("*.json")
+    logged = json.loads(log.read_bytes())["usage_summary"]
+    (journal,) = (spool / cid.hex).glob("*.sqlite3")
+    (attempt,) = [
+        row["data"]
+        for row in map(json.loads, iter_rows(journal))
+        if row["kind"] == "attempt_end"
+    ]
+    expected = {
+        "prompt_tokens": 0 if input_tokens == 0 else None,
+        "completion_tokens": 10,
+        "reasoning_tokens": 4,
+        "cache_read_tokens": 0,
+    }
+    assert logged == expected
+    assert attempt["usage"] == {**expected, "cache_write_tokens": None}
 
 
 def _reject_json_constant(value):
