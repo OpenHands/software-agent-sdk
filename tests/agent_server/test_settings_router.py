@@ -740,11 +740,10 @@ def test_patch_settings_active_profile_applies_encrypted_api_key(
 ):
     """Applying a profile carries its at-rest-encrypted api_key through PATCH."""
     cipher = Cipher(secret_key)
-    ServerStores.from_config(Config()).llm_profiles.save(
+    ServerStores.from_config(Config()).llm_profiles.with_cipher(cipher).save(
         "secure-profile",
         LLM(model="claude-haiku", api_key=SecretStr("sk-secret")),
         include_secrets=True,
-        cipher=cipher,
     )
 
     response = client_with_settings.patch(

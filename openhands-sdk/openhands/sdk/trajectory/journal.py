@@ -1,6 +1,7 @@
 """One SQLite journal per capture, written by one thread (see README.md)."""
 
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -42,6 +43,17 @@ _BATCH_ROWS = 1000
 _CLOSE_SECONDS = 10.0
 _LOCK_SECONDS = 1.0
 _KEPT_KINDS = frozenset({"capture_start", "capture_gap", "capture_end"})
+_LINK_KEYS = (
+    "conversation_id",
+    "attempt_id",
+    "action_id",
+    "tool_call_id",
+    "child_conversation_id",
+    "event_index",
+    "event_seq",
+    "offset",
+    "count",
+)
 _NOT_CAPTURED = ".not_captured"
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS rows (
@@ -234,11 +246,17 @@ def _lock_folder(folder: Path) -> int | None:
 class Journal:
     """The writable journal of one capture; holds its lock until closed."""
 
-    def __init__(self, path: Path, lock_fd: int) -> None:
+    def __init__(self, path: Path, lock_fd: int, *, reopen: bool = False) -> None:
         self.path = path
         self._lock_fd = lock_fd
         try:
-            self._db = sqlite3.connect(path, isolation_level=None, timeout=5.0)
+            mode = "rw" if reopen else "rwc"
+            self._db = sqlite3.connect(
+                f"{path.absolute().as_uri()}?mode={mode}",
+                uri=True,
+                isolation_level=None,
+                timeout=5.0,
+            )
         except BaseException:
             os.close(lock_fd)
             raise
@@ -246,13 +264,16 @@ class Journal:
             self._db.execute("PRAGMA journal_mode = WAL")
             self._db.execute("PRAGMA synchronous = FULL")
             self._db.executescript(_SCHEMA)
-            self.last_seq: int = self._db.execute(
-                "SELECT COALESCE(MAX(seq), 0) FROM rows"
-            ).fetchone()[0]
             self._file = _file_id(path)
         except BaseException:
             self.close()
             raise
+
+    def tail(self) -> tuple[int, str | None]:
+        row = self._db.execute(
+            "SELECT seq, kind FROM rows ORDER BY seq DESC LIMIT 1"
+        ).fetchone()
+        return (row[0], row[1]) if row else (0, None)
 
     def moved(self) -> bool:
         """Whether the path no longer names this journal's file."""
@@ -263,12 +284,14 @@ class Journal:
 
     def write(self, rows: Sequence[Row]) -> None:
         db = self._db
-        seq = self.last_seq
         db.execute("BEGIN IMMEDIATE")
         try:
+            seq, kind = self.tail()
             for row in rows:
                 if db.execute("SELECT 1 FROM rows WHERE id = ?", (row.id,)).fetchone():
                     continue
+                if kind == "capture_end":
+                    raise ValueError("Cannot append to a closed trajectory journal")
                 seq += 1
                 kind, body, hashes = self._encode(seq, row)
                 db.execute(
@@ -283,7 +306,6 @@ class Journal:
             if db.in_transaction:
                 db.execute("ROLLBACK")
             raise
-        self.last_seq = seq
 
     def _encode(self, seq: int, row: Row) -> tuple[str, bytes, list[str]]:
         bodies: dict[str, bytes] = {}
@@ -356,15 +378,19 @@ def _line(
     )
 
 
-def rejected(body: bytes, status: int) -> bytes:
-    """Return the ``capture_gap`` sent in place of a row Cloud refused."""
+def rejected(body: bytes, status: int | None) -> bytes:
+    """Replace an undeliverable row with a gap that keeps its linking IDs."""
     row = json.loads(body)
-    data = {
-        "kind": "row_rejected",
+    data: dict[str, Any] = {
+        "kind": "payload_unavailable" if status is None else "row_rejected",
         "error_type": None,
         "row_kind": row["kind"],
-        "status": status,
     }
+    if status is not None:
+        data["status"] = status
+    for key in _LINK_KEYS:
+        if type(value := row["data"].get(key)) in (str, int):
+            data[key] = value
     row_id = hashlib.sha256(body).hexdigest()[:32]
     return _line(
         row["seq"], row_id, "capture_gap", row["time"], row["run_id"], _dumps(data)
@@ -372,6 +398,7 @@ def rejected(body: bytes, status: int) -> bytes:
 
 
 _CLOSING: set["JournalWriter"] = set()
+_WRITER_ORDER = itertools.count()
 
 
 class JournalWriter:
@@ -389,6 +416,7 @@ class JournalWriter:
         self._spool = spool
         self._folder = spool / conversation_hex
         self._start = Row("capture_start", start)
+        self._markers: dict[str, Path] = {}
         self._resumed = resumed
         try:
             self._max_bytes = int(os.environ[SPOOL_MAX_BYTES_ENV])
@@ -396,6 +424,7 @@ class JournalWriter:
             self._max_bytes = _DEFAULT_SPOOL_MAX_BYTES
         self._unchecked = _CHECK_BYTES
         self._pid = os.getpid()
+        self._order = next(_WRITER_ORDER)
         self._closing = False
         self._cond = threading.Condition()
         self._queue: deque[Row] = deque()
@@ -496,7 +525,7 @@ class JournalWriter:
     def _open(self) -> Journal | None:
         """Wait for this process's closing writers, then lock and open a journal."""
         for writer in list(_CLOSING):
-            if writer is not self and writer._folder == self._folder:
+            if writer._order < self._order and writer._folder == self._folder:
                 writer._thread.join(_CLOSE_SECONDS)
         existed = self._folder.is_dir()
         self._folder.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -516,10 +545,9 @@ class JournalWriter:
         return None
 
     def _open_locked(self, *, lost: bool) -> Journal | None:
-        start = self._start
         for path in sorted(self._folder.glob("*.sqlite3")):
             try:
-                seq, kind = last_row(path)
+                _, kind = last_row(path)
             except sqlite3.Error as error:
                 if not path.exists():
                     continue
@@ -533,17 +561,43 @@ class JournalWriter:
             fd = lock(path.with_suffix(".lock"))
             if fd is None:
                 return None
-            journal = Journal(path, fd)
-            first = [gap("unclean_reopen", sdk_version=start.data.get("sdk_version"))]
-            if not seq:
-                start.data["capture_id"] = path.stem
-                first.insert(0, start)
-            self._queue_first(first, lost)
-            return journal
+            if not path.exists():
+                try:
+                    path.with_suffix(".lock").unlink(missing_ok=True)
+                finally:
+                    os.close(fd)
+                continue
+            journal = Journal(path, fd, reopen=True)
+            if self._prepare(journal, lost, reopened=True):
+                return journal
         journal = self._create()
-        start.data["capture_id"] = journal.path.stem
-        self._queue_first([start], lost)
+        self._prepare(journal, lost, reopened=False)
         return journal
+
+    def _prepare(self, journal: Journal, lost: bool, *, reopened: bool) -> bool:
+        start = self._start
+        try:
+            seq, kind = journal.tail()
+            if kind == "capture_end":
+                journal.close()
+                return False
+            first = []
+            if not seq:
+                start.data["capture_id"] = journal.path.stem
+                first.append(start)
+            if reopened:
+                checkpoint = {
+                    k: v
+                    for k, v in start.data.items()
+                    if k.startswith("initial_")
+                    or k in ("sdk_version", "configured_model")
+                }
+                first.append(gap("unclean_reopen", **checkpoint))
+            self._queue_first(first, lost)
+        except BaseException:
+            journal.close()
+            raise
+        return True
 
     def _create(self) -> Journal:
         capture_id = uuid.uuid4().hex
@@ -554,15 +608,20 @@ class JournalWriter:
     def _queue_first(self, rows: list[Row], lost: bool) -> None:
         markers = list(self._folder.glob(f"*{_NOT_CAPTURED}"))
         rows += [gap("spool_lost")] if lost else []
-        rows += [gap("load_not_captured") for _ in markers]
-        rows += [gap("journal_lost", lost_capture_id=c) for c in _orphans(self._folder)]
+        for marker in [*markers, *_orphans(self._folder)]:
+            row = (
+                gap("load_not_captured")
+                if marker.suffix == _NOT_CAPTURED
+                else gap("journal_lost", lost_capture_id=marker.stem)
+            )
+            row.id = hashlib.sha256(os.fsencode(marker.name)).hexdigest()[:32]
+            self._markers[row.id] = marker
+            rows.append(row)
         for row in rows:
             row.time = self._start.time
         with self._cond:
             self._queue.extendleft(reversed(rows))
             self._bytes += sum(row.size for row in rows)
-        for marker in markers:
-            marker.unlink(missing_ok=True)
 
     def _next_batch(self) -> list[Row] | None:
         with self._cond:
@@ -588,13 +647,38 @@ class JournalWriter:
             if self.enabled and self._over_budget(rows):
                 kind = "spool_full"
             else:
-                journal.write(rows)
+                self._commit(journal, rows)
         except Exception as failure:
             full = _error_name(failure) == "SQLITE_FULL"
             kind, error = "spool_full" if full else "writer_failed", failure
         if kind is None:
             return journal, []
         return journal, self._stop(journal, kind, error, rows)
+
+    def _commit(self, journal: Journal, rows: list[Row]) -> None:
+        deadline = time.monotonic() + 2.0
+        for delay in (0.02, 0.1, None):
+            try:
+                journal.write(rows)
+                break
+            except sqlite3.OperationalError as error:
+                name = _error_name(error)
+                transient = not name or name.startswith(
+                    ("SQLITE_BUSY", "SQLITE_LOCKED", "SQLITE_IOERR")
+                )
+                if (
+                    delay is None
+                    or journal.moved()
+                    or time.monotonic() >= deadline
+                    or not transient
+                ):
+                    raise
+                time.sleep(delay)
+        if self._markers:
+            for row in rows:
+                if marker := self._markers.pop(row.id, None):
+                    with suppress(OSError):
+                        marker.unlink(missing_ok=True)
 
     def _replace(self, lost: Journal, rows: list[Row]) -> tuple[Journal, list[Row]]:
         """Continue in a new capture whose first rows record the lost journal."""
@@ -654,7 +738,7 @@ class JournalWriter:
         if stopping or len(owed) + len(end) < len(rows):
             owed.append(gap(kind, error))
         try:
-            journal.write([*owed, *end])
+            self._commit(journal, [*owed, *end])
         except Exception as retry_error:
             logger.error(
                 "Could not record the gap in %s (%s)%s",
@@ -688,9 +772,14 @@ def set_aside(path: Path, suffix: str, *, held_ok: bool = False) -> bool:
     try:
         if not path.exists():
             return False
-        for name in (path.name, f"{path.name}-wal", f"{path.name}-shm"):
+        target = f"{path.name}.{suffix}"
+        if path.with_name(target).exists():
+            target = f"{path.name}.{uuid.uuid4().hex}.{suffix}"
+        for sidecar in ("", "-wal", "-shm"):
             with suppress(FileNotFoundError):
-                path.with_name(name).rename(path.with_name(f"{name}.{suffix}"))
+                path.with_name(path.name + sidecar).rename(
+                    path.with_name(target + sidecar)
+                )
         return True
     finally:
         if fd is not None:
@@ -698,8 +787,8 @@ def set_aside(path: Path, suffix: str, *, held_ok: bool = False) -> bool:
             os.close(fd)
 
 
-def _orphans(folder: Path) -> list[str]:
-    """Delete the locks no writer holds of journals that are gone; return their ids."""
+def _orphans(folder: Path) -> list[Path]:
+    """Find unheld locks whose journals have disappeared."""
     found = []
     for path in folder.glob("*.lock"):
         try:
@@ -710,8 +799,7 @@ def _orphans(folder: Path) -> list[str]:
             continue
         try:
             if not path.with_suffix(".sqlite3").exists():
-                path.unlink()
-                found.append(path.stem)
+                found.append(path)
         finally:
             os.close(fd)
     return found
@@ -758,19 +846,207 @@ def iter_rows(path: Path) -> Iterator[bytes]:
             yield body
 
 
-def read_rows(path: Path, first: int, *, max_rows: int, max_bytes: int) -> list[bytes]:
-    """Return the rows of one upload: at most ``max_rows`` and ``max_bytes``."""
+def _references(value: Any) -> Iterator[str]:
+    if isinstance(value, dict):
+        if len(value) == 1 and isinstance(key := value.get("$payload"), str):
+            yield key
+        else:
+            for item in value.values():
+                yield from _references(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _references(item)
+
+
+def _tables(db: sqlite3.Connection) -> set[str]:
+    return {
+        name
+        for (name,) in db.execute(
+            "SELECT name FROM sqlite_master WHERE name IN ('deferred','refusals')"
+        )
+    }
+
+
+def _delivery(
+    db: sqlite3.Connection, first: int
+) -> tuple[dict[str, int], tuple[int, int] | None]:
+    tables = _tables(db)
+    refusal = None
+    if "refusals" in tables:
+        refusal = db.execute(
+            "SELECT seq,status FROM refusals WHERE seq >= ? ORDER BY seq LIMIT 1",
+            (first,),
+        ).fetchone()
+    if "deferred" not in tables:
+        return {}, refusal
+    # An offered body is delivered only when the receiver's head passes it.
+    deferred = dict(
+        db.execute(
+            "SELECT hash, source FROM deferred WHERE offered IS NULL OR offered >= ?",
+            (first,),
+        )
+    )
+    return deferred, refusal
+
+
+def retry_original(path: Path, seq: int) -> bool:
+    """Send the row as written once Cloud refuses its gap or restored payloads."""
+    uri = f"{path.absolute().as_uri()}?mode=rw"
+    with closing(sqlite3.connect(uri, uri=True)) as db, db:
+        tables = _tables(db)
+        forgotten = 0
+        if "refusals" in tables:
+            forgotten += db.execute("DELETE FROM refusals WHERE seq=?", (seq,)).rowcount
+        if "deferred" in tables:
+            forgotten += db.execute(
+                "DELETE FROM deferred WHERE offered=?", (seq,)
+            ).rowcount
+        return forgotten > 0
+
+
+def _save_delivery(
+    path: Path,
+    dropped: dict[str, int],
+    offered: dict[str, int],
+    lost: list[str],
+    skipped: int | None,
+    status: int | None,
+) -> None:
+    uri = f"{path.absolute().as_uri()}?mode=rw"
+    with closing(sqlite3.connect(uri, uri=True)) as db, db:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS deferred "
+            "(hash TEXT PRIMARY KEY, source INTEGER NOT NULL, offered INTEGER)"
+        )
+        if skipped is not None and status is not None:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS refusals "
+                "(seq INTEGER PRIMARY KEY, status INTEGER NOT NULL)"
+            )
+            db.execute(
+                "INSERT OR REPLACE INTO refusals VALUES (?,?)", (skipped, status)
+            )
+        db.executemany(
+            "INSERT OR REPLACE INTO deferred VALUES (?, ?, NULL)", dropped.items()
+        )
+        db.executemany(
+            "UPDATE deferred SET offered=? WHERE hash=?",
+            ((seq, key) for key, seq in offered.items()),
+        )
+        db.executemany("DELETE FROM deferred WHERE hash=?", ((key,) for key in lost))
+
+
+def _encoded_payloads(body: bytes, keys: list[str]) -> Iterator[tuple[str, bytes]]:
+    # Payload hashes cover the stored JSON bytes, including key order and escapes.
+    data = body.split(b',"data":', 1)[1].decode()
+    decode = json.JSONDecoder().raw_decode
+    _, end = decode(data)
+    marker = ',"payloads":{'
+    if not data.startswith(marker, end):
+        raise ValueError("Missing trajectory payloads")
+    index = end + len(marker)
+    remaining = set(keys)
+    while data[index] != "}":
+        key, end = decode(data, index)
+        index = end + 1
+        _, end = decode(data, index)
+        if key in remaining:
+            encoded = data[index:end].encode()
+            if hashlib.sha256(encoded).hexdigest() != key:
+                raise ValueError("Invalid deferred trajectory payload")
+            yield key, encoded
+            remaining.remove(key)
+            if not remaining:
+                return
+        index = end + (data[end] == ",")
+    if remaining:
+        raise ValueError("Missing deferred trajectory payload")
+
+
+def _restore(
+    db: sqlite3.Connection, body: bytes, needed: dict[str, int]
+) -> bytes | None:
+    row = json.loads(body)
+    payloads = row["payloads"]
+    size = len(body) + 1
+    sources: dict[int, list[str]] = {}
+    for key, source in needed.items():
+        if key not in payloads:
+            sources.setdefault(source, []).append(key)
+    if not sources:
+        return body
+    extra = []
+    for source, keys in sources.items():
+        original = db.execute("SELECT body FROM rows WHERE seq=?", (source,)).fetchone()
+        if original is None:
+            raise ValueError("Missing deferred trajectory row")
+        for key, encoded in _encoded_payloads(original[0], keys):
+            addition = b'"%s":%s' % (key.encode(), encoded)
+            size += len(addition) + bool(payloads or extra)
+            if size > MAX_ROW_BYTES:
+                return None
+            extra.append(addition)
+    return body[:-2] + (b"," if payloads else b"") + b",".join(extra) + b"}}"
+
+
+def read_rows(
+    path: Path, first: int, *, max_rows: int, max_bytes: int, refused: int | None = None
+) -> list[bytes]:
+    """Prepare a bounded upload and persist any changes in payload placement."""
     rows: list[bytes] = []
     total = 0
+    skipped: int | None = None
+    dropped: dict[str, int] = {}
+    offered: dict[str, int] = {}
+    lost: list[str] = []
     with _read(path) as db:
-        for (body,) in db.execute(
-            "SELECT body FROM rows WHERE seq >= ? ORDER BY seq LIMIT ?",
+        deferred, refusal = _delivery(db, first)
+        if refusal is not None and refusal[0] > first:
+            max_rows = min(max_rows, refusal[0] - first)
+        for seq, original in db.execute(
+            "SELECT seq, body FROM rows WHERE seq >= ? ORDER BY seq LIMIT ?",
             (first, max_rows),
         ):
+            if seq != first + len(rows):
+                raise ValueError("Non-contiguous trajectory journal")
+            # A segment may exist even if the receiver never advanced its head.
+            if refusal is not None and refusal[0] == first:
+                return [rejected(original, refusal[1])]
+            needed: dict[str, int] = {}
+            body: bytes | None = original
+            if refused is not None:
+                body = None
+            elif deferred:
+                data = json.loads(original)["data"]
+                needed = {
+                    key: deferred.pop(key)
+                    for key in _references(data)
+                    if key in deferred
+                }
+                if needed:
+                    try:
+                        body = _restore(db, original, needed)
+                    except (ValueError, KeyError, IndexError, RecursionError):
+                        body = None
+                    else:
+                        if body is None:
+                            lost.extend(needed)
+                            needed = {}
+                            body = original
+            if body is None:
+                if not rows:
+                    skipped = seq
+                    dropped = {key: seq for key in json.loads(original)["payloads"]}
+                    rows.append(rejected(original, refused))
+                break
             if rows and total + len(body) + 1 > max_bytes:
                 break
             rows.append(body)
             total += len(body) + 1
+            for key in needed:
+                offered[key] = seq
+    if skipped is not None or offered or lost:
+        _save_delivery(path, dropped, offered, lost, skipped, refused)
     return rows
 
 

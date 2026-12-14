@@ -796,7 +796,7 @@ def _save_under_key_a(store: LLMProfileStore, name: str) -> bytes:
     from openhands.sdk.utils.cipher import Cipher
 
     llm = LLM(usage_id="rotate", model="openai/qa-rotate", api_key=SecretStr("sk-a"))
-    store.save(name, llm, include_secrets=True, cipher=Cipher("qa-key-a"))
+    store.with_cipher(Cipher("qa-key-a")).save(name, llm, include_secrets=True)
     return (store.base_dir / f"{name}.json").read_bytes()
 
 
@@ -804,7 +804,7 @@ def test_load_wrong_cipher_is_lenient_by_default(profile_store: LLMProfileStore)
     from openhands.sdk.utils.cipher import Cipher
 
     _save_under_key_a(profile_store, "rotate")
-    llm = profile_store.load("rotate", cipher=Cipher("qa-key-b"))
+    llm = profile_store.with_cipher(Cipher("qa-key-b")).load("rotate")
     assert llm.api_key is None
 
 
@@ -814,8 +814,8 @@ def test_load_wrong_cipher_strict_raises(profile_store: LLMProfileStore):
 
     _save_under_key_a(profile_store, "rotate")
     with pytest.raises(SecretDecryptionError):
-        profile_store.load("rotate", cipher=Cipher("qa-key-b"), strict=True)
-    llm = profile_store.load("rotate", cipher=Cipher("qa-key-a"), strict=True)
+        profile_store.with_cipher(Cipher("qa-key-b")).load("rotate", strict=True)
+    llm = profile_store.with_cipher(Cipher("qa-key-a")).load("rotate", strict=True)
     assert isinstance(llm.api_key, SecretStr)
     assert llm.api_key.get_secret_value() == "sk-a"
 
@@ -827,18 +827,20 @@ def test_save_over_undecryptable_profile_refused(profile_store: LLMProfileStore)
 
     before = _save_under_key_a(profile_store, "rotate")
     cipher_b = Cipher("qa-key-b")
-    keyless = profile_store.load("rotate", cipher=cipher_b)
+    keyless = profile_store.with_cipher(cipher_b).load("rotate")
     with pytest.raises(SecretDecryptionError):
-        profile_store.save("rotate", keyless, include_secrets=True, cipher=cipher_b)
+        profile_store.with_cipher(cipher_b).save(
+            "rotate", keyless, include_secrets=True
+        )
     assert (profile_store.base_dir / "rotate.json").read_bytes() == before
 
     # The original key still reads the stored value.
-    llm = profile_store.load("rotate", cipher=Cipher("qa-key-a"))
+    llm = profile_store.with_cipher(Cipher("qa-key-a")).load("rotate")
     assert isinstance(llm.api_key, SecretStr)
     assert llm.api_key.get_secret_value() == "sk-a"
 
     # Other profiles and deletes are unaffected.
-    profile_store.save("other", keyless, include_secrets=True, cipher=cipher_b)
+    profile_store.with_cipher(cipher_b).save("other", keyless, include_secrets=True)
     profile_store.delete("rotate")
     assert not (profile_store.base_dir / "rotate.json").exists()
 
@@ -879,25 +881,3 @@ def test_with_cipher_is_a_bound_view_of_the_same_store(tmp_path: Path):
     ciphertext = unbound.load("view").api_key
     assert isinstance(ciphertext, SecretStr)
     assert ciphertext.get_secret_value() != "sk-v"
-
-
-def test_per_call_cipher_still_overrides_the_bound_one(tmp_path: Path):
-    from openhands.sdk.utils.cipher import Cipher
-
-    store = LLMProfileStore(base_dir=tmp_path, cipher=Cipher("bound-key"))
-    _save_under_key_a(store, "rotate")
-    llm = store.load("rotate", cipher=Cipher("qa-key-a"))
-    assert isinstance(llm.api_key, SecretStr)
-    assert llm.api_key.get_secret_value() == "sk-a"
-
-
-def test_per_call_cipher_is_deprecated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    from openhands.sdk.utils import deprecation
-    from openhands.sdk.utils.cipher import Cipher
-
-    monkeypatch.setattr(deprecation, "_current_version", lambda: "1.65.0")
-    store = LLMProfileStore(base_dir=tmp_path)
-    store.save("plain", LLM(usage_id="plain", model="openai/gpt-4o"))
-
-    with pytest.warns(deprecation.DeprecatedWarning, match=r"load\(cipher="):
-        store.load("plain", cipher=Cipher("key"))
