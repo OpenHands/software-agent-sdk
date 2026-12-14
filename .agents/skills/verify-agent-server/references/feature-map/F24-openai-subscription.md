@@ -28,7 +28,8 @@ Routes: `GET /api/llm/subscription/openai/models`,
 - `F24.models`: `GET /api/llm/subscription/openai/models` answers `vendor: openai` and the SDK's suggested subscription models (`OPENAI_CODEX_MODELS`), sorted.
 - `F24.status-disconnected`: with no stored login, status answers 200 `connected: false` with `account_email` and `expires_at` null, without network, and tightens the `auth/` directory to mode 700 without creating a credentials file.
 - `F24.status-connected`: a stored, unexpired login shows `connected: true` with its `expires_at`; neither token appears in the response and `account_email` stays null.
-- `F24.custom-model-profile`: with a login stored, an LLM profile with `auth_type: "subscription"` and a model ID the models route does not list, bare or `openai/`-prefixed, saves (201) and reads back (GET 200) as `openai/<id>`, `subscription_vendor` `openai`, no `api_key`; an empty ID is 422, and an ID with another provider's prefix or a space fails validation (`valid: false`, `ValueError`) before any call to OpenAI and makes a saved profile unreadable (GET 400 naming the reason), while an unlisted ID passes that check. Same promise: `S03.subscription-login`.
+- `F24.custom-model-profile`: with a login stored, an LLM profile with `auth_type: "subscription"` and a model ID the models route does not list, bare or `openai/`-prefixed, saves (201) and reads back (GET 200) as `openai/<id>`, `subscription_vendor` `openai`, no `api_key`; an empty ID is 422, and an ID with another provider's prefix or a space fails validation (`valid: false`, `ValueError`) before any call to OpenAI, while an unlisted ID passes that check. Same promise: `S03.subscription-login`.
+- `F24.subscription-profile-bad-id`: saving a subscription profile whose model is not an OpenAI model ID (another provider's prefix, or a space) is refused with 422 naming the reason, and nothing is written (known bug [#7555](https://github.com/OpenHands/software-agent-sdk/issues/7555): the save answers 201 and the stored profile then reads back as GET 400 while the list shows it).
 - `F24.auth-required`: all five routes answer 401 without a key or with a wrong key, and a refused logout leaves the stored login in place.
 - `F24.status-restart`: a stored login survives a server restart.
 - `F24.logout`: logout deletes the stored credentials file and answers `connected: false`; status agrees, and a second logout with nothing stored is still 200.
@@ -288,11 +289,7 @@ Preconditions:
   control-agent-server api POST /api/profiles/qa-f24-bad --json '{"llm": {"model": "", "auth_type": "subscription"}}' --expect 422 \
     --check detail.0.msg contains 'model must be specified'
   control-agent-server api GET /api/profiles/qa-f24-bad --expect 404
-  control-agent-server api POST /api/profiles/qa-f24-bad --json '{"llm": {"model": "anthropic/claude-qa-f24", "auth_type": "subscription"}}' --expect 201 --quiet
-  control-agent-server api GET /api/profiles/qa-f24-bad --expect 400 \
-    --check detail eq 'Failed to load profile `qa-f24-bad`: Expected a non-empty OpenAI model ID without spaces or slashes' \
-    --save F24.custom-model-profile/get-cross-provider
-  for N in qa-f24-custom qa-f24-custom-prefixed qa-f24-bad; do control-agent-server api DELETE "/api/profiles/$N" --expect 200 --quiet; done
+  for N in qa-f24-custom qa-f24-custom-prefixed; do control-agent-server api DELETE "/api/profiles/$N" --expect 200 --quiet; done
   control-agent-server api GET /api/profiles --check profiles len-eq 0 --quiet
   ```
   Both unlisted IDs save and read back as `openai/codex-qa-f24-preview` with
@@ -301,9 +298,28 @@ Preconditions:
   Codex endpoint (with the fake token OpenAI refuses it, an
   `LLMAuthenticationError`; any error but the ID check proves the point).
   An `anthropic/` ID and one with spaces fail the ID check within
-  milliseconds; an empty model is refused at save; the cross-provider
-  profile the save route still accepts cannot be read back (400 naming the
-  reason). The profiles are deleted afterwards.
+  milliseconds; an empty model is refused at save. The profiles are deleted
+  afterwards.
+- **Invalid subscription model IDs are refused at save (`F24.subscription-profile-bad-id`), known bug #7555.**
+  With the login from `F24.status-connected` stored, save subscription profiles whose model is not
+  an OpenAI model ID (another provider's, or one with spaces).
+
+  Requires: `F24.status-connected`
+  ```sh
+  control-agent-server api POST /api/profiles/qa-f24-bad --json '{"llm": {"model": "anthropic/claude-qa-f24", "auth_type": "subscription"}}' \
+    --expect 422 --check detail contains 'Expected a non-empty OpenAI model ID without spaces or slashes' \
+    --save F24.subscription-profile-bad-id/save-cross-provider  # bug: status eq 201
+  control-agent-server api POST /api/profiles/qa-f24-bad-space --json '{"llm": {"model": "codex qa f24", "auth_type": "subscription"}}' \
+    --expect 422 --check detail contains 'Expected a non-empty OpenAI model ID without spaces or slashes'
+  control-agent-server api GET /api/profiles/qa-f24-bad --expect 404
+  control-agent-server api GET /api/profiles --check profiles len-eq 0 --quiet
+  ```
+  Both saves are refused with 422 naming the reason, nothing is written, and
+  the list stays empty. Known bug
+  ([#7555](https://github.com/OpenHands/software-agent-sdk/issues/7555)): the
+  save answers 201 and writes the profile, which `GET` then answers with 400
+  `Failed to load profile ...` naming the same reason, while the list shows it;
+  fix in [#7557](https://github.com/OpenHands/software-agent-sdk/pull/7557).
 - **Key required (`F24.auth-required`).** Every route without a key and with
   a wrong one, while the login from the previous bullet is stored.
 

@@ -652,7 +652,8 @@ Preconditions:
   The `curl` POST to the repository's `pulls` list opened
   `qa-f36/qa-rest#7`, and the member's `prs` tag holds it. While #7545 is
   open the tag stays absent (the check reads `null`), and the member stays
-  on the board without a pull request.
+  on the board without a pull request
+  (fix in [#7546](https://github.com/OpenHands/software-agent-sdk/pull/7546)).
 - **The worker resolves itself (`F36.self-resolve`).**
   Requires: `F36.auto-resolve`
   Needs: `llm`
