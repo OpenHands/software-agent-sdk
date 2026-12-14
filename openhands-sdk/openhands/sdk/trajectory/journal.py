@@ -43,6 +43,17 @@ _BATCH_ROWS = 1000
 _CLOSE_SECONDS = 10.0
 _LOCK_SECONDS = 1.0
 _KEPT_KINDS = frozenset({"capture_start", "capture_gap", "capture_end"})
+_LINK_KEYS = (
+    "conversation_id",
+    "attempt_id",
+    "action_id",
+    "tool_call_id",
+    "child_conversation_id",
+    "event_index",
+    "event_seq",
+    "offset",
+    "count",
+)
 _NOT_CAPTURED = ".not_captured"
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS rows (
@@ -350,18 +361,19 @@ def _line(
     )
 
 
-def rejected(
-    body: bytes, status: int | None, *, reason: str = "row_too_large"
-) -> bytes:
-    """Replace an undeliverable row with a gap."""
+def rejected(body: bytes, status: int | None) -> bytes:
+    """Replace an undeliverable row with a gap that keeps its linking IDs."""
     row = json.loads(body)
-    data = {
-        "kind": reason if status is None else "row_rejected",
+    data: dict[str, Any] = {
+        "kind": "payload_unavailable" if status is None else "row_rejected",
         "error_type": None,
         "row_kind": row["kind"],
     }
     if status is not None:
         data["status"] = status
+    for key in _LINK_KEYS:
+        if type(value := row["data"].get(key)) in (str, int):
+            data[key] = value
     row_id = hashlib.sha256(body).hexdigest()[:32]
     return _line(
         row["seq"], row_id, "capture_gap", row["time"], row["run_id"], _dumps(data)
@@ -821,15 +833,19 @@ def _references(value: Any) -> Iterator[str]:
             yield from _references(item)
 
 
-def _delivery(
-    db: sqlite3.Connection, first: int
-) -> tuple[dict[str, int], tuple[int, int] | None]:
-    tables = {
+def _tables(db: sqlite3.Connection) -> set[str]:
+    return {
         name
         for (name,) in db.execute(
             "SELECT name FROM sqlite_master WHERE name IN ('deferred','refusals')"
         )
     }
+
+
+def _delivery(
+    db: sqlite3.Connection, first: int
+) -> tuple[dict[str, int], tuple[int, int] | None]:
+    tables = _tables(db)
     refusal = None
     if "refusals" in tables:
         refusal = db.execute(
@@ -849,20 +865,25 @@ def _delivery(
 
 
 def retry_original(path: Path, seq: int) -> bool:
-    """Forget a replacement only after Cloud explicitly refuses it."""
+    """Send the row as written once Cloud refuses its gap or restored payloads."""
     uri = f"{path.absolute().as_uri()}?mode=rw"
     with closing(sqlite3.connect(uri, uri=True)) as db, db:
-        if not db.execute(
-            "SELECT 1 FROM sqlite_master WHERE name='refusals'"
-        ).fetchone():
-            return False
-        return db.execute("DELETE FROM refusals WHERE seq=?", (seq,)).rowcount > 0
+        tables = _tables(db)
+        forgotten = 0
+        if "refusals" in tables:
+            forgotten += db.execute("DELETE FROM refusals WHERE seq=?", (seq,)).rowcount
+        if "deferred" in tables:
+            forgotten += db.execute(
+                "DELETE FROM deferred WHERE offered=?", (seq,)
+            ).rowcount
+        return forgotten > 0
 
 
 def _save_delivery(
     path: Path,
     dropped: dict[str, int],
     offered: dict[str, int],
+    lost: list[str],
     skipped: int | None,
     status: int | None,
 ) -> None:
@@ -872,16 +893,14 @@ def _save_delivery(
             "CREATE TABLE IF NOT EXISTS deferred "
             "(hash TEXT PRIMARY KEY, source INTEGER NOT NULL, offered INTEGER)"
         )
-        if skipped is not None:
-            db.execute("UPDATE deferred SET offered=NULL WHERE offered=?", (skipped,))
-            if status is not None:
-                db.execute(
-                    "CREATE TABLE IF NOT EXISTS refusals "
-                    "(seq INTEGER PRIMARY KEY, status INTEGER NOT NULL)"
-                )
-                db.execute(
-                    "INSERT OR REPLACE INTO refusals VALUES (?,?)", (skipped, status)
-                )
+        if skipped is not None and status is not None:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS refusals "
+                "(seq INTEGER PRIMARY KEY, status INTEGER NOT NULL)"
+            )
+            db.execute(
+                "INSERT OR REPLACE INTO refusals VALUES (?,?)", (skipped, status)
+            )
         db.executemany(
             "INSERT OR REPLACE INTO deferred VALUES (?, ?, NULL)", dropped.items()
         )
@@ -889,6 +908,7 @@ def _save_delivery(
             "UPDATE deferred SET offered=? WHERE hash=?",
             ((seq, key) for key, seq in offered.items()),
         )
+        db.executemany("DELETE FROM deferred WHERE hash=?", ((key,) for key in lost))
 
 
 def _encoded_payloads(body: bytes, keys: list[str]) -> Iterator[tuple[str, bytes]]:
@@ -953,6 +973,7 @@ def read_rows(
     skipped: int | None = None
     dropped: dict[str, int] = {}
     offered: dict[str, int] = {}
+    lost: list[str] = []
     with _read(path) as db:
         deferred, refusal = _delivery(db, first)
         if refusal is not None and refusal[0] > first:
@@ -968,35 +989,39 @@ def read_rows(
                 return [rejected(original, refusal[1])]
             needed: dict[str, int] = {}
             body: bytes | None = original
-            reason = "row_too_large"
             if refused is not None:
                 body = None
             elif deferred:
                 data = json.loads(original)["data"]
                 needed = {
-                    key: deferred[key] for key in _references(data) if key in deferred
+                    key: deferred.pop(key)
+                    for key in _references(data)
+                    if key in deferred
                 }
                 if needed:
                     try:
                         body = _restore(db, original, needed)
                     except (ValueError, KeyError, IndexError, RecursionError):
                         body = None
-                        reason = "payload_unavailable"
+                    else:
+                        if body is None:
+                            lost.extend(needed)
+                            needed = {}
+                            body = original
             if body is None:
                 if not rows:
                     skipped = seq
                     dropped = {key: seq for key in json.loads(original)["payloads"]}
-                    rows.append(rejected(original, refused, reason=reason))
+                    rows.append(rejected(original, refused))
                 break
             if rows and total + len(body) + 1 > max_bytes:
                 break
             rows.append(body)
             total += len(body) + 1
             for key in needed:
-                del deferred[key]
                 offered[key] = seq
-    if skipped is not None or offered:
-        _save_delivery(path, dropped, offered, skipped, refused)
+    if skipped is not None or offered or lost:
+        _save_delivery(path, dropped, offered, lost, skipped, refused)
     return rows
 
 

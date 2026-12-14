@@ -106,7 +106,7 @@ the original bytes except when handling a refused row.
 | `tool_batch_interrupted` | `pending_action_ids`: actions without a result when the batch was interrupted |
 | `tool_late_result` | `action_id`: its completion arrived after the interrupt and was discarded |
 | `child_operation` | `child_conversation_id`, `action_id` (the tool call that started it, if any) |
-| `capture_gap` | `kind`, `error_type`, for replaced rows `row_kind`, for `row_rejected` the HTTP `status`, for `journal_lost` the `lost_capture_id` |
+| `capture_gap` | `kind`, `error_type`, for replaced rows `row_kind`, for `row_rejected` the HTTP `status`, for `journal_lost` the `lost_capture_id`; `row_rejected` and `payload_unavailable` also keep the replaced row's linking IDs (see Upload) |
 
 `cost_source` is `provider_header`, `usage_or_pricing` (a cost the provider
 reported in usage, or LiteLLM pricing), `configured_token_rates`,
@@ -146,15 +146,21 @@ Base URL `OPENHANDS_TRAJECTORY_CLOUD_URL` (`<web_url>/api/v1/webhooks`), header
 | other `4xx` | sender error | log the status and back off 1 h |
 
 The uploader preserves `capture_start` and `capture_end`. A refused interior
-row becomes a content-free `row_rejected` gap at the same sequence number.
+row becomes a `row_rejected` gap at the same sequence number. The gap holds no
+content, only the linking IDs of the row it replaces: whichever of
+`conversation_id`, `attempt_id`, `action_id`, `tool_call_id`,
+`child_conversation_id`, `event_index`, `event_seq`, `offset` and `count` the
+row has as a string or integer.
 If a later request independently references a payload first defined by the
-refused row, the first such request carries that payload. Local SQLite
+refused row, the first such request carries that payload. If Cloud refuses
+that row on its own, or the payload would take it over the single-row limit,
+the row is sent as written and the payload is never offered again: later rows
+keep a reference that no delivered row defines. Local SQLite
 tables track payload hashes, sequence numbers and refusal status codes.
 An interrupted gap upload resumes as the same single-row segment. If Cloud
 explicitly refuses the gap, the sender retries the original row.
-The local rows stay unchanged. A reconstructed
-row over the single-row limit becomes a `row_too_large` gap. A missing or
-invalid deferred payload becomes a `payload_unavailable` gap.
+The local rows stay unchanged. A missing or invalid deferred payload makes the
+row referencing it a `payload_unavailable` gap with the same linking IDs.
 
 The receiver checks v1 envelopes, contiguous sequence numbers, and the
 identity of the capture in row 1. It rejects blank lines (422) and a body

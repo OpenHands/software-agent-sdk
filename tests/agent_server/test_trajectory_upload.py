@@ -463,12 +463,10 @@ def test_rejected_dependencies_survive_retries_and_restart(spool):
             for body in restored.splitlines()
             if json.loads(body)["kind"] == "attempt_start"
         ]
-        assert len(later[0]["payloads"]) == 3
-        assert len(later[-1]["payloads"]) == (1 if seq == first else 3)
+        assert len(later[0]["payloads"]) == (3 if seq == first else 1)
+        assert len(later[-1]["payloads"]) == 1
     final = trajectory_upload._batch(path, third, 1, None)
-    assert b"second" not in final
-    assert b"shared" in final
-    assert b"sample" in final
+    assert final == original[third - 1] + b"\n"
     assert list(iter_rows(path)) == original
 
 
@@ -526,10 +524,92 @@ def test_restored_row_obeys_batch_and_single_row_limits(spool, monkeypatch):
     assert b'"content":"shared"' in restored
     with monkeypatch.context() as limited:
         limited.setattr(trajectory_journal, "MAX_ROW_BYTES", len(restored) - 1)
-        gap = trajectory_upload._batch(path, second, 1, None)
-        assert json.loads(gap)["data"]["kind"] == "row_too_large"
-    assert b'"content":"shared"' in trajectory_upload._batch(path, third, 1, None)
+        as_written = trajectory_upload._batch(path, second, 1, None)
+        assert as_written == original[second - 1] + b"\n"
+    assert trajectory_upload._batch(path, third, 1, None) == original[third - 1] + b"\n"
     assert list(iter_rows(path)) == original
+
+
+@pytest.mark.parametrize("too_large", [False, True])
+async def test_refused_rows_payload_is_restored_into_one_later_row_at_most(
+    spool, receiver, monkeypatch, too_large
+):
+    marker = "blocked-by-the-edge"
+    receiver.waf_marker = marker.encode()
+    filler = ""
+    if too_large:
+        monkeypatch.setattr(trajectory_journal, "MAX_ROW_BYTES", 64 * 1024)
+        filler = "x" * 40_000
+    conversation_id = uuid4()
+    writer = trajectory_journal.JournalWriter(
+        spool,
+        conversation_id.hex,
+        {"conversation_id": conversation_id.hex},
+        resumed=False,
+    )
+    poisoned = trajectory_journal.Payload(f"{marker} {filler}")
+    writer.submit(trajectory_journal.Row("event", {"body": poisoned}))
+    for name in "BCD":
+        own = trajectory_journal.Payload(f"{name} {filler}")
+        writer.submit(trajectory_journal.Row("event", {"body": poisoned, "own": own}))
+    writer.close()
+    path = journal(spool, conversation_id)
+    written = [row + b"\n" for row in iter_rows(path)]
+
+    async with httpx.AsyncClient(transport=receiver.transport) as client:
+        uploader = TrajectoryUploader(spool, "http://cloud.test", client)
+        assert await uploader.flush(20) == 0
+
+    stored = receiver.captures[f"{conversation_id.hex}/{path.stem}"].rows()
+    assert kinds([json.loads(row) for row in stored]) == [
+        "capture_start",
+        "capture_gap:row_rejected",
+        "event",
+        "event",
+        "event",
+        "capture_end",
+    ]
+    assert stored[2:] == written[2:]
+
+
+def test_rejected_attempt_start_keeps_its_attempt_id(spool):
+    path = repeated_prompt(spool)
+    start = next(row for row in rows(path) if row["kind"] == "attempt_start")
+    gap = trajectory_upload._batch(path, start["seq"], 1, 403)
+    assert json.loads(gap)["data"] == {
+        "kind": "row_rejected",
+        "error_type": None,
+        "row_kind": "attempt_start",
+        "status": 403,
+        "attempt_id": start["data"]["attempt_id"],
+    }
+
+
+def test_rejected_tool_result_keeps_its_action_and_tool_call_ids(spool):
+    conversation_id = uuid4()
+    writer = trajectory_journal.JournalWriter(
+        spool, conversation_id.hex, {}, resumed=False
+    )
+    result = {
+        "action_id": "action-1",
+        "tool_call_id": "call_1",
+        "status": "completed",
+        "error_type": None,
+        "results": [trajectory_journal.Payload({"text": "output"})],
+        "count": trajectory_journal.Payload(2),
+    }
+    writer.submit(trajectory_journal.Row("tool_result", result))
+    writer.close()
+    path = journal(spool, conversation_id)
+    gap = trajectory_upload._batch(path, 2, 1, 422)
+    assert json.loads(gap)["data"] == {
+        "kind": "row_rejected",
+        "error_type": None,
+        "row_kind": "tool_result",
+        "status": 422,
+        "action_id": "action-1",
+        "tool_call_id": "call_1",
+    }
 
 
 async def test_restart_after_storing_a_gap_before_updating_the_head(spool, receiver):
