@@ -275,6 +275,15 @@ class Run:
         return list(self.data.setdefault("processes", []))
 
 
+def require_jwt_value(token: str) -> None:
+    """An empty --jwt (a failed `$(jwt token ...)`) must not fall back to the key."""
+    if not token.strip():
+        usage_error(
+            "--jwt is empty: the command that should have minted the token failed",
+            example=f'TOK=$({CLI} jwt token NAME --print) && {CLI} api GET /api/conversations/count --jwt "$TOK"',
+        )
+
+
 def register_jwt_secrets(private: Path) -> None:
     """Minted tokens and private key material made by `jwt` under PRIVATE."""
     folder = private / "jwt"
@@ -1365,7 +1374,8 @@ def cmd_api(args: argparse.Namespace) -> dict[str, Any]:
             usage_error("--header must look like 'Name: value'")
         key, value = item.split(":", 1)
         headers[key.strip()] = value.strip()
-    if args.jwt:
+    if args.jwt is not None:
+        require_jwt_value(args.jwt)
         if args.auth != "header":
             usage_error("--jwt replaces --auth; drop one of them")
         if "Authorization" in headers:
@@ -1601,7 +1611,8 @@ def ws_session(
     params = dict(query)
     headers: dict[str, str] = dict(extra_headers or {})
     key = run.session_key
-    if jwt_token:
+    if jwt_token is not None:
+        require_jwt_value(jwt_token)
         if auth not in ("first-frame", "header"):
             usage_error(
                 "--jwt works with --auth first-frame (default) or --auth header"
@@ -1828,7 +1839,8 @@ def cmd_ws_start(args: argparse.Namespace) -> dict[str, Any]:
         command += ["--header", header]
     if args.key is not None:
         command += ["--key", args.key]
-    if args.jwt:
+    if args.jwt is not None:
+        require_jwt_value(args.jwt)
         command += ["--jwt", args.jwt]
     log = (run.dir / "captures" / f"{name}.log").open("ab")
     process = subprocess.Popen(

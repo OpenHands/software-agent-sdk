@@ -1401,3 +1401,15 @@ def test_parent_run_redacts_child_keys_and_its_jwt_secrets(run_dir, tmp_path, ca
     assert text == (
         "<redacted:jwt-private-key> <redacted:jwt> <redacted:child-session-api-key>"
     )
+
+
+@pytest.mark.parametrize("token", ["", "  "])
+def test_an_empty_jwt_is_refused_instead_of_falling_back_to_the_key(
+    run_dir, capsys, token
+):
+    code, out = _run(capsys, "api", "GET", "/health", "--jwt", token)
+    assert code == 2 and "--jwt is empty" in out
+    code, out = _run(capsys, "ws", "listen", "/sockets/events/x", "--jwt", token)
+    assert code == 2 and "--jwt is empty" in out
+    code, out = _run(capsys, "ws", "start", "/sockets/events/x", "--jwt", token)
+    assert code == 2 and "--jwt is empty" in out
