@@ -1636,6 +1636,19 @@ def test_a_create_pr_tool_result_names_its_pull_request():
 
 
 @pytest.mark.asyncio
+async def test_listing_pull_requests_leaves_the_tag_alone():
+    store = _Tags({"project": "p1", "prs": "acme/app#42"})
+    listed = _terminal(
+        "curl -sG https://api.github.com/repos/acme/app/pulls -d state=open", "c1"
+    )
+    reply = json.dumps(
+        [{"html_url": f"https://github.com/acme/app/pull/{n}"} for n in range(50, 60)]
+    )
+    await _feed(_subscriber(store), listed, _result(listed, reply))
+    assert store.tags["prs"] == "acme/app#42"
+
+
+@pytest.mark.asyncio
 async def test_pull_requests_outside_projects_are_not_recorded():
     store = _Tags({})
     opened = _terminal("gh pr create --fill", "c1")
