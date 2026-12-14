@@ -183,7 +183,10 @@ In the event-store bucket, never touching event objects:
 - Cloud: list `segments/`, read them, deduplicate rows by `seq`, check `seq`
   is contiguous from 1, resolve payload references.
 - Local: `python -m openhands.sdk.trajectory export
-  <journal.sqlite3> [-o rows.ndjson]` writes the same rows.
+  <journal.sqlite3> [-o rows.ndjson]` writes the same rows; `python -m
+  openhands.sdk.trajectory check <journal.sqlite3>` lists any missing rows,
+  `capture_gap` records, missing payloads, or unmatched operations (exits 0
+  when clean, 1 on findings, 2 when the journal cannot be read).
 - A conversation's captures are stitched in `capture_start` order (events
   deduplicated by `event_id`); a fork links to its source conversation.
 - Problems are tags, never errors: no `capture_end` (open capture), `seq` gaps,
