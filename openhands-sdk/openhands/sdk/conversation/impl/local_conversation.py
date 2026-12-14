@@ -22,6 +22,12 @@ from openhands.sdk.context.prompts.prompt import render_template
 from openhands.sdk.context.view import View
 from openhands.sdk.conversation.base import BaseConversation
 from openhands.sdk.conversation.cancellation import CancellationToken
+from openhands.sdk.conversation.condensation import (
+    RECOVERABLE_BY_CONDENSATION,
+    acondense_if_needed,
+    condense_if_needed,
+    request_condensation,
+)
 from openhands.sdk.conversation.event_store import ROOT_PARENT_ID, EventLog
 from openhands.sdk.conversation.exceptions import ConversationRunError
 from openhands.sdk.conversation.secret_registry import SecretRegistry, SecretValue
@@ -2871,6 +2877,32 @@ class LocalConversation(BaseConversation):
                 queued.append(event.id)
         self._signal_pickup(queued[::-1])
 
+    def _run_one_step(self) -> None:
+        """One run-loop step: condense the event log if due, else an agent step.
+
+        A condensation is a whole step on its own, so the next iteration's
+        agent step sees the condensed view.
+        """
+        if condense_if_needed(self._state, self.agent, self._on_event):
+            return
+        try:
+            self.agent.step(self, on_event=self._on_event, on_token=self._on_token)
+        except RECOVERABLE_BY_CONDENSATION as e:
+            if not request_condensation(e, self._state, self.agent, self._on_event):
+                raise
+
+    async def _arun_one_step(self) -> None:
+        """Async variant of :meth:`_run_one_step`."""
+        if await acondense_if_needed(self._state, self.agent, self._on_event):
+            return
+        try:
+            await self.agent.astep(
+                self, on_event=self._on_event, on_token=self._on_token
+            )
+        except RECOVERABLE_BY_CONDENSATION as e:
+            if not request_condensation(e, self._state, self.agent, self._on_event):
+                raise
+
     @observe(name="conversation.run")
     def run(self) -> None:
         """Runs the conversation until the agent finishes.
@@ -2984,9 +3016,7 @@ class LocalConversation(BaseConversation):
                     self._step_holds_state_lock = True
                     try:
                         self._signal_queued_messages()
-                        self.agent.step(
-                            self, on_event=self._on_event, on_token=self._on_token
-                        )
+                        self._run_one_step()
                     finally:
                         self._step_holds_state_lock = False
                     self._drain_inbox()
@@ -3326,11 +3356,7 @@ class LocalConversation(BaseConversation):
                         last_user_message_id = self._state.last_user_message_id
                         try:
                             self._signal_queued_messages()
-                            await self.agent.astep(
-                                self,
-                                on_event=self._on_event,
-                                on_token=self._on_token,
-                            )
+                            await self._arun_one_step()
                         finally:
                             self._step_holds_state_lock = False
                         self._drain_inbox()

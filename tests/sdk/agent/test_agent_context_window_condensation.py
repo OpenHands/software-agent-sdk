@@ -1,25 +1,27 @@
-from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import pytest
-from pydantic import PrivateAttr
+from pydantic import Field, PrivateAttr
 
-import openhands.sdk.agent.agent as agent_mod
 from openhands.sdk.agent import Agent
 from openhands.sdk.context.condenser.base import CondenserBase
 from openhands.sdk.context.view import View
 from openhands.sdk.conversation import Conversation
-from openhands.sdk.event.condenser import CondensationRequest
-from openhands.sdk.llm import LLM, ModelRuntimeMetadata
+from openhands.sdk.conversation.condensation import (
+    acondense_if_needed,
+    condense_if_needed,
+    request_condensation,
+)
+from openhands.sdk.conversation.exceptions import ConversationRunError
+from openhands.sdk.event import ActionEvent
+from openhands.sdk.event.condenser import Condensation, CondensationRequest
+from openhands.sdk.llm import LLM, MessageToolCall, ModelRuntimeMetadata, TextContent
 from openhands.sdk.llm.exceptions import (
     LLMContextWindowExceedError,
     LLMMalformedConversationHistoryError,
 )
 from openhands.sdk.llm.utils import runtime_metadata as rm
-
-
-if TYPE_CHECKING:
-    from openhands.sdk.event.condenser import Condensation
+from openhands.sdk.tool.schema import Action
 
 
 class PreflightLLM(LLM):
@@ -118,210 +120,140 @@ class MalformedHistoryRaisingLLM(LLM):
 
 
 class HandlesRequestsCondenser(CondenserBase):
-    def condense(
-        self, view: View, agent_llm: "LLM | None" = None
-    ) -> "View | Condensation":  # pragma: no cover - trivial passthrough
+    def condense(self, view: View, agent_llm: LLM | None = None) -> View | Condensation:
         return view
 
     def handles_condensation_requests(self) -> bool:
         return True
 
 
-@pytest.mark.parametrize("force_responses", [True, False])
-def test_agent_triggers_condensation_request_when_ctx_exceeded_with_condenser(
-    force_responses: bool,
-):
-    llm = RaisingLLM(force_responses=force_responses)
-    agent = Agent(llm=llm, tools=[], condenser=HandlesRequestsCondenser())
-    convo = Conversation(agent=agent)
-
-    convo._ensure_agent_ready()
-
-    seen = []
-
-    def on_event(e):
-        seen.append(e)
-
-    agent.step(convo, on_event=on_event)
-
-    assert any(isinstance(e, CondensationRequest) for e in seen)
-
-
-@pytest.mark.parametrize("force_responses", [True, False])
-def test_agent_triggers_condensation_request_when_history_is_malformed(
-    force_responses: bool,
-    caplog,
-):
-    llm = MalformedHistoryRaisingLLM(force_responses=force_responses)
-    agent = Agent(llm=llm, tools=[], condenser=HandlesRequestsCondenser())
-    convo = Conversation(agent=agent)
-
-    convo._ensure_agent_ready()
-
-    seen = []
-
-    def on_event(e):
-        seen.append(e)
-
-    agent.step(convo, on_event=on_event)
-
-    assert any(isinstance(e, CondensationRequest) for e in seen)
-    assert any(
-        "malformed conversation history error" in record.message
-        for record in caplog.records
-    )
-    assert any(
-        "triggering condensation retry with condensed history" in record.message
-        for record in caplog.records
-    )
-
-
-@pytest.mark.parametrize("force_responses", [True, False])
-def test_agent_raises_ctx_exceeded_when_no_condenser(force_responses: bool):
-    llm = RaisingLLM(force_responses=force_responses)
-    agent = Agent(llm=llm, tools=[], condenser=None)
-    convo = Conversation(agent=agent)
-
-    convo._ensure_agent_ready()
-
-    with pytest.raises(LLMContextWindowExceedError):
-        agent.step(convo, on_event=lambda e: None)
-
-
-@pytest.mark.parametrize("force_responses", [True, False])
-def test_agent_raises_malformed_history_error_when_no_condenser(
-    force_responses: bool,
-    caplog,
-):
-    llm = MalformedHistoryRaisingLLM(force_responses=force_responses)
-    agent = Agent(llm=llm, tools=[], condenser=None)
-    convo = Conversation(agent=agent)
-
-    convo._ensure_agent_ready()
-
-    with pytest.raises(LLMMalformedConversationHistoryError):
-        agent.step(convo, on_event=lambda e: None)
-
-    assert any(
-        "malformed conversation history error but no condenser can handle "
-        "condensation requests" in record.message
-        for record in caplog.records
-    )
-    assert any(
-        "event-stream or resume bug" in record.message for record in caplog.records
-    )
-
-
-@pytest.mark.parametrize("force_responses", [True, False])
-def test_agent_logs_warning_when_no_condenser_on_ctx_exceeded(
-    force_responses: bool, caplog
-):
-    """Test that warning is logged when context window exceeded without condenser."""
-    llm = RaisingLLM(force_responses=force_responses)
-    agent = Agent(llm=llm, tools=[], condenser=None)
-    convo = Conversation(agent=agent)
-
-    convo._ensure_agent_ready()
-
-    with pytest.raises(LLMContextWindowExceedError):
-        agent.step(convo, on_event=lambda e: None)
-
-    assert any(
-        "CONTEXT WINDOW EXCEEDED ERROR" in record.message for record in caplog.records
-    )
-    assert any(
-        "no condenser is configured" in record.message for record in caplog.records
-    )
-    assert any("Condenser: None" in record.message for record in caplog.records)
-    assert any("test-model" in record.message for record in caplog.records)
-
-
-@pytest.mark.parametrize("force_responses", [True, False])
-def test_agent_rebuilds_view_on_malformed_history_recovery(
-    force_responses: bool,
-):
-    """rebuild_view is called before CondensationRequest on malformed history."""
-    llm = MalformedHistoryRaisingLLM(force_responses=force_responses)
-    agent = Agent(llm=llm, tools=[], condenser=HandlesRequestsCondenser())
-    convo = Conversation(agent=agent)
-    convo._ensure_agent_ready()
-
-    seen: list = []
-    with patch.object(
-        type(convo._state),
-        "rebuild_view",
-        wraps=convo._state.rebuild_view,
-    ) as mock_rebuild:
-        agent.step(convo, on_event=lambda e: seen.append(e))
-        assert mock_rebuild.call_count == 1
-
-    assert any(isinstance(e, CondensationRequest) for e in seen)
-
-
-@pytest.mark.parametrize("force_responses", [True, False])
-@pytest.mark.asyncio
-async def test_agent_rebuilds_view_on_malformed_history_recovery_async(
-    force_responses: bool,
-):
-    """Async parity: astep calls rebuild_view before condensation retry."""
-    llm = MalformedHistoryRaisingLLM(force_responses=force_responses)
-    agent = Agent(llm=llm, tools=[], condenser=HandlesRequestsCondenser())
-    convo = Conversation(agent=agent)
-    convo._ensure_agent_ready()
-
-    seen: list = []
-    with patch.object(
-        type(convo._state),
-        "rebuild_view",
-        wraps=convo._state.rebuild_view,
-    ) as mock_rebuild:
-        await agent.astep(convo, on_event=lambda e: seen.append(e))
-        assert mock_rebuild.call_count == 1
-
-    assert any(isinstance(e, CondensationRequest) for e in seen)
-
-
 class NoHandlesRequestsCondenser(CondenserBase):
-    """A condenser that doesn't handle condensation requests."""
-
-    def condense(
-        self, view: View, agent_llm: "LLM | None" = None
-    ) -> "View | Condensation":  # pragma: no cover - trivial passthrough
+    def condense(self, view: View, agent_llm: LLM | None = None) -> View | Condensation:
         return view
 
     def handles_condensation_requests(self) -> bool:
         return False
 
 
-@pytest.mark.parametrize("force_responses", [True, False])
-def test_agent_logs_warning_with_non_handling_condenser_on_ctx_exceeded(
-    force_responses: bool, caplog
-):
-    """Test that a helpful warning is logged when condenser doesn't handle requests."""
-    llm = RaisingLLM(force_responses=force_responses)
-    condenser = NoHandlesRequestsCondenser()
-    agent = Agent(llm=llm, tools=[], condenser=condenser)
-    convo = Conversation(agent=agent)
-
+def _conversation(llm: LLM, condenser: CondenserBase | None):
+    convo = Conversation(agent=Agent(llm=llm, tools=[], condenser=condenser))
     convo._ensure_agent_ready()
+    return convo
+
+
+# ---------------------------------------------------------------------------
+# The agent no longer condenses: recoverable LLM errors leave Agent.step().
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("force_responses", [True, False])
+def test_agent_step_raises_ctx_exceeded_even_with_condenser(force_responses: bool):
+    convo = _conversation(
+        RaisingLLM(force_responses=force_responses), HandlesRequestsCondenser()
+    )
+    seen: list = []
 
     with pytest.raises(LLMContextWindowExceedError):
-        agent.step(convo, on_event=lambda e: None)
+        convo.agent.step(convo, on_event=seen.append)
 
+    assert not any(isinstance(e, CondensationRequest) for e in seen)
+
+
+# ---------------------------------------------------------------------------
+# The conversation run loop turns those errors into condensation requests.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "llm",
+    [
+        RaisingLLM(),
+        RaisingLLM(force_responses=True),
+        MalformedHistoryRaisingLLM(),
+        MalformedHistoryRaisingLLM(force_responses=True),
+    ],
+)
+def test_run_requests_condensation_when_llm_call_fails(llm: LLM):
+    convo = _conversation(llm, HandlesRequestsCondenser())
+    convo.max_iteration_per_run = 1
+    convo.send_message("hi")
+
+    convo.run()
+
+    assert any(isinstance(e, CondensationRequest) for e in convo.state.events)
+
+
+@pytest.mark.parametrize(
+    "llm", [RaisingLLM(), MalformedHistoryRaisingLLM()], ids=["ctx", "malformed"]
+)
+def test_run_raises_when_no_condenser_can_recover(llm: LLM):
+    convo = _conversation(llm, None)
+    convo.send_message("hi")
+
+    with pytest.raises(ConversationRunError):
+        convo.run()
+
+    assert not any(isinstance(e, CondensationRequest) for e in convo.state.events)
+
+
+def test_request_condensation_logs_malformed_history(caplog):
+    convo = _conversation(MalformedHistoryRaisingLLM(), HandlesRequestsCondenser())
+    seen: list = []
+    error = LLMMalformedConversationHistoryError("tool_use without tool_result")
+
+    with patch.object(
+        type(convo._state), "rebuild_view", wraps=convo._state.rebuild_view
+    ) as mock_rebuild:
+        handled = request_condensation(error, convo.state, convo.agent, seen.append)
+        assert mock_rebuild.call_count == 1
+
+    assert handled is True
+    assert any(isinstance(e, CondensationRequest) for e in seen)
     assert any(
-        "CONTEXT WINDOW EXCEEDED ERROR" in record.message for record in caplog.records
-    )
-    assert any(
-        "does not handle condensation requests" in record.message
+        "triggering condensation retry with condensed history" in record.message
         for record in caplog.records
     )
-    assert any(
-        "NoHandlesRequestsCondenser" in record.message for record in caplog.records
+
+
+def test_request_condensation_without_condenser_flags_malformed_history(caplog):
+    convo = _conversation(MalformedHistoryRaisingLLM(), None)
+    error = LLMMalformedConversationHistoryError("tool_use without tool_result")
+
+    assert request_condensation(error, convo.state, convo.agent, lambda e: None) is (
+        False
     )
     assert any(
-        "Handles Condensation Requests: False" in record.message
-        for record in caplog.records
+        "event-stream or resume bug" in record.message for record in caplog.records
     )
+
+
+def test_request_condensation_without_condenser_logs_ctx_warning(caplog):
+    convo = _conversation(RaisingLLM(), None)
+
+    handled = request_condensation(
+        LLMContextWindowExceedError(), convo.state, convo.agent, lambda e: None
+    )
+
+    assert handled is False
+    messages = "\n".join(record.message for record in caplog.records)
+    assert "CONTEXT WINDOW EXCEEDED ERROR" in messages
+    assert "no condenser is configured" in messages
+    assert "Condenser: None" in messages
+    assert "test-model" in messages
+
+
+def test_request_condensation_with_non_handling_condenser_logs_ctx_warning(caplog):
+    convo = _conversation(RaisingLLM(), NoHandlesRequestsCondenser())
+
+    handled = request_condensation(
+        LLMContextWindowExceedError(), convo.state, convo.agent, lambda e: None
+    )
+
+    assert handled is False
+    messages = "\n".join(record.message for record in caplog.records)
+    assert "does not handle condensation requests" in messages
+    assert "NoHandlesRequestsCondenser" in messages
+    assert "Handles Condensation Requests: False" in messages
 
 
 # ---------------------------------------------------------------------------
@@ -330,50 +262,79 @@ def test_agent_logs_warning_with_non_handling_condenser_on_ctx_exceeded(
 # ---------------------------------------------------------------------------
 
 
-def test_step_resolves_runtime_metadata_before_condensation(monkeypatch):
-    llm = PreflightLLM(route_limit=262144)
-    agent = Agent(llm=llm, tools=[], condenser=HandlesRequestsCondenser())
-    convo = Conversation(agent=agent)
-    convo._ensure_agent_ready()
+class LimitRecordingCondenser(CondenserBase):
+    seen_limits: list[int | None] = Field(default_factory=list)
 
-    observed = {}
-    original = agent_mod.prepare_llm_messages
+    def condense(self, view: View, agent_llm: LLM | None = None) -> View | Condensation:
+        assert agent_llm is not None
+        self.seen_limits.append(agent_llm.effective_max_input_tokens)
+        return view
 
-    def spy(view, *, condenser=None, llm=None):
-        assert llm is not None
-        observed["resolved"] = llm.resolved_runtime_metadata is not None
-        observed["limit"] = llm.effective_max_input_tokens
-        return original(view, condenser=condenser, llm=llm)
 
-    monkeypatch.setattr(agent_mod, "prepare_llm_messages", spy)
+def test_condense_resolves_runtime_metadata_first():
+    condenser = LimitRecordingCondenser()
+    convo = _conversation(PreflightLLM(route_limit=262144), condenser)
 
-    agent.step(convo, on_event=lambda e: None)
-
-    # Resolution must have run before prepare_llm_messages so the condenser /
-    # condensation logic sees the route-aware context window on the first step.
-    assert observed.get("resolved") is True
-    assert observed.get("limit") == 262144
+    assert condense_if_needed(convo.state, convo.agent, lambda e: None) is False
+    assert condenser.seen_limits == [262144]
 
 
 @pytest.mark.asyncio
-async def test_astep_resolves_runtime_metadata_before_condensation(monkeypatch):
-    llm = PreflightLLM(route_limit=262144)
-    agent = Agent(llm=llm, tools=[], condenser=HandlesRequestsCondenser())
-    convo = Conversation(agent=agent)
-    convo._ensure_agent_ready()
+async def test_acondense_resolves_runtime_metadata_first():
+    condenser = LimitRecordingCondenser()
+    convo = _conversation(PreflightLLM(route_limit=262144), condenser)
 
-    observed = {}
-    original = agent_mod.aprepare_llm_messages
+    assert await acondense_if_needed(convo.state, convo.agent, lambda e: None) is False
+    assert condenser.seen_limits == [262144]
 
-    async def spy(view, *, condenser=None, llm=None):
-        assert llm is not None
-        observed["resolved"] = llm.resolved_runtime_metadata is not None
-        observed["limit"] = llm.effective_max_input_tokens
-        return await original(view, condenser=condenser, llm=llm)
 
-    monkeypatch.setattr(agent_mod, "aprepare_llm_messages", spy)
+# ---------------------------------------------------------------------------
+# Condensation is a step of its own, and waits for pending actions.
+# ---------------------------------------------------------------------------
 
-    await agent.astep(convo, on_event=lambda e: None)
 
-    assert observed.get("resolved") is True
-    assert observed.get("limit") == 262144
+class AlwaysCondenses(CondenserBase):
+    def condense(self, view: View, agent_llm: LLM | None = None) -> View | Condensation:
+        return Condensation(
+            forgotten_event_ids=set(), summary="earlier work", llm_response_id="r1"
+        )
+
+
+def test_condensation_replaces_the_agent_step():
+    llm = RaisingLLM()  # would raise if the agent sampled the LLM
+    convo = _conversation(llm, AlwaysCondenses())
+    convo.max_iteration_per_run = 1
+    convo.send_message("hi")
+
+    convo.run()
+
+    assert any(isinstance(e, Condensation) for e in convo.state.events)
+    assert not any(isinstance(e, CondensationRequest) for e in convo.state.events)
+
+
+class PendingAction(Action):
+    command: str
+
+
+def test_no_condensation_while_actions_are_pending():
+    convo = _conversation(RaisingLLM(), AlwaysCondenses())
+    convo._on_event(
+        ActionEvent(
+            source="agent",
+            thought=[TextContent(text="run it")],
+            action=PendingAction(command="ls"),
+            tool_name="terminal",
+            tool_call_id="call_1",
+            tool_call=MessageToolCall(
+                id="call_1",
+                name="terminal",
+                arguments='{"command": "ls"}',
+                origin="completion",
+            ),
+            llm_response_id="response_1",
+        )
+    )
+    seen: list = []
+
+    assert condense_if_needed(convo.state, convo.agent, seen.append) is False
+    assert seen == []
