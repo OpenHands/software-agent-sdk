@@ -4329,7 +4329,7 @@ class ACPAgent(AgentBase):
         # extensions to MessageEvent.extended_content; MessageEvent.to_llm_message()
         # merges those extensions with the user text.
         prompt_blocks: list[Any] | None = None
-        for event in reversed(list(state.events)):
+        for event in state.walk_back():
             if isinstance(event, MessageEvent) and event.source == "user":
                 prompt_blocks = self._build_acp_prompt(event)
                 if prompt_blocks:
@@ -4512,7 +4512,7 @@ class ACPAgent(AgentBase):
             if prompt_blocks:
                 conversation._signal_pickup([prompt_message.id])
         else:
-            for event in reversed(list(state.events)):
+            for event in state.walk_back():
                 if isinstance(event, MessageEvent) and event.source == "user":
                     prompt_blocks = self._build_acp_prompt(event)
                     if prompt_blocks:

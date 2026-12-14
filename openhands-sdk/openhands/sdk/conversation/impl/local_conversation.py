@@ -920,12 +920,34 @@ class LocalConversation(BaseConversation):
 
     def _latest_acp_prompt_message_id(self) -> str | None:
         """Id of the most recent ACP prompt message, or None if there is none."""
-        acp_prompt_messages = [
-            event
-            for event in self._state.active_branch()
-            if _is_acp_prompt_message(event)
-        ]
-        return acp_prompt_messages[-1].id if acp_prompt_messages else None
+        return next(
+            (
+                event.id
+                for event in self._state.walk_back()
+                if _is_acp_prompt_message(event)
+            ),
+            None,
+        )
+
+    def _next_acp_prompt_message(self, cursor: EventID | None) -> MessageEvent | None:
+        """The oldest ACP prompt message after ``cursor`` on the active branch.
+
+        Reads back only as far as the cursor. With no cursor, or one no longer
+        on the branch, it is the branch's first prompt message.
+        """
+        oldest_newer: MessageEvent | None = None
+        for event in self._state.walk_back():
+            if event.id == cursor:
+                return oldest_newer
+            if _is_acp_prompt_message(event):
+                oldest_newer = event
+        if cursor is not None:
+            logger.info(
+                "ACP prompt cursor %s no longer exists; "
+                "restarting from first available prompt",
+                cursor,
+            )
+        return oldest_newer
 
     def _budget_exceeded_detail(self) -> str | None:
         """Error detail if the run has hit its cost budget, else None.
@@ -3261,45 +3283,9 @@ class LocalConversation(BaseConversation):
                         )
 
                     if isinstance(self.agent, ACPAgent):
-                        # Re-scan prompt messages under the lock each time we need
-                        # the latest tail; the list is usually tiny, and correctness
-                        # is more important than caching stale prompt snapshots.
-
-                        acp_prompt_messages = [
-                            event
-                            for event in self._state.active_branch()
-                            if _is_acp_prompt_message(event)
-                        ]
-                        if last_acp_prompt_user_message_id is None:
-                            acp_step_user_message = (
-                                acp_prompt_messages[0] if acp_prompt_messages else None
-                            )
-                        else:
-                            last_prompt_index = next(
-                                (
-                                    index
-                                    for index, event in enumerate(acp_prompt_messages)
-                                    if event.id == last_acp_prompt_user_message_id
-                                ),
-                                None,
-                            )
-                            if last_prompt_index is None:
-                                logger.info(
-                                    "ACP prompt cursor %s no longer exists; "
-                                    "restarting from first available prompt",
-                                    last_acp_prompt_user_message_id,
-                                )
-                                acp_step_user_message = (
-                                    acp_prompt_messages[0]
-                                    if acp_prompt_messages
-                                    else None
-                                )
-                            else:
-                                acp_step_user_message = (
-                                    acp_prompt_messages[last_prompt_index + 1]
-                                    if last_prompt_index + 1 < len(acp_prompt_messages)
-                                    else None
-                                )
+                        acp_step_user_message = self._next_acp_prompt_message(
+                            last_acp_prompt_user_message_id
+                        )
                         acp_step_user_message_id = (
                             acp_step_user_message.id
                             if acp_step_user_message is not None

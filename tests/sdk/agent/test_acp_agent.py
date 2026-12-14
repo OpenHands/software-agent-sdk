@@ -1879,6 +1879,45 @@ class TestACPAgentStep:
         assert isinstance(events[0].action, FinishAction)
         assert events[0].action.message == "The answer is 4"
 
+    def test_step_reads_back_only_to_the_latest_user_message(self, tmp_path):
+        agent = _make_agent()
+        conversation = self._make_conversation_with_message(tmp_path, "first")
+        state = conversation.state
+        for i in range(200):
+            state.events.append(
+                MessageEvent(
+                    source="agent",
+                    llm_message=Message(
+                        role="assistant", content=[TextContent(text=f"a{i}")]
+                    ),
+                )
+            )
+        state.events.append(
+            MessageEvent(
+                source="user",
+                llm_message=Message(role="user", content=[TextContent(text="last")]),
+            )
+        )
+        state.events._event_cache.clear()
+        reads: list[int] = []
+        read = state.events._read_event
+
+        def counted(idx, path):
+            reads.append(idx)
+            return read(idx, path)
+
+        state.events._read_event = counted
+        agent._client = _OpenHandsACPBridge()
+        agent._conn = MagicMock()
+        agent._session_id = "test-session"
+        mock_executor = MagicMock()
+        mock_executor.run_async = lambda _coro, **_kwargs: None
+        agent._executor = mock_executor
+
+        agent.step(conversation, on_event=lambda _: None)
+
+        assert len(reads) < 10, len(reads)
+
     @staticmethod
     def _wire_passthrough_mocks(agent: ACPAgent) -> None:
         """Wire mock ACP internals that relay prompt() calls through asyncio."""
