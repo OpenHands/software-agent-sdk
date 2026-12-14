@@ -506,7 +506,7 @@ def _default_llm_settings() -> LLM:
 _RequestT = TypeVar("_RequestT")
 
 type AgentKind = Literal["openhands", "llm", "acp"]
-AGENT_SETTINGS_SCHEMA_VERSION = 10
+AGENT_SETTINGS_SCHEMA_VERSION = 11
 CONVERSATION_SETTINGS_SCHEMA_VERSION = 1
 
 _RUNTIME_SECTION_METADATA = SettingsSectionMetadata(
@@ -782,6 +782,29 @@ def _migrate_agent_settings_v9_to_v10(payload: dict[str, Any]) -> dict[str, Any]
     if isinstance(mcp_config, Mapping):
         migrated["mcp_config"] = drop_mcp_servers_without_endpoint(mcp_config)
     migrated["schema_version"] = 10
+    return migrated
+
+
+def _rename_log_completions(llm: Any) -> Any:
+    if not isinstance(llm, Mapping) or "log_completions" not in llm:
+        return llm
+    renamed = dict(llm)
+    legacy = renamed.pop("log_completions")
+    renamed.setdefault("log_completions_to_file", legacy)
+    return renamed
+
+
+def _migrate_agent_settings_v10_to_v11(payload: dict[str, Any]) -> dict[str, Any]:
+    """Move the removed ``llm.log_completions`` key to ``log_completions_to_file``."""
+    migrated = dict(payload)
+    if "llm" in migrated:
+        migrated["llm"] = _rename_log_completions(migrated["llm"])
+    profile_llms = migrated.get("meta_profile_llms")
+    if isinstance(profile_llms, Mapping):
+        migrated["meta_profile_llms"] = {
+            name: _rename_log_completions(llm) for name, llm in profile_llms.items()
+        }
+    migrated["schema_version"] = 11
     return migrated
 
 
@@ -1114,6 +1137,7 @@ _AGENT_SETTINGS_MIGRATIONS: dict[int, PersistedSettingsMigrator] = {
     7: _migrate_agent_settings_v7_to_v8,
     8: _migrate_agent_settings_v8_to_v9,
     9: _migrate_agent_settings_v9_to_v10,
+    10: _migrate_agent_settings_v10_to_v11,
 }
 _REQUEST_AGENT_SETTINGS_MIGRATIONS: dict[int, PersistedSettingsMigrator] = {
     **_AGENT_SETTINGS_MIGRATIONS,
@@ -1206,6 +1230,22 @@ class ConversationSettings(BaseModel):
         json_schema_extra={
             SETTINGS_METADATA_KEY: SettingsFieldMetadata(
                 label="Max iterations",
+                prominence=SettingProminence.MAJOR,
+            ).model_dump()
+        },
+    )
+    max_budget_per_run: float | None = Field(
+        default=None,
+        gt=0,
+        description=(
+            "Default maximum accumulated LLM cost, in USD, for new "
+            "conversations. Each new conversation stops once its cost reaches "
+            "it. Changing it does not affect existing conversations. Leave "
+            "empty for no limit."
+        ),
+        json_schema_extra={
+            SETTINGS_METADATA_KEY: SettingsFieldMetadata(
+                label="Default budget per conversation (USD)",
                 prominence=SettingProminence.MAJOR,
             ).model_dump()
         },
@@ -1447,6 +1487,7 @@ class ConversationSettings(BaseModel):
         payload.setdefault("confirmation_policy", self._build_confirmation_policy())
         payload.setdefault("security_analyzer", self._build_security_analyzer())
         payload.setdefault("max_iterations", self.max_iterations)
+        payload.setdefault("max_budget_per_run", self.max_budget_per_run)
         return payload
 
     def create_request(

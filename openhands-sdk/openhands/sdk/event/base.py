@@ -126,7 +126,7 @@ class LLMConvertibleEvent(Event, ABC):
                 # This happens when function calling happens
                 batch_events: list[ActionEvent] = [event]
                 batch_errors: list[AgentErrorEvent] = []
-                response_id = event.llm_response_id
+                response_id = event.llm_batch_id
 
                 # Look ahead for related events. A call that failed validation is
                 # persisted as ActionEvent(action=None) immediately followed by its
@@ -136,14 +136,18 @@ class LLMConvertibleEvent(Event, ABC):
                     event = events[j]
                     previous = batch_events[-1]
                     if isinstance(event, ActionEvent):
-                        if event.llm_response_id != response_id:
+                        if event.llm_batch_id != response_id:
                             break
                         batch_events.append(event)
                     elif (
                         isinstance(event, AgentErrorEvent)
                         and events[j - 1] is previous
                         and previous.action is None
-                        and event.tool_call_id == previous.tool_call_id
+                        and (
+                            event.action_id == previous.id
+                            if event.action_id is not None
+                            else event.tool_call_id == previous.tool_call_id
+                        )
                     ):
                         batch_errors.append(event)
                     else:

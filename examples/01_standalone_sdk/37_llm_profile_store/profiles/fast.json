@@ -16,7 +16,7 @@
   "drop_params": true,
   "disable_stop_word": false,
   "caching_prompt": true,
-  "log_completions": false,
+  "log_completions_to_file": false,
   "log_completions_folder": "logs/completions",
   "native_tool_calling": true,
   "reasoning_effort": "high",
