@@ -237,9 +237,31 @@ def test_message_posts_to_member_conversation(tmp_path, status, attention):
         "role": "user",
         "content": [{"type": "text", "text": "Also add docs"}],
         "run": True,
+        "delivery": "queue",
         "sender_conversation_id": state.id.hex,
     }
     assert observation.conversation_id == conversation["conversation_id"]
+    assert "when its current turn ends" in observation.text
+
+
+def test_message_now_steers_the_running_worker(tmp_path):
+    conversation = _conversation("running", "working")
+    server = _Server([conversation])
+    executor = MessageWorkerExecutor(
+        _conv_state(tmp_path), transport=httpx.MockTransport(server)
+    )
+
+    observation = executor(
+        MessageWorkerAction(
+            conversation_id=conversation["conversation_id"],
+            message="Stop, wrong branch",
+            when="now",
+        )
+    )
+
+    assert not observation.is_error, observation.text
+    (post,) = server.posts()
+    assert json.loads(post.content)["delivery"] == "steer"
     assert "a run was requested" in observation.text
 
 
@@ -261,7 +283,7 @@ def test_message_timeout_says_not_to_resend(tmp_path):
     assert "Do not send it again" in observation.text
 
 
-def test_message_refuses_conversation_waiting_for_confirmation(tmp_path):
+def test_message_now_refuses_conversation_waiting_for_confirmation(tmp_path):
     """Running it would approve the pending action, so nothing is sent."""
     conversation = _conversation("waiting_for_confirmation", "needs_you")
     server = _Server([conversation])
@@ -271,13 +293,34 @@ def test_message_refuses_conversation_waiting_for_confirmation(tmp_path):
 
     observation = executor(
         MessageWorkerAction(
-            conversation_id=conversation["conversation_id"], message="go ahead"
+            conversation_id=conversation["conversation_id"],
+            message="go ahead",
+            when="now",
         )
     )
 
     assert observation.is_error
     assert "would approve that action" in observation.text
     assert server.posts() == []
+
+
+def test_message_after_turn_waits_for_a_pending_approval(tmp_path):
+    """A queued message approves nothing; the server holds it for the turn."""
+    conversation = _conversation("waiting_for_confirmation", "needs_you")
+    server = _Server([conversation])
+    executor = MessageWorkerExecutor(
+        _conv_state(tmp_path), transport=httpx.MockTransport(server)
+    )
+
+    observation = executor(
+        MessageWorkerAction(
+            conversation_id=conversation["conversation_id"], message="next"
+        )
+    )
+
+    assert not observation.is_error, observation.text
+    (post,) = server.posts()
+    assert json.loads(post.content)["delivery"] == "queue"
 
 
 @pytest.mark.parametrize("status", ["paused", "error", "stuck"])

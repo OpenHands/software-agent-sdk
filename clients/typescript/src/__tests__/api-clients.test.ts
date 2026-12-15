@@ -3069,6 +3069,41 @@ describe('Auxiliary API clients', () => {
     );
   });
 
+  it('ConversationClient sends a delivery and edits the message queue', async () => {
+    global.fetch = vi.fn().mockImplementation(() =>
+      Promise.resolve(
+        new Response(JSON.stringify({ success: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      )
+    ) as typeof fetch;
+
+    const client = new ConversationClient({ host: 'http://example.com' });
+    await client.sendEvent('c1', { role: 'user', content: [] }, { run: true, delivery: 'queue' });
+    await client.removeQueuedMessage('c1', 'q 1');
+    await client.sendQueuedMessageNow('c1', 'q2');
+
+    expect(global.fetch).toHaveBeenNthCalledWith(
+      1,
+      'http://example.com/api/conversations/c1/events',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ role: 'user', content: [], run: true, delivery: 'queue' }),
+      })
+    );
+    expect(global.fetch).toHaveBeenNthCalledWith(
+      2,
+      'http://example.com/api/conversations/c1/queued_messages/q%201',
+      expect.objectContaining({ method: 'DELETE' })
+    );
+    expect(global.fetch).toHaveBeenNthCalledWith(
+      3,
+      'http://example.com/api/conversations/c1/queued_messages/q2/send_now',
+      expect.objectContaining({ method: 'POST' })
+    );
+  });
+
   it('ConversationClient wraps agent-canvas conversation endpoints', async () => {
     global.fetch = vi.fn().mockImplementation(() =>
       Promise.resolve(

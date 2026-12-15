@@ -365,6 +365,28 @@ def _message_while_tool_runs(conversation: BaseConversation) -> dict[str, Any]:
     return {"run_returned": not runner.is_alive()}
 
 
+def _queue_while_tool_runs(conversation: BaseConversation) -> dict[str, Any]:
+    TOOL_ENTERED.clear()
+    TOOL_RELEASED.clear()
+    conversation.send_message("Echo slowly.")
+    runner = threading.Thread(target=conversation.run, daemon=True)
+    runner.start()
+    try:
+        assert TOOL_ENTERED.wait(timeout=10), "the tool never started"
+        conversation.send_message("Answer this next turn.", delivery="queue")
+        removed_missing = conversation.remove_queued_message("missing")
+        sent_missing = conversation.send_queued_message_now("missing")
+    finally:
+        TOOL_RELEASED.set()
+        runner.join(timeout=10)
+    return {
+        "run_returned": not runner.is_alive(),
+        "removed_missing": removed_missing,
+        "sent_missing": sent_missing,
+        "queued_after_run": len(conversation.state.queued_messages),
+    }
+
+
 SCENARIOS: dict[str, Scenario] = {
     "run_with_tool_call": Scenario(
         drive=_run_with_tool,
@@ -503,6 +525,17 @@ SCENARIOS: dict[str, Scenario] = {
         drive=_message_while_tool_runs,
         script=[_echo_call("call_1", text=BLOCK_TEXT), _reply("Done.")],
         covers=frozenset({"send_message"}),
+    ),
+    "queue_while_tool_runs": Scenario(
+        drive=_queue_while_tool_runs,
+        script=[
+            _echo_call("call_1", text=BLOCK_TEXT),
+            _reply("Done."),
+            _reply("Answered."),
+        ],
+        covers=frozenset(
+            {"send_message", "remove_queued_message", "send_queued_message_now"}
+        ),
     ),
     "condense_without_condenser": Scenario(
         drive=_condense_without_condenser,

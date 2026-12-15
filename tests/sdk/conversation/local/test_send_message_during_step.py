@@ -273,3 +273,162 @@ async def test_arun_message_queued_before_interrupt_follows_the_cancelled_call(
     assert trace[-1] == "user:follow-up"
     assert trace.index("AgentErrorEvent") < trace.index("user:follow-up")
     assert conversation.state.execution_status == ConversationExecutionStatus.PAUSED
+
+
+def _queued_texts(conversation: LocalConversation) -> list[str]:
+    texts = []
+    for queued in conversation.state.queued_messages:
+        content = queued.message.content[0]
+        assert isinstance(content, TextContent)
+        texts.append(content.text)
+    return texts
+
+
+def _queue_during_tool(conversation: LocalConversation, *texts: str) -> float:
+    assert GATE.started.wait(TOOL_TIMEOUT_SECS)
+    start = time.monotonic()
+    for text in texts:
+        conversation.send_message(text, delivery="queue")
+    return time.monotonic() - start
+
+
+def test_run_queued_messages_wait_for_the_turn_and_start_one_turn_each(tmp_path):
+    llm = TestLLM.from_messages(
+        [_tool_call_message(), _text("answered"), _text("one"), _text("two")]
+    )
+    conversation = _conversation(tmp_path, llm)
+    conversation.send_message("start")
+    runner, errors = _run_in_thread(conversation)
+
+    elapsed = _queue_during_tool(conversation, "q1", "q2")
+
+    GATE.release.set()
+    runner.join(TOOL_TIMEOUT_SECS)
+    assert not errors
+    assert elapsed < SEND_BUDGET_SECS
+    assert _trace(conversation) == [
+        "user:start",
+        "ActionEvent",
+        "ObservationEvent",
+        "agent:answered",
+        "user:q1",
+        "agent:one",
+        "user:q2",
+        "agent:two",
+    ]
+    assert conversation.state.queued_messages == []
+    assert conversation.state.execution_status == ConversationExecutionStatus.FINISHED
+
+
+@pytest.mark.asyncio
+async def test_arun_queued_message_starts_the_next_turn(tmp_path):
+    llm = TestLLM.from_messages([_tool_call_message(), _text("answered"), _text("one")])
+    conversation = _conversation(tmp_path, llm)
+    conversation.send_message("start")
+
+    async def queue() -> None:
+        await asyncio.to_thread(_queue_during_tool, conversation, "q1")
+        GATE.release.set()
+
+    await asyncio.gather(conversation.arun(), queue())
+
+    assert _trace(conversation) == [
+        "user:start",
+        "ActionEvent",
+        "ObservationEvent",
+        "agent:answered",
+        "user:q1",
+        "agent:one",
+    ]
+    assert conversation.state.queued_messages == []
+
+
+def test_queue_with_no_turn_in_progress_sends_now(tmp_path):
+    conversation = _conversation(tmp_path, TestLLM.from_messages([_text("unused")]))
+
+    assert conversation.queue_message("hello") is None
+
+    assert _trace(conversation) == ["user:hello"]
+    assert conversation.state.queued_messages == []
+
+
+def test_run_queued_message_is_held_when_the_turn_fails(tmp_path):
+    llm = _GatedLLM.from_messages([_text("unused")])
+    conversation = _conversation(tmp_path, llm)
+    conversation.send_message("start")
+    runner, errors = _run_in_thread(conversation)
+
+    _queue_during_tool(conversation, "later")
+
+    GATE.release.set()
+    runner.join(TOOL_TIMEOUT_SECS)
+    assert len(errors) == 1 and isinstance(errors[0], ConversationRunError)
+    assert "user:later" not in _trace(conversation)
+    assert _queued_texts(conversation) == ["later"]
+    assert conversation.state.execution_status == ConversationExecutionStatus.ERROR
+
+
+def test_run_queued_message_removed_or_sent_now_during_a_step(tmp_path):
+    llm = TestLLM.from_messages([_tool_call_message(), _text("answered")])
+    conversation = _conversation(tmp_path, llm)
+    conversation.send_message("start")
+    runner, errors = _run_in_thread(conversation)
+    assert GATE.started.wait(TOOL_TIMEOUT_SECS)
+    dropped = conversation.queue_message("drop me")
+    sent = conversation.queue_message("now please")
+    assert dropped is not None and sent is not None
+
+    assert conversation.state.queued_messages == []
+    assert [q.id for q in conversation.queued_messages] == [dropped.id, sent.id]
+
+    start = time.monotonic()
+    assert conversation.remove_queued_message(dropped.id)
+    assert [q.id for q in conversation.queued_messages] == [sent.id]
+    assert conversation.send_queued_message_now(sent.id)
+    assert conversation.queued_messages == []
+    assert not conversation.remove_queued_message(dropped.id)
+    assert not conversation.remove_queued_message("no-such-id")
+    elapsed = time.monotonic() - start
+
+    GATE.release.set()
+    runner.join(TOOL_TIMEOUT_SECS)
+    assert not errors
+    assert elapsed < SEND_BUDGET_SECS
+    assert _trace(conversation) == [
+        "user:start",
+        "ActionEvent",
+        "ObservationEvent",
+        "user:now please",
+        "agent:answered",
+    ]
+    assert conversation.state.queued_messages == []
+
+
+def test_queued_messages_survive_reload(tmp_path):
+    llm = TestLLM.from_messages([_text("unused")])
+    agent = Agent(llm=llm, tools=[Tool(name=_StepHoldTool.name)])
+    conversation = Conversation(
+        agent=agent,
+        workspace=str(tmp_path),
+        persistence_dir=str(tmp_path / "conversations"),
+        visualizer=None,
+    )
+    assert isinstance(conversation, LocalConversation)
+    with conversation.state:
+        conversation.state.transition(ConversationExecutionStatus.RUNNING, "test")
+    queued = conversation.queue_message("after restart")
+    assert queued is not None
+    conversation_id = conversation.id
+    conversation.close()
+
+    reloaded = Conversation(
+        agent=agent,
+        workspace=str(tmp_path),
+        persistence_dir=str(tmp_path / "conversations"),
+        conversation_id=conversation_id,
+        visualizer=None,
+    )
+
+    assert isinstance(reloaded, LocalConversation)
+    assert [q.id for q in reloaded.state.queued_messages] == [queued.id]
+    assert _queued_texts(reloaded) == ["after restart"]

@@ -15,6 +15,7 @@ from openhands.sdk.conversation.conversation_stats import ConversationStats
 from openhands.sdk.conversation.event_store import ROOT_PARENT_ID, EventLog
 from openhands.sdk.conversation.fifo_lock import FIFOLock
 from openhands.sdk.conversation.persistence_const import BASE_STATE, EVENTS_DIR
+from openhands.sdk.conversation.queued_message import QueuedMessage
 from openhands.sdk.conversation.secret_registry import SecretRegistry
 from openhands.sdk.conversation.types import (
     ConversationCallbackType,
@@ -252,6 +253,16 @@ class ConversationState(OpenHandsModel):
             "Updated when user messages are emitted so Agent.step can pop "
             "blocked_messages without scanning the event log. If None, "
             "hook-blocked checks are skipped (legacy conversations)."
+        ),
+    )
+
+    queued_messages: list[QueuedMessage] = Field(
+        default_factory=list,
+        description=(
+            "User messages sent with delivery 'queue' while the agent was "
+            "working, oldest first. When a turn finishes, the first one starts "
+            "the next turn. They stay here, unsent, if the turn ends any other "
+            "way (paused, error, waiting for approval or for an answer)."
         ),
     )
 

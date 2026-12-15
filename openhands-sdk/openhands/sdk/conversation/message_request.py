@@ -3,6 +3,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field
 
+from openhands.sdk.conversation.queued_message import MessageDelivery
 from openhands.sdk.llm.message import ImageContent, Message, TextContent
 
 
@@ -14,6 +15,23 @@ class SendMessageRequest(BaseModel):
     run: bool = Field(
         default=False,
         description="Whether the agent loop should automatically run if not running",
+    )
+    delivery: MessageDelivery = Field(
+        default="steer",
+        description=(
+            "When a message sent while the agent is working reaches it. "
+            "`steer` (default): after the current step, inside the running "
+            "turn. ACP agents (Claude Code, Codex, Gemini CLI) cannot take a "
+            "message mid-turn, so for them `steer` cancels the running prompt "
+            "and starts a new one with the message: it acts as `interrupt`. "
+            "`queue`: after the whole turn ends; the message waits in the "
+            "conversation's `queued_messages` and starts the next turn, one "
+            "message per turn, and stays there if the turn ends without "
+            "finishing (paused, error, waiting for approval or an answer). "
+            "With no turn in progress it is sent at once, like `steer`. "
+            "`interrupt`: now; the running step is cancelled first, as "
+            "POST /interrupt does."
+        ),
     )
     sender_conversation_id: UUID | None = Field(
         default=None,

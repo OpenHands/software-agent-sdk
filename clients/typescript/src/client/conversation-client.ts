@@ -21,6 +21,7 @@ import type {
   ConversationSearchRequest,
   ConversationSearchResponse,
   ForkConversationRequest,
+  MessageDelivery,
   NavigateConversationRequest,
   SetConfirmationPolicyRequest,
   SetSecurityAnalyzerRequest,
@@ -71,6 +72,8 @@ export interface CreateConversationPayload {
 
 export interface SendConversationEventOptions {
   run?: boolean;
+  /** When a working agent gets the message; the server default is `steer`. */
+  delivery?: MessageDelivery;
 }
 
 export class ConversationClient {
@@ -281,7 +284,32 @@ export class ConversationClient {
     await this.client.post(`/api/conversations/${conversationId}/events`, {
       ...event,
       ...(options.run === undefined ? {} : { run: options.run }),
+      ...(options.delivery === undefined ? {} : { delivery: options.delivery }),
     });
+  }
+
+  /**
+   * Drop a queued message before the agent gets it. The server answers 404
+   * when no message with that id is queued (already sent or removed).
+   */
+  async removeQueuedMessage(conversationId: string, queuedMessageId: string): Promise<Success> {
+    const response = await this.client.delete<Success>(
+      `/api/conversations/${conversationId}/queued_messages/${encodeURIComponent(queuedMessageId)}`
+    );
+    return response.data;
+  }
+
+  /**
+   * Stop waiting for the turn to end and send a queued message now, as
+   * `steer` would; the agent runs if it was not running. 404 when no message
+   * with that id is queued.
+   */
+  async sendQueuedMessageNow(conversationId: string, queuedMessageId: string): Promise<Success> {
+    const response = await this.client.post<Success>(
+      `/api/conversations/${conversationId}/queued_messages/${encodeURIComponent(queuedMessageId)}/send_now`,
+      {}
+    );
+    return response.data;
   }
 
   /**

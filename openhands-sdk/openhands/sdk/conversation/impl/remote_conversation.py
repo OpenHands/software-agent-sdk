@@ -31,6 +31,7 @@ from openhands.sdk.conversation.exceptions import (
     RemoteConversationValueError,
     WebSocketConnectionError,
 )
+from openhands.sdk.conversation.queued_message import MessageDelivery, QueuedMessage
 from openhands.sdk.conversation.secret_registry import (
     SecretRegistry,
     SecretValue,
@@ -718,6 +719,14 @@ class RemoteState(ConversationStateProtocol):
         """Names of progressive-disclosure skills explicitly invoked."""
         info = self._get_conversation_info()
         return info.get("invoked_skills", [])
+
+    @property
+    def queued_messages(self) -> list[QueuedMessage]:
+        """Messages waiting for the current turn to end."""
+        info = self._get_conversation_info()
+        return [
+            QueuedMessage.model_validate(q) for q in info.get("queued_messages", [])
+        ]
 
     @property
     def agent(self):
@@ -1419,7 +1428,12 @@ class RemoteConversation(BaseConversation):
         )
 
     @observe(name="conversation.send_message")
-    def send_message(self, message: str | Message, sender: str | None = None) -> None:
+    def send_message(
+        self,
+        message: str | Message,
+        sender: str | None = None,
+        delivery: MessageDelivery = "steer",
+    ) -> None:
         if isinstance(message, str):
             message = Message(role="user", content=[TextContent(text=message)])
         assert message.role == "user", (
@@ -1432,12 +1446,33 @@ class RemoteConversation(BaseConversation):
         }
         if sender is not None:
             payload["sender"] = sender
+        if delivery != "steer":
+            payload["delivery"] = delivery
         _send_request(
             self._client,
             "POST",
             f"{CONVERSATIONS_PATH}/{self._id}/events",
             json=payload,
         )
+
+    def remove_queued_message(self, queued_message_id: str) -> bool:
+        return self._change_queued_message(
+            "DELETE", f"queued_messages/{queued_message_id}"
+        )
+
+    def send_queued_message_now(self, queued_message_id: str) -> bool:
+        return self._change_queued_message(
+            "POST", f"queued_messages/{queued_message_id}/send_now"
+        )
+
+    def _change_queued_message(self, method: str, path: str) -> bool:
+        response = _send_request(
+            self._client,
+            method,
+            f"{CONVERSATIONS_PATH}/{self._id}/{path}",
+            acceptable_status_codes={404},
+        )
+        return response.status_code != 404
 
     @observe(name="conversation.run")
     def run(

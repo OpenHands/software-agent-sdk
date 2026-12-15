@@ -16,6 +16,7 @@ async def fail_message(
     message: Message,
     run: bool = False,
     _from_goal_loop: bool = False,
+    delivery: str = "steer",
 ):
     error = RuntimeError("injected cyclic exception")
     error.__context__ = error

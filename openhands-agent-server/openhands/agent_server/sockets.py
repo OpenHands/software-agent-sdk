@@ -31,6 +31,7 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
+from pydantic import TypeAdapter
 from starlette.websockets import WebSocketState
 
 from openhands.agent_server.auth import authenticate
@@ -53,6 +54,7 @@ from openhands.agent_server.models import (
 )
 from openhands.agent_server.pub_sub import MaxSubscribersError, Subscriber
 from openhands.sdk import Event, Message
+from openhands.sdk.conversation.queued_message import MessageDelivery
 from openhands.sdk.event import StreamingDeltaEvent
 from openhands.sdk.event.conversation_state import (
     FULL_STATE_KEY,
@@ -64,6 +66,14 @@ from openhands.sdk.utils.paging import page_iterator
 conversation_sockets_router = APIRouter(prefix="/sockets", tags=["WebSockets"])
 bash_sockets_router = APIRouter(prefix="/sockets", tags=["WebSockets"])
 logger = logging.getLogger(__name__)
+
+
+_DELIVERY: TypeAdapter[MessageDelivery] = TypeAdapter(MessageDelivery)
+
+
+def inbound_delivery(data: dict) -> MessageDelivery:
+    """The ``delivery`` a client sent beside the message in a socket frame."""
+    return _DELIVERY.validate_python(data.get("delivery", "steer"))
 
 
 def _websocket_bearer_token(websocket: WebSocket) -> str | None:
@@ -341,7 +351,9 @@ async def events_socket(
                     continue
                 logger.info(f"Received message: {conversation_id}")
                 message = Message.model_validate(data)
-                await event_service.send_message(message, True)
+                await event_service.send_message(
+                    message, True, delivery=inbound_delivery(data)
+                )
             except WebSocketDisconnect:
                 logger.info("Event websocket disconnected")
                 return

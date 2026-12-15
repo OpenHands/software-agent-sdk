@@ -110,12 +110,25 @@ MARKETPLACE = ExperimentalFeatureDefinition(
     ),
 )
 
+# Read by clients only: the agent server accepts every message delivery anyway.
+MESSAGE_QUEUE = ExperimentalFeatureDefinition(
+    key="message_queue",
+    label="Queue messages",
+    description=(
+        "While the agent works, choose when your message reaches it: now, "
+        "after its current step (the default), or once it finishes the turn. "
+        "Queued messages wait above the message box, where you can edit, "
+        "send or remove them."
+    ),
+)
+
 EXPERIMENTAL_FEATURES: list[ExperimentalFeatureDefinition] = [
     ASK_USER,
     MESSAGE_EDITS,
     FACTORIES,
     PROJECTS,
     MARKETPLACE,
+    MESSAGE_QUEUE,
 ]
 
 

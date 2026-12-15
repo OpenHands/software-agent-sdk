@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast
 
 from openhands.sdk.conversation.conversation_stats import ConversationStats
 from openhands.sdk.conversation.events_list_base import EventsListBase
+from openhands.sdk.conversation.queued_message import MessageDelivery, QueuedMessage
 from openhands.sdk.conversation.secret_registry import SecretValue
 from openhands.sdk.conversation.types import (
     ConversationCallbackType,
@@ -93,6 +94,11 @@ class ConversationStateProtocol(Protocol):
     @property
     def invoked_skills(self) -> list[str]:
         """Names of progressive-disclosure skills explicitly invoked."""
+        ...
+
+    @property
+    def queued_messages(self) -> list[QueuedMessage]:
+        """Messages waiting for the current turn to end, oldest first."""
         ...
 
     @property
@@ -239,7 +245,12 @@ class BaseConversation(ABC):
     def conversation_stats(self) -> ConversationStats: ...
 
     @abstractmethod
-    def send_message(self, message: str | Message, sender: str | None = None) -> None:
+    def send_message(
+        self,
+        message: str | Message,
+        sender: str | None = None,
+        delivery: MessageDelivery = "steer",
+    ) -> None:
         """Send a message to the agent.
 
         Args:
@@ -249,8 +260,32 @@ class BaseConversation(ABC):
                    message origin in multi-agent scenarios. For example, when
                    one agent delegates to another, the sender can be set to
                    identify which agent is sending the message.
+            delivery: When a message sent while the agent works reaches it:
+                   ``"steer"`` (after the current step), ``"queue"`` (after
+                   the turn ends, held in ``state.queued_messages``) or
+                   ``"interrupt"`` (now, cancelling the running step). See
+                   :data:`~openhands.sdk.conversation.queued_message.MessageDelivery`.
         """
         ...
+
+    def remove_queued_message(self, queued_message_id: str) -> bool:
+        """Drop a queued message before it is sent.
+
+        Returns:
+            Whether a queued message with that id was found and removed.
+        """
+        raise NotImplementedError
+
+    def send_queued_message_now(self, queued_message_id: str) -> bool:
+        """Take a queued message out of the queue and steer it now.
+
+        Like ``send_message(..., delivery="steer")``: it reaches a running
+        agent after its current step; an idle conversation needs ``run()``.
+
+        Returns:
+            Whether a queued message with that id was found and sent.
+        """
+        raise NotImplementedError
 
     @abstractmethod
     def run(self) -> None:

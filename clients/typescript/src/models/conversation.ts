@@ -82,6 +82,12 @@ export interface ConversationInfo {
    */
   leaf_event_id?: string | null;
   /**
+   * Messages the user queued while the agent was working, oldest first. Each
+   * starts a turn after the current one finishes. Updated live through
+   * `queued_messages` state updates.
+   */
+  queued_messages?: QueuedMessage[];
+  /**
    * Provenance of the agent profile that launched this conversation.
    * Present when the conversation was started via `agent_profile_id`; absent
    * for conversations started directly with `agent` or `agent_settings`.
@@ -105,6 +111,27 @@ export type ACPConversationInfo = ConversationInfo & {
   agent: ACPAgentConfig;
 };
 
+/**
+ * When a message sent while the agent works reaches it.
+ *
+ * - `steer` (default): after the current step, inside the running turn. ACP
+ *   agents cannot take a message mid-turn, so for them `steer` cancels the
+ *   running prompt and starts a new one: it acts as `interrupt`.
+ * - `queue`: after the whole turn ends. The message waits in the
+ *   conversation's `queued_messages` and starts the next turn. With no turn
+ *   in progress it is sent at once.
+ * - `interrupt`: now; the running step is cancelled first.
+ */
+export type MessageDelivery = 'steer' | 'queue' | 'interrupt';
+
+/** A user message held until the agent finishes its current turn. */
+export interface QueuedMessage {
+  id: string;
+  message: Message;
+  sender?: string | null;
+  queued_at: string;
+}
+
 export interface SendMessageRequest {
   role: 'user';
   content: Array<{
@@ -113,6 +140,7 @@ export interface SendMessageRequest {
     image_urls?: string[];
   }>;
   run: boolean;
+  delivery?: MessageDelivery;
 }
 
 export interface ConfirmationResponseRequest {

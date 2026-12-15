@@ -8,6 +8,7 @@ import threading
 import uuid
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass
 from datetime import datetime
 from os import getenv
 from pathlib import Path, PurePath
@@ -24,6 +25,7 @@ from openhands.sdk.conversation.base import BaseConversation
 from openhands.sdk.conversation.cancellation import CancellationToken
 from openhands.sdk.conversation.event_store import ROOT_PARENT_ID, EventLog
 from openhands.sdk.conversation.exceptions import ConversationRunError
+from openhands.sdk.conversation.queued_message import MessageDelivery, QueuedMessage
 from openhands.sdk.conversation.secret_registry import SecretRegistry, SecretValue
 from openhands.sdk.conversation.state import (
     ConversationExecutionStatus,
@@ -174,6 +176,22 @@ ACP_INFLIGHT_PROMPT_USER_MESSAGE_ID = "acp_inflight_prompt_user_message_id"
 ACP_SUPERSEDE_INFLIGHT_PROMPT = "acp_supersede_inflight_prompt"
 _RUNTIME_MCP_TIMEOUT_SECS = 30
 _INBOX_POLL_SECS = 0.05
+_TURN_IN_PROGRESS: Final = frozenset(
+    {
+        ConversationExecutionStatus.RUNNING,
+        ConversationExecutionStatus.WAITING_FOR_CONFIRMATION,
+    }
+)
+"""Statuses in which a queued message waits for the turn to end."""
+
+
+@dataclass(frozen=True)
+class _QueueChange:
+    """Removal of a queued message, sending it now if ``send_now``."""
+
+    queued_message_id: str
+    send_now: bool
+
 
 ACP_STOP_HOOK_FEEDBACK_PREFIX = "[Stop hook feedback]"
 
@@ -441,7 +459,10 @@ class LocalConversation(BaseConversation):
         self._pause_requests = 0
         self._step_holds_state_lock = False
         # Messages sent while a step holds the state lock, saved when it ends.
-        self._inbox: list[tuple[Message, str | None]] = []
+        # Besides steered messages it holds queue additions and removals.
+        self._inbox: list[
+            tuple[Message, str | None] | QueuedMessage | _QueueChange
+        ] = []
         self._inbox_lock = threading.Lock()
         self._pause_pending = False
 
@@ -2636,7 +2657,12 @@ class LocalConversation(BaseConversation):
 
     @observe(name="conversation.send_message")
     @captured
-    def send_message(self, message: str | Message, sender: str | None = None) -> None:
+    def send_message(
+        self,
+        message: str | Message,
+        sender: str | None = None,
+        delivery: MessageDelivery = "steer",
+    ) -> None:
         """Send a message to the agent.
 
         Returns without waiting for a running step. A message sent while a
@@ -2649,7 +2675,146 @@ class LocalConversation(BaseConversation):
                    message origin in multi-agent scenarios. For example, when
                    one agent delegates to another, the sender can be set to
                    identify which agent is sending the message.
+            delivery: ``"steer"`` saves the message now; a running agent
+                   reads it after its current step. ``"queue"`` holds it
+                   until the current turn ends (see :meth:`queue_message`).
+                   ``"interrupt"`` calls :meth:`interrupt` first, then saves
+                   it; call :meth:`run` to continue.
         """
+        if delivery == "queue":
+            self.queue_message(message, sender)
+            return
+        if delivery == "interrupt":
+            self.interrupt()
+        message = self._prepare_user_message(message)
+        if self._park_or_lock_state(
+            lambda: self._inbox.append((message, sender)),
+        ):
+            return
+        try:
+            if not self._step_holds_state_lock:
+                self._drain_inbox()
+            self._append_user_message(message, sender)
+        finally:
+            self._state.release()
+
+    def queue_message(
+        self, message: str | Message, sender: str | None = None
+    ) -> QueuedMessage | None:
+        """Hold ``message`` until the agent finishes its current turn.
+
+        While a turn is in progress (running, or waiting for approval of an
+        action) the message joins ``state.queued_messages``. When the turn
+        finishes, the run loop sends the first queued message and starts the
+        next turn with it, one message per turn. If the turn ends another way
+        (paused, error, stuck, waiting for approval or for an answer to a
+        question) the messages stay queued and nothing is sent. With no turn in
+        progress the message is sent now, as with ``delivery="steer"``.
+
+        Returns:
+            The queued message, or ``None`` when it was sent now.
+        """
+        message = self._prepare_user_message(message)
+        queued = QueuedMessage(message=message, sender=sender)
+        if self._park_or_lock_state(lambda: self._inbox.append(queued)):
+            return queued
+        try:
+            if self._state.execution_status in _TURN_IN_PROGRESS:
+                self._add_to_queue(queued)
+                return queued
+            if not self._step_holds_state_lock:
+                self._drain_inbox()
+            self._append_user_message(message, sender)
+            return None
+        finally:
+            self._state.release()
+
+    @property
+    def queued_messages(self) -> list[QueuedMessage]:
+        """The queue as it is once the running step ends, oldest first.
+
+        ``state.queued_messages`` takes the messages queued, removed or sent
+        during a step only when that step ends; this includes them already.
+        """
+        with self._inbox_lock:
+            return self._queued_now()
+
+    def _queued_now(self) -> list[QueuedMessage]:
+        """See :attr:`queued_messages`; caller holds the inbox lock."""
+        queued = list(self._state.queued_messages)
+        for entry in self._inbox:
+            if isinstance(entry, QueuedMessage):
+                queued.append(entry)
+            elif isinstance(entry, _QueueChange):
+                queued = [q for q in queued if q.id != entry.queued_message_id]
+        return queued
+
+    def remove_queued_message(self, queued_message_id: str) -> bool:
+        return self._change_queue(_QueueChange(queued_message_id, send_now=False))
+
+    def send_queued_message_now(self, queued_message_id: str) -> bool:
+        return self._change_queue(_QueueChange(queued_message_id, send_now=True))
+
+    def _change_queue(self, change: _QueueChange) -> bool:
+        """Apply ``change`` now, or after the running step if it holds the lock.
+
+        A step can hold the lock for a whole tool call, so a change waits in
+        the inbox instead of blocking the caller; the answer then comes from
+        the queue as it will be once the inbox is drained.
+        """
+        found = False
+
+        def park() -> None:
+            nonlocal found
+            found = any(q.id == change.queued_message_id for q in self._queued_now())
+            if found:
+                self._inbox.append(change)
+
+        if self._park_or_lock_state(park):
+            return found
+        try:
+            if not self._step_holds_state_lock:
+                self._drain_inbox()
+            return self._apply_queue_change(change)
+        finally:
+            self._state.release()
+
+    def _apply_queue_change(self, change: _QueueChange) -> bool:
+        queued = self._take_queued(change.queued_message_id)
+        if queued is None:
+            return False
+        if change.send_now:
+            self._append_user_message(queued.message, queued.sender)
+        return True
+
+    def _take_queued(self, queued_message_id: str) -> QueuedMessage | None:
+        """Remove a queued message by id; caller holds the state lock."""
+        queued = self._state.queued_messages
+        found = next((q for q in queued if q.id == queued_message_id), None)
+        if found is not None:
+            self._state.queued_messages = [q for q in queued if q is not found]
+        return found
+
+    def _add_to_queue(self, queued: QueuedMessage) -> None:
+        with self._state:
+            self._state.queued_messages = [*self._state.queued_messages, queued]
+
+    def _start_next_queued_turn(self) -> bool:
+        """Send the first queued message as the next turn; caller holds the lock.
+
+        Returns whether there was one.
+        """
+        if not self._state.queued_messages:
+            return False
+        first, *rest = self._state.queued_messages
+        self._state.queued_messages = rest
+        self._append_user_message(first.message, first.sender)
+        self._state.transition(
+            ConversationExecutionStatus.RUNNING, "queued message starts a turn"
+        )
+        return True
+
+    def _prepare_user_message(self, message: str | Message) -> Message:
         # ACPAgent startup can take much longer than a normal send_message()
         # round-trip because it launches and initializes a subprocess-backed
         # session. Defer that work to run() so enqueueing the user message
@@ -2663,16 +2828,7 @@ class LocalConversation(BaseConversation):
         assert message.role == "user", (
             "Only user messages are allowed to be sent to the agent."
         )
-        if self._park_or_lock_state(
-            lambda: self._inbox.append((message, sender)),
-        ):
-            return
-        try:
-            if not self._step_holds_state_lock:
-                self._drain_inbox()
-            self._append_user_message(message, sender)
-        finally:
-            self._state.release()
+        return message
 
     def _park_or_lock_state(self, park: Callable[[], None]) -> bool:
         """Take the state lock, or run ``park`` if a step holds it.
@@ -2691,13 +2847,19 @@ class LocalConversation(BaseConversation):
                 return False
 
     def _drain_inbox(self) -> None:
-        """Save the queued messages in arrival order."""
+        """Save the messages sent during a step, in arrival order."""
         while True:
             with self._inbox_lock:
                 if not self._inbox:
                     return
-                message, sender = self._inbox.pop(0)
-            self._append_user_message(message, sender)
+                entry = self._inbox.pop(0)
+            if isinstance(entry, QueuedMessage):
+                self._add_to_queue(entry)
+            elif isinstance(entry, _QueueChange):
+                with self._state:
+                    self._apply_queue_change(entry)
+            else:
+                self._append_user_message(*entry)
 
     def _apply_pending_pause(self) -> None:
         """Pause now if a pause was requested while the step held the lock."""
@@ -3028,6 +3190,9 @@ class LocalConversation(BaseConversation):
                                 )
                                 continue
                         # No hooks or hooks allowed stopping
+                        if self._start_next_queued_turn():
+                            iteration = 0
+                            continue
                         break
 
                     # Check for stuck patterns if enabled
@@ -3312,6 +3477,9 @@ class LocalConversation(BaseConversation):
                                     "stop hook denied stopping",
                                 )
                                 continue
+                        if self._start_next_queued_turn():
+                            iteration = 0
+                            continue
                         break
 
                     if self._check_stuck_or_nudge():
