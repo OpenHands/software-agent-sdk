@@ -14,6 +14,7 @@ from pydantic import Field, PrivateAttr, SecretStr, ValidationError
 
 from openhands.sdk.logger import get_logger
 from openhands.sdk.mcp.config import MCPServer, MCPTransport, coerce_mcp_config
+from openhands.sdk.workspace.base import _completion_callback_error
 from openhands.sdk.workspace.remote.base import RemoteWorkspace
 from openhands.sdk.workspace.repo import CloneResult, RepoMapping, RepoSource
 
@@ -883,7 +884,9 @@ class OpenHandsCloudWorkspace(RemoteWorkspace):
         if self._automation_run_id:
             payload["run_id"] = self._automation_run_id
         if exc_val is not None:
-            payload["error"] = str(exc_val)
+            payload["error"] = _completion_callback_error(exc_val).model_dump(
+                mode="json"
+            )
 
         # Include conversation_id if one was registered
         if self._conversation_id is not None:

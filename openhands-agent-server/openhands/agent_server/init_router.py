@@ -130,9 +130,10 @@ class InitRequest(BaseModel):
             "``sha256:<64 hex characters>``, so the server can verify a key "
             "without holding it. Accepted wherever ``session_api_keys`` is. "
             "Supplying this or ``session_api_keys`` replaces both lists the "
-            "server booted with. A digest is never used as an encryption key: "
-            "without ``secret_key`` it provides none. A malformed or empty "
-            "entry is rejected with 422. A server that predates this field "
+            "server booted with. A digest is never used as an encryption key, so "
+            "``secret_key`` is required with a non-empty list; a missing or "
+            "blank one is rejected with 422. A malformed or empty entry is "
+            "also rejected with 422. A server that predates this field "
             "rejects the whole request with 422, which tells the caller it "
             "does not support hashed keys."
         ),
@@ -140,7 +141,8 @@ class InitRequest(BaseModel):
     secret_key: SecretStr | None = Field(
         default=None,
         description=(
-            "Symmetric secret used to encrypt persisted secrets. If not "
+            "Symmetric secret used to encrypt persisted secrets. Required "
+            "when ``session_api_key_hashes`` is provided. Otherwise, if not "
             "provided, falls back to the first session_api_key (matching the "
             "default Config behavior)."
         ),
@@ -262,14 +264,20 @@ def _replaces_session_credentials(req: InitRequest) -> bool:
     return req.session_api_keys is not None or req.session_api_key_hashes is not None
 
 
+def _has_secret_key(req: InitRequest) -> bool:
+    # A blank secret_key is treated as unset, like a blank OH_SECRET_KEY.
+    return req.secret_key is not None and bool(
+        req.secret_key.get_secret_value().strip()
+    )
+
+
 def _build_initialized_config(base: Config, req: InitRequest) -> Config:
     """Merge dormant ``base`` config with ``req`` and clear ``deferred_init``."""
     updates: dict[str, Any] = {"deferred_init": False}
     if _replaces_session_credentials(req):
         updates["session_api_keys"] = req.session_api_keys or []
         updates["session_api_key_hashes"] = req.session_api_key_hashes or []
-    # A blank secret_key is treated as unset, like a blank OH_SECRET_KEY.
-    if req.secret_key is not None and req.secret_key.get_secret_value().strip():
+    if _has_secret_key(req):
         updates["secret_key"] = req.secret_key
     elif req.session_api_keys and base.secret_key is None:
         # Match the Config default: fall back to first session key when no
@@ -355,6 +363,10 @@ class InitService:
                 not key for key in req.session_api_keys
             ):
                 raise Unprocessable("session_api_keys cannot contain empty keys")
+            if req.session_api_key_hashes and not _has_secret_key(req):
+                raise Unprocessable(
+                    "secret_key is required when session_api_key_hashes is provided"
+                )
             if (
                 self._base_config.auth_public_keys
                 and (

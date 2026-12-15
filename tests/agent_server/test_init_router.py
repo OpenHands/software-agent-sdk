@@ -960,20 +960,22 @@ class TestHashedSessionKeys:
             **config,
         )
 
-    def test_init_with_hashes_authenticates_the_key_and_derives_no_cipher(
+    def test_init_with_hashes_authenticates_the_key_and_uses_the_explicit_secret_key(
         self, tmp_path
     ):
         digest = hash_session_api_key("user-key")
         app = create_app(self._dormant(tmp_path))
         with TestClient(app) as client:
             response = client.post(
-                "/api/init", json={"session_api_key_hashes": [digest]}
+                "/api/init",
+                json={"session_api_key_hashes": [digest], "secret_key": "enc-key"},
             )
             assert response.status_code == 200
             config = server_context_of(app).config
 
             assert config.session_api_keys == []
-            assert config.secret_key is None
+            assert config.secret_key is not None
+            assert config.secret_key.get_secret_value() == "enc-key"
             ok = client.get(
                 "/api/conversations/count",
                 headers={"X-Session-API-Key": "user-key"},
@@ -995,6 +997,42 @@ class TestHashedSessionKeys:
 
             assert response.status_code == 422
             assert client.get("/api/init").json()["state"] == "dormant"
+
+    @pytest.mark.parametrize("secret_key", [None, "", "   "])
+    @pytest.mark.parametrize("boot_secret_key", [None, "boot-secret"])
+    def test_init_with_hashes_requires_explicit_secret_key(
+        self, tmp_path, secret_key, boot_secret_key
+    ):
+        config = self._dormant(tmp_path, secret_key=boot_secret_key)
+        body: dict = {"session_api_key_hashes": [hash_session_api_key("user-key")]}
+        if secret_key is not None:
+            body["secret_key"] = secret_key
+        headers = {"X-Init-API-Key": boot_secret_key} if boot_secret_key else {}
+
+        with TestClient(create_app(config)) as client:
+            response = client.post("/api/init", json=body, headers=headers)
+
+            assert response.status_code == 422
+            assert "secret_key" in response.text
+            assert client.get("/api/init").json()["state"] == "dormant"
+
+    def test_init_with_hashes_discards_the_boot_secret_key(self, tmp_path):
+        config = self._dormant(tmp_path, secret_key="boot-secret")
+        body = {
+            "session_api_key_hashes": [hash_session_api_key("user-key")],
+            "secret_key": "delivered-secret",
+        }
+        app = create_app(config)
+
+        with TestClient(app) as client:
+            response = client.post(
+                "/api/init", json=body, headers={"X-Init-API-Key": "boot-secret"}
+            )
+
+            assert response.status_code == 200
+            secret = server_context_of(app).config.secret_key
+            assert secret is not None
+            assert secret.get_secret_value() == "delivered-secret"
 
     def test_hashes_replace_the_boot_session_credentials(self):
         base = Config(

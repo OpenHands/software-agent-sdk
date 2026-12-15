@@ -909,11 +909,15 @@ class EventService:
         """
         if not self._conversation:
             return
-        with self._conversation._state as state:
-            if state.execution_status != ConversationExecutionStatus.ERROR:
-                state.transition(
-                    ConversationExecutionStatus.ERROR, "run failed outside the run loop"
-                )
+        try:
+            with self._conversation._state as state:
+                if state.execution_status != ConversationExecutionStatus.ERROR:
+                    state.transition(
+                        ConversationExecutionStatus.ERROR,
+                        "run failed outside the run loop",
+                    )
+        except Exception:
+            logger.exception("Failed to mark the conversation as ERROR")
 
     def _publish_error_event_sync(self, exc: BaseException) -> None:
         """Emit a ConversationErrorEvent so the UI sees the failure detail.
@@ -1656,7 +1660,7 @@ class EventService:
             branch = state.events.path_to_root(parent_id) if parent_id else []
             actions = [event for event in branch if isinstance(event, ActionEvent)]
             if actions:
-                batch_id = actions[-1].llm_response_id
+                batch_id = actions[-1].llm_batch_id
                 action_ids = {action.id for action in actions}
                 # Replayed observations can reference a replaced action ID.
                 dangling_calls = {
@@ -1668,7 +1672,7 @@ class EventService:
                 interrupted = [
                     action
                     for action in ConversationState.get_unmatched_actions(branch)
-                    if action.llm_response_id == batch_id
+                    if action.llm_batch_id == batch_id
                     and (action.tool_call_id, action.tool_name) not in dangling_calls
                 ]
                 for action in interrupted:
@@ -1935,6 +1939,16 @@ class EventService:
                     # own event, so skip it there to avoid duplicating the error.
                     if not isinstance(exc, ConversationRunError):
                         await self.run_state_op(self._publish_error_event_sync, exc)
+                    elif exc.conversation_error is None:
+                        # run() could not record its error (e.g. the disk is
+                        # full). Notify subscribers without persisting it.
+                        await self._pub_sub(
+                            ConversationErrorEvent(
+                                source="environment",
+                                code=type(exc.original_exception).__name__,
+                                detail=str(exc.original_exception),
+                            )
+                        )
                     await self.run_state_op(self._mark_error_status_sync)
                 finally:
                     # Backstop for exit paths that skip both branches above
@@ -2581,6 +2595,12 @@ class EventService:
         if self._conversation is None:
             raise ServiceInactive()
         await self.run_state_op(self._conversation.load_plugin, plugin_ref)
+
+    async def switch_reasoning_effort(self, effort: str | None) -> None:
+        """Switch reasoning effort on a native OpenHands or ACP conversation."""
+        if self._conversation is None:
+            raise ServiceInactive()
+        await self.run_state_op(self._conversation.switch_reasoning_effort, effort)
 
     async def switch_acp_model(self, model: str) -> None:
         """Switch the model on an ACP conversation.
