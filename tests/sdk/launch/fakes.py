@@ -42,7 +42,7 @@ class LLMProfiles:
         self.llms = dict(llms)
         self.loads: list[str] = []
 
-    def load(self, name: str, *, cipher: object = None) -> LLM:
+    def load(self, name: str) -> LLM:
         self.loads.append(name)
         try:
             return self.llms[name]

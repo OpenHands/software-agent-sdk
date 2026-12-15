@@ -27,7 +27,7 @@ Routes: `POST /api/plugins`, `POST /api/plugins/fetch`, `POST /api/plugins/insta
 - `F26.auth`: every plugins route answers 401 without a valid session key and installs nothing.
 - `F26.catalog-project`: `POST /api/plugins` with a `project_dir` lists the plugins under its `.agents/plugins` and `.openhands/plugins` (also from the enclosing git root) with their skills, command skills and files; `load_project: false` or no `project_dir` lists none, and a request without a JSON body is 422.
 - `F26.catalog-user-precedence`: `load_user` lists the plugins under `~/.agents/plugins` and `$OH_PERSISTENCE_DIR/plugins`; a project plugin wins over a user plugin of the same name, and a user-directory plugin wins over an enabled installed plugin of the same name.
-- `F26.fetch-source`: strict fetch pins and describes a git plugin without installing it, reuses the pinned cache, and rejects an unknown ref, escaping subpath or missing secret with a typed 422 error.
+- `F26.fetch-source`: strict fetch pins and describes a git plugin without installing it, reuses the pinned cache, rejects an unknown ref, escaping subpath or missing secret with a typed 422 error, and reports a git host that fails (answers 502) as the retryable 502 `source_unavailable`, with or without a pinned ref. Same promise: `S08.strict-fetch`.
 - `F26.install-local`: installing a local Claude Code layout plugin answers 200 with its metadata, skills and files, copies it into the store, records it in `.installed.json`, and the ambient catalog lists it (never the store itself).
 - `F26.install-agent-plugins`: a root `plugin.json` with the Agent Plugins `$schema` installs with its `skills/` and `dev.openhands/commands`; an object without `$schema` falls back to the Claude Code layout and infers metadata from its directory.
 - `F26.install-git`: installing from a `file://` git source with `repo_path` records the source, `repo_path` and the resolved commit, and copies only that subdirectory.
@@ -63,9 +63,10 @@ Routes: `POST /api/plugins`, `POST /api/plugins/fetch`, `POST /api/plugins/insta
 - REST, strict fetch: `POST /api/plugins/fetch` accepts `source`, `ref`,
   `repo_path`, `secrets` and `timeout`, and returns the pinned cache path,
   resolved ref, source, manifest, skills and commands without installing or
-  enabling the plugin (`F26.fetch-source`). Source errors include typed
-  `detail.code` values with 422, 502 or 504 statuses. This route was added
-  in #5987; the pinned TypeScript client has no fetch wrapper yet.
+  enabling the plugin (`F26.fetch-source`). Source errors carry a typed
+  `code` with 422 (`detail.code`), 502 or 504 (5xx bodies are rewritten, so
+  the code is in `exception`). The pinned TypeScript client has no fetch
+  wrapper.
 - REST, installed plugins: `POST /api/plugins/install` (`source`, `ref`,
   `repo_path`, `force`), `GET /api/plugins/installed`,
   `GET|PATCH|DELETE /api/plugins/installed/{plugin_name}` (`PATCH` takes
@@ -293,6 +294,14 @@ Preconditions:
   control-agent-server api POST /api/plugins/fetch \
     --json "$(jq -cn --arg source "file://$FETCH_SOURCE" '{source:$source,ref:"qa-no-such-ref",repo_path:"plugins/qa-f26-fetch-plugin"}')" \
     --expect 422 --check detail.code eq ref_not_found --save F26.fetch-source/unknown-ref
+  DOWN=$(control-agent-server fixture http-sink --name qa-f26-git-502 --status 502 --print-path)
+  control-agent-server api POST /api/plugins/fetch --json "$(jq -cn --arg source "$DOWN/qa-f26.git" '{source:$source}')" \
+    --expect 502 --check exception contains "'code': 'source_unavailable'" --check exception contains 'returned error: 502' \
+    --save F26.fetch-source/host-502-unpinned
+  control-agent-server api POST /api/plugins/fetch --json "$(jq -cn --arg source "$DOWN/qa-f26.git" '{source:$source,ref:"v1"}')" \
+    --expect 502 --check exception contains "'code': 'source_unavailable'" --check exception contains 'returned error: 502' \
+    --save F26.fetch-source/host-502-pinned
+  control-agent-server sink read --name qa-f26-git-502 --expect-min 2
   control-agent-server api POST /api/plugins/fetch \
     --json "$(jq -cn --arg source "file://$FETCH_SOURCE" --arg ref "$FETCH_SHA" '{source:$source,ref:$ref,repo_path:"../outside"}')" \
     --expect 422 --check detail.code eq repo_path_not_found --save F26.fetch-source/outside
@@ -303,7 +312,10 @@ Preconditions:
   Fetch returns a pinned cache path, manifest, skill names and command names;
   repeating the same SHA reuses that path. An unknown ref and an escaping
   subpath fail with typed errors, and a missing source secret is rejected
-  before git runs. None of these calls installs or enables the plugin.
+  before git runs. A git host that answers 502 (an `http-sink` stand-in that
+  answers every request with 502, so git does reach it) is
+  `source_unavailable` with status 502 whether or not a ref is pinned: the
+  ref was never looked at, so a client may retry. None of these calls installs or enables the plugin.
 - **Agent Plugins layout (`F26.install-agent-plugins`).** Install a root
   `plugin.json` with the Agent Plugins `$schema`, then the same manifest
   without it.
@@ -988,3 +1000,30 @@ Preconditions:
   including hook commands.
 - Error 500s carry the exception text in an `exception` field; the
   `known bug` bullets save it as evidence.
+- A plugin attached at create (`StartConversationRequest.plugins`) is fetched
+  on the first message. When its source cannot be fetched,
+  `POST /api/conversations/{id}/events` answers 500 with `exception`
+  `Failed to fetch plugin from <source>` (the same failure is 400 on
+  `load_plugin`) and stores no user message; every resend fails the same way
+  until the source is reachable, then it answers 200 and the plugin's hooks
+  run. `PATCH` with `plugins` answers 200 and changes nothing, so a wrong
+  source cannot be corrected. A create with an `initial_message` answers the
+  same 500 but keeps the conversation, whose id the caller never gets
+  ([#7107](https://github.com/OpenHands/software-agent-sdk/issues/7107)).
+- An auto-load marketplace in the agent's
+  `agent_context.registered_marketplaces` that cannot be fetched at the first
+  message leaves one `MarketplaceLoadError` `ConversationErrorEvent` and is
+  not fetched again while that conversation stays loaded: after the source
+  is back, later messages still run without its plugins' hooks and skills
+  until the conversation is loaded anew (a restart)
+  ([#7100](https://github.com/OpenHands/software-agent-sdk/issues/7100)).
+- A refresh, install or uninstall whose `.installed.json` save fails (a full
+  disk) has already changed the plugin folder: `POST
+  /api/plugins/installed/{plugin_name}/refresh` answers 500 with the save's
+  `OSError` while the new code is live, the previous copy is gone and the list
+  still reports the old version; a failed fresh install leaves an untracked
+  folder that the next list adopts as `source: "local"`. The same order holds
+  for skill refresh (F25) and Canvas extension apply (F28). Reproduced
+  in-process with a one-shot save failure (`S08.installation-manager`); a
+  server cannot be made to fail that save without patching it
+  ([#7193](https://github.com/OpenHands/software-agent-sdk/issues/7193)).

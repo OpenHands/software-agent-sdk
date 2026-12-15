@@ -470,14 +470,14 @@ def test_build_prompt_context_formats_datetime_like_legacy() -> None:
     # paths share get_formatted_datetime(), so they stay byte-for-byte equal (#3683).
     dt = datetime(2025, 1, 1, 12, 34, 56, 789000, tzinfo=UTC)
     agent = Agent(
-        llm=LLM(model="claude-sonnet-4-5", usage_id="x"),
+        llm=LLM(model="claude-sonnet-5-5", usage_id="x"),
         tools=[],
         agent_context=AgentContext(current_datetime=dt),
     )
     assert agent._build_prompt_context().now == "2025-01-01T12:34"
 
     agent_str = Agent(
-        llm=LLM(model="claude-sonnet-4-5", usage_id="x"),
+        llm=LLM(model="claude-sonnet-5-5", usage_id="x"),
         tools=[],
         agent_context=AgentContext(current_datetime="2025-01-01T00:00:30+00:00"),
     )

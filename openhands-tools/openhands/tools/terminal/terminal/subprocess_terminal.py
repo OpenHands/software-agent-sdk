@@ -23,12 +23,15 @@ if platform.system() == "Windows":
 import fcntl
 import pty
 import select
+import termios
 
 from openhands.sdk.logger import get_logger
 from openhands.tools.terminal.constants import (
     CMD_OUTPUT_PS1_BEGIN,
     CMD_OUTPUT_PS1_END,
     HISTORY_LIMIT,
+    TMUX_SESSION_HEIGHT,
+    TMUX_SESSION_WIDTH,
 )
 from openhands.tools.terminal.env import (
     build_terminal_env,
@@ -161,6 +164,9 @@ class SubprocessTerminal(TerminalInterface):
 
         # Create a PTY; give the slave to the child, keep the master
         master_fd, slave_fd = pty.openpty()
+        # A new PTY has a zero-sized viewport on macOS. Readline otherwise
+        # inserts wrapping spaces into echoed commands and completion markers.
+        termios.tcsetwinsize(slave_fd, (TMUX_SESSION_HEIGHT, TMUX_SESSION_WIDTH))
 
         logger.debug("Initializing PTY terminal with: %s", " ".join(bash_cmd))
         try:
@@ -503,7 +509,7 @@ class SubprocessTerminal(TerminalInterface):
             return content
 
     def clear_screen(self) -> None:
-        """Drop buffered output up to the most recent PS1 block; do not emit ^L."""
+        """Drop buffered output, retaining only the latest PS1 block; emit no input."""
         if not self._initialized:
             return
 
@@ -513,7 +519,11 @@ class SubprocessTerminal(TerminalInterface):
             end_idx = data.rfind(CMD_OUTPUT_PS1_END)
             self.output_buffer.clear()
             if start_idx != -1 and end_idx != -1 and end_idx >= start_idx:
-                self.output_buffer.append(data[start_idx:])
+                # A heredoc boundary may complete before the final prompt, so
+                # output after the latest prompt can still belong to that command.
+                self.output_buffer.append(
+                    data[start_idx : end_idx + len(CMD_OUTPUT_PS1_END)] + "\n"
+                )
 
     def interrupt(self) -> bool:
         """Send SIGINT to the PTY process group (fallback to signal-based interrupt)."""
