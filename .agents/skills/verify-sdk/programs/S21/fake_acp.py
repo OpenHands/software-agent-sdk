@@ -38,6 +38,8 @@ What a prompt does depends on a tag in its first text block:
              (internal error); the retry succeeds
   [fail]     fails with -32602 (not retriable, not an auth failure)
   [cancel]   starts a tool call and waits for session/cancel
+  [die]      the server process exits mid-turn (its stdio closes), as a CLI
+             that crashes does
 A forked session (ask_agent) answers "Fork answer: <question>".
 """
 
@@ -299,6 +301,7 @@ def prompt(request_id, params: dict) -> None:
                 "[flaky]",
                 "[fail]",
                 "[cancel]",
+                "[die]",
             )
             if t in first_text
         ),
@@ -353,6 +356,9 @@ def prompt(request_id, params: dict) -> None:
                 request_id, error={"code": -32603, "message": "Internal error (flaky)"}
             )
             return
+        elif tag == "[die]":
+            journal("dying", session=session_id)
+            os._exit(1)
         elif tag == "[fail]":
             respond(
                 request_id,

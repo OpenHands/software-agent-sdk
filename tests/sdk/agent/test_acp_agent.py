@@ -52,6 +52,7 @@ from openhands.sdk.agent.acp_agent import (
     _reapply_session_model_on_resume,
     _select_auth_method,
     _serialize_tool_content,
+    _spawnable,
     _split_effort_suffix,
     _stringify_acp_error_data,
     _strip_inherited_npm_env,
@@ -91,7 +92,11 @@ from openhands.sdk.settings.acp_install_catalog import (
     ACPInstallSpec,
     ACPPackagePin,
 )
-from openhands.sdk.settings.acp_providers import ACP_PROVIDERS
+from openhands.sdk.settings.acp_providers import (
+    ACP_PROVIDERS,
+    detect_acp_provider_by_command,
+)
+from openhands.sdk.settings.model import ACPAgentSettings
 from openhands.sdk.skills import KeywordTrigger, Skill
 from openhands.sdk.tool.builtins.finish import FinishAction
 from openhands.sdk.utils.async_executor import AsyncExecutor
@@ -9954,16 +9959,25 @@ class TestACPDataDirIsolation:
         assert data_dir.is_dir()
         assert data_dir.stat().st_mode & 0o777 == 0o700
 
-    def test_gemini_sets_home_to_conversation_root(self, tmp_path):
+    @pytest.mark.parametrize("windows", [False, True])
+    def test_gemini_sets_home_to_conversation_root(self, tmp_path, windows):
         agent = self._agent(["npx", "-y", "@google/gemini-cli", "--acp"])
         state = self._H._state(tmp_path)
         persist = state.persistence_dir
         assert persist is not None
-        with patch.dict("os.environ", {}, clear=True):
+        profile = str(tmp_path / "profile")
+        with (
+            patch.dict("os.environ", {"USERPROFILE": profile}, clear=True),
+            patch.object(acp_agent_module, "_WINDOWS", windows),
+            patch.object(
+                acp_agent_module, "which_on_windows_path", return_value=WINDOWS_NPX
+            ),
+        ):
             env = self._H._run_start(
                 agent, state, conn=self._H._make_conn(agent_name="gemini-cli")
             )
         assert Path(env["HOME"]) == Path(persist) / "acp" / "gemini-cli"
+        assert env["USERPROFILE"] == (env["HOME"] if windows else profile)
 
     def test_disabled_by_default_leaves_home_shared(self, tmp_path):
         # Same codex command, isolation OFF (the default): no CODEX_HOME injected.
@@ -10558,6 +10572,108 @@ class TestUnperformableAuthMethodLogging:
 
         assert "session creation may fail" in caplog.text
         assert "GEMINI_API_KEY is unset" in caplog.text
+
+
+WINDOWS_NPX = r"C:\nodejs\npx.CMD"
+WINDOWS_CODEX_ACP = r"C:\npm\codex-acp.CMD"
+
+
+def _fake_which(found: dict[str, str]):
+    calls: list[tuple[str, str | None]] = []
+
+    def which(cmd, mode=os.F_OK | os.X_OK, path=None):
+        calls.append((cmd, path))
+        return found.get(cmd)
+
+    return which, calls
+
+
+def test_spawnable_searches_absolute_child_path_entries_in_order():
+    which, calls = _fake_which({r"C:\nodejs\npx": WINDOWS_NPX})
+    with (
+        patch.object(acp_agent_module, "_WINDOWS", True),
+        patch("shutil.which", which),
+    ):
+        path = r".;bin;\rooted;C:relative;;C:\first;C:\nodejs;C:\last"
+        assert _spawnable("npx", {"PATH": path}) == WINDOWS_NPX
+    assert calls == [(r"C:\first\npx", None), (r"C:\nodejs\npx", None)]
+
+
+def test_spawnable_keeps_explicit_paths_and_rejects_missing_bare_names():
+    which, calls = _fake_which({})
+    with (
+        patch.object(acp_agent_module, "_WINDOWS", True),
+        patch("shutil.which", which),
+    ):
+        assert _spawnable(r".\codex-acp.cmd", {}) == r".\codex-acp.cmd"
+        with pytest.raises(FileNotFoundError, match="missing-acp"):
+            _spawnable("missing-acp", {"PATH": r"C:\nodejs"})
+        with pytest.raises(FileNotFoundError, match="missing-acp"):
+            _spawnable("missing-acp", {})
+    assert calls == [(r"C:\nodejs\missing-acp", None)]
+
+
+def test_spawnable_is_a_no_op_off_windows():
+    which, calls = _fake_which({"npx": WINDOWS_NPX})
+    with (
+        patch.object(acp_agent_module, "_WINDOWS", False),
+        patch("shutil.which", which),
+    ):
+        assert _spawnable("npx", {"PATH": r"C:\nodejs"}) == "npx"
+    assert calls == []
+
+
+@pytest.mark.parametrize("pinned_binary", [False, True])
+def test_codex_preset_spawns_resolved_shim_on_windows(tmp_path, pinned_binary):
+    found = {r"C:\nodejs\npx": WINDOWS_NPX}
+    if pinned_binary:
+        found["codex-acp"] = WINDOWS_CODEX_ACP
+        found[r"C:\npm\codex-acp"] = WINDOWS_CODEX_ACP
+    which, _ = _fake_which(found)
+    process = MagicMock()
+    process.pid = 54321
+    process.returncode = 0
+    process.wait = AsyncMock(return_value=0)
+    spawn = AsyncMock(return_value=process)
+    drain = AsyncMock()
+    settings = ACPAgentSettings(acp_server="codex")
+
+    with (
+        patch.object(acp_agent_module, "_WINDOWS", True),
+        patch("shutil.which", which),
+        patch.dict("os.environ", {"PATH": r"C:\nodejs;C:\npm"}),
+    ):
+        agent = settings.create_agent()
+        agent._executor = AsyncExecutor()
+        try:
+            with (
+                patch.object(asyncio, "create_subprocess_exec", spawn),
+                patch.object(
+                    acp_agent_module,
+                    "_ACPClientConnection",
+                    return_value=TestACPSessionIdPersistence._make_conn(),
+                ),
+                patch.object(acp_agent_module, "_filter_jsonrpc_lines", drain),
+                patch.object(acp_agent_module, "_log_acp_subprocess_stderr", drain),
+            ):
+                agent._start_acp_server(_make_state(tmp_path))
+        finally:
+            with patch.object(ACPAgent, "_signal_process_group", return_value=False):
+                agent.close()
+
+    assert settings.acp_server == "codex"
+    assert settings.acp_command == []
+    assert agent.acp_command[0] == ("codex-acp" if pinned_binary else "npx")
+    provider = detect_acp_provider_by_command(agent.acp_command)
+    assert provider is not None and provider.key == "codex"
+    launched = spawn.await_args_list[-1].args
+    assert launched == (
+        WINDOWS_CODEX_ACP if pinned_binary else WINDOWS_NPX,
+        *agent.acp_command[1:],
+    )
+    if not pinned_binary:
+        warm = spawn.await_args_list[0].args
+        assert warm[:3] == (WINDOWS_NPX, "--yes", "--prefer-offline")
 
 
 class TestACPProcessGroupShutdown:

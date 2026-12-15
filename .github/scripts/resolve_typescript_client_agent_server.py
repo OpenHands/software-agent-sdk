@@ -63,7 +63,10 @@ def contract_published(version: str) -> bool:
 def resolve(client_root: Path, pyproject: Path) -> dict[str, str]:
     pinned = pinned_version(client_root)
     pinned_is_source = pinned == source_version(pyproject)
-    use_source = pinned_is_source and not contract_published(pinned)
+    is_pull_request = os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
+    use_source = pinned_is_source and (
+        is_pull_request or not contract_published(pinned)
+    )
     return {
         "pinned_version": pinned,
         "pinned_is_source": str(pinned_is_source).lower(),
