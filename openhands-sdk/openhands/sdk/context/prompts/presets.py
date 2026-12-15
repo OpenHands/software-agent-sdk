@@ -1,9 +1,8 @@
 """Named :class:`PromptRegistry` presets -- ready-to-use section compositions.
 
 ``create_registry()`` selects a section composition over the same engine. The
-``"default"`` preset registers the static-tier sections in the exact order
-``agent/prompts/system_prompt.j2`` emitted them, so ``registry.build(ctx).static``
-reproduces ``AgentBase.static_system_message``. The ``"planning"`` preset is a
+``"default"`` preset keeps the built-in agent identity intentionally small while
+leaving tool guidance and dynamic context available. The ``"planning"`` preset is a
 distinct standalone composition (ported from ``system_prompt_planning.j2``) that
 omits the default OpenHands sections. The dynamic-tier sections are **shared** --
 repo/skills/suffix/secrets/datetime are preset-independent -- so a planning agent
@@ -55,20 +54,14 @@ from openhands.sdk.context.prompts.sections.static import (
     EnvironmentSetupSection,
     ExternalServicesSection,
     FileSystemSection,
-    MemorySection,
     ModelSpecificSection,
     PersonaSection,
-    ProblemSolvingSection,
     ProcessManagementSection,
-    PullRequestsSection,
-    RoleSection,
     SecurityRiskAssessmentSection,
     SecuritySection,
     SelfDocumentationSection,
     SoulSection,
     ToolGuidanceSection,
-    TroubleshootingSection,
-    VersionControlSection,
 )
 
 
@@ -106,23 +99,8 @@ class _ReplacedByPersona:
 _DEFAULT_STATIC_SECTIONS: Final[tuple[PromptSection, ...]] = (
     PersonaSection(),  # guard: persona set
     _ReplacedByPersona(SoulSection()),
-    _ReplacedByPersona(RoleSection()),
-    MemorySection(),
-    _ReplacedByPersona(EfficiencySection()),
-    _ReplacedByPersona(FileSystemSection()),
-    _ReplacedByPersona(CodeQualitySection()),
-    _ReplacedByPersona(VersionControlSection()),
-    _ReplacedByPersona(PullRequestsSection()),
-    _ReplacedByPersona(ProblemSolvingSection()),
-    _ReplacedByPersona(SelfDocumentationSection()),
-    SecuritySection(),  # guard: security_policy_filename set
-    SecurityRiskAssessmentSection(),  # guard: llm_security_analyzer
+    SecuritySection(),  # guard: custom security policy content
     ToolGuidanceSection(),  # guard: loaded tools supply prompt_guidance
-    ExternalServicesSection(),
-    _ReplacedByPersona(EnvironmentSetupSection()),
-    _ReplacedByPersona(TroubleshootingSection()),
-    ProcessManagementSection(),
-    ModelSpecificSection(),  # guard: model_family resolved
 )
 _PLANNING_STATIC_SECTIONS: Final[tuple[PromptSection, ...]] = (
     PersonaSection(),
