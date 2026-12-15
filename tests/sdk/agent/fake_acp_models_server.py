@@ -6,6 +6,7 @@ configOptions select) or ``legacy`` (the UNSTABLE ``models`` block). A
 ``FAKE_ACP_REQUIRE_KEY`` set, ``session/new`` fails without it. With
 ``FAKE_ACP_EFFORT`` set, ``m1`` also offers a ``thought_level`` select (id
 ``thinking``) that a model switch resets; ``m2`` offers no effort.
+``FAKE_ACP_ARGV_FILE`` receives the server's arguments as JSON.
 """
 
 import json
@@ -86,6 +87,9 @@ def new_session():
 
 
 def main():
+    if argv_file := os.environ.get("FAKE_ACP_ARGV_FILE"):
+        with open(argv_file, "w") as f:
+            json.dump(sys.argv[1:], f)
     for line in sys.stdin:
         message = json.loads(line)
         request_id = message.get("id")
