@@ -368,6 +368,7 @@ def test_unicode_evasion_detected(command: str):
     risk = analyzer.security_risk(make_action(command))
     assert risk == SecurityRisk.HIGH
 
+
 # ---------------------------------------------------------------------------
 # Authorization-shaped commands from issue #20094: steps the model labels
 # below HIGH that the deterministic corpus must still catch.
