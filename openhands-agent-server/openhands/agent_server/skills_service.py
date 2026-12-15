@@ -24,6 +24,7 @@ from time import monotonic
 
 from pydantic import BaseModel, ValidationError
 
+from openhands.agent_server.plugins_service import invalidate_plugin_catalog_cache
 from openhands.sdk.logger import get_logger
 from openhands.sdk.marketplace import Marketplace
 from openhands.sdk.marketplace.registration import MarketplaceRegistration
@@ -497,6 +498,7 @@ def sync_public_skills() -> tuple[bool, str]:
         if result:
             _invalidate_public_skills_cache()
             _invalidate_catalog_cache()
+            invalidate_plugin_catalog_cache()
             return (True, "Skills repository synced successfully")
         else:
             return (False, "Failed to sync skills repository")

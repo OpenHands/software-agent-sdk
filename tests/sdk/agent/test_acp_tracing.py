@@ -113,7 +113,7 @@ def _tool_text(span) -> str:
 
 
 def test_turn_emits_an_llm_span_whose_output_is_an_assistant_message(exported):
-    trace = ACPTurnTrace(acp_server="claude-code", model_id="claude-sonnet-4-5")
+    trace = ACPTurnTrace(acp_server="claude-code", model_id="claude-sonnet-5-5")
     trace.start_turn("read the file")
     entry = _tool_entry("call_1")
     trace.tool_started(entry)

@@ -1,6 +1,7 @@
 import { AgentProfilesClient } from './agent-profiles-client';
 import { BashClient } from './bash-client';
 import { CanvasExtensionsClient } from './canvas-extensions-client';
+import type { ApiKeyProvider, AuthScheme, CredentialOptions } from './credentials';
 import { ConversationClient } from './conversation-client';
 import { FileClient } from './file-client';
 import { GitClient } from './git-client';
@@ -10,6 +11,7 @@ import { HttpClient, type ResponseType } from './http-client';
 import { LLMMetadataClient } from './llm-client';
 import { MCPClient } from './mcp-client';
 import { MetaProfilesClient } from './meta-profiles-client';
+import { MarketplacesClient } from './marketplaces-client';
 import { PluginsClient } from './plugins-client';
 import { ProfilesClient } from './profiles-client';
 import { ServerClient } from './server-client';
@@ -19,6 +21,7 @@ import { SkillsClient } from './skills-client';
 import { SubAgentsClient } from './sub-agents-client';
 import { ToolClient } from './tool-client';
 import { VSCodeClient } from './vscode-client';
+import { trimTrailingSlashes } from './url-utils';
 import { WorkspacesClient } from './workspaces-client';
 
 export type OpenHandsClientKind = 'agent-server' | 'cloud';
@@ -31,6 +34,14 @@ export interface OpenHandsClientOptions {
   host: string;
   apiKey?: string;
   timeout?: number;
+}
+
+/** Agent-server clients can present a refreshable credential instead of a static key. */
+export interface AgentServerClientOptions extends OpenHandsClientOptions {
+  /** Called for every request, so short-lived tokens stay fresh. Overrides `apiKey`. */
+  apiKeyProvider?: ApiKeyProvider;
+  /** How the credential is sent. Defaults to `session-api-key`. */
+  authScheme?: AuthScheme;
 }
 
 export interface OpenHandsRequestOptions {
@@ -68,7 +79,7 @@ export abstract class OpenHandsClient {
   protected readonly timeout: number;
 
   constructor(options: OpenHandsClientOptions) {
-    this.host = options.host.replace(/\/+$/, '');
+    this.host = trimTrailingSlashes(options.host);
     this.apiKey = options.apiKey;
     this.timeout = options.timeout || 60000;
   }
@@ -138,6 +149,7 @@ export class AgentServerClient extends OpenHandsClient {
   readonly git: GitClient;
   readonly mcp: MCPClient;
   readonly plugins: PluginsClient;
+  readonly marketplaces: MarketplacesClient;
   readonly tools: ToolClient;
   readonly vscode: VSCodeClient;
   readonly shared: SharedClient;
@@ -147,17 +159,24 @@ export class AgentServerClient extends OpenHandsClient {
 
   private readonly client: HttpClient;
 
-  constructor(options: OpenHandsClientOptions) {
+  private readonly credentials: CredentialOptions;
+
+  constructor(options: AgentServerClientOptions) {
     super(options);
+    this.credentials = {
+      apiKey: this.apiKey,
+      apiKeyProvider: options.apiKeyProvider,
+      authScheme: options.authScheme,
+    };
     const clientOptions = {
       host: this.host,
-      apiKey: this.apiKey,
+      ...this.credentials,
       timeout: this.timeout,
     };
 
     this.client = new HttpClient({
       baseUrl: this.host,
-      apiKey: this.apiKey,
+      ...this.credentials,
       timeout: this.timeout,
     });
     this.server = new ServerClient(clientOptions);
@@ -175,6 +194,7 @@ export class AgentServerClient extends OpenHandsClient {
     this.git = new GitClient(clientOptions);
     this.mcp = new MCPClient(clientOptions);
     this.plugins = new PluginsClient(clientOptions);
+    this.marketplaces = new MarketplacesClient(clientOptions);
     this.tools = new ToolClient(clientOptions);
     this.vscode = new VSCodeClient(clientOptions);
     this.shared = new SharedClient(clientOptions);
@@ -184,19 +204,22 @@ export class AgentServerClient extends OpenHandsClient {
   }
 
   async request<TResponse = unknown>(options: OpenHandsRequestOptions): Promise<TResponse> {
-    const host = options.hostOverride?.replace(/\/+$/, '') ?? this.host;
-    const apiKey =
-      options.authMode === 'none'
+    const host =
+      (options.hostOverride === undefined
         ? undefined
-        : options.authMode === 'session-api-key'
-          ? (options.sessionApiKey ?? undefined)
-          : this.apiKey;
+        : trimTrailingSlashes(options.hostOverride)) ?? this.host;
+    const usesClientCredentials =
+      options.authMode !== 'none' && options.authMode !== 'session-api-key';
     const client =
-      host === this.host && apiKey === this.apiKey
+      host === this.host && usesClientCredentials
         ? this.client
         : new HttpClient({
             baseUrl: host,
-            apiKey,
+            ...(usesClientCredentials
+              ? this.credentials
+              : options.authMode === 'session-api-key'
+                ? { apiKey: options.sessionApiKey ?? undefined }
+                : {}),
             timeout: this.timeout,
           });
 
