@@ -200,8 +200,9 @@ def test_other_calls_in_the_same_response_still_run(tmp_path):
     [
         {"recommended": 5},
         {"options": [{"label": " \t"}, {"label": "Ship"}]},
+        {"options": [{"label": "Default"}, {"label": "default "}]},
     ],
-    ids=["missing-recommendation", "blank-label"],
+    ids=["missing-recommendation", "blank-label", "same-label"],
 )
 def test_an_invalid_question_does_not_end_the_turn(tmp_path, invalid_fields):
     conversation = _conversation(tmp_path)
@@ -332,37 +333,6 @@ def test_the_answer_starts_the_next_turn_with_a_well_formed_history(tmp_path):
     # The tool call is followed by its result, then the user's answer.
     assert roles[-3:] == ["assistant", "tool", "user"]
     assert "Behind a flag" in json.dumps(request[-1])
-
-
-def test_equal_labels_preserve_which_option_the_user_selected(tmp_path):
-    conversation = _conversation(tmp_path)
-    question = {
-        "question": "Choose an environment?",
-        "options": [
-            {"label": "Default", "consequence": "Use production"},
-            {"label": "Default", "consequence": "Use staging"},
-        ],
-    }
-    try:
-        conversation.send_message("Choose an environment")
-        _run(conversation, _Model(_tool_calls(("ask_user", question))))
-        ask_id = _ask_event(conversation).id
-        _, production = conversation.answer_ask(ask_id, option_index=0)
-        _, staging = conversation.answer_ask(ask_id, option_index=1)
-        assert production.content == [
-            TextContent(
-                text='[Answer to your question: "Choose an environment?"]\n'
-                "Option 1: Default"
-            )
-        ]
-        assert staging.content == [
-            TextContent(
-                text='[Answer to your question: "Choose an environment?"]\n'
-                "Option 2: Default"
-            )
-        ]
-    finally:
-        conversation.close()
 
 
 def test_a_chat_reply_answers_the_question(tmp_path):
