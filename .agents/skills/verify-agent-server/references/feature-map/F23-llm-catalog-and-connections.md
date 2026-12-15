@@ -36,7 +36,7 @@ Routes: `GET /api/llm/providers`, `GET /api/llm/models`,
 - `F23.models`: `GET /api/llm/models` returns every LiteLLM model, sorted and unique, with no `bedrock`-prefixed id, including `deepseek/deepseek-flash`.
 - `F23.models-filter`: `?provider=deepseek` returns only DeepSeek models (prefixed and bare verified ids such as `deepseek-chat`), `?provider=openrouter` only `openrouter/` ids (a namespaced verified id like `deepseek/deepseek-chat` stays with DeepSeek), and an unknown provider an empty list.
 - `F23.models-no-bedrock`: the provider filters list no AWS Bedrock-only model ids (`deepseek.r1-v1:0`, `anthropic.claude-...-v1:0`), as the route promises without AWS credentials.
-- `F23.verified-models`: `GET /api/llm/models/verified` groups the curated models by provider (`openhands`, `anthropic`, `openai`, `deepseek`, `openrouter`, ...), each list non-empty and free of duplicates.
+- `F23.verified-models`: `GET /api/llm/models/verified` groups the curated models by provider (`openhands`, `anthropic`, `openai`, `deepseek`, `openrouter`, ...), each list non-empty and free of duplicates, and the groups equal this checkout's `VERIFIED_MODELS` (`openhands-sdk/openhands/sdk/llm/utils/verified_models.py`) in order.
 - `F23.catalog-ts-client`: the TypeScript `LLMMetadataClient` returns the same providers, models, filtered models and verified groups as REST, and a wrong key rejects with `HttpError` 401.
 - `F23.conn-create`: `POST /api/llm/provider-connections` answers 201 with a server-minted 32-hex `id`, the fields, equal `created_at`/`updated_at` and `api_key_set: true`, never the key; `provider` defaults to `custom`; the list shows the same entries in creation order.
 - `F23.conn-key-encrypted`: the connection file `home/.openhands/provider-connections/provider_connections.json` is mode `600` with `schema_version` 1 and a Fernet `gAAAAA` token as `api_key`; the plaintext key appears in no response and in no file under the server's home.
@@ -236,8 +236,13 @@ Preconditions:
     --check models.openai len-ge 1 --check models.anthropic len-ge 1 --check models.openhands len-ge 1 \
     --check models.openrouter contains deepseek/deepseek-chat --save F23.verified-models/verified
   control-agent-server api GET /api/llm/models/verified --field models | jq -e 'all(.[]; length > 0 and length == (unique | length))'
+  QA_VERIFIED=$(OPENHANDS_SUPPRESS_BANNER=1 .venv/bin/python -c 'import json; from openhands.sdk.llm.utils.verified_models import VERIFIED_MODELS; print(json.dumps(VERIFIED_MODELS))')
+  control-agent-server api GET /api/llm/models/verified --check models eq "$QA_VERIFIED" --quiet --save F23.verified-models/equals-sdk
   ```
-  Every provider key maps to a non-empty list without duplicates; the
+  Every provider key maps to a non-empty list without duplicates, and the
+  response is exactly the SDK's `VERIFIED_MODELS`, so the expectation follows
+  the curated lists (for example the `openhands` group omits ids the
+  OpenHands proxy does not serve while the `glm` group keeps them); the
   OpenRouter list holds namespaced ids (`deepseek/deepseek-chat`), the others
   bare ids. The lists are curated, not sorted.
 - **TypeScript client (`F23.catalog-ts-client`).** `LLMMetadataClient`
@@ -487,8 +492,9 @@ Preconditions:
   control-agent-server api GET /api/settings --header 'X-Expose-Secrets: plaintext' --max-chars 200 --check active_profile eq qa-f23-linked \
     --check agent_settings.llm.api_key eq sk-qa-f23-rotated-QA23 --save F23.conn-rotate-key/settings-rotated
   BAD=$(control-agent-server conversation start --tools none --no-autotitle --prompt 'Reply with one word: ok' --wait --until error --timeout 180 --print-id)
-  control-agent-server conversation events "$BAD" --kinds ConversationErrorEvent --contains QA23 --expect-kind ConversationErrorEvent \
-    --full --save F23.conn-rotate-key/provider-rejects
+  control-agent-server conversation events "$BAD" --kinds ConversationErrorEvent --contains LLMAuthenticationError \
+    --expect-kind ConversationErrorEvent --full --save F23.conn-rotate-key/provider-rejects
+  control-agent-server logs --grep 'QA23 is invalid' --expect-min 1
   printf '{"api_key": "%s"}' "$DEEPSEEK_API_KEY" | control-agent-server api PATCH "/api/llm/provider-connections/$CONN" --stdin --expect 200
   control-agent-server api POST /api/profiles/qa-f23-linked/activate --expect 200
   GOOD=$(control-agent-server conversation start --tools none --no-autotitle --prompt 'Reply with one word: ok' --wait --timeout 180 --print-id)
@@ -497,9 +503,11 @@ Preconditions:
   Right after the rotation `agent_settings.llm` still holds the DeepSeek
   key (nothing is copied on rotation); re-applying the same profile through
   `PATCH /api/settings` `active_profile` resolves the rotated key, and the
-  next conversation ends in `error` with a
-  `ConversationErrorEvent` in which DeepSeek names the key it received
-  (`****QA23`). With the real key rotated back and the profile activated
+  next conversation ends in `error` with a `ConversationErrorEvent` coded
+  `LLMAuthenticationError` (its `detail` is the SDK's fixed "Your LLM API
+  key appears to be invalid or has expired.", not the provider's text), and
+  the server log carries DeepSeek's rejection naming the key it received
+  (`****QA23 is invalid`). With the real key rotated back and the profile activated
   through `POST /api/profiles/{name}/activate`, a new conversation
   finishes.
 - **Validate a linked draft (`F23.validate-linked-draft`).**

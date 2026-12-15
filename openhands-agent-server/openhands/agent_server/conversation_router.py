@@ -19,7 +19,10 @@ from openhands.agent_server._secrets_exposure import (
     decrypt_incoming_llm_secrets,
 )
 from openhands.agent_server.conversation_registry import ConversationRegistry
-from openhands.agent_server.conversation_service import ConversationService
+from openhands.agent_server.conversation_service import (
+    ConversationArchivedError,
+    ConversationService,
+)
 from openhands.agent_server.dependencies import (
     get_cipher,
     get_conversation_registry,
@@ -56,6 +59,8 @@ from openhands.agent_server.models import (
     StartConversationRequest,
     StartGoalRequest,
     Success,
+    UnloadConversationsRequest,
+    UnloadConversationsResponse,
     UpdateConversationRequest,
     UpdateSecretsRequest,
     trim_conversation_response_skills,
@@ -205,13 +210,16 @@ async def search_conversations(
         ConversationSortOrder,
         Query(title="Sort order for conversations"),
     ] = ConversationSortOrder.CREATED_AT_DESC,
+    archived: Annotated[
+        bool, Query(title="Return archived rather than active conversations")
+    ] = False,
     include_skills: Annotated[bool, Query(title=INCLUDE_SKILLS_PARAM_TITLE)] = False,
     conversation_service: ConversationService = Depends(get_conversation_service),
     registry: ConversationRegistry = Depends(get_conversation_registry),
 ) -> ConversationPage:
     """Search / List conversations"""
     page = await conversation_service.search_conversations(
-        page_id, limit, status, sort_order
+        page_id, limit, status, sort_order, archived
     )
     if not include_skills:
         # ``model_copy`` rather than in-place mutation so we never
@@ -238,10 +246,13 @@ async def count_conversations(
         ConversationExecutionStatus | None,
         Query(title="Optional filter by conversation execution status"),
     ] = None,
+    archived: Annotated[
+        bool, Query(title="Count archived rather than active conversations")
+    ] = False,
     conversation_service: ConversationService = Depends(get_conversation_service),
 ) -> int:
     """Count conversations matching the given filters"""
-    count = await conversation_service.count_conversations(status)
+    count = await conversation_service.count_conversations(status, archived)
     return count
 
 
@@ -285,6 +296,36 @@ async def reprovision_local_conversation_runtime(
     return await get_local_conversation_runtime(
         conversation_id, conversation_service, registry
     )
+
+
+@conversation_router.post("/{conversation_id}/archive")
+async def archive_conversation(
+    conversation_id: UUID,
+    conversation_service: ConversationService = Depends(get_conversation_service),
+    registry: ConversationRegistry = Depends(get_conversation_registry),
+) -> ConversationInfo:
+    """Archive retained history and stop only its currently owned runtime."""
+    conversation = await conversation_service.set_conversation_archived(
+        conversation_id, archived=True
+    )
+    if conversation is None:
+        raise NotFound("Conversation not found")
+    return _with_runtime_info(registry, conversation)
+
+
+@conversation_router.post("/{conversation_id}/unarchive")
+async def unarchive_conversation(
+    conversation_id: UUID,
+    conversation_service: ConversationService = Depends(get_conversation_service),
+    registry: ConversationRegistry = Depends(get_conversation_registry),
+) -> ConversationInfo:
+    """Restore catalog visibility without provisioning or starting execution."""
+    conversation = await conversation_service.set_conversation_archived(
+        conversation_id, archived=False
+    )
+    if conversation is None:
+        raise NotFound("Conversation not found")
+    return _with_runtime_info(registry, conversation)
 
 
 @conversation_router.get(
@@ -372,6 +413,10 @@ async def start_conversation(
     )
     try:
         info, is_new = await conversation_service.start_conversation(request)
+    except ConversationArchivedError as e:
+        # Matches the Docker runtime, which rejects start/resume of an archived
+        # conversation with 409 rather than silently returning a stale record.
+        raise Conflict(str(e)) from e
     except (ProfileNotFound, AgentLaunchError, LaunchStoreError) as e:
         raise launch_error(e) from e
     except ClientToolRegistrationError as e:
@@ -382,6 +427,23 @@ async def start_conversation(
     if not include_skills:
         info = trim_conversation_response_skills(info)
     return info
+
+
+@conversation_router.post("/unload")
+async def unload_conversations(
+    request: UnloadConversationsRequest,
+    conversation_service: ConversationService = Depends(get_conversation_service),
+) -> UnloadConversationsResponse:
+    """Close every loaded conversation and upload its trajectory journals.
+
+    Call this before stopping or pausing the server, while its session key is
+    still accepted: queued webhook events and journal rows are sent now.
+    Conversations load again on their next request.
+    """
+    unloaded, pending = await conversation_service.unload_conversations(
+        request.timeout_seconds
+    )
+    return UnloadConversationsResponse(unloaded=unloaded, trajectories_pending=pending)
 
 
 @conversation_router.post(
@@ -408,8 +470,8 @@ async def interrupt_conversation(
 ) -> Success:
     """Immediately interrupt a running conversation.
 
-    Unlike ``/pause``, which waits for the current LLM call to finish,
-    ``/interrupt`` cancels the in-flight request so the effect is instant.
+    Unlike ``/pause``, which lets the current step finish, ``/interrupt``
+    cancels the in-flight request so the effect is instant.
     The conversation transitions to *paused* and can be resumed later.
     """
     interrupted = await conversation_service.interrupt_conversation(conversation_id)
@@ -822,6 +884,41 @@ async def load_conversation_plugin(
 
 
 @conversation_router.post(
+    "/{conversation_id}/switch_reasoning_effort",
+    responses=error_responses(
+        {
+            Invalid: "Model does not support effort, or invalid effort",
+            NotFound: "Conversation not found",
+            UpstreamTimeout: "ACP server did not answer the switch in time",
+        }
+    ),
+)
+async def switch_conversation_reasoning_effort(
+    conversation_id: UUID,
+    effort: str | None = Body(default=None, embed=True),
+    conversation_service: ConversationService = Depends(get_conversation_service),
+) -> Success:
+    """Switch reasoning effort for a native OpenHands or ACP conversation.
+
+    Use a value from the conversation's ``available_efforts`` when reported.
+    For native conversations, the change applies to the active model (or pinned
+    route) without modifying saved profiles. ``null`` clears the native override.
+    ACP requires a non-empty value: it updates the live session for subsequent
+    turns, or stores the value for session startup if the conversation has not run.
+    """
+    event_service = await conversation_service.get_event_service(conversation_id)
+    if event_service is None:
+        raise NotFound()
+    try:
+        await event_service.switch_reasoning_effort(effort)
+    except ValueError as e:
+        raise Invalid(str(e))
+    except TimeoutError as e:
+        raise UpstreamTimeout(str(e))
+    return Success()
+
+
+@conversation_router.post(
     "/{conversation_id}/switch_acp_model",
     responses=error_responses(
         {
@@ -862,6 +959,7 @@ async def switch_conversation_acp_model(
 
 @conversation_router.post(
     "/{conversation_id}/switch_acp_effort",
+    deprecated=True,
     responses=error_responses(
         {
             Invalid: "Agent is not ACP, or the model doesn't offer it",
@@ -882,6 +980,9 @@ async def switch_conversation_acp_effort(
     created but not yet run, the value is persisted and applied when the first
     session starts (returns ``200`` either way). ``effort`` must be one of the
     conversation's ``available_efforts`` when the session reports them.
+
+    Deprecated since v1.69.0 and scheduled for removal in v1.74.0.
+    Use ``switch_reasoning_effort`` instead.
     """
     event_service = await conversation_service.get_event_service(conversation_id)
     if event_service is None:

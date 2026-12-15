@@ -32,12 +32,23 @@ export { SharedClient } from './client/shared-client';
 export { WorkspacesClient } from './client/workspaces-client';
 export { AgentServerClient, OpenHandsClient } from './client/openhands-client';
 export { CloudClient } from './client/cloud-client';
+export { ConversationTagsNotAppliedError } from './client/conversation-tags';
+export type { ConversationTagPatch } from './client/conversation-tags';
 export {
   DeviceFlowError,
   isOpenHandsCloudHost,
   pollForToken,
   startDeviceFlow,
 } from './client/device-flow-client';
+export {
+  normalizeCloudConversationLifecycle,
+  normalizeConversationLifecycle,
+} from './models/conversation-lifecycle';
+export type {
+  ConversationLifecycle,
+  ConversationLifecycleFields,
+  LegacyCloudConversationLifecycleFields,
+} from './models/conversation-lifecycle';
 export {
   AGENT_SERVER_VERSION_ERROR_CODE,
   AgentServerFeatureRequirements,
@@ -188,6 +199,7 @@ export type {
   StdioMCPServer,
 } from './models/mcp-settings';
 export type {
+  AgentServerClientOptions,
   OpenHandsClientKind,
   OpenHandsClientOptions,
   OpenHandsRequestAuthMode,

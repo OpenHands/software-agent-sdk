@@ -5,7 +5,7 @@ import traceback
 import uuid
 import warnings
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Any, ClassVar, Self
 
 from litellm.cost_calculator import completion_cost as litellm_completion_cost
@@ -17,7 +17,6 @@ from pydantic import (
     Field,
     PrivateAttr,
     SecretStr,
-    TypeAdapter,
     model_validator,
 )
 
@@ -27,6 +26,7 @@ from openhands.sdk.llm.utils.openhands_provider import litellm_call_kwargs
 from openhands.sdk.llm.utils.provider_usage import (
     AMBIGUOUS_RESPONSES_USAGE,
     ObservedCostHeader,
+    ProviderUsage,
     ResponsesUsageObservation,
     is_ambiguous_responses_cost,
     is_unverified_responses_unit_cost,
@@ -41,7 +41,6 @@ from openhands.sdk.trajectory.capture import (
     capturing_attempt,
     record_usage,
 )
-from openhands.sdk.utils.deprecation import warn_deprecated
 from openhands.sdk.utils.redact import is_secret_key, redact_text_secrets, sanitize_dict
 
 
@@ -60,16 +59,16 @@ class UsageSnapshot:
     a single vocabulary instead of rediscovering the aliases at each call site.
     """
 
-    prompt_tokens: int = 0
-    completion_tokens: int = 0
-    reasoning_tokens: int = 0
-    cache_read_tokens: int = 0
-    cache_write_tokens: int = 0
+    prompt_tokens: int | None = 0
+    completion_tokens: int | None = 0
+    reasoning_tokens: int | None = 0
+    cache_read_tokens: int | None = 0
+    cache_write_tokens: int | None = 0
 
     @property
     def has_tokens(self) -> bool:
         """Whether the provider reported any prompt or completion tokens."""
-        return self.prompt_tokens > 0 or self.completion_tokens > 0
+        return (self.prompt_tokens or 0) > 0 or (self.completion_tokens or 0) > 0
 
 
 def _reported_token_count(value: object) -> int | None:
@@ -95,23 +94,23 @@ def normalize_usage(
         # however, deletes the attribute from the instance when the value is
         # ``None`` (e.g. minimax-m3 reports ``cache_creation_tokens: null``),
         # so ``model_fields_set`` alone is insufficient; guard with ``hasattr``.
-        cache_write = 0
+        cache_write: int | None = 0
         if (
             prompt_details is not None
             and "cache_creation_tokens" in prompt_details.model_fields_set
             and hasattr(prompt_details, "cache_creation_tokens")
         ):
-            cache_write = int(prompt_details.cache_creation_tokens or 0)
+            cache_write = _reported_token_count(prompt_details.cache_creation_tokens)
         return UsageSnapshot(
-            prompt_tokens=int(usage.prompt_tokens or 0),
-            completion_tokens=int(usage.completion_tokens or 0),
+            prompt_tokens=_reported_token_count(usage.prompt_tokens),
+            completion_tokens=_reported_token_count(usage.completion_tokens),
             reasoning_tokens=(
-                int(completion_details.reasoning_tokens or 0)
+                _reported_token_count(completion_details.reasoning_tokens)
                 if completion_details is not None
                 else 0
             ),
             cache_read_tokens=(
-                int(prompt_details.cached_tokens or 0)
+                _reported_token_count(prompt_details.cached_tokens)
                 if prompt_details is not None
                 else 0
             ),
@@ -122,23 +121,22 @@ def normalize_usage(
         input_details = usage.input_tokens_details
         output_details = usage.output_tokens_details
         return UsageSnapshot(
-            prompt_tokens=int(usage.input_tokens or 0),
-            completion_tokens=int(usage.output_tokens or 0),
+            prompt_tokens=_reported_token_count(usage.input_tokens),
+            completion_tokens=_reported_token_count(usage.output_tokens),
             reasoning_tokens=(
-                int(output_details.reasoning_tokens or 0)
+                _reported_token_count(output_details.reasoning_tokens)
                 if output_details is not None
                 else 0
             ),
             cache_read_tokens=(
-                int(input_details.cached_tokens or 0)
+                _reported_token_count(input_details.cached_tokens)
                 if input_details is not None
                 else 0
             ),
             cache_write_tokens=(
                 _reported_token_count(
-                    (input_details.model_extra or {}).get("cache_write_tokens")
+                    (input_details.model_extra or {}).get("cache_write_tokens", 0)
                 )
-                or 0
                 if input_details is not None
                 else 0
             ),
@@ -147,24 +145,24 @@ def normalize_usage(
     if isinstance(usage, Mapping):
         prompt = _reported_token_count(usage.get("input_tokens"))
         completion = _reported_token_count(usage.get("output_tokens"))
-        if prompt is None or completion is None:
+        if prompt is None and completion is None:
             return None
         input_details = usage.get("input_tokens_details")
         output_details = usage.get("output_tokens_details")
         details = input_details if isinstance(input_details, Mapping) else {}
-        cached = details.get("cached_tokens")
-        written = details.get("cache_write_tokens")
+        cached = details.get("cached_tokens", 0)
+        written = details.get("cache_write_tokens", 0)
         reasoning = (
-            output_details.get("reasoning_tokens")
+            output_details.get("reasoning_tokens", 0)
             if isinstance(output_details, Mapping)
-            else None
+            else 0
         )
         return UsageSnapshot(
             prompt_tokens=prompt,
             completion_tokens=completion,
-            reasoning_tokens=_reported_token_count(reasoning) or 0,
-            cache_read_tokens=_reported_token_count(cached) or 0,
-            cache_write_tokens=_reported_token_count(written) or 0,
+            reasoning_tokens=_reported_token_count(reasoning),
+            cache_read_tokens=_reported_token_count(cached),
+            cache_write_tokens=_reported_token_count(written),
         )
 
     return None
@@ -230,12 +228,6 @@ class Telemetry(BaseModel):
         "and can export LLM message content while completion logging is "
         "disabled.",
     )
-    log_enabled: bool = Field(
-        default=False,
-        description="Deprecated alias for completion_logging_enabled. "
-        "Deprecated since v1.63.0 and scheduled for removal in v1.68.0.",
-        deprecated=True,
-    )
     log_dir: str | None = Field(
         default=None, description="Directory to write logs if enabled"
     )
@@ -263,55 +255,16 @@ class Telemetry(BaseModel):
         extra="forbid", arbitrary_types_allowed=True
     )
 
-    @staticmethod
-    def _normalize_log_enabled_alias(data: Any) -> Any:
-        if not isinstance(data, dict):
-            return data
-        normalized = dict(data)
-        if "log_enabled" in normalized:
-            old_value = TypeAdapter(bool).validate_python(normalized["log_enabled"])
-            if "completion_logging_enabled" in normalized:
-                new_value = TypeAdapter(bool).validate_python(
-                    normalized["completion_logging_enabled"]
-                )
-                if old_value != new_value:
-                    raise ValueError(
-                        "Conflicting values for log_enabled (deprecated) and "
-                        "completion_logging_enabled: pass only "
-                        "completion_logging_enabled."
-                    )
-            else:
-                normalized["completion_logging_enabled"] = old_value
-                warn_deprecated(
-                    "Telemetry(log_enabled=...)",
-                    deprecated_in="1.63.0",
-                    removed_in="1.68.0",
-                    details="Use completion_logging_enabled instead.",
-                    stacklevel=4,
-                )
-        if "completion_logging_enabled" in normalized:
-            normalized["log_enabled"] = normalized["completion_logging_enabled"]
-        return normalized
-
     @model_validator(mode="before")
     @classmethod
-    def _migrate_log_enabled_alias(cls, data: Any) -> Any:
-        return cls._normalize_log_enabled_alias(data)
-
-    def __setattr__(self, name: str, value: Any) -> None:
-        if name in ("log_enabled", "completion_logging_enabled"):
-            if name == "log_enabled":
-                warn_deprecated(
-                    "Telemetry.log_enabled assignment",
-                    deprecated_in="1.63.0",
-                    removed_in="1.68.0",
-                    details="Use completion_logging_enabled instead.",
-                    stacklevel=3,
-                )
-            super().__setattr__("completion_logging_enabled", value)
-            super().__setattr__("log_enabled", value)
-            return
-        super().__setattr__(name, value)
+    def _migrate_log_enabled(cls, data: Any) -> Any:
+        if not isinstance(data, dict) or "log_enabled" not in data:
+            return data
+        # Payloads from before v1.63 carry only the old key.
+        migrated = dict(data)
+        legacy = migrated.pop("log_enabled")
+        migrated.setdefault("completion_logging_enabled", legacy)
+        return migrated
 
     def model_copy(
         self,
@@ -319,12 +272,7 @@ class Telemetry(BaseModel):
         update: Mapping[str, Any] | None = None,
         deep: bool = False,
     ) -> Self:
-        normalized = (
-            self._normalize_log_enabled_alias(dict(update))
-            if update is not None
-            else None
-        )
-        copied = super().model_copy(update=normalized, deep=deep)
+        copied = super().model_copy(update=update, deep=deep)
         # Each copy owns its request span, even while the original is active.
         copied._span = None
         copied._span_cm = None
@@ -379,6 +327,8 @@ class Telemetry(BaseModel):
         *,
         wire_cost_header: ObservedCostHeader | None = None,
         wire_usage: ResponsesUsageObservation | None = None,
+        attempt_id: str | None = None,
+        provider_usage: ProviderUsage | None = None,
     ) -> Metrics:
         """
         Side-effects:
@@ -393,12 +343,14 @@ class Telemetry(BaseModel):
         )
 
         # 2) cost
-        cost, ambiguous_cost = self._select_cost(
+        cost, cost_basis = self._select_cost(
             resp,
             provider_info=provider_info,
             wire_cost_header=wire_cost_header,
             wire_usage=wire_usage,
+            provider_usage=provider_usage,
         )
+        ambiguous_cost = cost_basis == AMBIGUOUS_RESPONSES_USAGE
         cost_estimate = None
         if ambiguous_cost and isinstance(resp, ResponsesAPIResponse):
             cost_estimate = self._estimate_cost(
@@ -406,24 +358,21 @@ class Telemetry(BaseModel):
             )
         # A confirmed zero charge is different from unavailable pricing.
         if cost is not None:
-            self.metrics.add_cost(cost, model_name=self.model_name)
+            self.metrics.add_cost(cost, model_name=self.model_name, source=cost_basis)
 
         # 3) tokens - normalize the provider's usage shape exactly once
         usage = normalize_usage(_response_usage(resp))
         if capturing_attempt():
             record_usage(
-                resp,
-                usage,
-                cost,
-                wire_cost_header=wire_cost_header,
-                wire_usage=wire_usage,
-                ambiguous=ambiguous_cost,
-                token_rates=self._token_rates() is not None,
+                usage, cost, provider_usage=provider_usage, cost_basis=cost_basis
             )
 
         if usage is not None and usage.has_tokens:
             self._record_usage(
-                usage, response_id, self._req_ctx.get("context_window", 0)
+                usage,
+                response_id,
+                self._req_ctx.get("context_window", 0),
+                attempt_id=attempt_id,
             )
 
         # 4) optional logging
@@ -432,6 +381,8 @@ class Telemetry(BaseModel):
                 resp,
                 cost,
                 raw_resp=raw_resp,
+                cost_basis=cost_basis,
+                provider_usage=provider_usage,
                 ambiguous_cost=ambiguous_cost,
                 cost_estimate=cost_estimate,
             )
@@ -494,18 +445,24 @@ class Telemetry(BaseModel):
 
     # ---------- Helpers ----------
     def _record_usage(
-        self, usage: UsageSnapshot, response_id: str, context_window: int
+        self,
+        usage: UsageSnapshot,
+        response_id: str,
+        context_window: int,
+        *,
+        attempt_id: str | None = None,
     ) -> None:
         """Record an already-normalized usage snapshot into ``metrics``."""
         self.metrics.add_token_usage(
-            prompt_tokens=usage.prompt_tokens,
-            completion_tokens=usage.completion_tokens,
-            cache_read_tokens=usage.cache_read_tokens,
-            cache_write_tokens=usage.cache_write_tokens,
-            reasoning_tokens=usage.reasoning_tokens,
+            prompt_tokens=usage.prompt_tokens or 0,
+            completion_tokens=usage.completion_tokens or 0,
+            cache_read_tokens=usage.cache_read_tokens or 0,
+            cache_write_tokens=usage.cache_write_tokens or 0,
+            reasoning_tokens=usage.reasoning_tokens or 0,
             context_window=context_window,
             response_id=response_id,
             model_name=self.model_name,
+            attempt_id=attempt_id,
         )
 
     # ---------- Observability span ----------
@@ -546,21 +503,22 @@ class Telemetry(BaseModel):
                 span.set_attribute("openhands.estimated_cost_usd", cost_estimate[0])
                 span.set_attribute("openhands.cost_estimate_source", cost_estimate[1])
             if usage is not None and usage.has_tokens:
-                span.set_attribute("gen_ai.usage.input_tokens", usage.prompt_tokens)
-                span.set_attribute(
-                    "gen_ai.usage.output_tokens", usage.completion_tokens
-                )
+                if usage.prompt_tokens is not None:
+                    span.set_attribute("gen_ai.usage.input_tokens", usage.prompt_tokens)
+                if usage.completion_tokens is not None:
+                    span.set_attribute(
+                        "gen_ai.usage.output_tokens", usage.completion_tokens
+                    )
             if usage is not None:
-                # Emitted unconditionally: lmnr only reports these when
-                # prompt_tokens_details is populated, which not every provider
-                # shape does.
-                span.set_attribute(
-                    "gen_ai.usage.cache_read_input_tokens", usage.cache_read_tokens
-                )
-                span.set_attribute(
-                    "gen_ai.usage.cache_creation_input_tokens",
-                    usage.cache_write_tokens,
-                )
+                if usage.cache_read_tokens is not None:
+                    span.set_attribute(
+                        "gen_ai.usage.cache_read_input_tokens", usage.cache_read_tokens
+                    )
+                if usage.cache_write_tokens is not None:
+                    span.set_attribute(
+                        "gen_ai.usage.cache_creation_input_tokens",
+                        usage.cache_write_tokens,
+                    )
         except Exception:
             logger.debug("Failed to annotate LLM span", exc_info=True)
 
@@ -615,14 +573,15 @@ class Telemetry(BaseModel):
         *,
         wire_cost_header: ObservedCostHeader | None = None,
         wire_usage: ResponsesUsageObservation | None = None,
-    ) -> tuple[float | None, bool]:
-        """Return the cost and whether it rests on an ambiguous Responses charge."""
+        provider_usage: ProviderUsage | None = None,
+    ) -> tuple[float | None, str | None]:
+        """Return the selected cost and its basis."""
         header = wire_cost_header
         if header is None and wire_usage is None:
             header = response_cost_header(resp)
         if header is not None:
             if header.cost is not None:
-                return header.cost, False
+                return header.cost, "provider_header"
             logger.debug(
                 "Failed to get cost from LiteLLM headers: invalid response cost value"
             )
@@ -630,10 +589,19 @@ class Telemetry(BaseModel):
         rates = self._token_rates()
         if _unverified_responses_unit_cost(resp, wire_usage):
             if rates is None:
-                return 1.0, True
+                return 1.0, AMBIGUOUS_RESPONSES_USAGE
         elif _ambiguous_responses_cost(resp, wire_usage):
-            return None, True
-        return self._priced_cost(resp, provider_info, rates, wire_usage), False
+            return None, AMBIGUOUS_RESPONSES_USAGE
+        if (
+            rates is None
+            and isinstance(resp, ModelResponse)
+            and provider_usage is not None
+            and provider_usage.response_id == resp.id
+            and provider_usage.cost is not None
+            and provider_usage.cost > 0
+        ):
+            return provider_usage.cost, provider_usage.source
+        return self._priced_cost(resp, provider_info, rates, wire_usage)
 
     def _priced_cost(
         self,
@@ -641,7 +609,7 @@ class Telemetry(BaseModel):
         provider_info: LLMProvider | None,
         rates: CostPerToken | None,
         wire_usage: ResponsesUsageObservation | None,
-    ) -> float | None:
+    ) -> tuple[float | None, str | None]:
         # Final usage can contain a charge for an alias absent from the static
         # price map. Select one total, never add header and usage copies. Explicit
         # token rates remain an intentional pricing override when no header exists.
@@ -663,12 +631,12 @@ class Telemetry(BaseModel):
             # existing static pricing in that case; explicit zero headers above
             # remain authoritative. This fallback repairs positive charges only.
             if cost is not None and cost > 0:
-                return cost
+                return cost, wire_usage.cost_source if wire_usage else "response_usage"
 
         if wire_usage is not None and isinstance(resp, ResponsesAPIResponse):
             resp = response_without_usage_cost(resp)
         estimate = self._estimate_cost(resp, provider_info, rates)
-        return estimate[0] if estimate is not None else None
+        return estimate if estimate is not None else (None, None)
 
     def _token_rates(self) -> CostPerToken | None:
         if self.input_cost_per_token is None or self.output_cost_per_token is None:
@@ -713,6 +681,8 @@ class Telemetry(BaseModel):
         raw_resp: ModelResponse | ResponsesAPIResponse | None = None,
         *,
         ambiguous_cost: bool = False,
+        cost_basis: str | None = None,
+        provider_usage: ProviderUsage | None = None,
         cost_estimate: tuple[float, str] | None = None,
     ) -> None:
         # Skip if neither file logging nor callback is configured
@@ -727,6 +697,9 @@ class Telemetry(BaseModel):
             )
 
             data = self._req_ctx.copy()
+            data["cost_basis"] = cost_basis
+            if provider_usage is not None:
+                data["provider_usage"] = asdict(provider_usage)
             data["response"] = (
                 resp  # ModelResponse | ResponsesAPIResponse;
                 # serialized via _safe_json

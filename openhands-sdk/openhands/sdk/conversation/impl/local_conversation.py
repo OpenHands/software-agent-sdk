@@ -6,7 +6,7 @@ import json
 import os
 import threading
 import uuid
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from datetime import datetime
 from os import getenv
@@ -180,6 +180,16 @@ ACP_STOP_HOOK_FEEDBACK_PREFIX = "[Stop hook feedback]"
 ASK_AGENT_LLM_USAGE_ID: Final[str] = "ask-agent-llm"
 
 
+@contextlib.contextmanager
+def _recording_run_error() -> Iterator[None]:
+    """Record a run failure best-effort: a failed write (e.g. a full disk) must
+    not replace the error being reported."""
+    try:
+        yield
+    except Exception:
+        logger.exception("Failed to record the conversation run error")
+
+
 def _agent_already_surfaced_error(events: Sequence[Event], since: int = 0) -> bool:
     """Whether the agent's own step already emitted a typed ConversationErrorEvent.
 
@@ -286,6 +296,7 @@ class LocalConversation(BaseConversation):
     # it must skip re-acquiring the lock the run loop holds while blocked
     # awaiting that tool (#3485).
     _step_holds_state_lock: bool
+    _pause_pending: bool
     # Plugin lazy loading state
     _plugin_specs: list[PluginSource] | None
     _resolved_plugins: list[ResolvedPluginSource] | None
@@ -295,6 +306,7 @@ class LocalConversation(BaseConversation):
     _mcp_startup_budget: float | None
     _late_mcp_lock: threading.Lock
     _late_mcp_ready: list[threading.Event]
+    _failed_mcp_servers: set[str]
     _mcp_config_from_parent: bool
     _llm_call_context: LLMCallContext
 
@@ -419,6 +431,7 @@ class LocalConversation(BaseConversation):
         self._cleanup_initiated = False
         self._late_mcp_lock = threading.Lock()
         self._late_mcp_ready = []
+        self._failed_mcp_servers = set()
         self._cleanup_complete = False
         self._trajectory: TrajectoryCapture | None = None
         self._arun_task = None
@@ -430,6 +443,7 @@ class LocalConversation(BaseConversation):
         # Messages sent while a step holds the state lock, saved when it ends.
         self._inbox: list[tuple[Message, str | None]] = []
         self._inbox_lock = threading.Lock()
+        self._pause_pending = False
 
         # Store plugin specs for lazy loading (no IO in constructor)
         # Plugins will be loaded on first run() or send_message() call
@@ -569,8 +583,8 @@ class LocalConversation(BaseConversation):
                 self._state.append_event(e)
             else:
                 e = self._state._stamp_parent_id(e)
-                self._state.append_event(e)
-                self._trajectory.event(e)
+                index = self._state.append_event(e)
+                self._trajectory.event(e, event_index=index, state=self._state)
 
         def _track_last_user_message(e):
             # Track user MessageEvent IDs here so hook callbacks (which may
@@ -720,6 +734,7 @@ class LocalConversation(BaseConversation):
             str(self._state.id),
             resumed=len(self._state.events) > 0,
             delegated=_parent_llm_call_context is not None,
+            state=self._state,
         )
         atexit.register(self.close)
         self._start_observability_span(
@@ -1221,7 +1236,7 @@ class LocalConversation(BaseConversation):
             event_count = len(source_events)
 
         fork_conv._trajectory = TrajectoryCapture.for_conversation(
-            str(fork_id), resumed=False
+            str(fork_id), resumed=False, state=fork_conv._state
         )
         if fork_conv._trajectory is not None:
             fork_conv._trajectory.fork(str(self.id), from_event_id)
@@ -1831,6 +1846,7 @@ class LocalConversation(BaseConversation):
             try:
                 tools.extend(future.result())
             except Exception as exc:
+                self._failed_mcp_servers.add(name)
                 logger.warning(
                     "MCP server startup failed for %s; continuing without its "
                     "tools: %s",
@@ -1878,6 +1894,7 @@ class LocalConversation(BaseConversation):
             try:
                 tools = started.result()
             except Exception as exc:
+                self._failed_mcp_servers.add(name)
                 logger.warning(
                     "MCP server startup failed for %s; continuing without its "
                     "tools: %s",
@@ -1937,8 +1954,10 @@ class LocalConversation(BaseConversation):
         """Add modern MCP servers to this conversation without legacy session reuse.
 
         Raises:
-            ValueError: The servers cannot be added (SSE transport, a name the
-                agent already has, or an agent without OpenHands MCP support).
+            ValueError: The servers cannot be added (SSE transport, the name of
+                a server that is running or starting, or an agent without
+                OpenHands MCP support). A configured server whose startup failed
+                can be added again; that retries it with the given config.
             MCPServerStartError: A server failed to start; nothing is added and
                 the servers already started are closed. ``server_name`` names
                 it and the original error is the ``__cause__``.
@@ -1955,7 +1974,7 @@ class LocalConversation(BaseConversation):
                 )
 
         with self._state:
-            duplicates = mcp_config.keys() & self.agent.mcp_config.keys()
+            duplicates = self._running_mcp_servers() & mcp_config.keys()
             if duplicates:
                 raise ValueError(f"MCP server already exists: {sorted(duplicates)}")
             agent_ready = self._agent_ready
@@ -1983,7 +2002,7 @@ class LocalConversation(BaseConversation):
                     ) from exc
 
         with self._state:
-            duplicates = mcp_config.keys() & self.agent.mcp_config.keys()
+            duplicates = self._running_mcp_servers() & mcp_config.keys()
             if duplicates:
                 self._close_runtime_tools(runtime_tools)
                 raise ValueError(f"MCP server already exists: {sorted(duplicates)}")
@@ -1996,11 +2015,21 @@ class LocalConversation(BaseConversation):
                 self._close_runtime_tools(runtime_tools)
                 raise
             self.agent = self._state.agent = updated_agent
+            self._failed_mcp_servers.difference_update(mcp_config)
             if started:
                 self._state.runtime_mcp_servers = [
                     *self._state.runtime_mcp_servers,
-                    *mcp_config,
+                    *(
+                        n
+                        for n in mcp_config
+                        if n not in self._state.runtime_mcp_servers
+                    ),
                 ]
+
+    def _running_mcp_servers(self) -> set[str]:
+        """Configured servers, minus those whose startup failed: adding one of
+        those again retries it with the given config."""
+        return self.agent.mcp_config.keys() - self._failed_mcp_servers
 
     def _mcp_start_failure_reason(self, exc: Exception) -> str:
         """One line saying why a server did not start, without its secrets."""
@@ -2265,12 +2294,14 @@ class LocalConversation(BaseConversation):
             self.llm_registry.add(llm)
             registered.add(llm.usage_id)
 
-    def _replace_agent_llm(self, new_llm: LLM) -> None:
+    def _llm_switch_lock(self) -> contextlib.AbstractContextManager[object]:
         # Tool-triggered switches may run on a worker while the run loop holds
         # the state lock awaiting that tool; re-acquiring would deadlock (#3485).
         skip_lock = self._step_holds_state_lock and not self._state.owned()
-        lock = contextlib.nullcontext() if skip_lock else self._state
-        with lock:
+        return contextlib.nullcontext() if skip_lock else self._state
+
+    def _replace_agent_llm(self, new_llm: LLM) -> None:
+        with self._llm_switch_lock():
             update: dict[str, object] = {"llm": new_llm}
             update["condenser"] = self._condenser_for_switched_llm(
                 self.agent.llm,
@@ -2370,6 +2401,69 @@ class LocalConversation(BaseConversation):
                 self.llm_registry.remove(usage_id)
             self.llm_registry.add(new_llm)
         self._replace_agent_llm(new_llm)
+
+    def switch_reasoning_effort(self, effort: str | None) -> None:
+        """Switch this conversation's reasoning effort.
+
+        ACP uses the session's effort options and requires a concrete value.
+        For native LLMs, ``None`` clears the configured effort. A
+        :class:`RouterLLM` must be pinned; onl        :class:`RM is updated.
+
+        Raises:
+            ValueError: If there is no switchable model, the level is unsupported,
+                or an ACP conversation was given no effort.
+            TimeoutError: If a live ACP switch exceeds ``acp_prompt_timeout``.
+        """
+        if isinstance(self.agent, ACPAgent):
+            if effort is None:
+                raise ValueError("ACP reasoning effort requires a non-empty value.")
+            self.switch_acp_effort(effort)
+            return
+        with self._llm_switch_lock():
+            agent_llm = self.agent.llm
+            router = agent_llm if isinstance(agent_llm, RouterLLM) else None
+            route_name = router.selection.manual_route_name if router else None
+            if router is not None and route_name is None:
+                raise ValueError("Pin a model route before switching reasoning effort.")
+            llm = (
+                router.llms_for_routing[route_name]
+                if router is not None and route_name is not None
+                else agent_llm
+            )
+            available = (
+                () if isinstance(llm, RouterLLM) else llm.available_reasoning_efforts()
+            )
+            if not available:
+                raise ValueError(
+                    "The current model does not support configurable reasoning effort."
+                )
+            if effort is not None and effort not in available:
+                levels = ", ".join(available)
+                raise ValueError(
+                    f"Reasoning effort {effort!r} is not supported for the current "
+                    f"model. Available efforts: {levels}"
+                )
+
+            updated = llm.model_copy(update={"reasoning_effort": effort})
+            if router is None or route_name is None:
+                self.switch_llm(updated)
+                return
+
+            # Usage IDs can be shared; don't replace a slot owned by another LLM.
+            registered = self.llm_registry.usage_to_llm.get(llm.usage_id)
+            if registered is None or registered is llm:
+                self.llm_registry.remove(llm.usage_id)
+                self.llm_registry.add(updated)
+            self._replace_agent_llm(
+                router.model_copy(
+                    update={
+                        "llms_for_routing": {
+                            **router.llms_for_routing,
+                            route_name: updated,
+                        }
+                    }
+                )
+            )
 
     def switch_profile(self, profile_name: str) -> None:
         """Switch the agent's LLM to a profile loaded from disk.
@@ -2569,7 +2663,9 @@ class LocalConversation(BaseConversation):
         assert message.role == "user", (
             "Only user messages are allowed to be sent to the agent."
         )
-        if self._park_or_lock_state(message, sender):
+        if self._park_or_lock_state(
+            lambda: self._inbox.append((message, sender)),
+        ):
             return
         try:
             if not self._step_holds_state_lock:
@@ -2578,18 +2674,18 @@ class LocalConversation(BaseConversation):
         finally:
             self._state.release()
 
-    def _park_or_lock_state(self, message: Message, sender: str | None) -> bool:
-        """Take the state lock, or queue the message if a step holds it.
+    def _park_or_lock_state(self, park: Callable[[], None]) -> bool:
+        """Take the state lock, or run ``park`` if a step holds it.
 
-        Returns True when the message was queued; otherwise the caller holds
-        the lock and must release it.
+        ``park`` runs under the inbox lock. Returns True when it ran; otherwise
+        the caller holds the lock and must release it.
         """
         if self._state.owned():
             return not self._state.acquire()
         while True:
             with self._inbox_lock:
                 if self._step_holds_state_lock:
-                    self._inbox.append((message, sender))
+                    park()
                     return True
             if self._state.acquire(timeout=_INBOX_POLL_SECS):
                 return False
@@ -2602,6 +2698,30 @@ class LocalConversation(BaseConversation):
                     return
                 message, sender = self._inbox.pop(0)
             self._append_user_message(message, sender)
+
+    def _apply_pending_pause(self) -> None:
+        """Pause now if a pause was requested while the step held the lock."""
+        with self._inbox_lock:
+            pending, self._pause_pending = self._pause_pending, False
+        if pending:
+            with self._state:
+                self._pause_now()
+
+    def _pause_now(self) -> None:
+        if self._state.execution_status in (
+            ConversationExecutionStatus.IDLE,
+            ConversationExecutionStatus.RUNNING,
+        ):
+            self._state.transition(
+                ConversationExecutionStatus.PAUSED, "pause requested"
+            )
+            self._on_event(PauseEvent())
+            logger.info("Agent execution pause requested")
+
+    @property
+    def pause_pending(self) -> bool:
+        """Whether a pause is waiting for the running step to end."""
+        return self._pause_pending
 
     def _append_user_message(self, message: Message, sender: str | None) -> None:
         with self._state:
@@ -2936,6 +3056,7 @@ class LocalConversation(BaseConversation):
                     finally:
                         self._step_holds_state_lock = False
                     self._drain_inbox()
+                    self._apply_pending_pause()
                     iteration += 1
 
                     # A step that ends in ERROR without raising (an ACP prompt
@@ -2997,7 +3118,7 @@ class LocalConversation(BaseConversation):
                         )
                         break
         except LLMAuthenticationError as e:
-            with self._state:
+            with _recording_run_error(), self._state:
                 self._state.transition(
                     ConversationExecutionStatus.ERROR, "LLM authentication failed"
                 )
@@ -3011,10 +3132,15 @@ class LocalConversation(BaseConversation):
                     )
                 )
             raise ConversationRunError(
-                self._state.id, e, persistence_dir=self._state.persistence_dir
+                self._state.id,
+                e,
+                persistence_dir=self._state.persistence_dir,
+                conversation_error=_latest_conversation_error(
+                    self._state.events, _run_start_event_count
+                ),
             ) from e
         except Exception as e:
-            with self._state:
+            with _recording_run_error(), self._state:
                 self._state.transition(
                     ConversationExecutionStatus.ERROR,
                     f"run failed with {type(e).__name__}",
@@ -3046,6 +3172,7 @@ class LocalConversation(BaseConversation):
         finally:
             self._cancel_token = None
             self._drain_inbox()
+            self._apply_pending_pause()
 
     @observe(name="conversation.arun")
     async def arun(self) -> None:
@@ -3144,9 +3271,27 @@ class LocalConversation(BaseConversation):
                     ):
                         if find_pending_ask_back(self._state.walk_back()) is not None:
                             break
-                        if self._hook_processor is not None:
-                            should_stop, feedback = self._hook_processor.run_stop(
-                                reason="agent_finished"
+                        hook_processor = self._hook_processor
+                        if hook_processor is not None and (
+                            hook_processor.has_stop_hooks()
+                        ):
+                            async with self._released_state_lock_during_io():
+                                (
+                                    stop_ok,
+                                    stop_results,
+                                ) = await hook_processor.arun_stop_hooks(
+                                    reason="agent_finished"
+                                )
+                            # A pause or new message may have landed while the
+                            # lock was released; re-evaluate instead of acting
+                            # on a stale FINISHED.
+                            if (
+                                self._state.execution_status
+                                != ConversationExecutionStatus.FINISHED
+                            ):
+                                continue
+                            should_stop, feedback = hook_processor.handle_stop_results(
+                                stop_ok, stop_results, reason="agent_finished"
                             )
                             if not should_stop:
                                 logger.info("Stop hook denied agent stopping")
@@ -3255,6 +3400,7 @@ class LocalConversation(BaseConversation):
                         finally:
                             self._step_holds_state_lock = False
                         self._drain_inbox()
+                        self._apply_pending_pause()
                         iteration += 1
 
                         # astep releases the state lock for the LLM call, so a
@@ -3558,7 +3704,7 @@ class LocalConversation(BaseConversation):
                 )
                 self._on_event(InterruptEvent())
         except LLMAuthenticationError as e:
-            with self._state:
+            with _recording_run_error(), self._state:
                 self._state.transition(
                     ConversationExecutionStatus.ERROR, "LLM authentication failed"
                 )
@@ -3572,10 +3718,15 @@ class LocalConversation(BaseConversation):
                     )
                 )
             raise ConversationRunError(
-                self._state.id, e, persistence_dir=self._state.persistence_dir
+                self._state.id,
+                e,
+                persistence_dir=self._state.persistence_dir,
+                conversation_error=_latest_conversation_error(
+                    self._state.events, _run_start_event_count
+                ),
             ) from e
         except Exception as e:
-            with self._state:
+            with _recording_run_error(), self._state:
                 updated_agent_state = dict(self._state.agent_state)
                 updated_agent_state.pop(ACP_INFLIGHT_PROMPT_USER_MESSAGE_ID, None)
                 updated_agent_state.pop(ACP_SUPERSEDE_INFLIGHT_PROMPT, None)
@@ -3606,6 +3757,7 @@ class LocalConversation(BaseConversation):
             ) from e
         finally:
             self._drain_inbox()
+            self._apply_pending_pause()
             # A cancelled token must stay observable: interrupted tool calls run
             # in worker threads that can outlive arun() and still poll it. A
             # fresh token is created on the next run().
@@ -3722,33 +3874,26 @@ class LocalConversation(BaseConversation):
     def pause(self) -> None:
         """Pause agent execution.
 
-        This method can be called from any thread to request that the agent
-        pause execution. The pause will take effect at the next iteration
-        of the run loop (between agent steps).
-
-        Note: If called during an LLM completion, the pause will not take
-        effect until the current LLM call completes.
+        Takes effect between agent steps. If a step is running, the call
+        returns at once and the conversation pauses when the step ends; until
+        then ``execution_status`` stays ``RUNNING``. While ``arun()`` awaits an
+        LLM call the status becomes ``PAUSED`` immediately, but the call itself
+        completes.
         """
-        with self._state:
+        if self._park_or_lock_state(self._request_pause_at_step_end):
+            return
+        try:
             # Counted under the lock, before the early return: a pause on an
             # already-PAUSED conversation while run()/arun() is starting must still
             # stop that run, and _start_running() reads the count under the same
             # lock, so the pause cannot land between that read and RUNNING.
             self._pause_requests += 1
-            if self._state.execution_status == ConversationExecutionStatus.PAUSED:
-                return
+            self._pause_now()
+        finally:
+            self._state.release()
 
-            # Only pause when running or idle
-            if (
-                self._state.execution_status == ConversationExecutionStatus.IDLE
-                or self._state.execution_status == ConversationExecutionStatus.RUNNING
-            ):
-                self._state.transition(
-                    ConversationExecutionStatus.PAUSED, "pause requested"
-                )
-                pause_event = PauseEvent()
-                self._on_event(pause_event)
-                logger.info("Agent execution pause requested")
+    def _request_pause_at_step_end(self) -> None:
+        self._pause_pending = True
 
     def interrupt(self) -> None:
         """Immediately cancel an in-flight ``arun()``, including mid-LLM-call.
@@ -3817,7 +3962,7 @@ class LocalConversation(BaseConversation):
             self._close()
         finally:
             if self._trajectory is not None:
-                self._trajectory.close()
+                self._trajectory.close(self._state)
 
     @captured
     def _close(self) -> None:

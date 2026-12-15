@@ -23,7 +23,7 @@ from fastapi.security import (
 from pydantic import TypeAdapter, ValidationError
 from starlette.requests import HTTPConnection
 
-from openhands.agent_server.auth import authenticate
+from openhands.agent_server.auth import Principal, authenticate
 from openhands.agent_server.bash_service import BashEventService
 from openhands.agent_server.config import Config
 from openhands.agent_server.conversation_registry import ConversationRegistry
@@ -39,6 +39,7 @@ from openhands.agent_server.persistence import (
 )
 from openhands.agent_server.server_context import ServerContext, get_server_context
 from openhands.agent_server.vscode_service import VSCodeService
+from openhands.agent_server.workspace_session import WorkspaceSessionStore
 from openhands.sdk.errors import NotFound, OperationFailed, Unauthenticated, Unavailable
 from openhands.sdk.llm.llm_profile_store import LLMProfileStore
 from openhands.sdk.profiles.agent_profile_store import AgentProfileStore
@@ -148,31 +149,45 @@ def check_api_credential(
     config: Annotated[Config, Depends(get_config)],
     session_api_key: Annotated[str | None, Depends(_SESSION_API_KEY_HEADER)],
     bearer: Annotated[HTTPAuthorizationCredentials | None, Depends(_BEARER_TOKEN)],
-) -> None:
+) -> Principal:
     """Auth gate for the regular ``/api/*`` routes: a session API key in
     ``X-Session-API-Key``, or a signed JWT with the ``api`` scope in
-    ``Authorization: Bearer``."""
+    ``Authorization: Bearer``. Returns who the caller was authenticated as."""
     token = bearer.credentials if bearer else None
-    if authenticate(config, session_api_key, bearer_token=token) is None:
+    principal = authenticate(config, session_api_key, bearer_token=token)
+    if principal is None:
         raise Unauthenticated()
+    return principal
+
+
+def get_workspace_session_store(context: _Context) -> WorkspaceSessionStore:
+    return context.workspace_sessions
 
 
 def check_workspace_session(
     config: Annotated[Config, Depends(get_config)],
     header_key: Annotated[str | None, Depends(_SESSION_API_KEY_HEADER)],
-    cookie_key: Annotated[str | None, Depends(_WORKSPACE_SESSION_COOKIE)],
+    bearer: Annotated[HTTPAuthorizationCredentials | None, Depends(_BEARER_TOKEN)],
+    cookie_token: Annotated[str | None, Depends(_WORKSPACE_SESSION_COOKIE)],
+    sessions: Annotated[WorkspaceSessionStore, Depends(get_workspace_session_store)],
 ) -> None:
     """Auth dependency for the workspace static-file routes.
 
-    Accepts EITHER the standard ``X-Session-API-Key`` header OR the
-    ``oh_workspace_session_key`` cookie (minted by
-    ``POST /api/auth/workspace-session``).
+    Accepts the regular credentials (``X-Session-API-Key`` or an ``api``-scope
+    bearer JWT) OR the ``oh_workspace_session_key`` cookie minted by
+    ``POST /api/auth/workspace-session``.
     The cookie is required because browsers cannot attach custom headers to
     ``<iframe src>`` or ``<img src>`` requests, which is how the canvas
-    frontend embeds workspace artifacts. The cookie is deliberately scoped
-    to this router only; no other endpoint honors it.
+    frontend embeds workspace artifacts. Its value is a random token, not a
+    credential: only this router looks it up.
+
+    A cookie holding a session key is still accepted: servers before workspace
+    sessions minted the cookie that way, and such cookies outlive an upgrade.
     """
-    if authenticate(config, header_key, cookie_key) is None:
+    token = bearer.credentials if bearer else None
+    if authenticate(config, header_key, cookie_token, bearer_token=token) is not None:
+        return
+    if not sessions.is_valid(cookie_token):
         raise Unauthenticated()
 
 
@@ -242,6 +257,39 @@ async def get_event_service(
         )
     else:
         event_service = await conversation_service.get_event_service(conversation_id)
+    if event_service is None:
+        raise NotFound(f"Conversation not found: {conversation_id}")
+    return event_service
+
+
+async def get_read_event_service(
+    conversation_id: UUID,
+    _request: Request,
+    conversation_service: ConversationService = Depends(get_conversation_service),
+    conversation_registry: ConversationRegistry = Depends(get_conversation_registry),
+) -> EventService:
+    """Resolve a conversation's readable event history.
+
+    Runtime and write routes use :func:`get_event_service`, which 404s for an
+    archived conversation because archiving released its runtime. History reads
+    must survive archiving, so this seam mirrors the Docker runtime's
+    ``serves_persisted_event_reads`` behaviour: archived conversations are read
+    from the shared persisted event log rather than 404ing.
+    """
+    if isinstance(
+        conversation_registry, ConversationRegistry
+    ) and conversation_registry.serves_persisted_event_reads(conversation_id):
+        event_service = await conversation_service.get_persisted_event_service(
+            conversation_id
+        )
+    else:
+        event_service = await conversation_service.get_event_service(conversation_id)
+        if event_service is None and (
+            await conversation_service.is_conversation_archived(conversation_id)
+        ):
+            event_service = await conversation_service.get_persisted_event_service(
+                conversation_id
+            )
     if event_service is None:
         raise NotFound(f"Conversation not found: {conversation_id}")
     return event_service
