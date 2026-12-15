@@ -10707,6 +10707,22 @@ export type McpToolObservation = {
    */
   kind: 'MCPToolObservation';
   /**
+   * Mcp Content Blocks
+   *
+   * Lossless serialized MCP content blocks from CallToolResult.
+   */
+  mcp_content_blocks?: Array<{
+    [key: string]: unknown;
+  }>;
+  /**
+   * Structured Content
+   *
+   * Optional structured_content payload returned by the MCP tool.
+   */
+  structured_content?: {
+    [key: string]: unknown;
+  } | null;
+  /**
    * Tool Name
    *
    * Name of the tool that was called

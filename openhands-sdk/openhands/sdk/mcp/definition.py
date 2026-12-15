@@ -85,11 +85,11 @@ class MCPToolObservation(Observation):
                 )
             elif isinstance(block, mcp.types.EmbeddedResource):
                 res = block.resource
-                uri = str(getattr(res, "uri", ""))
-                if hasattr(res, "text"):
+                uri = str(res.uri)
+                if isinstance(res, mcp.types.TextResourceContents):
                     content.append(TextContent(text=f"[Resource {uri}]\n{res.text}"))
-                elif hasattr(res, "blob"):
-                    mime = getattr(res, "mime_type", None) or "application/octet-stream"
+                elif isinstance(res, mcp.types.BlobResourceContents):
+                    mime = res.mime_type or "application/octet-stream"
                     content.append(
                         TextContent(
                             text=f"[Binary Resource {uri} ({mime}) base64={res.blob}]"
@@ -106,10 +106,13 @@ class MCPToolObservation(Observation):
                     )
                 )
 
-        if "structured_content" in type(result).model_fields:
-            structured = result.structured_content
-        else:
-            structured = getattr(result, "structuredContent", None)
+        try:
+            raw_structured = result.structured_content
+        except AttributeError:
+            raw_structured = None
+        structured: dict[str, Any] | None = (
+            raw_structured if isinstance(raw_structured, dict) else None
+        )
         if structured is not None and not native_content:
             content.append(TextContent(text=json.dumps(structured)))
 
