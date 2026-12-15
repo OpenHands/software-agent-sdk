@@ -118,6 +118,10 @@ class AgentContext(BaseModel):
         ),
         json_schema_extra={"acp_compatible": True},
     )
+    load_plugin_skills: bool = Field(
+        default=True,
+        description="Whether plugins may add skills to this conversation.",
+    )
     load_project_skills: bool = Field(
         default=False,
         description=(

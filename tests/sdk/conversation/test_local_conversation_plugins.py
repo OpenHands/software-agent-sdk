@@ -886,6 +886,37 @@ class TestLocalConversationPlugins:
             marketplace_path=DEFAULT_MARKETPLACE_PATH,
         )
 
+    def test_conversation_can_keep_selected_skills_without_plugin_skills(
+        self, tmp_path: Path, mock_llm
+    ):
+        plugin_dir = create_test_plugin(
+            tmp_path / "plugin",
+            skills=[{"name": "unselected", "content": "Plugin skill"}],
+        )
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        agent = Agent(
+            llm=mock_llm,
+            tools=[],
+            agent_context=AgentContext(
+                skills=[Skill(name="selected", content="Selected skill", trigger=None)],
+                load_plugin_skills=False,
+            ),
+        )
+        conversation = LocalConversation(
+            agent=agent,
+            workspace=workspace,
+            plugins=[PluginSource(source=str(plugin_dir))],
+            visualizer=None,
+        )
+        conversation._ensure_plugins_loaded()
+
+        assert conversation.agent.agent_context is not None
+        assert [skill.name for skill in conversation.agent.agent_context.skills] == [
+            "selected"
+        ]
+        assert conversation.resolved_plugins
+
     def test_create_conversation_with_plugins(self, tmp_path: Path, basic_agent):
         """Test creating LocalConversation with plugins parameter."""
         plugin_dir = create_test_plugin(

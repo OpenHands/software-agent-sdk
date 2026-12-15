@@ -1409,7 +1409,7 @@ class LocalConversation(BaseConversation):
                         marketplace, marketplace_path, registration
                     )
                 )
-            if marketplace_skills:
+            if marketplace_skills and merged_context.load_plugin_skills:
                 merged_context = merged_context.model_copy(
                     update={
                         "skills": merge_skills_by_name(
@@ -1479,7 +1479,8 @@ class LocalConversation(BaseConversation):
                 explicit_plugin_names.add(plugin.name)
 
                 # Merge plugin contents
-                merged_context = plugin.add_skills_to(merged_context)
+                if merged_context is None or merged_context.load_plugin_skills:
+                    merged_context = plugin.add_skills_to(merged_context)
                 merged_mcp = plugin.add_mcp_config_to(merged_mcp)
                 has_mcp_config = has_mcp_config or bool(merged_mcp)
 
@@ -1517,10 +1518,11 @@ class LocalConversation(BaseConversation):
                 )
                 continue
 
-            merged_context = plugin.add_skills_to(merged_context)
+            if merged_context is None or merged_context.load_plugin_skills:
+                merged_context = plugin.add_skills_to(merged_context)
+                ambient_skill_names.update(s.name for s in plugin.get_all_skills())
             merged_mcp = plugin.add_mcp_config_to(merged_mcp)
             has_mcp_config = has_mcp_config or bool(merged_mcp)
-            ambient_skill_names.update(s.name for s in plugin.get_all_skills())
             ambient_server_names.update(plugin.mcp_config)
 
             if plugin.hooks and not plugin.hooks.is_empty():
@@ -2090,7 +2092,9 @@ class LocalConversation(BaseConversation):
         runtime_plugin_mcp: dict[str, MCPServer] = {}
         if plugin.mcp_config:
             runtime_plugin_mcp = expand_mcp_servers(plugin.mcp_config, get_secret)
-        merged_context = plugin.add_skills_to(self.agent.agent_context)
+        merged_context = self.agent.agent_context
+        if merged_context is None or merged_context.load_plugin_skills:
+            merged_context = plugin.add_skills_to(merged_context)
         merged_mcp = plugin.add_mcp_config_to(
             dict(self.agent.mcp_config) if self.agent.mcp_config else {}
         )
