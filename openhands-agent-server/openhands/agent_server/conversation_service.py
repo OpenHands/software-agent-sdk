@@ -971,6 +971,26 @@ class ConversationService:
         record: _ConversationRecord,
         children_index: dict[UUID, list[UUID]] | None = None,
     ) -> ConversationInfo | None:
+        info = await self._conversation_info_snapshot(
+            conversation_id, record, children_index
+        )
+        event_service = (self._event_services or {}).get(conversation_id)
+        if info is None or event_service is None or not event_service.is_open():
+            return info
+        # A message queued during a step waits for the state lock, so neither
+        # base_state.json nor the live state shows it yet; the conversation's
+        # own view does, without taking that lock.
+        queued = event_service.queued_messages()
+        if queued == info.queued_messages:
+            return info
+        return info.model_copy(update={"queued_messages": queued})
+
+    async def _conversation_info_snapshot(
+        self,
+        conversation_id: UUID,
+        record: _ConversationRecord,
+        children_index: dict[UUID, list[UUID]] | None = None,
+    ) -> ConversationInfo | None:
         event_services = self._event_services
         if event_services is None:
             raise ServiceInactive()

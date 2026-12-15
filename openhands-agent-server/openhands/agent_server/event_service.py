@@ -72,7 +72,7 @@ from openhands.sdk.conversation.impl.local_conversation import (
     LocalConversation,
 )
 from openhands.sdk.conversation.persistence_const import BASE_STATE, EVENTS_DIR
-from openhands.sdk.conversation.queued_message import MessageDelivery
+from openhands.sdk.conversation.queued_message import MessageDelivery, QueuedMessage
 from openhands.sdk.conversation.response_utils import get_agent_final_response
 from openhands.sdk.conversation.secret_registry import SecretValue
 from openhands.sdk.conversation.state import (
@@ -1159,6 +1159,13 @@ class EventService:
             await self._run_for_saved_message(explicit_interrupt_generation, None)
         return found
 
+    def queued_messages(self) -> list[QueuedMessage]:
+        """The queue as clients should see it, including messages that wait
+        for a running step to release the state lock."""
+        if not self._conversation:
+            return []
+        return self._conversation.queued_messages
+
     async def _publish_queued_messages(self) -> None:
         """Tell clients about a queue change at once.
 
@@ -1167,7 +1174,7 @@ class EventService:
         """
         if not self._conversation:
             return
-        queued = self._conversation.queued_messages
+        queued = self.queued_messages()
         await self._pub_sub(
             ConversationStateUpdateEvent(
                 key="queued_messages",
