@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import sys
 import time
 from pathlib import Path
+
+import pytest
 
 from openhands.sdk.llm import TextContent
 from openhands.tools.terminal.definition import TerminalAction
@@ -50,6 +53,10 @@ def test_hard_timeout_terminates_process_and_prevents_late_writes(tmp_path: Path
         executor.close()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="POSIX shell export and SIGINT/SIGTERM process-group reaping",
+)
 def test_hard_timeout_reaps_sigint_and_sigterm_ignoring_process(tmp_path: Path):
     marker = tmp_path / "sigint_ignored_write.txt"
     executor = TerminalExecutor(
