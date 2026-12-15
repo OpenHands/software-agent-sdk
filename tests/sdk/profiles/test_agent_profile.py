@@ -969,3 +969,55 @@ def test_sandbox_rejects_empty_or_unknown_fields(sandbox: dict[str, str]) -> Non
         validate_agent_profile(
             {"name": "p", "llm_profile_ref": "default", "sandbox": sandbox}
         )
+
+
+def test_sandbox_grouping_strategy_defaults_to_none_and_older_payloads_load() -> None:
+    profile = validate_agent_profile(
+        {"schema_version": 4, "name": "p", "llm_profile_ref": "default"}
+    )
+
+    assert profile.sandbox_grouping_strategy is None
+
+
+@pytest.mark.parametrize("agent_kind", ["openhands", "acp"])
+def test_sandbox_grouping_strategy_round_trips_without_a_sandbox_spec(
+    agent_kind: str,
+) -> None:
+    payload: dict[str, object] = {
+        "agent_kind": agent_kind,
+        "name": "p",
+        "sandbox_grouping_strategy": "GROUP_BY_NEWEST",
+    }
+    if agent_kind == "openhands":
+        payload["llm_profile_ref"] = "default"
+
+    profile = validate_agent_profile(payload)
+
+    assert profile.sandbox_grouping_strategy == "GROUP_BY_NEWEST"
+    assert profile.sandbox is None
+    assert validate_agent_profile(profile.model_dump(mode="json")) == profile
+
+
+def test_sandbox_grouping_strategy_rejects_an_empty_value() -> None:
+    with pytest.raises(ValidationError):
+        validate_agent_profile(
+            {"name": "p", "llm_profile_ref": "default", "sandbox_grouping_strategy": ""}
+        )
+
+
+def test_openhands_profile_normalizes_available_llm_refs_with_default_first():
+    profile = OpenHandsAgentProfile(
+        name="multi",
+        llm_profile_ref="default",
+        available_llm_profile_refs=["fast", "default", "slow", "fast"],
+    )
+
+    assert profile.available_llm_profile_refs == ["default", "fast", "slow"]
+
+
+def test_openhands_profile_preserves_all_available_llm_profiles_marker() -> None:
+    profile = OpenHandsAgentProfile(
+        name="multi", llm_profile_ref="default", available_llm_profile_refs="all"
+    )
+
+    assert profile.available_llm_profile_refs == "all"

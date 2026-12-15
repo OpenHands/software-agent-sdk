@@ -122,6 +122,8 @@ export class RemoteConversation implements IConversation {
     this.client = new HttpClient({
       baseUrl: workspace.host,
       apiKey: workspace.apiKey,
+      apiKeyProvider: workspace.apiKeyProvider,
+      authScheme: workspace.authScheme,
       timeout: 60000,
     });
   }
@@ -214,6 +216,8 @@ export class RemoteConversation implements IConversation {
       host: this.workspace.host,
       workingDir: this.getConversationWorkingDir(conversationInfo),
       apiKey: this.workspace.apiKey,
+      apiKeyProvider: this.workspace.apiKeyProvider,
+      authScheme: this.workspace.authScheme,
       conversationId: conversationInfo.id,
     });
   }
@@ -392,6 +396,14 @@ export class RemoteConversation implements IConversation {
   }
 
   /**
+   * Switch this conversation's reasoning effort. Pass null to clear a native
+   * override; ACP requires a non-empty effort value.
+   */
+  async switchReasoningEffort(effort: string | null): Promise<void> {
+    await this.client.post(`/api/conversations/${this.id}/switch_reasoning_effort`, { effort });
+  }
+
+  /**
    * Switch the model of an ACP conversation (the ACP analog of
    * {@link switchLlm}). On a live session the server calls the wrapper's
    * `session/set_model` in place with context preserved. Before the first run
@@ -402,7 +414,10 @@ export class RemoteConversation implements IConversation {
     await this.client.post(`/api/conversations/${this.id}/switch_acp_model`, { model });
   }
 
-  /** Switch this ACP conversation's reasoning effort (see `ConversationClient.switchAcpEffort`). */
+  /**
+   * Switch this ACP conversation's effort through the legacy endpoint.
+   * @deprecated Use {@link switchReasoningEffort} on Agent Server v1.69.0 or newer.
+   */
   async switchAcpEffort(effort: string): Promise<void> {
     await this.client.post(`/api/conversations/${this.id}/switch_acp_effort`, { effort });
   }
@@ -463,6 +478,8 @@ export class RemoteConversation implements IConversation {
       host: this.workspace.host,
       workingDir: this.getConversationWorkingDir(response.data),
       apiKey: this.workspace.apiKey,
+      apiKeyProvider: this.workspace.apiKeyProvider,
+      authScheme: this.workspace.authScheme,
       conversationId: response.data.id,
     });
 
@@ -566,6 +583,8 @@ export class RemoteConversation implements IConversation {
       conversationId: this.id,
       callback: combinedCallback,
       apiKey: this.workspace.apiKey,
+      apiKeyProvider: this.workspace.apiKeyProvider,
+      authScheme: this.workspace.authScheme,
       onError: this.onError,
     });
 

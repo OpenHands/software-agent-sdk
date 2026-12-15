@@ -16,6 +16,7 @@ from typing import Any, NamedTuple, SupportsFloat
 
 import httpx
 
+from openhands.agent_server.auth import primary_session_api_key
 from openhands.agent_server.config import Config, WebhookSpec
 from openhands.agent_server.persistence import (
     PersistedSettings,
@@ -508,7 +509,5 @@ def create_settings_backed_mcp_tool_provider(
         settings_store=settings_store,
         cipher=config.cipher,
         webhooks=tuple(config.webhooks),
-        session_api_key=(
-            config.session_api_keys[0] if config.session_api_keys else None
-        ),
+        session_api_key=primary_session_api_key(config),
     )

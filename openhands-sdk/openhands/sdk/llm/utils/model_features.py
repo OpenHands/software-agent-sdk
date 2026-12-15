@@ -6,9 +6,12 @@ from fnmatch import fnmatchcase
 from functools import cache
 from typing import Any, Literal, cast
 
-from litellm import get_llm_provider, get_supported_openai_params
+from litellm import (
+    OpenAIGPT5Config,
+    get_llm_provider,
+    get_supported_openai_params,
+)
 from litellm.exceptions import BadRequestError
-from litellm.llms.openai.chat.gpt_5_transformation import OpenAIGPT5Config
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.utils import supports_vision as litellm_supports_vision
 
@@ -225,6 +228,12 @@ _MODEL_CAPABILITIES: tuple[tuple[str, dict[str, bool | str]], ...] = (
     ("claude-haiku-4-5*", {"thinking_mode": "manual", "supports_prompt_cache": True}),
     ("claude-haiku-5-5*", {"supports_prompt_cache": True}),
     ("claude-opus-5*", {"supports_prompt_cache": True}),
+    # Claude Sonnet 5.5 runs adaptive thinking by default; treat it as adaptive
+    # so the SDK does not force the manual extended-thinking path on it.
+    (
+        "claude-sonnet-5-5*",
+        {"thinking_mode": "adaptive", "supports_prompt_cache": True},
+    ),
     ("claude-sonnet-5*", {"supports_prompt_cache": True}),
     ("claude-fable-5*", {"supports_prompt_cache": True}),
     (
@@ -268,6 +277,12 @@ _MODEL_CAPABILITIES: tuple[tuple[str, dict[str, bool | str]], ...] = (
     ("deepseek-v4-flash", {"send_reasoning_content": True}),
     # Verified user and tool images through the OpenHands proxy (#5460, #5523).
     ("deepseek-v4.1-flash", {"supports_vision": True, "send_reasoning_content": True}),
+    # Providers such as Venice publish the same family with hyphens and dated or
+    # variant suffixes (#7183). The anchored pattern leaves e2ee-* variants alone.
+    (
+        "deepseek-v4-1-flash*",
+        {"supports_vision": True, "send_reasoning_content": True},
+    ),
     # URL restrictions are properties of the serving route, not the model family.
     ("moonshot/kimi-k2.6", {"requires_inline_image_data": True}),
     ("moonshot/kimi-k3", {"requires_inline_image_data": True}),
@@ -285,6 +300,10 @@ def _owned_capabilities(model: str | None) -> dict[str, bool | str]:
         "",
         identity,
     )
+    # OpenRouter spells Claude versions with dots (``claude-sonnet-4.6``) where
+    # Anthropic, Bedrock and Vertex use hyphens (``claude-sonnet-4-6``).
+    if identity.startswith("claude-"):
+        identity = re.sub(r"(?<=\d)\.(?=\d)", "-", identity)
     values: dict[str, bool | str] = {}
     for pattern, capabilities in _MODEL_CAPABILITIES:
         candidate = route if "/" in pattern else identity
