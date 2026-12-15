@@ -91,9 +91,9 @@ def generate_title_with_llm(
     """
     template = (prompt or "").strip()
     if template:
-        user_prompt = template.replace(
+        user_prompt = template.replace(MAX_LENGTH_PLACEHOLDER, str(max_length)).replace(
             CONVERSATION_CONTENT_PLACEHOLDER, message
-        ).replace(MAX_LENGTH_PLACEHOLDER, str(max_length))
+        )
         if CONVERSATION_CONTENT_PLACEHOLDER not in template:
             user_prompt = f"{user_prompt}\n\nConversation content:\n{message}"
     else:
