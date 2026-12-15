@@ -1,5 +1,6 @@
 from unittest.mock import MagicMock
 
+from openhands.sdk.llm import TextContent
 from openhands.tools.terminal.terminal.terminal_session import TerminalSession
 
 
@@ -18,7 +19,9 @@ def test_hard_timeout_sets_observation_timeout_true():
     )
     assert obs.timeout is True
     assert obs.exit_code == -1
-    llm_text = "\n".join(c.text for c in obs.to_llm_content if hasattr(c, "text"))
+    llm_text = "\n".join(
+        c.text for c in obs.to_llm_content if isinstance(c, TextContent)
+    )
     assert "The command timed out after 2.0 seconds." in llm_text
 
 
@@ -31,5 +34,7 @@ def test_nochange_timeout_sets_observation_timeout_true():
     )
     assert obs.timeout is True
     assert obs.exit_code == -1
-    llm_text = "\n".join(c.text for c in obs.to_llm_content if hasattr(c, "text"))
+    llm_text = "\n".join(
+        c.text for c in obs.to_llm_content if isinstance(c, TextContent)
+    )
     assert "no new output" in llm_text
