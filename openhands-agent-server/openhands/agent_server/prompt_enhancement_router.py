@@ -130,7 +130,7 @@ async def _load_profile(
         )
 
     try:
-        llm = await run_store(profile_store.load, name, cipher=cipher, strict=True)
+        llm = await run_store(profile_store.with_cipher(cipher).load, name, strict=True)
         if cipher is None:
             for field in LLM_SECRET_FIELDS:
                 value = getattr(llm, field)

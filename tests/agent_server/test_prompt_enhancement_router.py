@@ -593,7 +593,7 @@ def test_profile_store_errors_have_stable_codes_without_exposing_details(
 ):
     client, store = client_and_store
 
-    def fail_load(_name, *, cipher=None, strict=False):
+    def fail_load(_name, *, strict=False):
         raise failure
 
     monkeypatch.setattr(store, "load", fail_load)
@@ -635,13 +635,12 @@ def test_encrypted_profile_requires_a_decryptable_key(
 ):
     client, store = client_and_store
     secret = "sk-encrypted-profile-sentinel-8a41"
-    store.save(
+    store.with_cipher(Cipher("qa-old-key")).save(
         "encrypted-profile",
         LLM.model_validate(
             {"model": "openai/gpt-4.1-mini", "api_mode": "chat", secret_field: secret}
         ),
         include_secrets=True,
-        cipher=Cipher("qa-old-key"),
     )
     profile_path = store.base_dir / "encrypted-profile.json"
     profile_before = profile_path.read_bytes()
@@ -1179,11 +1178,10 @@ def test_enhancement_uses_the_reinitialized_profile_store_and_cipher(
     mock_completion(monkeypatch, "Edited draft.", captured)
     with TestClient(app) as client:
         context = server_context_of(app)
-        context.stores.llm_profiles.save(
+        context.stores.llm_profiles.with_cipher(context.config.cipher).save(
             "shared-profile",
             LLM(model="openai/gpt-4.1-mini", api_key=SecretStr("boot-profile-key")),
             include_secrets=True,
-            cipher=context.config.cipher,
         )
         initialized = client.post(
             "/api/init",
