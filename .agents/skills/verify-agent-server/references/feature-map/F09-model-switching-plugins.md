@@ -58,7 +58,7 @@ Routes: `POST /api/conversations/{conversation_id}/switch_profile`,
 - `F09.acp-model-live-timeout`: a live switch whose `session/set_model` round-trip outlasts `acp_prompt_timeout` is 504 with `detail` `Internal Server Error` and leaves the model unchanged.
 - `F09.reasoning-effort-native`: on a regular conversation whose model has configurable effort (DeepSeek), `GET` reports `current_effort` (the LLM's `reasoning_effort`, `high` by default) and `available_efforts` `none`, `low`, `medium`, `high`, `xhigh`; `switch_reasoning_effort` to one of them answers 200 and changes only the effort of the installed LLM (same model and `usage_id`; `GET`, `agent.llm.reasoning_effort` and `base_state.json` follow), never the saved profile it came from, also after a `switch_profile`, and the next turn runs and finishes. Same promise: `S03.switch-reasoning-effort`.
 - `F09.reasoning-effort-request`: the next model request carries the switched level (`reasoning_effort` on an `openai/o4-mini` request), and after `{"effort": null}` it carries no effort at all.
-- `F09.reasoning-effort-clear-persisted`: after `{"effort": null}` on a regular conversation, `GET` reports the effort the next request uses (none), and so does the conversation after a restart (known bug [#7572](https://github.com/OpenHands/software-agent-sdk/issues/7572): `GET` keeps reporting `high`, and after a restart the requests carry `high` again).
+- `F09.reasoning-effort-clear-persisted`: after `{"effort": null}` on a regular conversation, `GET` reports the effort the next request uses (none), and so does the conversation after a restart: the cleared value is persisted, so it does not fall back to the model's default (`high`). Same promise: `S03.switch-reasoning-effort`.
 - `F09.reasoning-effort-errors`: a level the model does not offer is 400 `Reasoning effort '<x>' is not supported for the current model. Available efforts: none, low, medium, high, xhigh` and a non-string `effort` 422, both leaving the effort unchanged; on a model without configurable effort (`current_effort` null, `available_efforts` empty) every value, `null` included, is 400 `The current model does not support configurable reasoning effort.`; an unknown conversation is 404.
 - `F09.reasoning-effort-router`: on a model-router conversation in `auto` mode `current_effort` is null, `available_efforts` empty and a switch is 400 `Pin a model route before switching reasoning effort.`; once a route is pinned they report that route's LLM, and a switch changes only the pinned route's `reasoning_effort` (the router, its other routes and the saved profile stay as they were).
 - `F09.acp-effort-native`: `switch_acp_effort` on a regular (non-ACP) conversation is 400 `switch_acp_effort is only supported for ACP conversations.`; a missing `effort` is 422 and an unknown conversation 404.
@@ -669,25 +669,6 @@ Preconditions:
   ```
   Three requests: the first carries `reasoning_effort: low`, the one after
   the clear carries no `reasoning_effort`, the last `xhigh`.
-- **A cleared effort is what GET and a restart see (`F09.reasoning-effort-clear-persisted`), known bug #7572.**
-  An `llm-stub` conversation (no model call is needed) clears its effort,
-  then reads it back before and after a restart.
-  ```sh
-  RCS=$(control-agent-server fixture llm-stub --name qa-f09-effort-clear --step 'tool:finish:{"message":"QA_F09_CLEAR"}' --print-path)
-  RCA="{\"llm\": {\"model\": \"openai/o4-mini\", \"api_key\": \"qa-stub-key\", \"base_url\": \"$RCS/v1\", \"num_retries\": 0}, \"tools\": []}"
-  RCID=$(control-agent-server conversation start --no-autotitle --body-json "{\"agent\": $RCA}" --print-id)
-  control-agent-server api POST "/api/conversations/$RCID/switch_reasoning_effort" --json '{"effort": null}' --expect 200
-  control-agent-server api GET "/api/conversations/$RCID" --quiet --check current_effort eq null \
-    --save F09.reasoning-effort-clear-persisted/get-after-clear  # bug: checks.0.actual eq high
-  control-agent-server restart
-  control-agent-server api GET "/api/conversations/$RCID" --quiet --check current_effort eq null --save F09.reasoning-effort-clear-persisted/get-after-restart
-  ```
-  `current_effort` is null after the clear and stays null after the
-  restart, matching the request after the clear, which carries no
-  `reasoning_effort` (`F09.reasoning-effort-request`). Known bug
-  ([#7572](https://github.com/OpenHands/software-agent-sdk/issues/7572)):
-  `GET` reports `high` right after the clear, because the cleared value is
-  not persisted, and the conversation sends `high` again after a restart.
 - **Reasoning effort errors (`F09.reasoning-effort-errors`).** `EFID` (now
   on `medium`), a conversation on a model without configurable effort, and
   an unknown id.
@@ -1156,6 +1137,29 @@ Preconditions:
   All four conversations come back as switched, and the first turn after
   the restart runs on `deepseek-pro` again (its token count grows past
   `PRO1`).
+- **A cleared effort is what GET and a restart see (`F09.reasoning-effort-clear-persisted`).**
+  An `llm-stub` conversation (no model call is needed) clears its effort,
+  then reads it back before and after a restart. It runs after
+  `F09.restart-persist` because its restart unloads every conversation:
+  earlier, it would end the live ACP session of `TOID` that
+  `F09.acp-effort-live-timeout` and `F09.reasoning-effort-acp` still need
+  (a reloaded conversation stores the level for its next session and
+  answers 200 instead of timing out).
+  ```sh
+  RCS=$(control-agent-server fixture llm-stub --name qa-f09-effort-clear --step 'tool:finish:{"message":"QA_F09_CLEAR"}' --print-path)
+  RCA="{\"llm\": {\"model\": \"openai/o4-mini\", \"api_key\": \"qa-stub-key\", \"base_url\": \"$RCS/v1\", \"num_retries\": 0}, \"tools\": []}"
+  RCID=$(control-agent-server conversation start --no-autotitle --body-json "{\"agent\": $RCA}" --print-id)
+  control-agent-server api POST "/api/conversations/$RCID/switch_reasoning_effort" --json '{"effort": null}' --expect 200
+  control-agent-server api GET "/api/conversations/$RCID" --quiet --check current_effort eq null \
+    --save F09.reasoning-effort-clear-persisted/get-after-clear
+  control-agent-server restart
+  control-agent-server api GET "/api/conversations/$RCID" --quiet --check current_effort eq null --save F09.reasoning-effort-clear-persisted/get-after-restart
+  ```
+  `current_effort` is null after the clear and stays null after the
+  restart, matching the request after the clear, which carries no
+  `reasoning_effort` (`F09.reasoning-effort-request`): the persisted LLM
+  keeps an explicit `reasoning_effort: null`, so the model's default
+  (`high`) does not come back on reload.
 - **Model-router status (`F09.model-router-status`).** Save two dummy
   profiles, `qa-f09-route-a` and `qa-f09-route-b` (unreachable endpoints:
   nothing in the router bullets before `F09.model-router-run` calls a model),
