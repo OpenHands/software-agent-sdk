@@ -63,11 +63,6 @@ from openhands.sdk.event import (
     ReactionEvent,
     UserRejectObservation,
 )
-from openhands.sdk.event.ask_user import (
-    AskUserAnswerEvent,
-    answer_message_text,
-    find_pending_ask_back,
-)
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.event.error_classification import AGENT_OUTCOME
 from openhands.sdk.event.message_edit import message_text
@@ -75,6 +70,11 @@ from openhands.sdk.event.reaction import (
     check_reaction_emoji,
     find_reaction_target,
     reaction_target_text,
+)
+from openhands.sdk.event.user_input import (
+    UserInputAnswerEvent,
+    answer_message_text,
+    find_pending_user_input_back,
 )
 from openhands.sdk.hooks import (
     HookConfig,
@@ -157,6 +157,7 @@ from openhands.sdk.trajectory.capture import (
     captured,
     suppress_capture,
 )
+from openhands.sdk.user_input import UserInputAnswer
 from openhands.sdk.utils.cipher import Cipher
 from openhands.sdk.utils.pydantic_secrets import client_context
 from openhands.sdk.utils.redact import (
@@ -2818,55 +2819,34 @@ class LocalConversation(BaseConversation):
                 self._on_event(event)
         return event
 
-    def answer_ask(
-        self,
-        ask_id: EventID,
-        option_index: int | None = None,
-        text: str | None = None,
-    ) -> tuple[AskUserAnswerEvent, Message]:
-        """Record the user's answer to the agent's pending ``ask_user`` question.
+    def answer_user_input(
+        self, request_id: EventID, answer: UserInputAnswer
+    ) -> tuple[UserInputAnswerEvent, Message]:
+        """Record the user's answer to the pending request for their input.
 
-        Saves an :class:`AskUserAnswerEvent` (what a client shows on the card)
+        Saves a :class:`UserInputAnswerEvent` (what a client shows on the card)
         and returns it with the message that carries the answer to the agent.
         The caller sends that message (``send_message``) and runs the agent;
-        that message is what closes the question, so until it is saved the
-        question stays pending and an answer can be sent again. Writing in
-        the chat instead needs none of this: any message of the user's closes
-        the question.
+        that message is what closes the request, so until it is saved the
+        request stays pending and an answer can be sent again. Writing in the
+        chat instead needs none of this: any message of the user's closes the
+        request.
 
         Raises:
-            ValueError: ``ask_id`` is not the pending question, the option does
-                not exist, or the answer has neither an option nor text.
+            ValueError: ``request_id`` is not the pending request, or the
+                answer does not fit it.
         """
         with self._state:
-            pending = find_pending_ask_back(self._state.walk_back())
-            if pending is None or pending.ask_id != ask_id:
-                raise ValueError("That question is not waiting for an answer.")
-            if option_index is not None and not (
-                0 <= option_index < len(pending.option_labels)
-            ):
-                raise ValueError(
-                    f"The question has {len(pending.option_labels)} options; "
-                    f"there is no option {option_index}."
-                )
-            words = (text or "").strip() or None
-            event = AskUserAnswerEvent(
-                ask_id=ask_id,
-                option_index=option_index,
-                option_label=(
-                    None
-                    if option_index is None
-                    else pending.option_labels[option_index]
-                ),
-                text=words,
-            )
-            event = cast(AskUserAnswerEvent, self._state._stamp_parent_id(event))
+            pending = find_pending_user_input_back(self._state.walk_back())
+            if pending is None or pending.request_id != request_id:
+                raise ValueError("That request is not waiting for an answer.")
+            answer.check(pending.request.request)
+            event = UserInputAnswerEvent(request_id=request_id, answer=answer)
+            event = cast(UserInputAnswerEvent, self._state._stamp_parent_id(event))
             self._on_event(event)
         message = Message(
             role="user",
-            content=[
-                TextContent(text=answer_message_text(pending, option_index, words))
-            ],
+            content=[TextContent(text=answer_message_text(pending, answer))],
         )
         return event, message
 
@@ -3002,7 +2982,10 @@ class LocalConversation(BaseConversation):
                         self._state.execution_status
                         == ConversationExecutionStatus.FINISHED
                     ):
-                        if find_pending_ask_back(self._state.walk_back()) is not None:
+                        if (
+                            find_pending_user_input_back(self._state.walk_back())
+                            is not None
+                        ):
                             break
                         if self._hook_processor is not None:
                             should_stop, feedback = self._hook_processor.run_stop(
@@ -3269,7 +3252,10 @@ class LocalConversation(BaseConversation):
                         self._state.execution_status
                         == ConversationExecutionStatus.FINISHED
                     ):
-                        if find_pending_ask_back(self._state.walk_back()) is not None:
+                        if (
+                            find_pending_user_input_back(self._state.walk_back())
+                            is not None
+                        ):
                             break
                         hook_processor = self._hook_processor
                         if hook_processor is not None and (

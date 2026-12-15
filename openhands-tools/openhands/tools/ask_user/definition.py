@@ -122,7 +122,8 @@ and one call per turn; do not repeat the question in a message.
 Calling this ends your turn, as finishing does: do the work that does not \
 depend on the answer first, then ask. Do not wait or ask again. The answer \
 arrives as the user's next message, starting with \
-"[Answer to your question" when they picked on the card."""
+"[Answer to your question" when they answered on the card. The user may \
+skip the question; then decide yourself and go on."""
 
 _FOR_CONVERSATION_DESCRIPTION = """
 

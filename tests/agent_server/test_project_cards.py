@@ -31,11 +31,12 @@ from openhands.agent_server.project_wake import notify_coordinator, pass_on_answ
 from openhands.agent_server.projects_router import projects_router
 from openhands.sdk import LLM, Agent
 from openhands.sdk.event import ActionEvent, Event, MessageEvent, ObservationEvent
-from openhands.sdk.event.ask_user import AskUserAnswerEvent
 from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
+from openhands.sdk.event.user_input import UserInputAnswerEvent
 from openhands.sdk.llm import Message, MessageToolCall, TextContent
 from openhands.sdk.tool import Tool
 from openhands.sdk.tool.builtins.finish import FinishAction
+from openhands.sdk.user_input import AnswerValue, UserInputAnswer
 from openhands.sdk.workspace import LocalWorkspace
 from openhands.tools.ask_user import (
     AskUserAction,
@@ -307,11 +308,23 @@ async def _record(service, conversation_id: UUID, *events: Event) -> None:
             conversation._on_event(event)
 
 
-async def _answers(service, conversation_id: UUID) -> list[AskUserAnswerEvent]:
+def _tap(
+    request_id: str, picked: str, words: str | None = None
+) -> UserInputAnswerEvent:
+    content: dict[str, AnswerValue] = {"choice": picked}
+    if words:
+        content["words"] = words
+    return UserInputAnswerEvent(
+        request_id=request_id,
+        answer=UserInputAnswer(action="accept", content=content),
+    )
+
+
+async def _answers(service, conversation_id: UUID) -> list[UserInputAnswerEvent]:
     return [
         e
         for e in await _events(service, conversation_id)
-        if isinstance(e, AskUserAnswerEvent)
+        if isinstance(e, UserInputAnswerEvent)
     ]
 
 
@@ -375,26 +388,36 @@ async def test_the_coordinator_gets_the_members_card(client, service, tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_skipping_the_coordinators_card_skips_the_members_question(
+    client, service, tmp_path
+):
+    _, cat, worker = await _project(client, service, tmp_path)
+    asked_id, passed_id = await _ask_through(service, cat, worker)
+    skip = UserInputAnswerEvent(
+        request_id=passed_id, answer=UserInputAnswer(action="decline")
+    )
+    await _record(service, cat, skip)
+    await _passed_on(service, cat, worker)
+
+    (answer,) = await _answers(service, worker)
+    assert (answer.request_id, answer.answer.action) == (asked_id, "decline")
+
+
+@pytest.mark.asyncio
 async def test_a_tap_on_the_coordinators_card_answers_the_member(
     client, service, tmp_path
 ):
     project, cat, worker = await _project(client, service, tmp_path)
     asked_id, passed_id = await _ask_through(service, cat, worker)
-    tap = AskUserAnswerEvent(
-        ask_id=passed_id, option_index=0, option_label="Postgres", text="We grow."
-    )
+    tap = _tap(passed_id, "Postgres", "We grow.")
     # Recording the tap is enough: the coordinator's board passes it on.
     await _record(service, cat, tap)
     await _passed_on(service, cat, worker)
 
     events = await _events(service, worker)
-    (answer,) = [e for e in events if isinstance(e, AskUserAnswerEvent)]
-    assert (answer.ask_id, answer.option_index, answer.option_label) == (
-        asked_id,
-        0,
-        "Postgres",
-    )
-    assert answer.text == "We grow."
+    (answer,) = [e for e in events if isinstance(e, UserInputAnswerEvent)]
+    assert answer.request_id == asked_id
+    assert answer.answer.content == {"choice": "Postgres", "words": "We grow."}
     message = [e for e in events if isinstance(e, MessageEvent)][-1]
     # The coordinator started this turn, so it hears how it ends.
     assert message.sender == f"conversation:{cat.hex}"
@@ -424,19 +447,19 @@ async def test_the_pending_question_is_read_back_only_to_the_question(
     assert member is not None and coordinator is not None
 
     with _no_whole_branch():
-        waiting = member.pending_ask()
-    tap = AskUserAnswerEvent(ask_id=passed_id, option_index=0, option_label="Postgres")
+        waiting = member.pending_user_input()
+    tap = _tap(passed_id, "Postgres")
     await _record(service, cat, tap)
     await _passed_on(service, cat, worker)
     with _no_whole_branch():
-        answered = member.pending_ask()
-        closed = coordinator.pending_ask(tap.id)
-        unknown = coordinator.pending_ask("not-an-event")
+        answered = member.pending_user_input()
+        closed = coordinator.pending_user_input(tap.id)
+        unknown = coordinator.pending_user_input("not-an-event")
 
-    assert waiting is not None and waiting.ask_id == asked_id
+    assert waiting is not None and waiting.request_id == asked_id
     assert answered is None
     # The question the tap answered, read from just before the tap.
-    assert closed is not None and closed.ask_id == passed_id
+    assert closed is not None and closed.request_id == passed_id
     assert unknown is None
 
 
@@ -444,7 +467,7 @@ async def test_the_pending_question_is_read_back_only_to_the_question(
 async def test_passing_the_same_answer_twice_is_harmless(client, service, tmp_path):
     project, cat, worker = await _project(client, service, tmp_path)
     _, passed_id = await _ask_through(service, cat, worker)
-    tap = AskUserAnswerEvent(ask_id=passed_id, option_index=0, option_label="Postgres")
+    tap = _tap(passed_id, "Postgres")
     await _record(service, cat, tap)
 
     # A second pass races the board's own; neither fails, one answer lands.
@@ -452,7 +475,7 @@ async def test_passing_the_same_answer_twice_is_harmless(client, service, tmp_pa
     await _passed_on(service, cat, worker)
 
     answers = [
-        e for e in await _events(service, worker) if isinstance(e, AskUserAnswerEvent)
+        e for e in await _events(service, worker) if isinstance(e, UserInputAnswerEvent)
     ]
     assert len(answers) == 1
 
@@ -463,18 +486,14 @@ async def test_an_option_the_coordinator_reworded_reaches_the_member_as_words(
 ):
     project, cat, worker = await _project(client, service, tmp_path)
     _, passed_id = await _ask_through(service, cat, worker)
-    tap = AskUserAnswerEvent(
-        ask_id=passed_id,
-        option_index=1,
-        option_label="SQLite, for now",
-    )
+    tap = _tap(passed_id, "SQLite, for now")
     await _record(service, cat, tap)
     await _passed_on(service, cat, worker)
 
     (answer,) = [
-        e for e in await _events(service, worker) if isinstance(e, AskUserAnswerEvent)
+        e for e in await _events(service, worker) if isinstance(e, UserInputAnswerEvent)
     ]
-    assert (answer.option_index, answer.text) == (None, "SQLite, for now")
+    assert answer.answer.content == {"words": "SQLite, for now"}
 
 
 @pytest.mark.asyncio
@@ -491,9 +510,9 @@ async def test_the_users_words_in_the_coordinator_answer_the_member(
     await _passed_on(service, cat, worker)
 
     (answer,) = [
-        e for e in await _events(service, worker) if isinstance(e, AskUserAnswerEvent)
+        e for e in await _events(service, worker) if isinstance(e, UserInputAnswerEvent)
     ]
-    assert (answer.option_index, answer.text) == (None, "SQLite.")
+    assert answer.answer.content == {"words": "SQLite."}
 
 
 @pytest.mark.asyncio
@@ -516,7 +535,7 @@ async def test_the_users_answer_reaches_a_question_asked_without_a_card(
         )
     )
     await _record(service, cat, passed, _shown(passed))
-    tap = AskUserAnswerEvent(ask_id=passed.id, option_index=0, option_label="Mochi")
+    tap = _tap(passed.id, "Mochi")
     await _record(service, cat, tap)
 
     for _ in range(200):
@@ -555,7 +574,7 @@ async def test_a_tap_on_an_old_card_does_not_answer_a_newer_question(
         )
     )
     await _record(service, worker, again, _shown(again))
-    tap = AskUserAnswerEvent(ask_id=passed_id, option_index=0, option_label="Postgres")
+    tap = _tap(passed_id, "Postgres")
 
     await _record(service, cat, tap)
 
@@ -585,7 +604,7 @@ async def test_an_old_card_does_not_answer_a_newer_open_question(
     await service.projects.set_conversation_tag(worker, "turn", "asking")
     await service.projects.set_conversation_tag(worker, "ask", "Which color?")
 
-    tap = AskUserAnswerEvent(ask_id=passed.id, option_index=1, option_label="Juniper")
+    tap = _tap(passed.id, "Juniper")
     await _record(service, cat, tap)
 
     assert not await pass_on_answer(service, cat, project, tap.id, "Juniper", None)
@@ -602,18 +621,18 @@ async def test_nothing_is_passed_on_without_a_member_waiting(client, service, tm
     # The coordinator's own question names no member.
     own = _ask(_DATABASE)
     await _record(service, cat, own, _shown(own))
-    tap = AskUserAnswerEvent(ask_id=own.id, option_index=0, option_label="Postgres")
+    tap = _tap(own.id, "Postgres")
     await _record(service, cat, tap)
     assert not await pass_on_answer(service, cat, project, tap.id, "Postgres", None)
 
     # The user answered in the member first.
     _, passed_id = await _ask_through(service, cat, worker)
     await _record(service, worker, _user("Postgres"))
-    tap = AskUserAnswerEvent(ask_id=passed_id, option_index=0, option_label="Postgres")
+    tap = _tap(passed_id, "Postgres")
     await _record(service, cat, tap)
     assert not await pass_on_answer(service, cat, project, tap.id, "Postgres", None)
     assert not [
-        e for e in await _events(service, worker) if isinstance(e, AskUserAnswerEvent)
+        e for e in await _events(service, worker) if isinstance(e, UserInputAnswerEvent)
     ]
 
 
@@ -631,7 +650,7 @@ async def test_only_the_coordinator_passes_answers_to_its_own_members(
         )
     )
     await _record(service, cat, passed, _shown(passed))
-    tap = AskUserAnswerEvent(ask_id=passed.id, option_index=1, option_label="SQLite")
+    tap = _tap(passed.id, "SQLite")
     await _record(service, cat, tap)
 
     # Not a member of the project.

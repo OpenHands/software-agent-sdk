@@ -71,6 +71,7 @@ export {
   isHookExecutionEvent,
   isReactionEvent,
   isAskUserAnswerEvent,
+  isUserInputAnswerEvent,
   isMessageEditEvent,
 } from './events/types';
 export type {
@@ -106,6 +107,9 @@ export type {
   AskUserAction,
   AskUserObservation,
   AskUserAnswerEvent,
+  UserInputAnswer,
+  UserInputAnswerEvent,
+  UserInputAnswerValue,
   MessageEditEvent,
   HookExecutionEvent,
   HookExecutionEventType,

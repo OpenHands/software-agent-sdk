@@ -20,17 +20,21 @@ from openhands.sdk.conversation import Conversation
 from openhands.sdk.conversation.goal import GoalAsked, GoalController, run_goal
 from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.critic.base import IterativeRefinementConfig
-from openhands.sdk.event import ActionEvent, MessageEvent, ObservationEvent
+from openhands.sdk.event import ActionEvent, Event, MessageEvent, ObservationEvent
 from openhands.sdk.event.ask_user import (
-    ANSWER_HEADER_PREFIX,
     AskUserAnswerEvent,
-    find_pending_ask,
-    find_pending_ask_back,
+)
+from openhands.sdk.event.user_input import (
+    ANSWER_HEADER_PREFIX,
+    UserInputAnswerEvent,
+    find_pending_user_input,
+    find_pending_user_input_back,
 )
 from openhands.sdk.hooks import HookConfig, HookDefinition, HookMatcher
 from openhands.sdk.llm import LLM, Message, MessageToolCall, TextContent
 from openhands.sdk.security.confirmation_policy import AlwaysConfirm
 from openhands.sdk.tool import Tool
+from openhands.sdk.user_input import UserInputAnswer
 from openhands.tools.ask_user import (
     AskUserAction,
     AskUserObservation,
@@ -169,12 +173,16 @@ def test_asking_ends_the_turn_and_leaves_the_question_pending(tmp_path):
     # One call to the model: the run stopped on the question.
     assert len(model.requests) == 1
     assert conversation.state.execution_status == ConversationExecutionStatus.FINISHED
-    pending = find_pending_ask(conversation.state.events)
+    pending = find_pending_user_input(conversation.state.events)
     assert pending is not None
-    assert pending.ask_id == _ask_event(conversation).id
-    assert pending.question == QUESTION["question"]
-    assert pending.option_labels == ("Behind a flag", "On for everyone")
-    assert pending.recommended == 0
+    assert pending.request_id == _ask_event(conversation).id
+    assert pending.message == QUESTION["question"]
+    assert pending.choice is not None
+    assert [o.title for o in pending.choice.options] == [
+        "Behind a flag",
+        "On for everyone",
+    ]
+    assert pending.choice.recommended == "Behind a flag"
 
 
 def test_other_calls_in_the_same_response_still_run(tmp_path):
@@ -213,7 +221,7 @@ def test_an_invalid_question_does_not_end_the_turn(tmp_path, invalid_fields):
 
     # The model saw the error and went on to answer in the same run.
     assert len(model.requests) == 2
-    assert find_pending_ask(conversation.state.events) is None
+    assert find_pending_user_input(conversation.state.events) is None
 
 
 @pytest.mark.asyncio
@@ -245,7 +253,7 @@ async def test_stop_hooks_wait_for_an_answer_but_still_check_completion(
                 await conversation.arun()
             else:
                 conversation.run()
-        assert find_pending_ask(conversation.state.events) is not None
+        assert find_pending_user_input(conversation.state.events) is not None
         assert len(model.requests) == 1
         assert not marker.exists()
 
@@ -259,7 +267,7 @@ async def test_stop_hooks_wait_for_an_answer_but_still_check_completion(
                 await conversation.arun()
             else:
                 conversation.run()
-        assert find_pending_ask(conversation.state.events) is None
+        assert find_pending_user_input(conversation.state.events) is None
         assert len(completion.requests) == 2
         assert marker.exists()
     finally:
@@ -289,7 +297,7 @@ async def test_a_question_takes_precedence_over_finish_refinement(tmp_path, use_
                 await conversation.arun()
             else:
                 conversation.run()
-        assert find_pending_ask(conversation.state.events) is not None
+        assert find_pending_user_input(conversation.state.events) is not None
         assert len(model.requests) == 1
     finally:
         conversation.close()
@@ -298,23 +306,31 @@ async def test_a_question_takes_precedence_over_finish_refinement(tmp_path, use_
 # Answering
 
 
+def _answer(conversation, request_id, picked=None, words=None):
+    content = {}
+    if picked is not None:
+        content["choice"] = picked
+    if words is not None:
+        content["words"] = words
+    return conversation.answer_user_input(
+        request_id, UserInputAnswer(action="accept", content=content)
+    )
+
+
 def test_a_tap_records_the_answer_and_the_message_the_agent_reads(tmp_path):
     conversation, _ = _asked(tmp_path)
     ask_id = _ask_event(conversation).id
 
-    answer, message = conversation.answer_ask(ask_id, option_index=1, text="today")
+    answer, message = _answer(conversation, ask_id, "On for everyone", "today")
 
-    assert isinstance(answer, AskUserAnswerEvent)
-    assert (answer.option_index, answer.option_label, answer.text) == (
-        1,
-        "On for everyone",
-        "today",
-    )
+    assert isinstance(answer, UserInputAnswerEvent)
+    assert answer.request_id == ask_id
+    assert answer.answer.content == {"choice": "On for everyone", "words": "today"}
     assert conversation.state.events[-1].id == answer.id
     # The message the agent reads is what closes the question.
-    assert find_pending_ask(conversation.state.events) is not None
+    assert find_pending_user_input(conversation.state.events) is not None
     conversation.send_message(message)
-    assert find_pending_ask(conversation.state.events) is None
+    assert find_pending_user_input(conversation.state.events) is None
     text = message.content[0].text  # type: ignore[union-attr]
     assert text.startswith(ANSWER_HEADER_PREFIX)
     assert QUESTION["question"] in text
@@ -323,7 +339,7 @@ def test_a_tap_records_the_answer_and_the_message_the_agent_reads(tmp_path):
 
 def test_the_answer_starts_the_next_turn_with_a_well_formed_history(tmp_path):
     conversation, _ = _asked(tmp_path)
-    _, message = conversation.answer_ask(_ask_event(conversation).id, option_index=0)
+    _, message = _answer(conversation, _ask_event(conversation).id, "Behind a flag")
     conversation.send_message(message)
     model = _Model(_text("Shipping it behind a flag."))
     _run(conversation, model)
@@ -339,9 +355,9 @@ def test_a_chat_reply_answers_the_question(tmp_path):
     conversation, _ = _asked(tmp_path)
     conversation.send_message("Neither, just revert it")
 
-    assert find_pending_ask(conversation.state.events) is None
+    assert find_pending_user_input(conversation.state.events) is None
     with pytest.raises(ValueError, match="not waiting"):
-        conversation.answer_ask(_ask_event(conversation).id, option_index=0)
+        _answer(conversation, _ask_event(conversation).id, "Behind a flag")
 
 
 def test_a_chat_reply_then_runs_cleanly(tmp_path):
@@ -358,7 +374,7 @@ def test_a_message_from_another_conversation_does_not_answer(tmp_path):
     conversation, _ = _asked(tmp_path)
     conversation.send_message("Go with the flag", sender="conversation:abc")
 
-    assert find_pending_ask(conversation.state.events) is not None
+    assert find_pending_user_input(conversation.state.events) is not None
 
 
 def test_an_answer_is_refused_for_another_question_or_option(tmp_path):
@@ -366,35 +382,35 @@ def test_an_answer_is_refused_for_another_question_or_option(tmp_path):
     ask_id = _ask_event(conversation).id
 
     with pytest.raises(ValueError, match="not waiting"):
-        conversation.answer_ask("not-the-question", option_index=0)
-    with pytest.raises(ValueError, match="no option 2"):
-        conversation.answer_ask(ask_id, option_index=2)
-    with pytest.raises(ValueError, match="option, gives text"):
-        conversation.answer_ask(ask_id, text="  ")
+        _answer(conversation, "not-the-question", "Behind a flag")
+    with pytest.raises(ValueError, match="not one of the options"):
+        _answer(conversation, ask_id, "Nope")
+    with pytest.raises(ValueError, match="at least one field"):
+        _answer(conversation, ask_id, None, "  ")
     # Nothing was recorded by the refusals.
-    assert find_pending_ask(conversation.state.events) is not None
+    assert find_pending_user_input(conversation.state.events) is not None
 
 
 def test_a_second_tap_is_refused(tmp_path):
     conversation, _ = _asked(tmp_path)
     ask_id = _ask_event(conversation).id
-    _, message = conversation.answer_ask(ask_id, option_index=0)
+    _, message = _answer(conversation, ask_id, "Behind a flag")
     conversation.send_message(message)
 
     with pytest.raises(ValueError, match="not waiting"):
-        conversation.answer_ask(ask_id, option_index=1)
+        _answer(conversation, ask_id, "On for everyone")
 
 
 def test_a_tap_whose_message_was_lost_can_be_sent_again(tmp_path):
     # The process died after saving the answer event, before the message.
     conversation, _ = _asked(tmp_path)
     ask_id = _ask_event(conversation).id
-    conversation.answer_ask(ask_id, option_index=0)
+    _answer(conversation, ask_id, "Behind a flag")
 
-    assert find_pending_ask(conversation.state.events) is not None
-    _, message = conversation.answer_ask(ask_id, option_index=1)
+    assert find_pending_user_input(conversation.state.events) is not None
+    _, message = _answer(conversation, ask_id, "On for everyone")
     conversation.send_message(message)
-    assert find_pending_ask(conversation.state.events) is None
+    assert find_pending_user_input(conversation.state.events) is None
 
 
 def test_the_question_survives_a_restart(tmp_path):
@@ -409,19 +425,42 @@ def test_the_question_survives_a_restart(tmp_path):
     reopened = _conversation(
         tmp_path, persistence_dir=str(persistence), conversation_id=conversation_id
     )
-    pending = find_pending_ask(reopened.state.events)
-    assert pending is not None and pending.ask_id == ask_id
+    pending = find_pending_user_input(reopened.state.events)
+    assert pending is not None and pending.request_id == ask_id
 
-    _, message = reopened.answer_ask(ask_id, option_index=0)
+    _, message = _answer(reopened, ask_id, "Behind a flag")
     reopened.send_message(message)
-    assert find_pending_ask(reopened.state.events) is None
+    assert find_pending_user_input(reopened.state.events) is None
 
 
 def test_the_answer_event_round_trips():
-    event = AskUserAnswerEvent(ask_id="a", option_index=0, option_label="Yes")
-    assert AskUserAnswerEvent.model_validate_json(event.model_dump_json()) == event
-    with pytest.raises(ValidationError):
-        AskUserAnswerEvent(ask_id="a")
+    event = UserInputAnswerEvent(
+        request_id="a", answer=UserInputAnswer(action="accept", content={"x": "y"})
+    )
+    assert Event.model_validate_json(event.model_dump_json()) == event
+
+
+def test_v1_69_0_ask_user_answer_event_still_loads():
+    old = (
+        '{"kind": "AskUserAnswerEvent", "id": "e1", "source": "user", '
+        '"ask_id": "a", "option_index": 0, "option_label": "Yes", "text": null}'
+    )
+    loaded = Event.model_validate_json(old)
+    assert isinstance(loaded, AskUserAnswerEvent) and loaded.option_label == "Yes"
+
+
+def test_skipping_tells_the_agent_to_decide(tmp_path):
+    conversation, _ = _asked(tmp_path)
+    ask_id = _ask_event(conversation).id
+    answer, message = conversation.answer_user_input(
+        ask_id, UserInputAnswer(action="decline")
+    )
+    assert answer.answer.action == "decline"
+    conversation.send_message(message)
+    assert find_pending_user_input(conversation.state.events) is None
+    text = message.content[0].text  # type: ignore[union-attr]
+    assert text.startswith(ANSWER_HEADER_PREFIX)
+    assert "decide yourself" in text
 
 
 def test_the_user_s_own_message_is_what_closes_it():
@@ -429,7 +468,7 @@ def test_the_user_s_own_message_is_what_closes_it():
         source="user",
         llm_message=Message(role="user", content=[TextContent(text="hi")]),
     )
-    assert find_pending_ask([user]) is None
+    assert find_pending_user_input([user]) is None
 
 
 def test_an_out_of_range_recommendation_is_dropped():
@@ -455,8 +494,9 @@ def test_an_out_of_range_recommendation_is_dropped():
         tool_name="ask_user",
         tool_call_id="c",
     )
-    pending = find_pending_ask([action, shown])
-    assert pending is not None and pending.recommended is None
+    pending = find_pending_user_input([action, shown])
+    assert pending is not None and pending.choice is not None
+    assert pending.choice.recommended is None
 
 
 def _question_events() -> tuple[ActionEvent, ObservationEvent]:
@@ -491,8 +531,8 @@ def _newest_first_then_fail(*events):
 
 def test_the_walk_back_stops_at_the_question():
     action, shown = _question_events()
-    pending = find_pending_ask_back(_newest_first_then_fail(shown, action))
-    assert pending is not None and pending.ask_id == action.id
+    pending = find_pending_user_input_back(_newest_first_then_fail(shown, action))
+    assert pending is not None and pending.request_id == action.id
 
 
 def test_the_walk_back_stops_at_the_user_s_message():
@@ -501,7 +541,7 @@ def test_the_walk_back_stops_at_the_user_s_message():
         source="user",
         llm_message=Message(role="user", content=[TextContent(text="hi")]),
     )
-    assert find_pending_ask_back(_newest_first_then_fail(user, shown)) is None
+    assert find_pending_user_input_back(_newest_first_then_fail(user, shown)) is None
 
 
 # One question per response, and no confirmation for it
@@ -522,8 +562,8 @@ def test_only_the_first_question_in_a_response_is_asked(tmp_path):
         if isinstance(e, ObservationEvent)
     ]
     assert results == [False, True]
-    pending = find_pending_ask(conversation.state.events)
-    assert pending is not None and pending.question == QUESTION["question"]
+    pending = find_pending_user_input(conversation.state.events)
+    assert pending is not None and pending.message == QUESTION["question"]
     assert conversation.state.execution_status == ConversationExecutionStatus.FINISHED
 
 
@@ -534,7 +574,7 @@ def test_asking_needs_no_confirmation_even_when_every_action_does(tmp_path):
     _run(conversation, _Model(_tool_calls(("ask_user", QUESTION))))
 
     assert conversation.state.execution_status == ConversationExecutionStatus.FINISHED
-    assert find_pending_ask(conversation.state.events) is not None
+    assert find_pending_user_input(conversation.state.events) is not None
 
 
 # /goal
@@ -555,4 +595,4 @@ def test_a_goal_stops_on_a_question_without_judging(tmp_path):
     outcome = run_goal(conversation, "Fix the login bug", _llm())
     assert isinstance(outcome, GoalAsked)
     assert outcome.ask_id == step.ask_id
-    assert find_pending_ask(conversation.state.events) is not None
+    assert find_pending_user_input(conversation.state.events) is not None

@@ -34,7 +34,6 @@ from openhands.agent_server.experimental_features import (
 )
 from openhands.agent_server.message_sender import SenderError, sender_message_line
 from openhands.agent_server.models import (
-    AskUserAnswerRequest,
     ConfirmationResponseRequest,
     EventSortOrder,
     ReactionRequest,
@@ -61,7 +60,8 @@ from openhands.sdk.errors import (
     Unprocessable,
 )
 from openhands.sdk.event import Event, ReactionEvent
-from openhands.sdk.event.ask_user import AskUserAnswerEvent
+from openhands.sdk.event.user_input import UserInputAnswerEvent
+from openhands.sdk.user_input import UserInputAnswer
 
 
 event_read_router = APIRouter(
@@ -506,36 +506,39 @@ async def react_to_message(
         raise Invalid(str(exc))
 
 
-ask_user_router = APIRouter(
-    prefix="/conversations/{conversation_id}/ask_user", tags=["Events"]
+user_input_router = APIRouter(
+    prefix="/conversations/{conversation_id}/user_input", tags=["Events"]
 )
 
 
-@ask_user_router.post(
-    "/answer",
+@user_input_router.post(
+    "/{request_id}/answer",
     responses=error_responses(
         {
-            Invalid: "That question is not waiting for an answer",
+            Invalid: "That request is not waiting, or the answer does not fit it",
             NotFound: "Item not found",
             Conflict: "Decision cards are turned off",
             RateLimited: "Answer saved but server run capacity is full",
         }
     ),
 )
-async def answer_ask_user(
-    request: AskUserAnswerRequest,
+async def answer_user_input(
+    request_id: str,
+    answer: UserInputAnswer,
     event_service: EventService = Depends(get_event_service),
     settings_store: FileSettingsStore = Depends(get_settings_store),
-) -> AskUserAnswerEvent:
-    """Answer the agent's pending `ask_user` question, and run the agent.
+) -> UserInputAnswerEvent:
+    """Answer the request waiting on the user, and run the agent.
 
-    Pick an option (`option_index`), give words (`text`), or both. The answer
-    is saved as an `AskUserAnswerEvent`, which clients use to show the card as
-    answered, followed by a user message the agent reads; then the agent runs.
-    `ask_id` must be the pending question: one the user already answered,
-    by a tap or by writing in the chat, is refused (400). There is no field
-    for another conversation to answer on the user's behalf. Needs the
-    `ask_user` feature on; this check follows the switch at once.
+    The answer is MCP elicitation's: `accept` with the filled form, `decline`
+    (the user skips it) or `cancel`. It is saved as a `UserInputAnswerEvent`,
+    which clients use to show the card as answered, followed by a user message
+    the agent reads; then the agent runs. `request_id` must be the pending
+    request: one the user already answered, by the card or by writing in the
+    chat, is refused (400), and so is an answer that does not fit its form.
+    There is no field for another conversation to answer on the user's
+    behalf. Needs the `ask_user` feature on; this check follows the switch at
+    once.
     """
     await require_feature_enabled(
         settings_store, "ask_user", "Decision cards are turned off"
@@ -544,9 +547,7 @@ async def answer_ask_user(
     async with event_service._gateway_run_lock:
         _refuse_during_gateway_run(event_service)
         try:
-            return await event_service.answer_ask(
-                request.ask_id, request.option_index, request.text
-            )
+            return await event_service.answer_user_input(request_id, answer)
         except ServiceInactive:
             raise
         except ValueError as exc:
@@ -557,4 +558,4 @@ event_router = APIRouter()
 event_router.include_router(event_read_router)
 event_router.include_router(event_write_router)
 event_router.include_router(reaction_router)
-event_router.include_router(ask_user_router)
+event_router.include_router(user_input_router)

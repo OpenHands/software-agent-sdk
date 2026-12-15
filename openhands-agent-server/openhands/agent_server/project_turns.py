@@ -30,13 +30,15 @@ from openhands.sdk.event import (
     ObservationEvent,
     ReactionEvent,
 )
-from openhands.sdk.event.ask_user import (
-    ANSWER_HEADER_PREFIX,
-    AskUserAnswerEvent,
-    pending_ask_from_action,
-)
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.event.conversation_state import FULL_STATE_KEY
+from openhands.sdk.event.user_input import (
+    ANSWER_HEADER_PREFIX,
+    ASK_USER_CHOICE,
+    ASK_USER_WORDS,
+    UserInputAnswerEvent,
+    pending_from_action,
+)
 from openhands.sdk.llm.message import TextContent
 from openhands.sdk.tool.builtins.finish import FinishAction
 
@@ -113,19 +115,15 @@ def card_text(event: ActionEvent) -> tuple[str, str] | None:
     question, then each option with what picking it does. ``None`` when the
     event is not an ``ask_user`` call.
     """
-    ask = pending_ask_from_action(event)
-    if ask is None or event.action is None:
+    ask = pending_from_action(event)
+    if ask is None or ask.choice is None:
         return None
-    options = event.action.model_dump().get("options") or []
-    lines = [f"Question: {ask.question}"]
-    for i, label in enumerate(ask.option_labels):
-        option = options[i] if i < len(options) else {}
-        consequence = option.get("consequence") if isinstance(option, dict) else ""
-        mark = " (recommended)" if i == ask.recommended else ""
-        lines.append(
-            f"{i + 1}. {label}{mark}" + (f": {consequence}" if consequence else "")
-        )
-    return ask.question, "\n".join(lines)
+    lines = [f"Question: {ask.message}"]
+    for i, option in enumerate(ask.choice.options):
+        mark = " (recommended)" if option.const == ask.choice.recommended else ""
+        consequence = f": {option.description}" if option.description else ""
+        lines.append(f"{i + 1}. {option.title}{mark}{consequence}")
+    return ask.message, "\n".join(lines)
 
 
 _CREATES_PULL_REQUEST = re.compile(r"\bgh\s+pr\s+create\b")
@@ -180,12 +178,14 @@ class UserReacted:
 
 @dataclass(frozen=True)
 class CardAnswered:
-    """The user's event may answer a pending ``ask_user`` card: a tap
-    (``picked`` is the option's label) or a message of their own."""
+    """The user's event may answer a pending ``ask_user`` card: an answer on
+    the card (``picked`` is the option's label; ``declined`` when the user
+    skipped it) or a message of their own."""
 
     event_id: str
     picked: str | None
     words: str | None
+    declined: bool = False
 
 
 @dataclass(frozen=True)
@@ -275,8 +275,17 @@ class TurnTracker:
 
     def observe(self, event: Event) -> list[TurnSignal]:
         """What ``event`` means for the current turn."""
-        if isinstance(event, AskUserAnswerEvent):
-            return [CardAnswered(event.id, event.option_label, event.text)]
+        if isinstance(event, UserInputAnswerEvent):
+            content = event.answer.content or {}
+            picked, words = content.get(ASK_USER_CHOICE), content.get(ASK_USER_WORDS)
+            return [
+                CardAnswered(
+                    event.id,
+                    picked if isinstance(picked, str) else None,
+                    words if isinstance(words, str) else None,
+                    declined=event.answer.action != "accept",
+                )
+            ]
         if isinstance(event, MessageEvent):
             return self._message(event)
         if isinstance(event, ActionEvent):

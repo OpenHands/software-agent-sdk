@@ -6,6 +6,7 @@ import {
   HttpClient,
   HttpError,
   isAskUserAnswerEvent,
+  isUserInputAnswerEvent,
   isMessageEditEvent,
   isReactionEvent,
   RemoteConversation,
@@ -2840,16 +2841,14 @@ describe('Auxiliary API clients', () => {
     expect(projectIdKey('AB-CD')).toBe('abcd');
   });
 
-  it('ConversationClient answers an ask_user question', async () => {
+  it('ConversationClient answers a request for user input', async () => {
     const saved = {
       id: 'a1',
-      timestamp: '2026-11-14T00:00:00',
+      timestamp: '2026-12-15T00:00:00',
       source: 'user',
-      kind: 'AskUserAnswerEvent',
-      ask_id: 'q1',
-      option_index: 1,
-      option_label: 'SQLite',
-      text: null,
+      kind: 'UserInputAnswerEvent',
+      request_id: 'q1',
+      answer: { action: 'accept', content: { choice: 'SQLite' } },
     };
     global.fetch = vi.fn().mockImplementation(() =>
       Promise.resolve(
@@ -2861,22 +2860,23 @@ describe('Auxiliary API clients', () => {
     ) as typeof fetch;
 
     const client = new ConversationClient({ host: 'http://example.com' });
-    const event = await client.answerAskUser('conv-1', 'q1', { optionIndex: 1 });
-    await client.answerAskUser('conv-1', 'q1', { text: 'Neither' });
+    const event = await client.answerUserInput('conv-1', 'q1', {
+      action: 'accept',
+      content: { choice: 'SQLite' },
+    });
+    await client.answerUserInput('conv-1', 'q1', { action: 'decline' });
 
-    expect(isAskUserAnswerEvent(event)).toBe(true);
+    expect(isUserInputAnswerEvent(event)).toBe(true);
+    expect(isAskUserAnswerEvent(event)).toBe(false);
     const fetchMock = global.fetch as Mock;
     expect(fetchMock.mock.calls[0][0]).toBe(
-      'http://example.com/api/conversations/conv-1/ask_user/answer'
+      'http://example.com/api/conversations/conv-1/user_input/q1/answer'
     );
     expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({
-      ask_id: 'q1',
-      option_index: 1,
+      action: 'accept',
+      content: { choice: 'SQLite' },
     });
-    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({
-      ask_id: 'q1',
-      text: 'Neither',
-    });
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({ action: 'decline' });
   });
 
   it('SettingsClient fetches and updates settings and secrets', async () => {
