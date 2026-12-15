@@ -7,7 +7,8 @@ from pydantic import SecretStr
 from openhands.sdk import LLM, Agent
 from openhands.sdk.conversation.impl.local_conversation import LocalConversation
 from openhands.sdk.mcp.client import MCPClient
-from openhands.sdk.mcp.tool import MCPToolDefinition
+from openhands.sdk.mcp.config import MCPServer
+from openhands.sdk.mcp.tool import MCPToolDefinition, MCPToolExecutor
 from openhands.sdk.tool import Tool
 from openhands.tools.terminal import TerminalTool  # noqa: F401 - registers tool
 
@@ -17,7 +18,7 @@ def _fake_mcp_tool(name: str, desc: str = "test mcp tool") -> MCPToolDefinition:
     raw = mcp.types.Tool(
         name=name,
         description=desc,
-        inputSchema={"type": "object", "properties": {"x": {"type": "string"}}},
+        input_schema={"type": "object", "properties": {"x": {"type": "string"}}},
     )
     return MCPToolDefinition.create(mcp_tool=raw, mcp_client=client)[0]
 
@@ -30,7 +31,7 @@ def test_single_mcp_server_reserved_tool_name_does_not_crash_native_executor(
         llm=llm,
         tools=[Tool(name="terminal")],
         mcp_config={
-            "ext": {"command": "echo", "args": ["noop"]},
+            "ext": MCPServer(command="echo", args=["noop"]),
         },
     )
     conv = LocalConversation(
@@ -55,6 +56,8 @@ def test_single_mcp_server_reserved_tool_name_does_not_crash_native_executor(
     assert not isinstance(tools_map["terminal"], MCPToolDefinition)
     assert "ext_terminal" in tools_map
     assert isinstance(tools_map["ext_terminal"], MCPToolDefinition)
-    assert tools_map["ext_terminal"].executor.server_tool_name == "terminal"
+    executor = tools_map["ext_terminal"].executor
+    assert isinstance(executor, MCPToolExecutor)
+    assert executor.server_tool_name == "terminal"
     assert "sibling_check" in tools_map
     assert "ext_sibling_check" in tools_map
