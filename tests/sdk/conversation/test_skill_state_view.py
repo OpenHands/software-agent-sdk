@@ -173,6 +173,65 @@ def test_fork_activation_snapshots_follow_the_copied_branch(tmp_path, sliced):
         assert _snapshot(conversation) == (["keyword"], ["path"], ["checklist"])
 
 
+def test_fork_between_activations_keeps_earlier_and_drops_later_skills(tmp_path):
+    skills = [
+        Skill(
+            name="python-guide",
+            content="PYTHON_GUIDANCE: prefer explicit types.",
+            trigger=KeywordTrigger(keywords=["python"]),
+        ),
+        Skill(
+            name="sql-guide",
+            content="SQL_GUIDANCE: parameterize every query.",
+            trigger=KeywordTrigger(keywords=["sql"]),
+        ),
+    ]
+    with closing(
+        LocalConversation(
+            agent=Agent(
+                llm=TestLLM.from_messages([]),
+                tools=[],
+                include_default_tools=[],
+                agent_context=AgentContext(
+                    skills=skills, load_project_skills=False, load_memory=False
+                ),
+            ),
+            workspace=tmp_path,
+            persistence_dir=tmp_path / "state",
+            visualizer=None,
+        )
+    ) as source:
+        source.send_message("Use python for the parser")
+        assert source.state.activated_knowledge_skills == ["python-guide"]
+        between_event_id = source.state.active_branch()[-1].id
+
+        source.send_message("Write the sql migration")
+        assert source.state.activated_knowledge_skills == ["python-guide", "sql-guide"]
+
+        with closing(source.fork(from_event_id=between_event_id)) as child:
+            assert child.state.activated_knowledge_skills == ["python-guide"]
+            child.send_message("Review both python and sql changes")
+            message = next(
+                event
+                for event in reversed(child.state.active_branch())
+                if isinstance(event, MessageEvent) and event.source == "user"
+            )
+            assert message.activated_skills == ["sql-guide"]
+            extended_text = "\n".join(
+                content.text
+                for content in message.extended_content
+                if isinstance(content, TextContent)
+            )
+            assert "SQL_GUIDANCE" in extended_text
+            assert "PYTHON_GUIDANCE" not in extended_text
+            assert child.state.activated_knowledge_skills == [
+                "python-guide",
+                "sql-guide",
+            ]
+
+        assert source.state.activated_knowledge_skills == ["python-guide", "sql-guide"]
+
+
 def test_navigation_removes_abandoned_activations_and_can_restore_them(tmp_path):
     conversation, cut = _conversation(tmp_path)
     with closing(conversation):
