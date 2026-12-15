@@ -97,6 +97,7 @@ OPENHANDS_CONTEXT = {
         "marketplace plugins are server settings, not yet applied to profiles"
     ),
     "load_project_skills": Fixed(True),
+    "load_plugin_skills": NotOnProfile("hosts can pre-resolve an exact skill set"),
     "load_memory": LAUNCH,
     "memory_context": LAUNCH,
     "project_context": LAUNCH,
