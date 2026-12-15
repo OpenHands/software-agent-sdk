@@ -1,6 +1,8 @@
 """Tests for skills router endpoints."""
 
+import json
 import shutil
+import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
@@ -985,3 +987,185 @@ class TestMarketplaceCatalogEndpoint:
             data = response.json()
             assert len(data["skills"]) == 1
             assert data["skills"][0]["description"] is None
+
+
+def _write_selection_skill(root: Path, name: str, content: str) -> None:
+    directory = root / name
+    directory.mkdir(parents=True)
+    (directory / "SKILL.md").write_text(
+        f"---\nname: {name}\ndescription: A test skill\n---\n{content}\n",
+        encoding="utf-8",
+    )
+
+
+@pytest.fixture
+def skill_selection_request(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
+    public = tmp_path / "public"
+    _write_selection_skill(public / "skills", "same-name", "Public content")
+    _write_selection_skill(public / "skills", "public-extra", "Unselected public")
+    monkeypatch.setenv("EXTENSIONS_PATH", str(public))
+    monkeypatch.setenv("OH_PUBLIC_SKILLS_ENABLED", "true")
+
+    project = tmp_path / "project"
+    user = tmp_path / "user"
+    org = tmp_path / "org"
+    _write_selection_skill(project / ".agents" / "skills", "same-name", "Project skill")
+    _write_selection_skill(user, "user-extra", "User content")
+    _write_selection_skill(org / "skills", "org-extra", "Org content")
+    monkeypatch.setattr("openhands.sdk.skills.skill.USER_SKILLS_DIRS", [user])
+    monkeypatch.setattr(
+        "openhands.sdk.skills.installed.DEFAULT_INSTALLED_SKILLS_DIR",
+        tmp_path / "empty",
+    )
+    for args in (
+        ["init"],
+        ["add", "."],
+        [
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "fixture",
+        ],
+    ):
+        subprocess.run(["git", *args], cwd=org, check=True, capture_output=True)
+
+    marketplace = tmp_path / "marketplace"
+    _write_selection_skill(marketplace / "skills", "same-name", "Standalone content")
+    _write_selection_skill(
+        marketplace / "skills", "solo-extra", "Unselected standalone"
+    )
+    for plugin in ("first", "second"):
+        plugin_dir = marketplace / "plugins" / plugin
+        (plugin_dir / ".plugin").mkdir(parents=True)
+        (plugin_dir / ".plugin" / "plugin.json").write_text(
+            json.dumps({"name": plugin, "version": "1.0.0"}), encoding="utf-8"
+        )
+        _write_selection_skill(plugin_dir / "skills", "same-name", f"{plugin} plugin")
+        _write_selection_skill(
+            plugin_dir / "skills", f"{plugin}-extra", "Plugin sibling"
+        )
+    (marketplace / ".plugin").mkdir()
+    (marketplace / ".plugin" / "marketplace.json").write_text(
+        json.dumps(
+            {
+                "name": "manifest-name",
+                "owner": {"name": "Test"},
+                "plugins": [
+                    {"name": name, "source": f"./plugins/{name}"}
+                    for name in ("first", "second")
+                ],
+                "skills": [
+                    {"name": "same-name", "source": "./skills/same-name"},
+                    {"name": "solo-extra", "source": "./skills/solo-extra"},
+                    {"name": "mismatch", "source": "./skills/solo-extra"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    return {
+        "project_dir": str(project),
+        "org_configs": [
+            {
+                "repository": "example/org",
+                "provider": "github",
+                "org_repo_url": str(org),
+                "org_name": "test",
+            }
+        ],
+        "sandbox_config": {
+            "exposed_urls": [
+                {"name": "WORKER_1", "url": "http://localhost:1234", "port": 1234}
+            ]
+        },
+        "registered_marketplaces": [
+            {"name": "registered", "source": str(marketplace), "auto_load": False},
+            {"name": "unmapped", "source": str(marketplace), "auto_load": True},
+        ],
+        "marketplace_ref_ids": {
+            "registered": "abc123",
+            "absent-registration": "abc456",
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("ref", "content"),
+    [
+        ("public:same-name", "Public content"),
+        ("marketplace:abc123::same-name", "Standalone content"),
+        ("marketplace:abc123:first:same-name", "first plugin"),
+        ("marketplace:abc123:second:same-name", "second plugin"),
+    ],
+)
+def test_select_skills_by_exact_source(client, skill_selection_request, ref, content):
+    response = client.post(
+        "/api/skills", json={**skill_selection_request, "selected_skill_refs": [ref]}
+    )
+    assert response.status_code == 200
+    assert [(s["name"], s["content"].strip()) for s in response.json()["skills"]] == [
+        ("same-name", content)
+    ]
+
+
+@pytest.mark.parametrize(
+    "refs",
+    [
+        [],
+        [
+            "same-name",
+            "public:missing-skill",
+            "public::same-name",
+            "marketplace:ABC123:first:same-name",
+            "marketplace:abc123:first:extra:same-name",
+            "marketplace:abc123:missing-plugin:same-name",
+            "marketplace:abc123:first:solo-extra",
+            "marketplace:abc123::first-extra",
+            "marketplace:abc123::mismatch",
+            "marketplace:abc456:first:same-name",
+            "marketplace:deadbeef:first:same-name",
+        ],
+    ],
+)
+def test_explicit_skills_do_not_fall_back(client, skill_selection_request, refs):
+    response = client.post(
+        "/api/skills", json={**skill_selection_request, "selected_skill_refs": refs}
+    )
+    assert response.status_code == 200
+    assert response.json()["skills"] == []
+
+
+def test_explicit_skills_require_unambiguous_registration_id(
+    client, skill_selection_request
+):
+    response = client.post(
+        "/api/skills",
+        json={
+            **skill_selection_request,
+            "selected_skill_refs": ["marketplace:abc123:first:same-name"],
+            "marketplace_ref_ids": {"registered": "abc123", "unmapped": "abc123"},
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["skills"] == []
+
+
+def test_null_skill_selection_inherits_ordinary_skills(client, skill_selection_request):
+    response = client.post(
+        "/api/skills", json={**skill_selection_request, "selected_skill_refs": None}
+    )
+    assert response.status_code == 200
+    skills = {s["name"]: s["content"].strip() for s in response.json()["skills"]}
+    assert skills["same-name"] == "Project skill"
+    assert {
+        "public-extra",
+        "user-extra",
+        "org-extra",
+        "work_hosts",
+        "second-extra",
+    } <= skills.keys()

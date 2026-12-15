@@ -128,6 +128,25 @@ class SkillsRequest(BaseModel):
         ),
     )
 
+    selected_skill_refs: list[str] | None = Field(
+        default=None,
+        description=(
+            "Null or omitted inherits the source loading flags. A list loads only "
+            "exact public:<skill-name> or "
+            "marketplace:<lowercase-hex-id>:<plugin-name-or-empty>:<skill-name> "
+            "matches, regardless of auto-load rules. [] loads no skills. "
+            "Unknown or malformed refs are skipped."
+        ),
+    )
+    marketplace_ref_ids: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Host-supplied mapping from authorized marketplace registration names "
+            "to opaque lowercase hex IDs. Only mapped registrations are eligible "
+            "for explicit selection. The mapping does not register a marketplace."
+        ),
+    )
+
     project_dir: str | None = Field(
         default=None, description="Workspace directory path for project skills"
     )
@@ -340,6 +359,8 @@ def get_skills(
         marketplace_path=request.marketplace_path,
         registered_marketplaces=registered_marketplaces,
         load_registered_marketplaces=request.load_registered_marketplaces,
+        selected_skill_refs=request.selected_skill_refs,
+        marketplace_ref_ids=request.marketplace_ref_ids,
     )
 
     skills_info = [skill.to_skill_info() for skill in result.skills]

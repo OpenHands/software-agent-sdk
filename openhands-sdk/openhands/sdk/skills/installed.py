@@ -60,19 +60,24 @@ def load_marketplace_standalone_skills(
     marketplace: Marketplace,
     marketplace_path: Path,
     registration: MarketplaceRegistration,
+    *,
+    selected_names: set[str] | None = None,
 ) -> list[Skill]:
-    """Load a marketplace's auto-loadable standalone skills.
+    """Load auto-loadable standalone skills, or exactly the selected names.
 
-    Mirrors the plugin auto-load path for ``marketplace.skills``: each skill the
-    registration auto-loads is resolved (relative to the marketplace repo, or a
-    remote source) and loaded. Unresolvable sources and skills missing SKILL.md
-    are skipped with a warning so one bad entry never blocks the rest.
+    Explicit selection requires both the manifest entry and the loaded skill to
+    have the selected name. Unresolvable or invalid skills are skipped.
     """
     from openhands.sdk.plugin import resolve_source_path
 
     skills: list[Skill] = []
     for entry in marketplace.skills:
-        if not registration.auto_loads_skill(entry.name):
+        selected = (
+            registration.auto_loads_skill(entry.name)
+            if selected_names is None
+            else entry.name in selected_names
+        )
+        if not selected:
             continue
         skill_dir = resolve_source_path(entry.source, base_path=marketplace_path)
         if skill_dir is None:
@@ -83,7 +88,7 @@ def load_marketplace_standalone_skills(
             )
             continue
         try:
-            skills.append(_load_skill_from_dir(skill_dir, strict=False))
+            skill = _load_skill_from_dir(skill_dir, strict=False)
         except Exception:
             logger.warning(
                 "Failed to load skill '%s' from marketplace '%s'",
@@ -91,6 +96,9 @@ def load_marketplace_standalone_skills(
                 registration.name,
                 exc_info=True,
             )
+            continue
+        if selected_names is None or skill.name == entry.name:
+            skills.append(skill)
     return skills
 
 

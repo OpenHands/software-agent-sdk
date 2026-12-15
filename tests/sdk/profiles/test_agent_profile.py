@@ -890,19 +890,24 @@ def test_current_profile_with_skills_field_is_rejected() -> None:
         )
 
 
-def test_removed_skill_refs_field_is_rejected() -> None:
-    """The allow-list ``skill_refs`` was replaced by the ``disabled_skills``
-    deny-list and never shipped, so a payload carrying it is rejected."""
-    with pytest.raises(ValidationError):
-        validate_agent_profile(
-            {
-                "schema_version": 1,
-                "agent_kind": "openhands",
-                "name": "oh",
-                "llm_profile_ref": "default",
-                "skill_refs": ["pdf-tools"],
-            }
-        )
+@pytest.mark.parametrize("skill_refs", [None, [], ["public:pdf-tools"]])
+def test_source_aware_skill_refs_round_trip(skill_refs: list[str] | None) -> None:
+    profile = validate_agent_profile(
+        {
+            "agent_kind": "openhands",
+            "name": "oh",
+            "llm_profile_ref": "default",
+            "skill_refs": skill_refs,
+        }
+    )
+    assert isinstance(profile, OpenHandsAgentProfile)
+    assert profile.skill_refs == skill_refs
+    payload = profile.model_dump(mode="json")
+    if skill_refs is None:
+        assert "skill_refs" not in payload
+    else:
+        assert payload["skill_refs"] == skill_refs
+    assert validate_agent_profile(payload) == profile
 
 
 def test_payload_without_disabled_skills_adopts_empty_default() -> None:

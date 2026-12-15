@@ -86,6 +86,8 @@ export interface OpenHandsAgentProfile extends AgentProfileBase {
   /** LLM routes available to this profile; 'all' exposes every saved route at launch. */
   available_llm_profile_refs?: string[] | 'all' | null;
   agent: string;
+  /** Source-qualified optional skills; null or omitted inherits, [] selects none. */
+  skill_refs?: string[] | null;
   /**
    * Names of server-discovered skills to exclude (a deny-list over the
    * catalog). `[]` = all discovered skills; an unknown name is a no-op.

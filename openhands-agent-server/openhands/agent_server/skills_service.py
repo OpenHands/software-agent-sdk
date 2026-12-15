@@ -15,9 +15,11 @@ sandbox < registered marketplace/public < user < org < project
 """
 
 import json
+import re
 import shutil
 import subprocess
 import tempfile
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
@@ -40,6 +42,7 @@ from openhands.sdk.skills import (
     list_installed_skills,
     load_available_skills,
     load_marketplace_standalone_skills,
+    load_public_skills,
     uninstall_skill,
     update_skill,
 )
@@ -346,6 +349,114 @@ def load_registered_marketplace_skills(
     return all_skills
 
 
+def _load_selected_marketplace_skills(
+    registered_marketplaces: list[MarketplaceRegistration],
+    marketplace_ref_ids: dict[str, str],
+    selected: dict[str, dict[str, set[str]]],
+) -> list[Skill]:
+    # An ID shared by distinct registrations cannot identify an exact source.
+    id_counts = Counter(
+        marketplace_ref_ids.get(r.name) for r in registered_marketplaces
+    )
+    registry = MarketplaceRegistry(registered_marketplaces)
+    skills: list[Skill] = []
+    for registration in registered_marketplaces:
+        ref_id = marketplace_ref_ids.get(registration.name)
+        if ref_id is None or ref_id not in selected or id_counts[ref_id] != 1:
+            continue
+        selected_by_plugin = selected[ref_id]
+        try:
+            marketplace, marketplace_path = registry.get_marketplace(registration.name)
+        except Exception:
+            logger.warning(
+                "Failed to load marketplace '%s'; continuing without it",
+                registration.name,
+                exc_info=True,
+            )
+            continue
+
+        standalone_names = selected_by_plugin.get("")
+        if standalone_names:
+            skills.extend(
+                load_marketplace_standalone_skills(
+                    marketplace,
+                    marketplace_path,
+                    registration,
+                    selected_names=standalone_names,
+                )
+            )
+        for entry in marketplace.plugins:
+            selected_names = selected_by_plugin.get(entry.name)
+            if not entry.name or not selected_names:
+                continue
+            try:
+                source, ref, repo_path = marketplace.resolve_plugin_source(entry)
+                plugin_path = Plugin.fetch(source=source, ref=ref, repo_path=repo_path)
+                skills.extend(
+                    skill
+                    for skill in Plugin.load(plugin_path).skills
+                    if skill.name in selected_names
+                )
+            except Exception:
+                logger.warning(
+                    "Failed to load plugin '%s' from marketplace '%s'",
+                    entry.name,
+                    registration.name,
+                    exc_info=True,
+                )
+    return skills
+
+
+def _load_selected_skills(
+    selected_skill_refs: list[str],
+    marketplace_path: str | None,
+    registered_marketplaces: list[MarketplaceRegistration],
+    marketplace_ref_ids: dict[str, str],
+) -> SkillLoadResult:
+    public_names: set[str] = set()
+    marketplace_names: dict[str, dict[str, set[str]]] = {}
+    for ref in selected_skill_refs:
+        # Split exactly: components may not contain the delimiter. They are
+        # compared as names only; all fetch sources come from the catalog.
+        match ref.split(":"):
+            case ["public", name] if name:
+                public_names.add(name)
+            case ["marketplace", ref_id, plugin_name, name] if name and re.fullmatch(
+                r"[0-9a-f]+", ref_id
+            ):
+                marketplace_names.setdefault(ref_id, {}).setdefault(
+                    plugin_name, set()
+                ).add(name)
+
+    marketplace_skills = (
+        _load_selected_marketplace_skills(
+            registered_marketplaces, marketplace_ref_ids, marketplace_names
+        )
+        if marketplace_names
+        else []
+    )
+    public_skills = (
+        [
+            skill
+            for skill in load_public_skills(marketplace_path=marketplace_path)
+            if skill.name in public_names
+        ]
+        if public_names
+        else []
+    )
+    return SkillLoadResult(
+        skills=merge_skills([marketplace_skills, public_skills]),
+        sources={
+            "profile_selection": 1,
+            "sandbox": 0,
+            "registered_marketplaces": len(marketplace_skills),
+            "sdk_base": len(public_skills),
+            "org": 0,
+            "project": 0,
+        },
+    )
+
+
 def load_all_skills(
     load_public: bool = True,
     load_user: bool = True,
@@ -357,12 +468,23 @@ def load_all_skills(
     marketplace_path: str | None = DEFAULT_MARKETPLACE_PATH,
     registered_marketplaces: list[MarketplaceRegistration] | None = None,
     load_registered_marketplaces: bool | None = None,
+    *,
+    selected_skill_refs: list[str] | None = None,
+    marketplace_ref_ids: dict[str, str] | None = None,
 ) -> SkillLoadResult:
     """Merge skills: sandbox < marketplace < public < user < org < project.
 
-    ``load_registered_marketplaces=None`` keeps the legacy coupling of
-    registered-marketplace loading to ``load_public``.
+    An explicit selection replaces inherited loading flags and auto-load rules.
+    In inherited mode, ``load_registered_marketplaces=None`` follows ``load_public``.
     """
+    if selected_skill_refs is not None:
+        return _load_selected_skills(
+            selected_skill_refs,
+            marketplace_path,
+            registered_marketplaces or [],
+            marketplace_ref_ids or {},
+        )
+
     sources: dict[str, int] = {}
     skill_lists: list[list[Skill]] = []
 

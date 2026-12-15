@@ -290,6 +290,7 @@ describe('Agent Server generated contract aliases', () => {
         | 'available_llm_profile_refs'
         | 'sandbox'
         | 'sandbox_grouping_strategy'
+        | 'skill_refs'
       >
     >(true);
     assertType<

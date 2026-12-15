@@ -4,7 +4,10 @@
 
 import type { HookConfig } from '../hooks';
 import type { LLM } from '../types/base';
-import type { InstalledCanvasExtensionResponse } from '../generated/agent-server-schema';
+import type {
+  InstalledCanvasExtensionResponse,
+  MarketplaceRegistration,
+} from '../generated/agent-server-schema';
 import type { MCPServer as McpSettingsServer } from './mcp-settings';
 
 export interface AliveStatus {
@@ -85,7 +88,14 @@ export interface SkillsRequest {
   load_project?: boolean;
   load_org?: boolean;
   marketplace_path?: string | null;
+  registered_marketplaces?: MarketplaceRegistration[];
+  load_registered_marketplaces?: boolean | null;
+  /** Exact source-qualified refs; null or omitted inherits, [] loads no skills. */
+  selected_skill_refs?: string[] | null;
+  /** Host-supplied authorized registration names mapped to opaque lowercase hex IDs. */
+  marketplace_ref_ids?: Record<string, string>;
   project_dir?: string | null;
+  org_configs?: OrgConfig[] | null;
   sandbox_config?: SandboxConfig | null;
 }
 

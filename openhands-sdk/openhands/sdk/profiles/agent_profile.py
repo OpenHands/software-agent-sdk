@@ -285,6 +285,16 @@ class OpenHandsAgentProfile(AgentProfileBase):
         default=None,
         description="Optional suffix appended to the system prompt.",
     )
+    skill_refs: list[str] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Source-qualified optional skills for hosts that support explicit "
+            "selection. Null or omitted inherits skill discovery; [] selects no "
+            "optional skills. Use public:<skill-name> or "
+            "marketplace:<registration-id>:<plugin-name-or-empty>:<skill-name>."
+        ),
+    )
     disabled_skills: list[str] = Field(
         default_factory=list,
         description=(
@@ -292,9 +302,7 @@ class OpenHandsAgentProfile(AgentProfileBase):
             "prompt — a deny-list over the discovered catalog. [] (the default) "
             "= all discovered skills; a listed name that is absent from the "
             "catalog is simply a no-op, so the field never fails a launch when "
-            "the catalog drifts. Replaces the former allow-list ``skill_refs`` "
-            "(#4017): skills are discovered from many incomplete sources, so "
-            "exclusion is the only selection model that can't dangle."
+            "the catalog drifts."
         ),
     )
     public_skills: list[str] | None = Field(
