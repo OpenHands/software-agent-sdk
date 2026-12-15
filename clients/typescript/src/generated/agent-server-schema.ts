@@ -16272,6 +16272,12 @@ export type TerminalAction = {
    */
   command: string;
   /**
+   * Hard Timeout
+   *
+   * If True and `timeout` is set, terminate the running command when the timeout expires instead of leaving it running in the background, and return `is_error=True` with partial output preserved. Default is False.
+   */
+  hard_timeout?: boolean;
+  /**
    * Is Input
    *
    * If True, the command is an input to the running process. If False, the command is executed in the terminal session. Default is False.
@@ -16290,7 +16296,7 @@ export type TerminalAction = {
   /**
    * Timeout
    *
-   * Optional. Sets a maximum time limit (in seconds) for running the command. If the command takes longer than this limit, you’ll be asked whether to continue or stop it. If you don’t set a value, the command will instead pause and ask for confirmation when it produces no new output for 30 seconds. Use a higher value if the command is expected to take a long time (like installation or testing), or if it has a known fixed duration (like sleep).
+   * Optional. Sets a maximum time limit (in seconds) for running the command. If the command takes longer than this limit, you’ll be asked whether to continue or stop it (unless `hard_timeout=True`, which terminates the command immediately). If you don’t set a value, the command will instead pause and ask for confirmation when it produces no new output for 30 seconds. Use a higher value if the command is expected to take a long time (like installation or testing), or if it has a known fixed duration (like sleep).
    */
   timeout?: number | null;
 };
@@ -16339,6 +16345,12 @@ export type TerminalObservation = {
    * Additional metadata captured from PS1 after command execution.
    */
   metadata?: CmdOutputMetadata;
+  /**
+   * Process Terminated
+   *
+   * Whether the running command was automatically terminated after hitting a hard timeout.
+   */
+  process_terminated?: boolean;
   /**
    * Timeout
    *
