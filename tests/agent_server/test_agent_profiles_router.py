@@ -683,6 +683,24 @@ def test_deleting_the_active_profile_activates_default(client, store):
     assert client.get("/api/settings").json()["active_agent_profile_id"] == default_id
 
 
+def test_delete_racing_a_rename_keeps_the_active_profile(client, store, monkeypatch):
+    store.save(OpenHandsAgentProfile(name="x", llm_profile_ref="a"))
+    profile_id = client.get("/api/agent-profiles/x").json()["profile"]["id"]
+    client.post(f"/api/agent-profiles/{profile_id}/activate")
+    delete = AgentProfileStore.delete
+
+    def rename_lands_first(self, name):
+        self.rename("x", "y")
+        delete(self, name)
+
+    monkeypatch.setattr(AgentProfileStore, "delete", rename_lands_first)
+
+    assert client.delete("/api/agent-profiles/x").status_code == 200
+
+    assert _ids(client.get("/api/agent-profiles").json())["y"] == profile_id
+    assert client.get("/api/settings").json()["active_agent_profile_id"] == profile_id
+
+
 def test_deleting_an_active_default_reseeds_it(client):
     seeded = client.get("/api/agent-profiles").json()
     old_id = seeded["active_agent_profile_id"]
