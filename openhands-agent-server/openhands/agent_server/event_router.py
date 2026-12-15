@@ -482,30 +482,20 @@ async def require_feature_enabled(
         {
             Invalid: "There is no such message to react to",
             NotFound: "Item not found",
-            Conflict: "Conversation reactions are turned off",
         }
     ),
 )
 async def react_to_message(
     request: ReactionRequest,
     event_service: EventService = Depends(get_event_service),
-    settings_store: FileSettingsStore = Depends(get_settings_store),
 ) -> ReactionEvent:
     """Add or remove the user's emoji reaction on a message.
 
     The reaction is saved as a `ReactionEvent` and streamed like other events;
     it does not run the agent. While tool calls wait for their results (a
     pending confirmation) it is held back and saved once they are answered.
-    Without `target_event_id` it goes on the agent's latest message. Needs
-    the `conversation_reactions` feature on;
-    unlike the agent's tools, which a conversation gets when it starts, this
-    check follows the switch at once.
+    Without `target_event_id` it goes on the agent's latest message.
     """
-    await require_feature_enabled(
-        settings_store,
-        "conversation_reactions",
-        "Conversation reactions are turned off",
-    )
     try:
         return await event_service.react(
             request.emoji, request.target_event_id, removed=request.removed
