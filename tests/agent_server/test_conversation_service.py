@@ -17,7 +17,14 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from litellm.exceptions import APIConnectionError
-from litellm.types.utils import ChatCompletionMessageToolCall, Function
+from litellm.types.utils import (
+    ChatCompletionMessageToolCall,
+    Choices,
+    Function,
+    Message as LiteLLMMessage,
+    ModelResponse,
+    Usage,
+)
 from pydantic import SecretStr
 
 from openhands.agent_server.conversation_lease import (
@@ -51,7 +58,10 @@ from openhands.agent_server.title_executor import TitleExecutor
 from openhands.agent_server.utils import safe_rmtree as _safe_rmtree
 from openhands.sdk import LLM, Agent, AgentBase, Message, Tool
 from openhands.sdk.agent.acp_agent import ACPAgent
-from openhands.sdk.conversation.impl.local_conversation import LocalConversation
+from openhands.sdk.conversation.impl.local_conversation import (
+    TITLE_LLM_USAGE_ID,
+    LocalConversation,
+)
 from openhands.sdk.conversation.request import ConversationWorktreeOptions
 from openhands.sdk.conversation.state import (
     ConversationExecutionStatus,
@@ -4215,6 +4225,8 @@ class TestAutoTitle:
 
         mock_conversation = MagicMock()
         mock_conversation.agent.llm = agent.llm
+        # The real one returns a copy of agent.llm under its own usage ID.
+        mock_conversation._title_llm.side_effect = lambda: mock_conversation.agent.llm
         service._conversation = mock_conversation
         return service
 
@@ -4709,7 +4721,8 @@ class TestAutoTitle:
 
     @pytest.mark.asyncio
     async def test_autotitle_no_profile_uses_agent_llm(self):
-        """No profile configured → use agent.llm (preserves existing behavior)."""
+        """No profile configured → the agent's LLM, as the conversation's title
+        LLM (a copy metered under its own usage ID)."""
         service = self._make_service(title_llm_profile=None)
         agent_llm = service._conversation.agent.llm
 
@@ -4721,6 +4734,7 @@ class TestAutoTitle:
             await self._drain_title_task(lambda: service.stored.title is not None)
 
             # No profile → agent.llm is used (backwards compatible)
+            service._conversation._title_llm.assert_called_once_with()
             assert mock_generate_title.called
             assert mock_generate_title.call_args.args[1].usage_id == agent_llm.usage_id
 
@@ -4754,6 +4768,68 @@ class TestAutoTitle:
 
         assert service.stored.title == "✨ Agent LLM Title"
         service.save_meta.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_autotitle_after_turn_keeps_agent_context_usage(self, tmp_path):
+        """A title made with the agent's LLM after a turn leaves the agent usage
+        entry's ``per_turn_token`` (the context size) at the turn's value and is
+        counted under its own usage ID (#7583)."""
+        service = self._make_service()
+        agent_llm = LLM(model="gpt-4o", api_key=SecretStr("k"), usage_id="agent")
+        conversation = LocalConversation(
+            agent=Agent(llm=agent_llm, tools=[]),
+            workspace=str(tmp_path),
+            visualizer=None,
+        )
+        service._conversation = conversation
+
+        def respond(text: str, prompt_tokens: int):
+            return ModelResponse(
+                id="resp",
+                choices=[
+                    Choices(
+                        index=0,
+                        finish_reason="stop",
+                        message=LiteLLMMessage(role="assistant", content=text),
+                    )
+                ],
+                model="gpt-4o",
+                usage=Usage(
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=1,
+                    total_tokens=prompt_tokens + 1,
+                ),
+            )
+
+        with patch(
+            "openhands.sdk.llm.llm.litellm_completion",
+            return_value=respond("OK", 14840),
+        ):
+            conversation.send_message("Reply with only the word OK.")
+            conversation.run()
+        stats = conversation.conversation_stats.usage_to_metrics
+        turn_usage = stats["agent"].accumulated_token_usage
+        assert turn_usage is not None
+        assert turn_usage.per_turn_token == 14841
+
+        with patch(
+            "openhands.sdk.llm.llm.litellm_completion",
+            return_value=respond("Reply OK", 191),
+        ):
+            await AutoTitleSubscriber(service=service)(self._user_message_event())
+            await self._drain_title_task(lambda: service.stored.title is not None)
+
+        assert service.stored.title == "Reply OK"
+        turn_usage = stats["agent"].accumulated_token_usage
+        assert turn_usage is not None
+        assert turn_usage.per_turn_token == 14841
+        assert turn_usage.prompt_tokens == 14840
+        # The title call is still counted, on its own entry.
+        title_usage = stats[TITLE_LLM_USAGE_ID].accumulated_token_usage
+        assert title_usage is not None
+        assert title_usage.prompt_tokens == 191
+        assert title_usage.per_turn_token == 192
+        conversation.close()
 
     @pytest.mark.asyncio
     async def test_autotitle_falls_back_for_acp_managed_llm(self):
