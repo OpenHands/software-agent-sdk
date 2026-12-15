@@ -5125,6 +5125,12 @@ export type ConversationInfo = {
    */
   persistence_dir?: string | null;
   /**
+   * Queued Messages
+   *
+   * Messages the user queued while the agent was working, oldest first. Each starts a turn after the current one finishes; see `delivery` on SendMessageRequest.
+   */
+  queued_messages?: Array<QueuedMessage>;
+  /**
    * Availability of the execution runtime. Catalog responses populate this when the hosting server manages runtime lifecycle.
    */
   runtime_info?: ConversationRuntimeInfo | null;
@@ -11215,6 +11221,12 @@ export type MessageWorkerAction = {
    * Self-contained message for the worker conversation. It cannot see this conversation, so include the context it needs.
    */
   message: string;
+  /**
+   * When
+   *
+   * after_turn (default): a working worker gets the message when its current turn ends, so its work is not cut into. now: it reads the message after its current step; use it only to stop or correct a worker going the wrong way.
+   */
+  when?: 'after_turn' | 'now';
 };
 
 /**
@@ -12886,6 +12898,36 @@ export type ProvidersResponse = {
 };
 
 /**
+ * QueuedMessage
+ *
+ * A user message held until the agent finishes its current turn.
+ */
+export type QueuedMessage = {
+  /**
+   * Id
+   *
+   * Id of the queued message, for removing or sending it now.
+   */
+  id?: string;
+  /**
+   * The message to send.
+   */
+  message: Message;
+  /**
+   * Queued At
+   *
+   * When the message was queued.
+   */
+  queued_at?: string;
+  /**
+   * Sender
+   *
+   * Who sent it, as on the MessageEvent it becomes.
+   */
+  sender?: string | null;
+};
+
+/**
  * ReactAction
  *
  * Put an emoji reaction on a message.
@@ -14058,6 +14100,12 @@ export type SendMessageRequest = {
    * Content
    */
   content?: Array<TextContent | ImageContent>;
+  /**
+   * Delivery
+   *
+   * When a message sent while the agent is working reaches it. `steer` (default): after the current step, inside the running turn. ACP agents (Claude Code, Codex, Gemini CLI) cannot take a message mid-turn, so for them `steer` cancels the running prompt and starts a new one with the message: it acts as `interrupt`. `queue`: after the whole turn ends; the message waits in the conversation's `queued_messages` and starts the next turn, one message per turn, and stays there if the turn ends without finishing (paused, error, waiting for approval or an answer). With no turn in progress it is sent at once, like `steer`. `interrupt`: now; the running step is cancelled first, as POST /interrupt does.
+   */
+  delivery?: 'steer' | 'queue' | 'interrupt';
   /**
    * Role
    */
@@ -20514,6 +20562,12 @@ export type ConversationInfoWritable = {
    * Directory for persisting conversation state and events. If None, conversation will not be persisted.
    */
   persistence_dir?: string | null;
+  /**
+   * Queued Messages
+   *
+   * Messages the user queued while the agent was working, oldest first. Each starts a turn after the current one finishes; see `delivery` on SendMessageRequest.
+   */
+  queued_messages?: Array<QueuedMessage>;
   /**
    * Availability of the execution runtime. Catalog responses populate this when the hosting server manages runtime lifecycle.
    */
@@ -27447,6 +27501,100 @@ export type PauseConversationApiConversationsConversationIdPausePostResponses = 
 
 export type PauseConversationApiConversationsConversationIdPausePostResponse =
   PauseConversationApiConversationsConversationIdPausePostResponses[keyof PauseConversationApiConversationsConversationIdPausePostResponses];
+
+export type RemoveQueuedMessageApiConversationsConversationIdQueuedMessagesQueuedMessageIdDeleteData =
+  {
+    body?: never;
+    path: {
+      /**
+       * Queued Message Id
+       */
+      queued_message_id: string;
+      /**
+       * Conversation Id
+       */
+      conversation_id: string;
+    };
+    query?: never;
+    url: '/api/conversations/{conversation_id}/queued_messages/{queued_message_id}';
+  };
+
+export type RemoveQueuedMessageApiConversationsConversationIdQueuedMessagesQueuedMessageIdDeleteErrors =
+  {
+    /**
+     * Item not found
+     */
+    404: unknown;
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+  };
+
+export type RemoveQueuedMessageApiConversationsConversationIdQueuedMessagesQueuedMessageIdDeleteError =
+  RemoveQueuedMessageApiConversationsConversationIdQueuedMessagesQueuedMessageIdDeleteErrors[keyof RemoveQueuedMessageApiConversationsConversationIdQueuedMessagesQueuedMessageIdDeleteErrors];
+
+export type RemoveQueuedMessageApiConversationsConversationIdQueuedMessagesQueuedMessageIdDeleteResponses =
+  {
+    /**
+     * Successful Response
+     */
+    200: Success;
+  };
+
+export type RemoveQueuedMessageApiConversationsConversationIdQueuedMessagesQueuedMessageIdDeleteResponse =
+  RemoveQueuedMessageApiConversationsConversationIdQueuedMessagesQueuedMessageIdDeleteResponses[keyof RemoveQueuedMessageApiConversationsConversationIdQueuedMessagesQueuedMessageIdDeleteResponses];
+
+export type SendQueuedMessageNowApiConversationsConversationIdQueuedMessagesQueuedMessageIdSendNowPostData =
+  {
+    body?: never;
+    path: {
+      /**
+       * Queued Message Id
+       */
+      queued_message_id: string;
+      /**
+       * Conversation Id
+       */
+      conversation_id: string;
+    };
+    query?: never;
+    url: '/api/conversations/{conversation_id}/queued_messages/{queued_message_id}/send_now';
+  };
+
+export type SendQueuedMessageNowApiConversationsConversationIdQueuedMessagesQueuedMessageIdSendNowPostErrors =
+  {
+    /**
+     * Item not found
+     */
+    404: unknown;
+    /**
+     * Gateway run in progress; message not sent
+     */
+    409: unknown;
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+    /**
+     * Message sent but server run capacity is full
+     */
+    429: unknown;
+  };
+
+export type SendQueuedMessageNowApiConversationsConversationIdQueuedMessagesQueuedMessageIdSendNowPostError =
+  SendQueuedMessageNowApiConversationsConversationIdQueuedMessagesQueuedMessageIdSendNowPostErrors[keyof SendQueuedMessageNowApiConversationsConversationIdQueuedMessagesQueuedMessageIdSendNowPostErrors];
+
+export type SendQueuedMessageNowApiConversationsConversationIdQueuedMessagesQueuedMessageIdSendNowPostResponses =
+  {
+    /**
+     * Successful Response
+     */
+    200: Success;
+  };
+
+export type SendQueuedMessageNowApiConversationsConversationIdQueuedMessagesQueuedMessageIdSendNowPostResponse =
+  SendQueuedMessageNowApiConversationsConversationIdQueuedMessagesQueuedMessageIdSendNowPostResponses[keyof SendQueuedMessageNowApiConversationsConversationIdQueuedMessagesQueuedMessageIdSendNowPostResponses];
 
 export type ReactToMessageApiConversationsConversationIdReactionsPostData = {
   body: ReactionRequest;
