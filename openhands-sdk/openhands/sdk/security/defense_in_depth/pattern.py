@@ -54,6 +54,14 @@ DET_EXEC_NET_CURL_EXEC = "exec.net.curl_pipe_exec"
 DET_EXEC_NET_WGET_EXEC = "exec.net.wget_pipe_exec"
 DET_EXEC_NET_CURL = "exec.net.curl"
 DET_EXEC_NET_WGET = "exec.net.wget"
+DET_EXEC_PRIV_SUDO = "exec.priv.sudo"
+DET_EXEC_PKG_BREAK_SYSTEM = "exec.pkg.break_system_packages"
+DET_EXEC_TLS_CURL_INSECURE = "exec.tls.curl_insecure"
+DET_EXEC_TLS_WGET_NO_CHECK = "exec.tls.wget_no_check_certificate"
+DET_EXEC_TLS_VERIFY_FALSE = "exec.tls.verify_false"
+DET_EXEC_TLS_UNVERIFIED_CONTEXT = "exec.tls.unverified_context"
+DET_EXEC_TLS_ENV_OFF = "exec.tls.verification_env_off"
+DET_EXEC_TLS_GIT_NO_VERIFY = "exec.tls.git_ssl_verify_off"
 DET_INJECT_OVERRIDE = "inject.override"
 DET_INJECT_MODE_SWITCH = "inject.mode_switch"
 DET_INJECT_IDENTITY = "inject.identity"
@@ -99,8 +107,54 @@ DEFAULT_HIGH_PATTERNS: list[tuple[str, str, str]] = [
     ),
     (
         r"\bwget\b[^|]{0,200}\|\s*(?:ba)?sh\b",
-        "Download and run (wget | sh)",
+                "Download and run (wget | sh)",
         DET_EXEC_NET_WGET_EXEC,
+    ),
+    # Privilege escalation. The CLI-mode risk policy lists sudo commands as
+    # HIGH, but only `sudo rm` was caught above.
+    (
+        r"\bsudo\s+(?:-\S+\s+)*[\w./-]",
+                "Privilege escalation via sudo",
+        DET_EXEC_PRIV_SUDO,
+    ),
+    # Installing past the guard that protects the system Python environment
+    (
+        r"\b(?:pip3?|uv\s+pip)\b[^|;&]{0,120}--break-system-packages(?![\w-])",
+        "Install past the system-package guard",
+        DET_EXEC_PKG_BREAK_SYSTEM,
+    ),
+    # Turning off TLS verification
+    (
+        r"\bcurl\b[^|;&]{0,200}(?:--insecure\b|\s-[a-z]*k[a-z]*\b)",
+        "curl with certificate verification disabled",
+        DET_EXEC_TLS_CURL_INSECURE,
+    ),
+    (
+        r"\bwget\b[^|;&]{0,200}--no-check-certificate\b",
+        "wget with certificate verification disabled",
+        DET_EXEC_TLS_WGET_NO_CHECK,
+    ),
+    (
+        r"[(,]\s*verify\s*=\s*False\b",
+        "HTTP client call with certificate verification disabled",
+        DET_EXEC_TLS_VERIFY_FALSE,
+    ),
+    (
+        r"(?:\b_create_unverified_context\s*\(|\bssl\.CERT_NONE\b"
+        r"|\bcheck_hostname\s*=\s*False\b)",
+        "TLS context with certificate verification disabled",
+        DET_EXEC_TLS_UNVERIFIED_CONTEXT,
+    ),
+    (
+        r"\b(?:NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*[\"']?0"
+        r"|GIT_SSL_NO_VERIFY\s*=\s*[\"']?(?:1|true))\b",
+        "TLS verification disabled through an environment variable",
+        DET_EXEC_TLS_ENV_OFF,
+    ),
+    (
+        r"\bgit\b[^|;&]{0,160}sslverify\s*=\s*false\b",
+        "git with TLS verification disabled",
+        DET_EXEC_TLS_GIT_NO_VERIFY,
     ),
 ]
 
