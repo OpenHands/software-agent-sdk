@@ -204,9 +204,33 @@
     "owner": "OpenHands OSS"
   },
   {
+    "pointer": "/components/schemas/MCPToolObservation/properties/mcp_content_blocks/items/additionalProperties",
+    "kind": "unrestricted-additional-properties",
+    "reason": "The upstream MCP protocol content block payload intentionally preserves provider-defined extension fields.",
+    "owner": "OpenHands OSS"
+  },
+  {
+    "pointer": "/components/schemas/MCPToolObservation/properties/structured_content/anyOf/0/additionalProperties",
+    "kind": "unrestricted-additional-properties",
+    "reason": "The upstream MCP protocol structured_content payload is an arbitrary tool-defined JSON object.",
+    "owner": "OpenHands OSS"
+  },
+  {
+    "pointer": "/components/schemas/MarketplaceCatalogEntry/properties/manifest/anyOf/0/additionalProperties",
+    "kind": "unrestricted-additional-properties",
+    "reason": "Raw catalog JSON of an MCP server, App or automation template; its schema is owned by the OpenHands/extensions catalogs and clients pass it to their install forms unchanged.",
+    "owner": "OpenHands OSS"
+  },
+  {
     "pointer": "/components/schemas/ProfileDetailResponse/properties/config/additionalProperties",
     "kind": "unrestricted-additional-properties",
     "reason": "Existing extensible or opaque public payload tracked by the weak-type ratchet.",
+    "owner": "OpenHands OSS"
+  },
+  {
+    "pointer": "/components/schemas/SecurityAnalysisEvent/properties/details/additionalProperties/additionalProperties",
+    "kind": "unrestricted-additional-properties",
+    "reason": "Per-action analyzer detail (probabilities, confidence, rationale) is analyzer-specific by design; the shape belongs to each SecurityAnalyzer implementation.",
     "owner": "OpenHands OSS"
   },
   {
@@ -345,18 +369,6 @@
     "pointer": "/paths/~1api~1settings~1secrets~1{name}/get/responses/200/content/application~1json/schema",
     "kind": "empty-object-schema",
     "reason": "This existing endpoint has an opaque or non-JSON response contract and is tracked by the weak-type ratchet.",
-    "owner": "OpenHands OSS"
-  },
-  {
-    "pointer": "/components/schemas/SecurityAnalysisEvent/properties/details/additionalProperties/additionalProperties",
-    "kind": "unrestricted-additional-properties",
-    "reason": "Per-action analyzer detail (probabilities, confidence, rationale) is analyzer-specific by design; the shape belongs to each SecurityAnalyzer implementation.",
-    "owner": "OpenHands OSS"
-  },
-  {
-    "pointer": "/components/schemas/MarketplaceCatalogEntry/properties/manifest/anyOf/0/additionalProperties",
-    "kind": "unrestricted-additional-properties",
-    "reason": "Raw catalog JSON of an MCP server, App or automation template; its schema is owned by the OpenHands/extensions catalogs and clients pass it to their install forms unchanged.",
     "owner": "OpenHands OSS"
   }
 ]
