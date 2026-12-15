@@ -576,6 +576,14 @@ elif mode == "reasoning-effort":
         out["after_invalid"] = conversation.agent.llm.reasoning_effort
         conversation.switch_reasoning_effort(None)
         out["after_clear"] = conversation.agent.llm.reasoning_effort
+        # The cleared effort is persisted as an explicit null, so a reload of
+        # the stored state does not fall back to the model's default.
+        stored_llm = json.loads(state_file.read_text())["agent"]["llm"]
+        out["after_clear_persisted"] = (
+            stored_llm["reasoning_effort"]
+            if "reasoning_effort" in stored_llm
+            else "absent"
+        )
         run_turn(conversation, "Second task.")
         conversation.switch_reasoning_effort("xhigh")
         run_turn(conversation, "Third task.")
