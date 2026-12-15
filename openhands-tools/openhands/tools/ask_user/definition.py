@@ -65,6 +65,15 @@ class AskUserAction(Action):
             )
         return self
 
+    @model_validator(mode="after")
+    def _labels_distinct(self) -> "AskUserAction":
+        seen = [option.label.strip().casefold() for option in self.options]
+        if len(set(seen)) != len(seen):
+            raise ValueError(
+                "Two options have the same label; give each option its own."
+            )
+        return self
+
     @property
     def visualize(self) -> Text:
         text = Text(f"Ask: {self.question}", style="bold")
