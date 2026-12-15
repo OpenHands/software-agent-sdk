@@ -44,11 +44,13 @@ def test_render_template_decode_error(
 ) -> None:
     template = tmp_path / "broken.j2"
     template.write_bytes(b"\xff")
-    with pytest.raises(UnicodeDecodeError):
+    with pytest.raises(UnicodeDecodeError) as exc_info:
         render_template(str(tmp_path), template.name)
+    assert str(template) in str(exc_info.value)
+    assert isinstance(exc_info.value.__cause__, UnicodeDecodeError)
 
 
-@pytest.mark.parametrize("payload", [b"", b"invalid pickle"])
+@pytest.mark.parametrize("payload", [b"", b"invalid pickle", b"\x80\x82"])
 def test_render_template_with_corrupt_cache(
     tmp_path: Path, isolated_prompt_cache: Path, payload: bytes
 ) -> None:

@@ -40,7 +40,7 @@ class _BestEffortBytecodeCache(FileSystemBytecodeCache):
             return
         try:
             super().load_bytecode(bucket)
-        except (OSError, EOFError, UnpicklingError) as error:
+        except (OSError, EOFError, UnpicklingError, ValueError) as error:
             bucket.reset()
             self._disable(error)
 
@@ -74,7 +74,16 @@ class FlexibleFileSystemLoader(BaseLoader):
 
         mtime = os.path.getmtime(path)
         with open(path, encoding="utf-8") as f:
-            source = f.read()
+            try:
+                source = f.read()
+            except UnicodeDecodeError as error:
+                raise UnicodeDecodeError(
+                    error.encoding,
+                    error.object,
+                    error.start,
+                    error.end,
+                    f"{error.reason} in {path}",
+                ) from error
 
         def uptodate():
             try:
