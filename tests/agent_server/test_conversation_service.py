@@ -47,6 +47,7 @@ from openhands.agent_server.models import (
     StoredConversation,
     UpdateConversationRequest,
 )
+from openhands.agent_server.title_executor import TitleExecutor
 from openhands.agent_server.utils import safe_rmtree as _safe_rmtree
 from openhands.sdk import LLM, Agent, AgentBase, Message, Tool
 from openhands.sdk.agent.acp_agent import ACPAgent
@@ -286,11 +287,10 @@ async def test_server_resolved_tool_modules_are_persisted(tmp_path):
 def _encrypted_profile_subagent(tmp_path: Path, cipher: Cipher) -> AgentDefinition:
     """Save profile ``enc`` encrypted at rest and return a sub-agent that uses it."""
     profiles = tmp_path / "profiles"
-    LLMProfileStore(base_dir=profiles).save(
+    LLMProfileStore(base_dir=profiles, cipher=cipher).save(
         "enc",
         LLM(model="gpt-4o", api_key=SecretStr("sk-profile-secret"), usage_id="enc"),
         include_secrets=True,
-        cipher=cipher,
     )
     return AgentDefinition(
         name="profile-subagent", model="enc", profile_store_dir=str(profiles)
@@ -4805,6 +4805,45 @@ class TestAutoTitle:
         assert service.stored.title == "Profile Title"
 
     @pytest.mark.asyncio
+    async def test_autotitle_uses_dedicated_executor_not_default_pool(self):
+        """Blocked auto-title LLM calls must not starve asyncio's default pool."""
+        started = threading.Event()
+        release = threading.Event()
+        worker_threads: list[str] = []
+
+        def slow_title(*_args, **_kwargs) -> str:
+            worker_threads.append(threading.current_thread().name)
+            started.set()
+            release.wait(timeout=5.0)
+            return "Slow Title"
+
+        service = self._make_service()
+        executor = TitleExecutor(max_workers=1)
+        service._title_executor = executor
+        service._title_jobs = {}
+        try:
+            with patch(self._TITLE_WITH_LLM_PATH, side_effect=slow_title):
+                subscriber = AutoTitleSubscriber(service=service)
+                await subscriber(self._user_message_event())
+                assert await asyncio.to_thread(started.wait, 2.0)
+
+                # Default pool remains responsive while auto-title is blocked.
+                result = await asyncio.wait_for(
+                    asyncio.to_thread(lambda: "default-pool-ok"), timeout=1.0
+                )
+                assert result == "default-pool-ok"
+                assert worker_threads and worker_threads[0].startswith(
+                    "conversation-title"
+                )
+
+                release.set()
+                await self._drain_title_task(lambda: service.stored.title is not None)
+                assert service.stored.title == "Slow Title"
+        finally:
+            release.set()
+            executor.shutdown(wait=True)
+
+    @pytest.mark.asyncio
     async def test_autotitle_integration_routes_through_profile_store(
         self, tmp_path, monkeypatch, request
     ):
@@ -4914,7 +4953,7 @@ class TestAutoTitle:
         cipher = Cipher("title-cipher-test-key")
 
         profile_dir = tmp_path / "profiles"
-        LLMProfileStore(base_dir=profile_dir).save(
+        LLMProfileStore(base_dir=profile_dir, cipher=cipher).save(
             "title-encrypted",
             LLM(
                 usage_id="title-llm",
@@ -4922,7 +4961,6 @@ class TestAutoTitle:
                 api_key=SecretStr("plaintext-title-key"),
             ),
             include_secrets=True,
-            cipher=cipher,
         )
 
         service = self._make_service(title_llm_profile="title-encrypted")

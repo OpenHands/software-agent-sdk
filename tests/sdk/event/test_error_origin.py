@@ -34,9 +34,11 @@ def test_key_groups_by_code_location_and_keeps_message_private():
     )
 
     assert first == repeated
-    assert first["origin"] == "openhands.sdk.fakes.first_site"
-    assert first["grouping_key"] != different["grouping_key"]
-    assert len(first["grouping_key"]) == 32
+    assert first.get("origin") == "openhands.sdk.fakes.first_site"
+    assert first.get("grouping_key") != different.get("grouping_key")
+    grouping_key = first.get("grouping_key")
+    assert grouping_key is not None
+    assert len(grouping_key) == 32
     assert error_origin_fields(_caught_error(first_site, "x", "external_tool")) == {}
 
 
@@ -55,6 +57,6 @@ def test_old_payloads_keep_optional_fields_unset_and_new_payloads_round_trip():
 
         current = type(event).model_validate({**legacy, **fields})
         reloaded = type(event).model_validate_json(current.model_dump_json())
-        assert reloaded.origin == fields["origin"]
-        assert reloaded.grouping_key == fields["grouping_key"]
+        assert reloaded.origin == fields.get("origin")
+        assert reloaded.grouping_key == fields.get("grouping_key")
         assert reloaded.classification == restored.classification
