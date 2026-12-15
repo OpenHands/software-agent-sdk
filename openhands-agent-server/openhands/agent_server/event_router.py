@@ -5,7 +5,7 @@ Local Event router for OpenHands SDK.
 import asyncio
 import logging
 import time
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Annotated, Any, cast
 from uuid import UUID
 
@@ -79,27 +79,19 @@ _GATEWAY_RUN_TIMEOUT_SECONDS = 120.0
 
 def normalize_datetime_to_server_timezone(dt: datetime) -> datetime:
     """
-    Normalize a filter bound to a naive datetime in server local time.
+    Normalize a filter datetime to UTC for comparison with event timestamps.
 
-    Event filters pass bounds directly to the event service instead: removing
-    the offset here can lose the instant during a daylight-saving transition.
-
-    If the datetime has timezone info, convert to server native timezone and
-    strip the tzinfo to make it naive.
-    If it's naive (no timezone), assume it's already in server timezone.
+    Event timestamps are ISO strings in UTC with an explicit offset (older
+    naive ones are converted when read). A naive filter datetime is assumed to
+    be in server local time.
 
     Args:
         dt: Input datetime (may be timezone-aware or naive)
 
     Returns:
-        Naive datetime in server local time
+        Timezone-aware datetime in UTC
     """
-    if dt.tzinfo is not None:
-        # Timezone-aware: convert to server native timezone, then make naive
-        return dt.astimezone(None).replace(tzinfo=None)
-    else:
-        # Naive datetime: assume it's already in server timezone
-        return dt
+    return dt.astimezone(UTC)
 
 
 @event_read_router.get(
@@ -144,8 +136,18 @@ async def search_conversation_events(
 ) -> JSONResponse:
     """Search / List local events"""
 
+    # Normalize timezone-aware datetimes to server timezone
+    normalized_gte = (
+        normalize_datetime_to_server_timezone(timestamp__gte)
+        if timestamp__gte
+        else None
+    )
+    normalized_lt = (
+        normalize_datetime_to_server_timezone(timestamp__lt) if timestamp__lt else None
+    )
+
     page = await event_service.search_events(
-        page_id, limit, kind, source, body, sort_order, timestamp__gte, timestamp__lt
+        page_id, limit, kind, source, body, sort_order, normalized_gte, normalized_lt
     )
     if isinstance(page, dict):
         items = cast(list[Any], page.get("items", []))
@@ -195,8 +197,18 @@ async def count_conversation_events(
     event_service: EventService = Depends(get_read_event_service),
 ) -> int:
     """Count local events matching the given filters"""
+    # Normalize timezone-aware datetimes to server timezone
+    normalized_gte = (
+        normalize_datetime_to_server_timezone(timestamp__gte)
+        if timestamp__gte
+        else None
+    )
+    normalized_lt = (
+        normalize_datetime_to_server_timezone(timestamp__lt) if timestamp__lt else None
+    )
+
     count = await event_service.count_events(
-        kind, source, body, timestamp__gte, timestamp__lt
+        kind, source, body, normalized_gte, normalized_lt
     )
 
     return count
