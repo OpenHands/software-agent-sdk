@@ -72,6 +72,7 @@ export interface ConversationInfo {
   title?: string;
   created_at?: string;
   updated_at?: string;
+  archived_at?: string | null;
   tags?: Record<string, string>;
   /**
    * HEAD of the conversation tree: the parent of the next appended event.
@@ -145,6 +146,7 @@ export interface CreateACPConversationRequest {
 
 export interface UpdateConversationRequest {
   title?: string;
+  /** Replaces all tags. To edit some keys, use `ConversationClient.updateConversationTags`. */
   tags?: Record<string, string>;
   /** New positive USD limit; omit to keep it, null to remove the limit. */
   max_budget_per_run?: number | null;
@@ -186,6 +188,7 @@ export interface ConversationSearchRequest {
   limit?: number;
   status?: ConversationExecutionStatus;
   sort_order?: ConversationSortOrder;
+  archived?: boolean;
   tag?: string[];
 }
 
