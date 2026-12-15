@@ -14,8 +14,8 @@ class MalformedRowError(ValueError):
 
 def _parse_row(raw: bytes, pos: int) -> dict[str, Any]:
     try:
-        parsed = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError, RecursionError) as error:
         raise MalformedRowError(f"Malformed row at position {pos}") from error
     if not isinstance(parsed, dict):
         raise MalformedRowError(f"Malformed row at position {pos}")
@@ -36,15 +36,16 @@ def _parse_row(raw: bytes, pos: int) -> dict[str, Any]:
 
 
 def _payload_refs(value: Any) -> Iterator[str]:
-    if isinstance(value, dict):
-        if set(value) == {"$payload"} and isinstance(value["$payload"], str):
-            yield value["$payload"]
-            return
-        for item in value.values():
-            yield from _payload_refs(item)
-    elif isinstance(value, list):
-        for item in value:
-            yield from _payload_refs(item)
+    stack: list[Any] = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, dict):
+            if set(current) == {"$payload"} and isinstance(current["$payload"], str):
+                yield current["$payload"]
+            else:
+                stack.extend(reversed(current.values()))
+        elif isinstance(current, list):
+            stack.extend(reversed(current))
 
 
 def _format_gap(seq: int, data: dict[str, Any]) -> str:
@@ -82,7 +83,7 @@ def check_rows(rows: Iterable[bytes]) -> list[str]:
         elif seq != expected_seq:
             findings.append(f"row {pos}: seq {seq} expected {expected_seq}")
         seen_seqs.add(seq)
-        expected_seq = seq + 1
+        expected_seq = max(expected_seq, seq + 1)
 
         if pos == 1 and kind != "capture_start":
             findings.append(f"seq {seq}: first row is {kind}, expected capture_start")
@@ -103,7 +104,9 @@ def check_rows(rows: Iterable[bytes]) -> list[str]:
             findings.append(_format_gap(seq, data))
         elif kind == "run_start":
             run_id = row.get("run_id")
-            if isinstance(run_id, str):
+            if not isinstance(run_id, str) or not run_id:
+                findings.append(f"seq {seq}: {kind} missing run_id")
+            else:
                 prev_seq = open_runs.get(run_id)
                 if prev_seq is not None:
                     findings.append(
@@ -112,14 +115,15 @@ def check_rows(rows: Iterable[bytes]) -> list[str]:
                 open_runs[run_id] = seq
         elif kind == "run_end":
             run_id = row.get("run_id")
-            if isinstance(run_id, str):
-                if open_runs.pop(run_id, None) is None:
-                    findings.append(
-                        f"seq {seq}: run {run_id} has no start in this capture"
-                    )
+            if not isinstance(run_id, str) or not run_id:
+                findings.append(f"seq {seq}: {kind} missing run_id")
+            elif open_runs.pop(run_id, None) is None:
+                findings.append(f"seq {seq}: run {run_id} has no start in this capture")
         elif kind == "attempt_start":
             attempt_id = data.get("attempt_id")
-            if isinstance(attempt_id, str):
+            if not isinstance(attempt_id, str) or not attempt_id:
+                findings.append(f"seq {seq}: {kind} missing attempt_id")
+            else:
                 prev_seq = open_attempts.get(attempt_id)
                 if prev_seq is not None:
                     findings.append(
@@ -129,14 +133,17 @@ def check_rows(rows: Iterable[bytes]) -> list[str]:
                 open_attempts[attempt_id] = seq
         elif kind == "attempt_end":
             attempt_id = data.get("attempt_id")
-            if isinstance(attempt_id, str):
-                if open_attempts.pop(attempt_id, None) is None:
-                    findings.append(
-                        f"seq {seq}: attempt {attempt_id} has no start in this capture"
-                    )
+            if not isinstance(attempt_id, str) or not attempt_id:
+                findings.append(f"seq {seq}: {kind} missing attempt_id")
+            elif open_attempts.pop(attempt_id, None) is None:
+                findings.append(
+                    f"seq {seq}: attempt {attempt_id} has no start in this capture"
+                )
         elif kind == "tool_start":
             action_id = data.get("action_id")
-            if isinstance(action_id, str):
+            if not isinstance(action_id, str) or not action_id:
+                findings.append(f"seq {seq}: {kind} missing action_id")
+            else:
                 prev_seq = open_tools.get(action_id)
                 if prev_seq is not None and action_id not in interrupted_tools:
                     findings.append(
@@ -145,11 +152,12 @@ def check_rows(rows: Iterable[bytes]) -> list[str]:
                 open_tools[action_id] = seq
         elif kind == "tool_result":
             action_id = data.get("action_id")
-            if isinstance(action_id, str):
-                if open_tools.pop(action_id, None) is None:
-                    findings.append(
-                        f"seq {seq}: tool {action_id} has no start in this capture"
-                    )
+            if not isinstance(action_id, str) or not action_id:
+                findings.append(f"seq {seq}: {kind} missing action_id")
+            elif open_tools.pop(action_id, None) is None:
+                findings.append(
+                    f"seq {seq}: tool {action_id} has no start in this capture"
+                )
         elif kind == "tool_batch_interrupted":
             pending = data.get("pending_action_ids")
             if isinstance(pending, list):

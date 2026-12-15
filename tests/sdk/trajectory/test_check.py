@@ -39,7 +39,7 @@ def _row(
     ).encode()
 
 
-def _write_journal(path: Path, raw_rows: list[tuple[int, str, bytes]]) -> Path:
+def _write_journal(path: Path, raw_rows: list[tuple[int, str, object]]) -> Path:
     with sqlite3.connect(path) as db:
         db.execute(
             "CREATE TABLE rows ("
@@ -149,6 +149,32 @@ def test_check_seq_hole_repeat_and_out_of_order():
         ]
     )
     assert any("2" in f and "3" in f for f in ooo_findings)
+
+
+def test_check_seq_repeat_and_out_of_order_do_not_flag_next_good_row():
+    repeat_then_good = check_rows(
+        [
+            _row(1, "capture_start"),
+            _row(2, "event", {"event_id": "e1"}),
+            _row(3, "event", {"event_id": "e2"}),
+            _row(2, "event", {"event_id": "e3"}),
+            _row(4, "capture_end"),
+        ]
+    )
+    assert repeat_then_good == ["row 4: duplicate seq 2"]
+
+    ooo_then_good = check_rows(
+        [
+            _row(1, "capture_start"),
+            _row(3, "event", {"event_id": "e1"}),
+            _row(2, "event", {"event_id": "e2"}),
+            _row(4, "capture_end"),
+        ]
+    )
+    assert ooo_then_good == [
+        "row 2: seq 3 expected 2",
+        "row 3: seq 2 expected 4",
+    ]
 
 
 def test_check_capture_boundaries():
@@ -289,6 +315,29 @@ def test_check_duplicate_unclosed_starts_report_earlier_start():
     ]
 
 
+def test_check_missing_lifecycle_ids_report_findings():
+    findings = check_rows(
+        [
+            _row(1, "capture_start"),
+            _row(2, "run_start"),
+            _row(3, "run_end", {"status": "finished"}, run_id=""),
+            _row(4, "attempt_start", {}),
+            _row(5, "attempt_end", {"attempt_id": "", "status": "completed"}),
+            _row(6, "tool_start", {"tool_name": "echo"}),
+            _row(7, "tool_result", {"status": "completed"}),
+            _row(8, "capture_end"),
+        ]
+    )
+    assert findings == [
+        "seq 2: run_start missing run_id",
+        "seq 3: run_end missing run_id",
+        "seq 4: attempt_start missing attempt_id",
+        "seq 5: attempt_end missing attempt_id",
+        "seq 6: tool_start missing action_id",
+        "seq 7: tool_result missing action_id",
+    ]
+
+
 def test_check_cli_exits_1_on_findings(tmp_path, capsys):
     journal = _write_journal(
         tmp_path / "bad.sqlite3",
@@ -339,6 +388,64 @@ def test_check_cli_exits_2_on_missing_sqlite_error_and_malformed_row(tmp_path, c
     assert "2" in err
     assert "Traceback" not in err
     assert "SENSITIVE_ROW_CONTENT_XYZ" not in err
+
+
+@pytest.mark.parametrize(
+    ("name", "bad_body"),
+    [
+        ("huge_int", b'{"n": ' + b"9" * 5000 + b"}"),
+        ("deep_nesting", b"[" * 10000 + b"]" * 10000),
+        ("text_invalid_json", "not valid json"),
+        ("integer_body", 12345),
+    ],
+)
+def test_check_cli_exits_2_on_edge_malformed_rows(tmp_path, capsys, name, bad_body):
+    journal = _write_journal(
+        tmp_path / f"{name}.sqlite3",
+        [
+            (1, "capture_start", _row(1, "capture_start")),
+            (2, "event", bad_body),
+        ],
+    )
+    with pytest.raises(SystemExit) as exit_info:
+        main(["check", str(journal)])
+    assert exit_info.value.code == 2
+    err = capsys.readouterr().err
+    assert "2" in err
+    assert "Traceback" not in err
+
+
+def test_check_cli_accepts_valid_json_stored_as_text(tmp_path, capsys):
+    journal = _write_journal(
+        tmp_path / "text_valid.sqlite3",
+        [
+            (1, "capture_start", _row(1, "capture_start").decode()),
+            (2, "capture_end", _row(2, "capture_end").decode()),
+        ],
+    )
+    with pytest.raises(SystemExit) as exit_info:
+        main(["check", str(journal)])
+    assert exit_info.value.code == 0
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == ""
+
+
+def test_check_deeply_nested_valid_data_does_not_hit_recursion_limit():
+    nested = b"[" * 1500 + b'{"$payload":"deadbeef"}' + b"]" * 1500
+    raw = (
+        b'{"v":1,"seq":2,"id":"id-2","kind":"event",'
+        b'"time":"2026-01-01T00:00:00.000000Z","run_id":null,'
+        b'"data":{"nested":' + nested + b'},"payloads":{}}'
+    )
+    findings = check_rows(
+        [
+            _row(1, "capture_start"),
+            raw,
+            _row(3, "capture_end"),
+        ]
+    )
+    assert findings == ["seq 2: payload deadbeef not found"]
 
 
 @pytest.mark.parametrize(
