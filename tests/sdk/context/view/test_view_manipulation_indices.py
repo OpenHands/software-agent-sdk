@@ -6,6 +6,7 @@ constraints.
 """
 
 from openhands.sdk.context.view import View
+from openhands.sdk.event import AgentErrorEvent
 from openhands.sdk.llm import (
     ThinkingBlock,
 )
@@ -47,7 +48,7 @@ def test_multiple_message_events() -> None:
 def test_single_action_observation_pair() -> None:
     """Test manipulation_indices with a single action-observation pair."""
     action = create_action_event("response_1", "tool_call_1")
-    obs = create_observation_event("tool_call_1")
+    obs = create_observation_event(action)
 
     events = [action, obs]
     indices = View.from_events(events).manipulation_indices
@@ -60,7 +61,7 @@ def test_action_observation_with_message_events() -> None:
     """Test manipulation indices with message events around action-observation."""
     msg1 = message_event("Before")
     action = create_action_event("response_1", "tool_call_1")
-    obs = create_observation_event("tool_call_1")
+    obs = create_observation_event(action)
     msg2 = message_event("After")
 
     events = [msg1, action, obs, msg2]
@@ -80,9 +81,9 @@ def test_batch_of_actions_simple() -> None:
     action2 = create_action_event("response_1", "tool_call_2")
     action3 = create_action_event("response_1", "tool_call_3")
 
-    obs1 = create_observation_event("tool_call_1")
-    obs2 = create_observation_event("tool_call_2")
-    obs3 = create_observation_event("tool_call_3")
+    obs1 = create_observation_event(action1)
+    obs2 = create_observation_event(action2)
+    obs3 = create_observation_event(action3)
 
     events = [action1, action2, action3, obs1, obs2, obs3]
     indices = View.from_events(events).manipulation_indices
@@ -97,14 +98,14 @@ def test_multiple_separate_batches() -> None:
     # First batch
     action1_1 = create_action_event("response_1", "tool_call_1")
     action1_2 = create_action_event("response_1", "tool_call_2")
-    obs1_1 = create_observation_event("tool_call_1")
-    obs1_2 = create_observation_event("tool_call_2")
+    obs1_1 = create_observation_event(action1_1)
+    obs1_2 = create_observation_event(action1_2)
 
     # Second batch
     action2_1 = create_action_event("response_2", "tool_call_3")
     action2_2 = create_action_event("response_2", "tool_call_4")
-    obs2_1 = create_observation_event("tool_call_3")
-    obs2_2 = create_observation_event("tool_call_4")
+    obs2_1 = create_observation_event(action2_1)
+    obs2_2 = create_observation_event(action2_2)
 
     events = [
         action1_1,
@@ -128,13 +129,13 @@ def test_batches_separated_by_messages() -> None:
 
     action1 = create_action_event("response_1", "tool_call_1")
     action2 = create_action_event("response_1", "tool_call_2")
-    obs1 = create_observation_event("tool_call_1")
-    obs2 = create_observation_event("tool_call_2")
+    obs1 = create_observation_event(action1)
+    obs2 = create_observation_event(action2)
 
     msg2 = message_event("Middle")
 
     action3 = create_action_event("response_2", "tool_call_3")
-    obs3 = create_observation_event("tool_call_3")
+    obs3 = create_observation_event(action3)
 
     msg3 = message_event("End")
 
@@ -148,7 +149,7 @@ def test_batches_separated_by_messages() -> None:
 def test_single_action_in_batch() -> None:
     """Test manipulation indices with a batch containing only one action."""
     action = create_action_event("response_1", "tool_call_1")
-    obs = create_observation_event("tool_call_1")
+    obs = create_observation_event(action)
 
     events = [action, obs]
     indices = View.from_events(events).manipulation_indices
@@ -164,17 +165,17 @@ def test_complex_interleaved_scenario() -> None:
     # Batch 1: 2 actions
     action1_1 = create_action_event("response_1", "call_1")
     action1_2 = create_action_event("response_1", "call_2")
-    obs1_1 = create_observation_event("call_1")
+    obs1_1 = create_observation_event(action1_1)
 
     msg2 = message_event("Message 2")
 
-    obs1_2 = create_observation_event("call_2")  # Observation comes late
+    obs1_2 = create_observation_event(action1_2)  # Observation comes late
 
     msg3 = message_event("Message 3")
 
     # Batch 2: 1 action
     action2 = create_action_event("response_2", "call_3")
-    obs2 = create_observation_event("call_3")
+    obs2 = create_observation_event(action2)
 
     events = [
         msg1,
@@ -229,8 +230,8 @@ def test_observations_extend_batch_range() -> None:
 
     msg = message_event("Middle")
 
-    obs1 = create_observation_event("call_1")
-    obs2 = create_observation_event("call_2")
+    obs1 = create_observation_event(action1)
+    obs2 = create_observation_event(action2)
 
     events = [action1, action2, msg, obs1, obs2]
     indices = View.from_events(events).manipulation_indices
@@ -249,8 +250,8 @@ def test_batch_with_all_observations() -> None:
     """
     action1 = create_action_event("response_1", "call_1")
     action2 = create_action_event("response_1", "call_2")
-    obs1 = create_observation_event("call_1")
-    obs2 = create_observation_event("call_2")
+    obs1 = create_observation_event(action1)
+    obs2 = create_observation_event(action2)
 
     events = [action1, action2, obs1, obs2]
     view = View.from_events(events)
@@ -265,12 +266,12 @@ def test_interleaved_batches_and_messages() -> None:
     msg1 = message_event("Msg 1")
 
     action1 = create_action_event("response_1", "call_1")
-    obs1 = create_observation_event("call_1")
+    obs1 = create_observation_event(action1)
 
     msg2 = message_event("Msg 2")
 
     action2 = create_action_event("response_2", "call_2")
-    obs2 = create_observation_event("call_2")
+    obs2 = create_observation_event(action2)
 
     msg3 = message_event("Msg 3")
 
@@ -287,9 +288,9 @@ def test_three_action_batch() -> None:
     action2 = create_action_event("response_1", "call_2")
     action3 = create_action_event("response_1", "call_3")
 
-    obs1 = create_observation_event("call_1")
-    obs2 = create_observation_event("call_2")
-    obs3 = create_observation_event("call_3")
+    obs1 = create_observation_event(action1)
+    obs2 = create_observation_event(action2)
+    obs3 = create_observation_event(action3)
 
     events = [action1, action2, action3, obs1, obs2, obs3]
     indices = View.from_events(events).manipulation_indices
@@ -304,7 +305,7 @@ def test_consecutive_atomic_units() -> None:
     msg2 = message_event("Msg 2")
 
     action = create_action_event("response_1", "call_1")
-    obs = create_observation_event("call_1")
+    obs = create_observation_event(action)
 
     msg3 = message_event("Msg 3")
 
@@ -327,8 +328,8 @@ def test_forgetting_range_selection() -> None:
 
     action1 = create_action_event("response_1", "call_1")
     action2 = create_action_event("response_1", "call_2")
-    obs1 = create_observation_event("call_1")
-    obs2 = create_observation_event("call_2")
+    obs1 = create_observation_event(action1)
+    obs2 = create_observation_event(action2)
 
     msg2 = message_event("Keep")
 
@@ -336,4 +337,29 @@ def test_forgetting_range_selection() -> None:
     indices = View.from_events(events).manipulation_indices
 
     # [0 msg1 1 batch 5 msg2 6]
+    assert indices == {0, 1, 5, 6}
+
+
+def test_batch_with_leading_validation_error_cannot_be_split() -> None:
+    """A rejected first call's error must not open a cut inside its batch."""
+    rejected = create_action_event("response_1", "call_x").model_copy(
+        update={"action": None}
+    )
+    error = AgentErrorEvent(
+        error="Error validating tool 'test_tool'",
+        tool_name="test_tool",
+        tool_call_id="call_x",
+    )
+    action_call_y = create_action_event("response_1", "call_y")
+    events = [
+        message_event("Keep"),
+        rejected,
+        error,
+        action_call_y,
+        create_observation_event(action_call_y),
+        message_event("Keep"),
+    ]
+    indices = View.from_events(events).manipulation_indices
+
+    # [0 msg1 1 batch(x, error x, y, obs y) 5 msg2 6]
     assert indices == {0, 1, 5, 6}

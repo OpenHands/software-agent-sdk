@@ -72,7 +72,8 @@ may be running the same script: edit a copy, run its tests and
 ```sh
 export AGENT_SERVER_VERIFY_RUN=$(control-agent-server launch --new --print-run)
 control-agent-server doctor                     # read-only; must be ok before driving
-control-agent-server llm preset deepseek        # deepseek-flash (active) + deepseek-pro from $DEEPSEEK_API_KEY
+control-agent-server llm preset deepseek        # deepseek-flash (active) + deepseek-pro from $DEEPSEEK_API_KEY,
+                                                # or, with $LLM_BASE_URL and $LLM_API_KEY, deepseek-flash through that LiteLLM proxy
 CID=$(control-agent-server conversation start --prompt 'Create hello.txt containing hi' --wait --print-id)
 control-agent-server conversation events "$CID" --kinds ObservationEvent --contains hello.txt
 control-agent-server api GET "/api/conversations/$CID" --expect 200 --save F03.get/after-run
@@ -131,8 +132,8 @@ control-agent-server stop                       # stops only this run; evidence 
   that consumes them; the map says which steps are proof. Never patch the
   server or mock a server response to make a live check pass. The one stand-in
   is `fixture llm-stub`: an OpenAI-compatible provider on loopback that
-  replays scripted steps (`reply`, `tool`, `status`, `hang`) through the
-  server's real LLM client. Use it only for provider behavior a real model
+  replays scripted steps (`reply`, `tool`, `status`, `hang`, which can
+  reply after the hang) through the server's real LLM client. Use it only for provider behavior a real model
   cannot produce on demand (a 401, a 500, a hang, an exact tool call such as
   `finish` or a risky command); every happy path runs on a real model.
   A status step can include a provider error body, for example

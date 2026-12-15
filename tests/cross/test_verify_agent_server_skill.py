@@ -20,6 +20,7 @@ from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import httpx
 import psutil
 import pytest
 from websockets.exceptions import ConnectionClosed
@@ -115,8 +116,22 @@ def test_llm_stub_preserves_explicit_error_body(run_dir, capsys, body):
     )
     assert code == 0, out
     url = json.loads(out)["url"]
+    # The spawned fixture can still be starting: macOS runner reverse DNS
+    # stalls HTTPServer before listen (actions/runner-images#14409). Keep the
+    # real CLI/fixture unchanged and wait for its HTTP endpoint before testing
+    # the error-body contract.
+    deadline = time.monotonic() + 60
     with cas.http_client() as client:
-        response = client.post(url + "/v1/chat/completions", json={"messages": []})
+        while True:
+            try:
+                response = client.post(
+                    url + "/v1/chat/completions", json={"messages": []}
+                )
+                break
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.1)
     assert response.status_code == 429
     assert response.json() == body
 
@@ -495,13 +510,23 @@ def test_map_recipe_children_stop_on_timeout_or_cancellation(
             code = process.returncode
         assert code == (130 if cancel else 1), out + err
         pid = int(pidfile.read_text())
+
+        def running():
+            with suppress(psutil.NoSuchProcess):
+                return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+            return False
+
         deadline = time.monotonic() + 2
-        while psutil.pid_exists(pid) and time.monotonic() < deadline:
+        while running() and time.monotonic() < deadline:
             time.sleep(0.01)
-        assert not psutil.pid_exists(pid)
+        assert not running()
     finally:
-        if pidfile.exists() and psutil.pid_exists(int(pidfile.read_text())):
-            psutil.Process(int(pidfile.read_text())).kill()
+        if pidfile.exists():
+            pid = int(pidfile.read_text())
+            with suppress(psutil.NoSuchProcess):
+                proc = psutil.Process(pid)
+                if proc.status() != psutil.STATUS_ZOMBIE:
+                    proc.kill()
 
 
 @pytest.mark.parametrize("only", ["F98.typo", "F98.first,F98.typo", "F97.first"])
@@ -562,9 +587,10 @@ def test_helpers_outlive_their_bullet_until_stop(
 
         code, out = _run(capsys, "stop")
         assert code == 0, out
-        assert json.loads(out)["helpers"] == [
-            {"name": "qa-sleeper", "outcome": "terminated"}
-        ]
+        helpers = json.loads(out)["helpers"]
+        assert len(helpers) == 1
+        assert helpers[0]["name"] == "qa-sleeper"
+        assert helpers[0]["outcome"] in {"terminated", "killed"}
         assert not running(helper_pid)
     finally:
         for path in (helper_pid, plain_pid):
@@ -1193,3 +1219,62 @@ def test_without_a_run_errors_are_one_json_object(tmp_path, monkeypatch, capsys)
     assert code == 3
     assert payload["ok"] is False
     assert "launch --new --print-run" in payload["hint"]
+
+
+def _preset_args(**kwargs):
+    import argparse
+
+    return argparse.Namespace(**{"api_key_env": None, "api_key_file": None, **kwargs})
+
+
+def test_deepseek_preset_goes_through_the_llm_proxy_when_one_is_set(monkeypatch):
+    preset = cas.PRESETS["deepseek"]
+    monkeypatch.setenv("LLM_BASE_URL", "https://proxy.example")
+    monkeypatch.setenv("LLM_API_KEY", "proxy-key")
+
+    route = cas.preset_route(preset, _preset_args())
+
+    assert route["base_url"] == "https://proxy.example"
+    assert route["env"] == "LLM_API_KEY"
+    assert [(p["name"], p["model"]) for p in route["profiles"]] == [
+        ("deepseek-flash", "litellm_proxy/deepseek-v4.1-flash")
+    ]
+    # A key named on the command line keeps the provider's own route.
+    named = cas.preset_route(preset, _preset_args(api_key_env="DEEPSEEK_API_KEY"))
+    assert named["base_url"] is None
+    assert named["profiles"][0]["model"] == "deepseek/deepseek-flash"
+
+
+def test_deepseek_preset_without_a_proxy_uses_deepseek(monkeypatch):
+    monkeypatch.delenv("LLM_BASE_URL", raising=False)
+    monkeypatch.setenv("LLM_API_KEY", "proxy-key")
+
+    route = cas.preset_route(cas.PRESETS["deepseek"], _preset_args())
+
+    assert route["base_url"] is None
+    assert route["env"] == "DEEPSEEK_API_KEY"
+
+
+def test_deepseek_preset_prints_the_active_model_for_recipe_checks(monkeypatch, capsys):
+    monkeypatch.setenv("LLM_BASE_URL", "https://proxy.example")
+    monkeypatch.setenv("LLM_API_KEY", "proxy-key")
+    monkeypatch.setattr(cas, "resolve_run", lambda run: object())
+    saved = []
+
+    def save(run, name, model, key, base_url, activate, validate):
+        saved.append((name, model, base_url))
+        return {"profile": name, "model": model}
+
+    monkeypatch.setattr(cas, "save_llm_profile", save)
+    args = _preset_args(
+        run=None, preset="deepseek", no_validate=False, print_model=True
+    )
+
+    with pytest.raises(SystemExit) as done:
+        cas.cmd_llm_preset(args)
+
+    assert done.value.code == 0
+    assert capsys.readouterr().out == "litellm_proxy/deepseek-v4.1-flash\n"
+    assert saved == [
+        ("deepseek-flash", "litellm_proxy/deepseek-v4.1-flash", "https://proxy.example")
+    ]

@@ -9,6 +9,7 @@ Usage: routing.py MODE
   validation   router configurations that must be refused
   random       RandomRouter spreads calls over its LLMs
   fallback     FallbackStrategy: transient, non-transient, quota, metrics, lazy profiles
+  fallback-encrypted  an encrypted fallback profile, decrypted by the conversation
 """
 
 import sys
@@ -275,7 +276,11 @@ elif mode == "fallback":
         # Profiles are resolved lazily: fb2 is saved after the primary is built.
         store.save("fb1", fake_llm(fb1, "fb1", **PRICE), include_secrets=True)
         llm = primary_with(p, ["fb1", "fb2"])
-        store.save("fb2", fake_llm(fb2, "fb2", **PRICE), include_secrets=True)
+        store.save(
+            "fb2",
+            fake_llm(fb2, "fb2", model="openai/gpt-4.1-mini", **PRICE),
+            include_secrets=True,
+        )
         first, err = attempt(lambda: llm.completion(HI))
         out["transient"] = {
             "text": text_of(first) if first else None,
@@ -284,11 +289,14 @@ elif mode == "fallback":
             "fallback1_requests": len(fb1.requests),
             "fallback2_requests": len(fb2.requests),
             "primary_cost": round(llm.metrics.accumulated_cost, 4),
+            "cost_models": [c.model for c in llm.metrics.costs],
         }
         second, err = attempt(lambda: llm.completion(HI))
         out["next_call"] = {
             "text": text_of(second) if second else None,
             "primary_requests": len(p.requests),
+            "primary_cost": round(llm.metrics.accumulated_cost, 4),
+            "cost_models": [c.model for c in llm.metrics.costs],
         }
 
     with (
@@ -357,6 +365,96 @@ elif mode == "fallback":
         llm = primary_with(p, ["fb-async"])
         r, err = attempt(lambda: asyncio.run(llm.acompletion(HI)))
         out["async"] = {"text": text_of(r) if r else None, "error": err}
+
+    # In a conversation the fallback's usage lands under the caller's usage_id.
+    with (
+        FakeProvider([rate_limited]) as p,
+        FakeProvider([{"finish": "finished on the fallback"}]) as fb,
+    ):
+        store.save(
+            "fb-conv",
+            fake_llm(fb, "fb-conv", model="openai/gpt-4.1-mini", **PRICE),
+            include_secrets=True,
+        )
+        conversation = Conversation(
+            agent=Agent(llm=primary_with(p, ["fb-conv"]), tools=[]),
+            workspace=WORKSPACE,
+            visualizer=None,
+        )
+        conversation.send_message("Finish.")
+        conversation.run()
+        usage = conversation.conversation_stats.usage_to_metrics
+        out["in_conversation"] = {
+            "status": conversation.state.execution_status.value,
+            "fallback_requests": len(fb.requests),
+            "usage_ids": sorted(usage),
+            "primary_cost": round(usage["primary"].accumulated_cost, 4)
+            if "primary" in usage
+            else None,
+            "cost_models": [c.model for c in usage["primary"].costs]
+            if "primary" in usage
+            else None,
+        }
+        conversation.close()
+
+elif mode == "fallback-encrypted":
+    # A fallback profile saved encrypted at rest through a store bound to a
+    # cipher, then used as the fallback of a conversation holding that cipher.
+    from openhands.sdk import LocalConversation
+    from openhands.sdk.llm import FallbackStrategy
+    from openhands.sdk.llm.llm_profile_store import LLMProfileStore
+    from openhands.sdk.utils.cipher import Cipher
+
+    secret = "sk-fallback-secret"
+    store_dir = run_paths()["run"] / "encrypted-fallback-profiles"
+    cipher = Cipher("a-secret-key-for-the-verify-program")
+    bound = LLMProfileStore(store_dir, cipher=cipher)
+    rate_limited = {"status": 429, "message": "Rate limit reached"}
+
+    def key_of(loaded: LLM) -> str | None:
+        return loaded.api_key.get_secret_value() if loaded.api_key else None
+
+    with (
+        FakeProvider([rate_limited]) as p,
+        FakeProvider([{"finish": "finished on the encrypted fallback"}]) as fb,
+    ):
+        fb_llm = fake_llm(fb, "fb-enc", model="openai/gpt-4.1-mini")
+        fb_llm = fb_llm.model_copy(update={"api_key": SecretStr(secret)})
+        bound.save("fb-enc", fb_llm, include_secrets=True)
+        on_disk = (store_dir / "fb-enc.json").read_text()
+        out["at_rest"] = {
+            "plaintext_on_disk": secret in on_disk,
+            "fernet_on_disk": "gAAAAA" in on_disk,
+        }
+        # load() takes no cipher: the store's own one decrypts.
+        out["bound_load_key"] = key_of(bound.load("fb-enc"))
+        out["unbound_load_key_is_plain"] = (
+            key_of(LLMProfileStore(store_dir).load("fb-enc")) == secret
+        )
+
+        primary = fake_llm(
+            p,
+            "primary",
+            fallback_strategy=FallbackStrategy(
+                fallback_llms=["fb-enc"], profile_store_dir=str(store_dir)
+            ),
+        )
+        conversation = LocalConversation(
+            agent=Agent(llm=primary, tools=[]),
+            workspace=WORKSPACE,
+            visualizer=None,
+            cipher=cipher,
+        )
+        conversation.send_message("Finish.")
+        conversation.run()
+        auth = [r["headers"].get("authorization") for r in fb.requests]
+        out["in_conversation"] = {
+            "status": conversation.state.execution_status.value,
+            "primary_requests": len(p.requests),
+            "fallback_requests": len(fb.requests),
+            "fallback_authorization": auth[0] if auth else None,
+        }
+        conversation.close()
 
 else:
     raise SystemExit(f"unknown mode {mode}")

@@ -15,13 +15,16 @@ export { ConversationClient } from './client/conversation-client';
 export { FileClient } from './client/file-client';
 export { HooksClient } from './client/hooks-client';
 export { GitClient } from './client/git-client';
+export { InitClient } from './client/init-client';
 export { LLMMetadataClient } from './client/llm-client';
 export { MCPClient } from './client/mcp-client';
 export { ProfilesClient } from './client/profiles-client';
+export { PROJECT_ATTENTION_ORDER, ProjectsClient, projectIdKey } from './client/projects-client';
 export { MetaProfilesClient } from './client/meta-profiles-client';
 export { SettingsClient } from './client/settings-client';
 export { SkillsClient } from './client/skills-client';
 export { SubAgentsClient } from './client/sub-agents-client';
+export { MarketplacesClient } from './client/marketplaces-client';
 export { PluginsClient } from './client/plugins-client';
 export { ToolClient } from './client/tool-client';
 export { VSCodeClient } from './client/vscode-client';
@@ -29,12 +32,23 @@ export { SharedClient } from './client/shared-client';
 export { WorkspacesClient } from './client/workspaces-client';
 export { AgentServerClient, OpenHandsClient } from './client/openhands-client';
 export { CloudClient } from './client/cloud-client';
+export { ConversationTagsNotAppliedError } from './client/conversation-tags';
+export type { ConversationTagPatch } from './client/conversation-tags';
 export {
   DeviceFlowError,
   isOpenHandsCloudHost,
   pollForToken,
   startDeviceFlow,
 } from './client/device-flow-client';
+export {
+  normalizeCloudConversationLifecycle,
+  normalizeConversationLifecycle,
+} from './models/conversation-lifecycle';
+export type {
+  ConversationLifecycle,
+  ConversationLifecycleFields,
+  LegacyCloudConversationLifecycleFields,
+} from './models/conversation-lifecycle';
 export {
   AGENT_SERVER_VERSION_ERROR_CODE,
   AgentServerFeatureRequirements,
@@ -55,9 +69,19 @@ export type {
   CreateConversationPayload,
   SendConversationEventOptions,
 } from './client/conversation-client';
-export type { FileClientOptions, FileUploadContent } from './client/file-client';
+export type {
+  FileArchiveFormat,
+  FileArchiveOptions,
+  FileClientOptions,
+  FileUploadContent,
+} from './client/file-client';
 export type { HooksClientOptions } from './client/hooks-client';
-export type { GitClientOptions, SearchRepositoriesOptions } from './client/git-client';
+export type {
+  GitClientOptions,
+  GitCommitsOptions,
+  SearchRepositoriesOptions,
+} from './client/git-client';
+export type { InitClientOptions, InitializeServerOptions } from './client/init-client';
 export type { LLMMetadataClientOptions } from './client/llm-client';
 export type { MCPClientOptions } from './client/mcp-client';
 export type { ProfilesClientOptions, GetProfileOptions } from './client/profiles-client';
@@ -71,6 +95,29 @@ export type {
 } from './client/agent-profiles-client';
 export type { MetaProfilesClientOptions } from './client/meta-profiles-client';
 export type {
+  CreateProjectRequest,
+  NewProjectCoordinator,
+  Project,
+  ProjectArtifact,
+  ProjectArtifactsResponse,
+  ProjectAttention,
+  ProjectConversation,
+  ProjectConversationsResponse,
+  ProjectDeleteResponse,
+  ProjectMemoryFile,
+  ProjectMemoryFileContent,
+  ProjectMemoryResponse,
+  ProjectPullRequest,
+  ProjectSummariesResponse,
+  ProjectSummary,
+  ProjectsClientOptions,
+  ProjectsListResponse,
+  ProjectTranscriptMessage,
+  ProjectTranscriptResponse,
+  SaveConversationArtifactRequest,
+  UpdateProjectRequest,
+} from './client/projects-client';
+export type {
   ExperimentalFeature,
   SettingsClientOptions,
   ExposeSecretsMode,
@@ -82,6 +129,7 @@ export type {
 } from './client/settings-client';
 export type { SkillsClientOptions } from './client/skills-client';
 export type { SubAgentsClientOptions } from './client/sub-agents-client';
+export type { MarketplacesClientOptions } from './client/marketplaces-client';
 export type { PluginsClientOptions } from './client/plugins-client';
 export type { ToolClientOptions } from './client/tool-client';
 export type { VSCodeClientOptions, GetVSCodeUrlOptions } from './client/vscode-client';
@@ -95,6 +143,18 @@ export type {
 } from './client/workspaces-client';
 export type { AgentServerFeatureRequirement } from './client/agent-server-compatibility';
 export type {
+  AgentServerArchiveQuery,
+  AgentServerBatchEventIds,
+  AgentServerBatchEventsResponse,
+  AgentServerGitCommitChangesQuery,
+  AgentServerGitCommitChangesResponse,
+  AgentServerGitCommitsQuery,
+  AgentServerGitCommitsResponse,
+  AgentServerInitRequest,
+  AgentServerInitResponse,
+  AgentServerInitStatus,
+  AgentServerLoadPluginRequest,
+  AgentServerLoadPluginResponse,
   AgentServerCanvasBackendDataDeleteResponse,
   AgentServerCanvasBackendLogs,
   AgentServerCanvasBackendLogsResponse,
@@ -139,6 +199,7 @@ export type {
   StdioMCPServer,
 } from './models/mcp-settings';
 export type {
+  AgentServerClientOptions,
   OpenHandsClientKind,
   OpenHandsClientOptions,
   OpenHandsRequestAuthMode,
