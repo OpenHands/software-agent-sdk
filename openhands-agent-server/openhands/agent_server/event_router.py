@@ -22,6 +22,7 @@ from openhands.agent_server.dependencies import (
     get_conversation_registry,
     get_conversation_service,
     get_event_service,
+    get_read_event_service,
     get_settings_store,
 )
 from openhands.agent_server.errors import GatewayTimeout, error_responses
@@ -31,7 +32,7 @@ from openhands.agent_server.experimental_features import (
     host_experimental_features,
     is_enabled,
 )
-from openhands.agent_server.message_sender import SenderError, sender_message_header
+from openhands.agent_server.message_sender import SenderError, sender_message_line
 from openhands.agent_server.models import (
     AskUserAnswerRequest,
     ConfirmationResponseRequest,
@@ -46,6 +47,7 @@ from openhands.agent_server.persistence import (
     SettingsStore,
     run_store,
 )
+from openhands.agent_server.project_wake import project_sender_line
 from openhands.agent_server.server_context import ServerContext, get_server_context
 from openhands.sdk import Message, TextContent
 from openhands.sdk.conversation.state import ConversationExecutionStatus
@@ -139,7 +141,7 @@ async def search_conversation_events(
         datetime | None,
         Query(title="Filter: event timestamp < this datetime"),
     ] = None,
-    event_service: EventService = Depends(get_event_service),
+    event_service: EventService = Depends(get_read_event_service),
 ) -> JSONResponse:
     """Search / List local events"""
 
@@ -201,7 +203,7 @@ async def count_conversation_events(
         datetime | None,
         Query(title="Filter: event timestamp < this datetime"),
     ] = None,
-    event_service: EventService = Depends(get_event_service),
+    event_service: EventService = Depends(get_read_event_service),
 ) -> int:
     """Count local events matching the given filters"""
     # Normalize timezone-aware datetimes to server timezone
@@ -226,7 +228,7 @@ async def count_conversation_events(
 )
 async def get_conversation_event(
     event_id: str,
-    event_service: EventService = Depends(get_event_service),
+    event_service: EventService = Depends(get_read_event_service),
 ) -> Event:
     """Get a local event given an id"""
     event = await event_service.get_event(event_id)
@@ -238,7 +240,7 @@ async def get_conversation_event(
 @event_read_router.get("")
 async def batch_get_conversation_events(
     event_ids: list[str],
-    event_service: EventService = Depends(get_event_service),
+    event_service: EventService = Depends(get_read_event_service),
 ) -> list[Event | None]:
     """Get a batch of local events given their ids, returning null for any
     missing item."""
@@ -249,7 +251,7 @@ async def batch_get_conversation_events(
 @event_read_router.post("/batch")
 async def batch_get_conversation_events_via_post(
     event_ids: list[str],
-    event_service: EventService = Depends(get_event_service),
+    event_service: EventService = Depends(get_read_event_service),
 ) -> list[Event | None]:
     """Browser-safe form of the batch get above.
 
@@ -286,8 +288,9 @@ async def send_message(
     With ``sender_conversation_id``, the saved message records
     ``sender: "conversation:<id hex>"`` and opens with a line telling the
     receiving agent which conversation sent it, so agents and UIs can tell it
-    from the user's words. The sender must be another existing conversation
-    (422 otherwise).
+    from the user's words. The sender must be another existing conversation,
+    and a sender in a project may only message its own project's
+    conversations (422 otherwise).
     """
     content = list(request.content)
     sender: str | None = None
@@ -295,14 +298,22 @@ async def send_message(
         if context.conversation_service is None:
             raise Unavailable("Conversation service is not available")
         try:
-            header = await sender_message_header(
+            sender_line = await sender_message_line(
                 context.conversation_service,
                 request.sender_conversation_id,
                 conversation_id,
             )
+            sender_line = (
+                await project_sender_line(
+                    context.conversation_service,
+                    request.sender_conversation_id,
+                    event_service.stored.tags,
+                )
+                or sender_line
+            )
         except SenderError as e:
             raise Unprocessable(str(e))
-        content.insert(0, TextContent(text=header))
+        content.insert(0, TextContent(text=sender_line))
         sender = conversation_sender(request.sender_conversation_id)
     message = Message(role=request.role, content=content)
     # The inner gateway route holds the lock for its whole turn; refuse before
@@ -471,30 +482,20 @@ async def require_feature_enabled(
         {
             Invalid: "There is no such message to react to",
             NotFound: "Item not found",
-            Conflict: "Conversation reactions are turned off",
         }
     ),
 )
 async def react_to_message(
     request: ReactionRequest,
     event_service: EventService = Depends(get_event_service),
-    settings_store: FileSettingsStore = Depends(get_settings_store),
 ) -> ReactionEvent:
     """Add or remove the user's emoji reaction on a message.
 
     The reaction is saved as a `ReactionEvent` and streamed like other events;
     it does not run the agent. While tool calls wait for their results (a
     pending confirmation) it is held back and saved once they are answered.
-    Without `target_event_id` it goes on the agent's latest message. Needs
-    the `conversation_reactions` feature on;
-    unlike the agent's tools, which a conversation gets when it starts, this
-    check follows the switch at once.
+    Without `target_event_id` it goes on the agent's latest message.
     """
-    await require_feature_enabled(
-        settings_store,
-        "conversation_reactions",
-        "Conversation reactions are turned off",
-    )
     try:
         return await event_service.react(
             request.emoji, request.target_event_id, removed=request.removed
