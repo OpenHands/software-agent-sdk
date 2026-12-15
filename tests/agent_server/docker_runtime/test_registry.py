@@ -656,7 +656,7 @@ def test_container_gets_the_hosts_experimental_feature_switches(tmp_path, monkey
     runtime = registry(tmp_path, monkeypatch)
 
     def turn_on(settings: PersistedSettings) -> PersistedSettings:
-        settings.experimental_features = {"conversation_reactions": True}
+        settings.experimental_features = {"message_edits": True}
         return settings
 
     runtime.stores.settings.update(turn_on)
@@ -664,7 +664,7 @@ def test_container_gets_the_hosts_experimental_feature_switches(tmp_path, monkey
     _, command, env = _build_container(runtime, monkeypatch, uuid4())
 
     assert json.loads(env["OH_RUNTIME_EXPERIMENTAL_FEATURES"]) == {
-        "conversation_reactions": True
+        "message_edits": True
     }
     assert "OH_RUNTIME_EXPERIMENTAL_FEATURES" in command
 
