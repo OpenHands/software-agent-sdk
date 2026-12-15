@@ -26,7 +26,7 @@ from openhands.sdk.conversation.goal.controller import (
     GoalStep,
 )
 from openhands.sdk.conversation.goal.judge import GoalVerdict, judge_goal
-from openhands.sdk.conversation.goal.runner import run_goal
+from openhands.sdk.conversation.goal.runner import GoalWaitingForConfirmation, run_goal
 
 
 __all__ = [
@@ -39,6 +39,7 @@ __all__ = [
     "GoalStatusName",
     "GoalStep",
     "GoalVerdict",
+    "GoalWaitingForConfirmation",
     "judge_goal",
     "run_goal",
 ]
