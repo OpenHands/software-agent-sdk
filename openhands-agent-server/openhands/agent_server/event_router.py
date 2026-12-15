@@ -34,6 +34,7 @@ from openhands.agent_server.experimental_features import (
 )
 from openhands.agent_server.message_sender import SenderError, sender_message_line
 from openhands.agent_server.models import (
+    AskUserAnswerRequest,
     ConfirmationResponseRequest,
     EventSortOrder,
     ReactionRequest,
@@ -60,8 +61,13 @@ from openhands.sdk.errors import (
     Unprocessable,
 )
 from openhands.sdk.event import Event, ReactionEvent
-from openhands.sdk.event.user_input import UserInputAnswerEvent
-from openhands.sdk.user_input import UserInputAnswer
+from openhands.sdk.event.ask_user import AskUserAnswerEvent
+from openhands.sdk.event.user_input import (
+    ASK_USER_CHOICE,
+    ASK_USER_WORDS,
+    UserInputAnswerEvent,
+)
+from openhands.sdk.user_input import AnswerValue, UserInputAnswer
 
 
 event_read_router = APIRouter(
@@ -540,6 +546,15 @@ async def answer_user_input(
     behalf. Needs the `ask_user` feature on; this check follows the switch at
     once.
     """
+    return await _answer(event_service, settings_store, request_id, answer)
+
+
+async def _answer(
+    event_service: EventService,
+    settings_store: FileSettingsStore,
+    request_id: str,
+    answer: UserInputAnswer,
+) -> UserInputAnswerEvent:
     await require_feature_enabled(
         settings_store, "ask_user", "Decision cards are turned off"
     )
@@ -554,8 +569,78 @@ async def answer_user_input(
             raise Invalid(str(exc))
 
 
+ask_user_router = APIRouter(
+    prefix="/conversations/{conversation_id}/ask_user", tags=["Events"]
+)
+
+
+@ask_user_router.post(
+    "/answer",
+    deprecated=True,
+    responses=error_responses(
+        {
+            Invalid: "That question is not waiting for an answer",
+            NotFound: "Item not found",
+            Conflict: "Decision cards are turned off",
+            RateLimited: "Answer saved but server run capacity is full",
+        }
+    ),
+)
+async def answer_ask_user(
+    request: AskUserAnswerRequest,
+    event_service: EventService = Depends(get_event_service),
+    settings_store: FileSettingsStore = Depends(get_settings_store),
+) -> AskUserAnswerEvent:
+    """Answer the agent's pending `ask_user` question by option index.
+
+    Saves the same `UserInputAnswerEvent` as the `user_input` route and
+    returns it in this route's older shape.
+
+    Deprecated since v1.72.0 and scheduled for removal in v1.77.0.
+    Use ``POST /conversations/{conversation_id}/user_input/{request_id}/answer``
+    instead.
+    """
+    content: dict[str, AnswerValue] = {}
+    label: str | None = None
+    if request.option_index is not None:
+        pending = event_service.pending_user_input()
+        choice = (
+            pending.choice
+            if pending is not None and pending.request_id == request.ask_id
+            else None
+        )
+        if choice is None:
+            raise Invalid("That question is not waiting for an answer.")
+        if request.option_index >= len(choice.options):
+            raise Invalid(
+                f"The question has {len(choice.options)} options; "
+                f"there is no option {request.option_index}."
+            )
+        label = choice.options[request.option_index].const
+        content[ASK_USER_CHOICE] = label
+    words = (request.text or "").strip()
+    if words:
+        content[ASK_USER_WORDS] = words
+    event = await _answer(
+        event_service,
+        settings_store,
+        request.ask_id,
+        UserInputAnswer(action="accept", content=content or None),
+    )
+    return AskUserAnswerEvent(
+        id=event.id,
+        timestamp=event.timestamp,
+        parent_id=event.parent_id,
+        ask_id=request.ask_id,
+        option_index=request.option_index,
+        option_label=label,
+        text=words or None,
+    )
+
+
 event_router = APIRouter()
 event_router.include_router(event_read_router)
 event_router.include_router(event_write_router)
 event_router.include_router(reaction_router)
 event_router.include_router(user_input_router)
+event_router.include_router(ask_user_router)

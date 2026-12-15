@@ -1147,6 +1147,7 @@ async def test_expiration_is_independent_of_archive_and_unarchive(
     ("feature", "tail", "body"),
     [
         ("ask_user", "user_input/a/answer", {"action": "decline"}),
+        ("ask_user", "ask_user/answer", {"ask_id": "a", "option_index": 0}),
     ],
 )
 def test_features_follow_the_host_switch_before_reaching_the_runtime(

@@ -258,3 +258,38 @@ async def test_a_skip_answers_with_decline(client, service, tmp_path):
     assert response.status_code == 200, response.text
     assert response.json()["answer"] == {"action": "decline", "content": None}
     assert find_pending_user_input(await _events(service, cid)) is None
+
+
+@pytest.mark.asyncio
+async def test_the_deprecated_route_still_answers_by_option_index(
+    client, service, tmp_path
+):
+    cid, ask_id = await _conversation_with_question(service, tmp_path)
+
+    past_the_end = await client.post(
+        f"/api/conversations/{cid}/ask_user/answer",
+        json={"ask_id": ask_id, "option_index": 7},
+    )
+    response = await client.post(
+        f"/api/conversations/{cid}/ask_user/answer",
+        json={"ask_id": ask_id, "option_index": 0, "text": "  for now  "},
+    )
+
+    assert past_the_end.status_code == 400
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["kind"] == "AskUserAnswerEvent"
+    assert (body["ask_id"], body["option_index"], body["text"]) == (
+        ask_id,
+        0,
+        "for now",
+    )
+    stored = [
+        e for e in await _events(service, cid) if isinstance(e, UserInputAnswerEvent)
+    ]
+    assert [e.id for e in stored] == [body["id"]]
+    assert stored[0].answer.content == {
+        "choice": body["option_label"],
+        "words": "for now",
+    }
+    assert find_pending_user_input(await _events(service, cid)) is None

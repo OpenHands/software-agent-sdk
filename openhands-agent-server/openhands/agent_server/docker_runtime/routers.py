@@ -556,11 +556,10 @@ async def proxy_conversation(
     registry = get_registry(conversation_registry)
     # The runtime's server has no settings of its own to check: the user's
     # switches live here and are followed at once.
-    if (
-        tail.startswith("user_input/")
-        and tail.endswith("/answer")
-        and request.method == "POST"
-    ):
+    answers = tail == "ask_user/answer" or (
+        tail.startswith("user_input/") and tail.endswith("/answer")
+    )
+    if answers and request.method == "POST":
         await require_feature_enabled(
             registry.stores.settings, "ask_user", "Decision cards are turned off"
         )

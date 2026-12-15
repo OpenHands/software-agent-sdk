@@ -41,13 +41,13 @@ Source: `openhands-tools/openhands/tools/ask_user/`, `openhands-sdk/openhands/sd
 
 Needs: `llm`
 
-Routes: `POST /api/conversations/{conversation_id}/user_input/{request_id}/answer`
+Routes: `POST /api/conversations/{conversation_id}/user_input/{request_id}/answer`, `POST /api/conversations/{conversation_id}/ask_user/answer` (deprecated since v1.72.0, removal in v1.77.0: `{ask_id, option_index?, text?}`, saves the same `UserInputAnswerEvent` and returns it as an `AskUserAnswerEvent`)
 
 ## Sub-features
 
 - `F40.flag-gates`: `GET /api/settings/experimental` lists `ask_user` ("Decision cards") off on a fresh server; with it off the answer route is 409 `Decision cards are turned off` and a new conversation has no `ask_user` tool; `PATCH .../ask_user` `{"enabled": true}` turns it on and a new conversation started without naming the tool has exactly `ask_user`.
 - `F40.question-event`: on DeepSeek flash, an agent asked to let the user pick calls `ask_user`: the log and the socket carry an `ActionEvent` (`tool_name: ask_user`, an `AskUserAction` with the question and two options) and its `AskUserObservation` (`is_error: false`, `Your turn ends here`), and the conversation is `finished` with no `finish` call.
-- `F40.answer-errors`: a `request_id` that is not the pending question, a choice that is not one of the labels, an accept with only blank words, and an unknown field are 400; an unknown `action` or content on a decline is 422; an unknown conversation is 404 and a missing key 401; switching the flag off refuses a valid answer at once (409) while the conversation keeps its tool; none of these saves anything and the question stays pending.
+- `F40.answer-errors`: a `request_id` that is not the pending question, a choice that is not one of the labels, an accept with only blank words, an unknown field, and (on the deprecated `ask_user/answer` route) an option past the last one are 400; an unknown `action` or content on a decline is 422; an unknown conversation is 404 and a missing key 401; switching the flag off refuses a valid answer at once (409) while the conversation keeps its tool; none of these saves anything and the question stays pending.
 - `F40.answer`: `POST .../user_input/{request_id}/answer` `{"action": "accept", "content": {"choice", "words"}}` returns the saved `UserInputAnswerEvent` (`source: user`, `request_id`, the answer, `parent_id` the question's observation); the user message `[Answer to your question: "<question>"]` / `Option 2: <label>` / words follows it, the agent runs to `finished` and answers after it, the socket pushes both events, and a second answer to the same question is 400.
 - `F40.chat-reply`: a chat message answers a pending question in words: after `POST .../events` with the user's reply the agent runs, and the card can no longer be answered (400), with no `UserInputAnswerEvent`.
 - `F40.skip`: `{"action": "decline"}` skips the question: the message the agent reads says `The user skipped this question: decide yourself and go on.`, and the agent runs and decides without asking again.
@@ -154,6 +154,8 @@ Preconditions:
   control-agent-server api POST "/api/conversations/$QC/user_input/$ASK/answer" --json '{"action": "accept", "content": {"size": 3}}' \
     --expect 400 --check detail contains "unknown field 'size'"
   control-agent-server api POST "/api/conversations/$QC/user_input/$ASK/answer" --json '{"action": "maybe"}' --expect 422
+  control-agent-server api POST "/api/conversations/$QC/ask_user/answer" --json "{\"ask_id\": \"$ASK\", \"option_index\": 7}" \
+    --expect 400 --check detail matches '^The question has [0-9] options; there is no option 7\.$' --save F40.answer-errors/deprecated-route
   control-agent-server api POST "/api/conversations/$QC/user_input/$ASK/answer" --json '{"action": "decline", "content": {"words": "no"}}' --expect 422
   control-agent-server api POST "/api/conversations/00000000-0000-0000-0000-000000000000/user_input/$ASK/answer" \
     --json '{"action": "decline"}' --expect 404
