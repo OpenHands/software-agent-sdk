@@ -478,4 +478,6 @@ class UserInputAnswer(_Model):
                 raise ValueError("A URL request's answer carries no content")
             return
         if self.action == "accept":
-            request.form.check(self.content or {})
+            if not self.content:
+                raise ValueError("An accept on a form fills at least one field")
+            request.form.check(self.content)

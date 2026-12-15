@@ -80,6 +80,14 @@ def test_ask_user_answers():
         )
 
 
+def test_empty_accept_is_refused_and_decline_means_skip():
+    with pytest.raises(ValueError, match="at least one field"):
+        UserInputAnswer(action="accept", content={}).check(ASK_USER.request)
+    with pytest.raises(ValueError, match="at least one field"):
+        UserInputAnswer(action="accept").check(ASK_USER.request)
+    UserInputAnswer(action="decline").check(ASK_USER.request)
+
+
 def test_recommended_must_be_an_option():
     with pytest.raises(ValidationError, match="recommended"):
         ChoiceInput(options=[Option(const="a", title="A")], recommended="b")
