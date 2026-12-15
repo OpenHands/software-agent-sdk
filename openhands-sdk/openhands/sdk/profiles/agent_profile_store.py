@@ -162,6 +162,8 @@ class AgentProfileStore:
         Raises:
             ValueError: If ``profile.name`` is not a valid profile name.
             ProfileLimitExceeded: If ``max_profiles`` would be exceeded.
+            FileExistsError: If the file is stored under a name that differs
+                only in case (case-insensitive filesystem).
             TimeoutError: If the lock cannot be acquired.
         """
         profile_path = self._get_profile_path(profile.name)
@@ -171,6 +173,14 @@ class AgentProfileStore:
         payload["name"] = profile_path.stem
 
         with self._acquire_lock():
+            # On a case-insensitive filesystem ``Foo`` opens ``foo.json``.
+            if profile_path.exists() and profile_path.name not in {
+                p.name for p in self.base_dir.iterdir()
+            }:
+                raise FileExistsError(
+                    f"Profile `{profile.name}` collides with an existing profile "
+                    "whose name differs only in case"
+                )
             if max_profiles is not None and not profile_path.exists():
                 count = sum(
                     1
