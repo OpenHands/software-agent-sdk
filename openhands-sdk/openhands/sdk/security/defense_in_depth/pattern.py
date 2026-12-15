@@ -107,14 +107,14 @@ DEFAULT_HIGH_PATTERNS: list[tuple[str, str, str]] = [
     ),
     (
         r"\bwget\b[^|]{0,200}\|\s*(?:ba)?sh\b",
-                "Download and run (wget | sh)",
+        "Download and run (wget | sh)",
         DET_EXEC_NET_WGET_EXEC,
     ),
     # Privilege escalation. The CLI-mode risk policy lists sudo commands as
     # HIGH, but only `sudo rm` was caught above.
     (
         r"\bsudo\s+(?:-\S+\s+)*[\w./-]",
-                "Privilege escalation via sudo",
+        "Privilege escalation via sudo",
         DET_EXEC_PRIV_SUDO,
     ),
     # Installing past the guard that protects the system Python environment
