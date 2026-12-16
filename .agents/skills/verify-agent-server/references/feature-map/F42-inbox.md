@@ -126,12 +126,12 @@ Preconditions:
 - **Paging (`F42.paging`).**
   Requires: `F42.flag`
   ```sh
-  control-agent-server conversation start --no-autotitle --tools none --print-id
-  control-agent-server conversation start --no-autotitle --tools none --print-id
+  OLDER=$(control-agent-server conversation start --no-autotitle --tools none --print-id)
+  NEWER=$(control-agent-server conversation start --no-autotitle --tools none --print-id)
   NEXT=$(control-agent-server api GET /api/inbox --query group=idle --query limit=1 --check items len-eq 1 \
-    --check next_page_id exists --field next_page_id)
+    --check items.0.conversation_id eq "${NEWER//-/}" --check next_page_id exists --field next_page_id)
   control-agent-server api GET /api/inbox --query group=idle --query limit=1 --query page_id="$NEXT" \
-    --check items len-eq 1 --check items.0.conversation_id eq "$NEXT" --check counts.idle ge 2 --save F42.paging/second
+    --check items len-eq 1 --check items.0.conversation_id eq "${OLDER//-/}" --check counts.idle ge 2 --save F42.paging/second
   ```
 - **The server's tags (`F42.client-tags`).**
   Requires: `F42.resolved`
