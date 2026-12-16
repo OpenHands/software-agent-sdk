@@ -60,19 +60,15 @@ _EMPTY_TEXT_PLACEHOLDERS: frozenset[str] = frozenset(
     }
 )
 
+_SECTION_LABEL_PATTERN = "|".join(
+    re.escape(alias) for alias in sorted(_SECTION_ALIASES, key=len, reverse=True)
+)
+
 _SECTION_HEADING_RE = re.compile(
     r"^\s*"
-    r"(?P<prefix>#{1,6}\s+|[-*]\s+)?"
+    r"(?P<prefix>#{1,6}\s+|(?:[-*]|\d+\.)\s+)?"
     r"(?P<open>\*{1,2}|_{1,2})?"
-    r"(?P<label>"
-    r"visible text \(paraphrased\)"
-    r"|paraphrased image text"
-    r"|paraphrased visible text"
-    r"|paraphrased text"
-    r"|paraphrased"
-    r"|visible text"
-    r"|interpretation"
-    r")"
+    rf"(?P<label>{_SECTION_LABEL_PATTERN})"
     r"(?:\s*(?P<colon_in>:))?"
     r"(?P<close>\*{1,2}|_{1,2})?"
     r"(?:\s*(?P<colon_out>:))?"
@@ -129,7 +125,8 @@ def _trim_blank_lines(lines: Sequence[str]) -> str:
 
 
 def _is_empty_image_text(body: str) -> bool:
-    normalized = " ".join(body.strip().lower().rstrip(".").split())
+    cleaned = re.sub(r"^[-*]\s+", "", body.strip())
+    normalized = " ".join(cleaned.lower().rstrip(".").split())
     return not normalized or normalized in _EMPTY_TEXT_PLACEHOLDERS
 
 
@@ -167,13 +164,17 @@ def _parse_vision_answer(answer: str) -> list[tuple[str, str]]:
         )
 
     sections: list[tuple[str, str]] = []
+    fallback_bodies: list[str] = []
     for label in _SECTION_ORDER:
         body = _trim_blank_lines(buckets[label])
         if not body:
             continue
         if label != _INTERPRETATION_LABEL and _is_empty_image_text(body):
+            fallback_bodies.append(body)
             continue
         sections.append((label, body))
+    if not sections and fallback_bodies:
+        return [(_INTERPRETATION_LABEL, "\n".join(fallback_bodies))]
     return sections
 
 

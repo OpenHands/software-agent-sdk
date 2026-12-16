@@ -458,3 +458,57 @@ def test_vision_inspect_handles_formatting_edge_cases(monkeypatch):
         "Interpretation:\nConfirmation dialog.\n\nReady to proceed."
         in preamble_rendered
     )
+
+    # Bulleted empty-text placeholders are omitted, while quoted bullet items stay.
+    bullet_none_obs, _ = _run_vision_inspect(
+        monkeypatch,
+        "Visible text:\n- None\n\nInterpretation:\nA plain blue sky.",
+    )
+    assert not bullet_none_obs.is_error
+    assert "Visible text" not in bullet_none_obs.visualize.plain
+    assert "Interpretation:\nA plain blue sky." in bullet_none_obs.visualize.plain
+
+    bullet_quoted_obs, _ = _run_vision_inspect(
+        monkeypatch,
+        'Visible text:\n- "None"\n\nInterpretation:\nA dropdown option.',
+    )
+    assert 'Visible text:\n- "None"' in bullet_quoted_obs.visualize.plain
+
+    # Numbered headings parse identically to plain headings.
+    numbered_obs, _ = _run_vision_inspect(
+        monkeypatch,
+        "1. Visible text: Upload complete\n2. Interpretation: Ready to use.",
+    )
+    assert "Visible text:\nUpload complete" in numbered_obs.visualize.plain
+    assert "Interpretation:\nReady to use." in numbered_obs.visualize.plain
+
+    # Heading-only empty reply still produces an error observation.
+    heading_only_obs, _ = _run_vision_inspect(monkeypatch, "Visible text:\n   ")
+    assert heading_only_obs.is_error
+    assert "Visible text" not in heading_only_obs.visualize.plain
+    assert "Interpretation" not in heading_only_obs.visualize.plain
+
+
+@pytest.mark.parametrize(
+    ("vision_reply", "expected_body"),
+    [
+        ("Visible text: No readable text.", "No readable text."),
+        ("Visible text: None", "None"),
+        ("Visible text: N/A\nParaphrased image text: None", "N/A\nNone"),
+    ],
+)
+def test_vision_inspect_preserves_placeholder_only_reply_as_interpretation(
+    monkeypatch, vision_reply: str, expected_body: str
+):
+    observation, _ = _run_vision_inspect(monkeypatch, vision_reply)
+
+    assert not observation.is_error
+    rendered = observation.visualize.plain
+    llm_text = "".join(content_to_str(observation.to_llm_content))
+
+    assert "Visible text" not in rendered
+    assert "Visible text" not in llm_text
+    assert "Paraphrased" not in rendered
+    assert "Paraphrased" not in llm_text
+    assert f"Interpretation:\n{expected_body}" in rendered
+    assert f"Interpretation:\n{expected_body}" in llm_text
