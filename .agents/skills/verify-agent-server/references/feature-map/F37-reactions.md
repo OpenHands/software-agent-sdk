@@ -296,6 +296,10 @@ Preconditions:
 - A client older than this event kind cannot parse a conversation's events
   once it holds a reaction, as with any new event kind.
 - Agent Canvas shows reaction chips and lets the user react
-  ([OpenHands/OpenHands#19503](https://github.com/OpenHands/OpenHands/pull/19503));
-  until it follows this change it asks for the `conversation_reactions`
-  switch first.
+  ([OpenHands/OpenHands#19503](https://github.com/OpenHands/OpenHands/pull/19503)),
+  but it still shows the Add reaction control only while the
+  `conversation_reactions` switch is on. This server no longer lists that
+  switch, so Canvas 1.54.0 (which pins this server, 1.71.1) shows chips but
+  never the Add reaction button and has no switch to bring it back; the
+  route itself answers 200. Follow-up:
+  [OpenHands/OpenHands#20731](https://github.com/OpenHands/OpenHands/issues/20731).
