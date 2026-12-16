@@ -1,6 +1,7 @@
 """Tests for event_router.py endpoints."""
 
 import asyncio
+import time
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -39,23 +40,22 @@ from openhands.sdk.workspace import LocalWorkspace
 from tests.agent_server.conftest import install_test_context, update_test_context
 
 
-def test_normalize_datetime_naive_passthrough():
-    """Naive datetimes should be returned unchanged."""
+def test_normalize_datetime_naive_assumed_server_local():
+    """Naive datetimes are read as server local time and converted to UTC."""
     naive_dt = datetime(2025, 1, 15, 10, 30, 0)
     result = normalize_datetime_to_server_timezone(naive_dt)
 
-    assert result == naive_dt
-    assert result.tzinfo is None
+    assert result.tzinfo is UTC
+    assert result == naive_dt.astimezone()
 
 
-def test_normalize_datetime_utc_converted_to_naive():
-    """UTC datetime should be converted to server local time and made naive."""
+def test_normalize_datetime_utc_unchanged():
+    """UTC datetimes keep their value."""
     utc_dt = datetime(2025, 1, 15, 10, 30, 0, tzinfo=UTC)
     result = normalize_datetime_to_server_timezone(utc_dt)
 
-    assert result.tzinfo is None
-    expected = utc_dt.astimezone(None).replace(tzinfo=None)
-    assert result == expected
+    assert result.tzinfo is UTC
+    assert result == utc_dt
 
 
 def test_normalize_datetime_preserves_microseconds():
@@ -73,9 +73,8 @@ def test_normalize_datetime_fixed_offset_timezone():
 
     result = normalize_datetime_to_server_timezone(ist_dt)
 
-    assert result.tzinfo is None
-    expected = ist_dt.astimezone(None).replace(tzinfo=None)
-    assert result == expected
+    assert result.tzinfo is UTC
+    assert result == datetime(2025, 1, 15, 10, 30, 0, tzinfo=UTC)
 
 
 @pytest.fixture
@@ -995,6 +994,51 @@ class TestSearchEventsEndpoint:
 
         finally:
             client.app.dependency_overrides.clear()
+
+
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="requires time.tzset")
+@pytest.mark.parametrize(
+    ("params", "expected"),
+    [
+        ({"timestamp__gte": "2025-11-02T06:30:00Z"}, ["second"]),
+        ({"timestamp__lt": "2025-11-02T06:30:00Z"}, ["first"]),
+    ],
+)
+@pytest.mark.parametrize("operation", ["search", "count"])
+def test_timestamp_filters_preserve_dst_fold(
+    client, sample_conversation_id, tmp_path, monkeypatch, params, expected, operation
+):
+    monkeypatch.setenv("TZ", "America/New_York")
+    time.tzset()
+    try:
+        event_log = EventLog(InMemoryFileStore())
+        for event_id, timestamp in [
+            ("first", "2025-11-02T05:45:00+00:00"),
+            ("second", "2025-11-02T06:45:00+00:00"),
+        ]:
+            event_log.append(
+                MessageEvent(
+                    id=event_id,
+                    source="user",
+                    timestamp=timestamp,
+                    llm_message=Message(role="user"),
+                )
+            )
+        service = EventService(stored=MagicMock(), conversations_dir=tmp_path)
+        service._persisted_events = event_log
+        client.app.dependency_overrides[get_read_event_service] = lambda: service
+        endpoint = f"/api/conversations/{sample_conversation_id}/events"
+
+        response = client.get(f"{endpoint}/{operation}", params=params)
+        assert response.status_code == 200
+        if operation == "search":
+            assert [event["id"] for event in response.json()["items"]] == expected
+        else:
+            assert response.json() == len(expected)
+    finally:
+        client.app.dependency_overrides.clear()
+        monkeypatch.undo()
+        time.tzset()
 
 
 class TestReadEventServiceSeam:

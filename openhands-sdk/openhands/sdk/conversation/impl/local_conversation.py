@@ -9,7 +9,6 @@ import uuid
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
-from datetime import datetime
 from os import getenv
 from pathlib import Path, PurePath
 from typing import Any, Final, TypeGuard, cast
@@ -160,6 +159,7 @@ from openhands.sdk.trajectory.capture import (
     suppress_capture,
 )
 from openhands.sdk.utils.cipher import Cipher
+from openhands.sdk.utils.datetime import utc_now
 from openhands.sdk.utils.pydantic_secrets import client_context
 from openhands.sdk.utils.redact import (
     redact_text_secrets,
@@ -633,9 +633,7 @@ class LocalConversation(BaseConversation):
             for reaction in pending:
                 # Restamped: the log's order is also its timestamp order.
                 self._on_event(
-                    reaction.model_copy(
-                        update={"timestamp": datetime.now().isoformat()}
-                    )
+                    reaction.model_copy(update={"timestamp": utc_now().isoformat()})
                 )
 
         callback_list = list(callbacks) if callbacks else []

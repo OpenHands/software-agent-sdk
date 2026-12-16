@@ -1327,6 +1327,13 @@ class ConversationService:
             return None
 
     async def get_conversation(self, conversation_id: UUID) -> ConversationInfo | None:
+        return await self._get_conversation(conversation_id, None)
+
+    async def _get_conversation(
+        self,
+        conversation_id: UUID,
+        children_index: dict[UUID, list[UUID]] | None,
+    ) -> ConversationInfo | None:
         if self._event_services is None:
             raise ServiceInactive()
         record = self._conversation_records.get(conversation_id)
@@ -1343,7 +1350,7 @@ class ConversationService:
             return _compose_conversation_info(
                 event_service.stored, state, self._children_of(conversation_id)
             )
-        item = await self._catalog_item(conversation_id, record)
+        item = await self._catalog_item(conversation_id, record, children_index)
         return item if isinstance(item, ConversationInfo) else None
 
     async def _catalog_item(
@@ -1510,13 +1517,13 @@ class ConversationService:
     ) -> list[ConversationInfo | None]:
         """Given a list of ids, get a batch of conversation info, returning
         None for any that were not found."""
-        results = await asyncio.gather(
+        children_index = self._children_index()
+        return await asyncio.gather(
             *[
-                self.get_conversation(conversation_id)
+                self._get_conversation(conversation_id, children_index)
                 for conversation_id in conversation_ids
             ]
         )
-        return results
 
     async def batch_get_acp_conversations(
         self, conversation_ids: list[UUID]

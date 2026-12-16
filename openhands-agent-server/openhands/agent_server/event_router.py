@@ -5,7 +5,7 @@ Local Event router for OpenHands SDK.
 import asyncio
 import logging
 import time
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Annotated, Any, cast
 from uuid import UUID
 
@@ -79,28 +79,19 @@ _GATEWAY_RUN_TIMEOUT_SECONDS = 120.0
 
 def normalize_datetime_to_server_timezone(dt: datetime) -> datetime:
     """
-    Normalize datetime to server timezone for consistent comparison with events.
+    Normalize a filter datetime to UTC for comparison with event timestamps.
 
-    Event timestamps are stored as naive datetimes in server local time.
-    This function ensures filter datetimes are also naive in server local time
-    so they can be compared correctly.
-
-    If the datetime has timezone info, convert to server native timezone and
-    strip the tzinfo to make it naive.
-    If it's naive (no timezone), assume it's already in server timezone.
+    Event timestamps are ISO strings in UTC with an explicit offset (older
+    naive ones are converted when read). A naive filter datetime is assumed to
+    be in server local time.
 
     Args:
         dt: Input datetime (may be timezone-aware or naive)
 
     Returns:
-        Naive datetime in server local time
+        Timezone-aware datetime in UTC
     """
-    if dt.tzinfo is not None:
-        # Timezone-aware: convert to server native timezone, then make naive
-        return dt.astimezone(None).replace(tzinfo=None)
-    else:
-        # Naive datetime: assume it's already in server timezone
-        return dt
+    return dt.astimezone(UTC)
 
 
 @event_read_router.get(

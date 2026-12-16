@@ -45,6 +45,7 @@ import {
   ToolClient,
   WorkspacesClient,
 } from '../clients';
+import type { ProjectSpend, ProjectUsage } from '../clients';
 import * as http from 'node:http';
 import { EventEmitter } from 'node:events';
 
@@ -2758,6 +2759,28 @@ describe('Auxiliary API clients', () => {
       working: 1,
       last_active_at: '2026-11-10T00:00:00Z',
     };
+    const spend: ProjectSpend = {
+      model_name: 'deepseek',
+      cost: 0.5,
+      currency: 'USD',
+      cost_by_currency: { USD: 0.5 },
+      priced: true,
+      accumulated_token_usage: null,
+    };
+    const usage: ProjectUsage = {
+      project_id: 'p-1',
+      total: spend,
+      complete: true,
+      models: [spend],
+      conversations: [
+        {
+          conversation_id: 'c-1',
+          title: 'Coordinator',
+          coordinator: true,
+          usage: spend,
+        },
+      ],
+    };
     const json = (body: unknown, status = 200) =>
       new Response(JSON.stringify(body), {
         status,
@@ -2783,6 +2806,7 @@ describe('Auxiliary API clients', () => {
       () => json(memory),
       () => json({ deleted: true }),
       () => json({ summaries: [summary] }),
+      () => json(usage),
     ];
     global.fetch = vi.fn().mockImplementation(() => {
       const next = responses.shift();
@@ -2810,6 +2834,7 @@ describe('Auxiliary API clients', () => {
     await client.writeMemory('p-1', 'MEMORY.md', '- a\n', { baseRevision: 'r1' });
     await client.deleteMemory('p-1', 'topic.md', { baseRevision: 'r2' });
     await expect(client.listSummaries()).resolves.toEqual([summary]);
+    await expect(client.getUsage('p-1')).resolves.toEqual(usage);
 
     const calls = (global.fetch as Mock).mock.calls.map(([url, init]) => [
       init.method,
@@ -2832,6 +2857,7 @@ describe('Auxiliary API clients', () => {
       'PUT http://example.com/api/projects/p-1/memory/MEMORY.md',
       'DELETE http://example.com/api/projects/p-1/memory/topic.md?base_revision=r2',
       'GET http://example.com/api/projects/summaries',
+      'GET http://example.com/api/projects/p-1/usage',
     ]);
     expect(JSON.parse(calls[1][2])).toEqual({ name: 'Launch', coordinator: { working_dir: '/w' } });
     expect(calls[9][2]).toBeInstanceOf(FormData);
