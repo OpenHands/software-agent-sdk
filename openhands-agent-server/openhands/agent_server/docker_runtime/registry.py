@@ -672,22 +672,21 @@ class DockerConversationRegistry(ConversationRegistry):
         )
 
         if result.returncode != 0:
-            raise RuntimeError(
-                "Could not determine Docker daemon mode: "
-                + result.stderr.strip()
+            logger.warning(
+                "Could not determine Docker daemon mode: %s", 
+                result.stderr.strip()
             )
+            return False
 
         try:
             security_options = json.loads(result.stdout)
-        except json.JSONDecodeError as exc:
-            raise RuntimeError(
-                "Could not parse Docker SecurityOptions"
-            ) from exc
-
-        return any(
-            option == "name=rootless"
-            for option in security_options
-        )
+        except (json.JSONDecodeError, TypeError):
+            logger.warning(
+                "Could not determine whether Docker is rootless. "
+                "Falling back to standard container user."
+            )
+            return False
+        return any("rootless" in option.lower() for option in security_options)
         
     def _build_container(self, conversation_id: UUID) -> ConversationContainer:
         identity = self.provisioning.load(conversation_id)
