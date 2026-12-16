@@ -7,7 +7,7 @@ needs, and send one of them a follow-up.
 """
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, ClassVar, Self
+from typing import TYPE_CHECKING, ClassVar, Literal, Self
 
 from pydantic import BaseModel, Field
 from rich.text import Text
@@ -155,6 +155,15 @@ class MessageWorkerAction(Action):
             "conversation, so include the context it needs."
         ),
     )
+    when: Literal["after_turn", "now"] = Field(
+        default="after_turn",
+        description=(
+            "after_turn (default): a working worker gets the message when its "
+            "current turn ends, so its work is not cut into. now: it reads the "
+            "message after its current step; use it only to stop or correct a "
+            "worker going the wrong way."
+        ),
+    )
 
     @property
     def visualize(self) -> Text:
@@ -187,14 +196,16 @@ _MESSAGE_DESCRIPTION = (
     "correct, resume or extend its task, ask it a question or relay one from the user."
     " Only workers that list_workers reports can be messaged; start a new worker with "
     "start_child_conversation for a distinct task.\n\n"
-    "A running conversation receives the message in its current run; a finished or "
-    "idle conversation is run to handle it, and so is a paused, errored or stuck one. "
-    "A conversation waiting for the user to approve an action is refused, since "
-    "running it would approve the action; tell the user what it waits on. "
-    "A successful result means the message was saved and a run "
-    "was requested; you can check list_workers or read the conversation before "
-    "reporting progress. After an error that says the message may still be delivered, "
-    "do not resend it."
+    "By default (when=after_turn) a working worker gets the message when its "
+    "current turn ends; with when=now it reads it after its current step. A "
+    "finished or idle conversation is run to handle it, and so is a paused, "
+    "errored or stuck one. With when=now, a conversation waiting for the user "
+    "to approve an action is refused, since running it would approve the action; "
+    "tell the user what it waits on. With after_turn the message waits for that "
+    "approval instead. A successful result means the message was saved and will "
+    "be handled; you can check list_workers or read the conversation before "
+    "reporting progress. After an error that says the message may still be "
+    "delivered, do not resend it."
 )
 
 

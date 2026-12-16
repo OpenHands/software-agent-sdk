@@ -72,6 +72,7 @@ from openhands.sdk.conversation.impl.local_conversation import (
     LocalConversation,
 )
 from openhands.sdk.conversation.persistence_const import BASE_STATE, EVENTS_DIR
+from openhands.sdk.conversation.queued_message import MessageDelivery, QueuedMessage
 from openhands.sdk.conversation.response_utils import get_agent_final_response
 from openhands.sdk.conversation.secret_registry import SecretValue
 from openhands.sdk.conversation.state import (
@@ -1017,6 +1018,7 @@ class EventService:
         run_slot: RunSlot | None = None,
         sender: str | None = None,
         keep_goal_loop: bool = False,
+        delivery: MessageDelivery = "steer",
     ):
         """Append a message and, with ``run``, start a run to handle it.
 
@@ -1025,6 +1027,11 @@ class EventService:
 
         ``keep_goal_loop`` leaves an active ``/goal`` loop running, for
         messages the server delivers rather than the user writes.
+
+        ``delivery`` decides when a working agent gets the message (see
+        :data:`~openhands.sdk.conversation.queued_message.MessageDelivery`).
+        A queued message held for the running turn starts no run: that turn's
+        run loop sends it when it finishes.
         """
         if not self._conversation:
             raise ServiceInactive()
@@ -1032,81 +1039,148 @@ class EventService:
         # conversation. The goal loop's own messages pass _from_goal_loop=True.
         if not (_from_goal_loop or keep_goal_loop):
             await self.stop_goal_loop()
+        if delivery == "interrupt":
+            await self.interrupt()
         explicit_interrupt_generation = self._explicit_interrupt_generation
         if _from_goal_loop and sender is None:
             sender = GOAL_LOOP_SENDER
-        send_message = (
-            partial(self._conversation.send_message, sender=sender)
-            if sender is not None
-            else self._conversation.send_message
-        )
-        await self.run_state_op(send_message, message)
-        if run:
-            if self._explicit_interrupt_generation != explicit_interrupt_generation:
+        if delivery == "queue":
+            queued = await self.run_state_op(
+                self._conversation.queue_message, message, sender
+            )
+            if queued is not None:
+                await self._publish_queued_messages()
                 return
-            (
-                did_mark_acp_prompt_superseded,
-                active_acp_prompt_has_latest_message,
-            ) = await self._mark_running_acp_prompt_superseded()
-            if did_mark_acp_prompt_superseded:
-                # Pin the session permit *before* killing the in-flight prompt.
-                # The interrupt below makes that run yield its permit on the way
-                # out; if the replacement run then had to acquire a fresh one it
-                # could be refused (429) after we already destroyed the
-                # conversation's working run. The pin keeps the permit the
-                # outgoing run holds alive across the supersede window.
-                self._pin_run_session()
-                self._acp_internal_rerun_requested = True
-                try:
-                    await self.interrupt(internal_acp_rerun=True)
-                    if (
-                        self._explicit_interrupt_generation
-                        != explicit_interrupt_generation
-                    ):
-                        return
-                    await self.run(
-                        acp_internal_rerun_generation=explicit_interrupt_generation,
-                        run_slot=run_slot,
-                    )
-                    self._acp_internal_rerun_requested = False
-                except ConversationAlreadyRunning:
-                    # If a run is still wrapping up (its wait_for_pending
-                    # tail), the message we just appended won't be picked up
-                    # by it, so record explicit run intent for
-                    # _run_and_publish to honor once that task clears. Tracking
-                    # the request — rather than inferring it later from an IDLE
-                    # status — is what keeps a deliberate run=False append, or an
-                    # IDLE reached via another path, from triggering an unwanted
-                    # run.
-                    if not active_acp_prompt_has_latest_message:
-                        self._rerun_requested = True
-                        self._acp_internal_rerun_requested = True
-                except ValueError:
-                    # ServiceInactive is terminal and must not re-arm.
-                    pass
-                finally:
-                    self._unpin_run_session()
-            else:
-                try:
-                    await self.run(
-                        acp_internal_rerun_generation=explicit_interrupt_generation,
-                        run_slot=run_slot,
-                    )
-                    self._acp_internal_rerun_requested = False
-                except ConversationRunLimitExceeded as exc:
-                    # Nothing was interrupted here, so a capacity refusal is a
-                    # clean backpressure signal. The message is already saved,
-                    # so tell the caller to retry /run without resending.
-                    raise ConversationRunLimitExceeded(
-                        "Message saved, but the conversation run limit was "
-                        "reached. Retry POST /api/conversations/"
-                        f"{self.stored.id}/run without resending the message."
-                    ) from exc
-                except ConversationAlreadyRunning:
-                    if not active_acp_prompt_has_latest_message:
-                        self._rerun_requested = True
-                except ValueError:
-                    pass
+        else:
+            send_message = (
+                partial(self._conversation.send_message, sender=sender)
+                if sender is not None
+                else self._conversation.send_message
+            )
+            await self.run_state_op(send_message, message)
+        if run:
+            await self._run_for_saved_message(explicit_interrupt_generation, run_slot)
+
+    async def _run_for_saved_message(
+        self, explicit_interrupt_generation: int, run_slot: RunSlot | None
+    ) -> None:
+        """Start a run for a user message just saved, as ``send_message`` does.
+
+        An explicit interrupt since ``explicit_interrupt_generation`` cancels
+        it; a running ACP prompt is superseded so the message is answered.
+        """
+        if self._explicit_interrupt_generation != explicit_interrupt_generation:
+            return
+        (
+            did_mark_acp_prompt_superseded,
+            active_acp_prompt_has_latest_message,
+        ) = await self._mark_running_acp_prompt_superseded()
+        if did_mark_acp_prompt_superseded:
+            # Pin the session permit *before* killing the in-flight prompt.
+            # The interrupt below makes that run yield its permit on the way
+            # out; if the replacement run then had to acquire a fresh one it
+            # could be refused (429) after we already destroyed the
+            # conversation's working run. The pin keeps the permit the
+            # outgoing run holds alive across the supersede window.
+            self._pin_run_session()
+            self._acp_internal_rerun_requested = True
+            try:
+                await self.interrupt(internal_acp_rerun=True)
+                if self._explicit_interrupt_generation != explicit_interrupt_generation:
+                    return
+                await self.run(
+                    acp_internal_rerun_generation=explicit_interrupt_generation,
+                    run_slot=run_slot,
+                )
+                self._acp_internal_rerun_requested = False
+            except ConversationAlreadyRunning:
+                # If a run is still wrapping up (its wait_for_pending
+                # tail), the message we just appended won't be picked up
+                # by it, so record explicit run intent for
+                # _run_and_publish to honor once that task clears. Tracking
+                # the request — rather than inferring it later from an IDLE
+                # status — is what keeps a deliberate run=False append, or an
+                # IDLE reached via another path, from triggering an unwanted
+                # run.
+                if not active_acp_prompt_has_latest_message:
+                    self._rerun_requested = True
+                    self._acp_internal_rerun_requested = True
+            except ValueError:
+                # ServiceInactive is terminal and must not re-arm.
+                pass
+            finally:
+                self._unpin_run_session()
+        else:
+            try:
+                await self.run(
+                    acp_internal_rerun_generation=explicit_interrupt_generation,
+                    run_slot=run_slot,
+                )
+                self._acp_internal_rerun_requested = False
+            except ConversationRunLimitExceeded as exc:
+                # Nothing was interrupted here, so a capacity refusal is a
+                # clean backpressure signal. The message is already saved,
+                # so tell the caller to retry /run without resending.
+                raise ConversationRunLimitExceeded(
+                    "Message saved, but the conversation run limit was "
+                    "reached. Retry POST /api/conversations/"
+                    f"{self.stored.id}/run without resending the message."
+                ) from exc
+            except ConversationAlreadyRunning:
+                if not active_acp_prompt_has_latest_message:
+                    self._rerun_requested = True
+            except ValueError:
+                pass
+
+    async def remove_queued_message(self, queued_message_id: str) -> bool:
+        """Drop a queued message; ``False`` if no such message is queued."""
+        if not self._conversation:
+            raise ServiceInactive()
+        removed = await self.run_state_op(
+            self._conversation.remove_queued_message, queued_message_id
+        )
+        if removed:
+            await self._publish_queued_messages()
+        return removed
+
+    async def send_queued_message_now(self, queued_message_id: str) -> bool:
+        """Steer a queued message now and run for it, as a steered send would.
+
+        ``False`` if no such message is queued.
+        """
+        if not self._conversation:
+            raise ServiceInactive()
+        explicit_interrupt_generation = self._explicit_interrupt_generation
+        found = await self.run_state_op(
+            self._conversation.send_queued_message_now, queued_message_id
+        )
+        if found:
+            await self._publish_queued_messages()
+            await self._run_for_saved_message(explicit_interrupt_generation, None)
+        return found
+
+    def queued_messages(self) -> list[QueuedMessage]:
+        """The queue as clients should see it, including messages that wait
+        for a running step to release the state lock."""
+        if not self._conversation:
+            return []
+        return self._conversation.queued_messages
+
+    async def _publish_queued_messages(self) -> None:
+        """Tell clients about a queue change at once.
+
+        The state's own update for ``queued_messages`` is saved and sent with
+        the state lock, which a running step holds until it ends.
+        """
+        if not self._conversation:
+            return
+        queued = self.queued_messages()
+        await self._pub_sub(
+            ConversationStateUpdateEvent(
+                key="queued_messages",
+                value=[q.model_dump(mode="json") for q in queued],
+            )
+        )
 
     async def run_saved_message_when_free(self) -> None:
         """Run for a message already saved, waiting for a free run slot.

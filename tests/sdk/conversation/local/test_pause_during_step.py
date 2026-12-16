@@ -4,6 +4,7 @@ import asyncio
 import threading
 import time
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, ClassVar
 
 import pytest
@@ -19,6 +20,7 @@ from openhands.sdk.event import (
     PauseEvent,
 )
 from openhands.sdk.llm import Message, MessageToolCall, TextContent
+from openhands.sdk.llm.utils.metrics import Metrics
 from openhands.sdk.testing import TestLLM
 from openhands.sdk.tool import (
     Action,
@@ -316,3 +318,50 @@ async def test_arun_pause_during_llm_call_pauses_at_once(tmp_path):
     assert _status(conversation) == ConversationExecutionStatus.PAUSED
     assert _trace(conversation).count("PauseEvent") == 1
     assert llm.call_count == 1
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("hold", ["pause", "budget"])
+@pytest.mark.parametrize("iteration_limit", [1, 2])
+def test_finished_turn_keeps_queue_until_resumed(
+    tmp_path, use_async, hold, iteration_limit
+):
+    llm = _GatedFirstCallLLM.from_messages([_text("done"), _text("next answer")])
+    conversation = _conversation(tmp_path, llm)
+    conversation.max_iteration_per_run = iteration_limit
+    conversation.max_budget_per_run = 1.0
+
+    def run():
+        if use_async:
+            asyncio.run(conversation.arun())
+        else:
+            conversation.run()
+
+    try:
+        conversation.send_message("first")
+        if hold == "budget":
+            conversation.conversation_stats.usage_to_metrics["spend"] = Metrics(
+                accumulated_cost=1.0
+            )
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            running = pool.submit(run)
+            assert GATE.started.wait(TOOL_TIMEOUT_SECS)
+            queued = conversation.queue_message("next")
+            assert queued is not None
+            if hold == "pause":
+                conversation.pause()
+            GATE.release.set()
+            running.result(timeout=TOOL_TIMEOUT_SECS)
+
+        assert _status(conversation) == ConversationExecutionStatus.FINISHED
+        assert llm.call_count == 1
+        assert conversation.queued_messages == [queued]
+        assert "user:next" not in _trace(conversation)
+
+        if hold == "budget":
+            conversation.max_budget_per_run = 2.0
+        run()
+        assert conversation.queued_messages == []
+        assert _trace(conversation)[-2:] == ["user:next", "agent:next answer"]
+    finally:
+        conversation.close()

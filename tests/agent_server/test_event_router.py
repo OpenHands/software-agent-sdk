@@ -199,7 +199,10 @@ class TestSendMessageFromAnotherConversation:
         assert response.json() == {"success": True}
         (message, run_flag), kwargs = mock_event_service.send_message.call_args
         assert run_flag is True
-        assert kwargs == {"sender": f"{CONVERSATION_SENDER_PREFIX}{sender_id.hex}"}
+        assert kwargs == {
+            "sender": f"{CONVERSATION_SENDER_PREFIX}{sender_id.hex}",
+            "delivery": "steer",
+        }
         header, text = message.content
         assert header.text == (
             f"[Sent by [Release notes](conversation:{sender_id.hex}), another "
@@ -246,7 +249,7 @@ class TestSendMessageFromAnotherConversation:
 
         assert response.status_code == 200
         (message, _), kwargs = mock_event_service.send_message.call_args
-        assert kwargs == {"sender": None}
+        assert kwargs == {"sender": None, "delivery": "steer"}
         assert [c.text for c in message.content] == ["Hi"]
 
 
@@ -1173,3 +1176,66 @@ def test_unknown_event_id_is_404_and_null_in_batch(client, sample_conversation_i
         assert client.post(f"{url}/batch", json=[]).json() == []
     finally:
         client.app.dependency_overrides.clear()
+
+
+def test_send_message_passes_the_delivery(
+    client, sample_conversation_id, mock_event_service
+):
+    client.app.dependency_overrides[get_event_service] = lambda: mock_event_service
+
+    response = client.post(
+        f"/api/conversations/{sample_conversation_id}/events",
+        json={
+            "role": "user",
+            "content": [{"type": "text", "text": "after this"}],
+            "run": True,
+            "delivery": "queue",
+        },
+    )
+
+    assert response.status_code == 200
+    assert mock_event_service.send_message.call_args.kwargs["delivery"] == "queue"
+
+
+def test_send_message_refuses_an_unknown_delivery(
+    client, sample_conversation_id, mock_event_service
+):
+    client.app.dependency_overrides[get_event_service] = lambda: mock_event_service
+
+    response = client.post(
+        f"/api/conversations/{sample_conversation_id}/events",
+        json={"role": "user", "content": [], "delivery": "later"},
+    )
+
+    assert response.status_code == 422
+    mock_event_service.send_message.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("method", "suffix", "service_method"),
+    [
+        ("DELETE", "", "remove_queued_message"),
+        ("POST", "/send_now", "send_queued_message_now"),
+    ],
+)
+@pytest.mark.parametrize(("found", "status"), [(True, 200), (False, 404)])
+def test_queued_message_routes(
+    client,
+    sample_conversation_id,
+    mock_event_service,
+    method,
+    suffix,
+    service_method,
+    found,
+    status,
+):
+    setattr(mock_event_service, service_method, AsyncMock(return_value=found))
+    client.app.dependency_overrides[get_event_service] = lambda: mock_event_service
+
+    response = client.request(
+        method,
+        f"/api/conversations/{sample_conversation_id}/queued_messages/abc{suffix}",
+    )
+
+    assert response.status_code == status
+    getattr(mock_event_service, service_method).assert_awaited_once_with("abc")

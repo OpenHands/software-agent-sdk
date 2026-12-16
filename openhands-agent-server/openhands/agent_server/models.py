@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field, field_validator
 from openhands.sdk.agent.acp_models import ACPEffortOption, ACPModelInfo
 from openhands.sdk.agent.base import AgentBase
 from openhands.sdk.conversation.conversation_stats import ConversationStats
+from openhands.sdk.conversation.queued_message import QueuedMessage
 from openhands.sdk.conversation.request import (  # re-export for backward compat
     ACPEnabledAgent as ACPEnabledAgent,
     ConversationConfig as ConversationConfig,
@@ -223,6 +224,14 @@ class _ConversationInfoBase(BaseModel):
             "Updated when user messages are emitted so Agent.step can pop "
             "blocked_messages without scanning the event log. If None, "
             "hook-blocked checks are skipped (legacy conversations)."
+        ),
+    )
+    queued_messages: list[QueuedMessage] = Field(
+        default_factory=list,
+        description=(
+            "Messages the user queued while the agent was working, oldest "
+            "first. Each starts a turn after the current one finishes; see "
+            "`delivery` on SendMessageRequest."
         ),
     )
     leaf_event_id: str | None = Field(

@@ -312,7 +312,9 @@ async def send_message(
     _refuse_during_gateway_run(event_service)
     async with event_service._gateway_run_lock:
         _refuse_during_gateway_run(event_service)
-        await event_service.send_message(message, request.run, sender=sender)
+        await event_service.send_message(
+            message, request.run, sender=sender, delivery=request.delivery
+        )
     return Success()
 
 
@@ -544,8 +546,60 @@ async def answer_ask_user(
             raise Invalid(str(exc))
 
 
+queued_message_router = APIRouter(
+    prefix="/conversations/{conversation_id}/queued_messages", tags=["Events"]
+)
+
+
+@queued_message_router.delete(
+    "/{queued_message_id}",
+    responses=error_responses({NotFound: "Item not found"}),
+)
+async def remove_queued_message(
+    queued_message_id: str,
+    event_service: EventService = Depends(get_event_service),
+) -> Success:
+    """Drop a message the user queued before the agent sends it.
+
+    Queued messages are listed in the conversation's `queued_messages`. While
+    a step runs, the removal is applied when the step ends; the answer is
+    immediate.
+    """
+    if not await event_service.remove_queued_message(queued_message_id):
+        raise NotFound()
+    return Success()
+
+
+@queued_message_router.post(
+    "/{queued_message_id}/send_now",
+    responses=error_responses(
+        {
+            Conflict: "Gateway run in progress; message not sent",
+            NotFound: "Item not found",
+            RateLimited: "Message sent but server run capacity is full",
+        }
+    ),
+)
+async def send_queued_message_now(
+    queued_message_id: str,
+    event_service: EventService = Depends(get_event_service),
+) -> Success:
+    """Stop waiting for the turn to end and send a queued message now.
+
+    It is delivered as `steer` would deliver it, and the agent runs if it was
+    not running.
+    """
+    _refuse_during_gateway_run(event_service)
+    async with event_service._gateway_run_lock:
+        _refuse_during_gateway_run(event_service)
+        if not await event_service.send_queued_message_now(queued_message_id):
+            raise NotFound()
+    return Success()
+
+
 event_router = APIRouter()
 event_router.include_router(event_read_router)
 event_router.include_router(event_write_router)
+event_router.include_router(queued_message_router)
 event_router.include_router(reaction_router)
 event_router.include_router(ask_user_router)

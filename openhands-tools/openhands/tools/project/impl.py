@@ -291,9 +291,10 @@ class MessageWorkerExecutor(
     The conversation must be listed by the project's conversations endpoint.
     Delivery goes through ``POST /api/conversations/{conversation_id}/events``
     with ``sender_conversation_id`` (the server checks the sender is in the
-    same project and records it). A conversation the project listing shows
-    waiting for confirmation is refused before anything is sent, since a run
-    would approve its pending action.
+    same project and records it), queued for the end of the worker's turn
+    unless ``when`` is ``now``. A ``now`` message to a conversation the
+    project listing shows waiting for confirmation is refused before anything
+    is sent, since a run would approve its pending action.
     """
 
     def __init__(
@@ -326,7 +327,10 @@ class MessageWorkerExecutor(
                     f"{action.conversation_id} is not a worker of this project. "
                     "Use list_workers to find the right id."
                 )
-            if target.execution_status == "waiting_for_confirmation":
+            if (
+                action.when == "now"
+                and target.execution_status == "waiting_for_confirmation"
+            ):
                 raise ProjectToolError(_CONFIRMATION_REFUSAL.format(id=target_id))
             try:
                 # The generic send route; the server checks the sender is in
@@ -338,6 +342,7 @@ class MessageWorkerExecutor(
                         "role": "user",
                         "content": [{"type": "text", "text": action.message}],
                         "run": True,
+                        "delivery": "queue" if action.when == "after_turn" else "steer",
                         "sender_conversation_id": self._client.conv_state.id.hex,
                     },
                 )
@@ -358,10 +363,16 @@ class MessageWorkerExecutor(
         except ProjectToolError as exc:
             return MessageWorkerObservation.from_text(text=str(exc), is_error=True)
 
+        delivered = (
+            "it reaches the worker when its current turn ends, or now if it is "
+            "not working"
+            if action.when == "after_turn"
+            else "a run was requested"
+        )
         return MessageWorkerObservation.from_text(
             text=(
-                f"Message saved to conversation {target_id} and a run was "
-                "requested. Check list_workers before reporting what it did."
+                f"Message saved to conversation {target_id}; {delivered}. "
+                "Check list_workers before reporting what it did."
             ),
             conversation_id=target_id,
         )

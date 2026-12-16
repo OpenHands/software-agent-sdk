@@ -1058,3 +1058,55 @@ def test_user_message_reaches_callbacks_before_its_state_update(tmp_path):
         ("MessageEvent", None),
         ("ConversationStateUpdateEvent", "last_user_message_id"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_acp_resume_after_pause_starts_the_held_queued_turn(tmp_path):
+    """A turn that finished while paused keeps its queue; one resume sends it."""
+
+    agent = ACPAgent(acp_command=["echo", "test"])
+    conversation = LocalConversation(
+        agent=agent,
+        workspace=str(tmp_path),
+        max_iteration_per_run=4,
+        stuck_detection=False,
+    )
+    conversation.send_message("first")
+
+    step_started = asyncio.Event()
+    release_step = asyncio.Event()
+    prompts_seen: list[str] = []
+
+    async def blocking_astep(
+        self,  # noqa: ARG001
+        conv: LocalConversation,
+        on_event: ConversationCallbackType,  # noqa: ARG001
+        on_token: ConversationTokenCallbackType | None = None,  # noqa: ARG001
+        prompt_message: MessageEvent | None = None,
+    ) -> None:
+        assert prompt_message is not None
+        content = prompt_message.llm_message.content[0]
+        assert isinstance(content, TextContent)
+        prompts_seen.append(content.text)
+        if len(prompts_seen) == 1:
+            step_started.set()
+            await release_step.wait()
+        conv.state.execution_status = ConversationExecutionStatus.FINISHED
+
+    with (
+        patch.object(ACPAgent, "init_state", autospec=True),
+        patch.object(ACPAgent, "astep", new=blocking_astep),
+    ):
+        run_task = asyncio.create_task(conversation.arun())
+        await asyncio.wait_for(step_started.wait(), timeout=1.0)
+        queued = await asyncio.to_thread(conversation.queue_message, "next")
+        assert queued is not None
+        await asyncio.to_thread(conversation.pause)
+        release_step.set()
+        await asyncio.wait_for(run_task, timeout=1.0)
+        assert conversation.queued_messages == [queued]
+
+        await asyncio.wait_for(conversation.arun(), timeout=1.0)
+
+    assert prompts_seen == ["first", "next"]
+    assert conversation.queued_messages == []

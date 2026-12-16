@@ -614,7 +614,7 @@ class _LockedEventService:
     async def unsubscribe_from_stream_progress(self, subscriber_id) -> bool:
         return True
 
-    async def send_message(self, message: Message, run: bool) -> None:
+    async def send_message(self, message: Message, run: bool, delivery) -> None:
         self.sending.set()
         await self.step_done.wait()
         self.saved.append(message)
@@ -693,7 +693,7 @@ async def test_a_frame_that_arrives_with_the_close_is_still_saved():
     saved: list[Message] = []
 
     class _Service:
-        async def send_message(self, message, run):
+        async def send_message(self, message, run, delivery):
             saved.append(message)
 
     async def receive_json():
@@ -712,6 +712,40 @@ async def test_a_frame_that_arrives_with_the_close_is_still_saved():
 
 
 @pytest.mark.asyncio
+async def test_a_frame_carries_its_delivery_and_an_unknown_one_is_refused():
+    ws = _FakeWebSocket()
+    writer = _ConnectionWriter(ws)  # type: ignore[arg-type]
+    writer.start()
+    received: list[tuple[str, str]] = []
+    frames = [
+        {**_user_frame("after the turn"), "delivery": "queue"},
+        _user_frame("plain"),
+        {**_user_frame("lost"), "delivery": "later"},
+    ]
+
+    class _Service:
+        async def send_message(self, message, run, delivery):
+            received.append((message.content[0].text, delivery))
+
+    async def receive_json():
+        if not frames:
+            raise WebSocketDisconnect()
+        return frames.pop(0)
+
+    ws.receive_json = receive_json  # type: ignore[attr-defined]
+
+    await asyncio.wait_for(
+        _inbound_loop(uuid4(), ws, _Service(), writer),  # type: ignore[arg-type]
+        timeout=5,
+    )
+    await writer.aclose()
+
+    assert received == [("after the turn", "queue"), ("plain", "steer")]
+    assert [frame["code"] for frame in ws.frames() if "code" in frame] == [
+        "ValidationError"
+    ]
+
+
 async def test_an_error_for_a_frame_sent_while_a_step_runs_comes_after_sync(
     monkeypatch,
 ):
@@ -727,11 +761,11 @@ async def test_an_error_for_a_frame_sent_while_a_step_runs_comes_after_sync(
             super().__init__()
             self.rejected = asyncio.Event()
 
-        async def send_message(self, message: Message, run: bool) -> None:
+        async def send_message(self, message: Message, run: bool, delivery) -> None:
             if message.role != "user":
                 self.rejected.set()
                 raise AssertionError("Only user messages are allowed")
-            await super().send_message(message, run)
+            await super().send_message(message, run, delivery)
 
     service = _Service()
     service.events.add(_msg("before"))

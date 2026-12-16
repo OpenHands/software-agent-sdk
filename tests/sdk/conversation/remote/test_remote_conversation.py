@@ -1109,6 +1109,32 @@ class TestRemoteConversation:
     @patch(
         "openhands.sdk.conversation.impl.remote_conversation.WebSocketCallbackClient"
     )
+    def test_remote_conversation_queue_round_trip(self, mock_ws_client):
+        """delivery reaches the server; queue edits map 404 to False."""
+        conversation_id = str(uuid.uuid4())
+        mock_client_instance = self.setup_mock_client(conversation_id=conversation_id)
+        mock_ws_client.return_value = Mock()
+        conversation = RemoteConversation(agent=self.agent, workspace=self.workspace)
+        base = f"/api/conversations/{conversation_id}"
+
+        conversation.send_message("after this", delivery="queue")
+        mock_client_instance.request.side_effect = None
+        mock_client_instance.request.return_value = Mock(status_code=404)
+        removed = conversation.remove_queued_message("q1")
+        mock_client_instance.request.return_value = Mock(status_code=200)
+        sent = conversation.send_queued_message_now("q2")
+
+        calls = mock_client_instance.request.call_args_list
+        (send,) = [c for c in calls if c[0][:2] == ("POST", f"{base}/events")]
+        assert send.kwargs["json"]["delivery"] == "queue"
+        assert removed is False
+        assert sent is True
+        assert calls[-2][0][:2] == ("DELETE", f"{base}/queued_messages/q1")
+        assert calls[-1][0][:2] == ("POST", f"{base}/queued_messages/q2/send_now")
+
+    @patch(
+        "openhands.sdk.conversation.impl.remote_conversation.WebSocketCallbackClient"
+    )
     def test_remote_conversation_send_message_object(self, mock_ws_client):
         """Test sending a Message object."""
         # Setup mocks

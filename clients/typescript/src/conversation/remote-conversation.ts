@@ -23,6 +23,7 @@ import {
 } from '../types/base';
 import {
   ConversationInfo,
+  MessageDelivery,
   SendMessageRequest,
   ConfirmationResponseRequest,
   CreateConversationRequest,
@@ -259,7 +260,14 @@ export class RemoteConversation implements IConversation {
     return stats;
   }
 
-  async sendMessage(message: string | Message): Promise<void> {
+  /**
+   * Send a message. `delivery` decides when a working agent gets it; see
+   * {@link MessageDelivery}. The server default is `steer`.
+   */
+  async sendMessage(
+    message: string | Message,
+    options: { delivery?: MessageDelivery } = {}
+  ): Promise<void> {
     let messageContent: SendMessageRequest;
 
     if (typeof message === 'string') {
@@ -276,6 +284,9 @@ export class RemoteConversation implements IConversation {
       };
     }
 
+    if (options.delivery !== undefined) {
+      messageContent.delivery = options.delivery;
+    }
     await this.client.post(`/api/conversations/${this.id}/events`, messageContent);
   }
 

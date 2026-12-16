@@ -24,6 +24,8 @@ Routes: `GET /api/conversations/{conversation_id}/events/search`,
 `GET /api/conversations/{conversation_id}/events`,
 `POST /api/conversations/{conversation_id}/events/batch`,
 `POST /api/conversations/{conversation_id}/events`,
+`DELETE /api/conversations/{conversation_id}/queued_messages/{queued_message_id}`,
+`POST /api/conversations/{conversation_id}/queued_messages/{queued_message_id}/send_now`,
 `WS /sockets/events/{conversation_id}`
 
 ## Sub-features
@@ -64,6 +66,8 @@ Routes: `GET /api/conversations/{conversation_id}/events/search`,
 - `F06.send-sender-errors`: a `sender_conversation_id` naming an unknown conversation (422 `Sender conversation not found`), the receiving conversation itself (422 `A conversation cannot message itself`) or a non-UUID (422 at `sender_conversation_id`) is refused and nothing is appended.
 
 - `F06.send-during-tool-call`: `POST .../events` to a conversation whose agent is inside a long tool call answers at once, before the tool call ends; the message is held in memory and saved to the log when the step ends (after its observations) or the run stops.
+- `F06.send-queue`: `POST .../events` with `"delivery": "queue"` during a turn answers at once and appends nothing; `GET /api/conversations/{id}` lists it in `queued_messages` (also while the step holds the state lock); `DELETE .../queued_messages/{id}` drops one (404 the second time); when the turn finishes the next queued message is appended and starts a new turn, one per turn, and the list empties. `POST .../queued_messages/{id}/send_now` steers it into the running turn instead.
+- `F06.send-interrupt`: `POST .../events` with `"delivery": "interrupt"` during a long tool call interrupts the run (`AgentErrorEvent`, `paused`, `InterruptEvent`), then appends the message and runs the agent on it.
 
 ## How to get to it (agent POV)
 
@@ -872,6 +876,58 @@ Preconditions:
   ends (after its observations, before the next model call) or when the run
   stops, here on the interrupt. A `/pause` sent at that point also answers
   at once and takes effect when the step ends (`F05.pause-tool-step`).
+
+- **Queue a message for the next turn (`F06.send-queue`).** A real model
+  runs a 25 s command; two messages are queued while it runs, one is
+  removed, and the other starts the next turn. A third run shows `send_now`
+  steering a queued message into the running turn.
+
+  Needs: `tmux`
+  ```sh
+  QC=$(control-agent-server conversation start --no-autotitle --tools terminal --print-id \
+    --prompt 'Run exactly this terminal command: sleep 25 && echo QA_FIRST_DONE . Then reply with one short sentence.')
+  control-agent-server api GET "/api/conversations/$QC/events/count" --query kind=ActionEvent --check . eq 1 --until-ok 90
+  control-agent-server api POST "/api/conversations/$QC/events" \
+    --json '{"content":[{"type":"text","text":"QA_QUEUED: run the terminal command echo QA_QUEUED_OK and reply done."}],"run":true,"delivery":"queue"}' \
+    --expect 200 --expect-max-ms 3000 --save F06.send-queue/post
+  control-agent-server api POST "/api/conversations/$QC/events" \
+    --json '{"content":[{"type":"text","text":"QA_DROP: say DROPPED."}],"run":true,"delivery":"queue"}' --expect 200
+  control-agent-server api GET "/api/conversations/$QC" --check queued_messages len-eq 2 \
+    --check execution_status eq running --save F06.send-queue/queued
+  DROP=$(control-agent-server api GET "/api/conversations/$QC" --field queued_messages.1.id)
+  control-agent-server api DELETE "/api/conversations/$QC/queued_messages/$DROP" --expect 200 --save F06.send-queue/delete
+  control-agent-server api DELETE "/api/conversations/$QC/queued_messages/$DROP" --expect 404
+  control-agent-server api GET "/api/conversations/$QC/events/count" --query body=QA_QUEUED --check . eq 0
+  control-agent-server api GET "/api/conversations/$QC/events/count" --query body=QA_QUEUED: --check . eq 1 --until-ok 150
+  control-agent-server conversation wait "$QC" --until finished --timeout 120
+  control-agent-server api GET "/api/conversations/$QC" --check queued_messages len-eq 0 --save F06.send-queue/after
+  control-agent-server api GET "/api/conversations/$QC/events/count" --query body=QA_DROP --check . eq 0
+  control-agent-server api GET "/api/conversations/$QC/events/search" --query limit=100 --save F06.send-queue/events
+  ```
+  Expected: the queued user `MessageEvent` comes after the first turn's
+  agent reply and its `finished` status update, followed by `running`; the
+  removed message never reaches the log. For `send_now`, queue a message
+  during a second long command and POST `.../queued_messages/$QID/send_now`:
+  the message is appended after that command's observation, before the
+  agent's reply, in the same turn.
+- **Interrupt and send (`F06.send-interrupt`).**
+
+  Requires: `F06.send-queue`
+  ```sh
+  control-agent-server api POST "/api/conversations/$QC/events" \
+    --json '{"content":[{"type":"text","text":"QA_THIRD: run exactly: sleep 60 && echo QA_THIRD_DONE"}],"run":true}' --expect 200
+  control-agent-server api GET "/api/conversations/$QC/events/count" --query kind=ActionEvent --check . eq 3 --until-ok 90
+  control-agent-server api POST "/api/conversations/$QC/events" \
+    --json '{"content":[{"type":"text","text":"QA_INT: stop that; just reply INTERRUPTED."}],"run":true,"delivery":"interrupt"}' \
+    --expect 200 --timeout 60 --save F06.send-interrupt/post
+  control-agent-server conversation wait "$QC" --until finished --timeout 120
+  control-agent-server api GET "/api/conversations/$QC/events/search" --query limit=100 --save F06.send-interrupt/events
+  ```
+  Expected: the POST returns within a few seconds; the log shows the
+  `sleep 60` action, an `AgentErrorEvent`, `paused`, an `InterruptEvent`,
+  then the user message, `running`, the agent's reply and `finished`, with
+  no `QA_THIRD_DONE` observation. ACP agents cannot take a message mid-turn,
+  so for them the default `steer` already behaves like this.
 
 ## Gotchas
 

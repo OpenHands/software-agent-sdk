@@ -6,6 +6,7 @@ from openhands.sdk.conversation.events_list_base import EventsListBase
 from openhands.sdk.conversation.exceptions import WebSocketConnectionError
 from openhands.sdk.conversation.impl.local_conversation import LocalConversation
 from openhands.sdk.conversation.impl.remote_conversation import RemoteConversation
+from openhands.sdk.conversation.queued_message import MessageDelivery, QueuedMessage
 from openhands.sdk.conversation.resource_lock_manager import (
     ResourceLockManager,
     ResourceLockTimeout,
@@ -47,6 +48,8 @@ __all__ = [
     "LocalConversation",
     "RemoteConversation",
     "EventsListBase",
+    "MessageDelivery",
+    "QueuedMessage",
     "get_agent_final_response",
     "WebSocketConnectionError",
 ]
