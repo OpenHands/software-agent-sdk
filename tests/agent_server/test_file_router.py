@@ -353,6 +353,19 @@ def test_upload_overwrites_existing_file(client, tmp_path, monkeypatch, has_chow
     assert target_path.read_bytes() == new_content
 
 
+def test_upload_overwrites_long_filename(client, tmp_path):
+    target = tmp_path / ("x" * 220)
+    target.write_bytes(b"old")
+    response = client.post(
+        "/api/file/upload",
+        params={"path": str(target)},
+        files={"file": ("file.txt", b"updated")},
+    )
+    assert response.status_code == 200
+    assert target.read_bytes() == b"updated"
+    assert list(tmp_path.iterdir()) == [target]
+
+
 async def test_private_upload_stays_private_during_write(tmp_path, monkeypatch):
     target_path = tmp_path / "private.txt"
     target_path.write_bytes(b"original")
@@ -361,7 +374,7 @@ async def test_private_upload_stays_private_during_write(tmp_path, monkeypatch):
     original_read = upload.read
 
     async def inspect_read(size: int = -1) -> bytes:
-        temporary = list(tmp_path.glob(".private.txt.*.tmp"))
+        temporary = list(tmp_path.glob(".*.tmp"))
         assert len(temporary) == 1
         assert stat.S_IMODE(temporary[0].stat().st_mode) == 0o600
         return await original_read(size)

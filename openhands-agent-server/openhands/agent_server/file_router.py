@@ -99,8 +99,8 @@ _FILE_DOWNLOAD_RESPONSES: dict[int | str, dict[str, Any]] = {
 def _atomic_write(target_path: Path) -> Iterator[IO[bytes]]:
     """Write to a temp file beside ``target_path``; move it into place on success.
 
-    The temp file is named ``.<name>.<random>.tmp``, as ``atomic_write_text``
-    names its own, so ``is_temp_file`` treats it as in progress. A failed or
+    The short ``.upload.<random>.tmp`` name fits even when the target is at
+    the filename limit, and marks it as in progress for ``is_temp_file``. A failed or
     interrupted write leaves any previous file intact and removes the temp
     file. An overwrite keeps the previous file's permissions and (when allowed)
     its owner, and a read-only file is still refused; a new file gets the usual
@@ -114,7 +114,7 @@ def _atomic_write(target_path: Path) -> Iterator[IO[bytes]]:
         previous = None
     if previous and stat.S_ISREG(previous.st_mode) and not os.access(dest, os.W_OK):
         raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(dest))
-    tmp_path = dest.with_name(f".{dest.name}.{uuid4().hex}.tmp")
+    tmp_path = dest.with_name(f".upload.{uuid4().hex}.tmp")
     try:
         mode = 0o600 if previous else 0o666
         fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
