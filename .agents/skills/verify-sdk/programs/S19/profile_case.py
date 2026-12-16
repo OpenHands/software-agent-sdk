@@ -19,7 +19,11 @@ from openhands.sdk.profiles import AgentProfileStore, OpenHandsAgentProfile
 
 
 mode = sys.argv[1]
-store = AgentProfileStore(base_dir=Path(sys.argv[2])) if len(sys.argv) > 2 else AgentProfileStore()
+store = (
+    AgentProfileStore(base_dir=Path(sys.argv[2]))
+    if len(sys.argv) > 2
+    else AgentProfileStore()
+)
 store.base_dir.mkdir(parents=True, exist_ok=True)
 
 probe = store.base_dir / "qa-case-probe.tmp"
@@ -29,13 +33,16 @@ probe.unlink()
 
 if mode == "variant" and not case_insensitive:
     blocked(
-        f"needs the profile store on a case-insensitive filesystem; {store.base_dir} is case-sensitive"
+        "needs the profile store on a case-insensitive filesystem; "
+        f"{store.base_dir} is case-sensitive"
     )
 if mode == "names" and case_insensitive:
     blocked(f"{store.base_dir} folds case; the `variant` mode applies")
 
 out: dict = {"ok": True, "case_insensitive": case_insensitive}
-store.save(OpenHandsAgentProfile(name="qa-case", llm_profile_ref="fast", persona="lower"))
+store.save(
+    OpenHandsAgentProfile(name="qa-case", llm_profile_ref="fast", persona="lower")
+)
 lower = store.load("qa-case")
 try:
     store.save(OpenHandsAgentProfile(name="QA-CASE", llm_profile_ref="smart"))

@@ -55,9 +55,7 @@ async def scenario(kind: str, name: str) -> dict:
                     StreamingChoices(
                         index=0,
                         finish_reason="stop" if i == len(WORDS) - 1 else None,
-                        delta=Delta(
-                            content=word, role="assistant" if i == 0 else None
-                        ),
+                        delta=Delta(content=word, role="assistant" if i == 0 else None),
                     )
                 ],
             )
