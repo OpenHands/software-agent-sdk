@@ -15,6 +15,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from typing import (
     TYPE_CHECKING,
@@ -2939,15 +2940,33 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                             chunks.append(chunk)
                     else:
                         loop = asyncio.get_running_loop()
-                        synced_chunks: list[
-                            ModelResponseStream
-                        ] = await loop.run_in_executor(
-                            None, list, cast(Iterable[ModelResponseStream], ret)
-                        )
-                        for chunk in synced_chunks:
-                            record_fragment(chunk)
-                            await _invoke_token_callback(on_token, chunk)
-                            chunks.append(chunk)
+                        # Pull one chunk at a time on the same worker thread.
+                        # A callback failure must not drain the remaining stream.
+                        worker = ThreadPoolExecutor(max_workers=1)
+                        source = cast(Iterable[ModelResponseStream], ret)
+                        iterator = None
+                        try:
+                            iterator = await loop.run_in_executor(worker, iter, source)
+                            while True:
+                                chunk = await loop.run_in_executor(
+                                    worker, next, iterator, None
+                                )
+                                if chunk is None:
+                                    break
+                                record_fragment(chunk)
+                                await _invoke_token_callback(on_token, chunk)
+                                chunks.append(chunk)
+                        finally:
+                            close = getattr(
+                                iterator if iterator is not None else source,
+                                "close",
+                                None,
+                            )
+                            if callable(close):
+                                # Serialize cleanup with any in-flight next()
+                                # without blocking the loop on cancellation.
+                                worker.submit(close)
+                            worker.shutdown(wait=False)
                     ret = self._combine_chat_stream(chunks, messages)
 
                 assert isinstance(ret, ModelResponse), (
