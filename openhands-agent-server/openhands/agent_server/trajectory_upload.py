@@ -7,12 +7,14 @@ import random
 import re
 import sqlite3
 import time
+from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import httpx
 
+from openhands.agent_server.config import WebhookSpec
 from openhands.sdk.logger import get_logger
 from openhands.sdk.trajectory.journal import (
     SPOOL_ENV,
@@ -92,6 +94,7 @@ class TrajectoryUploader:
     def start(
         cls,
         session_api_key: str | None,
+        webhooks: Sequence[WebhookSpec] = (),
         *,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> "TrajectoryUploader | None":
@@ -100,7 +103,9 @@ class TrajectoryUploader:
         base_url = os.environ.get(CLOUD_URL_ENV)
         if not spool or not base_url:
             return None
-        headers = {"X-Session-API-Key": session_api_key} if session_api_key else {}
+        headers = _webhook_headers(base_url, webhooks)
+        if session_api_key:
+            headers["X-Session-API-Key"] = session_api_key
         client = httpx.AsyncClient(
             headers=headers, timeout=_TIMEOUT, transport=transport
         )
@@ -425,6 +430,14 @@ def _acked_through(response: httpx.Response) -> int | None:
     except (ValueError, KeyError, TypeError, RecursionError):
         return None
     return acked if type(acked) is int and acked >= 0 else None
+
+
+def _webhook_headers(url: str, webhooks: Sequence[WebhookSpec]) -> dict[str, str]:
+    """Return the headers of the first webhook whose ``base_url`` covers ``url``."""
+    for webhook in webhooks:
+        if f"{url.rstrip('/')}/".startswith(f"{webhook.base_url.rstrip('/')}/"):
+            return dict(webhook.headers)
+    return {}
 
 
 def _journals(spool: Path, folder: str = "*") -> dict[Path, tuple[int, ...]]:
