@@ -449,7 +449,7 @@ class ConversationState(OpenHandsModel):
         Takes a walk back (``walk_back()``), reads it only as far as the
         latest batch, never the whole log, and returns those events
         root-first. A batch is the calls of one LLM response (one
-        ``llm_response_id``); other events can sit between its calls (a
+        ``llm_batch_id``); other events can sit between its calls (a
         malformed call's error, a hook's record). The walk ends before the
         batch, at a message or a result, or at the agent's latest message (a
         step with no tool calls) when no call came after it.
@@ -459,8 +459,8 @@ class ConversationState(OpenHandsModel):
         for event in events_newest_first:
             if isinstance(event, ActionEvent):
                 if batch is None:
-                    batch = event.llm_response_id
-                elif event.llm_response_id != batch:
+                    batch = event.llm_batch_id
+                elif event.llm_batch_id != batch:
                     break
             elif batch is not None and isinstance(
                 event, (ObservationEvent, UserRejectObservation)

@@ -19,7 +19,6 @@ from openhands.sdk.llm.utils.openhands_provider import (
 )
 from openhands.sdk.logger import get_logger
 from openhands.sdk.utils.cipher import FERNET_TOKEN_PREFIX
-from openhands.sdk.utils.deprecation import warn_deprecated
 from openhands.sdk.utils.path import get_user_persistence_dir
 from openhands.sdk.utils.pydantic_secrets import (
     REDACTED_SECRET_VALUE,
@@ -188,20 +187,6 @@ class LLMProfileStore:
         bound._cipher = cipher
         return bound
 
-    def _call_cipher(self, method: str, cipher: Cipher | None) -> Cipher | None:
-        """The cipher a call uses: the deprecated per-call one, else the store's."""
-        if cipher is None:
-            return self._cipher
-        warn_deprecated(
-            f"LLMProfileStore.{method}(cipher=...)",
-            deprecated_in="1.65.0",
-            removed_in="1.70.0",
-            details="Bind the cipher once with LLMProfileStore(cipher=...) "
-            "or LLMProfileStore.with_cipher(cipher).",
-            stacklevel=4,
-        )
-        return cipher
-
     @contextmanager
     def _acquire_lock(self, timeout: float = _LOCK_TIMEOUT_SECONDS) -> Iterator[None]:
         """Acquire file lock for safe concurrent access.
@@ -255,7 +240,6 @@ class LLMProfileStore:
         llm: LLM,
         include_secrets: bool = False,
         *,
-        cipher: Cipher | None = None,
         max_profiles: int | None = None,
     ) -> None:
         """Save a profile to the profile directory.
@@ -269,8 +253,6 @@ class LLMProfileStore:
             name: Name of the profile to save.
             llm: LLM instance to save
             include_secrets: Whether to include the profile secrets. Defaults to False.
-            cipher: Deprecated; bind the cipher on the store instead. When
-                given, it overrides the store's cipher for this call.
             max_profiles: Optional cap on the number of profiles.
 
         Raises:
@@ -280,7 +262,7 @@ class LLMProfileStore:
                 overwriting it would lose that secret.
             TimeoutError: If the lock cannot be acquired.
         """
-        cipher = self._call_cipher("save", cipher)
+        cipher = self._cipher
         profile_path = self._get_profile_path(name)
 
         with self._acquire_lock():
@@ -336,7 +318,6 @@ class LLMProfileStore:
         self,
         name: str,
         *,
-        cipher: Cipher | None = None,
         resolve_provider: bool = True,
         strict: bool = False,
     ) -> LLM:
@@ -344,8 +325,6 @@ class LLMProfileStore:
 
         Args:
             name: Name of the profile to load.
-            cipher: Deprecated; bind the cipher on the store instead. When
-                given, it overrides the store's cipher for this call.
             resolve_provider: When True (default) and the profile references a
                 provider connection, its shared ``api_key`` / ``base_url`` are
                 applied to the returned LLM (read-at-use). Set False to inspect
@@ -368,7 +347,6 @@ class LLMProfileStore:
                 connection that no longer exists and carries no inline key.
             TimeoutError: If the lock cannot be acquired.
         """
-        cipher = self._call_cipher("load", cipher)
         profile_path = self._get_profile_path(name)
 
         with self._acquire_lock():
@@ -382,7 +360,7 @@ class LLMProfileStore:
             try:
                 from openhands.sdk.llm.llm import LLM
 
-                context = cipher_context(cipher, strict=strict)
+                context = cipher_context(self._cipher, strict=strict)
 
                 llm_instance = LLM.load_from_json(str(profile_path), context=context)
             except SecretDecryptionError:
@@ -394,14 +372,10 @@ class LLMProfileStore:
             logger.info(f"[Profile Store] Loaded profile `{name}` from {profile_path}")
 
         if resolve_provider:
-            llm_instance = self._resolve_provider_connection(
-                name, llm_instance, cipher=cipher
-            )
+            llm_instance = self._resolve_provider_connection(name, llm_instance)
         return llm_instance
 
-    def resolve_provider_connection(
-        self, llm: LLM, *, cipher: Cipher | None = None
-    ) -> LLM:
+    def resolve_provider_connection(self, llm: LLM) -> LLM:
         """Apply a referenced provider connection's credentials to ``llm``.
 
         Shared entry point for the read-at-use resolution that :meth:`load`
@@ -411,16 +385,13 @@ class LLMProfileStore:
         connection runs with the connection's ``api_key`` / ``base_url`` instead
         of a keyless config. ``profile_name`` is unknown here, so error messages
         reference the connection id directly. The connection's key is
-        decrypted with the store's cipher; a per-call ``cipher`` is deprecated.
+        decrypted with the store's cipher.
 
         See :meth:`_resolve_provider_connection` for the resolution rules.
         """
-        cipher = self._call_cipher("resolve_provider_connection", cipher)
-        return self._resolve_provider_connection(None, llm, cipher=cipher)
+        return self._resolve_provider_connection(None, llm)
 
-    def _resolve_provider_connection(
-        self, profile_name: str | None, llm: LLM, *, cipher: Cipher | None
-    ) -> LLM:
+    def _resolve_provider_connection(self, profile_name: str | None, llm: LLM) -> LLM:
         """Apply a referenced provider connection's credentials to ``llm``.
 
         Rules:
@@ -445,7 +416,7 @@ class LLMProfileStore:
             ProviderConnectionNotFound,
         )
 
-        connection = self._provider_store.get(connection_id, cipher=cipher)
+        connection = self._provider_store.get(connection_id, cipher=self._cipher)
         if connection is None:
             if _api_key_present(llm):
                 logger.warning(
