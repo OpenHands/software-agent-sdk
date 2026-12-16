@@ -292,11 +292,15 @@ def _queue_during_tool(conversation: LocalConversation, *texts: str) -> float:
     return time.monotonic() - start
 
 
-def test_run_queued_messages_wait_for_the_turn_and_start_one_turn_each(tmp_path):
+@pytest.mark.parametrize("iteration_limit", [2, 500])
+def test_run_queued_messages_wait_for_the_turn_and_start_one_turn_each(
+    tmp_path, iteration_limit
+):
     llm = TestLLM.from_messages(
         [_tool_call_message(), _text("answered"), _text("one"), _text("two")]
     )
     conversation = _conversation(tmp_path, llm)
+    conversation.max_iteration_per_run = iteration_limit
     conversation.send_message("start")
     runner, errors = _run_in_thread(conversation)
 
@@ -321,9 +325,11 @@ def test_run_queued_messages_wait_for_the_turn_and_start_one_turn_each(tmp_path)
 
 
 @pytest.mark.asyncio
-async def test_arun_queued_message_starts_the_next_turn(tmp_path):
+@pytest.mark.parametrize("iteration_limit", [2, 500])
+async def test_arun_queued_message_starts_the_next_turn(tmp_path, iteration_limit):
     llm = TestLLM.from_messages([_tool_call_message(), _text("answered"), _text("one")])
     conversation = _conversation(tmp_path, llm)
+    conversation.max_iteration_per_run = iteration_limit
     conversation.send_message("start")
 
     async def queue() -> None:

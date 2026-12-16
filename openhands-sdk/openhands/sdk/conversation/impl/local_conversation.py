@@ -3164,7 +3164,10 @@ class LocalConversation(BaseConversation):
                     ):
                         if find_pending_ask_back(self._state.walk_back()) is not None:
                             break
-                        if self._hook_processor is not None:
+                        if (
+                            iteration < self.max_iteration_per_run
+                            and self._hook_processor is not None
+                        ):
                             should_stop, feedback = self._hook_processor.run_stop(
                                 reason="agent_finished"
                             )
@@ -3262,6 +3265,8 @@ class LocalConversation(BaseConversation):
                             self._state.execution_status
                             == ConversationExecutionStatus.FINISHED
                         ):
+                            if self._state.queued_messages:
+                                continue
                             break
                         error_msg = (
                             f"Agent reached maximum iterations limit "
@@ -3435,8 +3440,10 @@ class LocalConversation(BaseConversation):
                         if find_pending_ask_back(self._state.walk_back()) is not None:
                             break
                         hook_processor = self._hook_processor
-                        if hook_processor is not None and (
-                            hook_processor.has_stop_hooks()
+                        if (
+                            iteration < self.max_iteration_per_run
+                            and hook_processor is not None
+                            and hook_processor.has_stop_hooks()
                         ):
                             async with self._released_state_lock_during_io():
                                 (
@@ -3642,6 +3649,8 @@ class LocalConversation(BaseConversation):
                                 self._state.execution_status
                                 == ConversationExecutionStatus.FINISHED
                             ):
+                                if self._state.queued_messages:
+                                    continue
                                 break
                             error_msg = (
                                 f"Agent reached maximum iterations limit "
@@ -3813,6 +3822,8 @@ class LocalConversation(BaseConversation):
                             self._state.execution_status
                             == ConversationExecutionStatus.FINISHED
                         ):
+                            if self._state.queued_messages:
+                                continue
                             break
                         error_msg = (
                             f"Agent reached maximum iterations limit "
