@@ -1,7 +1,7 @@
 """The ``ask_user`` tool: ask the user one question, with options."""
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, ClassVar, Self
+from typing import TYPE_CHECKING, Any, ClassVar, Self
 
 from pydantic import BaseModel, Field, model_validator
 from rich.text import Text
@@ -62,15 +62,6 @@ class AskUserAction(Action):
             raise ValueError(
                 f"recommended is {self.recommended}, but there are only "
                 f"{len(self.options)} options (counted from 0)."
-            )
-        return self
-
-    @model_validator(mode="after")
-    def _labels_distinct(self) -> "AskUserAction":
-        seen = [option.label.strip().casefold() for option in self.options]
-        if len(set(seen)) != len(seen):
-            raise ValueError(
-                "Two options have the same label; give each option its own."
             )
         return self
 
@@ -163,6 +154,17 @@ class AskUserTool(ToolDefinition[AskUserAction, AskUserObservation]):
     # Given by the ask_user feature, not picked in agent settings.
     user_selectable: ClassVar[bool] = False
     ends_turn: ClassVar[bool] = True
+
+    def action_from_arguments(self, arguments: dict[str, Any]) -> AskUserAction:
+        # Older saved actions can have duplicate labels. Only reject new calls.
+        action = super().action_from_arguments(arguments)
+        assert isinstance(action, AskUserAction)
+        labels = [option.label.strip().casefold() for option in action.options]
+        if len(set(labels)) != len(labels):
+            raise ValueError(
+                "Two options have the same label; give each option its own."
+            )
+        return action
 
     @classmethod
     def create(

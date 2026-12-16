@@ -440,6 +440,18 @@ def test_the_answer_event_round_trips():
     assert Event.model_validate_json(event.model_dump_json()) == event
 
 
+def test_v1_71_0_same_label_question_still_loads(tmp_path):
+    conversation, _ = _asked(tmp_path)
+    saved = _ask_event(conversation).model_dump(mode="json")
+    saved["action"]["options"] = [{"label": "A"}, {"label": "A"}]
+
+    loaded = Event.model_validate(saved)
+
+    assert isinstance(loaded, ActionEvent)
+    assert isinstance(loaded.action, AskUserAction)
+    assert [option.label for option in loaded.action.options] == ["A", "A"]
+
+
 def test_v1_69_0_ask_user_answer_event_still_loads():
     old = (
         '{"kind": "AskUserAnswerEvent", "id": "e1", "source": "user", '
