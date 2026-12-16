@@ -575,6 +575,8 @@ async def test_untrusted_forwarded_proto_does_not_change_origin_on_launch_config
     config_file = tmp_path / "config.json"
     config_file.write_text('{"trust_forwarded_headers": false}')
     monkeypatch.setenv("OPENHANDS_AGENT_SERVER_CONFIG_PATH", str(config_file))
+    # The environment takes precedence over the launch config file.
+    monkeypatch.delenv("OH_TRUST_FORWARDED_HEADERS", raising=False)
 
     backend = FastAPI()
     add_domain_error_handler(backend)

@@ -3,6 +3,7 @@
 import errno
 import os
 import stat
+import time
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -963,3 +964,34 @@ def test_path_to_root_is_the_whole_walk_reversed():
 
     assert [e.id for e in log.path_to_root(ids[-1])] == ids
     assert [e.id for e in log.path_to_root(ids[-1], limit=3)] == ids[-3:]
+
+
+@pytest.fixture
+def new_york_tz(monkeypatch):
+    monkeypatch.setenv("TZ", "America/New_York")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
+
+
+def test_legacy_naive_timestamp_is_read_as_utc(new_york_tz):
+    """Events stamped in naive local time before the UTC switch read as UTC."""
+    fs = InMemoryFileStore()
+    legacy = create_test_event("aaaaaaaa-0000").model_copy(
+        update={"timestamp": "2025-01-01T07:00:00.123456"}
+    )
+    EventLog(fs).append(legacy)
+
+    assert EventLog(fs)[0].timestamp == "2025-01-01T12:00:00.123456+00:00"
+
+
+def test_non_iso_timestamp_is_read_unchanged():
+    fs = InMemoryFileStore()
+    EventLog(fs).append(
+        create_test_event("bbbbbbbb-0000").model_copy(
+            update={"timestamp": "not-a-date"}
+        )
+    )
+
+    assert EventLog(fs)[0].timestamp == "not-a-date"

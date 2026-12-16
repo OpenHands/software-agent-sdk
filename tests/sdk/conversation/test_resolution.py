@@ -268,24 +268,3 @@ def test_the_judge_profile_is_encrypted_under_the_stores_cipher(tmp_path):
     assert "sk-own" not in saved
     assert isinstance(judge.llm.api_key, SecretStr)
     assert judge.llm.api_key.get_secret_value() == "sk-own"
-
-
-def test_the_judges_deprecated_cipher_argument_still_decrypts(tmp_path, monkeypatch):
-    """``resolution_judge(cipher=...)`` was published in 1.63.0."""
-    from openhands.sdk.conversation.resolution import resolution_judge
-    from openhands.sdk.llm.llm_profile_store import LLMProfileStore
-    from openhands.sdk.utils import deprecation
-    from openhands.sdk.utils.cipher import Cipher
-
-    monkeypatch.setattr(deprecation, "_current_version", lambda: "1.65.0")
-    cipher = Cipher("server-key")
-    own = LLM(model="openai/own-model", api_key="sk-own", usage_id="agent")
-    resolution_judge(own, LLMProfileStore(tmp_path, cipher=cipher))
-
-    with pytest.warns(
-        deprecation.DeprecatedWarning, match=r"resolution_judge\(cipher="
-    ):
-        judge = resolution_judge(own, LLMProfileStore(tmp_path), cipher=cipher)
-
-    assert isinstance(judge.llm.api_key, SecretStr)
-    assert judge.llm.api_key.get_secret_value() == "sk-own"

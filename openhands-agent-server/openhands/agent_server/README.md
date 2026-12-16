@@ -138,8 +138,9 @@ Create a JSON configuration file (default: `workspace/openhands_agent_server_con
 
 ### Authentication
 
-A server accepts a **session API key** (`session_api_keys`) and/or signed **JWTs**
-verified against configured public keys (`auth_public_keys`). A JWT must carry the
+A server accepts a **session API key** (`session_api_keys`), its SHA-256 digest
+(`session_api_key_hashes`), and/or signed **JWTs** verified against configured
+public keys (`auth_public_keys`). A JWT must carry the
 `api` scope to reach the surfaces below; an `init`-scope token only reaches
 `POST /api/init`. Which credential each surface accepts:
 
@@ -166,6 +167,28 @@ Credentials sent on the WebSocket upgrade request (query parameter or headers) a
 deprecated in favor of first-frame auth, because browsers cannot set headers on a
 WebSocket and a URL ends up in access logs. A socket authenticated with a JWT is
 not closed when the JWT expires; it stays open until the client disconnects.
+
+#### Hashed session keys
+
+`session_api_key_hashes` lets a server verify a session key without holding it.
+Each entry is `sha256:` followed by the 64 hex characters of the key's SHA-256
+digest (environment: `OH_SESSION_API_KEY_HASHES_0`, `_1`, ...):
+
+```bash
+echo "sha256:$(printf %s "$SESSION_API_KEY" | sha256sum | cut -d' ' -f1)"
+```
+
+A request carrying a key that hashes to a configured digest is authenticated
+everywhere a plaintext session key is. Presenting the digest itself does not
+authenticate. A malformed entry is a configuration error, and a server configured
+only with hashes counts as authenticated, so it may bind a non-loopback address.
+Plaintext keys and hashes can be mixed.
+
+A hash-only server has no plaintext key to send, so its outbound requests (event
+and conversation webhooks, the MCP OAuth write-back) carry no `X-Session-API-Key`
+header. Put the credential the receiving service expects in the `headers` of each
+webhook (see [Webhook Configuration](#webhook-configuration)). A digest is never
+used as an encryption key; see [Secret Encryption](#secret-encryption).
 
 #### Short-lived tokens in clients
 
@@ -216,11 +239,56 @@ the initialized server, which replace the pool's key:
 
 Each delivered key has its own `issuer` and `audience`, so giving the server a
 unique audience (such as its ID) makes it reject tokens intended for any other
-server or for the pool. When `auth_public_keys` or `session_api_keys` is
-delivered, the pool's keys are dropped; an init that would leave a server with
-public keys without any credential is rejected with `422`. An init that delivers
-neither keeps the dormant keys. A pool token stays valid for every dormant server
-that shares the key until it expires, so keep its lifetime short.
+server or for the pool.
+
+A pool can also deliver hashed keys, so the initialized server never holds a
+plaintext session key:
+
+```json
+{
+  "session_api_key_hashes": ["sha256:<64 hex characters>"],
+  "secret_key": "<encryption key for persisted secrets>",
+  "auth_public_keys": [
+    {"kid": "orchestrator-1", "public_key": "<PEM or JWK>",
+     "issuer": "https://runtime-api.example", "audience": "server-42"}
+  ],
+  "webhooks": [
+    {"base_url": "https://app.example/api/v1/webhooks",
+     "headers": {"X-Callback-Key": "<credential the receiver checks>"}}
+  ]
+}
+```
+
+What an init does to the credentials the pod booted with:
+
+- Delivering `session_api_keys` or `session_api_key_hashes` replaces both
+  session-key lists and the boot public keys. Delivering `auth_public_keys`
+  replaces the boot public keys. An init that delivers none of the three keeps
+  the boot credentials. An init that would leave a server with public keys
+  without any credential is rejected with `422`.
+- `secret_key` replaces the boot `secret_key`, which is also the bootstrap
+  `X-Init-API-Key`. With `session_api_key_hashes`, `secret_key` is required: a
+  missing or blank value is rejected with `422`, so the boot value never remains
+  as the encryption key. With plaintext `session_api_keys`, an omitted
+  `secret_key` still falls back to the first key when the pod booted without
+  one.
+- A second init is rejected with `400` and changes nothing. A failed init rolls
+  back to dormant and can be retried.
+- A server that predates `session_api_key_hashes` rejects the whole request with
+  `422` (unknown field). Use that to detect old images and fall back to
+  `session_api_keys`.
+
+While dormant, a server answers only `POST`/`GET /api/init`, the probes
+(`/alive`, `/health`, `/ready`), `/server_info`, `/`, `/static` and the OpenAPI
+and docs routes. Every other HTTP route returns `503` and every WebSocket is
+refused before the handshake completes (close code `1013`), before any
+credential is checked.
+
+An init token is accepted until its `exp` plus `auth_token_leeway_seconds`
+(30 s by default). A token whose `exp` is more than `auth_token_max_lifetime_seconds`
+(3600 s by default) after its `nbf` is rejected, but the server applies no separate
+cap for `init` tokens, so the issuer chooses a short `exp` (about 30 s). A pool token stays valid
+for every dormant server that shares the key until it expires.
 
 ### Telemetry
 
@@ -414,7 +482,7 @@ export OH_SECRET_KEY=$(openssl rand -hex 32)
 
 The server encrypts only with `OH_SECRET_KEY` and decrypts with it first, then with each previous key in order. Values saved under a previous key are re-encrypted under the new key the next time they are saved; the settings and secrets stores are re-encrypted at startup. Other encrypted files (conversations, LLM profiles, provider connections) move to the new key when next saved, so keep the old key listed for as long as they matter.
 
-Without `OH_SECRET_KEY` the encryption key is the first session API key, so rotating the session key rotates the encryption key too: put the old session key in `OH_PREVIOUS_SECRET_KEYS`. Setting `OH_SECRET_KEY` explicitly keeps the two independent and is recommended.
+Without `OH_SECRET_KEY` the encryption key is the first session API key, so rotating the session key rotates the encryption key too: put the old session key in `OH_PREVIOUS_SECRET_KEYS`. Setting `OH_SECRET_KEY` explicitly keeps the two independent and is recommended. A session key hash is never an encryption key: a server configured only with hashes has no encryption key unless `OH_SECRET_KEY` is set, and a warm-pool init that delivers hashes must also deliver `secret_key`.
 
 If a stored value cannot be decrypted with any configured key, reads return it as unset, and writes to the settings and secrets stores are refused (409 for `PATCH /api/settings`) instead of overwriting it, until the key it was saved under is restored or listed.
 
@@ -436,12 +504,11 @@ If `OH_SECRET_KEY` is not set:
 ### Webhook Configuration
 
 Each webhook can be configured with:
-- **`webhook_url`**: The endpoint URL to receive event notifications
-- **`method`**: HTTP method (POST, PUT, or PATCH)
+- **`base_url`**: The URL that receives notifications: events at `{base_url}/events/{conversation_id}` and conversation info at `{base_url}/conversations`
 - **`event_buffer_size`**: Number of events to buffer before sending (default: 10)
 - **`num_retries`**: Number of retry attempts on failure (default: 3)
 - **`retry_delay`**: Delay between retries in seconds (default: 5)
-- **`headers`**: Custom headers to include in webhook requests
+- **`headers`**: Custom headers to include in webhook requests. The server adds `X-Session-API-Key` after these when it holds a plaintext session key, and overrides a header of that name. A hash-only server has no plaintext key, so put the credential the receiver checks here
 
 ### Optional Canvas App backends
 
@@ -487,7 +554,8 @@ The executable must be inside `{artifact_dir}`. The generic `{port}`,
 `{data_dir}`, and `{artifact_dir}` placeholders let launchers use the prepared
 artifact while the process working directory remains the installed package.
 Preparation verifies the selected platform archive's SHA-256, safely extracts
-regular files and directories into a content-addressed read-only location, and
+regular files and directories into a content-addressed read-only location,
+materializes contained file links as regular copies, and
 records approval for the exact installed revision. Updating or replacing the
 App invalidates that approval.
 
@@ -503,16 +571,47 @@ client must call `prepare` and then `start`, each with the revision returned by
 - `DELETE .../backend/data`
 
 Status is one of `missing`, `stopped`, `starting`, `ready`, `unhealthy`, or
-`unsupported`. Linux amd64 and arm64 are supported when the matching artifact
-is declared. The server runs one owned process group per installed App, drains
-bounded logs continuously, and stops it on disable, uninstall, failed startup,
-or server shutdown. Disable and uninstall preserve mutable data; only the
-separate data endpoint deletes it.
+`unsupported`. Supported targets are Linux amd64/arm64, macOS amd64/arm64,
+and native Windows amd64. Keep Linux entries in `artifacts`; add
+`darwin-amd64`, `darwin-arm64`, or `windows-amd64` entries in the optional
+`additional_artifacts` map, using the same artifact shape. Canonical entries
+win overlaps and unknown platform keys are ignored. Schema 1 still requires
+at least one Linux entry; this preserves the published response contract.
+A missing artifact for the current platform reports `unsupported` and never
+falls back to an artifact for another OS.
+
+The server owns one process tree per installed App, drains bounded logs, and
+stops the tree on disable, uninstall, failed startup, or server shutdown.
+Navigating away from an App does not stop its backend. Disable and uninstall
+preserve mutable data; only the separate data endpoint deletes it.
+
+Windows artifacts must contain a native `.exe` entrypoint, with all required
+runtime files bundled beside it. The shared `argv` is expanded without a shell;
+`.bat` and `.cmd` launchers are not supported. Archives cannot contain Windows
+reserved names, alternate data streams, or case-colliding paths.
+
+On Linux/macOS, ownership uses POSIX process groups. On Windows, an unnamed,
+non-inheritable Job Object owns the launcher and its descendants. The launcher
+waits for a pipe handshake before executing backend code: the server first
+assigns the job and records ownership, then grants launch. If assignment fails,
+startup fails without running backend code. If the server dies before the
+handshake, pipe EOF releases the waiting launcher; after assignment,
+`KILL_ON_JOB_CLOSE` terminates the entire tree. Recovery drops stale Windows
+records without signaling PIDs from disk. Hosts that prohibit nested Job Objects
+fail startup rather than silently weakening process ownership.
+
+The same launch path is included in the packaged Windows Agent Server. Native
+Windows CI covers lifecycle, crash cleanup, failure paths and the packaged
+launcher; Mac CI runs the full suite on Mac runners. These platform capabilities
+do not supply Windows binaries for extensions whose upstream releases lack them:
+code-server currently publishes only Linux/macOS standalone artifacts.
 
 Backends receive no ambient agent-server environment. A manifest may inherit
 only the supported non-credential variables (`LANG`, `LC_ALL`, `LC_CTYPE`,
-`PATH`, `TMPDIR`, and `TZ`). Backend subprocesses are owned and constrained by
-these launch rules, but they are not OS-isolated; use a sandboxed Agent Server
+`PATH`, `TMPDIR`, and `TZ`). Windows additionally receives non-secret host
+variables (`SYSTEMROOT`, `WINDIR`, `SYSTEMDRIVE`, `COMSPEC`, `PATHEXT`), while
+`USERPROFILE`, `TEMP` and `TMP` point into the App's data directory.
+Backend subprocesses are owned and constrained by these launch rules, but they are not OS-isolated; use a sandboxed Agent Server
 when operating untrusted code. Authenticated HTTP/WebSocket routing to a ready
 backend is intentionally outside this lifecycle contract.
 

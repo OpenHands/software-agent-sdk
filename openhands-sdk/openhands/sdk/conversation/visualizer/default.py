@@ -298,9 +298,7 @@ class DefaultConversationVisualizer(ConversationVisualizerBase):
         self._console = _create_console()
         self._skip_user_messages = skip_user_messages
         self._highlight_patterns = highlight_regex or {}
-        # Previous ActionEvent's response id; used by ``_claim_batch_primary``
-        # to spot parallel tool-call siblings (#4189).
-        self._last_action_response_id: str | None = None
+        self._last_action_batch_id: str | None = None
 
     def on_event(self, event: Event) -> None:
         """Main event handler that displays events with Rich formatting."""
@@ -391,24 +389,12 @@ class DefaultConversationVisualizer(ConversationVisualizerBase):
         )
 
     def _find_request_usage(self, event: Event | None) -> TokenUsage | None:
-        """Find the TokenUsage for the LLM request that produced ``event``.
-
-        Matches on ``TokenUsage.response_id``, not on list position: telemetry
-        records ``TokenUsage.response_id = resp.id`` and events carry
-        ``llm_response_id = llm_response.id``, which line up for most LLM
-        paths. That correspondence isn't guaranteed everywhere though -- the
-        ACP path records one ``response_id`` per session rather than per
-        request, so it never matches here and the caller falls back to the
-        cumulative-only format. We deliberately do NOT use
-        ``get_combined_metrics().token_usages[-1]`` because that list merges
-        usages across every usage id (agent, condenser, ...) and is not
-        chronological across them.
-        """
+        """Match one request across roles, even when a provider reuses IDs."""
         if not isinstance(event, (ActionEvent, MessageEvent, Condensation)):
             return None
 
         response_id = event.llm_response_id
-        if not response_id:
+        if not (event.llm_attempt_id or response_id):
             return None
 
         if not (stats := self.conversation_stats):
@@ -419,25 +405,22 @@ class DefaultConversationVisualizer(ConversationVisualizerBase):
                 usage
                 for metrics in stats.usage_to_metrics.values()
                 for usage in reversed(metrics.token_usages)
-                if usage.response_id == response_id
+                if (
+                    usage.attempt_id == event.llm_attempt_id
+                    if event.llm_attempt_id
+                    else usage.attempt_id is None and usage.response_id == response_id
+                )
             ),
             None,
         )
 
     def _claim_batch_primary(self, event: Event | None) -> bool:
-        """Whether ``event`` is the first ActionEvent of its LLM response.
-
-        Parallel tool calls share one ``llm_response_id`` and one per-request
-        ``TokenUsage``; showing it under every sibling reads as N separate
-        requests (#4189), so only the first "claims" the per-request numbers.
-        Stateful -- call once per event in render order. Batches render
-        consecutively, so tracking the previous response id is enough (O(1)).
-        """
+        """Show per-request usage once across parallel tool calls."""
         if not isinstance(event, ActionEvent):
             return True
 
-        is_primary = event.llm_response_id != self._last_action_response_id
-        self._last_action_response_id = event.llm_response_id
+        is_primary = event.llm_batch_id != self._last_action_batch_id
+        self._last_action_batch_id = event.llm_batch_id
         return is_primary
 
     def _format_metrics_subtitle(
