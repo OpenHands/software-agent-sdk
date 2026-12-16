@@ -327,6 +327,7 @@ async def test_pending_counts_rows_written_after_the_last_upload(
                 break
             await asyncio.sleep(0.05)
 
+        cloud.faults.extend([httpx.Response(503)] * 50)
         assert await uploader.flush(0) == 1
 
 
