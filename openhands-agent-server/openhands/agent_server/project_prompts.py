@@ -129,9 +129,15 @@ def stop_line(title: str | None, conversation_id: UUID, *, status: str) -> str:
 
 
 USER_MESSAGE_PREFIX = "[Message from the user in "
+USER_REACTION_PREFIX = "[Reaction from the user in "
 USER_TURN_PREFIX = "[Reply in "
 PAUSED_PREFIX = "[Paused by the user: "
-AWARENESS_PREFIXES = (USER_MESSAGE_PREFIX, USER_TURN_PREFIX, PAUSED_PREFIX)
+AWARENESS_PREFIXES = (
+    USER_MESSAGE_PREFIX,
+    USER_REACTION_PREFIX,
+    USER_TURN_PREFIX,
+    PAUSED_PREFIX,
+)
 """How the copies a coordinator gets for its awareness begin. They are saved
 without a run and do not start a turn: the board ignores them."""
 
@@ -143,6 +149,17 @@ def user_message_line(title: str | None, conversation_id: UUID) -> str:
         "conversation in your project. For your awareness: that conversation "
         "already has it and works on it, so do not forward or repeat it. The "
         "user's words follow.]"
+    )
+
+
+def user_reaction_line(title: str | None, conversation_id: UUID) -> str:
+    """First line of the copy a coordinator gets of the user's reaction in a
+    member."""
+    return (
+        f"{USER_REACTION_PREFIX}{_name(title, conversation_id)}, a "
+        "conversation in your project. For your awareness: that conversation "
+        "already sees it, so there is nothing to forward. The reaction "
+        "follows.]"
     )
 
 

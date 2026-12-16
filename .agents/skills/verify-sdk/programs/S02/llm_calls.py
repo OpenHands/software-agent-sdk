@@ -8,6 +8,8 @@ Usage: llm_calls.py MODE
                   bump, then raised; a length-capped empty reply and a
                   reasoning-only reply returned
   errors          provider errors mapped to the SDK's typed exceptions
+  long-prompt-wordings  each provider's "prompt too long" error text mapped
+                  to the SDK's exceptions
   timeouts        per-attempt timeout and async stream idle timeout; the
                   timeout retry budget and the final error's summary
   streaming       sync/async streaming callbacks, and stream without callback
@@ -20,7 +22,7 @@ Usage: llm_calls.py MODE
                   request when vision is inactive
   image-adapter-loss  an image the native DeepSeek adapter drops from the
                   request body
-  log-alias       log_completions_to_file and its deprecated alias
+  log-alias       log_completions_to_file and the removed log_completions key
   inline-image    http image URLs inlined as data: URLs
   serialization   dump, masking, round trip, model_copy, load_from_env
   features        model feature table and the chat options sent per model
@@ -272,6 +274,40 @@ elif mode == "errors":
         )
     _, err, _ = attempt(lambda: dead.completion(MESSAGES))
     mapped["connection_refused"] = err
+    out["mapped"] = mapped
+
+elif mode == "long-prompt-wordings":
+    # Each provider's "prompt too long" text, sent by an OpenAI-compatible
+    # endpoint; the SDK classifies on the text, so one wire format serves all.
+    cases = {
+        "openai": (
+            400,
+            "This model's maximum context length is 32768 tokens. However, your "
+            "messages resulted in 35000 tokens. Please reduce the length of the "
+            "messages.",
+        ),
+        "dashscope": (400, "Range of input length should be [1, 129024]"),
+        "zai_1261": (400, "Prompt exceeds max length"),
+        "zai_glm": (400, "tokens in request more than max tokens allowed"),
+        "deepinfra": (
+            400,
+            "Requested input length 600010 exceeds maximum input length 131071",
+        ),
+        "workers_ai": (
+            413,
+            "AiError: Ai: The estimated number of input and maximum output tokens "
+            "(900047) exceeded this model context window limit (32000).",
+        ),
+        "bedrock_nova": (
+            400,
+            "Input Tokens Exceeded: Number of input tokens exceeds maximum length.",
+        ),
+    }
+    mapped = {}
+    for name, (status, message) in cases.items():
+        with FakeProvider([{"status": status, "message": message}]) as s:
+            _, err, _ = attempt(lambda: chat_llm(s, num_retries=1).completion(MESSAGES))
+            mapped[name] = err
     out["mapped"] = mapped
 
 elif mode == "timeouts":
@@ -701,39 +737,26 @@ elif mode == "image-adapter-loss":
             }
 
 elif mode == "log-alias":
-    import warnings
 
     def build(**kw):
-        """Construct an LLM; report its flags, warnings and any error."""
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            try:
-                llm = LLM(model="openai/gpt-4o-mini", api_key=KEY, usage_id="log", **kw)
-            except Exception as exc:
-                return {
-                    "error": type(exc).__name__,
-                    "is_value_error": isinstance(exc, ValueError),
-                    "message": str(exc)[:300],
-                }
+        """Construct an LLM; report its flag, dump and any error."""
+        try:
+            llm = LLM(model="openai/gpt-4o-mini", api_key=KEY, usage_id="log", **kw)
+        except Exception as exc:
+            return {"error": type(exc).__name__, "message": str(exc)[:300]}
         dumped = llm.model_dump(mode="json")
         return {
             "error": None,
             "to_file": llm.log_completions_to_file,
             "dump_to_file": dumped.get("log_completions_to_file"),
-            "dump_alias": dumped.get("log_completions"),
-            "warnings": [type(w.message).__name__ for w in caught],
-            "warning_text": next(
-                (str(w.message) for w in caught if "log_completions" in str(w.message)),
-                None,
-            ),
+            "dump_legacy": "log_completions" in dumped,
         }
 
     out |= {
         "default": build(),
         "new_name": build(log_completions_to_file=True),
-        "alias": build(log_completions=True),
-        "both_equal": build(log_completions=True, log_completions_to_file=True),
-        "conflict": build(log_completions=True, log_completions_to_file=False),
+        "legacy": build(log_completions=True),
+        "both_new_wins": build(log_completions=True, log_completions_to_file=False),
     }
 
 elif mode == "inline-image":

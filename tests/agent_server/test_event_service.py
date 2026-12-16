@@ -4204,7 +4204,7 @@ async def test_emit_event_from_thread_stamps_event_when_persisted(
         event_service._emit_event_from_thread(event)
         await asyncio.sleep(0.01)
         # Stands in for the step's action/observation appended under the lock.
-        step_end = datetime.now().isoformat()
+        step_end = datetime.now(UTC).isoformat()
         await asyncio.sleep(0.01)
 
     for _ in range(200):
@@ -4242,14 +4242,14 @@ def test_llm_log_callback_swallows_emit_failures(
 @pytest.mark.parametrize("option", ["log_completions", "log_completions_to_file"])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_llm_log_streaming_accepts_both_logging_names(event_service, option, enabled):
-    """Both the canonical and deprecated field names wire the same session.
+    """Both the canonical and legacy keys wire the same session.
 
     ``_setup_llm_log_streaming`` registers its callback on the registry
     unconditionally (every session of the conversation, including those a
     later ``switch_llm`` opens); whether a completion is actually logged is
     gated by ``Telemetry.completion_logging_enabled`` at log time, not by
-    registration. So the alias must set that flag the same way regardless of
-    which field name was used to construct the ``LLM``.
+    registration. So the legacy key must set that flag the same way regardless of
+    which key was used to construct the ``LLM``.
     """
     llm = LLM.model_validate(
         {"model": "openai/gpt-4o-mini", "usage_id": "test-usage", option: enabled}

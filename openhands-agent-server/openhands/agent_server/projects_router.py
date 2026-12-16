@@ -81,6 +81,7 @@ from openhands.agent_server.project_memory import (
 from openhands.agent_server.project_profiles import runs_in_a_project
 from openhands.agent_server.project_prompts import source_conversation_note
 from openhands.agent_server.project_turns import TurnOutcome
+from openhands.agent_server.project_usage import ProjectUsage, project_usage
 from openhands.agent_server.server_details_router import update_last_execution_time
 from openhands.agent_server.utils import utc_now
 from openhands.sdk.conversation.request import AgentLaunchAdditions
@@ -284,6 +285,29 @@ class UpdateProjectRequest(BaseModel):
 
 class ProjectsListResponse(BaseModel):
     projects: list[ProjectItem] = Field(default_factory=list)
+
+
+class ProjectSummary(BaseModel):
+    """What a project needs from the user, counted over its conversations."""
+
+    project_id: OpenHandsUUID
+    needs_you: int = Field(
+        description=(
+            "Conversations, the coordinator included, whose attention is "
+            "`needs_you` or `asking`."
+        ),
+    )
+    working: int = Field(description="Conversations whose attention is `working`.")
+    last_active_at: datetime = Field(
+        description=(
+            "The latest of the project's own `updated_at` and its "
+            "conversations' `updated_at`."
+        ),
+    )
+
+
+class ProjectSummariesResponse(BaseModel):
+    summaries: list[ProjectSummary] = Field(default_factory=list)
 
 
 class ProjectPullRequest(BaseModel):
@@ -521,6 +545,45 @@ async def list_projects(stores: _Stores) -> ProjectsListResponse:
     return ProjectsListResponse(projects=list((await _load(_store(stores))).projects))
 
 
+@projects_router.get("/summaries", response_model=ProjectSummariesResponse)
+async def list_project_summaries(
+    stores: _Stores,
+    service: ConversationService = Depends(get_conversation_service),
+) -> ProjectSummariesResponse:
+    """Every project's counts in one request, for a list of projects.
+
+    One pass over the conversation catalog, as each board's listing does; no
+    event log is read. Projects come oldest first, as in the project list.
+    """
+    projects = (await _load(_store(stores))).projects
+    members: dict[str, list[ProjectConversation]] = {}
+    for stored, execution_status in await service.list_tagged_conversations(
+        PROJECT_TAG
+    ):
+        members.setdefault(stored.tags[PROJECT_TAG], []).append(
+            _conversation(stored, execution_status)
+        )
+    summaries = []
+    for project in projects:
+        conversations = members.get(project.id.hex, [])
+        summaries.append(
+            ProjectSummary(
+                project_id=project.id,
+                needs_you=sum(
+                    c.attention in (ProjectAttention.NEEDS_YOU, ProjectAttention.ASKING)
+                    for c in conversations
+                ),
+                working=sum(
+                    c.attention == ProjectAttention.WORKING for c in conversations
+                ),
+                last_active_at=max(
+                    [project.updated_at, *(c.updated_at for c in conversations)]
+                ),
+            )
+        )
+    return ProjectSummariesResponse(summaries=summaries)
+
+
 @projects_router.post(
     "",
     response_model=ProjectItem,
@@ -745,6 +808,23 @@ async def list_project_conversations(
     return ProjectConversationsResponse(
         project_id=project.id, coordinator=coordinator, conversations=conversations
     )
+
+
+@projects_router.get(
+    "/{project_id}/usage",
+    response_model=ProjectUsage,
+    responses={404: {"description": "Project not found"}},
+)
+async def get_project_usage(
+    project_id: UUID,
+    stores: _Stores,
+    service: ConversationService = Depends(get_conversation_service),
+) -> ProjectUsage:
+    """What the project has cost: every member conversation's LLM usage,
+    summed, with a row per conversation. Resolved and archived members
+    count; each conversation's usage comes from its saved state."""
+    project = _find(await _load(_store(stores)), project_id)
+    return await project_usage(service, project.id, project.coordinator_conversation_id)
 
 
 @projects_router.delete(

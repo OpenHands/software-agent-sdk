@@ -113,6 +113,32 @@ await conversation.sendMessage('Create a simple Python script that prints "Hello
 await conversation.run();
 ```
 
+### Short-lived tokens (refreshable credentials)
+
+Instead of a static `apiKey`, pass `apiKeyProvider`: a function (sync or async)
+returning the current credential. It is called for every HTTP request and every
+WebSocket (re)connect, so a refreshed JWT is always used. `authScheme` selects how
+it is sent: `'session-api-key'` (default, `X-Session-API-Key`) or `'bearer'`
+(`Authorization: Bearer`; first-frame `token` on WebSockets).
+
+```typescript
+const workspace = new RemoteWorkspace({
+  host: 'http://localhost:8000',
+  workingDir: '/workspace',
+  apiKeyProvider: () => tokenSource.current(),
+  authScheme: 'bearer',
+});
+```
+
+`apiKeyProvider` takes precedence over `apiKey` on `HttpClient`, `AgentServerClient`,
+`ConversationManager`, `RemoteWorkspace`, the per-endpoint clients,
+`WebSocketCallbackClient`, `BashWebSocketClient` and `ConversationEventStream`.
+A provider that throws or returns an empty value rejects the request with
+`CredentialRefreshError`; a WebSocket reports it through its error callback and
+retries with backoff. Static `apiKey` usage is unchanged.
+
+`CloudClient` keeps its static `apiKey` (a Cloud API bearer key).
+
 ### Loading an Existing Conversation
 
 ```typescript
@@ -315,6 +341,28 @@ Omit it to keep the current limit, or pass `null` to remove it:
 ```typescript
 await manager.updateConversation(conversation.id, { max_budget_per_run: 10 });
 ```
+
+### Editing Conversation Tags
+
+`ConversationClient` and `CloudClient` share one tag edit operation. A string
+sets a key, `null` deletes it, and other tags are kept:
+
+```typescript
+import type { ConversationTagPatch } from '@openhands/typescript-client/clients';
+
+const patch: ConversationTagPatch = { team: 'core', stale: null };
+// `client` is a ConversationClient or a CloudClient.
+const updated = await client.updateConversationTags(conversationId, patch);
+```
+
+`CloudClient` sends only the edited keys, scoped to the client's org. The
+Agent Server `PATCH` replaces all tags, so `ConversationClient` reads the
+tags, merges the edit, writes the result and reads it back; another client's
+edit made in between can be lost. A refused save rejects with `HttpError`. A
+save whose result does not show every edit, such as a server-owned Projects
+tag, rejects with `ConversationTagsNotAppliedError`; the patch's other edits
+may already be saved. A value other than a string or `null` throws a
+`TypeError` before any request.
 
 ## API Reference
 
