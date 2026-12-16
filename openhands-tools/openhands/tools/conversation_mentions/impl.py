@@ -58,8 +58,11 @@ _MENTION_OR_ID = re.compile(
     r"[0-9a-fA-F]{4}-?[0-9a-fA-F]{12})"
 )
 
-_PULL_REQUEST_URL = re.compile(r"github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)")
-_PULL_REQUEST_REF = re.compile(r"(?:([\w.-]+)/([\w.-]+))?#?(\d+)")
+_PULL_REQUEST_URL = re.compile(
+    r"(?:https?://)?github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)(?:[/?#]\S*)?",
+    re.IGNORECASE,
+)
+_PULL_REQUEST_REF = re.compile(r"(?:(?:([\w.-]+)/([\w.-]+))?#)?(\d+)")
 
 
 @dataclass(frozen=True)
@@ -75,7 +78,7 @@ class PullRequest:
         """From a pull request URL, ``owner/repo#number``, ``#number`` or a
         bare number; None for anything else."""
         text = text.strip()
-        match = _PULL_REQUEST_URL.search(text) or _PULL_REQUEST_REF.fullmatch(text)
+        match = _PULL_REQUEST_URL.fullmatch(text) or _PULL_REQUEST_REF.fullmatch(text)
         if match is None:
             return None
         owner, repo, number = match.groups()

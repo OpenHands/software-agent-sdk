@@ -171,7 +171,17 @@ def test_find_by_pull_request_and_title_needs_both():
     assert "Fix the export" not in result.text
 
 
-@pytest.mark.parametrize("pull_request", ["the export PR", "a/b", "https://x.dev/1"])
+@pytest.mark.parametrize(
+    "pull_request",
+    [
+        "the export PR",
+        "a/b",
+        "a/repo2",
+        "https://x.dev/1",
+        "https://github.com/a/b/pull/42abc",
+        "https://othergithub.com/a/b/pull/42",
+    ],
+)
 def test_find_needs_a_pull_request_it_can_read(pull_request):
     executor, seen = _find([[_info("x")]])
 
