@@ -623,7 +623,11 @@ def _build_container(runtime, monkeypatch, conversation_id, *, rootless=False):
     )
     monkeypatch.setattr(runtime, "_wait_until_ready", lambda container: None)
 
-    runtime._rootless_docker = rootless
+    monkeypatch.setattr(
+        runtime,
+        "_is_rootless_docker",
+        lambda env: rootless,
+    )
     result = runtime._build_container(conversation_id)
     command, env = commands[0]
     return result, command, env
@@ -1298,17 +1302,20 @@ async def test_startup_prune_skips_runtime_deleted_mid_listing(tmp_path, monkeyp
 
 
 @pytest.mark.asyncio
-async def test_resume_after_prune_mounts_a_fresh_cache_location(tmp_path, monkeypatch):
+async def test_resume_after_prune_mounts_a_fresh_cache_location(
+    tmp_path, monkeypatch
+):
     runtime = registry(tmp_path, monkeypatch)
     conversation_id, kept = seed_runtime(runtime)
     await runtime.reclaimer.start()
     await reclaimed(runtime)
-    commands = capture_docker_run(runtime, monkeypatch)
 
-    runtime._build_container(conversation_id)
+    _, command, _ = _build_container(
+        runtime, monkeypatch, conversation_id
+    )
 
     persistence = runtime.provisioning.runtime_dir(conversation_id) / "persistence"
-    assert f"{persistence}:/var/openhands/.openhands" in mounts(commands[0][0])
+    assert f"{persistence}:/var/openhands/.openhands" in mounts(command)
     assert not (persistence / ".cache").exists()
     assert_kept(kept)
 
@@ -1351,11 +1358,11 @@ def test_container_writes_no_core_dumps(tmp_path, monkeypatch):
     runtime = registry(tmp_path, monkeypatch)
     conversation_id = uuid4()
     runtime.provisioning.create(conversation_id)
-    commands = capture_docker_run(runtime, monkeypatch)
 
-    runtime._build_container(conversation_id)
+    _, command, _ = _build_container(
+        runtime, monkeypatch, conversation_id
+    )
 
-    command, _ = commands[0]
     assert ["--ulimit", "core=0"] == command[
         command.index("--ulimit") : command.index("--ulimit") + 2
     ]
@@ -1408,11 +1415,11 @@ def test_container_options_override_the_host_limits(
     conversation_id = uuid4()
     identity = runtime.provisioning.create(conversation_id)
     runtime.provisioning.save(identity.model_copy(update={"container": options}))
-    commands = capture_docker_run(runtime, monkeypatch)
 
-    runtime._build_container(conversation_id)
+    _, command, env = _build_container(
+        runtime, monkeypatch, conversation_id
+    )
 
-    command, env = commands[0]
     assert ["--memory", memory] == command[
         command.index("--memory") : command.index("--memory") + 2
     ]
