@@ -6,6 +6,7 @@ same in a local server and in a runtime's server. They only use read routes.
 """
 
 import re
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
@@ -13,6 +14,7 @@ import httpx
 
 from openhands.sdk.conversation.types import (
     CONVERSATION_MENTION_SCHEME,
+    PULL_REQUESTS_TAG_KEY,
     conversation_mention,
 )
 from openhands.sdk.logger import get_logger
@@ -56,6 +58,49 @@ _MENTION_OR_ID = re.compile(
     r"[0-9a-fA-F]{4}-?[0-9a-fA-F]{12})"
 )
 
+_PULL_REQUEST_URL = re.compile(
+    r"(?:https?://)?github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)(?:[/?#]\S*)?",
+    re.IGNORECASE,
+)
+_PULL_REQUEST_REF = re.compile(r"(?:(?:([\w.-]+)/([\w.-]+))?#)?(\d+)")
+
+
+@dataclass(frozen=True)
+class PullRequest:
+    """A pull request to look for: ``repo`` (``owner/repo``) and ``number``,
+    or only a ``number``, which matches it in any repository."""
+
+    number: int
+    repo: str | None = None
+
+    @classmethod
+    def parse(cls, text: str) -> "PullRequest | None":
+        """From a pull request URL, ``owner/repo#number``, ``#number`` or a
+        bare number; None for anything else."""
+        text = text.strip()
+        match = _PULL_REQUEST_URL.fullmatch(text) or _PULL_REQUEST_REF.fullmatch(text)
+        if match is None:
+            return None
+        owner, repo, number = match.groups()
+        return cls(int(number), f"{owner}/{repo}" if owner else None)
+
+    def matches(self, ref: str) -> bool:
+        """Whether ``ref``, an ``owner/repo#number`` from a ``prs`` tag, is
+        this pull request. GitHub names are case-insensitive."""
+        repo, _, number = ref.strip().rpartition("#")
+        return number == str(self.number) and (
+            self.repo is None or repo.lower() == self.repo.lower()
+        )
+
+    def __str__(self) -> str:
+        return f"{self.repo}#{self.number}" if self.repo else f"#{self.number}"
+
+
+def _opened(item: dict[str, Any], pull_request: PullRequest) -> list[str]:
+    """The refs in a conversation's ``prs`` tag that are ``pull_request``."""
+    tag = (item.get("tags") or {}).get(PULL_REQUESTS_TAG_KEY) or ""
+    return [ref for ref in tag.split(",") if pull_request.matches(ref)]
+
 
 def _get(client: httpx.Client, path: str, **params: Any) -> Any:
     response = client.get(
@@ -84,7 +129,8 @@ def _error(text: str) -> ConversationMentionsObservation:
 class FindConversationsExecutor(
     ToolExecutor[FindConversationsAction, ConversationMentionsObservation]
 ):
-    """List the user's conversations whose titles hold every query word."""
+    """List the user's conversations whose titles hold every query word and,
+    when asked, that opened a given pull request."""
 
     def __init__(
         self,
@@ -113,7 +159,15 @@ class FindConversationsExecutor(
         conversation: "LocalConversation | None" = None,  # noqa: ARG002
     ) -> ConversationMentionsObservation:
         words = action.query.lower().split()
-        found: list[dict[str, Any]] = []
+        pull_request: PullRequest | None = None
+        if action.pull_request.strip():
+            pull_request = PullRequest.parse(action.pull_request)
+            if pull_request is None:
+                return _error(
+                    f"{action.pull_request!r} is not a pull request URL, "
+                    "owner/repo#number or number."
+                )
+        found: list[tuple[dict[str, Any], list[str]]] = []
         page_id: str | None = None
         try:
             with self._client() as client:
@@ -131,8 +185,11 @@ class FindConversationsExecutor(
                         ):
                             continue
                         title = (item.get("title") or "").lower()
-                        if all(word in title for word in words):
-                            found.append(item)
+                        if not all(word in title for word in words):
+                            continue
+                        opened = _opened(item, pull_request) if pull_request else []
+                        if pull_request is None or opened:
+                            found.append((item, opened))
                     page_id = page.get("next_page_id")
                     if len(found) >= action.limit or not page_id:
                         break
@@ -143,19 +200,26 @@ class FindConversationsExecutor(
             )
 
         found = found[: action.limit]
-        query = action.query.strip()
+        criteria = []
+        if query := action.query.strip():
+            criteria.append(f"whose title matches {query!r}")
+        if pull_request is not None:
+            criteria.append(f"that opened pull request {pull_request}")
+        subject = " and ".join(criteria)
         if not found:
-            return ConversationMentionsObservation.from_text(
-                f"No conversation title matches {query!r}."
-                if query
+            text = (
+                f"No conversation {subject}."
+                if subject
                 else "There are no other conversations."
             )
-        heading = (
-            f"Conversations whose title matches {query!r}"
-            if query
-            else "Latest conversations"
-        )
-        lines = [_conversation_line(item) for item in found]
+            if pull_request is not None:
+                text += (
+                    " Only conversations that record the pull requests their "
+                    "agent opens, such as project conversations, have them."
+                )
+            return ConversationMentionsObservation.from_text(text)
+        heading = f"Conversations {subject}" if subject else "Latest conversations"
+        lines = [_conversation_line(item, opened) for item, opened in found]
         return ConversationMentionsObservation.from_text(
             f"{heading}, newest activity first:\n" + "\n".join(lines)
         )
@@ -265,11 +329,12 @@ def _same_id(value: Any, own_id: UUID) -> bool:
         return False
 
 
-def _conversation_line(item: dict[str, Any]) -> str:
+def _conversation_line(item: dict[str, Any], opened: list[str]) -> str:
     mention = conversation_mention(item.get("title"), item["id"])
     status = item.get("execution_status") or "unknown"
     updated = str(item.get("updated_at") or "")[:16].replace("T", " ")
-    return f"- {mention}: {status}, last active {updated} UTC"
+    line = f"- {mention}: {status}, last active {updated} UTC"
+    return line + (f", opened {', '.join(opened)}" if opened else "")
 
 
 def _message_line(event: dict[str, Any], edited: str | None = None) -> str | None:

@@ -29,12 +29,15 @@ from openhands.tools.conversation_mentions.impl import (
 SERVER = "http://server"
 
 
-def _info(title: str | None, status: str = "finished") -> dict[str, Any]:
+def _info(
+    title: str | None, status: str = "finished", prs: str | None = None
+) -> dict[str, Any]:
     return {
         "id": str(uuid4()),
         "title": title,
         "execution_status": status,
         "updated_at": "2026-11-14T09:30:12.5",
+        "tags": {"prs": prs} if prs else {},
     }
 
 
@@ -106,7 +109,87 @@ def test_find_says_when_nothing_matches():
     result = executor(FindConversationsAction(query="export"))
 
     assert not result.is_error
-    assert result.text == "No conversation title matches 'export'."
+    assert result.text == "No conversation whose title matches 'export'."
+
+
+@pytest.mark.parametrize(
+    "pull_request",
+    [
+        "https://github.com/OpenHands/software-agent-sdk/pull/7546",
+        "https://github.com/openhands/software-agent-sdk/pull/7546/files",
+        "OpenHands/software-agent-sdk#7546",
+        "#7546",
+        "7546",
+    ],
+)
+def test_find_by_the_pull_request_a_conversation_opened(pull_request):
+    opener = _info(
+        "Record PRs opened through the API",
+        "idle",
+        prs="OpenHands/software-agent-sdk#7540,OpenHands/software-agent-sdk#7546",
+    )
+    other = _info("Unrelated", prs="OpenHands/OpenHands#75460")
+    executor, _ = _find([[other, _info("No PRs"), opener]])
+
+    result = executor(FindConversationsAction(pull_request=pull_request))
+
+    assert not result.is_error
+    hex_id = UUID(opener["id"]).hex
+    assert f"(conversation:{hex_id}): idle" in result.text
+    assert result.text.endswith(", opened OpenHands/software-agent-sdk#7546")
+    assert result.text.count("conversation:") == 1
+
+
+def test_find_by_pull_request_keeps_to_its_repository():
+    same_number = _info("Other repo", prs="OpenHands/OpenHands#7546")
+    executor, _ = _find([[same_number]])
+
+    by_repo = executor(
+        FindConversationsAction(pull_request="OpenHands/software-agent-sdk#7546")
+    )
+    by_number = executor(FindConversationsAction(pull_request="7546"))
+
+    assert by_repo.text.startswith(
+        "No conversation that opened pull request OpenHands/software-agent-sdk#7546."
+    )
+    assert "project conversations" in by_repo.text
+    assert UUID(same_number["id"]).hex in by_number.text
+
+
+def test_find_by_pull_request_and_title_needs_both():
+    fix = _info("Fix the export", prs="a/b#1")
+    docs = _info("Docs for the export", prs="a/b#2")
+    executor, _ = _find([[fix, docs]])
+
+    result = executor(FindConversationsAction(query="export", pull_request="a/b#2"))
+
+    assert result.text.startswith(
+        "Conversations whose title matches 'export' and that opened pull "
+        "request a/b#2, newest activity first:"
+    )
+    assert "Docs for the export" in result.text
+    assert "Fix the export" not in result.text
+
+
+@pytest.mark.parametrize(
+    "pull_request",
+    [
+        "the export PR",
+        "a/b",
+        "a/repo2",
+        "https://x.dev/1",
+        "https://github.com/a/b/pull/42abc",
+        "https://othergithub.com/a/b/pull/42",
+    ],
+)
+def test_find_needs_a_pull_request_it_can_read(pull_request):
+    executor, seen = _find([[_info("x")]])
+
+    result = executor(FindConversationsAction(pull_request=pull_request))
+
+    assert result.is_error
+    assert "is not a pull request URL" in result.text
+    assert not seen
 
 
 def test_find_reports_a_server_error():

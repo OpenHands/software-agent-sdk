@@ -11,7 +11,12 @@ other tool (an agent profile's `tools`, or `--tools` here): neither is in the
 standard set, so an agent has them only when the user picks them.
 `find_conversations` lists the user's conversations on this server whose title
 holds every query word, newest activity first, each as a mention with its
-status and last activity; the conversation itself is left out.
+status and last activity; the conversation itself is left out. Given a
+`pull_request` (a URL, `owner/repo#number` or a bare number) it lists only the
+conversations whose `prs` tag holds that pull request, an exact match, case
+aside for owner and repo; a bare number matches it in any repository. The
+server records `prs` on project members (F36); on any other conversation it is
+an ordinary client tag.
 `read_conversation` gives the latest messages and `finish` texts of a
 conversation named by a mention or an id, oldest first, without tool calls; an
 agent message edited with `edit_message` (F39) reads as its latest edit,
@@ -33,13 +38,17 @@ Routes: none of its own (the catalog is F27's; the tools read routes mapped in F
 - `F38.catalog`: `GET /api/tools/catalog` lists `find_conversations` and `read_conversation` as `user_selectable`, with a description, and not `in_default_set`.
 - `F38.picked`: no conversation gets either tool unasked (the standard set leaves them out, `F38.catalog`, and no switch adds them); one started naming them has both. `GET /api/settings/experimental` lists no `conversation_mentions` switch.
 - `F38.find`: an agent asked which conversation is about a topic calls `find_conversations` and its answer holds that conversation's mention, `(conversation:<hex>)`.
+- `F38.find-pr`: an agent asked which conversation opened a pull request,
+  given its URL, calls `find_conversations` with `pull_request`, and its answer
+  holds the mention of the conversation whose `prs` tag holds it, not one that
+  opened another pull request with the same number.
 - `F38.read`: an agent given a mention in the user's message and asked what that conversation concluded calls `read_conversation`, whose result holds the other conversation's message text.
 - `F38.read-only`: reading a conversation adds no event to it and leaves its status as it was.
 
 ## How to get to it (agent POV)
 
 - Agent tools (registered by the agent-server, not in the standard set):
-  `find_conversations` `{"query"?, "limit"?}` and
+  `find_conversations` `{"query"?, "pull_request"?, "limit"?}` and
   `read_conversation` `{"conversation", "limit"?}` from
   `openhands.tools.conversation_mentions`. A client picks them by name in the
   agent's `tools`; ACP agents run their own tools.
@@ -90,6 +99,31 @@ Preconditions:
   ```
   The tool's result lists the target as a mention, and the agent's answer
   (a plain message or its `finish`) repeats it as a link.
+- **Model-backed: the agent finds a conversation by its pull request (`F38.find-pr`).**
+  Needs: `llm`
+  Requires: `F38.picked`
+  ```sh
+  control-agent-server api PATCH "/api/conversations/$TARGET" \
+    --json '{"tags":{"prs":"qa-f38/qa-repo#40,qa-f38/qa-repo#41"}}' --expect 200
+  DECOY=$(control-agent-server conversation start --no-autotitle --tools none --title 'QA_F38 Decoy' --print-id)
+  control-agent-server api PATCH "/api/conversations/$DECOY" \
+    --json '{"tags":{"prs":"qa-f38/other-repo#41"}}' --expect 200
+  FP=$(control-agent-server conversation start --no-autotitle --tools find_conversations --print-id)
+  control-agent-server conversation send "$FP" --wait --timeout 300 \
+    --text 'Which of my conversations opened https://github.com/qa-f38/qa-repo/pull/41 ? Link it in your answer.'
+  control-agent-server conversation events "$FP" --kinds ActionEvent --contains pull_request --expect-min 1 \
+    --save F38.find-pr/call
+  control-agent-server conversation events "$FP" --kinds ObservationEvent \
+    --contains "conversation:$TARGET_HEX" --expect-min 1 --save F38.find-pr/observation
+  control-agent-server conversation events "$FP" --kinds ObservationEvent \
+    --contains "$(printf %s "$DECOY" | tr -d -)" --expect-count 0
+  control-agent-server conversation events "$FP" --kinds MessageEvent,ActionEvent \
+    --contains "(conversation:$TARGET_HEX)" --expect-min 1 --save F38.find-pr/answer
+  ```
+  The target's tag is set by hand here, as any client may on a conversation
+  outside a project; F36's `F36.pull-requests` shows the server recording it
+  for a project member. The decoy opened #41 in another repository, so the
+  tool leaves it out.
 - **Model-backed: the agent reads a mentioned conversation (`F38.read`, `F38.read-only`).**
   Needs: `llm`
   Requires: `F38.picked`
@@ -108,7 +142,11 @@ Preconditions:
 
 ## Gotchas
 
-- `find_conversations` matches words in titles only. A conversation started
+- `find_conversations` matches words in titles, and pull requests only
+  through the `prs` tag: a conversation outside a project that opened a pull
+  request has no such tag unless a client set it, so the tool cannot find it
+  by that pull request.
+- A `query` matches words in titles only. A conversation started
   with `--no-autotitle` and no `--title` has no title, so it lists as
   `untitled conversation` and never matches a query.
 - The tools reach their server through `OH_INTERNAL_SERVER_URL`, which the
