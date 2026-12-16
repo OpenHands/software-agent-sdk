@@ -103,13 +103,14 @@ class ApplyPatchExecutor(ToolExecutor[ApplyPatchAction, ApplyPatchObservation]):
                     crlf_paths.add(path)
                 return content
 
-        def write(fp: Path, content: str, newline: str | None) -> None:
+        def write(fp: Path, content: str, newline: str) -> None:
             fp.parent.mkdir(parents=True, exist_ok=True)
             with open(fp, "w", encoding="utf-8", newline=newline) as f:
                 f.write(content)
 
         def write_file(path: str, content: str) -> None:
-            newline = "\r\n" if path in crlf_paths else None
+            # "\n" (not None) so Windows text mode does not translate to CRLF.
+            newline = "\r\n" if path in crlf_paths else "\n"
             pending.append(partial(write, self._resolve_path(path), content, newline))
 
         def remove_file(path: str) -> None:

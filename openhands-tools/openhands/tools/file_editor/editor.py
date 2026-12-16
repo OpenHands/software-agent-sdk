@@ -520,7 +520,8 @@ class FileEditor:
             encoding = default
 
         # file_text uses "\n", as read_file returns it; keep a CRLF file CRLF.
-        newline = "\r\n" if path.exists() and _uses_crlf(path) else None
+        # "\n" (not None) so Windows text mode does not translate to CRLF.
+        newline = "\r\n" if path.exists() and _uses_crlf(path) else "\n"
         with self._temp_file(path, file_text, encoding, newline) as tmp_path:
             # Preserve the original file's permission bits when it already exists.
             if path.exists():
