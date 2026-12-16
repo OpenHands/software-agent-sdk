@@ -1668,12 +1668,25 @@ class EventService:
             if actions:
                 batch_id = actions[-1].llm_response_id
                 action_ids = {action.id for action in actions}
-                # Replayed observations can reference a replaced action ID.
-                dangling_calls = {
-                    (event.tool_call_id, event.tool_name)
+                # A late result may belong to an older attempt that reused
+                # the same call ID. Only look beyond the window in that case.
+                outside = [
+                    event
                     for event in branch
                     if isinstance(event, (ObservationEvent, UserRejectObservation))
                     and event.action_id not in action_ids
+                ]
+                if outside and parent_id:
+                    action_ids.update(
+                        event.id
+                        for event in state.events.walk_back(parent_id)
+                        if isinstance(event, ActionEvent)
+                    )
+                # Replayed observations can reference a replaced action ID.
+                dangling_calls = {
+                    (event.tool_call_id, event.tool_name)
+                    for event in outside
+                    if event.action_id not in action_ids
                 }
                 interrupted = [
                     action
