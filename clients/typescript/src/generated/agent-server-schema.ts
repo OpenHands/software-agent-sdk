@@ -11409,6 +11409,14 @@ export type MetricsSnapshot = {
    */
   accumulated_token_usage?: TokenUsage | null;
   /**
+   * Cost By Currency
+   *
+   * `accumulated_cost` split by ISO 4217 currency code. Costs priced by the SDK are US dollars; an ACP agent reports its own currency. With more than one entry, `accumulated_cost` adds up amounts in different currencies and has no unit: read this instead.
+   */
+  cost_by_currency?: {
+    [key: string]: number;
+  };
+  /**
    * Max Budget Per Task
    *
    * Maximum budget per task
