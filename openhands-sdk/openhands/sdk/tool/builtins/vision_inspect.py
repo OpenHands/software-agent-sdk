@@ -64,15 +64,25 @@ _SECTION_LABEL_PATTERN = "|".join(
     re.escape(alias) for alias in sorted(_SECTION_ALIASES, key=len, reverse=True)
 )
 
-_SECTION_HEADING_RE = re.compile(
-    r"^\s*"
-    r"(?P<prefix>#{1,6}\s+|(?:[-*]|\d+\.)\s+)?"
-    r"(?P<open>\*{1,2}|_{1,2})?"
-    rf"(?P<label>{_SECTION_LABEL_PATTERN})"
-    r"(?:\s*(?P<colon_in>:))?"
-    r"(?P<close>\*{1,2}|_{1,2})?"
-    r"(?:\s*(?P<colon_out>:))?"
-    r"(?P<rest>.*)$",
+_HEADING_PREFIX_PATTERN = r"^\s*(?P<prefix>#{1,6}\s+|(?:[-*]|\d+\.)\s+)?"
+
+_EMPHASIZED_SECTION_HEADING_RE = re.compile(
+    _HEADING_PREFIX_PATTERN
+    + r"(?P<open>\*{1,2}|_{1,2})"
+    + rf"(?P<label>{_SECTION_LABEL_PATTERN})"
+    + r"(?:"
+    + r"\s*(?P<colon_in>:)(?P=open)"
+    + r"|(?P=open)(?:\s*(?P<colon_out>:))?"
+    + r")"
+    + r"(?P<rest>.*)$",
+    re.IGNORECASE,
+)
+
+_PLAIN_SECTION_HEADING_RE = re.compile(
+    _HEADING_PREFIX_PATTERN
+    + rf"(?P<label>{_SECTION_LABEL_PATTERN})"
+    + r"(?:\s*(?P<colon>:))?"
+    + r"(?P<rest>.*)$",
     re.IGNORECASE,
 )
 
@@ -92,26 +102,25 @@ _VISION_SYSTEM_PROMPT = (
 
 
 def _match_section_heading(line: str) -> tuple[str, str] | None:
-    match = _SECTION_HEADING_RE.match(line)
+    if (match := _EMPHASIZED_SECTION_HEADING_RE.match(line)) is not None:
+        raw_rest = match.group("rest")
+        if match.group("colon_in") and raw_rest.startswith(match.group("open")[0]):
+            return None
+        has_colon = bool(match.group("colon_in") or match.group("colon_out"))
+        rest = raw_rest.strip()
+        if not has_colon and rest:
+            return None
+        return _SECTION_ALIASES[match.group("label").lower()], rest
+
+    match = _PLAIN_SECTION_HEADING_RE.match(line)
     if match is None:
         return None
-    open_mark = match.group("open") or ""
-    close_mark = match.group("close") or ""
-    if open_mark != close_mark:
-        return None
-    colon_in = bool(match.group("colon_in"))
-    colon_out = bool(match.group("colon_out"))
-    if colon_in and colon_out:
-        return None
-    has_colon = colon_in or colon_out
     rest = match.group("rest").strip()
-    if not has_colon:
+    if not match.group("colon"):
         prefix = match.group("prefix") or ""
-        is_md_heading = prefix.lstrip().startswith("#")
-        if rest or not (is_md_heading or open_mark):
+        if rest or not prefix.lstrip().startswith("#"):
             return None
-    canonical = _SECTION_ALIASES[match.group("label").lower()]
-    return canonical, rest
+    return _SECTION_ALIASES[match.group("label").lower()], rest
 
 
 def _trim_blank_lines(lines: Sequence[str]) -> str:

@@ -512,3 +512,92 @@ def test_vision_inspect_preserves_placeholder_only_reply_as_interpretation(
     assert "Paraphrased" not in llm_text
     assert f"Interpretation:\n{expected_body}" in rendered
     assert f"Interpretation:\n{expected_body}" in llm_text
+
+
+@pytest.mark.parametrize(
+    ("vision_reply", "expected_visible", "expected_interpretation"),
+    [
+        (
+            "Visible text: :8080\nInterpretation: The server listens on port 8080.",
+            ":8080",
+            "The server listens on port 8080.",
+        ),
+        (
+            "Visible text: Upload complete\nInterpretation: :8080 is bound.",
+            "Upload complete",
+            ":8080 is bound.",
+        ),
+        (
+            "**Visible text:** :wq\n**Interpretation:** Vim is quitting and saving.",
+            ":wq",
+            "Vim is quitting and saving.",
+        ),
+        (
+            "**Visible text**: :root { --fg: #000; }\n"
+            "**Interpretation**: CSS custom property declaration.",
+            ":root { --fg: #000; }",
+            "CSS custom property declaration.",
+        ),
+        (
+            "Visible text: ::1\nInterpretation: IPv6 loopback address.",
+            "::1",
+            "IPv6 loopback address.",
+        ),
+        (
+            "Visible text:__init__.py\nInterpretation: Python package initializer.",
+            "__init__.py",
+            "Python package initializer.",
+        ),
+        (
+            "Visible text:**Upload complete**\nInterpretation: Bold status message.",
+            "**Upload complete**",
+            "Bold status message.",
+        ),
+        (
+            "**Visible text:**__init__.py\n**Interpretation**:__main__.py",
+            "__init__.py",
+            "__main__.py",
+        ),
+    ],
+)
+def test_vision_inspect_preserves_inline_colon_and_emphasis_bodies(
+    monkeypatch,
+    vision_reply: str,
+    expected_visible: str,
+    expected_interpretation: str,
+):
+    observation, _ = _run_vision_inspect(monkeypatch, vision_reply)
+
+    assert not observation.is_error
+    rendered = observation.visualize.plain
+    llm_text = "".join(content_to_str(observation.to_llm_content))
+
+    expected_visible_block = f"Visible text:\n{expected_visible}"
+    expected_interp_block = f"Interpretation:\n{expected_interpretation}"
+    assert expected_visible_block in rendered
+    assert expected_interp_block in rendered
+    assert rendered.index("Visible text:") < rendered.index("Interpretation:")
+    assert expected_visible_block in llm_text
+    assert expected_interp_block in llm_text
+
+
+@pytest.mark.parametrize(
+    "malformed_reply",
+    [
+        "*Visible text:** Upload complete",
+        "**Visible text:* Upload complete",
+        "*Visible text**: Upload complete",
+        "**Interpretation** of results: Pending",
+    ],
+)
+def test_vision_inspect_ignores_mismatched_emphasis_headings(
+    monkeypatch, malformed_reply: str
+):
+    observation, _ = _run_vision_inspect(monkeypatch, malformed_reply)
+
+    assert not observation.is_error
+    rendered = observation.visualize.plain
+    llm_text = "".join(content_to_str(observation.to_llm_content))
+    assert "Visible text:\n" not in rendered
+    assert f"Interpretation:\n{malformed_reply}" in rendered
+    assert llm_text == f"Interpretation:\n{malformed_reply}"
