@@ -66,64 +66,30 @@ def _ready_to_condense(state: ConversationState) -> bool:
     return not state.get_unmatched_actions(state.active_branch())
 
 
-def _emit(
-    result: View | Condensation,
-    view: View,
-    condenser: CondenserBase,
-    on_event: ConversationCallbackType,
-) -> bool:
-    if isinstance(result, Condensation):
-        on_event(result)
-        return True
-    if result is not view:
-        # The event log is the source of truth for what the agent sees. A
-        # condenser that rewrites history has to say so with a Condensation
-        # event; a different View returned here is not persisted anywhere.
-        logger.warning(
-            "%s.condense() returned a new View instead of a Condensation; "
-            "the agent reads state.view, so return a Condensation to change "
-            "the history it sees.",
-            type(condenser).__name__,
-        )
-    return False
-
-
 def condense_if_needed(
     state: ConversationState,
     agent: AgentBase,
-    on_event: ConversationCallbackType,
-) -> bool:
-    """Let the condenser look at the event log before the next agent step.
-
-    Returns ``True`` when a ``Condensation`` was appended. The run loop treats
-    that as the whole step, exactly as ``Agent.step()`` used to return early
-    after emitting it.
-    """
+) -> View | Condensation | None:
+    """Return a view for this step, an event to append, or None to skip."""
     condenser = _active_condenser(agent)
     if condenser is None or not _ready_to_condense(state):
-        return False
+        return None
     # Resolve the routed context window before the condenser picks a token
     # target, so a routed model's real limit drives the first condensation.
     agent.llm.resolve_runtime_metadata()
-    view = state.view
-    return _emit(
-        condenser.condense(view, agent_llm=agent.llm), view, condenser, on_event
-    )
+    return condenser.condense(state.view, agent_llm=agent.llm)
 
 
 async def acondense_if_needed(
     state: ConversationState,
     agent: AgentBase,
-    on_event: ConversationCallbackType,
-) -> bool:
+) -> View | Condensation | None:
     """Async variant of :func:`condense_if_needed`."""
     condenser = _active_condenser(agent)
     if condenser is None or not _ready_to_condense(state):
-        return False
+        return None
     await agent.llm.aresolve_runtime_metadata()
-    view = state.view
-    result = await condenser.acondense(view, agent_llm=agent.llm)
-    return _emit(result, view, condenser, on_event)
+    return await condenser.acondense(state.view, agent_llm=agent.llm)
 
 
 def request_condensation(

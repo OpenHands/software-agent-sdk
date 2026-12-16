@@ -2877,31 +2877,41 @@ class LocalConversation(BaseConversation):
                 queued.append(event.id)
         self._signal_pickup(queued[::-1])
 
-    def _run_one_step(self) -> None:
-        """One run-loop step: condense the event log if due, else an agent step.
+    _step_view: View | None = None
 
-        A condensation is a whole step on its own, so the next iteration's
-        agent step sees the condensed view.
-        """
-        if condense_if_needed(self._state, self.agent, self._on_event):
-            return
+    @property
+    def _agent_view(self) -> View:
+        return self._step_view if self._step_view is not None else self._state.view
+
+    @contextlib.contextmanager
+    def _agent_step_scope(self, view: View | None) -> Iterator[None]:
+        # A custom condenser can filter one request without changing the log.
+        self._step_view = view
         try:
-            self.agent.step(self, on_event=self._on_event, on_token=self._on_token)
+            yield
         except RECOVERABLE_BY_CONDENSATION as e:
             if not request_condensation(e, self._state, self.agent, self._on_event):
                 raise
+        finally:
+            self._step_view = None
+
+    def _run_one_step(self) -> None:
+        result = condense_if_needed(self._state, self.agent)
+        if isinstance(result, Condensation):
+            self._on_event(result)
+            return
+        with self._agent_step_scope(result):
+            self.agent.step(self, on_event=self._on_event, on_token=self._on_token)
 
     async def _arun_one_step(self) -> None:
-        """Async variant of :meth:`_run_one_step`."""
-        if await acondense_if_needed(self._state, self.agent, self._on_event):
+        result = await acondense_if_needed(self._state, self.agent)
+        if isinstance(result, Condensation):
+            self._on_event(result)
             return
-        try:
+        with self._agent_step_scope(result):
             await self.agent.astep(
                 self, on_event=self._on_event, on_token=self._on_token
             )
-        except RECOVERABLE_BY_CONDENSATION as e:
-            if not request_condensation(e, self._state, self.agent, self._on_event):
-                raise
 
     @observe(name="conversation.run")
     def run(self) -> None:

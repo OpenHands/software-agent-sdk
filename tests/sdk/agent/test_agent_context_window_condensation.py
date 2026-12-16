@@ -15,12 +15,19 @@ from openhands.sdk.conversation.condensation import (
 from openhands.sdk.conversation.exceptions import ConversationRunError
 from openhands.sdk.event import ActionEvent
 from openhands.sdk.event.condenser import Condensation, CondensationRequest
-from openhands.sdk.llm import LLM, MessageToolCall, ModelRuntimeMetadata, TextContent
+from openhands.sdk.llm import (
+    LLM,
+    Message,
+    MessageToolCall,
+    ModelRuntimeMetadata,
+    TextContent,
+)
 from openhands.sdk.llm.exceptions import (
     LLMContextWindowExceedError,
     LLMMalformedConversationHistoryError,
 )
 from openhands.sdk.llm.utils import runtime_metadata as rm
+from openhands.sdk.testing import TestLLM
 from openhands.sdk.tool.schema import Action
 
 
@@ -275,7 +282,7 @@ def test_condense_resolves_runtime_metadata_first():
     condenser = LimitRecordingCondenser()
     convo = _conversation(PreflightLLM(route_limit=262144), condenser)
 
-    assert condense_if_needed(convo.state, convo.agent, lambda e: None) is False
+    assert condense_if_needed(convo.state, convo.agent) is convo.state.view
     assert condenser.seen_limits == [262144]
 
 
@@ -284,7 +291,7 @@ async def test_acondense_resolves_runtime_metadata_first():
     condenser = LimitRecordingCondenser()
     convo = _conversation(PreflightLLM(route_limit=262144), condenser)
 
-    assert await acondense_if_needed(convo.state, convo.agent, lambda e: None) is False
+    assert await acondense_if_needed(convo.state, convo.agent) is convo.state.view
     assert condenser.seen_limits == [262144]
 
 
@@ -334,7 +341,31 @@ def test_no_condensation_while_actions_are_pending():
             llm_response_id="response_1",
         )
     )
-    seen: list = []
+    assert condense_if_needed(convo.state, convo.agent) is None
 
-    assert condense_if_needed(convo.state, convo.agent, seen.append) is False
-    assert seen == []
+
+class LatestInputCondenser(CondenserBase):
+    def condense(self, view: View, agent_llm: LLM | None = None) -> View:
+        return View(events=[view.events[0], view.events[-1]])
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_custom_view_applies_only_to_the_request(use_async):
+    reply = Message(role="assistant", content=[TextContent(text="answer")])
+    llm = TestLLM.from_messages([reply, reply])
+    convo = _conversation(llm, LatestInputCondenser())
+    try:
+        with patch.object(TestLLM, "completion", wraps=llm.completion) as completion:
+            for prompt in ("first prompt", "second prompt"):
+                convo.send_message(prompt)
+                if use_async:
+                    await convo.arun()
+                else:
+                    convo.run()
+
+        messages = completion.call_args.kwargs["messages"]
+        assert [m.role for m in messages] == ["system", "user"]
+        assert messages[-1].content[0].text == "second prompt"
+        assert len(convo.state.view.events) == 5
+    finally:
+        convo.close()
