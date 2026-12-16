@@ -2315,13 +2315,15 @@ class ACPAgent(AgentBase):
         # -- Cost recording ---------------------------------------------------
         # claude-agent-acp, codex-acp: report cost via UsageUpdate notification
         # gemini-cli: does not send UsageUpdate (cost derived from tokens below)
+        # A reported cost is the agent's word even when it did not move: a
+        # turn that cost nothing more must not get an estimate on top.
         cost_recorded = False
         if usage_update is not None and usage_update.cost is not None:
+            cost_recorded = True
             last_cost = self._client._last_cost_by_session.get(session_id, 0.0)
             delta = usage_update.cost.amount - last_cost
             if delta > 0:
-                metrics.add_cost(delta)
-                cost_recorded = True
+                metrics.add_cost(delta, currency=usage_update.cost.currency)
             self._client._last_cost_by_session[session_id] = usage_update.cost.amount
             self._client._last_cost = usage_update.cost.amount
 
@@ -2345,7 +2347,7 @@ class ACPAgent(AgentBase):
         # -- Cost derivation from tokens --------------------------------------
         # gemini-cli: no UsageUpdate cost, so derive from token counts using
         # LiteLLM's model pricing database (same source the proxy uses).
-        # claude-agent-acp, codex-acp: skipped since cost_recorded is True.
+        # claude-agent-acp, codex-acp: skipped since they reported a cost.
         if not cost_recorded and (input_tokens or output_tokens) and self.acp_model:
             cost = _estimate_cost_from_tokens(
                 self.acp_model, input_tokens, output_tokens
