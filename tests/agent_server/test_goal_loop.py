@@ -20,11 +20,12 @@ from openhands.sdk.agent import Agent
 from openhands.sdk.conversation.goal import GoalAsked, GoalController
 from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.event import MessageEvent
-from openhands.sdk.event.ask_user import find_pending_ask
 from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
+from openhands.sdk.event.user_input import find_pending_user_input
 from openhands.sdk.llm import LLM, Message, MessageToolCall, TextContent
 from openhands.sdk.testing import TestLLM
 from openhands.sdk.tool import Tool
+from openhands.sdk.user_input import UserInputAnswer
 from openhands.sdk.workspace import LocalWorkspace
 from openhands.tools.ask_user import AskUserTool
 from tests.tools.ask_user.test_ask_user import QUESTION
@@ -880,26 +881,31 @@ async def test_goal_resume_waits_for_a_real_answer(
     try:
         await event_service.start_goal_loop("Ship the fix", judge_llm=judge)
         await asyncio.wait_for(event_service._goal_loop_task, timeout=15)
-        pending = find_pending_ask(conversation.state.events)
+        pending = find_pending_user_input(conversation.state.events)
         assert pending is not None
         with pytest.raises(ValueError, match="pending_ask"):
             await event_service.resume_goal_loop(judge_llm=judge)
-        assert find_pending_ask(conversation.state.events) == pending
+        assert find_pending_user_input(conversation.state.events) == pending
 
         await event_service.send_message(
             Message(role="user", content=[TextContent(text="Synthetic goal nudge")]),
             _from_goal_loop=True,
         )
-        assert find_pending_ask(conversation.state.events) == pending
+        assert find_pending_user_input(conversation.state.events) == pending
 
         if answer_in_chat:
             message = Message(role="user", content=[TextContent(text="Use the flag")])
         else:
-            _, message = conversation.answer_ask(pending.ask_id, option_index=0)
+            assert pending.choice is not None
+            first = pending.choice.options[0].const
+            _, message = conversation.answer_user_input(
+                pending.request_id,
+                UserInputAnswer(action="accept", content={"choice": first}),
+            )
         await event_service.send_message(message)
         await event_service.resume_goal_loop(judge_llm=judge)
         await asyncio.wait_for(event_service._goal_loop_task, timeout=15)
-        assert find_pending_ask(conversation.state.events) is None
+        assert find_pending_user_input(conversation.state.events) is None
         assert event_service._goal_loop_outcome is not None
         assert event_service._goal_loop_outcome.status == "complete"
     finally:
