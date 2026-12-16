@@ -518,7 +518,7 @@ Preconditions:
   the key to VS Code only when it is running (`set_connection_token`), and a
   server that is not running advertises no URL, like the keyed boot of
   `F16.vscode-url-not-running`.
-- **Docker-mode root and the cookie (`F16.docker-root-cookie`), known bug.**
+- **Docker-mode root and the cookie (`F16.docker-root-cookie`).**
   A second server with `OH_CONVERSATION_RUNTIME=docker`. Translated: no
   Docker daemon is needed, because the route table and its auth groups are
   fixed at startup (which only warns that it cannot list containers), and an
@@ -530,19 +530,15 @@ Preconditions:
   control-agent-server api GET "/api/conversations/$Z/workspace/" --run "$DK" --expect 404 --check detail eq 'Conversation not found'
   control-agent-server api GET "/api/conversations/$Z/workspace" --run "$DK" --expect 404 --check detail eq 'Conversation not found'
   control-agent-server api GET "/api/conversations/$Z/workspace/" --run "$DK" --auth none --expect 401
+  control-agent-server api GET "/api/conversations/$Z/workspace" --run "$DK" --auth none --expect 401
   control-agent-server api POST /api/auth/workspace-session --run "$DK" --jar qa-f16-docker --expect 204
   control-agent-server api GET "/api/conversations/$Z/workspace/" --run "$DK" --auth none --jar qa-f16-docker --expect 404 --save F16.docker-root-cookie/slash
-  control-agent-server api GET "/api/conversations/$Z/workspace" --run "$DK" --auth none --jar qa-f16-docker --expect 404 --save F16.docker-root-cookie/slashless  # bug: status eq 401
+  control-agent-server api GET "/api/conversations/$Z/workspace" --run "$DK" --auth none --jar qa-f16-docker --expect 404 --save F16.docker-root-cookie/slashless
   control-agent-server stop --run "$DK"
   ```
-  With the header both forms reach the Docker routes (404); with nothing,
-  `workspace/` is 401. With only the
-  cookie, `workspace/` passes the workspace auth group (404), but the
-  slashless `workspace` answers 401: `docker_workspace_router` only defines
-  `/{conversation_id}/workspace/{file_path:path}`, so the root falls into the
-  header-only conversation proxy. In local mode the slashless root accepts
-  the cookie (`F16.auth`). Clients that use the trailing slash (the
-  TypeScript client does) are not affected.
+  Both root spellings reach the Docker routes (404 for the unknown
+  conversation) with the header or with the workspace cookie alone.
+  Without either credential both requests are refused (401).
 - **VS Code actually running (`F16.vscode-running`).**
   Needs: `vscode`
 
