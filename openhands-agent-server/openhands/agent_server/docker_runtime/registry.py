@@ -823,7 +823,7 @@ class DockerConversationRegistry(ConversationRegistry):
             f"{_OWNER_LABEL}={self.owner}",
             "--name",
             f"agent-server-conversation-{uuid4()}",
-            "-p",__init
+            "-p",
             "127.0.0.1::8000",
             *flags,
             self.config.conversation_image,
