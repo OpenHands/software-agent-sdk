@@ -11406,6 +11406,14 @@ export type MetricsSnapshot = {
    */
   accumulated_token_usage?: TokenUsage | null;
   /**
+   * Cost By Currency
+   *
+   * `accumulated_cost` split by ISO 4217 currency code. Costs priced by the SDK are US dollars; an ACP agent reports its own currency. With more than one entry, `accumulated_cost` adds up amounts in different currencies and has no unit: read this instead.
+   */
+  cost_by_currency?: {
+    [key: string]: number;
+  };
+  /**
    * Max Budget Per Task
    *
    * Maximum budget per task
@@ -12797,6 +12805,113 @@ export type ProjectConversationSummary = {
    * Updated At
    */
   updated_at?: string | null;
+};
+
+/**
+ * PromptEnhancementAvailabilityResponse
+ */
+export type PromptEnhancementAvailabilityResponse = {
+  /**
+   * Available
+   */
+  available: boolean;
+  code?: PromptEnhancementErrorCode | null;
+  /**
+   * Message
+   */
+  message?: string | null;
+};
+
+/**
+ * PromptEnhancementError
+ */
+export type PromptEnhancementError = {
+  code: PromptEnhancementErrorCode;
+  /**
+   * Message
+   */
+  message: string;
+};
+
+/**
+ * PromptEnhancementErrorCode
+ */
+export type PromptEnhancementErrorCode =
+  | 'empty_input'
+  | 'input_too_large'
+  | 'output_too_large'
+  | 'invalid_model_output'
+  | 'profile_not_found'
+  | 'profile_unavailable'
+  | 'unsupported_configuration'
+  | 'profile_store_timeout'
+  | 'enhancement_timeout'
+  | 'provider_error';
+
+/**
+ * PromptEnhancementParsingError
+ */
+export type PromptEnhancementParsingError = {
+  /**
+   * Detail
+   */
+  detail: string;
+};
+
+/**
+ * PromptEnhancementRequest
+ */
+export type PromptEnhancementRequest = {
+  /**
+   * Profile Name
+   *
+   * Name of a saved LLM profile; credentials stay on the server.
+   */
+  profile_name: string;
+  /**
+   * Text
+   *
+   * Draft text to improve, up to 20000 characters.
+   */
+  text: string;
+};
+
+/**
+ * PromptEnhancementResponse
+ */
+export type PromptEnhancementResponse = {
+  /**
+   * Enhanced Text
+   */
+  enhanced_text: string;
+};
+
+/**
+ * PromptEnhancementValidationDetail
+ */
+export type PromptEnhancementValidationDetail = {
+  /**
+   * Loc
+   */
+  loc: Array<string | number>;
+  /**
+   * Msg
+   */
+  msg: string;
+  /**
+   * Type
+   */
+  type: string;
+};
+
+/**
+ * PromptEnhancementValidationError
+ */
+export type PromptEnhancementValidationError = {
+  /**
+   * Detail
+   */
+  detail: Array<PromptEnhancementValidationDetail>;
 };
 
 /**
@@ -30685,6 +30800,99 @@ export type ValidateProfileApiProfilesNameValidatePostResponses = {
 
 export type ValidateProfileApiProfilesNameValidatePostResponse =
   ValidateProfileApiProfilesNameValidatePostResponses[keyof ValidateProfileApiProfilesNameValidatePostResponses];
+
+export type CheckPromptEnhancementAvailabilityApiPromptEnhancementAvailabilityNameGetData = {
+  body?: never;
+  path: {
+    /**
+     * Name
+     */
+    name: string;
+  };
+  query?: never;
+  url: '/api/prompt-enhancement/availability/{name}';
+};
+
+export type CheckPromptEnhancementAvailabilityApiPromptEnhancementAvailabilityNameGetErrors = {
+  /**
+   * Response 422 Check Prompt Enhancement Availability Api Prompt Enhancement Availability  Name  Get
+   *
+   * Unprocessable Content
+   */
+  422: PromptEnhancementError | PromptEnhancementValidationError;
+  /**
+   * Service Unavailable
+   */
+  503: PromptEnhancementError;
+};
+
+export type CheckPromptEnhancementAvailabilityApiPromptEnhancementAvailabilityNameGetError =
+  CheckPromptEnhancementAvailabilityApiPromptEnhancementAvailabilityNameGetErrors[keyof CheckPromptEnhancementAvailabilityApiPromptEnhancementAvailabilityNameGetErrors];
+
+export type CheckPromptEnhancementAvailabilityApiPromptEnhancementAvailabilityNameGetResponses = {
+  /**
+   * Successful Response
+   */
+  200: PromptEnhancementAvailabilityResponse;
+};
+
+export type CheckPromptEnhancementAvailabilityApiPromptEnhancementAvailabilityNameGetResponse =
+  CheckPromptEnhancementAvailabilityApiPromptEnhancementAvailabilityNameGetResponses[keyof CheckPromptEnhancementAvailabilityApiPromptEnhancementAvailabilityNameGetResponses];
+
+export type EnhancePromptApiPromptEnhancementEnhancePostData = {
+  body: PromptEnhancementRequest;
+  path?: never;
+  query?: never;
+  url: '/api/prompt-enhancement/enhance';
+};
+
+export type EnhancePromptApiPromptEnhancementEnhancePostErrors = {
+  /**
+   * Response 400 Enhance Prompt Api Prompt Enhancement Enhance Post
+   *
+   * Bad Request
+   */
+  400: PromptEnhancementError | PromptEnhancementParsingError;
+  /**
+   * Not Found
+   */
+  404: PromptEnhancementError;
+  /**
+   * Content Too Large
+   */
+  413: PromptEnhancementError;
+  /**
+   * Response 422 Enhance Prompt Api Prompt Enhancement Enhance Post
+   *
+   * Unprocessable Content
+   */
+  422: PromptEnhancementError | PromptEnhancementValidationError;
+  /**
+   * Bad Gateway
+   */
+  502: PromptEnhancementError;
+  /**
+   * Service Unavailable
+   */
+  503: PromptEnhancementError;
+  /**
+   * Gateway Timeout
+   */
+  504: PromptEnhancementError;
+};
+
+export type EnhancePromptApiPromptEnhancementEnhancePostError =
+  EnhancePromptApiPromptEnhancementEnhancePostErrors[keyof EnhancePromptApiPromptEnhancementEnhancePostErrors];
+
+export type EnhancePromptApiPromptEnhancementEnhancePostResponses = {
+  /**
+   * Successful Response
+   */
+  200: PromptEnhancementResponse;
+};
+
+export type EnhancePromptApiPromptEnhancementEnhancePostResponse =
+  EnhancePromptApiPromptEnhancementEnhancePostResponses[keyof EnhancePromptApiPromptEnhancementEnhancePostResponses];
 
 export type GetSettingsApiSettingsGetData = {
   body?: never;
