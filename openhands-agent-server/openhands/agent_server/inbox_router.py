@@ -150,7 +150,10 @@ def _page_id(item: InboxConversation) -> str:
 def _parse_page_id(page_id: str) -> tuple[datetime, str]:
     stamp, _, hex_id = page_id.rpartition("~")
     try:
-        return (datetime.fromisoformat(stamp), UUID(hex_id).hex)
+        timestamp = datetime.fromisoformat(stamp)
+        if timestamp.tzinfo is None:
+            raise ValueError("Missing timezone")
+        return (timestamp, UUID(hex_id).hex)
     except ValueError as error:
         raise Unprocessable(f"Invalid page_id: {page_id!r}") from error
 

@@ -239,11 +239,12 @@ async def test_a_page_follows_on_when_its_next_row_leaves_the_group(
 
 
 @pytest.mark.asyncio
-async def test_a_bad_page_id_is_refused(client, service, tmp_path):
+@pytest.mark.parametrize("page_id", ["not-a-cursor", "2026-12-01T10:00:00~" + "0" * 32])
+async def test_a_bad_page_id_is_refused(client, service, tmp_path, page_id):
     await _start(service, tmp_path, "idle")
 
     response = await client.get(
-        "/api/inbox", params={"group": "idle", "page_id": "not-a-cursor"}
+        "/api/inbox", params={"group": "idle", "page_id": page_id}
     )
 
     assert response.status_code == 422
