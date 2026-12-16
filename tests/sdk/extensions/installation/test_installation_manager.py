@@ -1,16 +1,20 @@
+import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from openhands.sdk.extensions.fetch import ExtensionFetchError
 from openhands.sdk.extensions.installation import (
+    InstallationInfo,
     InstallationInterface,
     InstallationManager,
     InstallationMetadata,
+    InstallationMetadataLoadError,
 )
 
 
@@ -257,6 +261,99 @@ def test_install_force_preserves_enabled_state(
     assert info.enabled is False
 
 
+def _write_stale_entry(installation_dir: Path, *, enabled: bool) -> None:
+    """Track ``mock-extension`` without its directory, as after a manual delete."""
+    with InstallationMetadata.open(installation_dir) as session:
+        session.extensions["mock-extension"] = InstallationInfo(
+            name="mock-extension",
+            source="local",
+            install_path=installation_dir / "mock-extension",
+            enabled=enabled,
+        )
+
+
+def test_install_keeps_a_stale_entrys_enabled_state_by_default(
+    manager: InstallationManager[MockExtension],
+    mock_extension_dir: Path,
+    installation_dir: Path,
+):
+    """A tracked entry whose directory went missing still decides ``enabled``."""
+    _write_stale_entry(installation_dir, enabled=False)
+
+    info = manager.install(str(mock_extension_dir))
+
+    assert info.enabled is False
+
+
+@pytest.fixture
+def disabled_by_default_manager(
+    installation_dir: Path,
+) -> InstallationManager[MockExtension]:
+    return InstallationManager(
+        installation_dir=installation_dir,
+        installation_interface=MockExtensionInstallationInterface(),
+        new_extensions_enabled=False,
+    )
+
+
+def test_new_extensions_disabled_records_a_new_install_disabled(
+    disabled_by_default_manager: InstallationManager[MockExtension],
+    mock_extension_dir: Path,
+    installation_dir: Path,
+):
+    info = disabled_by_default_manager.install(str(mock_extension_dir))
+
+    assert info.enabled is False
+    on_disk = InstallationMetadata.load_from_dir(installation_dir)
+    assert on_disk.extensions["mock-extension"].enabled is False
+
+
+def test_new_extensions_disabled_ignores_a_stale_entrys_enabled_state(
+    disabled_by_default_manager: InstallationManager[MockExtension],
+    mock_extension_dir: Path,
+    installation_dir: Path,
+):
+    """Without its directory the extension is not installed, so a leftover
+    ``enabled: true`` must not carry over to a new install."""
+    _write_stale_entry(installation_dir, enabled=True)
+
+    info = disabled_by_default_manager.install(str(mock_extension_dir))
+
+    assert info.enabled is False
+
+
+def test_new_extensions_disabled_keeps_state_on_force_reinstall(
+    disabled_by_default_manager: InstallationManager[MockExtension],
+    mock_extension_dir: Path,
+):
+    disabled_by_default_manager.install(str(mock_extension_dir))
+    assert disabled_by_default_manager.enable("mock-extension")
+
+    info = disabled_by_default_manager.install(str(mock_extension_dir), force=True)
+
+    assert info.enabled is True
+
+
+def test_new_extensions_disabled_records_discovered_directories_disabled(
+    disabled_by_default_manager: InstallationManager[MockExtension],
+    mock_extension_dir: Path,
+    installation_dir: Path,
+):
+    """Both listing and enable/disable discover untracked directories."""
+    disabled_by_default_manager.install(str(mock_extension_dir))
+    _write_mock_extension(installation_dir / "listed-ext", name="listed-ext")
+
+    listed = disabled_by_default_manager.list_installed()
+    _write_mock_extension(installation_dir / "toggled-ext", name="toggled-ext")
+    assert disabled_by_default_manager.enable("mock-extension")
+
+    assert {i.name: i.enabled for i in listed}["listed-ext"] is False
+    on_disk = InstallationMetadata.load_from_dir(installation_dir).extensions
+    assert on_disk["listed-ext"].enabled is False
+    assert on_disk["toggled-ext"].enabled is False
+    assert on_disk["mock-extension"].enabled is True
+
+
 # ============================================================================
 # Uninstall Tests
 # ============================================================================
@@ -453,6 +550,117 @@ def test_load_installed_skips_extension_that_fails_to_load(
     assert "Failed to load installed extension 'broken'" in caplog.text
 
 
+def test_load_installed_reconciles_without_writing_metadata(
+    manager: InstallationManager[MockExtension],
+    installation_dir: Path,
+    tmp_path: Path,
+):
+    """A deleted directory is skipped and a copied-in one is loaded, but only
+    ``list_installed()`` records either change."""
+    manager.install(str(_write_mock_extension(tmp_path / "kept", name="kept")))
+    manager.install(str(_write_mock_extension(tmp_path / "deleted", name="deleted")))
+    shutil.rmtree(installation_dir / "deleted")
+    _write_mock_extension(installation_dir / "copied-in", name="copied-in")
+    metadata_path = InstallationMetadata.get_metadata_path(installation_dir)
+    before = metadata_path.read_bytes()
+
+    extensions = manager.load_installed()
+
+    assert [extension.name for extension in extensions] == ["kept", "copied-in"]
+    assert metadata_path.read_bytes() == before
+
+
+def test_load_installed_with_corrupt_metadata_loads_directories_without_writing(
+    manager: InstallationManager[MockExtension],
+    mock_extension_dir: Path,
+    installation_dir: Path,
+):
+    manager.install(str(mock_extension_dir))
+    metadata_path = InstallationMetadata.get_metadata_path(installation_dir)
+    metadata_path.write_text("{invalid json")
+
+    extensions = manager.load_installed()
+
+    assert [extension.name for extension in extensions] == ["mock-extension"]
+    assert metadata_path.read_text() == "{invalid json"
+
+
+def test_get_leaves_corrupt_metadata_in_place(
+    manager: InstallationManager[MockExtension],
+    mock_extension_dir: Path,
+    installation_dir: Path,
+):
+    """Only a write session moves a corrupt file aside, never a lock-free read."""
+    manager.install(str(mock_extension_dir))
+    metadata_path = InstallationMetadata.get_metadata_path(installation_dir)
+    metadata_path.write_text("{invalid json")
+
+    assert manager.get("mock-extension") is None
+
+    assert metadata_path.read_text() == "{invalid json"
+    assert list(installation_dir.glob(".installed.json.corrupt-*")) == []
+
+
+def test_strict_load_installed_raises_on_corrupt_metadata_without_writing(
+    manager: InstallationManager[MockExtension],
+    mock_extension_dir: Path,
+    installation_dir: Path,
+):
+    manager.install(str(mock_extension_dir))
+    metadata_path = InstallationMetadata.get_metadata_path(installation_dir)
+    metadata_path.write_text("{invalid json")
+
+    with pytest.raises(ValidationError):
+        manager.load_installed(strict=True)
+
+    assert metadata_path.read_text() == "{invalid json"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+@pytest.mark.skipif(
+    getattr(os, "geteuid", lambda: -1)() == 0,
+    reason="root bypasses file permissions",
+)
+def test_load_installed_with_unreadable_metadata_loads_nothing(
+    manager: InstallationManager[MockExtension],
+    mock_extension_dir: Path,
+    installation_dir: Path,
+):
+    """Metadata that can't be read says nothing about which extensions are
+    disabled, so loading every directory as a newly found one would enable
+    them all."""
+    manager.install(str(mock_extension_dir))
+    manager.disable("mock-extension")
+    metadata_path = InstallationMetadata.get_metadata_path(installation_dir)
+    content = metadata_path.read_bytes()
+    metadata_path.chmod(0)
+    try:
+        extensions = manager.load_installed()
+        with pytest.raises(PermissionError):
+            manager.load_installed(strict=True)
+    finally:
+        metadata_path.chmod(0o644)
+
+    assert extensions == []
+    assert metadata_path.read_bytes() == content
+
+
+def test_strict_list_installed_raises_on_corrupt_metadata_without_moving_it(
+    manager: InstallationManager[MockExtension],
+    mock_extension_dir: Path,
+    installation_dir: Path,
+):
+    manager.install(str(mock_extension_dir))
+    metadata_path = InstallationMetadata.get_metadata_path(installation_dir)
+    metadata_path.write_text("{invalid json")
+
+    with pytest.raises(ValidationError):
+        manager.list_installed(strict=True)
+
+    assert metadata_path.read_text() == "{invalid json"
+    assert list(installation_dir.glob(".installed.json.corrupt-*")) == []
+
+
 def test_disable_extension_filters_load(
     manager: InstallationManager[MockExtension],
     mock_extension_dir: Path,
@@ -594,3 +802,62 @@ def test_update_clears_requested_ref_to_track_latest(
     assert updated is not None
     assert updated.requested_ref is None
     assert updated.resolved_ref == "def456"
+
+
+# ============================================================================
+# Unloadable Metadata Tests
+# ============================================================================
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+@pytest.mark.skipif(
+    getattr(os, "geteuid", lambda: -1)() == 0,
+    reason="root bypasses file permissions",
+)
+def test_list_installed_keeps_unreadable_metadata(
+    manager: InstallationManager[MockExtension],
+    mock_extension_dir: Path,
+    mock_extension: MockExtension,
+):
+    """list_installed() must not rewrite an unreadable file as local/enabled."""
+    manager.install(str(mock_extension_dir))
+    manager.disable(mock_extension.name)
+    metadata_path = InstallationMetadata.get_metadata_path(manager.installation_dir)
+    metadata_path.chmod(0)
+    try:
+        with pytest.raises(InstallationMetadataLoadError):
+            manager.list_installed()
+    finally:
+        metadata_path.chmod(0o644)
+
+    info = manager.get(mock_extension.name)
+    assert info is not None
+    assert info.source == str(mock_extension_dir)
+    assert info.enabled is False
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+@pytest.mark.skipif(
+    getattr(os, "geteuid", lambda: -1)() == 0,
+    reason="root bypasses file permissions",
+)
+def test_get_reads_a_read_only_installation_dir(
+    manager: InstallationManager[MockExtension],
+    mock_extension_dir: Path,
+    mock_extension: MockExtension,
+):
+    """get() is read-only, so it must not need to create the lock file."""
+    manager.install(str(mock_extension_dir))
+    manager.disable(mock_extension.name)
+    lock_path = manager.installation_dir / ".metadata.lock"
+    lock_path.unlink(missing_ok=True)
+    manager.installation_dir.chmod(0o555)
+    try:
+        info = manager.get(mock_extension.name)
+    finally:
+        manager.installation_dir.chmod(0o755)
+
+    assert info is not None
+    assert info.source == str(mock_extension_dir)
+    assert info.enabled is False
+    assert not lock_path.exists()

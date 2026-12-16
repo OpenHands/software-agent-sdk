@@ -9,10 +9,15 @@ from __future__ import annotations
 
 import json
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
+from openhands.sdk.extensions.installation import (
+    InstallationMetadata,
+    metadata as metadata_module,
+)
 from openhands.sdk.marketplace import Marketplace, MarketplaceRegistration
 from openhands.sdk.skills import (
     Skill,
@@ -204,6 +209,21 @@ def test_load_installed_skills_skips_skill_that_fails_to_load(
     )
 
     skills = load_installed_skills(installed_dir=installed_dir)
+
+    assert [skill.name for skill in skills] == ["sample-skill"]
+
+
+def test_load_installed_skills_does_not_wait_for_the_skills_lock(
+    sample_skill_dir: Path, installed_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``POST /api/skills`` loads installed skills while an install or toggle
+    may hold the lock."""
+    install_skill(source=str(sample_skill_dir), installed_dir=installed_dir)
+    monkeypatch.setattr(metadata_module, "_LOCK_TIMEOUT_SECONDS", 0.2)
+
+    with InstallationMetadata.open(installed_dir):
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            skills = pool.submit(load_installed_skills, installed_dir).result(10)
 
     assert [skill.name for skill in skills] == ["sample-skill"]
 
