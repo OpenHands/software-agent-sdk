@@ -315,6 +315,9 @@ async def test_pending_counts_rows_written_after_the_last_upload(
         uploader = svc._trajectory_uploader
         assert uploader is not None
         assert await uploader.flush(5) == 0
+        # flush(0) still starts an upload step; a held request keeps it from
+        # acknowledging the new rows before the count is taken.
+        cloud.hang = True
         journal = started_journal(spool, conversation_id)
         written = len(rows(journal))
         event_service = await svc.get_event_service(conversation_id)
