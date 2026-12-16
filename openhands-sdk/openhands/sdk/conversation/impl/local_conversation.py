@@ -2797,12 +2797,17 @@ class LocalConversation(BaseConversation):
         with self._state:
             self._state.queued_messages = [*self._state.queued_messages, queued]
 
-    def _start_next_queued_turn(self) -> bool:
+    def _start_next_queued_turn(self, pause_requests_at_call: int) -> bool:
         """Send the first queued message as the next turn; caller holds the lock.
 
-        Returns whether there was one.
+        A finished step can overwrite PAUSED. Keep the queue intact until
+        another run if a pause landed, or the accumulated budget is spent.
         """
-        if not self._state.queued_messages:
+        if (
+            not self._state.queued_messages
+            or self._pause_requests != pause_requests_at_call
+            or self._budget_exceeded_detail() is not None
+        ):
             return False
         first, *rest = self._state.queued_messages
         self._state.queued_messages = rest
@@ -2868,6 +2873,9 @@ class LocalConversation(BaseConversation):
                 self._pause_now()
 
     def _pause_now(self) -> None:
+        # Count under the state lock even when already paused or finished:
+        # startup and queued turns must honor a pause with no status change.
+        self._pause_requests += 1
         if self._state.execution_status in (
             ConversationExecutionStatus.IDLE,
             ConversationExecutionStatus.RUNNING,
@@ -3191,7 +3199,7 @@ class LocalConversation(BaseConversation):
                                 )
                                 continue
                         # No hooks or hooks allowed stopping
-                        if self._start_next_queued_turn():
+                        if self._start_next_queued_turn(pause_requests_at_call):
                             iteration = 0
                             continue
                         break
@@ -3482,7 +3490,7 @@ class LocalConversation(BaseConversation):
                                     "stop hook denied stopping",
                                 )
                                 continue
-                        if self._start_next_queued_turn():
+                        if self._start_next_queued_turn(pause_requests_at_call):
                             iteration = 0
                             continue
                         break
@@ -4060,11 +4068,6 @@ class LocalConversation(BaseConversation):
         if self._park_or_lock_state(self._request_pause_at_step_end):
             return
         try:
-            # Counted under the lock, before the early return: a pause on an
-            # already-PAUSED conversation while run()/arun() is starting must still
-            # stop that run, and _start_running() reads the count under the same
-            # lock, so the pause cannot land between that read and RUNNING.
-            self._pause_requests += 1
             self._pause_now()
         finally:
             self._state.release()
