@@ -4,13 +4,14 @@ import asyncio
 import json
 import time
 from pathlib import Path
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
 from pydantic import SecretStr
 
 from openhands.agent_server import trajectory_upload
+from openhands.agent_server.config import WebhookSpec
 from openhands.agent_server.conversation_service import (
     SERVER_SHUTDOWN_WS_CLOSE,
     ConversationService,
@@ -83,7 +84,11 @@ async def test_service_runs_the_uploader_and_delivers_on_close(
     monkeypatch.setattr(
         TrajectoryUploader,
         "start",
-        staticmethod(lambda key: start_uploader(key, transport=receiver.transport)),
+        staticmethod(
+            lambda key, **kwargs: start_uploader(
+                key, transport=receiver.transport, **kwargs
+            )
+        ),
     )
 
     async with service(tmp_path) as svc:
@@ -178,6 +183,50 @@ async def test_deleting_a_broken_conversation_deletes_its_journals(
     assert not (spool / conversation_id.hex).exists()
 
 
+async def test_service_uploads_with_its_webhook_credential(
+    tmp_path, spool, monkeypatch
+):
+    receiver = Receiver()
+    seen: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return await receiver.handle(request)
+
+    monkeypatch.setenv(CLOUD_URL_ENV, "http://cloud.test/api/v1/webhooks")
+    start_uploader = TrajectoryUploader.start
+    monkeypatch.setattr(
+        TrajectoryUploader,
+        "start",
+        staticmethod(
+            lambda key, **kwargs: start_uploader(
+                key, transport=httpx.MockTransport(handler), **kwargs
+            )
+        ),
+    )
+    svc = ConversationService(
+        conversations_dir=tmp_path / "conversations",
+        webhook_specs=[
+            WebhookSpec(
+                base_url="http://cloud.test/api/v1/webhooks",
+                headers={"X-Callback-Key": "callback-key"},
+            )
+        ],
+    )
+
+    async with svc:
+        opened = trajectory_capture.TrajectoryCapture.for_conversation(
+            str(uuid4()), resumed=False
+        )
+        assert opened is not None
+        opened.close()
+
+    assert {request.method for request in seen} == {"GET", "POST"}
+    for request in seen:
+        assert request.headers["X-Callback-Key"] == "callback-key"
+        assert "X-Session-API-Key" not in request.headers
+
+
 @pytest.fixture
 def cloud(spool, monkeypatch) -> Receiver:
     receiver = Receiver()
@@ -187,7 +236,11 @@ def cloud(spool, monkeypatch) -> Receiver:
     monkeypatch.setattr(
         TrajectoryUploader,
         "start",
-        staticmethod(lambda key: start_uploader(key, transport=receiver.transport)),
+        staticmethod(
+            lambda key, **kwargs: start_uploader(
+                key, transport=receiver.transport, **kwargs
+            )
+        ),
     )
     return receiver
 

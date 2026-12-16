@@ -191,8 +191,10 @@ every lost row; if that gap cannot be written, the journal has no
 
 ## Upload (sandbox → Cloud)
 
-Base URL `OPENHANDS_TRAJECTORY_CLOUD_URL` (`<web_url>/api/v1/webhooks`), header
-`X-Session-API-Key`.
+Base URL `OPENHANDS_TRAJECTORY_CLOUD_URL` (`<web_url>/api/v1/webhooks`). Requests
+carry `X-Session-API-Key` when the server holds the key, plus the headers of the
+first webhook whose `base_url` covers the base URL, such as Cloud's
+`X-Callback-Key`: the same credentials the webhook calls send.
 
 - `GET {base}/trajectories/{conversation_id}/{capture_id}` →
   `200 {"acked_through": M}` (0 if nothing is stored).
