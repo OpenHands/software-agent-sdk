@@ -17,8 +17,15 @@ from pydantic import SecretStr, ValidationError
 
 from openhands.sdk.agent import Agent
 from openhands.sdk.conversation import Conversation
-from openhands.sdk.conversation.goal import GoalAsked, GoalController, run_goal
+from openhands.sdk.conversation.goal import (
+    GoalAsked,
+    GoalController,
+    GoalOutcome,
+    run_goal,
+)
+from openhands.sdk.conversation.goal.judge import GoalVerdict
 from openhands.sdk.conversation.state import ConversationExecutionStatus
+from openhands.sdk.conversation.types import GOAL_LOOP_SENDER
 from openhands.sdk.critic.base import IterativeRefinementConfig
 from openhands.sdk.event import ActionEvent, MessageEvent, ObservationEvent
 from openhands.sdk.event.ask_user import (
@@ -586,3 +593,67 @@ def test_a_goal_stops_on_a_question_without_judging(tmp_path):
     assert isinstance(outcome, GoalAsked)
     assert outcome.ask_id == step.ask_id
     assert find_pending_ask(conversation.state.events) is not None
+
+
+def _judged_complete(model: _Model):
+    """Run with a scripted agent model and a judge that says the goal is done."""
+    return (
+        patch("openhands.sdk.llm.llm.litellm_completion", side_effect=model),
+        patch(
+            "openhands.sdk.conversation.goal.controller.judge_goal",
+            return_value=GoalVerdict(score=1, complete=True, missing=""),
+        ),
+    )
+
+
+def test_a_question_on_an_abandoned_branch_does_not_stop_a_goal(tmp_path):
+    # #6907: navigating back before an unanswered question leaves it in the
+    # log, on an abandoned branch; a new goal runs and is judged over it.
+    conversation, _ = _asked(tmp_path)
+    first = next(
+        e
+        for e in conversation.state.events
+        if isinstance(e, MessageEvent) and e.source == "user"
+    )
+    conversation.navigate_to(first.id)
+
+    model = _Model(_text("Done with the new objective."))
+    agent_patch, judge_patch = _judged_complete(model)
+    with agent_patch, judge_patch as judge:
+        outcome = run_goal(conversation, "New objective", _llm())
+
+    assert isinstance(outcome, GoalOutcome)
+    assert outcome.status == "complete"
+    assert len(model.requests) == 1
+    judged = judge.call_args.args[2]
+    assert not any(isinstance(e, ActionEvent) for e in judged)
+    goal_message = next(
+        e
+        for e in reversed(conversation.state.events)
+        if isinstance(e, MessageEvent) and e.source == "user"
+    )
+    assert goal_message.sender == GOAL_LOOP_SENDER
+    assert goal_message.llm_message.content[0].text == "New objective"  # type: ignore[union-attr]
+
+
+def test_an_answer_on_an_abandoned_branch_leaves_the_question_open(tmp_path):
+    conversation, _ = _asked(tmp_path)
+    ask = _ask_event(conversation)
+    _, message = conversation.answer_ask(ask.id, option_index=0)
+    conversation.send_message(message)
+    question = next(
+        e
+        for e in conversation.state.events
+        if isinstance(e, ObservationEvent) and e.action_id == ask.id
+    )
+    conversation.navigate_to(question.id)
+
+    model = _Model(_text("unused"))
+    agent_patch, judge_patch = _judged_complete(model)
+    with agent_patch, judge_patch as judge:
+        outcome = run_goal(conversation, "New objective", _llm())
+
+    assert isinstance(outcome, GoalAsked)
+    assert outcome.ask_id == ask.id
+    assert model.requests == []
+    judge.assert_not_called()
