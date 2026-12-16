@@ -50,7 +50,7 @@ Routes: `GET /api/settings/agent-schema`, `GET /api/settings/conversation-schema
 - `F18.sdk-clone-repos`: with the server secret `GITHUB_TOKEN` stored, the SDK's `RemoteWorkspace.clone_repos()` reads it from `GET /api/settings/secrets/GITHUB_TOKEN` and clones with it (a local git remote reachable only through the token-bearing URL), a provider whose token secret is missing (`GITLAB_TOKEN`) clones anonymously, and `get_repos_context()` names both clones.
 - `F18.ts-client`: the TypeScript `SettingsClient` reads both schemas, reads settings redacted, `plaintext` and `encrypted`, applies a sparse `updateSettings` that a second read shows, upserts, lists (also with `agentProfileId`), reads as text and deletes a secret, lists and switches an experimental feature (`factories` on, then off again), and rejects an unknown secret (404), a bad name (422), an unknown feature (404) and a wrong key (401) with an `HttpError`.
 - `F18.persist-restart`: settings (plaintext key, model, conversation settings) and secrets read back unchanged after a restart with the same cipher key.
-- `F18.experimental-features`: `GET /api/settings/experimental` lists the experimental features the user can switch (`ask_user`, `message_edits`, `factories`, `projects` and `marketplace`, all off) without writing `settings.json`, and `PATCH /api/settings/experimental/{key}` answers 404 for a key the server does not know and stores nothing (`experimental_features` stays `{}`).
+- `F18.experimental-features`: `GET /api/settings/experimental` lists the experimental features the user can switch (`ask_user`, `message_edits`, `factories`, `projects` and `marketplace`, all off) without writing `settings.json`, and `PATCH /api/settings/experimental/{key}` answers 404 for a key the server does not know and stores nothing (`experimental_features` keeps only switches made through the route).
 - `F18.experimental-switch`: `PATCH /api/settings/experimental/{key}` `{"enabled": true}` turns each of the five features on (the response and the list agree), `settings.json` `experimental_features` holds all five, they stay on after a restart, and `{"enabled": false}` stores each one off; with only `factories` on, a new conversation gets no tools from it.
 - `F18.experimental-file-changes`: a route that follows a switch at once (`GET /api/projects`) follows an edit of `settings.json` by another process on the next request, in both directions; an unparsable `settings.json` counts as every feature off (404) at once, and restoring the file turns it back on.
 - `F18.upgrade-from-release`: settings, an LLM key and a secret saved by the latest released server read back identical after the same state is restarted on this checkout (`restart --checkout`), the upgrade does not rewrite either file, and the experimental routes answer.
@@ -738,7 +738,7 @@ Preconditions:
   control-agent-server api GET /api/settings/experimental --auth none --expect 401
   control-agent-server api PATCH /api/settings/experimental/ask_user --auth none --json '{"enabled": true}' --expect 401
   test "$SUM" = "$({ cat "$S" 2>/dev/null || true; } | sha256sum)"
-  if test -e "$S"; then jq -e '.experimental_features == {}' "$S"; fi
+  if test -e "$S"; then jq -e '.experimental_features | . == {} or . == {"factories": false}' "$S"; fi
   ```
   The list holds `ask_user` (F40 switches it), `message_edits` (F39 switches
   it), `factories` and `marketplace` (client-only: no tools or routes) and
@@ -747,7 +747,8 @@ Preconditions:
   `{key, label, description, enabled}`. A key the server does not know is a
   404, and neither the reads nor the refused switches create or change
   `settings.json`; once other bullets saved it, its `experimental_features`
-  is the empty object every save writes.
+  holds only the switches made earlier (`{}`, or `{"factories": false}` after
+  `F18.ts-client` turned `factories` on and off again).
 - **Switch every feature (`F18.experimental-switch`).** Turn each one on,
   restart, and turn each one off again.
   Requires: `F18.experimental-features`
