@@ -18,7 +18,7 @@ from openhands.sdk.hooks.types import HookDecision, HookEvent, HookEventType
 from openhands.sdk.llm import LLM, Message, TextContent, content_to_str
 from openhands.sdk.llm.call_context import LLMCallContext
 from openhands.sdk.llm.utils.metrics import Metrics
-from tests.command_utils import python_command
+from tests.command_utils import python_command, sleep_command
 
 
 class TestHookExecutor:
@@ -1332,3 +1332,97 @@ class TestPromptHookExecution:
             )
 
         assert captured_model == "gpt-5.5"
+
+
+# Claude Code answer formats and on_failure="block".
+
+
+def _answer(payload: dict | list | str, exit_code: int = 0) -> str:
+    text = payload if isinstance(payload, str) else json.dumps(payload)
+    return python_command(f"import sys; print({text!r}); sys.exit({exit_code})")
+
+
+DENY = {
+    "hookSpecificOutput": {
+        "permissionDecision": "deny",
+        "permissionDecisionReason": "policy",
+    }
+}
+ASK = {"hookSpecificOutput": {"permissionDecision": "ask"}}
+
+
+@pytest.fixture
+def run_hook(tmp_path):
+    executor = HookExecutor(working_dir=str(tmp_path))
+    event = HookEvent(event_type=HookEventType.PRE_TOOL_USE, tool_name="terminal")
+
+    def run_hook(command: str, **kwargs):
+        return executor.execute(HookDefinition(command=command, **kwargs), event)
+
+    return run_hook
+
+
+@pytest.mark.parametrize(
+    ("payload", "exit_code", "decision"),
+    [
+        (DENY, 0, HookDecision.DENY),
+        ({**DENY, "reason": None}, 0, HookDecision.DENY),
+        ({**DENY, "decision": "allow"}, 0, HookDecision.DENY),
+        ({"decision": "block", "reason": "policy"}, 0, HookDecision.DENY),
+        ({"decision": "approve"}, 0, HookDecision.ALLOW),
+        (ASK, 0, None),
+        # Claude Code's formats are read on exit 0 only.
+        (DENY, 1, None),
+        ({"decision": "block"}, 1, None),
+    ],
+)
+def test_claude_code_answers(run_hook, payload, exit_code, decision):
+    result = run_hook(_answer(payload, exit_code))
+
+    assert result.decision == decision
+    assert result.blocked == (decision == HookDecision.DENY)
+    if result.blocked:
+        assert result.reason == "policy"
+
+
+@pytest.mark.parametrize(
+    ("command", "kwargs"),
+    [
+        (python_command("import sys; sys.exit(1)"), {}),
+        (_answer({"decision": "allow"}, 1), {}),
+        (sleep_command(5), {"timeout": 1}),
+        ("definitely-not-a-command-6120", {}),
+        (_answer(ASK), {}),
+        (_answer('{"decision": "deny"'), {}),
+        (_answer(["deny"]), {}),
+        (_answer({"decision": "maybe"}), {}),
+        (_answer({"hookSpecificOutput": "deny"}), {}),
+        (_answer({"hookSpecificOutput": {"permissionDecision": True}}), {}),
+    ],
+    ids=[
+        "exit-1",
+        "exit-1-allow",
+        "timeout",
+        "no-command",
+        "ask",
+        "truncated-json",
+        "not-an-object",
+        "unknown-decision",
+        "specific-not-an-object",
+        "permission-not-a-string",
+    ],
+)
+def test_failure_blocks_only_with_on_failure_block(run_hook, command, kwargs):
+    assert not run_hook(command, **kwargs).blocked
+
+    result = run_hook(command, on_failure="block", **kwargs)
+
+    assert result.blocked
+    assert result.reason and "on_failure" in result.reason
+
+
+@pytest.mark.parametrize("stdout", ["all clear", "[INFO] ok", '{"decision": null}'])
+def test_well_formed_answer_does_not_block_with_on_failure_block(run_hook, stdout):
+    result = run_hook(_answer(stdout), on_failure="block")
+
+    assert result.success and not result.blocked

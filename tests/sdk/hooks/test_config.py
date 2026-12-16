@@ -552,3 +552,23 @@ def test_hook_config_typed_events_and_merge():
 
     with pytest.raises(RuntimeError, match="Unhandled hook event type"):
         cfg1._get_matchers_for_event("unknown_event")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("hook", "matcher", "error"),
+    [
+        ({"command": "x", "onFailure": "block"}, "*", None),
+        ({"command": "x"}, "/[/", None),
+        ({"command": "x", "async": True, "onFailure": "block"}, "*", "async"),
+        ({"command": "x", "onFailure": "block"}, "/[/", "not a valid regex"),
+        ({"command": "x", "onFailure": "block"}, "term(inal", "not a valid regex"),
+    ],
+)
+def test_on_failure_config(hook, matcher, error):
+    data = {"hooks": {"PreToolUse": [{"matcher": matcher, "hooks": [hook]}]}}
+    if error:
+        with pytest.raises(ValidationError, match=error):
+            HookConfig.from_dict(data)
+    else:
+        loaded = HookConfig.from_dict(data).pre_tool_use[0].hooks[0]
+        assert loaded.on_failure == hook.get("onFailure", "continue")

@@ -5,9 +5,9 @@ import logging
 import re
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import AliasChoices, BaseModel, Field, model_validator
 
 from openhands.sdk.hooks.types import HookEventType
 from openhands.sdk.utils.path import get_user_persistence_dir
@@ -63,6 +63,11 @@ class HookDefinition(BaseModel):
     timeout: int = 60
     max_iterations: int = 3
     async_: bool = Field(default=False, alias="async")  # 'async' is a reserved keyword
+    on_failure: Literal["continue", "block"] = Field(
+        default="continue",
+        validation_alias=AliasChoices("on_failure", "onFailure"),
+        description="'block' makes a failure of this hook block, as exit 2 does.",
+    )
     plugin_root: str | None = Field(
         default=None,
         description=(
@@ -110,6 +115,11 @@ class HookDefinition(BaseModel):
             )
         if self.type == HookType.AGENT and self.async_:
             raise ValueError("'async' is not supported for agent hooks")
+        if self.async_ and self.on_failure == "block":
+            raise ValueError(
+                f"Hook {self.display_command!r} sets 'onFailure: block' with "
+                "'async': an async hook runs in the background and can never block"
+            )
         return self
 
     @property
@@ -127,6 +137,12 @@ class HookDefinition(BaseModel):
         return f"{prefix}:{self.type.value}"
 
 
+def _explicit_regex(matcher: str) -> str | None:
+    if len(matcher) > 2 and matcher[0] == matcher[-1] == "/":
+        return matcher[1:-1]
+    return None
+
+
 class HookMatcher(BaseModel):
     """Matches events to hooks based on patterns.
 
@@ -139,6 +155,20 @@ class HookMatcher(BaseModel):
     # Regex metacharacters that indicate a pattern should be treated as regex
     _REGEX_METACHARACTERS = set("|.*+?[]()^$\\")
 
+    @model_validator(mode="after")
+    def _check_blocking_hooks_can_match(self) -> "HookMatcher":
+        pattern = _explicit_regex(self.matcher) or self.matcher
+        blocking = [h for h in self.hooks if h.on_failure == "block"]
+        if blocking and self.matcher != "*":
+            try:
+                re.compile(pattern)
+            except re.error as e:
+                raise ValueError(
+                    f"Hook {blocking[0].display_command!r} sets 'onFailure: block' "
+                    f"behind matcher {self.matcher!r}, which is not a valid regex: {e}"
+                ) from e
+        return self
+
     def matches(self, tool_name: str | None) -> bool:
         """Check if this matcher matches the given tool name."""
         # Wildcard matches everything
@@ -148,14 +178,8 @@ class HookMatcher(BaseModel):
         if tool_name is None:
             return self.matcher in ("*", "")
 
-        # Check for explicit regex pattern (enclosed in /)
-        is_regex = (
-            self.matcher.startswith("/")
-            and self.matcher.endswith("/")
-            and len(self.matcher) > 2
-        )
-        if is_regex:
-            pattern = self.matcher[1:-1]
+        pattern = _explicit_regex(self.matcher)
+        if pattern is not None:
             try:
                 return bool(re.fullmatch(pattern, tool_name))
             except re.error:
