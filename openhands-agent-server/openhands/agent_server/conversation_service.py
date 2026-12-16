@@ -2729,7 +2729,9 @@ class ConversationService:
         if self.reconcile_projects_on_start:
             self.projects.catch_up()
 
-        self._trajectory_uploader = TrajectoryUploader.start(self.session_api_key)
+        self._trajectory_uploader = TrajectoryUploader.start(
+            self.session_api_key, webhooks=self.webhook_specs
+        )
         return self
 
     async def _renew_all_leases_loop(self) -> None:
