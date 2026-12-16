@@ -5,7 +5,7 @@ Local Event router for OpenHands SDK.
 import asyncio
 import logging
 import time
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Annotated, Any, cast
 from uuid import UUID
 
@@ -22,6 +22,7 @@ from openhands.agent_server.dependencies import (
     get_conversation_registry,
     get_conversation_service,
     get_event_service,
+    get_read_event_service,
     get_settings_store,
 )
 from openhands.agent_server.errors import GatewayTimeout, error_responses
@@ -78,28 +79,19 @@ _GATEWAY_RUN_TIMEOUT_SECONDS = 120.0
 
 def normalize_datetime_to_server_timezone(dt: datetime) -> datetime:
     """
-    Normalize datetime to server timezone for consistent comparison with events.
+    Normalize a filter datetime to UTC for comparison with event timestamps.
 
-    Event timestamps are stored as naive datetimes in server local time.
-    This function ensures filter datetimes are also naive in server local time
-    so they can be compared correctly.
-
-    If the datetime has timezone info, convert to server native timezone and
-    strip the tzinfo to make it naive.
-    If it's naive (no timezone), assume it's already in server timezone.
+    Event timestamps are ISO strings in UTC with an explicit offset (older
+    naive ones are converted when read). A naive filter datetime is assumed to
+    be in server local time.
 
     Args:
         dt: Input datetime (may be timezone-aware or naive)
 
     Returns:
-        Naive datetime in server local time
+        Timezone-aware datetime in UTC
     """
-    if dt.tzinfo is not None:
-        # Timezone-aware: convert to server native timezone, then make naive
-        return dt.astimezone(None).replace(tzinfo=None)
-    else:
-        # Naive datetime: assume it's already in server timezone
-        return dt
+    return dt.astimezone(UTC)
 
 
 @event_read_router.get(
@@ -140,7 +132,7 @@ async def search_conversation_events(
         datetime | None,
         Query(title="Filter: event timestamp < this datetime"),
     ] = None,
-    event_service: EventService = Depends(get_event_service),
+    event_service: EventService = Depends(get_read_event_service),
 ) -> JSONResponse:
     """Search / List local events"""
 
@@ -202,7 +194,7 @@ async def count_conversation_events(
         datetime | None,
         Query(title="Filter: event timestamp < this datetime"),
     ] = None,
-    event_service: EventService = Depends(get_event_service),
+    event_service: EventService = Depends(get_read_event_service),
 ) -> int:
     """Count local events matching the given filters"""
     # Normalize timezone-aware datetimes to server timezone
@@ -227,7 +219,7 @@ async def count_conversation_events(
 )
 async def get_conversation_event(
     event_id: str,
-    event_service: EventService = Depends(get_event_service),
+    event_service: EventService = Depends(get_read_event_service),
 ) -> Event:
     """Get a local event given an id"""
     event = await event_service.get_event(event_id)
@@ -239,7 +231,7 @@ async def get_conversation_event(
 @event_read_router.get("")
 async def batch_get_conversation_events(
     event_ids: list[str],
-    event_service: EventService = Depends(get_event_service),
+    event_service: EventService = Depends(get_read_event_service),
 ) -> list[Event | None]:
     """Get a batch of local events given their ids, returning null for any
     missing item."""
@@ -250,7 +242,7 @@ async def batch_get_conversation_events(
 @event_read_router.post("/batch")
 async def batch_get_conversation_events_via_post(
     event_ids: list[str],
-    event_service: EventService = Depends(get_event_service),
+    event_service: EventService = Depends(get_read_event_service),
 ) -> list[Event | None]:
     """Browser-safe form of the batch get above.
 
@@ -481,30 +473,20 @@ async def require_feature_enabled(
         {
             Invalid: "There is no such message to react to",
             NotFound: "Item not found",
-            Conflict: "Conversation reactions are turned off",
         }
     ),
 )
 async def react_to_message(
     request: ReactionRequest,
     event_service: EventService = Depends(get_event_service),
-    settings_store: FileSettingsStore = Depends(get_settings_store),
 ) -> ReactionEvent:
     """Add or remove the user's emoji reaction on a message.
 
     The reaction is saved as a `ReactionEvent` and streamed like other events;
     it does not run the agent. While tool calls wait for their results (a
     pending confirmation) it is held back and saved once they are answered.
-    Without `target_event_id` it goes on the agent's latest message. Needs
-    the `conversation_reactions` feature on;
-    unlike the agent's tools, which a conversation gets when it starts, this
-    check follows the switch at once.
+    Without `target_event_id` it goes on the agent's latest message.
     """
-    await require_feature_enabled(
-        settings_store,
-        "conversation_reactions",
-        "Conversation reactions are turned off",
-    )
     try:
         return await event_service.react(
             request.emoji, request.target_event_id, removed=request.removed

@@ -21,6 +21,7 @@ from openhands.sdk.conversation.types import (
 )
 from openhands.sdk.event import ObservationEvent
 from openhands.sdk.testing import TestLLM
+from openhands.sdk.tool.registry import list_tool_catalog
 from openhands.tools.conversation_mentions import (
     FindConversationsTool,
     ReadConversationTool,
@@ -105,9 +106,21 @@ try:
 except Exception as exc:  # noqa: BLE001
     params_error = f"{type(exc).__name__}: {exc}"[:300]
 
+# What a settings UI offers: both tools are picked by the user, off by default.
+catalog = {
+    entry.name: {
+        "user_selectable": entry.user_selectable,
+        "in_default_set": entry.in_default_set,
+        "has_description": bool(entry.description),
+    }
+    for entry in list_tool_catalog(check_usable=False)
+    if entry.name in ("find_conversations", "read_conversation")
+}
+
 emit(
     {
         "ok": True,
+        "catalog": catalog,
         "scheme": CONVERSATION_MENTION_SCHEME,
         "links": links,
         "execution_status": status,

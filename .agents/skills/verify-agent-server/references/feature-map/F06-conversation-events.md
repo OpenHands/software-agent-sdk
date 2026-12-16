@@ -51,6 +51,7 @@ Routes: `GET /api/conversations/{conversation_id}/events/search`,
 - `F06.ws-snapshot`: the first frame after authentication is a transient `full_state` `ConversationStateUpdateEvent` that never appears in search; without `resend_mode` nothing else is replayed.
 - `F06.ws-handshake`: the socket accepts first-frame, deprecated query and deprecated header keys; a wrong first-frame key, a first frame that is not an auth frame, or no auth frame within 10 s closes with 4001, a wrong deprecated query or header key is refused at the upgrade (HTTP 403), and an unknown conversation closes with 4004.
 - `F06.ws-delete-close`: deleting a conversation closes the sockets that follow it.
+- `F06.archived-history`: an archived conversation's history stays readable (search, count, get-one and batch-get return the same events), while `POST .../events` answers 404 `Conversation not found`, appends nothing, and the events and session sockets close with 4004; after unarchiving, a message is appended again.
 - `F06.ws-replay-all`: `resend_mode=all` (and the deprecated `resend_all=true`) replays the persisted log in search order after the snapshot.
 - `F06.ws-replay-since`: `resend_mode=since` with `after_timestamp` replays exactly the events at or after that timestamp; without `after_timestamp` it replays nothing.
 - `F06.ws-bad-frame`: an invalid inbound frame returns a `ServerErrorEvent` (`ValidationError`, `AssertionError`, `JSONDecodeError` for text that is not JSON), appends nothing and leaves the socket open; a redundant auth frame is ignored.
@@ -62,7 +63,7 @@ Routes: `GET /api/conversations/{conversation_id}/events/search`,
 - `F06.send-sender-conversation`: `POST .../events` with `sender_conversation_id` naming another existing conversation saves the user `MessageEvent` with `sender: "conversation:<sender id hex>"` and a first text part `[Sent by [<sender title>](conversation:<hex>), another conversation, not by the user. ...]` before the posted parts, the same in search, get-one and the socket replay; a message without the field has `sender: null` and no such line.
 - `F06.send-sender-errors`: a `sender_conversation_id` naming an unknown conversation (422 `Sender conversation not found`), the receiving conversation itself (422 `A conversation cannot message itself`) or a non-UUID (422 at `sender_conversation_id`) is refused and nothing is appended.
 
-- `F06.send-during-tool-call`: `POST .../events` to a conversation whose agent is inside a long tool call saves the message and answers at once, before the tool call ends.
+- `F06.send-during-tool-call`: `POST .../events` to a conversation whose agent is inside a long tool call answers at once, before the tool call ends; the message is held in memory and saved to the log when the step ends (after its observations) or the run stops.
 
 ## How to get to it (agent POV)
 
@@ -473,6 +474,43 @@ Preconditions:
   which closes each `_WebSocketSubscriber`'s socket, before the DELETE
   answers, so the close has arrived by the time the capture is stopped. The
   SDK treats 4004 as final and stops instead of reconnecting.
+- **History of an archived conversation (`F06.archived-history`).** A
+  conversation with one message is archived (`POST .../archive`, owned by
+  F04), its history is read through every read route, a send and a socket
+  are refused, and unarchiving makes it writable again.
+  ```sh
+  QA_ARC=$(control-agent-server conversation start --no-autotitle --tools none --print-id)
+  control-agent-server api POST "/api/conversations/$QA_ARC/events" \
+    --json '{"role":"user","content":[{"type":"text","text":"QA_F06_ARCHIVED"}],"run":false}' --expect 200 --quiet
+  N_ARC=$(control-agent-server api GET "/api/conversations/$QA_ARC/events/count" --field .)
+  ARC_EID=$(control-agent-server api GET "/api/conversations/$QA_ARC/events/search" --query body=QA_F06_ARCHIVED --field items.0.id)
+  control-agent-server api POST "/api/conversations/$QA_ARC/archive" --expect 200 --check archived_at exists --quiet
+  control-agent-server api GET "/api/conversations/$QA_ARC/events/count" --check . eq "$N_ARC" --save F06.archived-history/count
+  control-agent-server api GET "/api/conversations/$QA_ARC/events/search" --query body=QA_F06_ARCHIVED \
+    --check items len-eq 1 --check items.0.id eq "$ARC_EID" --quiet --save F06.archived-history/search
+  control-agent-server api GET "/api/conversations/$QA_ARC/events/$ARC_EID" --check id eq "$ARC_EID" --quiet
+  control-agent-server api POST "/api/conversations/$QA_ARC/events/batch" --json "[\"$ARC_EID\"]" \
+    --check . len-eq 1 --check 0.id eq "$ARC_EID" --quiet
+  control-agent-server api POST "/api/conversations/$QA_ARC/events" \
+    --json '{"role":"user","content":[{"type":"text","text":"QA_F06_ARCHIVED_SEND"}],"run":false}' \
+    --expect 404 --check detail contains 'Conversation not found' --save F06.archived-history/send
+  control-agent-server ws listen "/sockets/events/$QA_ARC" --query resend_mode=all --expect-close 4004 --duration 5 \
+    --save F06.archived-history/socket
+  control-agent-server ws listen "/sockets/session/$QA_ARC" --expect-close 4004 --duration 5
+  control-agent-server api GET "/api/conversations/$QA_ARC/events/count" --check . eq "$N_ARC"
+  control-agent-server api POST "/api/conversations/$QA_ARC/unarchive" --expect 200 --check archived_at eq null --quiet
+  control-agent-server api POST "/api/conversations/$QA_ARC/events" \
+    --json '{"role":"user","content":[{"type":"text","text":"QA_F06_UNARCHIVED_SEND"}],"run":false}' --expect 200 --quiet
+  control-agent-server api GET "/api/conversations/$QA_ARC/events/count" --query body=QA_F06_UNARCHIVED_SEND --check . eq 1
+  ```
+  The read routes resolve the conversation from its persisted log, so all
+  four answer 200 with the same events while it is archived. Archiving
+  releases the runtime, so the write route and the socket treat it as
+  absent: `POST .../events` is 404 `Conversation not found: <id>` and the
+  count is unchanged, and `/sockets/events/{id}` closes with 4004
+  `Conversation not found`, as does `/sockets/session/{id}` (F07); the
+  run/pause/interrupt routes answer 404 too (`F05.archived-refused`). `POST .../unarchive`
+  answers `archived_at: null` and the next message is appended.
 - **Replay everything (`F06.ws-replay-all`).**
   ```sh
   IDS=$(control-agent-server api GET "/api/conversations/$CID/events/search" --field items | jq -c '[.[].id]')
@@ -801,7 +839,7 @@ Preconditions:
   control-agent-server api GET "/api/conversations/$QA_TO/events/count" --query body=QA_F06_GHOST --check . eq 0
   ```
   All three are 422 and the receiving log keeps its count.
-- **A message during a tool call (`F06.send-during-tool-call`), known bug #6729.**
+- **A message during a tool call (`F06.send-during-tool-call`).**
   Last bullet. A scripted model asks for `terminal` `sleep 40` on every
   call (a real model cannot be held inside a tool call on demand); once its
   `ActionEvent` is logged and no observation is, a message is appended with
@@ -819,20 +857,21 @@ Preconditions:
   control-agent-server api GET "/api/conversations/$TC/events/count" --query kind=ObservationEvent --check . eq 0
   control-agent-server api POST "/api/conversations/$TC/events" \
     --json '{"content":[{"type":"text","text":"QA_F06_DURING_TOOL"}],"run":false}' --expect 200 --expect-max-ms 3000 --timeout 60 \
-    --save F06.send-during-tool-call/post  # bug: status eq 200 && elapsed_ms ge 15000
-  control-agent-server api GET "/api/conversations/$TC/events/count" --query body=QA_F06_DURING_TOOL --check . eq 1
+    --save F06.send-during-tool-call/post
+  control-agent-server api GET "/api/conversations/$TC/events/count" --query body=QA_F06_DURING_TOOL --check . eq 0
   control-agent-server api GET "/api/conversations/$TC/events/count" --query kind=ObservationEvent --check . eq 0
   control-agent-server api POST "/api/conversations/$TC/interrupt" --expect 200
   control-agent-server conversation wait "$TC" --until paused --timeout 60
+  control-agent-server api GET "/api/conversations/$TC/events/count" --query body=QA_F06_DURING_TOOL --check . eq 1 --until-ok 15 \
+    --save F06.send-during-tool-call/saved-after-step
   ```
-  Expected: the POST answers within 3 s and the message is in the log
-  while the command still runs (no observation yet); the agent sees it at
-  its next step. Today the POST waits for the state lock, which the run
-  loop holds for the whole tool call, so it answers 200 only when
-  `sleep 40` ends, up to 40 s later and at least 15 s even on a loaded
-  machine that is slow to send it (#6729; the same lock makes `/pause`
-  wait, F05). The message is then saved. A user's correction to a busy
-  agent waits as long as the running command.
+  Expected: the POST answers within 3 s while the command still runs (no
+  observation yet). The message is not in the log yet: the run loop holds
+  the conversation's state lock for the whole step, so the message waits in
+  an in-memory inbox and is saved once, in arrival order, when the step
+  ends (after its observations, before the next model call) or when the run
+  stops, here on the interrupt. A `/pause` sent at that point also answers
+  at once and takes effect when the step ends (`F05.pause-tool-step`).
 
 ## Gotchas
 

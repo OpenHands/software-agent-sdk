@@ -28,6 +28,7 @@ from openhands.sdk.event import (
     Event,
     MessageEvent,
     ObservationEvent,
+    ReactionEvent,
 )
 from openhands.sdk.event.ask_user import (
     ANSWER_HEADER_PREFIX,
@@ -170,6 +171,14 @@ class UserWrote:
 
 
 @dataclass(frozen=True)
+class UserReacted:
+    """The user added or took back a reaction in the conversation. ``text``
+    is how the agent sees it: the emoji and the end of the message."""
+
+    text: str
+
+
+@dataclass(frozen=True)
 class CardAnswered:
     """The user's event may answer a pending ``ask_user`` card: a tap
     (``picked`` is the option's label) or a message of their own."""
@@ -220,6 +229,7 @@ class PullRequestsOpened:
 TurnSignal = (
     TurnStarted
     | UserWrote
+    | UserReacted
     | CardAnswered
     | TurnStopped
     | TurnEnded
@@ -279,6 +289,14 @@ class TurnTracker:
             return []
         if isinstance(event, ConversationStateUpdateEvent):
             return self._state(event)
+        if isinstance(event, ReactionEvent) and event.source == "user":
+            # A reaction neither starts nor ends a turn.
+            text = "\n".join(
+                c.text
+                for c in event.to_llm_message().content
+                if isinstance(c, TextContent)
+            )
+            return [UserReacted(text)]
         return []
 
     def _message(self, event: MessageEvent) -> list[TurnSignal]:
