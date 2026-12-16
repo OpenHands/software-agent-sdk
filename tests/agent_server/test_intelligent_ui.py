@@ -105,6 +105,25 @@ async def test_helper_pauses_once_the_daily_limit_is_spent(server_stores, calls)
 
 
 @pytest.mark.asyncio
+async def test_a_helper_test_respects_a_lowered_limit_while_failing(
+    client, server_stores, calls
+):
+    _save_profile(server_stores, "small", "deepseek/deepseek-chat")
+    _turn_on(server_stores, IntelligentUISettings(helper_profile="small"))
+    book = ledger(server_stores)
+    book.record_failure("unavailable", datetime.now(UTC))
+    book.record_failure("unavailable", datetime.now(UTC))
+    assert (await client.get(URL)).json()["helper"]["status"] == "failing"
+
+    await client.patch(URL, json={"daily_limit": 0})
+    result = (await client.post(f"{URL}/test")).json()
+
+    assert calls == []
+    assert result["ok"] is False
+    assert result["settings"]["helper"]["status"] == "paused"
+
+
+@pytest.mark.asyncio
 async def test_a_failing_helper_is_held_until_a_test_call_works(
     server_stores, monkeypatch
 ):

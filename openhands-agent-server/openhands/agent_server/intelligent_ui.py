@@ -200,10 +200,10 @@ def helper_state(
         status = "off"
     elif profile not in profiles:
         status = "missing"
-    elif usage.held(now):
-        status = "failing"
     elif usage.today(today).cost >= settings.daily_limit:
         status = "paused"
+    elif usage.held(now):
+        status = "failing"
     else:
         status = "ready"
     return HelperState(status, profile, usage, settings.daily_limit)
