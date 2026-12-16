@@ -944,6 +944,10 @@ Preconditions:
   update appended after an action and its observation is stamped when it
   is appended, so a `timestamp__gte` or `resend_mode=since` cut taken at
   that observation's timestamp keeps it (`F06.search-timestamp-order`).
+- Agent Canvas reads a timestamp without an offset as UTC, so its chat times
+  are right only with an Agent Server that sends the `+00:00` offset; Canvas
+  users get that once Canvas pins an Agent Server release that has it
+  (follow-up: OpenHands/OpenHands#19833, #19543).
 - Each conversation's event bus takes at most 50 subscribers, internal ones
   (webhooks, auto-title) included; one more socket closes with 1013
   `Too many connections for this conversation`, which the SDK treats as
