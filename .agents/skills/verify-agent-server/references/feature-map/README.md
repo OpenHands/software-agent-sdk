@@ -10,7 +10,7 @@ recipe.
 
 Maintenance baseline: main@df6cba543ebcec55a84c563fe2a4f93d1c0aea2a (2026-12-15). The next maintenance pass starts from this commit, a pass proposes the next baseline in its PR, and merging that PR accepts it.
 
-The map has **1205 sub-features**.
+The map has **1206 sub-features**.
 
 ## Baseline preconditions
 
