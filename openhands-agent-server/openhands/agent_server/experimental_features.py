@@ -55,16 +55,6 @@ class ExperimentalFeatureUpdate(BaseModel):
     enabled: bool
 
 
-CONVERSATION_REACTIONS = ExperimentalFeatureDefinition(
-    key="conversation_reactions",
-    label="Conversation reactions",
-    description=(
-        "The agent can put an emoji reaction on your messages, for example 👀 "
-        "when it starts on something before it answers, and you can react to "
-        "its messages. Applies to conversations started after you turn it on."
-    ),
-)
-
 ASK_USER = ExperimentalFeatureDefinition(
     key="ask_user",
     label="Decision cards",
@@ -121,7 +111,6 @@ MARKETPLACE = ExperimentalFeatureDefinition(
 )
 
 EXPERIMENTAL_FEATURES: list[ExperimentalFeatureDefinition] = [
-    CONVERSATION_REACTIONS,
     ASK_USER,
     MESSAGE_EDITS,
     FACTORIES,
@@ -155,9 +144,6 @@ def experimental_feature_flags(
 def experimental_feature_tools(features: Mapping[str, bool]) -> list[Tool]:
     """Tools to add to an OpenHands agent for the features that are on."""
     tools: list[Tool] = []
-    if is_enabled(features, CONVERSATION_REACTIONS.key):
-        # Tool names as registered by openhands.tools.reaction.
-        tools += [Tool(name="react"), Tool(name="unreact")]
     if is_enabled(features, ASK_USER.key):
         # Registered by openhands.tools.ask_user.
         tools.append(Tool(name=ASK_USER_TOOL_NAME))

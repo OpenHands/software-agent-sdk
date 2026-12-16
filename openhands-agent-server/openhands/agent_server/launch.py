@@ -159,11 +159,15 @@ def launch_source(
     selected_llm_profile_ref = (
         additions.effective_selected_llm_profile_ref if additions else None
     )
+    selected_reasoning_effort = (
+        additions.selected_reasoning_effort if additions else None
+    )
     if request.agent_profile_id is not None:
         return resolve(
             request.agent_profile_id,
             stores(),
             selected_llm_profile_ref=selected_llm_profile_ref,
+            selected_reasoning_effort=selected_reasoning_effort,
         )
     agent: AgentBase | None = request.agent
     if agent is not None:
@@ -277,6 +281,7 @@ def forward_to_runtime(
     # Already applied by resolve; without a profile source it is invalid.
     additions.pop("selected_llm_profile_ref", None)
     additions.pop("llm_profile_ref", None)
+    additions.pop("selected_reasoning_effort", None)
     payload["agent_launch_additions"] = additions or None
     return payload
 
