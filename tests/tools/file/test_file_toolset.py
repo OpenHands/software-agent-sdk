@@ -19,13 +19,13 @@ from openhands.sdk.testing import TestLLM
 from openhands.sdk.tool import Tool, resolve_tool
 from openhands.sdk.workspace import LocalWorkspace
 from openhands.tools.file import (
-    FileToolSet,
     FileEditAction,
     FileEditObservation,
     FileEditTool,
     FileReadAction,
     FileReadObservation,
     FileReadTool,
+    FileToolSet,
     FileWriteAction,
     FileWriteObservation,
     FileWriteTool,
@@ -112,9 +112,7 @@ def test_file_tools_reject_windows_drive_paths_on_posix(tmp_path: Path) -> None:
     edit_tool = FileEditTool.create(state)[0]
 
     assert read_tool(FileReadAction(path=r"C:\temp\foo.txt")).is_error
-    assert write_tool(
-        FileWriteAction(path=r"C:\temp\foo.txt", content="x")
-    ).is_error
+    assert write_tool(FileWriteAction(path=r"C:\temp\foo.txt", content="x")).is_error
     assert edit_tool(
         FileEditAction(path=r"C:\temp\foo.txt", old_string="a", new_string="b")
     ).is_error
@@ -249,9 +247,7 @@ def test_file_edit_exact_replace_all_crlf_and_errors(tmp_path: Path) -> None:
     assert edit_tool(
         FileEditAction(path="missing.py", old_string="a", new_string="b")
     ).is_error
-    assert edit_tool(
-        FileEditAction(path=".", old_string="a", new_string="b")
-    ).is_error
+    assert edit_tool(FileEditAction(path=".", old_string="a", new_string="b")).is_error
 
 
 def test_file_write_create_overwrite_and_errors(tmp_path: Path) -> None:
@@ -415,9 +411,7 @@ def test_file_tool_set_event_round_trip_serialization() -> None:
 
     actions = [
         FileReadAction(path="a.py", offset=1, limit=50),
-        FileEditAction(
-            path="a.py", old_string="x", new_string="y", replace_all=True
-        ),
+        FileEditAction(path="a.py", old_string="x", new_string="y", replace_all=True),
         FileWriteAction(path="b.py", content="hello\n"),
     ]
     for action in actions:
@@ -476,9 +470,7 @@ def test_file_edit_refuses_binary_and_preserves_cp1252(tmp_path: Path) -> None:
     assert "\ufffd" not in read_obs.text
 
     edit_obs = edit_tool(
-        FileEditAction(
-            path="legacy.py", old_string="café = 1", new_string="café = 2"
-        )
+        FileEditAction(path="legacy.py", old_string="café = 1", new_string="café = 2")
     )
     assert not edit_obs.is_error
     assert cp1252_file.read_bytes() == "café = 2\n".encode("cp1252")
