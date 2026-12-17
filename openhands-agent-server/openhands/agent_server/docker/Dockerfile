@@ -253,9 +253,9 @@ RUN --mount=type=cache,target=/home/${USERNAME}/.cache,uid=${UID},gid=${GID} \
 
 # --no-sync: a plain `uv run` would sync the default (dev) group back in.
 RUN --mount=type=cache,target=/home/${USERNAME}/.cache,uid=${UID},gid=${GID} \
-    uv run --no-sync pyinstaller openhands-agent-server/openhands/agent_server/agent-server.spec
+    AGENT_SERVER_ONEDIR=1 uv run --no-sync pyinstaller openhands-agent-server/openhands/agent_server/agent-server.spec
 # Fail fast if the expected binary is missing
-RUN test -x /agent-server/dist/openhands-agent-server
+RUN test -x /agent-server/dist/openhands-agent-server/openhands-agent-server
 
 ####################################################################################
 # ACP providers (parent-independent)
@@ -789,16 +789,20 @@ ENTRYPOINT ["tini", "--", "/agent-server/.venv/bin/python", "-m", "openhands.age
 FROM base-image AS binary
 ARG USERNAME
 
-COPY --chown=${USERNAME}:${USERNAME} --from=binary-builder /agent-server/dist/openhands-agent-server /usr/local/bin/openhands-agent-server
-RUN chmod +x /usr/local/bin/openhands-agent-server
+COPY --chown=${USERNAME}:${USERNAME} --from=binary-builder /agent-server/dist/openhands-agent-server /opt/openhands-agent-server
+USER root
+RUN ln -s /opt/openhands-agent-server/openhands-agent-server /usr/local/bin/openhands-agent-server
+USER ${USERNAME}
 # Fix library path to use system GCC libraries instead of bundled ones
 ENV LD_LIBRARY_PATH=/usr/lib/aarch64-linux-gnu:/usr/lib:/usr/lib/x86_64-linux-gnu:$LD_LIBRARY_PATH
 ENTRYPOINT ["tini", "--", "/usr/local/bin/openhands-agent-server"]
 
 FROM base-image-minimal AS binary-minimal
 ARG USERNAME
-COPY --chown=${USERNAME}:${USERNAME} --from=binary-builder /agent-server/dist/openhands-agent-server /usr/local/bin/openhands-agent-server
-RUN chmod +x /usr/local/bin/openhands-agent-server
+COPY --chown=${USERNAME}:${USERNAME} --from=binary-builder /agent-server/dist/openhands-agent-server /opt/openhands-agent-server
+USER root
+RUN ln -s /opt/openhands-agent-server/openhands-agent-server /usr/local/bin/openhands-agent-server
+USER ${USERNAME}
 # Fix library path to use system GCC libraries instead of bundled ones
 ENV LD_LIBRARY_PATH=/usr/lib/aarch64-linux-gnu:/usr/lib:/usr/lib/x86_64-linux-gnu:$LD_LIBRARY_PATH
 ENTRYPOINT ["tini", "--", "/usr/local/bin/openhands-agent-server"]

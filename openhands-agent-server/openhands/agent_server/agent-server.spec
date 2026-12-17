@@ -220,7 +220,7 @@ a = Analysis(
 )
 
 # Remove system libraries that must come from the runtime image, not the builder.
-# The PyInstaller binary extracts to /tmp/_MEI*/ and sets LD_LIBRARY_PATH there.
+# The PyInstaller bootloader puts its bundled libraries first on LD_LIBRARY_PATH.
 # Child processes (e.g. tmux) inherit this and pick up the bundled libs instead
 # of the runtime's system libs, causing version mismatches:
 #  - libgcc_s.so: builder may lack GCC_14.0 symbols the runtime expects
@@ -230,19 +230,13 @@ a.binaries = [x for x in a.binaries if not x[0].startswith(_EXCLUDE_LIB_PREFIXES
 
 pyz = PYZ(a.pure)
 
-exe = EXE(
-    pyz,
-    a.scripts,
-    a.binaries,
-    a.datas,
-    [],
+exe_options = dict(
     name="openhands-agent-server",
     debug=False,
     bootloader_ignore_signals=False,
     strip=not IS_WINDOWS,
     upx=True,
     upx_exclude=[],
-    runtime_tmpdir=None,
     console=True,
     disable_windowed_traceback=False,
     argv_emulation=False,
@@ -251,3 +245,23 @@ exe = EXE(
     entitlements_file=None,
     icon=None,
 )
+
+# Docker images set AGENT_SERVER_ONEDIR=1 to get a directory bundle that runs
+# from the image's files. A single-file binary unpacks ~300 MB into a fresh temp
+# dir on every start, which is RAM when /tmp is tmpfs. Release binaries stay
+# single-file.
+if os.environ.get("AGENT_SERVER_ONEDIR") == "1":
+    exe = EXE(pyz, a.scripts, [], exclude_binaries=True, **exe_options)
+    coll = COLLECT(
+        exe,
+        a.binaries,
+        a.datas,
+        strip=not IS_WINDOWS,
+        upx=True,
+        upx_exclude=[],
+        name="openhands-agent-server",
+    )
+else:
+    exe = EXE(
+        pyz, a.scripts, a.binaries, a.datas, [], runtime_tmpdir=None, **exe_options
+    )
