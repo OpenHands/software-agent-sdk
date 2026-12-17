@@ -176,7 +176,6 @@ export type ReactionEmoji = 'eyes' | '+1' | 'white_check_mark' | 'tada' | 'think
  * The latest event for a (target, emoji, source) triple is the current state.
  * The agent sees the user's reactions on its next turn, as one line with the
  * end of the message (`target_text_ending`); its own stay out of what it sees.
- * Needs the `conversation_reactions` feature.
  */
 export interface ReactionEvent extends BaseEvent {
   kind: 'ReactionEvent';

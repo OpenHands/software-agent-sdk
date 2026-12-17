@@ -47,7 +47,7 @@ Routes: `POST /api/conversations/unload`
 - `F32.unload-validation`: `timeout_seconds` 0 or above 60 answers 422 and unloads nothing (no post, the lease stays).
 - `F32.unload-reload`: an unloaded conversation loads again on its next request with the same events and accepts a new message, and a second unload closes it again.
 - `F32.trajectory-upload`: with `OPENHANDS_TRAJECTORY_SPOOL` and `OPENHANDS_TRAJECTORY_CLOUD_URL`, each conversation's journal is uploaded to `{url}/trajectories/<conversation hex>/<capture hex>` (GET, then POST `?first=N` NDJSON rows with the session key); unload sends it through `capture_end` before it returns and counts a journal the receiver has not acknowledged in `trajectories_pending`; deleting a conversation uploads its journal, then removes it.
-- `F32.trajectory-refused-rows`: a receiver that refuses a trajectory `POST` with 403 (an edge WAF in front of Cloud blocking the content), 413 or 422 does not stall the capture: the uploader logs a WARNING `Cloud refused rows A..B of <journal>: <status>`, halves the batch and sends again down to one row, sends a row refused on its own as `capture_gap{kind: "row_rejected", row_kind, status}` at that row's `seq` (no payloads, nothing of the row's content), and delivers the rest of the journal through `capture_end`, so unload reports `trajectories_pending: 0` and the delivered journal is deleted.
+- `F32.trajectory-refused-rows`: a receiver that refuses a trajectory `POST` with 403 (an edge WAF in front of Cloud blocking the content), 413 or 422 does not stall the capture: the uploader logs a WARNING `Cloud refused rows A..B of <journal>: <status>`, halves the batch and sends again down to one row, sends a row refused on its own as `capture_gap{kind: "row_rejected", row_kind, status}` at that row's `seq`, keeping only the replaced row's linking IDs (`event_index` and `event_seq` for an event row; `attempt_id`, `action_id`, `tool_call_id`, `child_conversation_id` when it has them) and no payloads or other content, and delivers the rest of the journal through `capture_end`, so unload reports `trajectories_pending: 0` and the delivered journal is deleted.
 - `F32.trajectory-journal-lost`: a journal deleted under a loaded conversation does not end its upload: the conversation's next write goes to a new capture, uploaded at `{url}/trajectories/<conversation hex>/<new capture hex>` from `capture_start` and `capture_gap{kind: "journal_lost", lost_capture_id: <deleted capture hex>}` through `capture_end`, and the server logs `Trajectory journal <path> was removed or replaced; capture goes on in <path>`. The SDK twin is `S20.trajectory-journal-lost`.
 - `F32.trajectory-cloud-ahead`: when the receiver acknowledges more rows than the journal holds (`acked_through` beyond its last `seq`), the server logs ERROR `Cloud holds rows 1..M of <journal> but the journal ends at N` and renames the journal (`*.sqlite3`, `-wal`, `-shm`) to `*.held` at once, even while its conversation is loaded; the conversation's next write goes on in a new capture (`journal_lost`), and held files are never sent again.
 - `F32.flush-delay`: a partial buffer is posted `flush_delay` seconds after its first event; later events do not restart the timer.
@@ -354,11 +354,11 @@ Preconditions:
 - **Trajectory journals reach the receiver (`F32.trajectory-upload`).**
   A second server with a trajectory spool in its run directory and the
   upload URL pointing at an `http-sink` that answers every request
-  `409 {"acked_through": 0}`: the protocol's "the receiver holds nothing
-  yet" reply, so the server keeps sending from row 1 and the journal stays
-  pending (no local receiver here acknowledges rows; see Gotchas).
+  `200 {"acked_through": 0}`: the receiver holds nothing yet (the `GET`)
+  and never acknowledges what it is sent, so the uploader keeps the
+  journal pending and backs off after each `POST` (see Gotchas).
   ```sh
-  TRJ=$(control-agent-server fixture http-sink --name qa-f32-trajectories --status 409 --body '{"acked_through": 0}' --print-path)
+  TRJ=$(control-agent-server fixture http-sink --name qa-f32-trajectories --status 200 --body '{"acked_through": 0}' --print-path)
   T=$(control-agent-server launch --new --name f32-trajectory --env "OPENHANDS_TRAJECTORY_SPOOL=$AGENT_SERVER_VERIFY_RUN/qa-f32-spool" --env "OPENHANDS_TRAJECTORY_CLOUD_URL=$TRJ" --print-run)
   trap 'control-agent-server stop --run "$T" >/dev/null' EXIT
   TC=$(control-agent-server conversation start --run "$T" --placeholder-agent --no-run --prompt QA_F32_TRAJECTORY --no-autotitle --print-id)
@@ -402,7 +402,7 @@ Preconditions:
   control-agent-server sink read --name qa-f32-cloud --path "/trajectories/${RC//-/}/" --contains '"method": "GET"' --expect-min 1 --wait 20
   control-agent-server api POST /api/conversations/unload --run "$R" --json '{"timeout_seconds": 30}' --expect 200 --check unloaded eq 1 --check trajectories_pending eq 0 --save F32.trajectory-refused-rows/unload
   control-agent-server sink read --name qa-f32-cloud --path "/trajectories/${RC//-/}/" --contains '"status": 403' --expect-min 2 --save F32.trajectory-refused-rows/refused
-  control-agent-server sink read --name qa-f32-cloud --path "/trajectories/${RC//-/}/" --contains '"data": {"error_type": null, "kind": "row_rejected", "row_kind": "event", "status": 403}, "payloads": {}}, "status": 200}' --expect-min 1 --expect-max 1 --save F32.trajectory-refused-rows/gap
+  control-agent-server sink read --name qa-f32-cloud --path "/trajectories/${RC//-/}/" --contains '"data": {"error_type": null, "event_index": 1, "event_seq": 1, "kind": "row_rejected", "row_kind": "event", "status": 403}, "payloads": {}}, "status": 200}' --expect-min 1 --expect-max 1 --save F32.trajectory-refused-rows/gap
   test "$(jq -c --arg p "/trajectories/${RC//-/}/" 'select((.path | startswith($p)) and .status == 200) | tostring | select(contains("capture_end"))' "$CL" | wc -l)" -ge 1
   test "$(jq -c --arg p "/trajectories/${RC//-/}/" 'select((.path | startswith($p)) and .status == 403) | tostring | select(contains("QA_F32_WAF_MARKER"))' "$CL" | wc -l)" -ge 1
   test "$(jq -c --arg p "/trajectories/${RC//-/}/" 'select((.path | startswith($p)) and .status == 200) | tostring | select(contains("QA_F32_WAF_MARKER"))' "$CL" | wc -l)" -eq 0
@@ -413,7 +413,8 @@ Preconditions:
   Every batch holding the message row was refused (403), each refusal
   logged with its row range, the batch halving until the message row was
   alone; that row then went out as a one-row `capture_gap` `row_rejected`
-  (`row_kind` `event`, `status` 403, empty `payloads`) that the receiver
+  (`row_kind` `event`, `status` 403, the message's `event_index` and
+  `event_seq`, empty `payloads`) that the receiver
   stored (200). The rest of the journal through `capture_end` was stored
   too (the sink stores a batch only when it starts right after the last
   stored `seq`, so the stored rows are contiguous), the marker is in no
@@ -965,9 +966,14 @@ Preconditions:
   `F32.trajectory-upload` recipe proves delivery and the pending count; the
   receiver-acknowledged path (`trajectories_pending: 0`, journal deleted
   after `capture_end` is acknowledged) shows with `http-sink --trajectory`
-  in `F32.trajectory-refused-rows` and `F32.trajectory-journal-lost`. Replying
-  `200 {"acked_through": 0}` instead of 409 makes the uploader resend
-  without pause; do not use it.
+  in `F32.trajectory-refused-rows` and `F32.trajectory-journal-lost`. The
+  uploader backs off on any answer that is not a valid acknowledgement: a
+  `GET` answered with anything but 200 `{"acked_through": N}`, and a `POST`
+  answered 200 with an `acked_through` other than its last row or 409 with
+  the row before its first. A fixed `409` sink therefore receives only
+  `GET`s and nothing is uploaded; the fixed `200 {"acked_through": 0}`
+  reply gets each journal's rows `POST`ed (then a backoff) and leaves it
+  pending.
 - **Refused rows, lost and held journals (`F32.trajectory-refused-rows`,
   `F32.trajectory-journal-lost`, `F32.trajectory-cloud-ahead`).**
   `http-sink --trajectory` acknowledges rows the way Cloud does (per

@@ -728,27 +728,25 @@ Preconditions:
   arrived by the time the capture is stopped. The legacy events socket is
   closed the same way (`F06.ws-delete-close`).
 
-- **Sync first while a run holds the lock (`F07.sync-first-during-run`), known bug #6745.**
-  Start a run whose agent sits in a 25 s `sleep`, connect while the tool
-  call is in flight, and send an `assistant` message at once.
+- **Sync first while a run holds the lock (`F07.sync-first-during-run`).**
+  The loopback fixture requests a fixed seven-second terminal step. Send
+  an invalid message while that step holds the state lock and record both
+  replies before checking which arrived first.
 
   Needs: `tmux`
   ```sh
-  RUNC=$(control-agent-server conversation start --no-autotitle --prompt 'Run exactly this terminal command and nothing else: sleep 25 && echo QA_F07_LOCK' --print-id)
-  control-agent-server conversation wait "$RUNC" --until running --timeout 60
-  control-agent-server api GET "/api/conversations/$RUNC/events/search" --query kind=ActionEvent --check items len-ge 1 --until-ok 60 --quiet
-  control-agent-server ws listen "/sockets/session/$RUNC" --send '{"role":"assistant","content":[{"type":"text","text":"QA_F07_LOCK_ROLE"}]}' \
-    --until-kind sync --duration 90 --expect-kind error --save "F07.sync-first-during-run/order-$RUNC"
-  control-agent-server state cat "evidence/F07.sync-first-during-run/order-$RUNC.json" --check frames.2.kind eq sync  # bug: checks.0.actual eq error
-  control-agent-server conversation wait "$RUNC" --until finished,idle --timeout 120
+  STEP=$(control-agent-server fixture llm-stub --name qa-f07-order --step 'tool:terminal:{"command":"sleep 7 && echo step-finished"}' --step 'reply:done' --print-path)
+  AGENT=$(jq -nc --arg url "$STEP/v1" '{agent:{llm:{model:"openai/qa-stub",api_key:"fixture",base_url:$url,num_retries:0},tools:[{name:"terminal"}]}}')
+  RUNC=$(control-agent-server conversation start --body-json "$AGENT" --no-autotitle --prompt 'Run the one local step.' --print-id)
+  control-agent-server conversation wait "$RUNC" --until running --timeout 40
+  control-agent-server api GET "/api/conversations/$RUNC/events/search" --query kind=ActionEvent --check items len-ge 1 --until-ok 40 --quiet
+  control-agent-server ws listen "/sockets/session/$RUNC" --send '{"role":"assistant","content":[{"type":"text","text":"fixture"}]}' --duration 12 --expect-kind error --save "F07.sync-first-during-run/order-$RUNC"
+  control-agent-server state cat "evidence/F07.sync-first-during-run/order-$RUNC.json" --check frames.2.kind eq sync
   ```
-  Expected: `sync` arrives first (when the step ends and the lock frees),
-  then the `error` frame (`AssertionError`, `Only user messages are allowed
-  to be sent to the agent.`). Today the socket reads client frames from the
-  moment it connects, before subscribing (which waits for the lock), so the
-  `error` frame is sent at once and `sync` only when the step ends, about
-  25 s later (#6745). A valid user message sent during the step is saved
-  either way.
+  The capture records opening and sending first. The first received frame
+  must be `sync`. The rejection follows it.
+  The #6745 timing note below describes older servers. On this version,
+  an error before `sync` is a regression.
 
 ## Gotchas
 
