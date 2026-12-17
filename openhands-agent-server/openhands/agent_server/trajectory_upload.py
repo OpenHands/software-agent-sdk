@@ -384,11 +384,16 @@ class TrajectoryUploader:
         else:
             throttled = status in _THROTTLED
             retry_after = response.headers.get("Retry-After") if throttled else None
-            self._back_off(capture, retry_after, str(status))
+            self._back_off(capture, retry_after, str(status), quiet=throttled)
         return False
 
     def _back_off(
-        self, capture: _Capture, retry_after: str | None, reason: str
+        self,
+        capture: _Capture,
+        retry_after: str | None,
+        reason: str,
+        *,
+        quiet: bool = False,
     ) -> None:
         capture.failures += 1
         capture.backlog = True
@@ -400,7 +405,8 @@ class TrajectoryUploader:
                 if math.isfinite(value) and value >= 0:
                     delay = min(value, _MAX_BACKOFF_SECONDS)
         capture.retry_at = time.monotonic() + delay
-        log = logger.warning if capture.failures in (1, 10) else logger.debug
+        warn_at = (10,) if quiet else (1, 10)
+        log = logger.warning if capture.failures in warn_at else logger.debug
         log("Trajectory upload of %s will retry (%s)", capture.path, reason)
 
     async def _final_attempt(self) -> None:
