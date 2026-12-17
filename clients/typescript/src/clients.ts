@@ -32,6 +32,8 @@ export { SharedClient } from './client/shared-client';
 export { WorkspacesClient } from './client/workspaces-client';
 export { AgentServerClient, OpenHandsClient } from './client/openhands-client';
 export { CloudClient } from './client/cloud-client';
+export { ConversationTagsNotAppliedError } from './client/conversation-tags';
+export type { ConversationTagPatch } from './client/conversation-tags';
 export {
   DeviceFlowError,
   isOpenHandsCloudHost,
@@ -101,6 +103,7 @@ export type {
   ProjectAttention,
   ProjectConversation,
   ProjectConversationsResponse,
+  ProjectConversationUsage,
   ProjectDeleteResponse,
   ProjectMemoryFile,
   ProjectMemoryFileContent,
@@ -110,6 +113,8 @@ export type {
   ProjectSummary,
   ProjectsClientOptions,
   ProjectsListResponse,
+  ProjectUsage,
+  ProjectSpend,
   ProjectTranscriptMessage,
   ProjectTranscriptResponse,
   SaveConversationArtifactRequest,

@@ -65,10 +65,13 @@ Reminder:
 </IMPORTANT>
 """  # noqa: E501
 
-SECURITY_PARAMS_EXAMPLE: Final[str] = """\
-<parameter=security_risk>LOW</parameter>
-<parameter=summary>Brief description of action</parameter>
-"""
+SECURITY_RISK_PARAM_EXAMPLE: Final[str] = "<parameter=security_risk>LOW</parameter>\n"
+SUMMARY_PARAM_EXAMPLE: Final[str] = (
+    "<parameter=summary>Brief description of action</parameter>\n"
+)
+SECURITY_PARAMS_EXAMPLE: Final[str] = (
+    SECURITY_RISK_PARAM_EXAMPLE + SUMMARY_PARAM_EXAMPLE
+)
 
 STOP_WORDS = ["</function"]
 
@@ -315,14 +318,16 @@ def convert_tools_to_description(tools: list[ChatCompletionToolParam]) -> str:
 def _build_system_message_suffix(
     tools: list[ChatCompletionToolParam],
     include_security_params: bool,
+    include_summary_param: bool = True,
 ) -> str:
     """Build the system message suffix with tool descriptions."""
     formatted_tools = convert_tools_to_description(tools)
     template = system_message_suffix_TEMPLATE
     if include_security_params:
-        template = template.replace(
-            "</function>", SECURITY_PARAMS_EXAMPLE + "</function>"
-        )
+        extra_params = SECURITY_RISK_PARAM_EXAMPLE
+        if include_summary_param:
+            extra_params += SUMMARY_PARAM_EXAMPLE
+        template = template.replace("</function>", extra_params + "</function>")
     return template.format(description=formatted_tools)
 
 
@@ -458,10 +463,13 @@ def convert_fncall_messages_to_non_fncall_messages(
     tools: list[ChatCompletionToolParam],
     add_in_context_learning_example: bool = True,
     include_security_params: bool = False,
+    include_summary_param: bool = True,
 ) -> list[dict]:
     """Convert function calling messages to non-function calling messages."""
     messages = copy.deepcopy(messages)
-    system_message_suffix = _build_system_message_suffix(tools, include_security_params)
+    system_message_suffix = _build_system_message_suffix(
+        tools, include_security_params, include_summary_param=include_summary_param
+    )
 
     converted_messages = []
     first_user_message_encountered = False
@@ -883,10 +891,13 @@ def convert_non_fncall_messages_to_fncall_messages(
     messages: list[dict],
     tools: list[ChatCompletionToolParam],
     include_security_params: bool = False,
+    include_summary_param: bool = True,
 ) -> list[dict]:
     """Convert non-function calling messages back to function calling messages."""
     messages = copy.deepcopy(messages)
-    system_message_suffix = _build_system_message_suffix(tools, include_security_params)
+    system_message_suffix = _build_system_message_suffix(
+        tools, include_security_params, include_summary_param=include_summary_param
+    )
 
     converted_messages = []
     tool_call_counter = 1
