@@ -102,7 +102,8 @@ ARG APT_OPTS="-o Acquire::Retries=5 -o Acquire::http::Timeout=120 -o Acquire::ht
 # published in trixie-security snapshots 20261122T195129Z and 20261122T200302Z.
 # 20261124 picks up chromium 156.0.8078.108-1~deb13u1, first published in
 # trixie-security snapshot 20261123T041347Z.
-ARG DEBIAN_SNAPSHOT=20261124T000000Z
+# Includes Chromium 156.0.8078.129, OpenSSL 3.5.10, and the trixie zstd update.
+ARG DEBIAN_SNAPSHOT=20261207T000000Z
 
 COPY --from=python-runtime /usr/local /usr/local
 COPY --from=node-runtime /usr/local/bin/node /usr/local/bin/node
@@ -315,7 +316,7 @@ RUN set -eux; \
       *) echo "Unsupported architecture for ACP providers: '$ARCH'" >&2; exit 1;; \
     esac; \
     NODE_TARBALL="/tmp/node-v24.22.3-linux-${NARCH}.tar.xz"; \
-    curl -fsSL --retry 5 --retry-delay 2 --retry-connrefused \
+    curl -fsSL --retry 5 --retry-delay 2 --retry-connrefused --retry-all-errors \
         "https://nodejs.org/dist/v24.22.3/node-v24.22.3-linux-${NARCH}.tar.xz" -o "$NODE_TARBALL"; \
     echo "$NODE_SHA256  $NODE_TARBALL" | sha256sum -c -; \
     tar -xJ --strip-components=1 -C "$ACP_NODE_DIR" -f "$NODE_TARBALL"; \
@@ -400,7 +401,7 @@ RUN set -eux; \
           aarch64|arm64) TARCH=arm64; TINI_SHA256=eae1d3aa50c48fb23b8cbdf4e369d0910dfc538566bfd09df89a774aa84a48b9;; \
           *) echo "Unsupported architecture for tini: '$ARCH'" >&2; exit 1;; \
         esac; \
-        curl -fsSL --retry 5 --retry-delay 2 --retry-connrefused \
+        curl -fsSL --retry 5 --retry-delay 2 --retry-connrefused --retry-all-errors \
             "https://github.com/krallin/tini/releases/download/v0.19.0/tini-static-${TARCH}" \
             -o /usr/local/bin/tini; \
         echo "$TINI_SHA256  /usr/local/bin/tini" | sha256sum -c -; \
@@ -539,9 +540,9 @@ ENV EDITOR=code \
 # update-version-pins workflow. Keep the two per-architecture digests
 # together with the version, and keep this as the single pinned copy; a CI
 # guard test fails if the version or either digest shape drifts.
-ARG CODE_SERVER_VERSION="4.145.0"
-ARG CODE_SERVER_AMD64_SHA256=771bf6038658034d7caf509fcc44af50f0b8bdac5e738177b6cf9c4181dd3382
-ARG CODE_SERVER_ARM64_SHA256=425d3bc5167c85dc070427d2aa93760083b02aec852ea9ce75c2906c99138f45
+ARG CODE_SERVER_VERSION="4.149.0"
+ARG CODE_SERVER_AMD64_SHA256=2a6afc1696d11214b03ac6114e7a46e87d6454efb022f9d5bee4d1fd10e510c1
+ARG CODE_SERVER_ARM64_SHA256=f9b22c68c3a6a4ecacd06ff6ad800f2913af33c6c87dfa5715f0b54fedbc7067
 # code-server's bundled Node must stay at or above the version that fixed
 # the Brotli decoder overflow (CVE-2026-111497) and the 19 CVEs in
 # CERTFR-2026-AVI-1531. This is a floor, not an exact pin, so upstream patch
@@ -574,7 +575,7 @@ RUN set -eux; \
                node_arch=arm64; node_sha256="${CODE_SERVER_NODE_ARM64_SHA256}";; \
       *) echo "Unsupported code-server architecture" >&2; exit 1;; \
     esac; \
-    curl -fsSL --retry 5 --retry-delay 2 --retry-connrefused \
+    curl -fsSL --retry 5 --retry-delay 2 --retry-connrefused --retry-all-errors \
         -o /tmp/code-server.tar.gz "https://github.com/coder/code-server/releases/download/v${CODE_SERVER_VERSION}/code-server-${CODE_SERVER_VERSION}-linux-${arch}.tar.gz"; \
     echo "${sha256}  /tmp/code-server.tar.gz" | sha256sum -c -; \
     mkdir -p "${CODE_SERVER_ROOT}"; \
@@ -588,7 +589,7 @@ RUN set -eux; \
     # the floor, the download is skipped and only the check remains.
     if [ "$(printf '%s\n%s\n' "${CODE_SERVER_NODE_MIN_VERSION}" "${BUNDLED_NODE_VERSION}" | sort -V | head -n1)" != "${CODE_SERVER_NODE_MIN_VERSION}" ]; then \
         NODE_TMP=$(mktemp -d); \
-        curl -fsSL --retry 5 --retry-delay 2 --retry-connrefused \
+        curl -fsSL --retry 5 --retry-delay 2 --retry-connrefused --retry-all-errors \
             -o "${NODE_TMP}/node.tar.gz" "https://nodejs.org/dist/v${CODE_SERVER_NODE_MIN_VERSION}/node-v${CODE_SERVER_NODE_MIN_VERSION}-linux-${node_arch}.tar.gz"; \
         echo "${node_sha256}  ${NODE_TMP}/node.tar.gz" | sha256sum -c -; \
         tar -xzf "${NODE_TMP}/node.tar.gz" -C "${NODE_TMP}" --strip-components=2 \
@@ -695,7 +696,7 @@ RUN set -eux; \
       arm64) buildx_arch=arm64; buildx_sha256="$BUILDX_ARM64_SHA256" ;; \
       *) echo "Unsupported Buildx architecture" >&2; exit 1 ;; \
     esac; \
-    curl -fsSL --retry 5 "https://github.com/docker/buildx/releases/download/v${BUILDX_VERSION}/buildx-v${BUILDX_VERSION}.linux-${buildx_arch}" -o /tmp/docker-buildx; \
+    curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "https://github.com/docker/buildx/releases/download/v${BUILDX_VERSION}/buildx-v${BUILDX_VERSION}.linux-${buildx_arch}" -o /tmp/docker-buildx; \
     echo "$buildx_sha256  /tmp/docker-buildx" | sha256sum -c -; \
     install -m 0755 /tmp/docker-buildx /usr/libexec/docker/cli-plugins/docker-buildx; \
     rm /tmp/docker-buildx

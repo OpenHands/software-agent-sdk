@@ -214,61 +214,6 @@ async def test_stop_no_process(vscode_service):
     await vscode_service.stop()  # Should not raise any exceptionz
 
 
-@pytest.mark.asyncio
-async def test_set_connection_token_restarts_running_server(
-    vscode_service, mock_openvscode_binary
-):
-    """openvscode-server reads its token only at startup, so a running server
-    is restarted with the new token."""
-    vscode_service.openvscode_server_root = mock_openvscode_binary
-    vscode_service.connection_token = "boot-token"
-    vscode_service.process = AsyncMock(pid=4321, returncode=None)
-    new_process = AsyncMock(returncode=None)
-    new_process.stdin.write = MagicMock()
-    new_process.stdin.close = MagicMock()
-
-    with (
-        patch("openhands.agent_server.vscode_service.os.killpg") as mock_killpg,
-        patch.object(vscode_service, "_is_port_available", return_value=True),
-        patch("asyncio.create_subprocess_exec", return_value=new_process),
-        patch.object(vscode_service, "_wait_for_startup"),
-    ):
-        await vscode_service.set_connection_token("session-key")
-
-    mock_killpg.assert_called_once_with(4321, signal.SIGTERM)
-    assert vscode_service.process is new_process
-    assert json.loads(new_process.stdin.write.call_args[0][0])["token"] == "session-key"
-    assert vscode_service.get_vscode_url() == (
-        "http://localhost:8001/?tkn=session-key&folder=workspace"
-    )
-
-
-@pytest.mark.asyncio
-async def test_set_connection_token_same_token_keeps_server(vscode_service):
-    """Setting the current token again leaves the server running."""
-    process = AsyncMock(returncode=None)
-    vscode_service.connection_token = "session-key"
-    vscode_service.process = process
-
-    with patch.object(vscode_service, "stop") as mock_stop:
-        await vscode_service.set_connection_token("session-key")
-
-    mock_stop.assert_not_called()
-    assert vscode_service.process is process
-
-
-@pytest.mark.asyncio
-async def test_set_connection_token_without_running_server(vscode_service):
-    """A server that is not running keeps its token, so no URL is advertised
-    for a VSCode that never started."""
-    with patch.object(vscode_service, "start") as mock_start:
-        await vscode_service.set_connection_token("session-key")
-
-    mock_start.assert_not_called()
-    assert vscode_service.connection_token is None
-    assert vscode_service.get_vscode_url() is None
-
-
 def test_get_vscode_url_no_token(vscode_service):
     """Test getting VSCode URL without token."""
     url = vscode_service.get_vscode_url()
@@ -602,7 +547,16 @@ def test_create_vscode_service_enabled():
     assert isinstance(service, VSCodeService)
     assert service.port == 9001
     assert service.server_base_path == "/runtime-123/vscode"
-    assert service.connection_token == "first-key"
+    assert service.connection_token is None
+
+
+def test_create_vscode_service_token_is_not_a_session_key(vscode_service):
+    config = Config(enable_vscode=True, session_api_keys=["first-key"])
+
+    service = create_vscode_service(config)
+
+    assert service is not None
+    assert service.connection_token not in config.session_api_keys
 
 
 def test_create_vscode_service_disabled():

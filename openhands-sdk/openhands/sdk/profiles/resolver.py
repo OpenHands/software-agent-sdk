@@ -95,6 +95,7 @@ class AgentProfileDiagnostics(BaseModel):
 
     # OpenHands LLM reference.
     llm_profile_ref: str | None = None
+    dangling_llm_profile_refs: list[str] = Field(default_factory=list)
     llm_profile_resolved: bool = False
     llm_api_key_set: bool = False
 

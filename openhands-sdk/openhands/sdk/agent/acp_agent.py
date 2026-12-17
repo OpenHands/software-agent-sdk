@@ -145,6 +145,7 @@ from openhands.sdk.settings.acp_providers import (
 )
 from openhands.sdk.tool import Tool  # noqa: TC002
 from openhands.sdk.tool.builtins.finish import FinishAction, FinishObservation
+from openhands.sdk.trajectory.capture import record_gap
 from openhands.sdk.utils import maybe_truncate
 from openhands.sdk.utils.pydantic_secrets import SecretField
 from openhands.sdk.utils.redact import redact_text_secrets
@@ -3980,6 +3981,7 @@ class ACPAgent(AgentBase):
         conn = self._conn
         session_id = self._session_id
         usage_sync = self._client.prepare_usage_sync(session_id)
+        record_gap("acp_unobserved")
         response = await conn.prompt(session_id=session_id, prompt=prompt_blocks)
         if self._client.get_turn_usage_update(session_id) is None:
             try:
@@ -4331,6 +4333,7 @@ class ACPAgent(AgentBase):
             if isinstance(event, MessageEvent) and event.source == "user":
                 prompt_blocks = self._build_acp_prompt(event)
                 if prompt_blocks:
+                    conversation._signal_pickup([event.id])
                     break
         if prompt_blocks is None:
             logger.warning("No user message found; finishing conversation")
@@ -4506,11 +4509,14 @@ class ACPAgent(AgentBase):
         prompt_blocks: list[Any] | None = None
         if prompt_message is not None:
             prompt_blocks = self._build_acp_prompt(prompt_message)
+            if prompt_blocks:
+                conversation._signal_pickup([prompt_message.id])
         else:
             for event in reversed(list(state.events)):
                 if isinstance(event, MessageEvent) and event.source == "user":
                     prompt_blocks = self._build_acp_prompt(event)
                     if prompt_blocks:
+                        conversation._signal_pickup([event.id])
                         break
         if prompt_blocks is None:
             logger.warning("No user message found; finishing conversation")

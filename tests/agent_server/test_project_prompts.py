@@ -67,6 +67,7 @@ def test_lines_name_the_conversation_as_a_mention():
         AWARENESS_PREFIXES,
         update_line,
         user_message_line,
+        user_reaction_line,
         user_turn_line,
     )
 
@@ -77,6 +78,7 @@ def test_lines_name_the_conversation_as_a_mention():
         update_line(hostile, cid, asked=True),
         user_message_line(hostile, cid),
         user_turn_line(hostile, cid, asked=False),
+        user_reaction_line(hostile, cid),
     ]
 
     for line in lines:
@@ -88,6 +90,7 @@ def test_lines_name_the_conversation_as_a_mention():
         assert line.count("]") == 2
     assert lines[2].startswith(AWARENESS_PREFIXES)
     assert lines[3].startswith(AWARENESS_PREFIXES)
+    assert lines[4].startswith(AWARENESS_PREFIXES)
 
 
 def test_worker_prompt_puts_the_users_messages_above_the_coordinators():
