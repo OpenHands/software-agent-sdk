@@ -2298,6 +2298,15 @@ Preconditions:
   conversation another program will reattach must pass
   `delete_on_close=False`. `close()` also runs from `__del__`, but not
   reliably at interpreter exit.
+- `RemoteConversation(...)` (and the `Conversation(...)` factory) has no
+  `autotitle` or `title_llm_profile` parameter and its start request sends
+  neither, so the server's defaults apply: `autotitle` is true and the
+  title comes from the agent's own LLM on the first user message, one extra
+  model call before the first step (open issue
+  [#7621](https://github.com/OpenHands/software-agent-sdk/issues/7621)).
+  Call `set_title()` before the first `send_message()` to skip it, as the
+  stub probes here do; the REST start request (`autotitle: false`) is the
+  only way to turn it off.
 - `RemoteWorkspace.execute_command` without `cwd` sends no `cwd`: the host
   bash service then uses the server process's directory (the run's `server/`),
   not `working_dir` (a runtime-scoped workspace uses the conversation's
