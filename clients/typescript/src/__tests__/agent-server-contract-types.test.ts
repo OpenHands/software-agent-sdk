@@ -290,12 +290,16 @@ describe('Agent Server generated contract aliases', () => {
         | 'available_llm_profile_refs'
         | 'sandbox'
         | 'sandbox_grouping_strategy'
+        | 'sandbox_permission_level'
       >
     >(true);
     assertType<
       Equal<
         keyof ACPAgentProfile,
-        keyof GeneratedACPAgentProfile | 'sandbox' | 'sandbox_grouping_strategy'
+        | keyof GeneratedACPAgentProfile
+        | 'sandbox'
+        | 'sandbox_grouping_strategy'
+        | 'sandbox_permission_level'
       >
     >(true);
     assertType<
@@ -330,6 +334,17 @@ describe('Agent Server generated contract aliases', () => {
     );
     assertType<Equal<Pick<ACPAgentProfile, 'sandbox_grouping_strategy'>, ExpectedStrategy>>(true);
     assertType<Equal<Pick<AgentProfileSaveInput, 'sandbox_grouping_strategy'>, ExpectedStrategy>>(
+      true
+    );
+  });
+
+  it('keeps the sandbox permission level typed, optional and nullable on profiles and save inputs', () => {
+    type ExpectedLevel = { sandbox_permission_level?: string | null };
+    assertType<Equal<Pick<OpenHandsAgentProfile, 'sandbox_permission_level'>, ExpectedLevel>>(
+      true
+    );
+    assertType<Equal<Pick<ACPAgentProfile, 'sandbox_permission_level'>, ExpectedLevel>>(true);
+    assertType<Equal<Pick<AgentProfileSaveInput, 'sandbox_permission_level'>, ExpectedLevel>>(
       true
     );
   });
