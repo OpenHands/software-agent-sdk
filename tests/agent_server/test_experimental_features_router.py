@@ -169,7 +169,6 @@ async def test_every_feature_is_listed_and_off(client):
     response = await client.get("/api/settings/experimental")
 
     assert [(f["key"], f["enabled"]) for f in response.json()] == [
-        ("ask_user", False),
         ("message_edits", False),
         ("factories", False),
         ("projects", False),
@@ -179,23 +178,13 @@ async def test_every_feature_is_listed_and_off(client):
 
 def test_feature_tools_follow_the_flags():
     assert experimental_feature_tools({}) == []
-    assert [t.name for t in experimental_feature_tools({"ask_user": True})] == [
-        "ask_user"
-    ]
     assert [t.name for t in experimental_feature_tools({"message_edits": True})] == [
         "edit_message"
     ]
-    # Each flag adds only its own tools.
-    assert [
-        t.name
-        for t in experimental_feature_tools({"ask_user": True, "message_edits": True})
-    ] == ["ask_user", "edit_message"]
     # Graduated features: a switch left on in old settings gives nothing.
     assert experimental_feature_tools({"conversation_reactions": True}) == []
     assert experimental_feature_tools({"conversation_mentions": True}) == []
-    assert [t.name for t in experimental_feature_tools({"message_edits": True})] == [
-        "edit_message"
-    ]
+    assert experimental_feature_tools({"ask_user": True}) == []
     # A client-only feature gives the agent nothing.
     assert experimental_feature_tools({"factories": True}) == []
     assert experimental_feature_tools({"marketplace": True}) == []

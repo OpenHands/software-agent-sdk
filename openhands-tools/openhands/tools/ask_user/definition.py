@@ -150,8 +150,11 @@ class AskUserTool(ToolDefinition[AskUserAction, AskUserObservation]):
     """Tool that asks the user a question with options and ends the turn."""
 
     name: ClassVar[str] = ASK_USER_TOOL_NAME
-    # Given by the ask_user feature, not picked in agent settings.
-    user_selectable: ClassVar[bool] = False
+    # Off by default: the user picks it for an agent profile. Projects give
+    # it to their coordinator and workers.
+    catalog_description: ClassVar[str] = (
+        "Ask you a question as a card you answer in one tap or in your own words."
+    )
     ends_turn: ClassVar[bool] = True
 
     @classmethod

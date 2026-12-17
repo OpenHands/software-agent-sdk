@@ -6,6 +6,9 @@ call ends the agent's turn, and the answer arrives as the user's next
 message. See :mod:`openhands.sdk.event.ask_user` for how a question stays
 pending and how it is answered.
 
+It is not in the standard tool set: a user picks it for an agent profile, and
+Projects give it to their coordinator and workers.
+
 Usage:
     from openhands.tools.ask_user import AskUserTool
 
