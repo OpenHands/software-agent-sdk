@@ -27,6 +27,7 @@ from openhands.agent_server.conversation_lease import (
 from openhands.agent_server.conversation_router import conversation_router
 from openhands.agent_server.conversation_service import (
     AutoTitleSubscriber,
+    ConversationArchivedError,
     ConversationService,
     _compose_conversation_info,
     _ConversationRecord,
@@ -46,6 +47,7 @@ from openhands.agent_server.models import (
     StoredConversation,
     UpdateConversationRequest,
 )
+from openhands.agent_server.title_executor import TitleExecutor
 from openhands.agent_server.utils import safe_rmtree as _safe_rmtree
 from openhands.sdk import LLM, Agent, AgentBase, Message, Tool
 from openhands.sdk.agent.acp_agent import ACPAgent
@@ -58,6 +60,7 @@ from openhands.sdk.conversation.state import (
 from openhands.sdk.credential import CredentialSyncError
 from openhands.sdk.critic.impl.api import APIBasedCritic
 from openhands.sdk.event import ActionEvent, AgentErrorEvent, ObservationEvent
+from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.event.llm_convertible import MessageEvent
 from openhands.sdk.git.exceptions import GitCommandError
@@ -285,11 +288,10 @@ async def test_server_resolved_tool_modules_are_persisted(tmp_path):
 def _encrypted_profile_subagent(tmp_path: Path, cipher: Cipher) -> AgentDefinition:
     """Save profile ``enc`` encrypted at rest and return a sub-agent that uses it."""
     profiles = tmp_path / "profiles"
-    LLMProfileStore(base_dir=profiles).save(
+    LLMProfileStore(base_dir=profiles, cipher=cipher).save(
         "enc",
         LLM(model="gpt-4o", api_key=SecretStr("sk-profile-secret"), usage_id="enc"),
         include_secrets=True,
-        cipher=cipher,
     )
     return AgentDefinition(
         name="profile-subagent", model="enc", profile_store_dir=str(profiles)
@@ -440,13 +442,32 @@ register_tool("qa_resume_echo", QaResumeEchoTool)
 """
 
 
+def _unload_tool_module(monkeypatch, module: str, tool: str) -> None:
+    """Leave the process as a restarted server without the module finds it.
+
+    The module goes off ``sys.path`` and out of ``sys.modules``, and its tool
+    is no longer registered. Each test imports its own module name, so a
+    module is never executed twice in one process (its Action and Observation
+    classes would then be defined twice, which breaks schema generation).
+    """
+    from openhands.sdk.tool import registry as tool_registry
+
+    monkeypatch.undo()
+    monkeypatch.delitem(sys.modules, module, raising=False)
+    with tool_registry._LOCK:
+        for reg in (
+            tool_registry._REG,
+            tool_registry._USABILITY_REG,
+            tool_registry._TOOL_CLASSES,
+        ):
+            reg.pop(tool, None)
+
+
 @pytest.mark.asyncio
 async def test_resume_without_tool_module_drops_tool_instead_of_failing(
     tmp_path, monkeypatch
 ):
     """#6746: a tool module that is gone after a restart costs only its tool."""
-    from openhands.sdk.tool import registry as tool_registry
-
     module_dir = tmp_path / "modules"
     module_dir.mkdir()
     (module_dir / "qa_resume_tools.py").write_text(_RESUME_TOOL_MODULE)
@@ -474,17 +495,7 @@ async def test_resume_without_tool_module_drops_tool_instead_of_failing(
             )
             assert "qa_resume_echo" in event_service.get_conversation().agent.tools_map
     finally:
-        # A restarted server without the module: off sys.path, never imported,
-        # its tool not registered.
-        monkeypatch.undo()
-        monkeypatch.delitem(sys.modules, "qa_resume_tools", raising=False)
-        with tool_registry._LOCK:
-            for reg in (
-                tool_registry._REG,
-                tool_registry._USABILITY_REG,
-                tool_registry._TOOL_CLASSES,
-            ):
-                reg.pop("qa_resume_echo", None)
+        _unload_tool_module(monkeypatch, "qa_resume_tools", "qa_resume_echo")
 
     async with ConversationService(conversations_dir=conversations_dir) as restarted:
         app = FastAPI()
@@ -516,6 +527,154 @@ async def test_resume_without_tool_module_drops_tool_instead_of_failing(
         assert "qa_resume_echo" not in conversation.agent.tools_map
         assert "terminal" in conversation.agent.tools_map
         assert [t.name for t in conversation.state.agent.tools] == ["terminal"]
+
+
+def _model_reply(*, text: str = "", tool_call: tuple[str, dict] | None = None):
+    from litellm.types.utils import Choices, Message as LiteLLMMessage, ModelResponse
+
+    calls = None
+    if tool_call is not None:
+        name, arguments = tool_call
+        calls = [
+            ChatCompletionMessageToolCall(
+                id=f"call_{name}",
+                type="function",
+                function=Function(name=name, arguments=json.dumps(arguments)),
+            )
+        ]
+    return ModelResponse(
+        choices=[
+            Choices(
+                index=0,
+                finish_reason="tool_calls" if calls else "stop",
+                message=LiteLLMMessage(
+                    role="assistant", content=text or None, tool_calls=calls
+                ),
+            )
+        ],
+        model="gpt-4o",
+    )
+
+
+@pytest.mark.asyncio
+async def test_resume_continues_when_stored_tool_classes_are_gone(
+    tmp_path, monkeypatch
+):
+    """The stored system prompt names a tool whose class no longer exists.
+
+    A restarted server without the module cannot load the stored definitions
+    of its tool (the system prompt's tool list, its actions and observations).
+    The conversation must still take a message and run, offering the model
+    only the tools the resumed agent has.
+    """
+    module_dir = tmp_path / "modules"
+    module_dir.mkdir()
+    (module_dir / "qa_gone_tools.py").write_text(
+        _RESUME_TOOL_MODULE.replace("qa_resume_echo", "qa_gone_echo").replace(
+            "QaResumeEcho", "QaGoneEcho"
+        )
+    )
+    monkeypatch.syspath_prepend(str(module_dir))
+    conversations_dir = tmp_path / "conversations"
+    workspace_dir = tmp_path / "workspace"
+    workspace_dir.mkdir()
+    request = StartConversationRequest(
+        agent=Agent(
+            llm=LLM(model="gpt-4o", usage_id="test-llm", api_key=SecretStr("k")),
+            tools=[Tool(name="qa_gone_echo"), Tool(name="terminal")],
+        ),
+        workspace=LocalWorkspace(working_dir=str(workspace_dir)),
+        confirmation_policy=NeverConfirm(),
+        tool_module_qualnames={"qa_gone_echo": "qa_gone_tools"},
+        autotitle=False,
+    )
+    replies = [
+        _model_reply(
+            tool_call=(
+                "qa_gone_echo",
+                {"text": "QA_BEFORE_RESTART", "security_risk": "LOW"},
+            )
+        ),
+        _model_reply(text="echoed"),
+    ]
+    offered: list[list[str]] = []
+
+    async def complete(*args, **kwargs):
+        offered.append([t["function"]["name"] for t in kwargs.get("tools") or []])
+        return replies.pop(0)
+
+    try:
+        with patch("openhands.sdk.llm.llm.litellm_acompletion", new=complete):
+            async with ConversationService(conversations_dir=conversations_dir) as svc:
+                info, _ = await svc.start_conversation(request)
+                event_service = await svc.get_event_service(info.id)
+                assert event_service is not None
+                await event_service.send_message(
+                    Message(role="user", content=[TextContent(text="echo")]),
+                    run=True,
+                )
+                assert event_service._run_task is not None
+                await asyncio.wait_for(event_service._run_task, timeout=30)
+                events = list(event_service.get_conversation().state.events)
+                assert any(
+                    isinstance(e, ObservationEvent) and e.tool_name == "qa_gone_echo"
+                    for e in events
+                )
+    finally:
+        _unload_tool_module(monkeypatch, "qa_gone_tools", "qa_gone_echo")
+    assert not replies
+    assert "qa_gone_echo" in offered[0]
+
+    # In a new process the module's classes do not exist either. This one
+    # still defines them, so rename the stored kinds to ones nothing defines.
+    event_files = sorted((conversations_dir / info.id.hex / "events").glob("*.json"))
+    renamed = 0
+    for path in event_files:
+        text = path.read_text()
+        if "QaGoneEcho" in text:
+            path.write_text(text.replace("QaGoneEcho", "QaMissingEcho"))
+            renamed += 1
+    assert renamed >= 3  # the system prompt, the action, the observation
+
+    replies.append(_model_reply(text="still here"))
+    offered.clear()
+    with patch("openhands.sdk.llm.llm.litellm_acompletion", new=complete):
+        async with ConversationService(
+            conversations_dir=conversations_dir
+        ) as restarted:
+            app = FastAPI()
+            app.include_router(event_router, prefix="/api")
+            app.dependency_overrides[get_conversation_service] = lambda: restarted
+            install_test_context(app, conversation_service=restarted)
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                sent = await client.post(
+                    f"/api/conversations/{info.id}/events",
+                    json={
+                        "role": "user",
+                        "content": [{"type": "text", "text": "still there?"}],
+                        "run": True,
+                    },
+                )
+            assert sent.status_code == 200, sent.text
+            event_service = await restarted.get_event_service(info.id)
+            assert event_service is not None
+            if event_service._run_task is not None:
+                await asyncio.wait_for(event_service._run_task, timeout=30)
+            state = event_service.get_conversation().state
+            assert state.execution_status == ConversationExecutionStatus.FINISHED
+            assert any(
+                isinstance(e, MessageEvent)
+                and e.source == "agent"
+                and TextContent(text="still here") in e.llm_message.content
+                for e in state.events
+            )
+
+    assert not replies
+    assert len(offered) == 1
+    assert "qa_gone_echo" not in offered[0]
+    assert "terminal" in offered[0]
 
 
 def _create_running_terminal_action(tool_call_id: str = "call_1") -> ActionEvent:
@@ -1705,6 +1864,249 @@ class TestConversationServiceSearchConversations:
         assert result.items[0].id == conversation_id
         assert result.items[0].execution_status == ConversationExecutionStatus.IDLE
         assert result.next_page_id is None
+
+    @pytest.mark.asyncio
+    async def test_archive_filter_is_independent_from_runtime(
+        self, conversation_service, sample_stored_conversation
+    ):
+        conversation_id = sample_stored_conversation.id
+        state = ConversationState(
+            id=conversation_id,
+            agent=_sample_agent(),
+            workspace=sample_stored_conversation.workspace,
+            execution_status=ConversationExecutionStatus.IDLE,
+            confirmation_policy=sample_stored_conversation.confirmation_policy,
+        )
+        directory = conversation_service.conversations_dir / conversation_id.hex
+        directory.mkdir(parents=True)
+        (directory / "meta.json").write_text(
+            sample_stored_conversation.model_dump_json()
+        )
+        (directory / "base_state.json").write_text(state.model_dump_json())
+
+        mock_service = AsyncMock(spec=EventService)
+        mock_service.stored = sample_stored_conversation
+        mock_service.get_state.return_value = state
+        conversation_service._event_services[conversation_id] = mock_service
+        await conversation_service._reconcile_active_records()
+        conversation_service._event_services.pop(conversation_id)
+
+        archived = await conversation_service.set_conversation_archived(
+            conversation_id, archived=True
+        )
+        assert archived is not None
+        assert archived.archived_at is not None
+        assert conversation_id not in conversation_service._event_services
+        assert (await conversation_service.search_conversations()).items == []
+        assert [
+            item.id
+            for item in (
+                await conversation_service.search_conversations(archived=True)
+            ).items
+        ] == [conversation_id]
+        assert await conversation_service.count_conversations() == 0
+        assert await conversation_service.count_conversations(archived=True) == 1
+        assert (
+            await conversation_service.count_conversations(
+                ConversationExecutionStatus.IDLE, archived=True
+            )
+            == 1
+        )
+
+        restored = await conversation_service.set_conversation_archived(
+            conversation_id, archived=False
+        )
+        assert restored is not None
+        assert restored.archived_at is None
+        assert conversation_id not in conversation_service._event_services
+        assert [
+            item.id
+            for item in (await conversation_service.search_conversations()).items
+        ] == [conversation_id]
+        assert await conversation_service.count_conversations() == 1
+        assert await conversation_service.count_conversations(archived=True) == 0
+
+    @pytest.mark.asyncio
+    async def test_archive_keeps_metadata_replaced_by_live_service(
+        self, conversation_service, sample_stored_conversation
+    ):
+        conversation_id = sample_stored_conversation.id
+        state = ConversationState(
+            id=conversation_id,
+            agent=_sample_agent(),
+            workspace=sample_stored_conversation.workspace,
+            execution_status=ConversationExecutionStatus.IDLE,
+            confirmation_policy=sample_stored_conversation.confirmation_policy,
+        )
+        directory = conversation_service.conversations_dir / conversation_id.hex
+        directory.mkdir(parents=True)
+        (directory / "base_state.json").write_text(state.model_dump_json())
+        live_service = AsyncMock(spec=EventService)
+        live_service.stored = sample_stored_conversation
+        live_service.get_state.return_value = state
+        live_service.is_open.return_value = True
+        conversation_service._event_services[conversation_id] = live_service
+        await conversation_service._reconcile_active_records()
+        # e.g. switch_acp_model or credential scrubbing replace the live copy
+        # without syncing the catalog record.
+        live_service.stored = sample_stored_conversation.model_copy(
+            update={"title": "Live title"}
+        )
+
+        archived = await conversation_service.set_conversation_archived(
+            conversation_id, archived=True
+        )
+
+        assert archived is not None and archived.title == "Live title"
+        assert live_service.stored.title == "Live title"
+        assert live_service.stored.archived_at is not None
+        live_service.close.assert_awaited_once()
+        persisted = json.loads((directory / "meta.json").read_text())
+        assert persisted["title"] == "Live title"
+
+    @pytest.mark.asyncio
+    async def test_archived_conversation_is_still_deletable(
+        self, conversation_service, sample_stored_conversation
+    ):
+        """``DELETE`` must reach archived conversations, not 400 on them."""
+        conversation_id = sample_stored_conversation.id
+        state = ConversationState(
+            id=conversation_id,
+            agent=_sample_agent(),
+            workspace=sample_stored_conversation.workspace,
+            execution_status=ConversationExecutionStatus.IDLE,
+            confirmation_policy=sample_stored_conversation.confirmation_policy,
+        )
+        directory = conversation_service.conversations_dir / conversation_id.hex
+        directory.mkdir(parents=True)
+        (directory / "meta.json").write_text(
+            sample_stored_conversation.model_dump_json()
+        )
+        (directory / "base_state.json").write_text(state.model_dump_json())
+
+        mock_service = AsyncMock(spec=EventService)
+        mock_service.stored = sample_stored_conversation
+        mock_service.get_state.return_value = state
+        mock_service.conversation_dir = directory
+        mock_service.is_open.return_value = False
+        conversation_service._event_services[conversation_id] = mock_service
+        await conversation_service._reconcile_active_records()
+        conversation_service._event_services.pop(conversation_id)
+
+        archived = await conversation_service.set_conversation_archived(
+            conversation_id, archived=True
+        )
+        assert archived is not None and archived.archived_at is not None
+
+        assert await conversation_service.delete_conversation(conversation_id) is True
+        assert conversation_id not in conversation_service._conversation_records
+        assert not directory.exists()
+
+    @pytest.mark.asyncio
+    async def test_start_on_archived_conversation_raises_instead_of_succeeding(
+        self, conversation_service, sample_stored_conversation, tmp_path
+    ):
+        """Resuming an archived id must fail, not return 200 for a dead runtime.
+
+        Before this guard, ``_start_conversation`` composed the record into a
+        ``ConversationInfo`` and reported success while leaving the archived
+        conversation unstarted.
+        """
+        conversation_id = sample_stored_conversation.id
+        state = ConversationState(
+            id=conversation_id,
+            agent=_sample_agent(),
+            workspace=sample_stored_conversation.workspace,
+            execution_status=ConversationExecutionStatus.IDLE,
+            confirmation_policy=sample_stored_conversation.confirmation_policy,
+        )
+        directory = conversation_service.conversations_dir / conversation_id.hex
+        directory.mkdir(parents=True)
+        (directory / "meta.json").write_text(
+            sample_stored_conversation.model_dump_json()
+        )
+        (directory / "base_state.json").write_text(state.model_dump_json())
+
+        mock_service = AsyncMock(spec=EventService)
+        mock_service.stored = sample_stored_conversation
+        mock_service.get_state.return_value = state
+        mock_service.is_open.return_value = False
+        conversation_service._event_services[conversation_id] = mock_service
+        await conversation_service._reconcile_active_records()
+        conversation_service._event_services.pop(conversation_id)
+
+        assert (
+            await conversation_service.set_conversation_archived(
+                conversation_id, archived=True
+            )
+            is not None
+        )
+
+        workspace_dir = tmp_path / "resume-workspace"
+        workspace_dir.mkdir()
+        request = StartConversationRequest(
+            agent=_sample_agent(),
+            workspace=LocalWorkspace(working_dir=str(workspace_dir)),
+            confirmation_policy=NeverConfirm(),
+            conversation_id=conversation_id,
+        )
+
+        with pytest.raises(ConversationArchivedError):
+            await conversation_service.start_conversation(request)
+
+        # The failed start must not leave a runtime behind.
+        assert conversation_id not in conversation_service._event_services
+        assert len(conversation_service._conversation_records) == 1
+
+    @pytest.mark.asyncio
+    async def test_archived_history_remains_readable(
+        self, conversation_service, sample_stored_conversation, tmp_path
+    ):
+        """Archiving releases the runtime but must not hide event history."""
+        conversation_id = sample_stored_conversation.id
+        state = ConversationState(
+            id=conversation_id,
+            agent=_sample_agent(),
+            workspace=sample_stored_conversation.workspace,
+            execution_status=ConversationExecutionStatus.IDLE,
+            confirmation_policy=sample_stored_conversation.confirmation_policy,
+        )
+        directory = conversation_service.conversations_dir / conversation_id.hex
+        directory.mkdir(parents=True)
+        (directory / "meta.json").write_text(
+            sample_stored_conversation.model_dump_json()
+        )
+        (directory / "base_state.json").write_text(state.model_dump_json())
+
+        mock_service = AsyncMock(spec=EventService)
+        mock_service.stored = sample_stored_conversation
+        mock_service.get_state.return_value = state
+        mock_service.is_open.return_value = False
+        conversation_service._event_services[conversation_id] = mock_service
+        await conversation_service._reconcile_active_records()
+        conversation_service._event_services.pop(conversation_id)
+
+        assert (
+            await conversation_service.set_conversation_archived(
+                conversation_id, archived=True
+            )
+            is not None
+        )
+
+        assert await conversation_service.is_conversation_archived(conversation_id)
+        # No runtime is handed out for an archived conversation...
+        assert await conversation_service.get_event_service(conversation_id) is None
+        # ...but the persisted log is still openable for reads.
+        persisted = await conversation_service.get_persisted_event_service(
+            conversation_id
+        )
+        assert persisted is not None
+
+    @pytest.mark.asyncio
+    async def test_is_conversation_archived_is_false_for_unknown_id(
+        self, conversation_service
+    ):
+        assert not await conversation_service.is_conversation_archived(uuid4())
 
     @pytest.mark.asyncio
     async def test_search_conversations_with_critic_redacts_api_key(
@@ -4561,6 +4963,45 @@ class TestAutoTitle:
         assert service.stored.title == "Profile Title"
 
     @pytest.mark.asyncio
+    async def test_autotitle_uses_dedicated_executor_not_default_pool(self):
+        """Blocked auto-title LLM calls must not starve asyncio's default pool."""
+        started = threading.Event()
+        release = threading.Event()
+        worker_threads: list[str] = []
+
+        def slow_title(*_args, **_kwargs) -> str:
+            worker_threads.append(threading.current_thread().name)
+            started.set()
+            release.wait(timeout=5.0)
+            return "Slow Title"
+
+        service = self._make_service()
+        executor = TitleExecutor(max_workers=1)
+        service._title_executor = executor
+        service._title_jobs = {}
+        try:
+            with patch(self._TITLE_WITH_LLM_PATH, side_effect=slow_title):
+                subscriber = AutoTitleSubscriber(service=service)
+                await subscriber(self._user_message_event())
+                assert await asyncio.to_thread(started.wait, 2.0)
+
+                # Default pool remains responsive while auto-title is blocked.
+                result = await asyncio.wait_for(
+                    asyncio.to_thread(lambda: "default-pool-ok"), timeout=1.0
+                )
+                assert result == "default-pool-ok"
+                assert worker_threads and worker_threads[0].startswith(
+                    "conversation-title"
+                )
+
+                release.set()
+                await self._drain_title_task(lambda: service.stored.title is not None)
+                assert service.stored.title == "Slow Title"
+        finally:
+            release.set()
+            executor.shutdown(wait=True)
+
+    @pytest.mark.asyncio
     async def test_autotitle_integration_routes_through_profile_store(
         self, tmp_path, monkeypatch, request
     ):
@@ -4670,7 +5111,7 @@ class TestAutoTitle:
         cipher = Cipher("title-cipher-test-key")
 
         profile_dir = tmp_path / "profiles"
-        LLMProfileStore(base_dir=profile_dir).save(
+        LLMProfileStore(base_dir=profile_dir, cipher=cipher).save(
             "title-encrypted",
             LLM(
                 usage_id="title-llm",
@@ -4678,7 +5119,6 @@ class TestAutoTitle:
                 api_key=SecretStr("plaintext-title-key"),
             ),
             include_secrets=True,
-            cipher=cipher,
         )
 
         service = self._make_service(title_llm_profile="title-encrypted")
@@ -5720,3 +6160,35 @@ async def test_settings_launch_builds_the_agent_once(conversation_service, tmp_p
 
     create_agent.assert_called_once()
     assert "browser_tool_set" in [t.name for t in captured["agent"].tools]
+
+
+@pytest.mark.asyncio
+async def test_acp_startup_failure_yields_one_typed_error_event(tmp_path):
+    """ACPAgent.init_state emits a typed ConversationErrorEvent before
+    re-raising, so the run-loop backstop must not add a generic duplicate."""
+    workspace_dir = tmp_path / "workspace"
+    workspace_dir.mkdir()
+    request = StartConversationRequest(
+        agent=ACPAgent(acp_command=["definitely-missing-acp-cli"]),
+        workspace=LocalWorkspace(working_dir=str(workspace_dir)),
+    )
+    async with ConversationService(
+        conversations_dir=tmp_path / "conversations"
+    ) as service:
+        info, _ = await service.start_conversation(request)
+        event_service = await service.get_event_service(info.id)
+        assert event_service is not None
+        await event_service.send_message(
+            Message(role="user", content=[TextContent(text="hi")]), run=True
+        )
+        assert event_service._run_task is not None
+        await event_service._run_task
+
+        state = event_service.get_conversation().state
+        errors = [
+            (event.code, event.source)
+            for event in state.events
+            if isinstance(event, ConversationErrorEvent)
+        ]
+        assert errors == [("ACPSpawnError", "agent")]
+        assert state.execution_status == ConversationExecutionStatus.ERROR

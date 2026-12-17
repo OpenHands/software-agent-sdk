@@ -778,6 +778,31 @@ def test_save_profile_creates_new(client, store):
     assert loaded.model == "gpt-4o"
 
 
+def test_custom_subscription_profile_round_trip(client):
+    url = "/api/profiles/custom-subscription"
+    model = "codex-custom-preview"
+    saved = client.post(
+        url, json={"llm": {"model": model, "auth_type": "subscription"}}
+    )
+    assert saved.status_code == 201
+    credentials = OAuthCredentials(
+        vendor="openai",
+        access_token="test",
+        refresh_token="test",
+        expires_at=int(time.time() * 1000) + 3600_000,
+    )
+    with patch(
+        "openhands.sdk.llm.auth.credentials.CredentialStore.get",
+        return_value=credentials,
+    ):
+        loaded = client.get(url)
+    assert loaded.status_code == 200
+    config = loaded.json()["config"]
+    assert config["model"] == f"openai/{model}"
+    assert config["auth_type"] == "subscription"
+    assert config["api_key"] is None
+
+
 def test_save_profile_overwrites_existing(client, store):
     """POST /api/profiles/{name} overwrites existing profile."""
     # Save initial profile
@@ -1310,7 +1335,7 @@ def test_get_profile_with_plaintext_header_exposes_secrets(
 ):
     """GET with X-Expose-Secrets: plaintext returns raw secrets."""
     llm = LLM(model="gpt-4o", api_key="sk-test-secret-key")
-    store.save("with-secret", llm, include_secrets=True, cipher=cipher)
+    store.with_cipher(cipher).save("with-secret", llm, include_secrets=True)
 
     response = client_with_cipher.get(
         "/api/profiles/with-secret", headers={"X-Expose-Secrets": "plaintext"}
@@ -1341,10 +1366,9 @@ def test_linked_profile_with_encrypted_provider_credentials(
         ),
         cipher=cipher,
     )
-    store.save(
+    store.with_cipher(cipher).save(
         "linked-profile",
         LLM(model="gpt-4o", provider_connection_id="automation-provider"),
-        cipher=cipher,
     )
 
     response = client_with_cipher.get(
@@ -1362,7 +1386,7 @@ def test_linked_profile_with_encrypted_provider_credentials(
         assert config["api_key"] is None
         assert config["base_url"] is None
     # Reading runtime credentials must not copy them into the stored profile.
-    stored = store.load("linked-profile", cipher=cipher, resolve_provider=False)
+    stored = store.with_cipher(cipher).load("linked-profile", resolve_provider=False)
     assert stored.api_key is None
     assert stored.base_url is None
 
@@ -1372,7 +1396,7 @@ def test_get_profile_with_encrypted_header_encrypts_secrets(
 ):
     """GET with X-Expose-Secrets: encrypted returns cipher-encrypted secrets."""
     llm = LLM(model="gpt-4o", api_key="sk-test-secret-key")
-    store.save("with-secret", llm, include_secrets=True, cipher=cipher)
+    store.with_cipher(cipher).save("with-secret", llm, include_secrets=True)
 
     response = client_with_cipher.get(
         "/api/profiles/with-secret", headers={"X-Expose-Secrets": "encrypted"}
@@ -1395,7 +1419,7 @@ def test_get_profile_with_true_header_treats_as_encrypted(
 ):
     """GET with X-Expose-Secrets: true treats as encrypted (safety)."""
     llm = LLM(model="gpt-4o", api_key="sk-test-secret-key")
-    store.save("with-secret", llm, include_secrets=True, cipher=cipher)
+    store.with_cipher(cipher).save("with-secret", llm, include_secrets=True)
 
     response = client_with_cipher.get(
         "/api/profiles/with-secret", headers={"X-Expose-Secrets": "true"}
@@ -1442,7 +1466,7 @@ def test_save_profile_with_cipher_encrypts_at_rest(
 def test_encrypted_roundtrip_workflow(client_with_cipher, store, cipher):
     """Client can GET encrypted, modify, and re-submit encrypted secrets."""
     llm = LLM(model="gpt-4o", api_key="sk-original-secret")
-    store.save("roundtrip", llm, include_secrets=True, cipher=cipher)
+    store.with_cipher(cipher).save("roundtrip", llm, include_secrets=True)
 
     get_response = client_with_cipher.get(
         "/api/profiles/roundtrip", headers={"X-Expose-Secrets": "encrypted"}

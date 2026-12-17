@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import itertools
+import os
 import shutil
 from collections.abc import Callable, Mapping, Sequence
 from enum import Enum
@@ -62,6 +63,7 @@ from openhands.sdk.tool.defaults import (
     merge_duplicate_tools,
     resolve_tool_specs,
 )
+from openhands.sdk.utils.command import which_on_windows_path
 from openhands.sdk.utils.pydantic_secrets import SecretField, client_context
 from openhands.sdk.workspace import LocalWorkspace
 
@@ -1234,6 +1236,22 @@ class ConversationSettings(BaseModel):
             ).model_dump()
         },
     )
+    max_budget_per_run: float | None = Field(
+        default=None,
+        gt=0,
+        description=(
+            "Default maximum accumulated LLM cost, in USD, for new "
+            "conversations. Each new conversation stops once its cost reaches "
+            "it. Changing it does not affect existing conversations. Leave "
+            "empty for no limit."
+        ),
+        json_schema_extra={
+            SETTINGS_METADATA_KEY: SettingsFieldMetadata(
+                label="Default budget per conversation (USD)",
+                prominence=SettingProminence.MAJOR,
+            ).model_dump()
+        },
+    )
     confirmation_mode: bool = Field(
         default=False,
         description="Require user confirmation before executing risky actions.",
@@ -1471,6 +1489,7 @@ class ConversationSettings(BaseModel):
         payload.setdefault("confirmation_policy", self._build_confirmation_policy())
         payload.setdefault("security_analyzer", self._build_security_analyzer())
         payload.setdefault("max_iterations", self.max_iterations)
+        payload.setdefault("max_budget_per_run", self.max_budget_per_run)
         return payload
 
     def create_request(
@@ -2177,7 +2196,14 @@ class ACPAgentSettings(AgentSettingsBase):
         same_package = self._npm_package_name(actual_pkg) == self._npm_package_name(
             default_pkg
         )
-        if not same_package or shutil.which(info.binary_name) is None:
+        if not same_package:
+            return command
+        executable = (
+            which_on_windows_path(info.binary_name, os.environ.get("PATH", ""))
+            if os.name == "nt"
+            else shutil.which(info.binary_name)
+        )
+        if executable is None:
             return command
 
         return [info.binary_name, *extra]

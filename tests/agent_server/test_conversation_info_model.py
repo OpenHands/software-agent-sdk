@@ -171,6 +171,49 @@ def test_current_model_id_is_none_for_native_openhands_agent():
     assert info.current_model_id is None
 
 
+def test_native_reasoning_effort_is_lifted_from_llm_capabilities():
+    agent = Agent(
+        llm=LLM(
+            model="openai/reasoning-model",
+            api_key=SecretStr("test-key"),
+            usage_id="test-llm",
+            reasoning_effort="medium",
+            capability_overrides={"supports_reasoning_effort": True},
+        ),
+        tools=[],
+    )
+    state = _make_state(agent)
+
+    info = _compose_conversation_info(_make_stored(state), state)
+
+    assert info.current_effort == "medium"
+    assert [option.value for option in info.available_efforts] == [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+    ]
+
+
+def test_native_reasoning_effort_hidden_when_llm_does_not_support_it():
+    agent = Agent(
+        llm=LLM(
+            model="openai/gpt-4o",
+            api_key=SecretStr("test-key"),
+            usage_id="test-llm",
+            capability_overrides={"supports_reasoning_effort": False},
+        ),
+        tools=[],
+    )
+    state = _make_state(agent)
+
+    info = _compose_conversation_info(_make_stored(state), state)
+
+    assert info.current_effort is None
+    assert info.available_efforts == []
+
+
 @pytest.mark.parametrize(
     "override_model,server_model,expected",
     [
