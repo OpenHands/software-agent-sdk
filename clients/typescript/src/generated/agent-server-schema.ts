@@ -1043,6 +1043,9 @@ export type Action =
       kind: 'openhands__sdk__tool__builtins__classify_and_switch_llm__ClassifyAndSwitchLLMAction-Output__1';
     } & ClassifyAndSwitchLlmAction)
   | ({
+      kind: 'openhands__sdk__tool__builtins__condense__CondenseAction-Output__1';
+    } & CondenseAction)
+  | ({
       kind: 'openhands__sdk__tool__builtins__finish__FinishAction-Output__1';
     } & FinishAction)
   | ({
@@ -2449,6 +2452,98 @@ export type AgentProfileMutationResponse = {
    * Name
    */
   name: string;
+};
+
+/**
+ * AgentResetCondenser
+ *
+ * Let the agent clear its own context when it is ready.
+ *
+ * Selecting this condenser attaches the ``condense`` tool to the agent and
+ * turns on advisory context warnings. Ordinary steps leave the view unchanged:
+ * nothing is summarized or dropped until the agent calls ``condense``, or,
+ * with ``hard_condenser`` set, until the provider rejects the context as too
+ * long.
+ */
+export type AgentResetCondenserInput = {
+  /**
+   * Emergency fallback used only when the provider rejects the context as too long (or as malformed history), or when the host forces a condensation. Only its LLM and hard_context_reset_* settings are used. Without it, such errors end the run with history intact.
+   */
+  hard_condenser?: LlmSummarizingCondenserInput | null;
+  /**
+   * Kind
+   */
+  kind?: 'AgentResetCondenser';
+  /**
+   * Warning Thresholds
+   *
+   * Fractions of the model's input-token limit at which the agent gets an advisory context warning, once per threshold per context window.
+   */
+  warning_thresholds?: Array<number>;
+};
+
+/**
+ * AgentResetCondenser
+ *
+ * Let the agent clear its own context when it is ready.
+ *
+ * Selecting this condenser attaches the ``condense`` tool to the agent and
+ * turns on advisory context warnings. Ordinary steps leave the view unchanged:
+ * nothing is summarized or dropped until the agent calls ``condense``, or,
+ * with ``hard_condenser`` set, until the provider rejects the context as too
+ * long.
+ */
+export type AgentResetCondenserOutput = {
+  /**
+   * Emergency fallback used only when the provider rejects the context as too long (or as malformed history), or when the host forces a condensation. Only its LLM and hard_context_reset_* settings are used. Without it, such errors end the run with history intact.
+   */
+  hard_condenser?: LlmSummarizingCondenserOutput | null;
+  /**
+   * Kind
+   */
+  kind: 'AgentResetCondenser';
+  /**
+   * Warning Thresholds
+   *
+   * Fractions of the model's input-token limit at which the agent gets an advisory context warning, once per threshold per context window.
+   */
+  warning_thresholds?: Array<number>;
+};
+
+/**
+ * AgentResetCondenserSettings
+ *
+ * Settings for agent-controlled context reset.
+ *
+ * The agent gets advisory context warnings and a ``condense`` tool, and
+ * decides itself when to start a fresh context with a message to its future
+ * self.
+ */
+export type AgentResetCondenserSettings = {
+  /**
+   * Condenser Kind
+   *
+   * Discriminator for the condenser settings union. ``'agent_reset'`` lets the agent decide when to condense, with the ``condense`` tool.
+   */
+  condenser_kind?: 'agent_reset';
+  /**
+   * Emergency Summary
+   *
+   * When the provider rejects the context as too long, summarize the old history with the agent's LLM instead of ending the run.
+   */
+  emergency_summary?: boolean;
+  /**
+   * Enabled
+   *
+   * Enable conversation memory condensation.
+   */
+  enabled?: boolean;
+  /**
+   * Warning Thresholds
+   *
+   * Fractions of the model's input-token limit at which the agent gets an advisory context warning.
+   */
+  warning_thresholds?: Array<number>;
 };
 
 /**
@@ -4773,7 +4868,92 @@ export type CondensationSummaryEvent = {
   timestamp?: string;
 };
 
+/**
+ * CondenseAction
+ *
+ * Request a fresh active context.
+ */
+export type CondenseAction = {
+  /**
+   * Kind
+   */
+  kind: 'CondenseAction';
+  /**
+   * Message To Future Self
+   *
+   * Optional message to your future self, kept verbatim in the fresh context. Up to 16,384 characters.
+   */
+  message_to_future_self?: string | null;
+};
+
+/**
+ * CondenseObservation
+ *
+ * Result of a ``condense`` call.
+ *
+ * A successful result is never shown to the model: the reset that follows it
+ * forgets the call and its result, and carries the message in its notice.
+ */
+export type CondenseObservation = {
+  /**
+   * Content
+   *
+   * Content returned from the tool as a list of TextContent/ImageContent objects. When there is an error, it should be written in this field.
+   */
+  content?: Array<TextContent | ImageContent>;
+  /**
+   * Is Error
+   *
+   * Whether the observation indicates an error
+   */
+  is_error?: boolean;
+  /**
+   * Kind
+   */
+  kind: 'CondenseObservation';
+};
+
+/**
+ * CondenseTool
+ *
+ * Let the agent clear its active context when it is ready.
+ *
+ * Attached automatically when the agent uses ``AgentResetCondenser``.
+ */
+export type CondenseTool = {
+  /**
+   * Action Type
+   */
+  action_type: string;
+  annotations?: OpenhandsSdkToolToolToolAnnotations | null;
+  /**
+   * Description
+   */
+  description: string;
+  /**
+   * Kind
+   */
+  kind: 'CondenseTool';
+  /**
+   * Meta
+   */
+  meta?: {
+    [key: string]: unknown;
+  } | null;
+  /**
+   * Observation Type
+   */
+  observation_type?: string | null;
+  /**
+   * Title
+   */
+  readonly title: string;
+};
+
 export type CondenserBaseInput =
+  | ({
+      kind: 'openhands__sdk__context__condenser__agent_reset_condenser__AgentResetCondenser-Input__1';
+    } & AgentResetCondenserInput)
   | ({
       kind: 'openhands__sdk__context__condenser__llm_summarizing_condenser__LLMSummarizingCondenser-Input__1';
     } & LlmSummarizingCondenserInput)
@@ -4785,6 +4965,9 @@ export type CondenserBaseInput =
     } & PipelineCondenserInput);
 
 export type CondenserBaseOutput =
+  | ({
+      kind: 'openhands__sdk__context__condenser__agent_reset_condenser__AgentResetCondenser-Output__1';
+    } & AgentResetCondenserOutput)
   | ({
       kind: 'openhands__sdk__context__condenser__llm_summarizing_condenser__LLMSummarizingCondenser-Output__1';
     } & LlmSummarizingCondenserOutput)
@@ -4861,6 +5044,62 @@ export type ConfirmationResponseRequest = {
    * Reason
    */
   reason?: string;
+};
+
+/**
+ * ContextWarningEvent
+ *
+ * An advisory note that the agent's context window is filling up.
+ *
+ * Emitted by agents whose condenser is ``AgentResetCondenser`` when a warning
+ * threshold is first crossed in the current context window. The agent decides
+ * whether and when to act on it; the warning itself never condenses anything.
+ */
+export type ContextWarningEvent = {
+  /**
+   * Id
+   *
+   * Unique event id (ULID/UUID)
+   */
+  id?: string;
+  /**
+   * Input Limit
+   *
+   * The model's input-token limit.
+   */
+  input_limit: number;
+  /**
+   * Input Tokens
+   *
+   * Estimated input tokens of the next request.
+   */
+  input_tokens: number;
+  /**
+   * Kind
+   */
+  kind: 'ContextWarningEvent';
+  /**
+   * Parent Id
+   *
+   * Parent event id in the conversation tree. None for the root, or for legacy events predating the tree (see EventLog's effective-parent rule). Events sharing a parent_id are sibling branches.
+   */
+  parent_id?: string | null;
+  /**
+   * Source
+   */
+  source?: 'agent' | 'user' | 'environment' | 'hook';
+  /**
+   * Threshold
+   *
+   * The warning threshold that was crossed.
+   */
+  threshold: number;
+  /**
+   * Timestamp
+   *
+   * Event timestamp
+   */
+  timestamp?: string;
 };
 
 /**
@@ -5951,6 +6190,9 @@ export type Event =
   | ({
       kind: 'openhands__sdk__event__condenser__CondensationSummaryEvent-Output__1';
     } & CondensationSummaryEvent)
+  | ({
+      kind: 'openhands__sdk__event__condenser__ContextWarningEvent-Output__1';
+    } & ContextWarningEvent)
   | ({
       kind: 'openhands__sdk__event__conversation_error__ConversationErrorEvent-Output__1';
     } & ConversationErrorEvent)
@@ -11609,6 +11851,9 @@ export type Observation =
       kind: 'openhands__sdk__tool__builtins__classify_and_switch_llm__ClassifyAndSwitchLLMObservation-Output__1';
     } & ClassifyAndSwitchLlmObservation)
   | ({
+      kind: 'openhands__sdk__tool__builtins__condense__CondenseObservation-Output__1';
+    } & CondenseObservation)
+  | ({
       kind: 'openhands__sdk__tool__builtins__finish__FinishObservation-Output__1';
     } & FinishObservation)
   | ({
@@ -11809,7 +12054,7 @@ export type OpenHandsAgentProfile = {
    *
    * Condenser settings for the agent.
    */
-  condenser?: LlmSummarizingCondenserSettings | NoOpCondenserSettings;
+  condenser?: LlmSummarizingCondenserSettings | NoOpCondenserSettings | AgentResetCondenserSettings;
   /**
    * Disabled Skills
    *
@@ -16734,6 +16979,9 @@ export type ToolDefinition =
       kind: 'openhands__sdk__tool__builtins__classify_and_switch_llm__ClassifyAndSwitchLLMTool-Output__1';
     } & ClassifyAndSwitchLlmTool)
   | ({
+      kind: 'openhands__sdk__tool__builtins__condense__CondenseTool-Output__1';
+    } & CondenseTool)
+  | ({
       kind: 'openhands__sdk__tool__builtins__finish__FinishTool-Output__1';
     } & FinishTool)
   | ({
@@ -19702,6 +19950,62 @@ export type AgentLaunchAdditionsWritable = {
 };
 
 /**
+ * AgentResetCondenser
+ *
+ * Let the agent clear its own context when it is ready.
+ *
+ * Selecting this condenser attaches the ``condense`` tool to the agent and
+ * turns on advisory context warnings. Ordinary steps leave the view unchanged:
+ * nothing is summarized or dropped until the agent calls ``condense``, or,
+ * with ``hard_condenser`` set, until the provider rejects the context as too
+ * long.
+ */
+export type AgentResetCondenserInputWritable = {
+  /**
+   * Emergency fallback used only when the provider rejects the context as too long (or as malformed history), or when the host forces a condensation. Only its LLM and hard_context_reset_* settings are used. Without it, such errors end the run with history intact.
+   */
+  hard_condenser?: LlmSummarizingCondenserInputWritable | null;
+  /**
+   * Kind
+   */
+  kind?: 'AgentResetCondenser';
+  /**
+   * Warning Thresholds
+   *
+   * Fractions of the model's input-token limit at which the agent gets an advisory context warning, once per threshold per context window.
+   */
+  warning_thresholds?: Array<number>;
+};
+
+/**
+ * AgentResetCondenser
+ *
+ * Let the agent clear its own context when it is ready.
+ *
+ * Selecting this condenser attaches the ``condense`` tool to the agent and
+ * turns on advisory context warnings. Ordinary steps leave the view unchanged:
+ * nothing is summarized or dropped until the agent calls ``condense``, or,
+ * with ``hard_condenser`` set, until the provider rejects the context as too
+ * long.
+ */
+export type AgentResetCondenserOutputWritable = {
+  /**
+   * Emergency fallback used only when the provider rejects the context as too long (or as malformed history), or when the host forces a condensation. Only its LLM and hard_context_reset_* settings are used. Without it, such errors end the run with history intact.
+   */
+  hard_condenser?: LlmSummarizingCondenserOutputWritable | null;
+  /**
+   * Kind
+   */
+  kind: 'AgentResetCondenser';
+  /**
+   * Warning Thresholds
+   *
+   * Fractions of the model's input-token limit at which the agent gets an advisory context warning, once per threshold per context window.
+   */
+  warning_thresholds?: Array<number>;
+};
+
+/**
  * AgentSettingsPatch
  */
 export type AgentSettingsPatchWritable = {
@@ -20349,7 +20653,43 @@ export type CombinedMarketplaceCatalogWritable = {
   marketplaces: Array<MarketplaceSource>;
 };
 
+/**
+ * CondenseTool
+ *
+ * Let the agent clear its active context when it is ready.
+ *
+ * Attached automatically when the agent uses ``AgentResetCondenser``.
+ */
+export type CondenseToolWritable = {
+  /**
+   * Action Type
+   */
+  action_type: string;
+  annotations?: OpenhandsSdkToolToolToolAnnotations | null;
+  /**
+   * Description
+   */
+  description: string;
+  /**
+   * Kind
+   */
+  kind: 'CondenseTool';
+  /**
+   * Meta
+   */
+  meta?: {
+    [key: string]: unknown;
+  } | null;
+  /**
+   * Observation Type
+   */
+  observation_type?: string | null;
+};
+
 export type CondenserBaseInputWritable =
+  | ({
+      kind: 'openhands__sdk__context__condenser__agent_reset_condenser__AgentResetCondenser-Input__1';
+    } & AgentResetCondenserInputWritable)
   | ({
       kind: 'openhands__sdk__context__condenser__llm_summarizing_condenser__LLMSummarizingCondenser-Input__1';
     } & LlmSummarizingCondenserInputWritable)
@@ -20361,6 +20701,9 @@ export type CondenserBaseInputWritable =
     } & PipelineCondenserInputWritable);
 
 export type CondenserBaseOutputWritable =
+  | ({
+      kind: 'openhands__sdk__context__condenser__agent_reset_condenser__AgentResetCondenser-Output__1';
+    } & AgentResetCondenserOutputWritable)
   | ({
       kind: 'openhands__sdk__context__condenser__llm_summarizing_condenser__LLMSummarizingCondenser-Output__1';
     } & LlmSummarizingCondenserOutputWritable)
@@ -20841,6 +21184,9 @@ export type EventWritable =
   | ({
       kind: 'openhands__sdk__event__condenser__CondensationSummaryEvent-Output__1';
     } & CondensationSummaryEvent)
+  | ({
+      kind: 'openhands__sdk__event__condenser__ContextWarningEvent-Output__1';
+    } & ContextWarningEvent)
   | ({
       kind: 'openhands__sdk__event__conversation_error__ConversationErrorEvent-Output__1';
     } & ConversationErrorEvent)
@@ -24342,6 +24688,9 @@ export type ToolDefinitionWritable =
   | ({
       kind: 'openhands__sdk__tool__builtins__classify_and_switch_llm__ClassifyAndSwitchLLMTool-Output__1';
     } & ClassifyAndSwitchLlmToolWritable)
+  | ({
+      kind: 'openhands__sdk__tool__builtins__condense__CondenseTool-Output__1';
+    } & CondenseToolWritable)
   | ({
       kind: 'openhands__sdk__tool__builtins__finish__FinishTool-Output__1';
     } & FinishToolWritable)

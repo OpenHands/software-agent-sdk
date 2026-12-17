@@ -4,6 +4,7 @@ from openhands.sdk.event.condenser import (
     Condensation,
     CondensationRequest,
     CondensationSummaryEvent,
+    ContextWarningEvent,
 )
 from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.event.hook_execution import HookExecutionEvent
@@ -59,6 +60,7 @@ __all__ = [
     "CondensationRequest",
     "SecurityAnalysisEvent",
     "CondensationSummaryEvent",
+    "ContextWarningEvent",
     "ConversationStateUpdateEvent",
     "HookExecutionEvent",
     "LLMCompletionLogEvent",
