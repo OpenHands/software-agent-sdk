@@ -426,6 +426,12 @@ export type AcpAgentProfile = {
    */
   sandbox_grouping_strategy?: string | null;
   /**
+   * Sandbox Permission Level
+   *
+   * How much of the host's API the credentials inside a new sandbox may use. The values are the host's own. null = the host's default level.
+   */
+  sandbox_permission_level?: string | null;
+  /**
    * Schema Version
    */
   schema_version?: number;
@@ -11886,6 +11892,12 @@ export type OpenHandsAgentProfile = {
    * How the host places a new conversation among the user's running sandboxes: in a new sandbox or in an existing one. The values are the host's own. null = the host's default strategy.
    */
   sandbox_grouping_strategy?: string | null;
+  /**
+   * Sandbox Permission Level
+   *
+   * How much of the host's API the credentials inside a new sandbox may use. The values are the host's own. null = the host's default level.
+   */
+  sandbox_permission_level?: string | null;
   /**
    * Schema Version
    */
