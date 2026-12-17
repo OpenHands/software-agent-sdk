@@ -34,6 +34,8 @@ Routes: `GET /api/agent-profiles`, `GET /api/agent-profiles/{name}`,
 - `F21.seed-acp`: when the live `agent_settings` are ACP, the first list seeds an ACP `default` profile with the live backend and model, no LLM reference, and no LLM profile written.
 - `F21.save-create`: `POST /api/agent-profiles/{name}` answers 201 and stores the profile under the path name with a server-minted id (a client `id` and body `name` are ignored) at revision 0; GET, the list summary and the file agree.
 - `F21.save-overwrite`: saving an existing name replaces the whole profile (no merge), keeps its `id` and sets `revision` to the previous one plus one, ignoring a client `revision`.
+- `F21.save-case-variant`: when the profile store is on a case-insensitive filesystem (macOS and Windows defaults), saving a name that differs only in case from a stored profile (`QA-F21-CASE` next to `qa-f21-case`) is 409 ``Profile `QA-F21-CASE` collides with an existing profile whose name differs only in case``, and the stored profile keeps its id, revision and body. Same promise: `S19.profile-store-case-variant`.
+- `F21.case-distinct-names`: on a case-sensitive filesystem (Linux) names that differ only in case are separate profiles: both saves are 201 with their own ids and files, each GET serves its own body, and renaming one onto the other is 409 `already exists`. Same promise: `S19.profile-store-case-names`.
 - `F21.acp-kind`: an ACP profile (`agent_kind` `acp`, `acp_server`) saves with its ACP defaults and lists with `llm_profile_ref` null.
 - `F21.save-validation`: a missing `llm_profile_ref`, a field of the other kind or an unknown field, an invalid `acp_server` or `agent_kind`, a too-new `schema_version` and a non-object body are 422 with a reason, and nothing is stored.
 - `F21.name-rules`: names must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` on every name route and in `new_name`; 64 characters are accepted, 65, a leading dot or dash and a space are 422; activate's id is at most 128 characters (422).
@@ -43,6 +45,7 @@ Routes: `GET /api/agent-profiles`, `GET /api/agent-profiles/{name}`,
 - `F21.corrupt-settings-fail-closed`: with an unparsable `settings.json`, the list and a stored materialize answer 409 `Settings file is corrupted or encrypted with a different key` instead of building from defaults, and DELETE of a stored profile is 409 with the profile file still there; GET by name (which reads only the profile file) stays 200, and DELETE works again once the file is restored.
 - `F21.rename`: rename moves the profile to the new name with the same `id` and `revision`, keeps the active pointer, frees the old name (404), answers 200 "unchanged" for the same name and 409 when the target exists.
 - `F21.delete`: DELETE removes the profile file; deleting another profile leaves the pointer alone, deleting the active one selects the existing default, or reseeds it when absent.
+- `F21.delete-rename-race`: a DELETE whose profile is renamed away while it is in flight (after it looked the name up, before it removed the file) answers 200, deletes nothing, and leaves the active pointer on the renamed profile, which still exists with the same id.
 - `F21.delete-active-acp-reset`: deleting the active profile while `agent_settings` are ACP resets them to OpenHands defaults, keeps the server's `mcp_config`, and selects the default profile.
 - `F21.materialize-valid`: materializing a stored profile whose references resolve answers `valid` true with `llm_profile_resolved`, `llm_api_key_set`, the resolved MCP keys and skills, the secret allow-list and `resolved_settings` with the key masked (the raw key appears nowhere), and persists nothing.
 - `F21.materialize-dangling`: dangling LLM, MCP and meta-profile references and a tool the server cannot run give 200 `valid` false with every problem in `errors`, the dangling names in their fields, and no `resolved_settings`.
@@ -142,7 +145,9 @@ Preconditions:
   and stop a server of their own.
 - `F21.activate-corrupt-settings` and `F21.corrupt-settings-fail-closed`
   overwrite the run's `settings.json` and put the original back (also on
-  failure). `F21.acp-skill-sourcing`
+  failure); `F21.delete-rename-race` turns it into a named pipe for a
+  moment, serves the saved copy through it, and leaves a regular file
+  (and the active pointer it found) behind. `F21.acp-skill-sourcing`
   restarts the run twice (with `OH_ACP_SKILL_SOURCING=openhands_managed`,
   then with `--reset-config`). `F21.store-busy`, `F21.launch-store-busy`
   and `F21.busy-blocks-server` hold the store lock for about 30 seconds
@@ -276,6 +281,58 @@ printf -- '---\nname: qa-f21-skill\ndescription: QA F21 user skill\n---\nQA_F21_
   ```
   The id is unchanged, the revision is 1 (not 41), and the suffix of the
   first save is gone: an overwrite replaces the whole profile.
+- **Case variant on a case-insensitive store (`F21.save-case-variant`), blocked: needs the run's profile store on a case-insensitive filesystem.**
+  The store refuses a save whose file name the filesystem would fold
+  onto another profile's file (`AgentProfileStore.save`, #7586). Linux
+  filesystems are case-sensitive; this machine also cannot mount one that
+  folds case (its kernel lacks `CONFIG_UNICODE`, so ext4 `casefold` and
+  tmpfs `casefold` mounts are refused, and it has no vfat driver or
+  `fusermount`). On macOS or Windows, or with the run's `home/.openhands`
+  on an ext4 `casefold` directory (`chattr +F`), drop the label: the first
+  two lines prove the store folds case.
+  ```sh
+  D="$AGENT_SERVER_VERIFY_RUN/home/.openhands/agent-profiles"
+  control-agent-server api GET /api/agent-profiles --expect 200 --quiet
+  touch "$D/qa-f21-probe.tmp" && test -e "$D/QA-F21-PROBE.TMP" && rm "$D/qa-f21-probe.tmp"
+  control-agent-server api POST /api/agent-profiles/qa-f21-case --json '{"llm_profile_ref": "deepseek-flash", "persona": "QA F21 lower"}' --expect 201
+  CASE_ID=$(control-agent-server api GET /api/agent-profiles/qa-f21-case --check profile.revision eq 0 --field profile.id)
+  control-agent-server api POST /api/agent-profiles/QA-F21-CASE --json '{"llm_profile_ref": "deepseek-pro"}' --expect 409 \
+    --check detail eq 'Profile `QA-F21-CASE` collides with an existing profile whose name differs only in case' \
+    --save F21.save-case-variant/conflict
+  control-agent-server api GET /api/agent-profiles/qa-f21-case --check profile.id eq "$CASE_ID" --check profile.revision eq 0 \
+    --check profile.name eq qa-f21-case --check profile.llm_profile_ref eq deepseek-flash --check profile.persona eq 'QA F21 lower'
+  control-agent-server api GET /api/agent-profiles --field profiles \
+    | jq -e 'map(.name | ascii_downcase) | map(select(. == "qa-f21-case")) | length == 1'
+  control-agent-server api DELETE /api/agent-profiles/qa-f21-case --expect 200
+  ```
+  The variant is 409 with the collision message; the stored profile keeps
+  its lower-case name, id, revision 0 and body, and the list shows one
+  profile under either spelling.
+- **Names that differ in case on Linux (`F21.case-distinct-names`).**
+  The run's store is on the run's own (case-sensitive) directory.
+  ```sh
+  D="$AGENT_SERVER_VERIFY_RUN/home/.openhands/agent-profiles"
+  control-agent-server api GET /api/agent-profiles --expect 200 --quiet
+  touch "$D/qa-f21-probe.tmp"
+  if [ -e "$D/QA-F21-PROBE.TMP" ]; then rm "$D/qa-f21-probe.tmp"; echo 'case-insensitive store: F21.save-case-variant applies' >&2; false; fi
+  rm "$D/qa-f21-probe.tmp"
+  control-agent-server api POST /api/agent-profiles/qa-f21-case --json '{"llm_profile_ref": "deepseek-flash"}' --expect 201
+  control-agent-server api POST /api/agent-profiles/QA-F21-CASE --json '{"llm_profile_ref": "deepseek-pro"}' --expect 201 \
+    --save F21.case-distinct-names/save-upper
+  LOWER_ID=$(control-agent-server api GET /api/agent-profiles/qa-f21-case --check profile.llm_profile_ref eq deepseek-flash --field profile.id)
+  control-agent-server api GET /api/agent-profiles/QA-F21-CASE --check profile.name eq QA-F21-CASE --check profile.llm_profile_ref eq deepseek-pro \
+    --check profile.id ne "$LOWER_ID" --check profile.revision eq 0 --save F21.case-distinct-names/get-upper
+  control-agent-server state ls 'home/.openhands/agent-profiles/qa-f21-case.json' --expect-count 1
+  control-agent-server state ls 'home/.openhands/agent-profiles/QA-F21-CASE.json' --expect-count 1
+  control-agent-server api POST /api/agent-profiles/qa-f21-case/rename --json '{"new_name": "QA-F21-CASE"}' --expect 409 \
+    --check detail eq "Agent profile 'QA-F21-CASE' already exists"
+  control-agent-server api DELETE /api/agent-profiles/QA-F21-CASE --expect 200
+  control-agent-server api GET /api/agent-profiles/qa-f21-case --expect 200 --check profile.id eq "$LOWER_ID"
+  control-agent-server api DELETE /api/agent-profiles/qa-f21-case --expect 200
+  ```
+  Both saves are 201 and create their own file; each name serves its own
+  LLM reference and id, the rename onto the other spelling is 409, and
+  deleting the upper-case profile leaves the lower-case one.
 - **ACP profile (`F21.acp-kind`).**
   ```sh
   control-agent-server api POST /api/agent-profiles/qa-f21-acp --expect 201 \
@@ -493,6 +550,88 @@ printf -- '---\nname: qa-f21-skill\ndescription: QA F21 user skill\n---\nQA_F21_
   active profile selects the existing default in both views, leaves
   OpenHands settings alone, and preserves the default id. The pointer
   goes back to `qa-f21-coder`.
+- **Delete racing a rename (`F21.delete-rename-race`), known bug #7588.**
+  DELETE looks the id up by name, reads `settings.json`, removes the file
+  by name, then clears the pointer if it still names that id. To land the
+  rename between the lookup and the removal every time, `settings.json` is
+  briefly a named pipe: the DELETE blocks on reading it, the rename runs,
+  and a small feeder then serves the saved settings to each read until the
+  server writes a regular file again (or the DELETE ends; a regular copy is
+  put back then). Only real routes are driven; the pipe only holds the
+  DELETE still.
+  ```sh
+  SETTINGS="$AGENT_SERVER_VERIFY_RUN/home/.openhands/settings.json"
+  KEEP="$AGENT_SERVER_VERIFY_RUN/private/qa-f21-race-settings.json"
+  FEED="$AGENT_SERVER_VERIFY_RUN/private/qa-f21-race-feed.py"
+  GO="$AGENT_SERVER_VERIFY_RUN/private/qa-f21-race-go"
+  PREV=$(control-agent-server api GET /api/agent-profiles --field active_agent_profile_id)
+  control-agent-server api POST /api/agent-profiles/qa-f21-race --json '{"llm_profile_ref": "deepseek-flash"}' --expect 201
+  RACE=$(control-agent-server api GET /api/agent-profiles/qa-f21-race --field profile.id)
+  control-agent-server api POST "/api/agent-profiles/$RACE/activate" --expect 200
+  cat > "$FEED" <<'PY'
+  import errno, os, stat, sys, time
+  fifo, src, go = sys.argv[1:4]
+  data, end, first = open(src, "rb").read(), time.time() + 60, True
+  def is_fifo():
+      try:
+          return stat.S_ISFIFO(os.stat(fifo).st_mode)
+      except FileNotFoundError:
+          return False
+  while time.time() < end and is_fifo():
+      try:
+          fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+      except OSError as e:
+          if e.errno != errno.ENXIO:
+              raise
+          time.sleep(0.01)
+          continue
+      if first:  # a reader is waiting: hold it until the go file appears
+          open(go + ".ready", "w").close()
+          while not os.path.exists(go) and time.time() < end:
+              time.sleep(0.01)
+          first = False
+      os.set_blocking(fd, True)
+      os.write(fd, data)
+      os.close(fd)
+      time.sleep(0.2)
+  PY
+  cp "$SETTINGS" "$KEEP"
+  qa_f21_race_cleanup() {
+    touch "$GO"
+    kill "$FEEDER" 2>/dev/null || true
+    if [ -p "$SETTINGS" ]; then rm -f "$SETTINGS"; cp "$KEEP" "$SETTINGS"; fi
+    rm -f "$KEEP" "$FEED" "$GO" "$GO.ready"
+    control-agent-server api DELETE /api/agent-profiles/qa-f21-raced --expect 200 >/dev/null
+    control-agent-server api DELETE /api/agent-profiles/qa-f21-race --expect 200 >/dev/null
+    control-agent-server api POST "/api/agent-profiles/$PREV/activate" --expect 200 >/dev/null
+  }
+  trap qa_f21_race_cleanup EXIT
+  rm "$SETTINGS" && mkfifo -m 600 "$SETTINGS"
+  python3 "$FEED" "$SETTINGS" "$KEEP" "$GO" &
+  FEEDER=$!
+  control-agent-server api DELETE /api/agent-profiles/qa-f21-race --expect 200 --check message eq "Agent profile 'qa-f21-race' deleted" \
+    --save F21.delete-rename-race/delete &
+  DEL=$!
+  for _ in $(seq 1 300); do [ -e "$GO.ready" ] && break; sleep 0.1; done
+  test -e "$GO.ready"
+  control-agent-server api POST /api/agent-profiles/qa-f21-race/rename --json '{"new_name": "qa-f21-raced"}' --expect 200 \
+    --save F21.delete-rename-race/rename
+  touch "$GO"
+  wait "$DEL"
+  kill "$FEEDER" 2>/dev/null || true
+  if [ -p "$SETTINGS" ]; then rm "$SETTINGS"; cp "$KEEP" "$SETTINGS"; fi
+  control-agent-server api GET /api/agent-profiles/qa-f21-raced --expect 200 --check profile.id eq "$RACE"
+  control-agent-server api GET /api/agent-profiles/qa-f21-race --expect 404
+  ACTIVE=$(control-agent-server api GET /api/agent-profiles --expect 200 --save F21.delete-rename-race/list \
+    | jq -r '.response.body as $b | [$b.profiles[] | select(.id == $b.active_agent_profile_id) | .name][0]')
+  control-agent-server assert --value "{\"active\": \"$ACTIVE\"}" --check active eq qa-f21-raced  # bug: value.active eq default
+  ```
+  The DELETE is held after its lookup; the rename answers 200; the DELETE
+  then answers 200 having removed nothing, and `qa-f21-raced` still has
+  `RACE`. The pointer should still be on `qa-f21-raced`; with #7588 the
+  DELETE compares the pointer with the id it looked up, clears it, and
+  `default` becomes active (both clients saw 200). The exit trap deletes
+  `qa-f21-raced` and points back at the profile that was active before.
 - **Active ACP reset (`F21.delete-active-acp-reset`).** Live settings on
   ACP with one MCP server, then the active profile is deleted.
 
@@ -1364,5 +1503,15 @@ printf -- '---\nname: qa-f21-skill\ndescription: QA F21 user skill\n---\nQA_F21_
   conversation field and the profile is not modified, so only the agent
   state (`base_state.json`, the `SystemPromptEvent`) shows the appended
   text.
+- Whether `Foo` and `foo` are one profile depends on the filesystem under
+  `OH_PERSISTENCE_DIR`: on Linux they are two (`F21.case-distinct-names`),
+  on a case-folding store the second save is 409 (`AgentProfileStore.save`
+  compares the file name with the directory listing; `F21.save-case-variant`).
+- DELETE and rename of the same profile are not serialized: a rename that
+  lands between DELETE's id lookup and its removal makes the DELETE clear
+  the pointer of a profile that still exists (#7588,
+  `F21.delete-rename-race`). Two plain concurrent requests hit the window
+  rarely (8 of 500 trials with a 0-4 ms rename delay), so the recipe holds
+  the DELETE on a named-pipe `settings.json` instead of retrying.
 - `--check` has no list projection, so recipes that look for a name in the
   list pipe `--field profiles` into `jq -e`.
