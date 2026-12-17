@@ -6,7 +6,7 @@ providing optional helpers without changing global defaults.
 """
 
 from openhands.sdk import Agent
-from openhands.sdk.context.condenser import LLMSummarizingCondenser
+from openhands.sdk.context.condenser import default_condenser
 from openhands.sdk.context.condenser.base import CondenserBase
 from openhands.sdk.llm.llm import LLM
 from openhands.sdk.logger import get_logger
@@ -58,7 +58,7 @@ def get_gpt5_tools(enable_browser: bool = True) -> list[Tool]:
 
 def get_gpt5_condenser(llm: LLM) -> CondenserBase:
     """Get the default condenser for the GPT-5 preset."""
-    return LLMSummarizingCondenser(llm=llm, max_size=80, keep_first=4)
+    return default_condenser(llm)
 
 
 def get_gpt5_agent(llm: LLM, cli_mode: bool = False) -> Agent:
