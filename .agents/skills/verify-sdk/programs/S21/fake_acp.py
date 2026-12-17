@@ -25,6 +25,8 @@ Environment (inherited from the program through the SDK):
                           low/medium/high, default medium) that a model
                           switch resets; m2 offers none. A server named
                           codex-* always offers `reasoning_effort` this way.
+  FAKE_ACP_CURRENCY       ISO currency code of the reported cost (default USD)
+  FAKE_ACP_EXTRA_MODELS   comma-separated model ids to offer besides m1, m2
 
 What a prompt does depends on a tag in its first text block:
   (none)     thought, two tool calls (the first asks permission and streams
@@ -40,6 +42,7 @@ What a prompt does depends on a tag in its first text block:
   [cancel]   starts a tool call and waits for session/cancel
   [die]      the server process exits mid-turn (its stdio closes), as a CLI
              that crashes does
+  [free]     the normal turn, but the cumulative cost reported does not move
 A forked session (ask_agent) answers "Fork answer: <question>".
 """
 
@@ -56,6 +59,8 @@ JOURNAL = os.environ.get("FAKE_ACP_JOURNAL")
 SESSIONS = os.environ.get("FAKE_ACP_SESSIONS")
 NAME = os.environ.get("FAKE_ACP_NAME", "fake-acp")
 MODELS = ["m1", "m2"] + (["premium"] if os.environ.get("FAKE_ACP_KEY") else [])
+MODELS += [m for m in (os.environ.get("FAKE_ACP_EXTRA_MODELS") or "").split(",") if m]
+CURRENCY = os.environ.get("FAKE_ACP_CURRENCY") or "USD"
 if NAME.startswith("codex"):
     MODELS += ["gpt-5.5"]
 
@@ -189,7 +194,7 @@ def finish_usage(session_id: str, cost: float = 0.25) -> dict:
             "sessionUpdate": "usage_update",
             "used": 1200,
             "size": 200000,
-            "cost": {"amount": round(costs[session_id], 6), "currency": "USD"},
+            "cost": {"amount": round(costs[session_id], 6), "currency": CURRENCY},
         },
     )
     return {
@@ -280,7 +285,7 @@ def normal_turn(session_id: str, n: int, tag: str) -> dict:
                 "content": text(f"listed 2 files. {secret}".strip()),
             },
         )
-    return finish_usage(session_id)
+    return finish_usage(session_id, cost=0.0 if tag == "[free]" else 0.25)
 
 
 def prompt(request_id, params: dict) -> None:
@@ -302,6 +307,7 @@ def prompt(request_id, params: dict) -> None:
                 "[fail]",
                 "[cancel]",
                 "[die]",
+                "[free]",
             )
             if t in first_text
         ),
