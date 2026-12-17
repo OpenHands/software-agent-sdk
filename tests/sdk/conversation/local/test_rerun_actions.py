@@ -299,39 +299,43 @@ def test_rerun_can_be_called_manually():
 # using real file system operations.
 
 
-class FileWriteAction(Action):
+class RerunFileWriteAction(Action):
     """Action that writes content to a file."""
 
     filepath: str
     content: str
 
 
-class FileWriteObservation(Observation):
+class RerunFileWriteObservation(Observation):
     """Observation returned from file write operations."""
 
     filepath: str = ""
     written: bool = False
 
 
-class FileWriteExecutor(ToolExecutor[FileWriteAction, FileWriteObservation]):
+class RerunFileWriteExecutor(
+    ToolExecutor[RerunFileWriteAction, RerunFileWriteObservation]
+):
     """Executor that writes content to a real file."""
 
     def __call__(
         self,
-        action: FileWriteAction,
+        action: RerunFileWriteAction,
         conversation: "LocalConversation | None" = None,
-    ) -> FileWriteObservation:
+    ) -> RerunFileWriteObservation:
         path = Path(action.filepath)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(action.content)
-        return FileWriteObservation.from_text(
+        return RerunFileWriteObservation.from_text(
             f"Written to {action.filepath}",
             filepath=action.filepath,
             written=True,
         )
 
 
-class FileWriteTool(ToolDefinition[FileWriteAction, FileWriteObservation]):
+class RerunFileWriteTool(
+    ToolDefinition[RerunFileWriteAction, RerunFileWriteObservation]
+):
     """Tool that writes content to files."""
 
     @classmethod
@@ -339,9 +343,9 @@ class FileWriteTool(ToolDefinition[FileWriteAction, FileWriteObservation]):
         return [
             cls(
                 description="Write content to a file",
-                action_type=FileWriteAction,
-                observation_type=FileWriteObservation,
-                executor=FileWriteExecutor(),
+                action_type=RerunFileWriteAction,
+                observation_type=RerunFileWriteObservation,
+                executor=RerunFileWriteExecutor(),
             )
         ]
 
@@ -445,16 +449,16 @@ def test_rerun_reproduces_file_state(tmp_path: Path, monkeypatch: pytest.MonkeyP
     rerun actions, and verify the file is recreated.
     """
     # Register the file write tool
-    register_tool_public(FileWriteTool.name, FileWriteTool)
+    register_tool_public(RerunFileWriteTool.name, RerunFileWriteTool)
 
-    agent = RerunDummyAgent(tools=[Tool(name="file_write", params={})])
+    agent = RerunDummyAgent(tools=[Tool(name="rerun_file_write", params={})])
     conversation = Conversation(agent=agent)
     conversation._ensure_agent_ready()
 
     # Create action that writes a file
     test_file = tmp_path / "test_file.txt"
-    action = FileWriteAction(filepath=str(test_file), content="hello world")
-    action_event = _make_action_event("file_write", action, "tc1")
+    action = RerunFileWriteAction(filepath=str(test_file), content="hello world")
+    action_event = _make_action_event("rerun_file_write", action, "tc1")
     conversation._state.events.append(action_event)
 
     # First rerun creates the file
@@ -540,12 +544,12 @@ def test_rerun_early_exit_on_failure(tmp_path: Path, monkeypatch: pytest.MonkeyP
     from openhands.sdk.io import LocalFileStore
 
     # Register both tools
-    register_tool_public(FileWriteTool.name, FileWriteTool)
+    register_tool_public(RerunFileWriteTool.name, RerunFileWriteTool)
     register_tool_public(FailingTool.name, FailingTool)
 
     agent = RerunDummyAgent(
         tools=[
-            Tool(name="file_write", params={}),
+            Tool(name="rerun_file_write", params={}),
             Tool(name="failing", params={}),
         ]
     )
@@ -554,8 +558,10 @@ def test_rerun_early_exit_on_failure(tmp_path: Path, monkeypatch: pytest.MonkeyP
 
     # Add a successful action
     test_file1 = tmp_path / "file1.txt"
-    action1 = FileWriteAction(filepath=str(test_file1), content="first")
-    conversation._state.events.append(_make_action_event("file_write", action1, "tc1"))
+    action1 = RerunFileWriteAction(filepath=str(test_file1), content="first")
+    conversation._state.events.append(
+        _make_action_event("rerun_file_write", action1, "tc1")
+    )
 
     # Add a failing action (raises exception)
     action2 = FailingAction(message="intentional")
@@ -563,8 +569,10 @@ def test_rerun_early_exit_on_failure(tmp_path: Path, monkeypatch: pytest.MonkeyP
 
     # Add another successful action (should NOT be executed due to early exit)
     test_file2 = tmp_path / "file2.txt"
-    action3 = FileWriteAction(filepath=str(test_file2), content="second")
-    conversation._state.events.append(_make_action_event("file_write", action3, "tc3"))
+    action3 = RerunFileWriteAction(filepath=str(test_file2), content="second")
+    conversation._state.events.append(
+        _make_action_event("rerun_file_write", action3, "tc3")
+    )
 
     log_dir = tmp_path / "rerun_log"
 
@@ -588,14 +596,14 @@ def test_rerun_early_exit_on_failure(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert len(event_log) == 2  # ActionEvent + ObservationEvent for first action
     obs_event = event_log[1]
     assert isinstance(obs_event, ObservationEvent)
-    assert obs_event.tool_name == "file_write"
+    assert obs_event.tool_name == "rerun_file_write"
 
 
 def test_rerun_multiple_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Test rerun with multiple file operations in sequence."""
-    register_tool_public(FileWriteTool.name, FileWriteTool)
+    register_tool_public(RerunFileWriteTool.name, RerunFileWriteTool)
 
-    agent = RerunDummyAgent(tools=[Tool(name="file_write", params={})])
+    agent = RerunDummyAgent(tools=[Tool(name="rerun_file_write", params={})])
     conversation = Conversation(agent=agent)
     conversation._ensure_agent_ready()
 
@@ -607,12 +615,12 @@ def test_rerun_multiple_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     ]
 
     for i, (filename, content) in enumerate(files_content):
-        action = FileWriteAction(
+        action = RerunFileWriteAction(
             filepath=str(tmp_path / filename),
             content=content,
         )
         conversation._state.events.append(
-            _make_action_event("file_write", action, f"tc{i}")
+            _make_action_event("rerun_file_write", action, f"tc{i}")
         )
 
     # Rerun all actions
