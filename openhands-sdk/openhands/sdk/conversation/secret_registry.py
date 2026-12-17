@@ -174,14 +174,14 @@ class SecretRegistry(OpenHandsModel):
     boolean 'expose_secrets' flag set to True, secrets are dunped in plain text.
     Otherwise secrets are redacted.
 
-    Additionally, it tracks exported and rotated secret values in memory
-    (``_exported_values`` and ``_masked_values``) so previously seen values stay
-    masked after rotation and when callable secrets fail on subsequent calls.
-    This in-memory masking history is not persisted across conversation save/resume.
+    Additionally, it tracks the latest exported values to enable consistent masking
+    even when callable secrets fail on subsequent calls.
     """
 
     secret_sources: dict[str, SecretSource] = Field(default_factory=dict)
     _exported_values: dict[str, str] = PrivateAttr(default_factory=dict)
+    # In-memory masking history (exported + rotated values); not persisted across
+    # conversation save/resume.
     _masked_values: set[str] = PrivateAttr(default_factory=set)
     _exported_values_lock: RLock = PrivateAttr(default_factory=RLock)
     _failed_lookups: dict[str, float] = PrivateAttr(default_factory=dict)
@@ -199,7 +199,11 @@ class SecretRegistry(OpenHandsModel):
                 self._masked_values.add(v)
 
     def get_masked_values(self) -> frozenset[str]:
-        """Return all non-empty secret values currently tracked for output masking."""
+        """Return all non-empty secret values currently tracked for output masking.
+
+        Includes exported and rotated values tracked in memory for this registry
+        instance; rotated history is not persisted across conversation save/resume.
+        """
         with self._exported_values_lock:
             values = {v for v in self._masked_values if v}
             values.update(v for v in self._exported_values.values() if v)
