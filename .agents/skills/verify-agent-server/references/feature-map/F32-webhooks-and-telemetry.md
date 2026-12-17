@@ -47,6 +47,7 @@ Routes: `POST /api/conversations/unload`
 - `F32.unload-validation`: `timeout_seconds` 0 or above 60 answers 422 and unloads nothing (no post, the lease stays).
 - `F32.unload-reload`: an unloaded conversation loads again on its next request with the same events and accepts a new message, and a second unload closes it again.
 - `F32.trajectory-upload`: with `OPENHANDS_TRAJECTORY_SPOOL` and `OPENHANDS_TRAJECTORY_CLOUD_URL`, each conversation's journal is uploaded to `{url}/trajectories/<conversation hex>/<capture hex>` (GET, then POST `?first=N` NDJSON rows with the session key); unload sends it through `capture_end` before it returns and counts a journal the receiver has not acknowledged in `trajectories_pending`; deleting a conversation uploads its journal, then removes it.
+- `F32.trajectory-webhook-credential`: trajectory requests also carry the headers of the first `config.webhooks` entry whose `base_url` covers `OPENHANDS_TRAJECTORY_CLOUD_URL` as a path prefix (Cloud's `X-Callback-Key`), next to the session key; a webhook that is only a string prefix, or a later covering one, lends nothing, and the credential is not written to the server's state or log.
 - `F32.trajectory-refused-rows`: a receiver that refuses a trajectory `POST` with 403 (an edge WAF in front of Cloud blocking the content), 413 or 422 does not stall the capture: the uploader logs a WARNING `Cloud refused rows A..B of <journal>: <status>`, halves the batch and sends again down to one row, sends a row refused on its own as `capture_gap{kind: "row_rejected", row_kind, status}` at that row's `seq`, keeping only the replaced row's linking IDs (`event_index` and `event_seq` for an event row; `attempt_id`, `action_id`, `tool_call_id`, `child_conversation_id` when it has them) and no payloads or other content, and delivers the rest of the journal through `capture_end`, so unload reports `trajectories_pending: 0` and the delivered journal is deleted.
 - `F32.trajectory-journal-lost`: a journal deleted under a loaded conversation does not end its upload: the conversation's next write goes to a new capture, uploaded at `{url}/trajectories/<conversation hex>/<new capture hex>` from `capture_start` and `capture_gap{kind: "journal_lost", lost_capture_id: <deleted capture hex>}` through `capture_end`, and the server logs `Trajectory journal <path> was removed or replaced; capture goes on in <path>`. The SDK twin is `S20.trajectory-journal-lost`.
 - `F32.trajectory-cloud-ahead`: when the receiver acknowledges more rows than the journal holds (`acked_through` beyond its last `seq`), the server logs ERROR `Cloud holds rows 1..M of <journal> but the journal ends at N` and renames the journal (`*.sqlite3`, `-wal`, `-shm`) to `*.held` at once, even while its conversation is loaded; the conversation's next write goes on in a new capture (`journal_lost`), and held files are never sent again.
@@ -121,7 +122,10 @@ Routes: `POST /api/conversations/unload`
 - Trajectory upload: `OPENHANDS_TRAJECTORY_SPOOL` (journal directory) and
   `OPENHANDS_TRAJECTORY_CLOUD_URL` (receiver base URL) in the server's
   environment (`launch --env`); the protocol is
-  `openhands-sdk/openhands/sdk/trajectory/README.md`. The recipes' receiver
+  `openhands-sdk/openhands/sdk/trajectory/README.md`. Requests carry the
+  session key and the headers of the first `config.webhooks` entry whose
+  `base_url` covers the upload URL (OpenHands Cloud configures its webhook
+  at the same `<web_url>/api/v1/webhooks` with `X-Callback-Key`). The recipes' receiver
   is an `http-sink`: with a fixed reply, or with `--trajectory` a receiver
   that stores rows per capture and answers `acked_through`, plus `--refuse
   TEXT` to answer 403 (HTML) to any request whose body contains `TEXT`, as
@@ -388,6 +392,51 @@ Preconditions:
   and reports `trajectories_pending: 1` because the receiver acknowledged
   nothing. `DELETE` sent the deleted conversation's journal through
   `capture_end` before it answered, then removed its spool directory.
+- **Uploads carry the Cloud webhook credential (`F32.trajectory-webhook-credential`).**
+  A server whose upload URL is Cloud's shape (`<sink>/api/v1/webhooks`) and
+  whose `webhooks` are, in order: a decoy whose `base_url`
+  (`<sink>/api/v1/web`) is a string prefix of the upload URL but not a path
+  prefix, the Cloud webhook (`base_url` equal to the upload URL, header
+  `X-Callback-Key` with a per-run value), and a broader webhook
+  (`<sink>/api/v1`) that also covers it. Every webhook has `num_retries` 0:
+  the `--trajectory` sink answers their posts 409, which only adds noise.
+  ```sh
+  CW=$(control-agent-server fixture http-sink --name qa-f32-cred --trajectory --print-path)
+  CB="$CW/api/v1/webhooks"
+  CRED="QA_F32_CALLBACK_$(python3 -c 'import secrets; print(secrets.token_hex(8))')"
+  K=$(control-agent-server launch --new --name f32-cred --env "OPENHANDS_TRAJECTORY_SPOOL=$AGENT_SERVER_VERIFY_RUN/qa-f32-cred-spool" --env "OPENHANDS_TRAJECTORY_CLOUD_URL=$CB" --config-json "{\"webhooks\": [{\"base_url\": \"$CW/api/v1/web\", \"num_retries\": 0, \"headers\": {\"X-QA-Decoy\": \"qa-f32-decoy\"}}, {\"base_url\": \"$CB\", \"num_retries\": 0, \"headers\": {\"X-Callback-Key\": \"$CRED\"}}, {\"base_url\": \"$CW/api/v1\", \"num_retries\": 0, \"headers\": {\"X-QA-Second\": \"qa-f32-second\"}}]}" --print-run)
+  trap 'control-agent-server stop --run "$K" >/dev/null' EXIT
+  KC=$(control-agent-server conversation start --run "$K" --placeholder-agent --no-run --prompt QA_F32_CRED --no-autotitle --print-id)
+  KP="/api/v1/webhooks/trajectories/${KC//-/}/"
+  control-agent-server sink read --name qa-f32-cred --path "$KP" --contains '"method": "GET"' --expect-min 1 --wait 20
+  control-agent-server api POST /api/conversations/unload --run "$K" --json '{"timeout_seconds": 10}' --expect 200 --check unloaded eq 1 --check trajectories_pending eq 0 --save F32.trajectory-webhook-credential/unload
+  control-agent-server sink read --name qa-f32-cred --path "$KP" --contains capture_end --expect-min 1
+  NK=$(control-agent-server sink read --name qa-f32-cred --path "$KP" | jq .requests)
+  test "$NK" -ge 2
+  control-agent-server sink read --name qa-f32-cred --path "$KP" --contains "\"X-Callback-Key\": \"$CRED\"" --expect-min "$NK" --save F32.trajectory-webhook-credential/uploads
+  control-agent-server sink read --name qa-f32-cred --path "$KP" --contains "\"X-Session-API-Key\": \"$(cat "$K/private/session_api_key")\"" --expect-min "$NK"
+  control-agent-server sink read --name qa-f32-cred --path "$KP" --contains X-QA-Decoy --expect-max 0
+  control-agent-server sink read --name qa-f32-cred --path "$KP" --contains X-QA-Second --expect-max 0
+  control-agent-server sink read --name qa-f32-cred --path "/api/v1/web/events/${KC//-/}" --contains '"X-QA-Decoy": "qa-f32-decoy"' --expect-min 1 --save F32.trajectory-webhook-credential/decoy-webhook
+  control-agent-server sink read --name qa-f32-cred --path "/api/v1/events/${KC//-/}" --contains '"X-QA-Second": "qa-f32-second"' --expect-min 1
+  control-agent-server state grep QA_F32_CRED --run "$K" --glob 'server/workspace/conversations/**/*'
+  control-agent-server state grep "$CRED" --run "$K" --glob 'server/**/*' --expect-none
+  control-agent-server state grep "$CRED" --run "$K" --glob 'home/**/*' --expect-none
+  control-agent-server logs --run "$K" --grep "$CRED" --expect-none
+  control-agent-server stop --run "$K"
+  ```
+  Every trajectory request (the `GET` and the `POST`s through
+  `capture_end`) carries both the server's session key and the Cloud
+  webhook's `X-Callback-Key`, and none carries the decoy's or the broader
+  webhook's header: only the first webhook whose `base_url` covers the
+  upload URL as a path prefix lends its headers. The decoy and broader
+  webhooks still send their own headers on their own event posts (the
+  positive control). The receiver acknowledged everything, so unload
+  reports `trajectories_pending: 0`. The credential is not in the server's
+  conversations, persistence directory or log (the prompt is, which shows
+  the search reaches the conversation files). `run.json` and `private/`
+  hold the launch config with the value; they are the harness's, not the
+  server's, so the searches stay under `server/` and `home/`.
 - **Refused rows become gaps (`F32.trajectory-refused-rows`).** A server
   uploads to a `--trajectory` sink that refuses (403, HTML) every request
   whose body contains `QA_F32_WAF_MARKER`; the conversation's prompt is that
@@ -461,11 +510,12 @@ Preconditions:
   AC=$(control-agent-server conversation start --run "$A" --placeholder-agent --no-run --prompt QA_F32_AHEAD --no-autotitle --print-id)
   control-agent-server sink read --name qa-f32-ahead --path "/trajectories/${AC//-/}/" --contains '"method": "GET"' --expect-min 1 --wait 20
   for _ in $(seq 30); do ls "$AS/${AC//-/}/"*.sqlite3.held >/dev/null 2>&1 && break; sleep 1; done
-  test "$(ls "$AS/${AC//-/}/"*.sqlite3.held | wc -l)" -eq 1
+  H1=$(ls "$AS/${AC//-/}/"*.sqlite3.held | wc -l)
+  test "$H1" -ge 1
   control-agent-server logs --run "$A" --grep 'Cloud holds rows 1..1000' --expect-min 1
   control-agent-server conversation send "$AC" --run "$A" --text QA_F32_AHEAD_AGAIN --no-run
-  for _ in $(seq 30); do test "$(ls "$AS/${AC//-/}/"*.sqlite3.held | wc -l)" -ge 2 && break; sleep 1; done
-  test "$(ls "$AS/${AC//-/}/"*.sqlite3.held | wc -l)" -eq 2
+  for _ in $(seq 30); do test "$(ls "$AS/${AC//-/}/"*.sqlite3.held | wc -l)" -gt "$H1" && break; sleep 1; done
+  test "$(ls "$AS/${AC//-/}/"*.sqlite3.held | wc -l)" -gt "$H1"
   control-agent-server logs --run "$A" --grep 'removed or replaced; capture goes on' --expect-min 1
   control-agent-server sink read --name qa-f32-ahead --path "/trajectories/${AC//-/}/" --contains '"method": "POST"' --expect-max 0 --save F32.trajectory-cloud-ahead/no-rows-sent
   control-agent-server stop --run "$A"
@@ -475,7 +525,11 @@ Preconditions:
   although the conversation was still loaded. The next message did not go
   into the held file: the writer went on in a new capture (logged), which
   this receiver also claims to hold, so it is set aside in turn. No row was
-  ever posted.
+  ever posted. The first `GET` can land between the conversation's creation
+  and its prompt (`conversation start --prompt` posts the prompt in a second
+  request); the prompt then opens a second capture that is held as well, so
+  the recipe counts held files before the new message and expects more after
+  it, not an exact count.
 - **Flush timer from the first event (`F32.flush-delay`).** Restart with a
   6 s timer and a large buffer. The second event arrives 3 s after the first;
   a timer reset by it would post at about 9 s, a timer from the first event

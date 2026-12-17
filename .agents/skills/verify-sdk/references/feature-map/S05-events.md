@@ -10,7 +10,8 @@ Examples: `examples/01_standalone_sdk/36_event_json_to_openai_messages.py`
 
 ## Sub-features
 
-- `S05.event-base`: every event gets a fresh id and ISO timestamp, is frozen (assignment raises), rejects unknown fields, and rejects the reserved id `__root__`. Unit: `tests/sdk/event/test_event_immutability.py`, `tests/sdk/event/test_event_serialization.py::test_extra_fields_forbidden`, `tests/sdk/conversation/test_event_tree.py::test_event_id_cannot_equal_reserved_root_sentinel`. Example: none. Real-LLM: none.
+- `S05.event-base`: every event gets a fresh id and an ISO 8601 timestamp in UTC with an explicit offset (`...+00:00`, whatever the process time zone), is frozen (assignment raises), rejects unknown fields, and rejects the reserved id `__root__`. Unit: `tests/sdk/event/test_event_immutability.py`, `tests/sdk/event/test_event_serialization.py::test_extra_fields_forbidden`, `tests/sdk/conversation/test_event_tree.py::test_event_id_cannot_equal_reserved_root_sentinel`. Example: none. Real-LLM: none.
+- `S05.naive-stored-timestamp`: a saved event file whose `timestamp` has no UTC offset (naive, the form older event files carry) is read as the local time of the reading process and served in UTC with `+00:00`, so a reopened log holds one timestamp form; the file on disk is left as it is. Server: `F06.naive-stored-timestamp`. Unit: `tests/sdk/conversation/test_event_store.py::test_legacy_naive_timestamp_is_read_as_utc`, `::test_non_iso_timestamp_is_read_unchanged` (a timestamp that is not ISO 8601 is served unchanged). Example: none. Real-LLM: none.
 - `S05.json-roundtrip`: each event type dumps to JSON with its `kind` and `Event.model_validate_json` restores the same subclass and fields (system prompt, action, observation, message, agent error, condensation in both the current and the legacy list format, condensation request). Unit: `tests/sdk/event/test_event_serialization.py`, `tests/sdk/utils/test_discriminated_union.py`. Example: `examples/01_standalone_sdk/36_event_json_to_openai_messages.py`. Real-LLM: none.
 - `S05.to-llm-message`: each `LLMConvertibleEvent` turns into one `Message` with the right role; an `ActionEvent` whose `action` is `None` (non-executable) still round-trips and matches its observation. Unit: `tests/sdk/event/test_events_to_messages.py`, `tests/sdk/event/test_non_executable_action_event.py`. Example: `examples/01_standalone_sdk/06_interactive_terminal_w_reasoning.py`. Real-LLM: none.
 - `S05.events-to-messages`: `events_to_messages` merges `ActionEvent`s sharing an `llm_response_id` into one assistant message (keeping the first event's reasoning and Responses reasoning item), merges consecutive plain user messages (not ones with tool calls, a tool call id or a name), and merges a condensation summary into the adjacent user message. A call of the batch that failed argument validation (an `ActionEvent` with no action, followed by its `AgentErrorEvent`, between sibling actions) does not split it: the batch stays one assistant message carrying every call, and the error becomes that call's tool result next to its siblings' results, so a saved history with such a batch reopens into a request providers accept. Unit: `tests/sdk/event/test_events_to_messages.py`, `tests/cross/test_validation_error_batch_resume.py`. Example: `examples/01_standalone_sdk/36_event_json_to_openai_messages.py`. Real-LLM: `tests/integration/tests/a01_unmatched_tool_use.py` through `a08_parallel_wrong_order.py` (API compliance of the produced history).
@@ -20,6 +21,7 @@ Examples: `examples/01_standalone_sdk/36_event_json_to_openai_messages.py`
 - `S05.event-log-append`: `EventLog.append` assigns consecutive indexes, rejects duplicate ids, supports negative indexing and `get_index`/`get_id`, serializes concurrent appends from threads, and does not rescan the directory on every append. Unit: `tests/sdk/conversation/test_event_store.py`. Example: none. Real-LLM: none.
 - `S05.event-log-files`: the file name is `event-NNNNN-<event_id>.json` (5-digit minimum, wider past 99999), writer and reader agree on it, and a cold reload of more than 100k events works. Unit: `tests/sdk/conversation/test_event_store.py::test_event_filename_writer_reader_agree`, `::test_event_log_cold_reload_past_100k_events`, `::test_event_log_large_index_formatting`. Example: `examples/01_standalone_sdk/36_event_json_to_openai_messages.py` (reads `events/event-*.json`). Real-LLM: none.
 - `S05.event-log-recovery`: missing files, corrupted JSON, index gaps, stale indexes, sidecar files and file-store exceptions are tolerated or reported without losing the rest of the log; another writer's appends are picked up. Unit: `tests/sdk/conversation/test_event_store.py`, `tests/sdk/conversation/local/test_state_serialization.py::test_conversation_state_corrupted_event_handling`. Example: none. Real-LLM: none.
+- `S05.resume-tool-gone`: a persisted conversation reopens after the module that defined one of its custom tools is gone: the stored `SystemPromptEvent` keeps its id and loads without that tool, with a warning naming it (`SystemPromptEvent leaves out stored tool 'qa_echo' (kind 'QaEchoTool')`), the file on disk is left as it is, and the tool's action and observation files load as `UnreadableEventFile` stand-ins. The SDK does not drop the tool from the agent: a resumed agent without it is refused (`Cannot resume conversation: tools were removed mid-conversation`), one that still names it fails on `send_message()` with `KeyError: "ToolDefinition 'qa_echo' is not registered"`, and one whose program registers its own tool of that name runs a new message to `finished`. Server: `F27.custom-tool-missing-on-resume`. Unit: `tests/sdk/event/test_event_serialization.py::test_system_prompt_event_loads_without_stored_tools_it_cannot_load`, `tests/sdk/conversation/local/test_resume_damaged_event_file.py::test_conversation_resumes_when_stored_system_prompt_names_unknown_tool`. Example: none. Real-LLM: none.
 - `S05.event-cache`: deserialized events are cached, so repeated iteration does not re-read and re-parse files. Unit: `tests/sdk/conversation/test_event_store.py::test_event_cache_eliminates_repeated_deserialization`, `::test_event_cache_survives_across_multiple_iterations`. Example: none. Real-LLM: none.
 - `S05.event-tree`: events carry `parent_id`; `path_to_root` walks a branch, detects cycles, and `append` rejects a parent that does not exist. Unit: `tests/sdk/conversation/test_event_tree.py`. Example: none. Real-LLM: none. (Branch navigation from the conversation API is `S04.fork-branch`.)
 - `S05.visualize`: each event has a Rich `visualize` rendering: action summaries, truncated system-prompt tool parameters, without mutating the event. Unit: `tests/sdk/event/test_action_event_summary.py`, `tests/sdk/event/test_system_prompt_event_visualize.py`, `tests/sdk/conversation/test_visualizer.py`. Example: `examples/01_standalone_sdk/26_custom_visualizer.py`. Real-LLM: none.
@@ -34,7 +36,7 @@ Examples: `examples/01_standalone_sdk/36_event_json_to_openai_messages.py`
 - `from openhands.sdk.event import Event, LLMConvertibleEvent, MessageEvent, ActionEvent, ObservationEvent, SystemPromptEvent, ...`; `Event.model_validate_json(path.read_text())`: `S05.event-base`, `S05.json-roundtrip`.
 - `event.to_llm_message()` and `LLMConvertibleEvent.events_to_messages([...])`: `S05.to-llm-message`, `S05.events-to-messages`, `S05.system-prompt-blocks`.
 - `llm.format_messages_for_llm(messages)`, `llm.format_messages_for_responses(messages)`, `llm.uses_responses_api()`: `S05.openai-format`.
-- `conversation.state.events` (an `EventLog`, a `Sequence[Event]`), `Conversation(callbacks=[fn])` receiving each event, and the files `<persistence_dir>/<id.hex>/events/event-NNNNN-<event_id>.json`: `S05.event-log-*`, `S05.event-cache`, `S05.event-tree`.
+- `conversation.state.events` (an `EventLog`, a `Sequence[Event]`), `Conversation(callbacks=[fn])` receiving each event, and the files `<persistence_dir>/<id.hex>/events/event-NNNNN-<event_id>.json`: `S05.event-log-*`, `S05.event-cache`, `S05.event-tree`, `S05.naive-stored-timestamp`.
 - `ConversationState.get_unmatched_actions(events)`: `S05.unmatched-actions`.
 - `event.visualize` (a Rich `Text`), `str(event)`: `S05.visualize`.
 - `openhands.sdk.event.resume_transcript.render_resume_transcript`: `S05.resume-transcript`. `openhands.sdk.event.error_classification.classify_error`: `S05.error-classification`.
@@ -77,6 +79,18 @@ Preconditions:
     --check view_cuts_inside_batch eq 0
   ```
   One assistant message carries all three calls and is followed by their three tool messages (the validation error is one of them), and every call is answered before the next assistant turn. The view offers no condensation cut inside the batch (`S06.view-atomicity`).
+- **Timestamps in a non-UTC time zone (`S05.event-base`, `S05.naive-stored-timestamp`).** A program running with `TZ=Asia/Kolkata` (UTC+05:30, so local time and UTC differ) builds a fresh event and reads a finished conversation's saved events; it then rewrites one saved message event with the same instant as naive local wall-clock time and reopens the conversation.
+  ```sh
+  export SDK_VERIFY_RUN=$(control-sdk new --field run)
+  CID=$(control-sdk conversation new --script S05/write_and_read.json --field id)
+  control-sdk conversation send "$CID" --text "Write notes.txt" --run --check execution_status eq finished
+  control-sdk program S05/timestamps --arg "$CID" --arg Asia/Kolkata \
+    --check local_offset_hours eq 5.5 --check fresh_tz_utc eq true --check fresh_timestamp matches '[+]00:00$' \
+    --check saved_events eq 10 --check saved_all_utc eq true \
+    --check naive_written not-contains + --check naive_on_disk eq true \
+    --check served_timestamp matches '[+]00:00$' --check served_same_instant_utc eq true
+  ```
+  Expected: the fresh event and all ten saved events carry UTC timestamps ending in `+00:00` although the process is five and a half hours ahead of UTC; the event rewritten as naive Kolkata time stays naive on disk (its wall-clock time five and a half hours after the original) and is served by the reopened log as the original UTC timestamp, so the naive value was read as local time.
 - **Control-flow and telemetry events (`S05.error-classification`, `S05.streaming-delta`, `S05.completion-log-event`).** A scripted authentication failure ends the run with a classified `ConversationErrorEvent`; the other event types round-trip.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)
@@ -139,6 +153,21 @@ Preconditions:
     --check reopen_error missing --check lost_beyond_damaged eq 0
   ```
   Expected: the conversation reopens with every readable event, and the damaged file is reported once in the log. A corrupted, empty or deleted event file does not stop the reopen. The event log reads an unreadable file as a `ConversationErrorEvent` stand-in (code `UnreadableEventFile`) with the same id and place, so the event count is unchanged.
+- **A custom tool's module gone on resume (`S05.resume-tool-gone`).** The program writes a module `qa_gone_tools` that registers a custom `qa_echo` tool. A child process that can import it starts a persisted conversation whose scripted agent calls `qa_echo` and finishes. The program then deletes the module and resumes the conversation in a second child process that cannot import it, as a program restarted without the tool's package does, three ways: `replace` (the program imports its own `qa_echo`, a different class in another module), `keep` (the agent still lists `Tool(name="qa_echo")`, nothing registers it) and `drop` (the agent leaves the tool out).
+  ```sh
+  export SDK_VERIFY_RUN=$(control-sdk new --field run)
+  control-sdk program S05/tool_module_gone --arg replace \
+    --check start.status eq finished --check start.events_after eq 6 \
+    --check resume.first_kind eq SystemPromptEvent --check same_prompt eq true \
+    --check resume.prompt_tools eq '["finish"]' --check warned_left_out eq true \
+    --check resume.status eq finished --check resume.events_after eq 9
+  control-sdk program S05/tool_module_gone --arg keep \
+    --check resume.first_kind eq SystemPromptEvent --check same_prompt eq true --check warned_left_out eq true \
+    --check resume.error_in eq send_message --check resume.run_error contains "'qa_echo' is not registered"
+  control-sdk program S05/tool_module_gone --arg drop \
+    --check resume.load_error contains "tools were removed mid-conversation" --check warned_left_out eq true
+  ```
+  Expected: the stored system prompt is read with its own id and without `qa_echo`, and the warning names the tool. With a `qa_echo` registered again, the resumed conversation takes the new message and finishes (6 events become 9). Keeping the unregistered tool fails on `send_message()`, and leaving it out is refused when the conversation opens, so a program that lost a tool's package registers a tool of that name to go on.
 - **The same, live (`S05.json-roundtrip`, `S05.events-to-messages`, `S05.openai-format`).** A real model does the task its own way; the reload must hold for whatever it produced.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --llm deepseek-flash --field run)
@@ -177,6 +206,7 @@ Preconditions:
 - Example 36 sets `LOG_JSON`, `LOG_TO_FILE`, `LOG_DIR` and `LOG_LEVEL` with `setdefault` before importing the SDK; values already in your environment win, so a stale `LOG_DIR` sends the logs elsewhere.
 - The formatted payload is logged, not printed: with `LOG_JSON=true` it lands in the JSON log under the example's log dir, so look there rather than at stdout.
 - Which branch example 36 takes depends on `llm.uses_responses_api()`: `LLM(api_mode=...)` when set, otherwise whether the model's feature table lists Responses support. Run it with two models to cover both formatters.
+- Event timestamps are UTC strings with `+00:00`; compare them as datetimes, not as strings, when one side may come from elsewhere (an old event file read with `Event.model_validate_json` directly keeps its naive value; only the `EventLog` converts it).
 - Events are frozen: code that tries to edit an event in a callback raises a pydantic validation error. Build a new event instead.
 - `events_to_messages` asserts that parallel `ActionEvent`s after the first in a batch have empty `thought`; hand-built event lists that break this raise `AssertionError` (`test_assertion_error_for_non_empty_thought_in_parallel_calls`).
 - Unknown `kind` values (an event class from a module that is not imported) fail deserialization; import custom event or tool modules before loading old event files.
