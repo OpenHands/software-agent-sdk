@@ -37,8 +37,11 @@ ARG ENABLE_VSCODE=true
 # stages below when needed. Package upgrades resolve against a dated snapshot so
 # newly published Debian packages have a three-day observation period.
 ####################################################################################
-FROM python:3.13.15-slim-trixie AS python-runtime
+# npm and pip are upgraded in their source stages, so the final image gets only
+# the upgraded copies instead of the originals plus overlays in later layers.
 FROM node:24.22.3-trixie-slim AS node-runtime
+ARG NPM_VERSION
+RUN node /usr/local/lib/node_modules/npm/bin/npm-cli.js install --global "npm@${NPM_VERSION}"
 
 # pip 26.2.2 vendors urllib3 2.7.0 (CVE-2026-97689) and msgpack 1.1.2
 # (GHSA-6v7p-g79w-8964), and no pip release vendors the fixed versions yet.
@@ -74,12 +77,19 @@ RUN set -eux; \
     /tmp/vendoring/bin/vendoring sync; \
     python -m pip wheel --no-deps --no-cache-dir --wheel-dir /dist .
 
+FROM python:3.13.15-slim-trixie AS python-runtime
+# Install the single re-vendored wheel, whatever its version: it replaces the
+# pip bundled with the base image, whose version need not match it.
+RUN --mount=type=bind,from=pip-revendored,source=/dist,target=/tmp/pip-dist \
+    python3 -m pip install --no-deps --no-index --no-cache-dir --force-reinstall \
+        --disable-pip-version-check --root-user-action=ignore \
+        /tmp/pip-dist/pip-*-py3-none-any.whl
+
 # The digest is pinned so a Docker Hub rebuild cannot ship packages newer than
 # DEBIAN_SNAPSHOT: apt then refuses to install tools such as apt-utils, whose
 # versions must match the installed apt. Move the digest and the snapshot
 # together, and only to an image no newer than the snapshot.
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS python-node-runtime
-ARG NPM_VERSION
 # Package fetches ride out transient snapshot.debian.org overloads (503
 # TooManyRequests / 504 first byte timeout, seen failing the v1.60.0 release
 # builds): per-file retries with a delay, plus an invocation-level loop in
@@ -108,8 +118,6 @@ ARG DEBIAN_SNAPSHOT=20261207T000000Z
 COPY --from=python-runtime /usr/local /usr/local
 COPY --from=node-runtime /usr/local/bin/node /usr/local/bin/node
 COPY --from=node-runtime /usr/local/lib/node_modules /usr/local/lib/node_modules
-
-RUN node /usr/local/lib/node_modules/npm/bin/npm-cli.js install --global "npm@${NPM_VERSION}"
 
 # apt fetches over HTTPS. debian:trixie-slim has no CA bundle until
 # ca-certificates is installed below, so this step trusts the bundle from
@@ -178,15 +186,9 @@ RUN --mount=type=bind,from=pip-revendored,source=/etc/ssl/certs/ca-certificates.
     rm -rf /var/lib/apt/lists/*; \
     python3 --version; \
     node --version; \
-    npm --version
-
-RUN --mount=type=bind,from=pip-revendored,source=/dist,target=/tmp/pip-dist \
-    set -eux; \
-    # Install the single re-vendored wheel, whatever its version: it replaces
-    # the pip bundled with the base image, whose version need not match it.
-    python3 -m pip install --no-deps --no-index --no-cache-dir --force-reinstall \
-        --disable-pip-version-check --root-user-action=ignore \
-        /tmp/pip-dist/pip-*-py3-none-any.whl
+    npm --version; \
+    # npm leaves a log dir and a compile cache behind even for --version.
+    rm -rf /root/.npm /tmp/node-compile-cache
 
 ####################################################################################
 # Builder (source mode)
