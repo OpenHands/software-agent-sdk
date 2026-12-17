@@ -1,6 +1,7 @@
 """Tests for MCP utils functionality - integration tests with real MCP servers."""
 
 import asyncio
+import json
 import logging
 import socket
 import sys
@@ -12,10 +13,12 @@ from typing import Literal
 from unittest.mock import MagicMock, patch
 
 import httpx
+import httpx2
 import pytest
 import uvicorn
 from fastmcp import FastMCP
 from fastmcp.client.auth import OAuth
+from fastmcp.client.transports import StreamableHttpTransport
 from fastmcp.mcp_config import MCPConfig as FastMCPConfig, RemoteMCPServer
 from key_value.aio.stores.memory import MemoryStore
 from pydantic import SecretStr
@@ -35,8 +38,10 @@ from openhands.sdk.mcp.config import (
     coerce_mcp_config,
     to_fastmcp_mcp_config,
 )
+from openhands.sdk.mcp.definition import MCPToolAction
 from openhands.sdk.mcp.exceptions import MCPError, MCPTimeoutError
 from openhands.sdk.mcp.oauth import MCPOAuth
+from openhands.sdk.mcp.tool import MCPToolExecutor
 from openhands.sdk.mcp.utils import _prepare_mcp_config
 
 
@@ -894,6 +899,65 @@ def _start_counter_http_server(
     return server, thread
 
 
+@pytest.mark.asyncio
+async def test_only_the_clone_receiving_a_session_404_reconnects():
+    port = _find_free_port()
+    server, thread = _start_counter_http_server(port)
+    endpoint = f"http://127.0.0.1:{port}/mcp"
+    replies = [(404, "Session inconnue"), (200, "Invalid session id: abc")]
+    call_sessions: list[str] = []
+
+    class ToolErrors(httpx2.AsyncHTTPTransport):
+        async def handle_async_request(self, request: httpx2.Request):
+            if request.method == "POST":
+                body = json.loads(request.content)
+                if body["method"] == "tools/call":
+                    call_sessions.append(request.headers["mcp-session-id"])
+                    if replies:
+                        status, message = replies.pop(0)
+                        return httpx2.Response(
+                            status,
+                            json={
+                                "jsonrpc": "2.0",
+                                "id": body["id"],
+                                "error": {"code": -32602, "message": message},
+                            },
+                        )
+            return await super().handle_async_request(request)
+
+    def factory(headers=None, timeout=None, auth=None, **options):
+        return httpx2.AsyncClient(
+            headers=headers,
+            timeout=timeout,
+            auth=auth,
+            transport=ToolErrors(),
+            **options,
+        )
+
+    transport = StreamableHttpTransport(endpoint, httpx_client_factory=factory)
+    original = MCPClient(transport, mode="legacy")
+    clone = original.new()
+    assert isinstance(clone, MCPClient)
+    action = MCPToolAction()
+    try:
+        async with original, clone:
+            clone_counter = MCPToolExecutor("counter", clone)
+            original_counter = MCPToolExecutor("counter", original)
+            expired = await clone_counter.call_tool(action)
+            ordinary = await original_counter.call_tool(action)
+            assert expired.is_error and "Session inconnue" in expired.text
+            assert ordinary.is_error and "Invalid session id: abc" in ordinary.text
+            assert not (await clone_counter.call_tool(action)).is_error
+            assert not (await original_counter.call_tool(action)).is_error
+            clone_before, original_before, clone_after, original_after = call_sessions
+            assert clone_before != clone_after
+            assert original_before == original_after
+    finally:
+        await clone.close()
+        server.should_exit = True
+        thread.join(timeout=5)
+
+
 def test_mcp_tool_reconnects_after_http_server_restart():
     """A restarted HTTP server has forgotten the session; the client starts a
     new one instead of failing every later call with "Session not found"."""
@@ -939,12 +1003,16 @@ def test_reconnect_relists_the_restarted_servers_tools(
     monkeypatch.setattr(MCPClient, "__init__", legacy_init)
     port = _find_free_port()
     server, thread = _start_counter_http_server(port)
+    additions: list[list[str]] = []
     snapshots: list[list[str]] = []
     try:
         config = {"web": {"transport": "http", "url": f"http://127.0.0.1:{port}/mcp"}}
         with create_mcp_tools(
             coerce_mcp_config(config),
             timeout=10,
+            on_tools_changed=lambda tools: additions.append(
+                [tool.name for tool in tools]
+            ),
             on_tools_reconciled=lambda _client, tools: snapshots.append(
                 sorted(tool.name for tool in tools)
             ),
@@ -962,7 +1030,8 @@ def test_reconnect_relists_the_restarted_servers_tools(
             tool.executor(action)
 
             assert sorted(t.name for t in client.tools) == ["added", "counter"]
-            assert snapshots[-1] == ["added", "counter"]
+            assert additions == [["added"]]
+            assert snapshots == [["added", "counter"]]
     finally:
         server.should_exit = True
         thread.join(timeout=5)
