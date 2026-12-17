@@ -552,7 +552,45 @@ def test_callback_on_exception_exit(monkeypatch):
         payload = mock_client.post.call_args.kwargs["json"]
         assert payload["status"] == "FAILED"
         assert payload["run_id"] == "run-99"
-        assert "script crashed" in payload["error"]
+        assert payload["error"]["code"] == "RuntimeError"
+        assert payload["error"]["detail"] == "script crashed"
+        assert payload["error"]["classification"]["kind"] == "unknown"
+
+
+def test_callback_serializes_conversation_error_event(monkeypatch):
+    """ConversationRunError sends its structured ConversationErrorEvent."""
+    import uuid
+
+    from openhands.sdk.conversation.exceptions import ConversationRunError
+    from openhands.sdk.event.conversation_error import ConversationErrorEvent
+
+    monkeypatch.setenv("AUTOMATION_CALLBACK_URL", "https://svc.test/complete")
+    ws = _make_local_workspace()
+    error = ConversationErrorEvent(
+        source="environment",
+        code="MaxBudgetReached",
+        detail="The conversation reached its maximum budget.",
+    )
+    exc = ConversationRunError(
+        uuid.uuid4(), RuntimeError("wrapped"), conversation_error=error
+    )
+
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+
+    with patch("httpx.Client") as MockClient:
+        mock_client = MagicMock()
+        mock_client.post.return_value = mock_resp
+        mock_client.__enter__ = MagicMock(return_value=mock_client)
+        mock_client.__exit__ = MagicMock(return_value=False)
+        MockClient.return_value = mock_client
+
+        ws.__exit__(type(exc), exc, None)
+
+        payload = mock_client.post.call_args.kwargs["json"]
+        assert payload["status"] == "FAILED"
+        assert payload["error"] == error.model_dump(mode="json")
+        assert payload["error"]["classification"]["kind"] == "quota"
 
 
 def test_no_callback_when_url_not_set():
@@ -678,3 +716,19 @@ def test_callback_includes_registered_cost(monkeypatch):
 
         payload = mock_client.post.call_args.kwargs["json"]
         assert payload["cost"] == 1.25
+
+
+def test_get_secret_value_retries_at_most_three_times():
+    """A persistent 5xx is retried by _send_settings_request only."""
+    workspace = _make_local_workspace()
+    workspace._sandbox_id = "sandbox-123"
+    workspace._session_api_key = "session-key"
+    unavailable = httpx.Response(503, request=httpx.Request("GET", "https://x"))
+
+    with patch("httpx.Client") as MockClient, patch("time.sleep"):
+        client = MockClient.return_value.__enter__.return_value
+        client.request.return_value = unavailable
+
+        assert workspace._get_secret_value("github_token") is None
+
+    assert client.request.call_count == 3

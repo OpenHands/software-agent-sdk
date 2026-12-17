@@ -1,4 +1,5 @@
 import { HttpClient } from './http-client';
+import type { ApiKeyProvider, AuthScheme } from './credentials';
 import type {
   AgentProfile,
   AgentProfileDiagnostics,
@@ -10,6 +11,8 @@ import type { ExposeSecretsMode } from '../models/api';
 export interface AgentProfilesClientOptions {
   host: string;
   apiKey?: string;
+  apiKeyProvider?: ApiKeyProvider;
+  authScheme?: AuthScheme;
   timeout?: number;
 }
 
@@ -70,6 +73,8 @@ export class AgentProfilesClient {
     this.client = new HttpClient({
       baseUrl: this.host,
       apiKey: this.apiKey,
+      apiKeyProvider: options.apiKeyProvider,
+      authScheme: options.authScheme,
       timeout: options.timeout ?? 60000,
     });
   }
@@ -140,11 +145,15 @@ export class AgentProfilesClient {
    * dangling refs — those appear in the body with `valid: false`.
    *
    * @param name  Profile name (path slug, not the UUID).
+   * @param draft  Unsaved profile to resolve instead of the stored one; validated like a save.
    */
-  async materializeAgentProfile(name: string): Promise<AgentProfileDiagnostics> {
+  async materializeAgentProfile(
+    name: string,
+    draft?: AgentProfileSaveInput
+  ): Promise<AgentProfileDiagnostics> {
     const response = await this.client.post<AgentProfileDiagnostics>(
       `/api/agent-profiles/${encodeURIComponent(name)}/materialize`,
-      {}
+      draft ? { profile: draft } : {}
     );
     return response.data;
   }
