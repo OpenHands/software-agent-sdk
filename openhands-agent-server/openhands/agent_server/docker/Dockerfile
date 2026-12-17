@@ -187,8 +187,8 @@ RUN --mount=type=bind,from=pip-revendored,source=/etc/ssl/certs/ca-certificates.
     python3 --version; \
     node --version; \
     npm --version; \
-    # npm leaves a log dir and a compile cache behind even for --version.
-    rm -rf /root/.npm /tmp/node-compile-cache
+    # npm writes a compile cache to /tmp even for --version.
+    rm -rf /tmp/node-compile-cache
 
 ####################################################################################
 # Builder (source mode)
