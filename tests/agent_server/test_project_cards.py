@@ -19,14 +19,14 @@ from fastapi import FastAPI
 
 from openhands.agent_server.api import add_domain_error_handler
 from openhands.agent_server.config import Config
+from openhands.agent_server.conversation_outcome import ConversationOutcomeSubscriber
 from openhands.agent_server.conversation_service import ConversationService
+from openhands.agent_server.conversation_turns import card_text
 from openhands.agent_server.dependencies import get_conversation_service
 from openhands.agent_server.event_router import event_router
 from openhands.agent_server.event_service import EventService
 from openhands.agent_server.models import StartConversationRequest
 from openhands.agent_server.persistence import PersistedProjects, ServerStores
-from openhands.agent_server.project_board import ConversationOutcomeSubscriber
-from openhands.agent_server.project_turns import card_text
 from openhands.agent_server.project_wake import notify_coordinator, pass_on_answer
 from openhands.agent_server.projects_router import projects_router
 from openhands.sdk import LLM, Agent
@@ -285,7 +285,7 @@ async def _project(client, service, tmp_path) -> tuple[str, UUID, UUID]:
     project = (await client.post("/api/projects", json={"name": "P"})).json()
     # As starting a new coordinator, and then its worker, leaves them.
     for member in (cat, worker):
-        await service.projects.set_conversation_tag(member, "project", project["id"])
+        await service.attention.set_conversation_tag(member, "project", project["id"])
 
     def lead(current: PersistedProjects) -> PersistedProjects:
         projects = [
@@ -503,8 +503,8 @@ async def test_the_users_answer_reaches_a_question_asked_without_a_card(
     """A worker asked in its final message; the coordinator asks the user on
     a card for it, and the user's answer reaches the worker as theirs."""
     project, cat, worker = await _project(client, service, tmp_path)
-    await service.projects.set_conversation_tag(worker, "turn", "asking")
-    await service.projects.set_conversation_tag(worker, "ask", "Which name?")
+    await service.attention.set_conversation_tag(worker, "turn", "asking")
+    await service.attention.set_conversation_tag(worker, "ask", "Which name?")
     passed = _ask(
         AskUserForConversationAction(
             question="Which name for the cat?",
@@ -582,8 +582,8 @@ async def test_an_old_card_does_not_answer_a_newer_open_question(
     await _record(service, cat, passed, _shown(passed))
     # The user went on in the worker, which ended a new turn on a question.
     await _record(service, worker, _user("Call it Mochi. Which color?"))
-    await service.projects.set_conversation_tag(worker, "turn", "asking")
-    await service.projects.set_conversation_tag(worker, "ask", "Which color?")
+    await service.attention.set_conversation_tag(worker, "turn", "asking")
+    await service.attention.set_conversation_tag(worker, "ask", "Which color?")
 
     tap = AskUserAnswerEvent(ask_id=passed.id, option_index=1, option_label="Juniper")
     await _record(service, cat, tap)
