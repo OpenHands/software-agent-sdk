@@ -19,6 +19,7 @@ from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.event.types import ROOT_PARENT_ID
 from openhands.sdk.io import FileStore
 from openhands.sdk.logger import get_logger
+from openhands.sdk.utils.datetime import to_utc_timestamp
 from openhands.sdk.utils.path import posix_path_name
 
 
@@ -261,10 +262,16 @@ class EventLog(EventsListBase):
             reason = "empty"
         if txt:
             try:
-                return Event.model_validate_json(txt)
+                event = Event.model_validate_json(txt)
             except ValidationError as exc:
                 first = exc.errors()[0] if exc.errors() else {}
                 reason = f"unreadable ({first.get('msg', 'invalid event')})"
+            else:
+                # Older events carry naive local timestamps; serve them in UTC.
+                timestamp = to_utc_timestamp(event.timestamp)
+                if timestamp == event.timestamp:
+                    return event
+                return event.model_copy(update={"timestamp": timestamp})
         return self._unreadable_stand_in(i, path, reason)
 
     def _unreadable_stand_in(self, i: int, path: str, reason: str) -> Event:

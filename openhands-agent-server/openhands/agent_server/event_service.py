@@ -1236,9 +1236,7 @@ class EventService:
             def locked_on_event():
                 with conversation._state:
                     conversation._on_event(
-                        event.model_copy(
-                            update={"timestamp": datetime.now().isoformat()}
-                        )
+                        event.model_copy(update={"timestamp": utc_now().isoformat()})
                     )
 
             # Run the locked callback in an executor to ensure the event is

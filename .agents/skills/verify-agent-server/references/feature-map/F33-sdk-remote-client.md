@@ -1971,46 +1971,33 @@ Preconditions:
   server stores exactly the two user messages.
 - **A short-lived JWT on a bearer-only server (`F33.credential-provider-bearer`).**
   A second server (`--no-auth`, so it has no session key) accepts only JWTs
-  signed by a P-384 key the bullet generates, with no clock leeway. The
+  signed by a P-384 key made with `jwt key` (the program signs its own tokens with it), with no clock leeway. The
   provider mints a token that lives 6 s on every call; a second workspace
   holds the first token statically. The probe reaches the server through
   `f33.Proxy(upstream=...)` so it can drop the events socket once the first
   token has expired. No model call.
   ```sh
+  control-agent-server jwt key qa-f33 --issuer https://qa-f33-issuer.example
   cat > "$F33/qa_f33_jwt.py" <<'EOF'
-  """keygen DIR | token DIR [TTL]; mint(DIR, ttl) for probes."""
+  """mint(KEY_FILE, ttl): what a client's own credential provider does with its signing key."""
   import json
-  import sys
   import time
-  from pathlib import Path
   from joserfc import jwk, jwt
 
 
-  def mint(d, ttl=6):
-      key = jwk.import_key(json.loads((Path(d) / "private.json").read_text()))
+  def mint(key_file, ttl=6):
+      key = json.loads(open(key_file).read())
       now = int(time.time())
-      claims = {"iss": "https://qa-f33-issuer.example", "aud": "qa-agent-server", "sub": "qa-f33",
+      claims = {"iss": key["issuer"], "aud": key["audience"], "sub": "qa-f33",
                 "scope": "api", "nbf": now - 1, "exp": now + ttl}
-      return jwt.encode({"alg": "ES384", "kid": "qa-f33"}, claims, key, algorithms=["ES384"])
-
-
-  if __name__ == "__main__":
-      d = Path(sys.argv[2])
-      if sys.argv[1] == "keygen":
-          d.mkdir(parents=True, exist_ok=True)
-          key = jwk.ECKey.generate_key("P-384")
-          (d / "private.json").write_text(json.dumps(key.as_dict(private=True)))
-          (d / "public.pem").write_bytes(key.as_pem(private=False))
-      else:
-          print(mint(d, int(sys.argv[3]) if len(sys.argv) > 3 else 60))
+      signing = jwk.import_key(key["private_jwk"])
+      return jwt.encode({"alg": key["alg"], "kid": key["kid"]}, claims, signing, algorithms=[key["alg"]])
   EOF
-  .venv/bin/python -I -W ignore "$F33/qa_f33_jwt.py" keygen "$F33/jwt"
   JWTB=$(control-agent-server launch --new --no-auth --name f33-jwt --config-json '{"auth_token_leeway_seconds": 0}' \
-    --env OH_AUTH_PUBLIC_KEYS_0_KID=qa-f33 --env "OH_AUTH_PUBLIC_KEYS_0_PUBLIC_KEY=$(cat "$F33/jwt/public.pem")" \
-    --env OH_AUTH_PUBLIC_KEYS_0_ISSUER=https://qa-f33-issuer.example --env OH_AUTH_PUBLIC_KEYS_0_AUDIENCE=qa-agent-server --print-run)
+    --jwt-key qa-f33 --print-run)
   trap 'control-agent-server stop --run "$JWTB" >/dev/null' EXIT
   control-agent-server api GET /api/conversations/count --run "$JWTB" --auth none --expect 401
-  control-agent-server exec --env PYTHONPATH="$F33" --env QA_F33_JWT="$F33/jwt" --env QA_F33_JWT_URL="$(jq -r .url "$JWTB/run.json")" \
+  control-agent-server exec --env PYTHONPATH="$F33" --env QA_F33_JWT="$AGENT_SERVER_VERIFY_RUN/private/jwt/qa-f33.json" --env QA_F33_JWT_URL="$(jq -r .url "$JWTB/run.json")" \
     --save F33.credential-provider-bearer/probe -- .venv/bin/python - <<'PY'
   import os
   import time
@@ -2066,9 +2053,9 @@ Preconditions:
   f33.emit("bearer", cid=str(conv.id), minted=len(minted), distinct=len(set(minted)), users=users())
   conv.close()
   PY
-  TOK=$(.venv/bin/python -I -W ignore "$F33/qa_f33_jwt.py" token "$F33/jwt" 60)
-  control-agent-server api GET "/api/conversations/$(jq -r .cid "$F33/bearer.json")/events/search" --run "$JWTB" --auth none \
-    --header "Authorization: Bearer $TOK" --query source=user --check items len-eq 2 --save F33.credential-provider-bearer/server-messages
+  TOK=$(control-agent-server jwt token qa-f33 --ttl 60 --print)
+  control-agent-server api GET "/api/conversations/$(jq -r .cid "$F33/bearer.json")/events/search" --run "$JWTB" \
+    --jwt "$TOK" --query source=user --check items len-eq 2 --save F33.credential-provider-bearer/server-messages
   control-agent-server assert --json "$F33/bearer.json" --check users len-eq 2 --check distinct ge 3
   unset TOK
   control-agent-server stop --run "$JWTB"
@@ -2311,6 +2298,15 @@ Preconditions:
   conversation another program will reattach must pass
   `delete_on_close=False`. `close()` also runs from `__del__`, but not
   reliably at interpreter exit.
+- `RemoteConversation(...)` (and the `Conversation(...)` factory) has no
+  `autotitle` or `title_llm_profile` parameter and its start request sends
+  neither, so the server's defaults apply: `autotitle` is true and the
+  title comes from the agent's own LLM on the first user message, one extra
+  model call before the first step (open issue
+  [#7621](https://github.com/OpenHands/software-agent-sdk/issues/7621)).
+  Call `set_title()` before the first `send_message()` to skip it, as the
+  stub probes here do; the REST start request (`autotitle: false`) is the
+  only way to turn it off.
 - `RemoteWorkspace.execute_command` without `cwd` sends no `cwd`: the host
   bash service then uses the server process's directory (the run's `server/`),
   not `working_dir` (a runtime-scoped workspace uses the conversation's

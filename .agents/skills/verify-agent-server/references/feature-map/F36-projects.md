@@ -51,7 +51,8 @@ Routes: `GET /api/projects/{project_id}/artifacts`,
 `DELETE /api/projects/{project_id}/conversations/{conversation_id}`,
 `POST /api/projects/{project_id}/conversations/{conversation_id}/resolve`,
 `POST /api/projects/{project_id}/conversations/{conversation_id}/reopen`,
-`GET /api/projects/{project_id}/conversations/{conversation_id}/messages`
+`GET /api/projects/{project_id}/conversations/{conversation_id}/messages`,
+`GET /api/projects/{project_id}/usage`
 
 Projects also changes conversation routes that other families own: the
 sender and confirmation guard of `POST .../events` (F06), the coordinator's
@@ -99,6 +100,7 @@ workers on `POST .../children` (F04), and the server-owned tags on a start
 - `F36.tool-start-and-list`: a coordinator with `start_child_conversation` and `list_workers` starts a child that joins the project, and its list call reports that child with its attention group. The child's system prompt names the coordinator, and its first message has `sender: "conversation:<coordinator id hex>"`.
 - `F36.wake`: when a member finishes a run the coordinator started (its task or follow-up message), the coordinator gets one user message with the member's final message, `sender: "conversation:<member id hex>"` and an "Update from" header, and runs on it. The coordinator's own turns get a `turn` tag but are never judged or resolved. Each message the user writes in a member, and the member's final reply to it, reaches the coordinator as a copy for its awareness (`[Message from the user in ...`, `[Reply in ...`, sender the member) without running it (`F36.turn`).
 - `F36.read`: `GET .../conversations/{conversation_id}/messages` lists a member's latest messages (with senders) and `finish`, oldest first; the `read_worker` tool reads it.
+- `F36.usage`: `GET /api/projects/{id}/usage` sums every member's LLM usage (`total`, and `models` by model, costliest first) from each conversation's saved state, with a row per member: the coordinator first (`coordinator: true`), then the others, costliest first. Resolved and archived members count; a removed one does not; a member whose saved state can't be read has `usage: null` and makes `complete` false; each entry (`total`, `models`, a row's `usage`) has `cost` and `currency` only when its cost is in one currency, `cost_by_currency` always (a single conversation can mix currencies, kept across save and restore), and `priced: false` when some tokens came with no cost; no event log is read. Same promise: `S02.cost-currency`.
 - `F36.tool-message`: `message_worker` delivers a follow-up to a finished conversation and requests a run: the conversation gets a second user message, sent by the coordinator (`sender` and a header line saying it is not the user), and runs again.
 - `F36.mention`: tools and headers name conversations as mentions, `[Title](conversation:<id hex>)`: `list_workers` lists each conversation that way, and a coordinator asked which conversation handles a task answers with that mention.
 - `F36.restore`: after a server restart a coordinator and a worker keep their prompt, `<PROJECT>` block and project tools, and use a project tool on their next turn; restore is main's, from the agent saved with the conversation.
@@ -885,6 +887,17 @@ Preconditions:
   control-agent-server conversation events "$CAT" --kinds ObservationEvent --contains 'oldest first' --expect-min 1 --save F36.read/events
   ```
   The transcript lists the coordinator's task message first; the tool reads it.
+- **Model-backed: project usage (`F36.usage`).**
+  Requires: `F36.wake`
+  Needs: `llm`
+  ```sh
+  control-agent-server api GET "/api/projects/$P2/usage" --expect 200 \
+    --check total.cost gt 0 --check total.currency eq USD --check total.cost_by_currency.USD gt 0 --check complete eq true --check conversations len-ge 2 \
+    --check conversations.0.coordinator eq true \
+    --check conversations.1.usage.accumulated_token_usage.prompt_tokens gt 0 --save F36.usage/rest
+  ```
+  The coordinator and the worker it started both spent tokens; the total is
+  their sum.
 - **Model-backed: message a conversation (`F36.tool-message`).**
   Requires: `F36.tool-start-and-list`
   Needs: `llm`
