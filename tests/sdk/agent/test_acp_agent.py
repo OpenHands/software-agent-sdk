@@ -6427,6 +6427,63 @@ class TestACPPromptRetry:
             "ACPAgentClosed"
         ]
 
+    def test_astep_interrupt_during_retry_backoff_returns_promptly(self, tmp_path):
+        """Cancelling the async turn in backoff must not hold asyncio.run().
+
+        ``asyncio.run()`` shuts down the loop's default executor before it
+        returns; parking the backoff in ``asyncio.to_thread`` kept that
+        shutdown waiting for the rest of the delay after interrupt.
+        """
+        agent = _make_agent()
+        conversation = self._make_conversation_with_message(tmp_path)
+        events: list = []
+
+        mock_client = _OpenHandsACPBridge()
+        agent._client = mock_client
+        agent._conn = MagicMock()
+        agent._session_id = "test-session"
+
+        class _Portal:
+            def start_task_soon(self, fn, *args):  # noqa: ANN001, ANN202
+                future: Future = Future()
+                if getattr(fn, "__name__", "") == "_cancel":
+                    future.set_result(None)
+                else:
+                    future.set_exception(ConnectionError("Connection reset by peer"))
+                return future
+
+        mock_executor = MagicMock()
+        mock_executor.portal = _Portal()
+        agent._executor = mock_executor
+
+        real_wait = agent._await_retry_delay
+        entered: list[asyncio.Event] = []
+
+        async def _run():
+            entered.append(asyncio.Event())
+
+            async def _signalling_wait(delay):
+                entered[0].set()
+                return await real_wait(delay)
+
+            with patch.object(
+                ACPAgent, "_await_retry_delay", side_effect=_signalling_wait
+            ):
+                task = asyncio.create_task(
+                    agent.astep(conversation, on_event=events.append)
+                )
+                await asyncio.wait_for(entered[0].wait(), 5.0)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
+        with patch("openhands.sdk.agent.acp_agent._ACP_PROMPT_RETRY_DELAYS", (30.0,)):
+            started = time.monotonic()
+            asyncio.run(_run())
+            elapsed = time.monotonic() - started
+
+        assert elapsed < 5.0
+
     def test_astep_reports_closed_agent_when_teardown_lands_between_retries(
         self, tmp_path
     ):
