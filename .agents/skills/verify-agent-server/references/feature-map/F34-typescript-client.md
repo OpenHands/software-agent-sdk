@@ -716,7 +716,7 @@ Preconditions:
     new m.RemoteWorkspace({ host, apiKey, workingDir: '/qa-f34-ignored' }), { conversationId: cid });
   await conversation.start();
   assert.equal(conversation.workspace.workingDir, `${F34}/work`);
-  await conversation.sendMessage('Use the file_editor tool to create the file qa-f34.txt in the current working directory containing exactly: hi. Then finish.');
+  await conversation.sendMessage('Use the file_editor tool to create the file qa-f34.txt in the current working directory containing exactly the two letters hi, with no punctuation. Then finish.');
   assert.equal((await conversation.state.refresh()).execution_status, 'idle');
   await conversation.run();
   const status = await waitFor(async () => {

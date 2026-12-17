@@ -233,7 +233,7 @@ The scripted bullets point a real `LLM` (`openai/...`, `anthropic/...`) at `prog
     --check length_capped.error missing --check length_capped.text eq "" --check length_capped.requests eq 1 \
     --check reasoning_only.reasoning eq "only thinking" --check reasoning_only.requests eq 1
   ```
-  Expected: both paths retry with temperature 1.0 and raise `LLMNoResponseError` once retries run out. Before #6657, LiteLLM (1.105) raised `APIConnectionError` for a Responses stream that closed without a terminal event, so the SDK retried it as a transient error without the bump (`responses.temperatures` was `[0.0, 0.0]`) and an exhausted call ended in `LLMServiceUnavailableError`; now the SDK reads that error as a no-response. `tests/sdk/llm/test_responses_stream_without_completed_http.py` drives the real LiteLLM stream against a local server.
+  Expected: both paths retry with temperature 1.0 and raise `LLMNoResponseError` once retries run out. LiteLLM raises `APIConnectionError` for a Responses stream that closes without a terminal event; the SDK reads that error as a no-response, so it gets the temperature bump rather than a plain transient retry. `tests/sdk/llm/test_responses_stream_without_completed_http.py` drives the real LiteLLM stream against a local server.
 - **Error mapping (`S02.error-mapping`).** Each provider error body, as an OpenAI-compatible endpoint sends it, and a dead endpoint.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)
