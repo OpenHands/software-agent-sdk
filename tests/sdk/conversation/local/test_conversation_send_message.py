@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import closing
 from unittest.mock import patch
 
 import pytest
@@ -55,6 +56,16 @@ class SendMessageDummyAgent(AgentBase):
                 llm_message=Message(role="assistant", content=[TextContent(text="ok")]),
             )
         )
+
+
+def test_rejected_message_leaves_empty_log():
+    with closing(Conversation(agent=SendMessageDummyAgent())) as conversation:
+        message = Message(role="assistant", content=[TextContent(text="hi")])
+
+        with pytest.raises(AssertionError, match="Only user messages"):
+            conversation.send_message(message)
+
+        assert len(conversation.state.events) == 0
 
 
 def test_send_message_with_string_creates_correct_message():

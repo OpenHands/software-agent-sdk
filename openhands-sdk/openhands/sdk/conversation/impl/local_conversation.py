@@ -2647,6 +2647,13 @@ class LocalConversation(BaseConversation):
                    one agent delegates to another, the sender can be set to
                    identify which agent is sending the message.
         """
+        if isinstance(message, str):
+            message = Message(role="user", content=[TextContent(text=message)])
+
+        assert message.role == "user", (
+            "Only user messages are allowed to be sent to the agent."
+        )
+
         # ACPAgent startup can take much longer than a normal send_message()
         # round-trip because it launches and initializes a subprocess-backed
         # session. Defer that work to run() so enqueueing the user message
@@ -2654,12 +2661,6 @@ class LocalConversation(BaseConversation):
         if self._should_initialize_agent_on_send_message():
             self._ensure_agent_ready()
 
-        if isinstance(message, str):
-            message = Message(role="user", content=[TextContent(text=message)])
-
-        assert message.role == "user", (
-            "Only user messages are allowed to be sent to the agent."
-        )
         if self._park_or_lock_state(
             lambda: self._inbox.append((message, sender)),
         ):
