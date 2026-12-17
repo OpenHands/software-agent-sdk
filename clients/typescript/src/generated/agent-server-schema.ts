@@ -1210,6 +1210,7 @@ export type ActionEvent = {
    * Single tool call returned by LLM (None when non-executable)
    */
   action?: Action | null;
+  chat_replay?: ChatReplay | null;
   /**
    * Optional critic evaluation of this action and preceding history.
    */
@@ -4351,6 +4352,22 @@ export type CatalogInstallSource = {
    * Git source, GitHub shorthand or local path
    */
   source: string;
+};
+
+/**
+ * ChatReplay
+ */
+export type ChatReplay = {
+  /**
+   * Reasoning Details
+   */
+  reasoning_details?: Array<{
+    [key: string]: ReplayValue;
+  }>;
+  /**
+   * Route
+   */
+  route: string;
 };
 
 /**
@@ -8359,7 +8376,7 @@ export type LlmInput = {
   /**
    * Capability Overrides
    *
-   * Explicit model capability overrides. Supported keys include supports_reasoning_effort, thinking_mode (adaptive, manual, none, or unknown), supports_sampling_params, supports_prompt_cache, supports_stop_words, supports_responses_api, supports_vision, and supports_prompt_cache_retention. Overrides take precedence over LiteLLM metadata and SDK fallbacks.
+   * Explicit model capability overrides. Supported keys include supports_reasoning_effort, thinking_mode (adaptive, manual, none, or unknown), supports_sampling_params, supports_prompt_cache, supports_stop_words, supports_responses_api, supports_vision, send_reasoning_content (False also disables OpenRouter details), and supports_prompt_cache_retention. Overrides take precedence over LiteLLM metadata and SDK fallbacks.
    */
   capability_overrides?: {
     [key: string]: boolean | string;
@@ -8699,7 +8716,7 @@ export type LlmOutput = {
   /**
    * Capability Overrides
    *
-   * Explicit model capability overrides. Supported keys include supports_reasoning_effort, thinking_mode (adaptive, manual, none, or unknown), supports_sampling_params, supports_prompt_cache, supports_stop_words, supports_responses_api, supports_vision, and supports_prompt_cache_retention. Overrides take precedence over LiteLLM metadata and SDK fallbacks.
+   * Explicit model capability overrides. Supported keys include supports_reasoning_effort, thinking_mode (adaptive, manual, none, or unknown), supports_sampling_params, supports_prompt_cache, supports_stop_words, supports_responses_api, supports_vision, send_reasoning_content (False also disables OpenRouter details), and supports_prompt_cache_retention. Overrides take precedence over LiteLLM metadata and SDK fallbacks.
    */
   capability_overrides?: {
     [key: string]: boolean | string;
@@ -11016,6 +11033,7 @@ export type Message = {
    * Local SDK attempt ID, omitted from model requests.
    */
   attempt_id?: string | null;
+  chat_replay?: ChatReplay | null;
   /**
    * Content
    */
@@ -13770,6 +13788,17 @@ export type RenameProfileRequest = {
    */
   new_name: string;
 };
+
+export type ReplayValue =
+  | string
+  | number
+  | number
+  | boolean
+  | Array<ReplayValue>
+  | {
+      [key: string]: ReplayValue;
+    }
+  | null;
 
 /**
  * ResolveConversationAction
@@ -21571,7 +21600,7 @@ export type LlmInputWritable = {
   /**
    * Capability Overrides
    *
-   * Explicit model capability overrides. Supported keys include supports_reasoning_effort, thinking_mode (adaptive, manual, none, or unknown), supports_sampling_params, supports_prompt_cache, supports_stop_words, supports_responses_api, supports_vision, and supports_prompt_cache_retention. Overrides take precedence over LiteLLM metadata and SDK fallbacks.
+   * Explicit model capability overrides. Supported keys include supports_reasoning_effort, thinking_mode (adaptive, manual, none, or unknown), supports_sampling_params, supports_prompt_cache, supports_stop_words, supports_responses_api, supports_vision, send_reasoning_content (False also disables OpenRouter details), and supports_prompt_cache_retention. Overrides take precedence over LiteLLM metadata and SDK fallbacks.
    */
   capability_overrides?: {
     [key: string]: boolean | string;
@@ -21911,7 +21940,7 @@ export type LlmOutputWritable = {
   /**
    * Capability Overrides
    *
-   * Explicit model capability overrides. Supported keys include supports_reasoning_effort, thinking_mode (adaptive, manual, none, or unknown), supports_sampling_params, supports_prompt_cache, supports_stop_words, supports_responses_api, supports_vision, and supports_prompt_cache_retention. Overrides take precedence over LiteLLM metadata and SDK fallbacks.
+   * Explicit model capability overrides. Supported keys include supports_reasoning_effort, thinking_mode (adaptive, manual, none, or unknown), supports_sampling_params, supports_prompt_cache, supports_stop_words, supports_responses_api, supports_vision, send_reasoning_content (False also disables OpenRouter details), and supports_prompt_cache_retention. Overrides take precedence over LiteLLM metadata and SDK fallbacks.
    */
   capability_overrides?: {
     [key: string]: boolean | string;
@@ -23298,6 +23327,17 @@ export type RemoteMcpServerWritable = {
    */
   url: string;
 };
+
+export type ReplayValueWritable =
+  | string
+  | number
+  | number
+  | boolean
+  | Array<ReplayValueWritable>
+  | {
+      [key: string]: ReplayValueWritable;
+    }
+  | null;
 
 /**
  * ResolveConversationTool
