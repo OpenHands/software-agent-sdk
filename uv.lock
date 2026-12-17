@@ -61,7 +61,7 @@ dev = [
     { name = "pytest-timeout", specifier = ">=2.4.0" },
     { name = "pytest-xdist", specifier = ">=3.6.0" },
     { name = "ruff", specifier = ">=0.17.6" },
-    { name = "sail", specifier = ">=0.19.0" },
+    { name = "sail", specifier = ">=0.23.0" },
     { name = "streamlit", specifier = ">=1.68.0" },
     { name = "tabulate", specifier = ">=0.10.0" },
 ]
@@ -7089,18 +7089,18 @@ wheels = [
 
 [[package]]
 name = "sail"
-version = "0.19.0"
+version = "0.23.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cloudpickle" },
     { name = "protobuf" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/9a/66/96f0ee837b47555cfe4e2d433ff0157821dfce9919e71798c38abef9d874/sail-0.19.0-cp39-abi3-macosx_10_12_x86_64.whl", hash = "sha256:0a54781fef0c705e63d4ed277e01247f4a7deee12bbb069b9726404ec1046adc", size = 17169338, upload-time = "2026-11-21T14:59:26.264Z" },
-    { url = "https://files.pythonhosted.org/packages/28/40/3ef571a5b2be3895dfa0ba766dea69c6b51f27cc232b70253e15d1d96a8f/sail-0.19.0-cp39-abi3-macosx_11_0_arm64.whl", hash = "sha256:8fc3b850aa82c78cba8fffbc0a9df448b0b750b1fff6145e06027249a7a7fefc", size = 16379791, upload-time = "2026-11-21T14:59:29.334Z" },
-    { url = "https://files.pythonhosted.org/packages/0a/0c/d426454787512f772a15e05ce57c09ab0d479294cd52a204eb2c92526edc/sail-0.19.0-cp39-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:323f4dcf0d80e4c024ae43b544e32d5a700e95f22fea3af6508e42a5928ef884", size = 18387284, upload-time = "2026-11-21T14:59:32.846Z" },
-    { url = "https://files.pythonhosted.org/packages/04/54/47e2319af11de37221bc1ca38230e0db6fce375b06762cc5d7e553939266/sail-0.19.0-cp39-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:d5da987a8515fb4d76fe904b21549a5fb8f1e89cd26266a06d079036a9c57875", size = 18162153, upload-time = "2026-11-21T14:59:36.456Z" },
-    { url = "https://files.pythonhosted.org/packages/c8/da/7c17f03f4860ffd5c7cccbdc44b607d7067b5efaeba21cb53e59f7054520/sail-0.19.0-cp39-abi3-win_amd64.whl", hash = "sha256:7340ede3aaa51c7fb81a8b257e86274bf683586566e49f8b77caa999d15d3463", size = 14830523, upload-time = "2026-11-21T14:59:39.582Z" },
+    { url = "https://files.pythonhosted.org/packages/b8/b4/41caac6a1c630a8ad2b32efb503d11efba16aec07d84b05597770177938a/sail-0.23.0-cp39-abi3-macosx_10_12_x86_64.whl", hash = "sha256:961a68ff933b0047d8288078ced7c13ae1cd68a0fd717141e23763fcb457b8e0", size = 18269544, upload-time = "2026-12-07T07:42:20.242Z" },
+    { url = "https://files.pythonhosted.org/packages/39/a8/67844d30c636c590017d5c322b9e462419bd000fc03ff1f280bc286cfdc8/sail-0.23.0-cp39-abi3-macosx_11_0_arm64.whl", hash = "sha256:0e6037da60ffc7e5426b901386104a825f914725ff0547781e1cf78855a738a4", size = 17431911, upload-time = "2026-12-07T07:42:23.417Z" },
+    { url = "https://files.pythonhosted.org/packages/1c/91/4645fe3e1454d8657dc8b6194c6afe4050a0c869526d065b119536d19651/sail-0.23.0-cp39-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:b6e7936c6e5f4d660f5164ab93b92e503499551c986c2d3ba6e3f0e0eb43c137", size = 19521099, upload-time = "2026-12-07T07:42:26.71Z" },
+    { url = "https://files.pythonhosted.org/packages/6f/d8/23d85f816f0b0797e577bb1dcd3a018c3f55f37b0758b050629ab736c7b7/sail-0.23.0-cp39-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:99dbd3d8310b5341cec2e02727f32ca0f6678e12a4a79d35c92e8ee4abb99a18", size = 19357916, upload-time = "2026-12-07T07:42:30.369Z" },
+    { url = "https://files.pythonhosted.org/packages/1b/dc/896a939679685ac08558d1d25bd12689e590333ca94a26a67adfc813fbe2/sail-0.23.0-cp39-abi3-win_amd64.whl", hash = "sha256:273a6c996f04d673b2c32c226a0efb20e41e21ff46344925fe94a722e6e12da5", size = 15834957, upload-time = "2026-12-07T07:42:33.093Z" },
 ]
 
 [[package]]
