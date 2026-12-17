@@ -25,7 +25,6 @@ from openhands.sdk.profiles.agent_profile import (
 from openhands.sdk.profiles.resolver import ProfileNotFound
 from openhands.sdk.settings.model import ACPAgentSettings, OpenHandsAgentSettings
 from openhands.sdk.skills import Skill
-from openhands.sdk.utils import deprecation
 from openhands.sdk.utils.cipher import Cipher
 from tests.sdk.launch import fakes
 
@@ -94,6 +93,18 @@ def test_sandbox_grouping_strategy_does_not_change_the_resolved_settings():
         return settings
 
     assert dump(grouped) == dump(plain)
+
+
+def test_sandbox_permission_level_does_not_change_the_resolved_settings():
+    plain = _profile(name="plain")
+    limited = _profile(name="plain", sandbox_permission_level="read_only")
+
+    def dump(profile: OpenHandsAgentProfile) -> dict:
+        settings = resolve(profile, fakes.stores()).settings.model_dump(mode="json")
+        settings["agent_context"].pop("current_datetime")
+        return settings
+
+    assert dump(limited) == dump(plain)
 
 
 def test_an_unknown_profile_id_is_not_found():
@@ -263,6 +274,39 @@ def test_unscoped_profile_keeps_legacy_per_launch_llm_override_behavior():
     assert _openhands(resolved).llm.model == "fast-model"
 
 
+def test_per_launch_reasoning_effort_overrides_resolved_llm_only():
+    stored_llm = fakes.llm("openhands/gpt-oss", reasoning_effort="low")
+
+    resolved = resolve(
+        _profile(),
+        fakes.stores(llms={"default": stored_llm}),
+        selected_reasoning_effort="high",
+    )
+
+    settings = _openhands(resolved)
+    assert settings.llm.reasoning_effort == "high"
+    assert stored_llm.reasoning_effort == "low"
+
+
+def test_per_launch_reasoning_effort_overrides_only_the_selected_route():
+    default = fakes.llm("default-model", reasoning_effort="medium")
+    selected = fakes.llm("selected-model", reasoning_effort="low")
+
+    resolved = resolve(
+        _profile(available_llm_profile_refs=["default", "selected"]),
+        fakes.stores(llms={"default": default, "selected": selected}),
+        selected_llm_profile_ref="selected",
+        selected_reasoning_effort="high",
+    )
+
+    router = _openhands(resolved).llm
+    assert isinstance(router, RouterLLM)
+    assert router.active_route_name == "selected"
+    assert router.llms_for_routing["selected"].reasoning_effort == "high"
+    assert router.llms_for_routing["default"].reasoning_effort == "medium"
+    assert selected.reasoning_effort == "low"
+
+
 def test_all_available_llm_profiles_materializes_every_saved_route():
     llms = {
         "default": fakes.llm("default-model"),
@@ -287,6 +331,15 @@ def test_an_llm_override_for_an_acp_profile_is_rejected():
             ACPAgentProfile(name="a"),
             fakes.stores(),
             selected_llm_profile_ref="fast",
+        )
+
+
+def test_reasoning_effort_override_for_an_acp_profile_is_rejected():
+    with pytest.raises(AgentLaunchError, match="OpenHands"):
+        resolve(
+            ACPAgentProfile(name="a"),
+            fakes.stores(),
+            selected_reasoning_effort="high",
         )
 
 
@@ -424,10 +477,10 @@ def test_direct_routing_copies_every_saved_llm():
 
 
 class _OrphanedLLMs(fakes.LLMProfiles):
-    def load(self, name, *, cipher=None):
+    def load(self, name):
         if name == "orphaned":
             raise ProviderConnectionNotFound("Provider connection 'gone' not found")
-        return super().load(name, cipher=cipher)
+        return super().load(name)
 
 
 def _direct_routing_stores(llm_profiles, names) -> LaunchStores:
@@ -494,7 +547,7 @@ def _failing_llm_store(exc: Exception) -> LaunchStores:
     base = fakes.stores()
 
     class Failing:
-        def load(self, name, *, cipher=None):
+        def load(self, name):
             raise exc
 
     return LaunchStores(
@@ -531,53 +584,14 @@ def test_a_custom_acp_profile_without_a_command_is_rejected():
         resolve(ACPAgentProfile(name="a", acp_server="custom"), fakes.stores())
 
 
-@pytest.fixture
-def deprecation_active(monkeypatch):
-    monkeypatch.setattr(deprecation, "_current_version", lambda: "1.65.0")
-
-
-def test_the_deprecated_stores_cipher_still_decrypts_llm_profiles(
-    tmp_path, deprecation_active
-):
-    """``LaunchStores(cipher=...)`` was the published way to decrypt profiles."""
-    cipher = Cipher("server-key")
-    LLMProfileStore(base_dir=tmp_path, cipher=cipher).save(
+def test_launch_decrypts_llm_profiles_using_the_stores_cipher(tmp_path):
+    llm_store = LLMProfileStore(base_dir=tmp_path, cipher=Cipher("server-key"))
+    llm_store.save(
         "default", fakes.llm(api_key=SecretStr("sk-real")), include_secrets=True
     )
+    stores = LaunchStores(llm_profiles=llm_store, mcp_config={}, skills=lambda: [])
 
-    with pytest.warns(deprecation.DeprecatedWarning, match=r"LaunchStores\(cipher="):
-        stores = LaunchStores(
-            llm_profiles=LLMProfileStore(base_dir=tmp_path),
-            mcp_config={},
-            skills=lambda: [],
-            cipher=cipher,
-        )
-    with pytest.warns(deprecation.DeprecatedWarning):
-        api_key = _openhands(resolve(_profile(), stores)).llm.api_key
+    api_key = _openhands(resolve(_profile(), stores)).llm.api_key
 
     assert isinstance(api_key, SecretStr)
     assert api_key.get_secret_value() == "sk-real"
-
-
-def test_the_deprecated_stores_cipher_is_handed_to_a_custom_loader(
-    deprecation_active,
-):
-    received = []
-
-    class PerCallCipherLoader(fakes.LLMProfiles):
-        def load(self, name, *, cipher=None):
-            received.append(cipher)
-            return super().load(name)
-
-    cipher = Cipher("server-key")
-    with pytest.warns(deprecation.DeprecatedWarning):
-        stores = LaunchStores(
-            llm_profiles=PerCallCipherLoader({"default": fakes.llm()}),
-            mcp_config={},
-            skills=lambda: [],
-            cipher=cipher,
-        )
-
-    resolve(_profile(), stores)
-
-    assert received == [cipher]

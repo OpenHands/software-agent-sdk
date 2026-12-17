@@ -21,6 +21,11 @@ import type {
   SettingsSchema,
 } from '../models/api';
 import type { ConversationRuntimeStatus } from '../models/conversation';
+import {
+  assertConversationTagPatchApplied,
+  type ConversationTagPatch,
+  validateConversationTagPatch,
+} from './conversation-tags';
 
 export interface CloudProxyOptions {
   /** Agent-server or ingress host exposing `/api/cloud-proxy`. */
@@ -229,6 +234,8 @@ export interface CloudAppConversation {
   sandbox_id: string | null;
   workspace?: { working_dir: string | null } | null;
   public?: boolean;
+  /** User tags and the tags the app server manages. */
+  tags?: Record<string, string> | null;
   sub_conversation_ids: string[];
   [key: string]: unknown;
 }
@@ -562,6 +569,26 @@ export class CloudClient extends OpenHandsClient {
     return this.patch<CloudAppConversation>(`/api/v1/app-conversations/${conversationId}`, {
       public: isPublic,
     });
+  }
+
+  /**
+   * Set (string) or delete (`null`) some tags and resolve with the stored
+   * conversation. Only the keys in `patch` are sent, in this client's org; the
+   * app server merges them. Rejects with `HttpError` for a refused patch, which
+   * writes nothing, and with `ConversationTagsNotAppliedError` when the
+   * response does not show an edit, as from an older app server.
+   */
+  async updateConversationTags(
+    conversationId: string,
+    patch: ConversationTagPatch
+  ): Promise<CloudAppConversation> {
+    validateConversationTagPatch(patch);
+    const updated = await this.patch<CloudAppConversation>(
+      `/api/v1/app-conversations/${encodeURIComponent(conversationId)}`,
+      { tags: patch }
+    );
+    assertConversationTagPatchApplied(patch, updated.tags ?? {});
+    return updated;
   }
 
   async pauseSandbox(sandboxId: string): Promise<void> {

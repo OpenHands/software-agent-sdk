@@ -4193,7 +4193,7 @@ async def test_emit_event_from_thread_stamps_event_when_persisted(
         event_service._emit_event_from_thread(event)
         await asyncio.sleep(0.01)
         # Stands in for the step's action/observation appended under the lock.
-        step_end = datetime.now().isoformat()
+        step_end = datetime.now(UTC).isoformat()
         await asyncio.sleep(0.01)
 
     for _ in range(200):

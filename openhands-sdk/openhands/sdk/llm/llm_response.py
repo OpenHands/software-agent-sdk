@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict
 
 from openhands.sdk.llm.message import Message
 from openhands.sdk.llm.utils.metrics import MetricsSnapshot
+from openhands.sdk.llm.utils.provider_usage import ProviderUsage
 
 
 # Suppress Pydantic serializer warnings from litellm
@@ -35,6 +36,10 @@ class LLMResponse(BaseModel):
     Attributes:
         message: The completion message converted to OpenHands Message type
         metrics: Snapshot of metrics from the completion request
+        attempt_id: SDK-generated ID shared by this attempt, its token usage and
+            the events it produced. Use it when a provider reuses response IDs.
+        provider_usage: Observed counters and provider labels, when available.
+            Missing counters are unknown. SDK totals can include estimates.
         raw_response: The original LiteLLM response (ModelResponse or
             ResponsesAPIResponse) for internal use
     """
@@ -42,6 +47,8 @@ class LLMResponse(BaseModel):
     message: Message
     metrics: MetricsSnapshot
     raw_response: ModelResponse | ResponsesAPIResponse
+    attempt_id: str | None = None
+    provider_usage: ProviderUsage | None = None
 
     model_config: ClassVar[ConfigDict] = ConfigDict(arbitrary_types_allowed=True)
 

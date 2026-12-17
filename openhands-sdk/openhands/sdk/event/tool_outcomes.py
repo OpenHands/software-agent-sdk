@@ -25,7 +25,7 @@ def iter_tool_outcome_candidates(
         if isinstance(event, ActionEvent):
             actions[event.id] = event
             candidates = calls.setdefault(event.tool_call_id, [])
-            if candidates and candidates[-1].llm_response_id != event.llm_response_id:
+            if candidates and candidates[-1].llm_batch_id != event.llm_batch_id:
                 candidates[:] = [a for a in candidates if a.id not in resolved]
             candidates.append(event)
         elif isinstance(
@@ -70,11 +70,11 @@ def _legacy_error_candidates(
     ):
         return (previous.id,)
     if len(candidates) > 1:
-        response_id = candidates[-1].llm_response_id
+        response_id = candidates[-1].llm_batch_id
         candidates = [
             action
             for action in candidates
-            if action.llm_response_id == response_id or action.id not in resolved
+            if action.llm_batch_id == response_id or action.id not in resolved
         ]
     if len(candidates) > 1:
         named = [action for action in candidates if action.tool_name == event.tool_name]

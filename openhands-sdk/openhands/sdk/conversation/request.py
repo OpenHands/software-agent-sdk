@@ -169,6 +169,16 @@ class AgentLaunchAdditions(BaseModel):
             "they must be equal."
         ),
     )
+    selected_reasoning_effort: (
+        Literal["low", "medium", "high", "xhigh", "none"] | None
+    ) = Field(
+        default=None,
+        description=(
+            "Reasoning effort to apply to the resolved LLM for this launch only. "
+            "The saved LLM profile is not modified. Only valid with "
+            "`agent_profile_id` launches of OpenHands Agent Profiles."
+        ),
+    )
 
     @model_validator(mode="after")
     def _selected_llm_aliases_agree(self) -> AgentLaunchAdditions:
@@ -563,15 +573,17 @@ class StartConversationRequest(ConversationConfig):
                 " provided"
             )
         additions = self.agent_launch_additions
-        if (
-            additions is not None
-            and additions.effective_selected_llm_profile_ref
-            and not has_profile
-        ):
-            raise ValueError(
-                "`agent_launch_additions.selected_llm_profile_ref` requires "
-                "`agent_profile_id`"
-            )
+        if additions is not None and not has_profile:
+            if additions.effective_selected_llm_profile_ref:
+                raise ValueError(
+                    "`agent_launch_additions.selected_llm_profile_ref` requires "
+                    "`agent_profile_id`"
+                )
+            if additions.selected_reasoning_effort:
+                raise ValueError(
+                    "`agent_launch_additions.selected_reasoning_effort` requires "
+                    "`agent_profile_id`"
+                )
         return self
 
     @field_serializer("agent", mode="wrap")

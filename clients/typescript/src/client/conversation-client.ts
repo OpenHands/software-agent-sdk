@@ -29,6 +29,12 @@ import type {
   UpdateSecretsRequest,
 } from '../models/conversation';
 import type { ConfirmationPolicyBase } from '../types/base';
+import {
+  applyConversationTagPatch,
+  assertConversationTagPatchApplied,
+  type ConversationTagPatch,
+  validateConversationTagPatch,
+} from './conversation-tags';
 import type { AskUserAnswerEvent, ReactionEmoji, ReactionEvent } from '../events/types';
 import type {
   AgentServerBatchEventsResponse,
@@ -281,8 +287,7 @@ export class ConversationClient {
   /**
    * Put the user's emoji reaction on a message, or take it off with
    * `removed: true`. Without `targetEventId` it goes on the agent's latest
-   * message. Does not run the agent. The server answers 409 while the
-   * `conversation_reactions` feature is off.
+   * message. Does not run the agent.
    */
   async react(
     conversationId: string,
@@ -567,6 +572,19 @@ export class ConversationClient {
   }
 
   /**
+   * Switch reasoning effort for a native or ACP conversation. Pass null to
+   * clear a native override; ACP requires a non-empty effort value.
+   */
+  async switchReasoningEffort(conversationId: string, effort: string | null): Promise<void> {
+    await this.client.post<Success>(
+      `/api/conversations/${conversationId}/switch_reasoning_effort`,
+      {
+        effort,
+      }
+    );
+  }
+
+  /**
    * Switch the model of an ACP conversation (the ACP analog of
    * {@link switchLLM}). On a live session the server calls the wrapper's
    * `session/set_model` in place; context is preserved. Before the first run
@@ -583,6 +601,7 @@ export class ConversationClient {
    * Switch the reasoning effort of an ACP conversation. Live for a started
    * conversation; persisted and applied at session start otherwise. 400 when
    * the current model doesn't offer `effort`.
+   * @deprecated Use {@link switchReasoningEffort} on Agent Server v1.69.0 or newer.
    */
   async switchAcpEffort(conversationId: string, effort: string): Promise<void> {
     await this.client.post<Success>(`/api/conversations/${conversationId}/switch_acp_effort`, {
@@ -605,6 +624,28 @@ export class ConversationClient {
   ): Promise<TConversation> {
     await this.client.patch<Success>(`/api/conversations/${conversationId}`, update);
     return this.getConversation<TConversation>(conversationId);
+  }
+
+  /**
+   * Set (string) or delete (`null`) some tags and resolve with the
+   * conversation as read back; other tags are kept. The server's `PATCH`
+   * replaces all tags, so this reads them, merges `patch` and writes the
+   * result. That is not atomic: another client's edit made in between is lost.
+   * Rejects with `ConversationTagsNotAppliedError` when the read-back does not
+   * show an edit, such as a server-owned Projects tag.
+   */
+  async updateConversationTags(
+    conversationId: string,
+    patch: ConversationTagPatch
+  ): Promise<ConversationInfo> {
+    validateConversationTagPatch(patch);
+    const current = await this.getConversation(conversationId);
+    if (Object.keys(patch).length === 0) return current;
+    const updated = await this.updateConversation(conversationId, {
+      tags: applyConversationTagPatch(current.tags ?? {}, patch),
+    });
+    assertConversationTagPatchApplied(patch, updated.tags ?? {});
+    return updated;
   }
 
   close(): void {
