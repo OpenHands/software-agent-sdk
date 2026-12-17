@@ -1422,6 +1422,206 @@ def test_low_free_space_stops_the_capture(spool, monkeypatch):
     ]
 
 
+def low_disk(monkeypatch) -> dict[str, bool]:
+    """Report 1 MiB free on the spool's filesystem while ``low["on"]``."""
+    disk_usage = shutil.disk_usage
+    low = {"on": True}
+
+    def usage(path):
+        found = disk_usage(path)
+        return found._replace(free=1024**2) if low["on"] else found
+
+    monkeypatch.setattr(shutil, "disk_usage", usage)
+    return low
+
+
+def captures(spool: Path, conversation_id: UUID) -> list[list[dict]]:
+    found = [rows(path) for path in journals(spool, conversation_id)]
+    return sorted(found, key=lambda capture: capture[0]["time"])
+
+
+def test_capture_restarts_once_space_is_back(spool, monkeypatch):
+    monkeypatch.setattr(trajectory_journal, "_RESTART_SECONDS", 0.0)
+    disk = low_disk(monkeypatch)
+    conversation_id = uuid4()
+    capture = open_capture(conversation_id)
+    capture.event(message_event("lost"))
+    wait_for(lambda: not capture.enabled)
+
+    disk["on"] = False
+    capture.restart(None)
+    kept = message_event("kept")
+    capture.event(kept)
+    capture.close()
+
+    first, second = captures(spool, conversation_id)
+    assert kinds(first) == ["capture_start", "capture_gap:spool_full", "capture_end"]
+    assert kinds(second) == ["capture_start", "event", "capture_end"]
+    start = second[0]["data"]
+    assert start["reason"] == "restart"
+    assert start["conversation_id"] == conversation_id.hex
+    assert start["capture_id"] != first[0]["data"]["capture_id"]
+    assert second[1]["data"]["event_id"] == kept.id
+
+
+def test_restart_waits_longer_while_the_spool_stays_full(spool, monkeypatch):
+    monkeypatch.setattr(trajectory_journal, "_RESTART_SECONDS", 0.5)
+    low_disk(monkeypatch)
+    conversation_id = uuid4()
+    capture = open_capture(conversation_id)
+    writer = capture._writer
+    capture.event(message_event("lost"))
+    wait_for(lambda: not capture.enabled)
+    assert not writer.restartable
+
+    wait_for(lambda: writer.restartable)
+    capture.restart(None)
+    assert capture.enabled
+    capture.event(message_event("also lost"))
+    wait_for(lambda: not capture.enabled)
+    assert not writer.restartable
+    capture.close()
+
+    (journal,) = journals(spool, conversation_id)
+    assert kinds(rows(journal)) == [
+        "capture_start",
+        "capture_gap:spool_full",
+        "capture_end",
+    ]
+
+
+def test_failed_hook_is_never_restarted(spool, monkeypatch):
+    monkeypatch.setattr(trajectory_journal, "_RESTART_SECONDS", 0.0)
+    conversation_id = uuid4()
+    capture = open_capture(conversation_id)
+    capture._writer.fail("hook_failed", RuntimeError("boom"))
+    assert not capture._writer.restartable
+
+    capture.restart(None)
+    capture.event(message_event("lost"))
+    capture.close()
+
+    (journal,) = journals(spool, conversation_id)
+    assert kinds(rows(journal)) == [
+        "capture_start",
+        "capture_gap:hook_failed",
+        "capture_end",
+    ]
+
+
+def test_capture_restarts_after_a_write_fault(spool, monkeypatch):
+    monkeypatch.setattr(trajectory_journal, "_RESTART_SECONDS", 0.0)
+    conversation_id = uuid4()
+    capture = open_capture(conversation_id)
+    started_journal(spool, conversation_id)
+    fail_writes(monkeypatch, 4)
+    capture.event(message_event("lost"))
+    wait_for(lambda: not capture.enabled)
+
+    capture.restart(None)
+    capture.event(message_event("kept"))
+    capture.close()
+
+    first, second = captures(spool, conversation_id)
+    assert kinds(first) == [
+        "capture_start",
+        "capture_gap:writer_failed",
+        "capture_end",
+    ]
+    assert kinds(second) == ["capture_start", "event", "capture_end"]
+
+
+def test_capture_restarts_after_a_queue_overflow(spool, monkeypatch):
+    monkeypatch.setattr(trajectory_journal, "_QUEUE_BYTES", 1024 * 1024)
+    monkeypatch.setattr(trajectory_journal, "_RESTART_SECONDS", 0.0)
+    conversation_id = uuid4()
+    capture = open_capture(conversation_id)
+    journal = started_journal(spool, conversation_id)
+    blocker = sqlite3.connect(journal, isolation_level=None)
+    blocker.execute("BEGIN EXCLUSIVE")
+    try:
+        for index in range(20):
+            capture.event(message_event(f"{index}" + "x" * 100_000))
+        assert not capture.enabled
+    finally:
+        blocker.execute("COMMIT")
+        blocker.close()
+
+    capture.restart(None)
+    capture.event(message_event("kept"))
+    capture.close()
+
+    first, second = captures(spool, conversation_id)
+    assert kinds(first)[-2:] == ["capture_gap:queue_overflow", "capture_end"]
+    assert kinds(second) == ["capture_start", "event", "capture_end"]
+
+
+def test_failed_restart_keeps_the_old_capture_and_no_new_journal(spool, monkeypatch):
+    monkeypatch.setattr(trajectory_journal, "_RESTART_SECONDS", 0.0)
+    disk = low_disk(monkeypatch)
+    conversation_id = uuid4()
+    capture = open_capture(conversation_id)
+    capture.event(message_event("lost"))
+    wait_for(lambda: not capture.enabled)
+    disk["on"] = False
+    write = Journal.write
+    refusing = {"on": True}
+
+    def refuse_end(self, batch):
+        if refusing["on"] and any(row.kind == "capture_end" for row in batch):
+            raise sqlite3.OperationalError("disk I/O error")
+        write(self, batch)
+
+    monkeypatch.setattr(Journal, "write", refuse_end)
+    capture.restart(None)
+    capture.event(message_event("lost too"))
+    wait_for(lambda: not capture.enabled)
+    refusing["on"] = False
+    capture.close()
+
+    (journal,) = journals(spool, conversation_id)
+    assert kinds(rows(journal)) == [
+        "capture_start",
+        "capture_gap:spool_full",
+        "capture_end",
+    ]
+    assert [path.name for path in journal.parent.glob("*.lock")] == [
+        f"{journal.stem}.lock"
+    ]
+
+
+def test_conversation_capture_restarts_on_the_next_turn(
+    provider, tmp_path, spool, monkeypatch
+):
+    monkeypatch.setattr(trajectory_journal, "_RESTART_SECONDS", 0.0)
+    disk = low_disk(monkeypatch)
+    conversation_id = uuid4()
+    provider.script(text_reply("first"), text_reply("second"))
+    with opened(provider, tmp_path, conversation_id) as conversation:
+        conversation.send_message("One.")
+        conversation.run()
+        trajectory = conversation._trajectory
+        assert trajectory is not None
+        wait_for(lambda: not trajectory.enabled)
+        disk["on"] = False
+        before = len(conversation.state.events)
+        conversation.send_message("Two.")
+        conversation.run()
+        later = [event.id for event in list(conversation.state.events)[before:]]
+
+    first, second = captures(spool, conversation_id)
+    assert kinds(first) == ["capture_start", "capture_gap:spool_full", "capture_end"]
+    start = second[0]["data"]
+    assert start["reason"] == "restart"
+    assert start["initial_event_count"] == before
+    assert start["configured_model"] == "openai/gpt-4o-mini"
+    assert [row["data"]["event_id"] for row in second if row["kind"] == "event"] == (
+        later
+    )
+    assert kinds(second).count("run_start") == kinds(second).count("run_end") == 1
+    assert kinds(second)[-1] == "capture_end"
+
+
 def test_unreadable_journal_is_set_aside_and_reported_once(spool):
     conversation_id = uuid4()
     folder = spool / conversation_id.hex
