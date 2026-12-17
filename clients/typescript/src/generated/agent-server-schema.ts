@@ -1526,11 +1526,23 @@ export type AgentInput = {
    */
   filter_tools_regex?: string | null;
   /**
+   * Include Action Summary
+   *
+   * Whether to inject the SDK `summary` metadata field into tool schemas.
+   */
+  include_action_summary?: boolean;
+  /**
    * Include Default Tools
    *
    * List of default tool class names to include. By default, the agent includes 'FinishTool'. Set to an empty list to disable all default tools, or provide a subset to include specific ones. Add 'ThinkTool' explicitly to enable the think tool. Example: include_default_tools=['FinishTool', 'ThinkTool'] to enable the think tool, or include_default_tools=[] to disable all default tools.
    */
   include_default_tools?: Array<string>;
+  /**
+   * Include Security Risk Prediction
+   *
+   * Whether to inject the `security_risk` field into non-read-only tool schemas and include security risk assessment prompt guidance.
+   */
+  include_security_risk_prediction?: boolean;
   /**
    * Kind
    */
@@ -1662,11 +1674,23 @@ export type AgentOutput = {
    */
   filter_tools_regex?: string | null;
   /**
+   * Include Action Summary
+   *
+   * Whether to inject the SDK `summary` metadata field into tool schemas.
+   */
+  include_action_summary?: boolean;
+  /**
    * Include Default Tools
    *
    * List of default tool class names to include. By default, the agent includes 'FinishTool'. Set to an empty list to disable all default tools, or provide a subset to include specific ones. Add 'ThinkTool' explicitly to enable the think tool. Example: include_default_tools=['FinishTool', 'ThinkTool'] to enable the think tool, or include_default_tools=[] to disable all default tools.
    */
   include_default_tools?: Array<string>;
+  /**
+   * Include Security Risk Prediction
+   *
+   * Whether to inject the `security_risk` field into non-read-only tool schemas and include security risk assessment prompt guidance.
+   */
+  include_security_risk_prediction?: boolean;
   /**
    * Kind
    */
@@ -19218,11 +19242,23 @@ export type AgentInputWritable = {
    */
   filter_tools_regex?: string | null;
   /**
+   * Include Action Summary
+   *
+   * Whether to inject the SDK `summary` metadata field into tool schemas.
+   */
+  include_action_summary?: boolean;
+  /**
    * Include Default Tools
    *
    * List of default tool class names to include. By default, the agent includes 'FinishTool'. Set to an empty list to disable all default tools, or provide a subset to include specific ones. Add 'ThinkTool' explicitly to enable the think tool. Example: include_default_tools=['FinishTool', 'ThinkTool'] to enable the think tool, or include_default_tools=[] to disable all default tools.
    */
   include_default_tools?: Array<string>;
+  /**
+   * Include Security Risk Prediction
+   *
+   * Whether to inject the `security_risk` field into non-read-only tool schemas and include security risk assessment prompt guidance.
+   */
+  include_security_risk_prediction?: boolean;
   /**
    * Kind
    */
@@ -19354,11 +19390,23 @@ export type AgentOutputWritable = {
    */
   filter_tools_regex?: string | null;
   /**
+   * Include Action Summary
+   *
+   * Whether to inject the SDK `summary` metadata field into tool schemas.
+   */
+  include_action_summary?: boolean;
+  /**
    * Include Default Tools
    *
    * List of default tool class names to include. By default, the agent includes 'FinishTool'. Set to an empty list to disable all default tools, or provide a subset to include specific ones. Add 'ThinkTool' explicitly to enable the think tool. Example: include_default_tools=['FinishTool', 'ThinkTool'] to enable the think tool, or include_default_tools=[] to disable all default tools.
    */
   include_default_tools?: Array<string>;
+  /**
+   * Include Security Risk Prediction
+   *
+   * Whether to inject the `security_risk` field into non-read-only tool schemas and include security risk assessment prompt guidance.
+   */
+  include_security_risk_prediction?: boolean;
   /**
    * Kind
    */
