@@ -32,9 +32,10 @@ from tests.agent_server.conftest import client_context, update_test_context
 
 
 @pytest.fixture
-def client():
-    """Create a test client for the FastAPI app without authentication."""
-    config = Config(session_api_keys=[])  # Disable authentication
+def client(tmp_path):
+    """Create a test client for the FastAPI app without authentication,
+    serving files from ``tmp_path``."""
+    config = Config(session_api_keys=[], workspace_root=tmp_path)
     return TestClient(create_app(config), raise_server_exceptions=False)
 
 
@@ -2478,3 +2479,51 @@ def test_archive_non_latin1_base_ref_is_percent_encoded(client, tmp_path):
     assert resp.status_code == 200, resp.text
     assert resp.headers["x-archive-base-ref"] == quote("功能", safe="")
     assert [p.name for p in tmp_path.iterdir()] == ["repo"]
+
+
+def test_download_outside_the_workspace_root_is_refused_in_plain_words(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("private")
+    client = TestClient(
+        create_app(Config(session_api_keys=[], workspace_root=root)),
+        raise_server_exceptions=False,
+    )
+
+    download = client.get("/api/file/download", params={"path": str(outside)})
+    archive = client.get(
+        "/api/file/archive", params={"path": str(tmp_path), "format": "tar.gz"}
+    )
+
+    assert download.status_code == 403
+    assert download.json()["detail"] == (
+        "This file is outside the workspace folder, so it can't be read here"
+    )
+    assert archive.status_code == 403
+
+
+def test_download_of_a_symlink_out_of_the_root_is_refused(client, tmp_path):
+    outside = tmp_path.parent / f"{tmp_path.name}-outside.txt"
+    outside.write_text("private")
+    (tmp_path / "link.txt").symlink_to(outside)
+
+    resp = client.get("/api/file/download", params={"path": str(tmp_path / "link.txt")})
+
+    assert resp.status_code == 403
+
+
+def test_download_of_server_state_inside_the_root_is_refused(tmp_path):
+    saved = tmp_path / "conversations" / "meta.json"
+    saved.parent.mkdir()
+    saved.write_text("{}")
+    config = Config(
+        session_api_keys=[],
+        workspace_root=tmp_path,
+        conversations_path=tmp_path / "conversations",
+    )
+    client = TestClient(create_app(config), raise_server_exceptions=False)
+
+    resp = client.get("/api/file/download", params={"path": str(saved)})
+
+    assert resp.status_code == 403
