@@ -74,6 +74,11 @@ class ActionEvent(LLMConvertibleEvent):
         description="Response ID returned by the LLM adapter. Providers may reuse IDs."
     )
 
+    hook_confirmation_reason: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Why a PreToolUse hook requested confirmation for this action.",
+    )
     security_risk: risk.SecurityRisk = Field(
         default=risk.SecurityRisk.UNKNOWN,
         description="The LLM's assessment of the safety risk of this action.",
@@ -129,6 +134,13 @@ class ActionEvent(LLMConvertibleEvent):
 
         if self.security_risk != risk.SecurityRisk.UNKNOWN:
             content.append(self.security_risk.visualize)
+
+        if self.hook_confirmation_reason:
+            content.append(
+                "Confirmation requested by PreToolUse: ", style="bold yellow"
+            )
+            content.append(self.hook_confirmation_reason)
+            content.append("\n\n")
 
         # Display summary if available
         if self.summary:

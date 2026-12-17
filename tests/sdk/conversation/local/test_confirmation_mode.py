@@ -4,7 +4,10 @@ Unit tests for confirmation mode functionality.
 Tests the core behavior: pause action execution for user confirmation.
 """
 
+import asyncio
+import threading
 from collections.abc import Sequence
+from contextlib import closing
 from typing import ClassVar
 from unittest.mock import MagicMock, Mock, patch
 
@@ -24,9 +27,15 @@ from openhands.sdk.conversation.state import (
     ConversationExecutionStatus,
     ConversationState,
 )
-from openhands.sdk.event import ActionEvent, MessageEvent, ObservationEvent
+from openhands.sdk.event import (
+    ActionEvent,
+    HookExecutionEvent,
+    MessageEvent,
+    ObservationEvent,
+)
 from openhands.sdk.event.base import Event
 from openhands.sdk.event.llm_convertible import UserRejectObservation
+from openhands.sdk.hooks import HookConfig
 from openhands.sdk.llm import (
     LLM,
     ImageContent,
@@ -44,6 +53,7 @@ from openhands.sdk.tool import (
     register_tool,
 )
 from openhands.sdk.tool.schema import Action, Observation
+from tests.command_utils import python_command
 
 
 class MockConfirmationModeAction(Action):
@@ -148,6 +158,335 @@ class TestConfirmationMode:
                 object="chat.completion",
             )
         )
+
+    def _hook_conversation(self, tmp_path, *commands: str, persistence_dir=None):
+        hooks = [{"command": command} for command in commands]
+        config = HookConfig.from_dict(
+            {"hooks": {"PreToolUse": [{"matcher": "test_tool", "hooks": hooks}]}}
+        )
+        return closing(
+            Conversation(
+                agent=self.agent,
+                workspace=str(tmp_path),
+                hook_config=config,
+                persistence_dir=persistence_dir,
+                visualizer=None,
+            )
+        )
+
+    @pytest.mark.parametrize("outcome", ["approve", "reject", "deny"])
+    def test_hook_ask(self, tmp_path, outcome):
+        commands = [
+            python_command("""print('{"decision":"ask","reason":"Review this"}')""")
+        ]
+        if outcome == "deny":
+            commands.append(
+                python_command(
+                    """print('{"decision":"deny","reason":"Not allowed"}')"""
+                )
+            )
+        with self._hook_conversation(tmp_path, *commands) as conv:
+            conv.set_confirmation_policy(NeverConfirm())
+            conv.send_message("run the test")
+            with patch(
+                "openhands.sdk.llm.llm.litellm_completion",
+                side_effect=[
+                    self._mock_action_once().return_value,
+                    self._mock_message_only().return_value,
+                ],
+            ):
+                conv.run(hook_approvals=[])
+                if outcome != "deny":
+                    assert (
+                        conv.state.execution_status
+                        == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+                    )
+                    pending = ConversationState.get_unmatched_actions(
+                        conv.state.active_branch()
+                    )
+                    assert [a.tool_call_id for a in pending] == ["call_1"]
+                    if outcome == "reject":
+                        conv.reject_pending_actions("not now")
+                        conv.run()
+                    else:
+                        conv.run(hook_approvals=[pending[0].id])
+            events = list(conv.state.events)
+            asks = [
+                e
+                for e in events
+                if isinstance(e, HookExecutionEvent) and e.decision == "ask"
+            ]
+            assert len(asks) == 1
+            assert asks[0].reason == "Review this"
+            assert "Review this" in asks[0].visualize.plain
+            assert asks[0].action_id == next(
+                e.id for e in events if isinstance(e, ActionEvent)
+            )
+            executed = [e for e in events if isinstance(e, ObservationEvent)]
+            rejected = [e for e in events if isinstance(e, UserRejectObservation)]
+            if outcome == "approve":
+                assert len(executed) == 1 and not rejected
+            else:
+                assert len(rejected) == 1 and not executed
+                if outcome == "reject":
+                    msg = str(rejected[0].to_llm_message())
+                    assert "not now" in msg
+                    assert "Review this" in msg
+                assert rejected[0].rejection_source == (
+                    "hook" if outcome == "deny" else "user"
+                )
+
+    @pytest.mark.parametrize("use_async", [False, True])
+    @pytest.mark.parametrize("confirm_all", [False, True])
+    def test_hook_ask_respects_batch_policy(self, tmp_path, use_async, confirm_all):
+        command = python_command(
+            "import json, sys; "
+            "cmd = json.load(sys.stdin)['tool_input']['command']; "
+            "print(json.dumps({'decision': 'ask' if cmd == 'review' else 'allow', "
+            "'reason': 'Review one' if cmd == 'review' else 'Unrelated'}))"
+        )
+        response = self._mock_action_once(command="review").return_value
+        other = self._mock_action_once(call_id="call_2", command="ok").return_value
+        response.choices[0].message.tool_calls.extend(
+            other.choices[0].message.tool_calls
+        )
+        with self._hook_conversation(tmp_path, command) as conv:
+            conv.set_confirmation_policy(
+                AlwaysConfirm() if confirm_all else NeverConfirm()
+            )
+            conv.send_message("run both")
+            target = "litellm_acompletion" if use_async else "litellm_completion"
+            with patch(f"openhands.sdk.llm.llm.{target}", return_value=response):
+                if use_async:
+                    asyncio.run(conv.arun(hook_approvals=[]))
+                else:
+                    conv.run(hook_approvals=[])
+            assert (
+                conv.state.execution_status
+                == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+            )
+            conv.reject_pending_actions("skip this one")
+            events = list(conv.state.events)
+            assert [
+                e.tool_call_id for e in events if isinstance(e, ObservationEvent)
+            ] == ([] if confirm_all else ["call_2"])
+            assert [
+                e.tool_call_id for e in events if isinstance(e, UserRejectObservation)
+            ] == (["call_1", "call_2"] if confirm_all else ["call_1"])
+
+            rejects = [e for e in events if isinstance(e, UserRejectObservation)]
+            assert "Review one" in rejects[0].rejection_reason
+            assert "Unrelated" not in rejects[0].rejection_reason
+            if confirm_all:
+                assert rejects[1].rejection_reason == "skip this one"
+
+    def test_ask_reason_survives_restart(self, tmp_path):
+        cmd = python_command("""print('{"decision":"ask","reason":"Check input"}')""")
+        with self._hook_conversation(
+            tmp_path, cmd, persistence_dir=tmp_path / "log"
+        ) as conv:
+            conv.set_confirmation_policy(NeverConfirm())
+            conv.send_message("Run this")
+            with patch(
+                "openhands.sdk.llm.llm.litellm_completion",
+                return_value=self._mock_action_once().return_value,
+            ):
+                conv.run(hook_approvals=[])
+            conversation_id = conv.id
+            assert (
+                conv.state.execution_status
+                == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+            )
+
+        with closing(
+            Conversation(
+                agent=self.agent,
+                conversation_id=conversation_id,
+                persistence_dir=tmp_path / "log",
+                workspace=str(tmp_path),
+                visualizer=None,
+            )
+        ) as restored:
+            pending = ConversationState.get_unmatched_actions(
+                restored.state.active_branch()
+            )
+            assert [action.tool_call_id for action in pending] == ["call_1"]
+            assert "Check input" in pending[0].visualize.plain
+            # A background retry or a stale approval must not consume the request.
+            with patch(
+                "openhands.sdk.llm.llm.litellm_completion", side_effect=AssertionError
+            ):
+                restored.run()
+                restored.run(hook_approvals=["another-action"])
+            assert (
+                restored.state.execution_status
+                == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+            )
+            restored.reject_pending_actions("declined")
+            events = list(restored.state.events)
+            assert not any(isinstance(e, ObservationEvent) for e in events)
+            rejected = [e for e in events if isinstance(e, UserRejectObservation)]
+            assert len(rejected) == 1
+            assert rejected[0].action_id == pending[0].id
+            assert "Check input" in str(rejected[0].to_llm_message())
+            assert "declined" in str(rejected[0].to_llm_message())
+
+    def test_ask_after_finish_does_not_hold_the_turn(self, tmp_path):
+        cmd = python_command("""print('{"decision":"ask"}')""")
+        response = self._mock_finish_action().return_value
+        extra = self._mock_action_once().return_value
+        response.choices[0].message.tool_calls.extend(
+            extra.choices[0].message.tool_calls
+        )
+        with self._hook_conversation(tmp_path, cmd) as conv:
+            conv.set_confirmation_policy(NeverConfirm())
+            conv.send_message("Finish")
+            with patch(
+                "openhands.sdk.llm.llm.litellm_completion", return_value=response
+            ):
+                conv.run(hook_approvals=[])
+            assert conv.state.execution_status == ConversationExecutionStatus.FINISHED
+            assert [
+                e.tool_call_id
+                for e in conv.state.events
+                if isinstance(e, ObservationEvent)
+            ] == ["finish_call_1"]
+
+    @pytest.mark.parametrize("use_async", [False, True])
+    @pytest.mark.parametrize("policy", [NeverConfirm, AlwaysConfirm])
+    def test_unattended_hook_ask_denies(self, tmp_path, use_async, policy):
+        cmd = python_command("""print('{"decision":"ask","reason":"Check first"}')""")
+        with self._hook_conversation(tmp_path, cmd) as conv:
+            conv.set_confirmation_policy(policy())
+            conv.send_message("Run this")
+            target = "litellm_acompletion" if use_async else "litellm_completion"
+            with patch(
+                f"openhands.sdk.llm.llm.{target}",
+                side_effect=[
+                    self._mock_action_once().return_value,
+                    self._mock_message_only().return_value,
+                ],
+            ):
+                if use_async:
+                    asyncio.run(conv.arun())
+                else:
+                    conv.run()
+            events = list(conv.state.events)
+            assert not any(isinstance(e, ObservationEvent) for e in events)
+            rejected = [e for e in events if isinstance(e, UserRejectObservation)]
+            assert len(rejected) == 1 and rejected[0].rejection_source == "hook"
+            assert "Check first" in rejected[0].rejection_reason
+
+    def test_unattended_ask_cannot_be_replayed_from_action(self, tmp_path):
+        cmd = python_command("""print('{"decision":"ask","reason":"Check first"}')""")
+        with self._hook_conversation(tmp_path, cmd) as conv:
+            conv.set_confirmation_policy(NeverConfirm())
+            conv.send_message("Run this")
+            with patch(
+                "openhands.sdk.llm.llm.litellm_completion",
+                side_effect=[
+                    self._mock_action_once().return_value,
+                    self._mock_message_only().return_value,
+                    self._mock_message_only().return_value,
+                ],
+            ):
+                conv.run()
+                action = next(
+                    e for e in conv.state.events if isinstance(e, ActionEvent)
+                )
+                with closing(conv.fork(from_event_id=action.id)) as fork:
+                    fork.run()
+                    assert not any(
+                        isinstance(e, ObservationEvent) for e in fork.state.events
+                    )
+
+    @pytest.mark.asyncio
+    async def test_overlapping_hook_approvals_execute_once(self, tmp_path, monkeypatch):
+        cmd = python_command("""print('{"decision":"ask"}')""")
+        with self._hook_conversation(tmp_path, cmd) as conv:
+            conv.set_confirmation_policy(NeverConfirm())
+            conv.send_message("Run this")
+            with patch(
+                "openhands.sdk.llm.llm.litellm_acompletion",
+                side_effect=[
+                    self._mock_action_once().return_value,
+                    self._mock_message_only().return_value,
+                    self._mock_message_only().return_value,
+                ],
+            ):
+                await conv.arun(hook_approvals=[])
+                action = next(
+                    e for e in conv.state.events if isinstance(e, ActionEvent)
+                )
+                # Park the first approval while tool setup releases the state lock.
+                entered, release = threading.Event(), threading.Event()
+                registry = type(conv.state.secret_registry)
+                resolve = registry.resolve_uncached_values
+
+                def paused_resolve(self):
+                    if not entered.is_set():
+                        entered.set()
+                        assert release.wait(10)
+                    resolve(self)
+
+                monkeypatch.setattr(registry, "resolve_uncached_values", paused_resolve)
+                first = asyncio.create_task(conv.arun(hook_approvals=[action.id]))
+                try:
+                    assert await asyncio.to_thread(entered.wait, 5)
+                    await asyncio.wait_for(conv.arun(hook_approvals=[action.id]), 5)
+                finally:
+                    release.set()
+                    await first
+                assert [
+                    e.tool_call_id
+                    for e in conv.state.events
+                    if isinstance(e, ObservationEvent)
+                ] == ["call_1"]
+
+    @pytest.mark.parametrize("use_async", [False, True])
+    def test_hook_approval_matches_one_pending_batch(self, tmp_path, use_async):
+        cmd = python_command("""print('{"decision":"ask"}')""")
+        response = self._mock_action_once().return_value
+        other = self._mock_action_once(call_id="call_2").return_value
+        response.choices[0].message.tool_calls.extend(
+            other.choices[0].message.tool_calls
+        )
+        with self._hook_conversation(tmp_path, cmd) as conv:
+            conv.set_confirmation_policy(NeverConfirm())
+            conv.send_message("Run both")
+
+            def run(ids):
+                if use_async:
+                    asyncio.run(conv.arun(hook_approvals=ids))
+                else:
+                    conv.run(hook_approvals=ids)
+
+            target = "litellm_acompletion" if use_async else "litellm_completion"
+            with patch(
+                f"openhands.sdk.llm.llm.{target}",
+                side_effect=[response, self._mock_message_only().return_value],
+            ):
+                run([])
+                pending = ConversationState.get_unmatched_actions(
+                    conv.state.active_branch()
+                )
+                ids = [a.id for a in pending]
+                assert len(ids) == 2
+                run(ids[:1])
+                run([*ids, "stale"])
+                assert not any(
+                    isinstance(e, ObservationEvent) for e in conv.state.events
+                )
+                run(ids)
+                assert [
+                    e.tool_call_id
+                    for e in conv.state.events
+                    if isinstance(e, ObservationEvent)
+                ] == ["call_1", "call_2"]
+                conv.send_message("This is a different turn")
+                before_retry = len(conv.state.events)
+                run(ids)
+                assert len(conv.state.events) == before_retry
 
     def _make_pending_action(self) -> None:
         """Enable confirmation mode and produce a single pending action."""

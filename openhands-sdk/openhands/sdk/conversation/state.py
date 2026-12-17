@@ -1,8 +1,9 @@
 # state.py
 import json
 import threading
-from collections.abc import Callable, Iterator, Sequence
-from contextlib import AbstractContextManager
+from collections.abc import Callable, Collection, Iterator, Sequence
+from contextlib import AbstractContextManager, contextmanager
+from contextvars import ContextVar
 from enum import Enum
 from pathlib import Path
 from typing import Any, Self, cast
@@ -46,6 +47,12 @@ from openhands.sdk.workspace.base import BaseWorkspace
 
 
 logger = get_logger(__name__)
+
+# A grant belongs to one run of one in-memory conversation. Never serialize it
+# with the request, or allow a nested conversation to inherit it.
+_hook_grant: ContextVar[tuple["ConversationState", frozenset[EventID]] | None] = (
+    ContextVar("hook_grant", default=None)
+)
 
 
 class ConversationExecutionStatus(str, Enum):
@@ -314,6 +321,8 @@ class ConversationState(OpenHandsModel):
 
     # ===== Private attrs (NOT Fields) =====
     _fs: FileStore = PrivateAttr(default=cast(Any, None))  # filestore for persistence
+    _hook_requests: set[str] = PrivateAttr(default_factory=set)
+    _hook_approval_lock: threading.Lock = PrivateAttr(default_factory=threading.Lock)
     _events: EventLog = PrivateAttr()  # now the storage for events
     # Cached projection of `_events` for the *active branch*, lazily updated on
     # read. Derived state — never persisted. `_view_branch_leaf` is the resolved
@@ -853,6 +862,59 @@ class ConversationState(OpenHandsModel):
             reason,
         )
         self.execution_status = to  # status-write: the checked write
+
+    @contextmanager
+    def hook_confirmation_scope(
+        self, approvals: Collection[EventID] | None
+    ) -> Iterator[bool]:
+        """Keep a single approval active while tool I/O releases the state lock."""
+        grant = (self, frozenset(approvals)) if approvals is not None else None
+        approving = bool(approvals)
+        admitted = (
+            self._hook_approval_lock.acquire(blocking=False)
+            if approving
+            else not self._hook_approval_lock.locked()
+        )
+        if not admitted:
+            yield False
+            return
+        token = _hook_grant.set(grant)
+        try:
+            yield True
+        finally:
+            _hook_grant.reset(token)
+            if approving:
+                self._hook_approval_lock.release()
+
+    @property
+    def hook_approvals(self) -> frozenset[EventID] | None:
+        grant = _hook_grant.get()
+        return grant[1] if grant is not None and grant[0] is self else None
+
+    def can_resume_actions(self, pending: list[ActionEvent]) -> bool:
+        if not any(
+            action.hook_confirmation_reason and action.id not in self.blocked_actions
+            for action in pending
+        ):
+            return True
+        if self.hook_approvals == {action.id for action in pending}:
+            return True
+        self.transition(
+            ConversationExecutionStatus.WAITING_FOR_CONFIRMATION,
+            "PreToolUse still needs approval for the current actions",
+        )
+        return False
+
+    def request_hook_confirmation(self, action_id: str) -> None:
+        """Carry a synchronous PreToolUse decision to this step's policy check."""
+        self._hook_requests.add(action_id)
+
+    def take_hook_requests(self, actions: list[ActionEvent]) -> set[str]:
+        requested = {
+            action.id for action in actions if action.id in self._hook_requests
+        }
+        self._hook_requests.difference_update(requested)
+        return requested
 
     def block_action(self, action_id: str, reason: str) -> None:
         """Persistently record a hook-blocked action."""

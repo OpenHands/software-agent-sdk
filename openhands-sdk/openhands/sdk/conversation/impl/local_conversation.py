@@ -1021,6 +1021,15 @@ class LocalConversation(BaseConversation):
         if self._pause_requests != pause_requests_at_call:
             logger.info("Pause requested while the run was starting; not starting")
             return False
+        # Replaying an old approval must not start a later user turn.
+        if approvals := self._state.hook_approvals:
+            pending = ConversationState.get_unmatched_actions(
+                self._state.active_branch()
+            )
+            if approvals != {action.id for action in pending} or not any(
+                action.hook_confirmation_reason for action in pending
+            ):
+                return False
         self._resume_if_stuck()
         status = self._state.execution_status
         if status in [
@@ -2935,11 +2944,35 @@ class LocalConversation(BaseConversation):
                 queued.append(event.id)
         self._signal_pickup(queued[::-1])
 
+    @contextlib.contextmanager
+    def _run_context(
+        self, hook_approvals: Collection[EventID] | None
+    ) -> Iterator[bool]:
+        """Only record and signal a run that owns its approval."""
+        with self._state.hook_confirmation_scope(hook_approvals) as admitted:
+            if not admitted:
+                yield False
+                return
+            with (
+                llm_call_context_scope(self._llm_call_context),
+                capture_run(self._trajectory, self._execution_status),
+            ):
+                try:
+                    yield True
+                finally:
+                    if self._turn_signals:
+                        send_turn_finished(str(self._state.id))
+
     @observe(name="conversation.run")
-    def run(self) -> None:
+    def run(self, *, hook_approvals: Collection[EventID] | None = None) -> None:
         """Runs the conversation until the agent finishes.
 
-        In confirmation mode:
+        For PreToolUse hook requests, omit hook_approvals to deny new requests
+        unattended. Interactive callers pass an empty collection to wait and
+        then all displayed pending ActionEvent IDs to approve that batch.
+        A retry without the matching IDs leaves existing requests pending.
+
+        For policy-only confirmation:
         - First call: creates actions but doesn't execute them, stops and waits
         - Second call: executes pending actions (implicit confirmation)
 
@@ -2956,15 +2989,9 @@ class LocalConversation(BaseConversation):
             ConversationRunError: If an error is raised during the run, such
                 as an LLM error.
         """
-        with (
-            llm_call_context_scope(self._llm_call_context),
-            capture_run(self._trajectory, self._execution_status),
-        ):
-            try:
+        with self._run_context(hook_approvals) as admitted:
+            if admitted:
                 self._run()
-            finally:
-                if self._turn_signals:
-                    send_turn_finished(str(self._state.id))
 
     def _execution_status(self) -> str:
         return self._state.execution_status.value
@@ -3173,7 +3200,7 @@ class LocalConversation(BaseConversation):
             self._apply_pending_pause()
 
     @observe(name="conversation.arun")
-    async def arun(self) -> None:
+    async def arun(self, *, hook_approvals: Collection[EventID] | None = None) -> None:
         """Async variant of :meth:`run`.
 
         Uses ``agent.astep()`` for non-blocking LLM I/O while keeping the
@@ -3191,15 +3218,9 @@ class LocalConversation(BaseConversation):
         observation is patched with a synthetic ``AgentErrorEvent`` so
         the LLM conversation history stays consistent.
         """
-        with (
-            llm_call_context_scope(self._llm_call_context),
-            capture_run(self._trajectory, self._execution_status),
-        ):
-            try:
+        with self._run_context(hook_approvals) as admitted:
+            if admitted:
                 await self._arun()
-            finally:
-                if self._turn_signals:
-                    send_turn_finished(str(self._state.id))
 
     async def _arun(self) -> None:
         """Implement :meth:`arun` inside the active LLM context scope."""
@@ -3820,12 +3841,16 @@ class LocalConversation(BaseConversation):
                 return
 
             for action_event in pending_actions:
-                # Create rejection observation
+                rejection_reason = reason
+                if action_event.hook_confirmation_reason:
+                    rejection_reason += (
+                        f"\nPreToolUse: {action_event.hook_confirmation_reason}"
+                    )
                 rejection_event = UserRejectObservation(
                     action_id=action_event.id,
                     tool_name=action_event.tool_name,
                     tool_call_id=action_event.tool_call_id,
-                    rejection_reason=reason,
+                    rejection_reason=rejection_reason,
                 )
                 record_tool_result(
                     self,
