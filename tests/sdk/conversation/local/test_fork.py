@@ -434,3 +434,27 @@ def test_fork_preserves_max_budget_per_run():
 
         assert isinstance(fork, LocalConversation)
         assert fork.max_budget_per_run == 2.0
+
+
+def test_fork_preserves_rotated_secret_masking_history(tmp_path):
+    """Forking a conversation carries over historical rotated secret values so
+    previously seen values remain masked in the fork's outputs.
+    """
+    src = LocalConversation(
+        agent=_agent(),
+        workspace=str(tmp_path / "workspace"),
+        secrets={"DEPLOY_TOKEN": "fork_tok_v1_old"},
+    )
+    assert (
+        src.state.secret_registry.mask_secrets_in_output("init=fork_tok_v1_old")
+        == "init=<secret-hidden>"
+    )
+    src.update_secrets({"DEPLOY_TOKEN": "fork_tok_v2_new"})
+
+    fork = src.fork()
+    assert (
+        fork.state.secret_registry.mask_secrets_in_output(
+            "old=fork_tok_v1_old new=fork_tok_v2_new"
+        )
+        == "old=<secret-hidden> new=<secret-hidden>"
+    )

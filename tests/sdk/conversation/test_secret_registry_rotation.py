@@ -148,3 +148,84 @@ def test_rotated_overlapping_secret_values_masked_in_full() -> None:
 
     reg.update_secrets({"TOKEN": "1234ovlB"})
     assert reg.mask_secrets_in_output("joined=ovlA1234ovlB") == "joined=<secret-hidden>"
+
+
+def test_reposting_identical_secret_preserves_cache_without_extra_lookup() -> None:
+    """Re-POSTing an unchanged SecretSource must not invalidate _exported_values,
+    so the agent's unlocked resolve-then-recheck loop never leaves a cache miss
+    that triggers get_value() under the state lock (#6642).
+    """
+    calls = {"n": 0}
+
+    class CountingSecret(SecretSource):
+        value: str
+
+        def get_value(self) -> str:
+            calls["n"] += 1
+            return self.value
+
+    reg = SecretRegistry()
+    reg.update_secrets({"TOKEN": CountingSecret(value="tok-123")})
+    snapshot = dict(reg.secret_sources)
+
+    reg.resolve_uncached_values()
+    assert calls["n"] == 1
+
+    # Client re-POSTs the identical secret while the lock is released
+    reg.update_secrets({"TOKEN": CountingSecret(value="tok-123")})
+    assert snapshot == reg.secret_sources
+
+    # Subsequent masking under the state lock must hit the warm cache
+    assert reg.mask_secrets_in_output("leak=tok-123") == "leak=<secret-hidden>"
+    assert calls["n"] == 1
+
+
+def test_in_flight_lookup_during_rotation_does_not_shadow_new_secret() -> None:
+    """If a lookup of the old source finishes after update_secrets() installs a
+    new source, the stale value must stay in _masked_values without populating
+    _exported_values so the new source is still resolved and masked immediately.
+    """
+    reg = SecretRegistry()
+
+    class RotatingMidLookupSecret(SecretSource):
+        tag: str = "old"
+
+        def get_value(self) -> str:
+            # Simulate concurrent update_secrets() replacing this source mid-lookup
+            reg.update_secrets({"TOKEN": "new_secret_v2_xyz"})
+            return "old_secret_v1_abc"
+
+    reg.update_secrets({"TOKEN": RotatingMidLookupSecret()})
+    reg.resolve_uncached_values()
+
+    # Cache must NOT hold the stale v1 value under the rotated key, yet v1 is masked
+    assert "TOKEN" not in reg._exported_values
+    assert "old_secret_v1_abc" in reg.get_masked_values()
+
+    # Next resolve/mask picks up v2 and masks BOTH v1 and v2
+    assert (
+        reg.mask_secrets_in_output("a=old_secret_v1_abc b=new_secret_v2_xyz")
+        == "a=<secret-hidden> b=<secret-hidden>"
+    )
+
+
+def test_in_flight_failed_lookup_during_rotation_does_not_backoff_new_secret() -> None:
+    """If an in-flight lookup of the old source fails after update_secrets()
+    replaces it, _failed_lookups must not record a backoff against the new source.
+    """
+    reg = SecretRegistry()
+
+    class FailingMidLookupSecret(SecretSource):
+        tag: str = "failing"
+
+        def get_value(self) -> str:
+            reg.update_secrets({"TOKEN": "fresh_after_fail_999"})
+            raise OSError("old source failed")
+
+    reg.update_secrets({"TOKEN": FailingMidLookupSecret()})
+    reg.resolve_uncached_values()
+
+    assert "TOKEN" not in reg._failed_lookups
+    assert (
+        reg.mask_secrets_in_output("val=fresh_after_fail_999") == "val=<secret-hidden>"
+    )
