@@ -14,7 +14,6 @@ from openhands.agent_server.dependencies import (
     WORKSPACE_SESSION_COOKIE_NAME,
     get_conversation_service,
 )
-from openhands.agent_server.event_service import EventService
 from openhands.agent_server.middleware import (
     CORSDispatcher,
     LocalhostCORSMiddleware,
@@ -34,18 +33,15 @@ OTHER_ORIGIN = "https://attacker.example.com"
 
 
 def _build_client(tmp_path, *, conversation_id: UUID, config: Config) -> TestClient:
-    event_service = AsyncMock(spec=EventService)
-    event_service.stored = SimpleNamespace(
-        workspace=LocalWorkspace(working_dir=str(tmp_path))
-    )
+    conversation = SimpleNamespace(workspace=LocalWorkspace(working_dir=str(tmp_path)))
     conversation_service = AsyncMock(spec=ConversationService)
 
-    async def _get_event_service(cid: UUID):
-        return event_service if cid == conversation_id else None
+    async def _get_conversation(cid: UUID):
+        return conversation if cid == conversation_id else None
 
-    conversation_service.get_event_service.side_effect = _get_event_service
+    conversation_service.get_conversation.side_effect = _get_conversation
 
-    app = create_app(config)
+    app = create_app(config.model_copy(update={"workspace_root": tmp_path}))
     app.dependency_overrides[get_conversation_service] = lambda: conversation_service
     return TestClient(app, raise_server_exceptions=False)
 

@@ -6159,3 +6159,13 @@ async def test_settings_launch_builds_the_agent_once(conversation_service, tmp_p
 
     create_agent.assert_called_once()
     assert "browser_tool_set" in [t.name for t in captured["agent"].tools]
+
+
+def test_relative_worktree_root_is_anchored_at_the_server_folder(tmp_path, monkeypatch):
+    """Git resolves a relative worktree path inside the source repository, so
+    the service anchors the default ``workspace/worktrees`` where it starts."""
+    monkeypatch.chdir(tmp_path)
+
+    service = ConversationService(conversations_dir=tmp_path / "conversations")
+
+    assert service.conversation_worktree_root == tmp_path / "workspace" / "worktrees"

@@ -137,6 +137,7 @@ def live_server_env(
         "session_api_keys": session_api_keys or [],
         "conversations_path": str(conversations_path),
         "workspace_path": str(workspace_path),
+        "workspace_root": str(workspace_path),
         "bash_events_dir": str(tmp_path / "bash-events"),
     }
     if deferred_init:
