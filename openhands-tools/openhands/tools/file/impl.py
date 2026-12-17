@@ -19,12 +19,12 @@ from openhands.tools.file.definition import (
     MAX_FILE_SIZE_BYTES,
     MAX_READ_BYTES,
     MAX_READ_LINE_LENGTH,
-    FlatFileEditAction,
-    FlatFileEditObservation,
-    FlatFileReadAction,
-    FlatFileReadObservation,
-    FlatFileWriteAction,
-    FlatFileWriteObservation,
+    FileEditAction,
+    FileEditObservation,
+    FileReadAction,
+    FileReadObservation,
+    FileWriteAction,
+    FileWriteObservation,
     resolve_file_path,
 )
 from openhands.tools.file_editor.utils.encoding import EncodingManager
@@ -103,7 +103,7 @@ def _detect_text_encoding(
     return encoding_manager.get_encoding(path)
 
 
-class FlatFileReadExecutor(ToolExecutor[FlatFileReadAction, FlatFileReadObservation]):
+class FileReadExecutor(ToolExecutor[FileReadAction, FileReadObservation]):
     """Executor for the flat ``read`` tool."""
 
     def __init__(self, workspace_root: str, vision_enabled: bool = False):
@@ -113,18 +113,18 @@ class FlatFileReadExecutor(ToolExecutor[FlatFileReadAction, FlatFileReadObservat
 
     def __call__(
         self,
-        action: FlatFileReadAction,
+        action: FileReadAction,
         conversation: "LocalConversation | None" = None,  # noqa: ARG002
-    ) -> FlatFileReadObservation:
+    ) -> FileReadObservation:
         try:
             resolved_path = resolve_file_path(self.workspace_root, action.path)
         except ValueError as exc:
-            return FlatFileReadObservation.from_text(
+            return FileReadObservation.from_text(
                 text=f"Error: {exc}", is_error=True
             )
 
         if not resolved_path.exists():
-            return FlatFileReadObservation.from_text(
+            return FileReadObservation.from_text(
                 text=f"Error: Path not found: {resolved_path}",
                 is_error=True,
                 path=str(resolved_path),
@@ -136,8 +136,8 @@ class FlatFileReadExecutor(ToolExecutor[FlatFileReadAction, FlatFileReadObservat
         return self._read_file(resolved_path, action)
 
     def _read_directory(
-        self, resolved_path: Path, action: FlatFileReadAction
-    ) -> FlatFileReadObservation:
+        self, resolved_path: Path, action: FileReadAction
+    ) -> FileReadObservation:
         offset = action.offset or 1
         limit = action.limit or DEFAULT_READ_DIR_LIMIT
 
@@ -150,14 +150,14 @@ class FlatFileReadExecutor(ToolExecutor[FlatFileReadAction, FlatFileReadObservat
                 key=str.lower,
             )
         except PermissionError:
-            return FlatFileReadObservation.from_text(
+            return FileReadObservation.from_text(
                 text=f"Error: Permission denied: {resolved_path}",
                 is_error=True,
                 path=str(resolved_path),
                 is_directory=True,
             )
         except OSError as exc:
-            return FlatFileReadObservation.from_text(
+            return FileReadObservation.from_text(
                 text=f"Error listing directory {resolved_path}: {exc}",
                 is_error=True,
                 path=str(resolved_path),
@@ -166,7 +166,7 @@ class FlatFileReadExecutor(ToolExecutor[FlatFileReadAction, FlatFileReadObservat
 
         total = len(entries)
         if total == 0:
-            return FlatFileReadObservation.from_text(
+            return FileReadObservation.from_text(
                 text=f"Directory: {resolved_path} (empty directory)",
                 path=str(resolved_path),
                 is_directory=True,
@@ -174,7 +174,7 @@ class FlatFileReadExecutor(ToolExecutor[FlatFileReadAction, FlatFileReadObservat
             )
 
         if offset > total:
-            return FlatFileReadObservation.from_text(
+            return FileReadObservation.from_text(
                 text=(
                     f"Error: Offset {offset} exceeds directory entry count ({total})."
                 ),
@@ -201,7 +201,7 @@ class FlatFileReadExecutor(ToolExecutor[FlatFileReadAction, FlatFileReadObservat
                 f"offset={end_idx + 1}, limit={limit}) to see more.)"
             )
 
-        return FlatFileReadObservation.from_text(
+        return FileReadObservation.from_text(
             text=f"{header}\n{body}",
             path=str(resolved_path),
             is_directory=True,
@@ -210,11 +210,11 @@ class FlatFileReadExecutor(ToolExecutor[FlatFileReadAction, FlatFileReadObservat
             is_truncated=is_truncated,
         )
 
-    def _read_image(self, resolved_path: Path) -> FlatFileReadObservation:
+    def _read_image(self, resolved_path: Path) -> FileReadObservation:
         try:
             file_size = resolved_path.stat().st_size
             if file_size > MAX_FILE_SIZE_BYTES:
-                return FlatFileReadObservation.from_text(
+                return FileReadObservation.from_text(
                     text=(
                         f"Error: Image file {resolved_path} is too large "
                         f"({file_size} bytes; limit is {MAX_FILE_SIZE_BYTES} bytes)."
@@ -224,7 +224,7 @@ class FlatFileReadExecutor(ToolExecutor[FlatFileReadAction, FlatFileReadObservat
                 )
             image_bytes = resolved_path.read_bytes()
         except OSError as exc:
-            return FlatFileReadObservation.from_text(
+            return FileReadObservation.from_text(
                 text=f"Error reading image {resolved_path}: {exc}",
                 is_error=True,
                 path=str(resolved_path),
@@ -234,7 +234,7 @@ class FlatFileReadExecutor(ToolExecutor[FlatFileReadAction, FlatFileReadObservat
         if not mime_type or not mime_type.startswith("image/"):
             mime_type = "image/png"
         encoded = base64.b64encode(image_bytes).decode("utf-8")
-        return FlatFileReadObservation(
+        return FileReadObservation(
             content=[
                 TextContent(text=f"Read image file: {resolved_path}"),
                 ImageContent(image_urls=[f"data:{mime_type};base64,{encoded}"]),
@@ -243,15 +243,15 @@ class FlatFileReadExecutor(ToolExecutor[FlatFileReadAction, FlatFileReadObservat
         )
 
     def _read_file(
-        self, resolved_path: Path, action: FlatFileReadAction
-    ) -> FlatFileReadObservation:
+        self, resolved_path: Path, action: FileReadAction
+    ) -> FileReadObservation:
         if self.vision_enabled and resolved_path.suffix.lower() in IMAGE_EXTENSIONS:
             return self._read_image(resolved_path)
 
         try:
             file_size = resolved_path.stat().st_size
         except OSError as exc:
-            return FlatFileReadObservation.from_text(
+            return FileReadObservation.from_text(
                 text=f"Error inspecting file {resolved_path}: {exc}",
                 is_error=True,
                 path=str(resolved_path),
@@ -259,7 +259,7 @@ class FlatFileReadExecutor(ToolExecutor[FlatFileReadAction, FlatFileReadObservat
 
         if file_size == 0:
             if action.offset is not None and action.offset > 1:
-                return FlatFileReadObservation.from_text(
+                return FileReadObservation.from_text(
                     text=(
                         f"Error: Offset {action.offset} is beyond file length "
                         "(0 lines)."
@@ -268,7 +268,7 @@ class FlatFileReadExecutor(ToolExecutor[FlatFileReadAction, FlatFileReadObservat
                     path=str(resolved_path),
                     total_lines=0,
                 )
-            return FlatFileReadObservation.from_text(
+            return FileReadObservation.from_text(
                 text=f"Read file: {resolved_path} (empty file)",
                 path=str(resolved_path),
                 total_lines=0,
@@ -279,20 +279,20 @@ class FlatFileReadExecutor(ToolExecutor[FlatFileReadAction, FlatFileReadObservat
                 self._encoding_manager, resolved_path, file_size
             )
         except PermissionError:
-            return FlatFileReadObservation.from_text(
+            return FileReadObservation.from_text(
                 text=f"Error: Permission denied: {resolved_path}",
                 is_error=True,
                 path=str(resolved_path),
             )
         except OSError as exc:
-            return FlatFileReadObservation.from_text(
+            return FileReadObservation.from_text(
                 text=f"Error reading file {resolved_path}: {exc}",
                 is_error=True,
                 path=str(resolved_path),
             )
 
         if encoding is None:
-            return FlatFileReadObservation.from_text(
+            return FileReadObservation.from_text(
                 text=f"Error: Cannot read binary file: {resolved_path}",
                 is_error=True,
                 path=str(resolved_path),
@@ -340,26 +340,26 @@ class FlatFileReadExecutor(ToolExecutor[FlatFileReadAction, FlatFileReadObservat
                     output_lines.append(formatted)
                     bytes_used += line_bytes
         except UnicodeDecodeError:
-            return FlatFileReadObservation.from_text(
+            return FileReadObservation.from_text(
                 text=f"Error: Cannot decode file as text: {resolved_path}",
                 is_error=True,
                 path=str(resolved_path),
             )
         except PermissionError:
-            return FlatFileReadObservation.from_text(
+            return FileReadObservation.from_text(
                 text=f"Error: Permission denied: {resolved_path}",
                 is_error=True,
                 path=str(resolved_path),
             )
         except OSError as exc:
-            return FlatFileReadObservation.from_text(
+            return FileReadObservation.from_text(
                 text=f"Error reading file {resolved_path}: {exc}",
                 is_error=True,
                 path=str(resolved_path),
             )
 
         if not output_lines:
-            return FlatFileReadObservation.from_text(
+            return FileReadObservation.from_text(
                 text=(
                     f"Error: Offset {offset} is beyond file length "
                     f"({total_lines} lines)."
@@ -389,7 +389,7 @@ class FlatFileReadExecutor(ToolExecutor[FlatFileReadAction, FlatFileReadObservat
                 f"offset={end_line + 1}, limit={limit}) to read more.)"
             )
 
-        return FlatFileReadObservation.from_text(
+        return FileReadObservation.from_text(
             text=f"{header}\n{body}",
             path=str(resolved_path),
             total_lines=known_total,
@@ -398,7 +398,7 @@ class FlatFileReadExecutor(ToolExecutor[FlatFileReadAction, FlatFileReadObservat
         )
 
 
-class FlatFileEditExecutor(ToolExecutor[FlatFileEditAction, FlatFileEditObservation]):
+class FileEditExecutor(ToolExecutor[FileEditAction, FileEditObservation]):
     """Executor for the flat ``edit`` tool."""
 
     def __init__(self, workspace_root: str):
@@ -407,18 +407,18 @@ class FlatFileEditExecutor(ToolExecutor[FlatFileEditAction, FlatFileEditObservat
 
     def __call__(
         self,
-        action: FlatFileEditAction,
+        action: FileEditAction,
         conversation: "LocalConversation | None" = None,  # noqa: ARG002
-    ) -> FlatFileEditObservation:
+    ) -> FileEditObservation:
         try:
             resolved_path = resolve_file_path(self.workspace_root, action.path)
         except ValueError as exc:
-            return FlatFileEditObservation.from_text(
+            return FileEditObservation.from_text(
                 text=f"Error: {exc}", is_error=True
             )
 
         if action.old_string == "":
-            return FlatFileEditObservation.from_text(
+            return FileEditObservation.from_text(
                 text=(
                     "Error: old_string must be non-empty. "
                     "Use the write tool to create or overwrite a file."
@@ -428,14 +428,14 @@ class FlatFileEditExecutor(ToolExecutor[FlatFileEditAction, FlatFileEditObservat
             )
 
         if action.old_string == action.new_string:
-            return FlatFileEditObservation.from_text(
+            return FileEditObservation.from_text(
                 text="Error: old_string and new_string must differ.",
                 is_error=True,
                 path=str(resolved_path),
             )
 
         if not resolved_path.exists():
-            return FlatFileEditObservation.from_text(
+            return FileEditObservation.from_text(
                 text=(
                     f"Error: File not found: {resolved_path}. "
                     "Use the write tool to create a new file."
@@ -445,7 +445,7 @@ class FlatFileEditExecutor(ToolExecutor[FlatFileEditAction, FlatFileEditObservat
             )
 
         if resolved_path.is_dir():
-            return FlatFileEditObservation.from_text(
+            return FileEditObservation.from_text(
                 text=f"Error: Path is a directory, not a file: {resolved_path}",
                 is_error=True,
                 path=str(resolved_path),
@@ -454,7 +454,7 @@ class FlatFileEditExecutor(ToolExecutor[FlatFileEditAction, FlatFileEditObservat
         try:
             file_size = resolved_path.stat().st_size
             if file_size > MAX_FILE_SIZE_BYTES:
-                return FlatFileEditObservation.from_text(
+                return FileEditObservation.from_text(
                     text=(
                         f"Error: File {resolved_path} is too large to edit "
                         f"({file_size} bytes; limit is {MAX_FILE_SIZE_BYTES} bytes)."
@@ -464,7 +464,7 @@ class FlatFileEditExecutor(ToolExecutor[FlatFileEditAction, FlatFileEditObservat
                 )
             encoding = self._encoding_manager.resolve_text_encoding(resolved_path)
             if encoding is None:
-                return FlatFileEditObservation.from_text(
+                return FileEditObservation.from_text(
                     text=(
                         f"Error: Cannot edit binary or undecodable file: "
                         f"{resolved_path}"
@@ -475,13 +475,13 @@ class FlatFileEditExecutor(ToolExecutor[FlatFileEditAction, FlatFileEditObservat
             with open(resolved_path, encoding=encoding, newline="") as f:
                 old_content = f.read()
         except PermissionError:
-            return FlatFileEditObservation.from_text(
+            return FileEditObservation.from_text(
                 text=f"Error: Permission denied: {resolved_path}",
                 is_error=True,
                 path=str(resolved_path),
             )
         except (OSError, UnicodeDecodeError) as exc:
-            return FlatFileEditObservation.from_text(
+            return FileEditObservation.from_text(
                 text=f"Error reading file {resolved_path}: {exc}",
                 is_error=True,
                 path=str(resolved_path),
@@ -501,7 +501,7 @@ class FlatFileEditExecutor(ToolExecutor[FlatFileEditAction, FlatFileEditObservat
                 occurrences = crlf_count
 
         if occurrences == 0:
-            return FlatFileEditObservation.from_text(
+            return FileEditObservation.from_text(
                 text=(
                     f"Error: old_string not found in {resolved_path}. "
                     "Use read to verify the exact text and indentation."
@@ -511,7 +511,7 @@ class FlatFileEditExecutor(ToolExecutor[FlatFileEditAction, FlatFileEditObservat
             )
 
         if occurrences > 1 and not action.replace_all:
-            return FlatFileEditObservation.from_text(
+            return FileEditObservation.from_text(
                 text=(
                     f"Error: Found {occurrences} occurrences of old_string in "
                     f"{resolved_path}. Include more surrounding context to make it "
@@ -537,13 +537,13 @@ class FlatFileEditExecutor(ToolExecutor[FlatFileEditAction, FlatFileEditObservat
                 newline="",
             )
         except PermissionError:
-            return FlatFileEditObservation.from_text(
+            return FileEditObservation.from_text(
                 text=f"Error: Permission denied: {resolved_path}",
                 is_error=True,
                 path=str(resolved_path),
             )
         except OSError as exc:
-            return FlatFileEditObservation.from_text(
+            return FileEditObservation.from_text(
                 text=f"Error writing file {resolved_path}: {exc}",
                 is_error=True,
                 path=str(resolved_path),
@@ -556,7 +556,7 @@ class FlatFileEditExecutor(ToolExecutor[FlatFileEditAction, FlatFileEditObservat
         if snippet:
             summary += f"\n{snippet}"
 
-        return FlatFileEditObservation.from_text(
+        return FileEditObservation.from_text(
             text=summary,
             path=str(resolved_path),
             replacements_made=replacements_made,
@@ -582,8 +582,8 @@ def _format_edit_snippet(new_content: str, first_index: int, target_new: str) ->
     )
 
 
-class FlatFileWriteExecutor(
-    ToolExecutor[FlatFileWriteAction, FlatFileWriteObservation]
+class FileWriteExecutor(
+    ToolExecutor[FileWriteAction, FileWriteObservation]
 ):
     """Executor for the flat ``write`` tool."""
 
@@ -593,18 +593,18 @@ class FlatFileWriteExecutor(
 
     def __call__(
         self,
-        action: FlatFileWriteAction,
+        action: FileWriteAction,
         conversation: "LocalConversation | None" = None,  # noqa: ARG002
-    ) -> FlatFileWriteObservation:
+    ) -> FileWriteObservation:
         try:
             resolved_path = resolve_file_path(self.workspace_root, action.path)
         except ValueError as exc:
-            return FlatFileWriteObservation.from_text(
+            return FileWriteObservation.from_text(
                 text=f"Error: {exc}", is_error=True
             )
 
         if resolved_path.exists() and resolved_path.is_dir():
-            return FlatFileWriteObservation.from_text(
+            return FileWriteObservation.from_text(
                 text=f"Error: Path is a directory, not a file: {resolved_path}",
                 is_error=True,
                 path=str(resolved_path),
@@ -628,13 +628,13 @@ class FlatFileWriteExecutor(
             resolved_path.parent.mkdir(parents=True, exist_ok=True)
             _atomic_write_text(resolved_path, action.content, encoding="utf-8")
         except PermissionError:
-            return FlatFileWriteObservation.from_text(
+            return FileWriteObservation.from_text(
                 text=f"Error: Permission denied: {resolved_path}",
                 is_error=True,
                 path=str(resolved_path),
             )
         except OSError as exc:
-            return FlatFileWriteObservation.from_text(
+            return FileWriteObservation.from_text(
                 text=f"Error writing file {resolved_path}: {exc}",
                 is_error=True,
                 path=str(resolved_path),
@@ -642,7 +642,7 @@ class FlatFileWriteExecutor(
 
         verb = "Created" if is_new_file else "Updated"
         line_count = len(action.content.splitlines())
-        return FlatFileWriteObservation.from_text(
+        return FileWriteObservation.from_text(
             text=f"{verb} file: {resolved_path} ({line_count} lines)",
             path=str(resolved_path),
             is_new_file=is_new_file,
