@@ -907,7 +907,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         # Build messages from the cached, incrementally-maintained view
         # (https://github.com/OpenHands/software-agent-sdk/issues/3053).
         # Condensation already happened on the event log, between steps.
-        _messages = prepare_llm_messages(conversation._agent_view)
+        _messages = prepare_llm_messages(conversation.agent_view)
 
         if _should_handle_non_multimodal_image_input(self.llm, _messages):
             if VISION_INSPECT_TOOL_NAME in self.tools_map:
@@ -1070,7 +1070,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         await self.llm.aresolve_runtime_metadata()
 
         # Condensation already happened on the event log, between steps.
-        _messages = prepare_llm_messages(conversation._agent_view)
+        _messages = prepare_llm_messages(conversation.agent_view)
 
         if _should_handle_non_multimodal_image_input(self.llm, _messages):
             if VISION_INSPECT_TOOL_NAME in self.tools_map:

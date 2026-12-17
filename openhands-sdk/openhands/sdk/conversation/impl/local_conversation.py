@@ -2880,7 +2880,13 @@ class LocalConversation(BaseConversation):
     _step_view: View | None = None
 
     @property
-    def _agent_view(self) -> View:
+    def agent_view(self) -> View:
+        """The view the agent builds its LLM messages from in this step.
+
+        This is ``state.view``, unless the condenser returned its own ``View``
+        for the current step, which applies to that one request and is not
+        written to the event log.
+        """
         return self._step_view if self._step_view is not None else self._state.view
 
     @contextlib.contextmanager

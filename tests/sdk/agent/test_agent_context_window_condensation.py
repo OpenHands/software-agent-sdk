@@ -367,5 +367,6 @@ async def test_custom_view_applies_only_to_the_request(use_async):
         assert [m.role for m in messages] == ["system", "user"]
         assert messages[-1].content[0].text == "second prompt"
         assert len(convo.state.view.events) == 5
+        assert convo.agent_view is convo.state.view
     finally:
         convo.close()
