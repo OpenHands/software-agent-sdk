@@ -119,9 +119,7 @@ class FileReadExecutor(ToolExecutor[FileReadAction, FileReadObservation]):
         try:
             resolved_path = resolve_file_path(self.workspace_root, action.path)
         except ValueError as exc:
-            return FileReadObservation.from_text(
-                text=f"Error: {exc}", is_error=True
-            )
+            return FileReadObservation.from_text(text=f"Error: {exc}", is_error=True)
 
         if not resolved_path.exists():
             return FileReadObservation.from_text(
@@ -413,9 +411,7 @@ class FileEditExecutor(ToolExecutor[FileEditAction, FileEditObservation]):
         try:
             resolved_path = resolve_file_path(self.workspace_root, action.path)
         except ValueError as exc:
-            return FileEditObservation.from_text(
-                text=f"Error: {exc}", is_error=True
-            )
+            return FileEditObservation.from_text(text=f"Error: {exc}", is_error=True)
 
         if action.old_string == "":
             return FileEditObservation.from_text(
@@ -582,9 +578,7 @@ def _format_edit_snippet(new_content: str, first_index: int, target_new: str) ->
     )
 
 
-class FileWriteExecutor(
-    ToolExecutor[FileWriteAction, FileWriteObservation]
-):
+class FileWriteExecutor(ToolExecutor[FileWriteAction, FileWriteObservation]):
     """Executor for the flat ``write`` tool."""
 
     def __init__(self, workspace_root: str):
@@ -599,9 +593,7 @@ class FileWriteExecutor(
         try:
             resolved_path = resolve_file_path(self.workspace_root, action.path)
         except ValueError as exc:
-            return FileWriteObservation.from_text(
-                text=f"Error: {exc}", is_error=True
-            )
+            return FileWriteObservation.from_text(text=f"Error: {exc}", is_error=True)
 
         if resolved_path.exists() and resolved_path.is_dir():
             return FileWriteObservation.from_text(
