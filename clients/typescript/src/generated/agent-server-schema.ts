@@ -76,7 +76,7 @@ export type AcpAgentInput = {
   /**
    * Acp Startup Timeout
    *
-   * Timeout in seconds for ACP server startup: spawning the subprocess, the initialize/authenticate handshake, and new_session()/load_session(). Unlike acp_prompt_timeout, this is a hard deadline rather than an idle deadline, since startup has no intermediate progress signal to reset it against. Prevents an indefinite hang when the ACP server blocks on authentication (e.g. an expired token) without ever raising.
+   * Timeout in seconds for ACP server startup: spawning the subprocess, the initialize/authenticate handshake, and new_session()/load_session(). Unlike acp_prompt_timeout, this is a hard deadline rather than an idle deadline, since startup has no intermediate progress signal to reset it against. A stall or dropped connection before the server answers initialize is retried once with a fresh subprocess, so startup can take up to twice this value before failing. Prevents an indefinite hang when the ACP server blocks on authentication (e.g. an expired token) without ever raising.
    */
   acp_startup_timeout?: number;
   /**
@@ -228,7 +228,7 @@ export type AcpAgentOutput = {
   /**
    * Acp Startup Timeout
    *
-   * Timeout in seconds for ACP server startup: spawning the subprocess, the initialize/authenticate handshake, and new_session()/load_session(). Unlike acp_prompt_timeout, this is a hard deadline rather than an idle deadline, since startup has no intermediate progress signal to reset it against. Prevents an indefinite hang when the ACP server blocks on authentication (e.g. an expired token) without ever raising.
+   * Timeout in seconds for ACP server startup: spawning the subprocess, the initialize/authenticate handshake, and new_session()/load_session(). Unlike acp_prompt_timeout, this is a hard deadline rather than an idle deadline, since startup has no intermediate progress signal to reset it against. A stall or dropped connection before the server answers initialize is retried once with a fresh subprocess, so startup can take up to twice this value before failing. Prevents an indefinite hang when the ACP server blocks on authentication (e.g. an expired token) without ever raising.
    */
   acp_startup_timeout?: number;
   /**
@@ -18623,7 +18623,7 @@ export type AcpAgentInputWritable = {
   /**
    * Acp Startup Timeout
    *
-   * Timeout in seconds for ACP server startup: spawning the subprocess, the initialize/authenticate handshake, and new_session()/load_session(). Unlike acp_prompt_timeout, this is a hard deadline rather than an idle deadline, since startup has no intermediate progress signal to reset it against. Prevents an indefinite hang when the ACP server blocks on authentication (e.g. an expired token) without ever raising.
+   * Timeout in seconds for ACP server startup: spawning the subprocess, the initialize/authenticate handshake, and new_session()/load_session(). Unlike acp_prompt_timeout, this is a hard deadline rather than an idle deadline, since startup has no intermediate progress signal to reset it against. A stall or dropped connection before the server answers initialize is retried once with a fresh subprocess, so startup can take up to twice this value before failing. Prevents an indefinite hang when the ACP server blocks on authentication (e.g. an expired token) without ever raising.
    */
   acp_startup_timeout?: number;
   /**
@@ -18775,7 +18775,7 @@ export type AcpAgentOutputWritable = {
   /**
    * Acp Startup Timeout
    *
-   * Timeout in seconds for ACP server startup: spawning the subprocess, the initialize/authenticate handshake, and new_session()/load_session(). Unlike acp_prompt_timeout, this is a hard deadline rather than an idle deadline, since startup has no intermediate progress signal to reset it against. Prevents an indefinite hang when the ACP server blocks on authentication (e.g. an expired token) without ever raising.
+   * Timeout in seconds for ACP server startup: spawning the subprocess, the initialize/authenticate handshake, and new_session()/load_session(). Unlike acp_prompt_timeout, this is a hard deadline rather than an idle deadline, since startup has no intermediate progress signal to reset it against. A stall or dropped connection before the server answers initialize is retried once with a fresh subprocess, so startup can take up to twice this value before failing. Prevents an indefinite hang when the ACP server blocks on authentication (e.g. an expired token) without ever raising.
    */
   acp_startup_timeout?: number;
   /**

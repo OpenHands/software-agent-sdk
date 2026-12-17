@@ -1947,7 +1947,10 @@ class EventService:
                         and self._error_events_emitted == error_events_before
                     ):
                         await self.run_state_op(self._publish_error_event_sync, exc)
-                    elif exc.conversation_error is None:
+                    elif (
+                        isinstance(exc, ConversationRunError)
+                        and exc.conversation_error is None
+                    ):
                         # run() could not record its error (e.g. the disk is
                         # full). Notify subscribers without persisting it.
                         await self._pub_sub(
