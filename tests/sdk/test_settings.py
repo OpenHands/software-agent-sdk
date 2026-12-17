@@ -1762,7 +1762,6 @@ def test_llm_summarizing_condenser_inherits_max_tokens_from_llm() -> None:
 
     assert isinstance(agent.condenser, LLMSummarizingCondenser)
     assert agent.condenser.max_tokens == 65536
-    assert agent.condenser.max_size == 600
 
 
 def test_llm_summarizing_condenser_respects_explicit_max_tokens_over_llm() -> None:

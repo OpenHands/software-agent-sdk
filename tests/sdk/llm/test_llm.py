@@ -14,7 +14,6 @@ from openhands.sdk import ConversationStats, RegistryEvent
 from openhands.sdk.llm import LLM, LLMResponse, Message, MessageToolCall, TextContent
 from openhands.sdk.llm._tokenizer import load_chat_template_tokenizer
 from openhands.sdk.llm.exceptions import LLMNoResponseError
-from openhands.sdk.llm.llm import DEFAULT_MAX_OUTPUT_TOKENS_CAP
 from openhands.sdk.llm.options.responses_options import select_responses_options
 from openhands.sdk.llm.utils.metrics import Metrics, TokenUsage
 from openhands.sdk.llm.utils.telemetry import Telemetry
@@ -1960,10 +1959,8 @@ def test_advertised_output_limit_is_not_a_request_default(mock_info, model, meta
     mock_info.return_value = metadata
     llm = LLM(model=model, api_key=SecretStr("test-key"), usage_id="test")
     assert llm.max_output_tokens is None
-    advertised = metadata.get("max_output_tokens", DEFAULT_MAX_OUTPUT_TOKENS_CAP)
-    assert llm.effective_max_output_tokens == min(
-        DEFAULT_MAX_OUTPUT_TOKENS_CAP, advertised
-    )
+    advertised = metadata.get("max_output_tokens", 16384)
+    assert llm.effective_max_output_tokens == min(16384, advertised)
     options = llm._finalize_completion_params(
         formatted_messages=[{"role": "user", "content": "hello"}],
         tools=None,
@@ -1971,7 +1968,7 @@ def test_advertised_output_limit_is_not_a_request_default(mock_info, model, meta
         kwargs={},
     )[3]
     assert options.get("max_completion_tokens", options.get("max_tokens")) == min(
-        DEFAULT_MAX_OUTPUT_TOKENS_CAP, advertised
+        16384, advertised
     )
 
 
@@ -1996,7 +1993,7 @@ def test_explicit_max_output_tokens_not_overridden(mock_info):
 def test_default_manual_thinking_budget_is_bounded(model):
     llm = LLM(model=model, api_key="local-test")
     output = llm.effective_max_output_tokens
-    assert output is not None and output <= DEFAULT_MAX_OUTPUT_TOKENS_CAP
+    assert output is not None and output <= 16384
     options = llm._finalize_completion_params(
         formatted_messages=[
             {"role": "system", "content": "test"},
