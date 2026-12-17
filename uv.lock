@@ -45,6 +45,7 @@ constraints = [
 ]
 
 [manifest.dependency-groups]
+build = [{ name = "pyinstaller", specifier = ">=6.22.3" }]
 dev = [
     { name = "griffe", extras = ["pypi"], specifier = ">=2.4.1" },
     { name = "packaging", specifier = ">=26.4" },
