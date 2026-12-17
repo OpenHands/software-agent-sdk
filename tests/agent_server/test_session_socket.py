@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import json
+from typing import ClassVar
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
@@ -47,7 +48,7 @@ class _FakeWebSocket:
     """Records what actually reached the wire, and can be made to hang."""
 
     # What the role check reads for each inbound frame.
-    scope = {"type": "websocket"}
+    scope: ClassVar[dict[str, str]] = {"type": "websocket"}
 
     def __init__(self) -> None:
         self.sent: list[str] = []
