@@ -9,6 +9,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Path, status
 from pydantic import AfterValidator, BaseModel
 
+from openhands.agent_server.access import reads
 from openhands.agent_server.dependencies import get_settings_store
 from openhands.agent_server.persistence import FileSettingsStore, PersistedSettings
 from openhands.sdk.errors import (
@@ -131,6 +132,7 @@ def _set_active_meta_profile_if_matches(
     response_model=MetaProfileListResponse,
     responses={409: {"description": "settings.json exists but cannot be read"}},
 )
+@reads
 def list_meta_profiles(
     settings_store: FileSettingsStore = Depends(get_settings_store),
 ) -> MetaProfileListResponse:
@@ -147,6 +149,7 @@ def list_meta_profiles(
 
 
 @meta_profiles_router.get("/{name}", response_model=MetaProfileDetailResponse)
+@reads
 def get_meta_profile(name: MetaProfileName) -> MetaProfileDetailResponse:
     """Get a meta-profile's full configuration."""
     store = _get_meta_profile_store()

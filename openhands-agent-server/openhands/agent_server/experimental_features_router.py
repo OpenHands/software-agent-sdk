@@ -2,6 +2,7 @@
 
 from fastapi import APIRouter, Depends
 
+from openhands.agent_server.access import reads
 from openhands.agent_server.dependencies import get_settings_store
 from openhands.agent_server.errors import error_responses
 from openhands.agent_server.experimental_features import (
@@ -25,6 +26,7 @@ experimental_features_router = APIRouter(
 
 
 @experimental_features_router.get("", response_model=list[ExperimentalFeature])
+@reads
 async def list_experimental_features(
     store: FileSettingsStore = Depends(get_settings_store),
 ) -> list[ExperimentalFeature]:

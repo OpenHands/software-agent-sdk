@@ -9,6 +9,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, Path
 from pydantic import BaseModel, Field
 
+from openhands.agent_server.access import reads
 from openhands.agent_server.catalog import PublicCatalogResponse
 from openhands.agent_server.config import Config
 from openhands.agent_server.dependencies import get_config
@@ -348,6 +349,7 @@ def get_skills(
 
 
 @skills_router.get("/catalog", response_model=SkillCatalogResponse)
+@reads
 def get_skill_catalog() -> SkillCatalogResponse:
     """List the skills an Agent Profile launch can load.
 
@@ -441,6 +443,7 @@ def install_skill_endpoint(request: InstallSkillRequest) -> InstalledSkillRespon
 
 
 @skills_router.get("/installed", response_model=InstalledSkillsListResponse)
+@reads
 def list_installed_skills_endpoint() -> InstalledSkillsListResponse:
     """List all installed skills.
 
@@ -461,6 +464,7 @@ def list_installed_skills_endpoint() -> InstalledSkillsListResponse:
     response_model=InstalledSkillResponse,
     responses=error_responses({NotFound: "Skill not installed"}),
 )
+@reads
 def get_installed_skill_endpoint(skill_name: SkillNamePath) -> InstalledSkillResponse:
     """Get information about a specific installed skill.
 
@@ -584,6 +588,7 @@ def refresh_skill_endpoint(skill_name: SkillNamePath) -> UpdateSkillResponse:
 
 
 @skills_router.get("/marketplace", response_model=MarketplaceCatalogResponse)
+@reads
 def get_marketplace_catalog() -> MarketplaceCatalogResponse:
     """Get the marketplace catalog with installation status.
 

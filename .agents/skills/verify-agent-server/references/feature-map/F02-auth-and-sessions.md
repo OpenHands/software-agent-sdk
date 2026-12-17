@@ -17,7 +17,14 @@ holding a random session token (no expiry for a session key, the JWT's expiry fo
 honor, and `DELETE` clears it. CORS decides which browser origins may
 call the API with credentials.
 
-Source: `openhands-agent-server/openhands/agent_server/auth_router.py`, `openhands-agent-server/openhands/agent_server/dependencies.py`, `openhands-agent-server/openhands/agent_server/middleware.py`, `openhands-agent-server/openhands/agent_server/sockets.py`, `openhands-agent-server/openhands/agent_server/config.py`, `openhands-agent-server/openhands/agent_server/env_parser.py`, `openhands-agent-server/openhands/agent_server/__main__.py`, `openhands-sdk/openhands/sdk/utils/command.py`, `openhands-agent-server/openhands/agent_server/auth.py`, `openhands-agent-server/openhands/agent_server/jwt_auth.py`, `openhands-sdk/openhands/sdk/utils/internal_credential.py`, `openhands-agent-server/openhands/agent_server/session_key_hash.py`
+Two roles, and no owners. A token with the `api:read` scope is a reader (a
+read member's token, which a trusted issuer key may sign unless it lists its
+scopes without `api:read`): it reaches every endpoint marked `@reads` and gets
+403 on everything else. Session keys, the internal credential and `api` tokens
+write. Once issuer keys are trusted, each write that passes is appended to
+`auth_log.jsonl` in the state folder, with the token's subject and `name`.
+
+Source: `openhands-agent-server/openhands/agent_server/auth_router.py`, `openhands-agent-server/openhands/agent_server/dependencies.py`, `openhands-agent-server/openhands/agent_server/middleware.py`, `openhands-agent-server/openhands/agent_server/sockets.py`, `openhands-agent-server/openhands/agent_server/config.py`, `openhands-agent-server/openhands/agent_server/env_parser.py`, `openhands-agent-server/openhands/agent_server/__main__.py`, `openhands-sdk/openhands/sdk/utils/command.py`, `openhands-agent-server/openhands/agent_server/auth.py`, `openhands-agent-server/openhands/agent_server/jwt_auth.py`, `openhands-sdk/openhands/sdk/utils/internal_credential.py`, `openhands-agent-server/openhands/agent_server/session_key_hash.py`, `openhands-agent-server/openhands/agent_server/access.py`
 
 Routes: `POST /api/auth/workspace-session`, `DELETE /api/auth/workspace-session`
 
@@ -53,6 +60,11 @@ Routes: `POST /api/auth/workspace-session`, `DELETE /api/auth/workspace-session`
 - `F02.jwt-v1-gateway`: the OpenAI-compatible `/v1` gateway accepts an `api`-scope JWT as its Bearer value, beside the session key; an expired or `init`-scope token is 401.
 - `F02.jwt-init-scope`: on a dormant `--deferred-init` server whose key allows `init`, `POST /api/init` accepts a JWT with `scope: init` and initializes the server; an `api`-scoped token gets 401.
 - `F02.hashed-keys`: a server configured only with `OH_SESSION_API_KEY_HASHES_0=sha256:<hex>` accepts the key whose SHA-256 matches on `/api/*` (`X-Session-API-Key`), as a WebSocket first frame, to mint a workspace cookie and as the `/v1` gateway's Bearer value, and rejects no key, a wrong key and the hash string itself; a plaintext key added beside it works too.
+- `F02.role-read-routes`: an `api:read` token reads every endpoint marked `@reads` (most `GET`s): listings, secret names (`GET /api/settings/secrets`), a `POST` that only queries (`POST .../events/batch`), workspace files with the bearer, and a workspace cookie it mints (the cookie keeps the reader's role). Listing agent profiles as a reader changes nothing: no `default` profile is seeded and the active pointer is returned as stored. A reader never gets an LLM's `extra_headers` (they can carry account ids such as `chatgpt-account-id`): `GET /api/settings` and `GET /api/profiles/{name}` leave them out, a conversation's `GET`, search and batch return every LLM with `extra_headers: null`, and state updates (event reads, `/sockets/events/{id}`, `/sockets/session/{id}`) have none; a writer gets them.
+- `F02.role-write-refused`: an `api:read` token gets 403 `{"detail": "This needs write access"}` on every write, before the handler runs, including the `GET`s that return a secret value, any host file or folder (`file/download`, `file/home`, `file/search_subdirs`, the Git routes, which also take any host path) or act with a stored token, and any request with `X-Expose-Secrets`; the `/v1/*` gateway does not take read tokens at all (401). The role comes from the endpoint FastAPI serves, not from its path: an unmarked endpoint writes, whatever its method.
+- `F02.role-sockets`: an `api:read` token opens `/sockets/events/{id}`, `/sockets/session/{id}` and `/sockets/bash-events` and receives, but each frame it sends is answered with an error frame (`ServerErrorEvent`, `error`, `BashError`) with code `Forbidden`, the socket stays open, and no message is sent and no command runs. A token's socket is closed with 4001 `Token expired` when the token lapses, idle or not, so a removed or demoted member must reconnect with a fresh token.
+- `F02.role-idle`: a reader never wakes a conversation that is not running. Its event reads come from the saved history; `agent_final_response`, `model_router`, the runtime routes and a project transcript get 409 `This conversation is not running. Its history can still be read.`, and `/sockets/events/{id}` and `/sockets/session/{id}` close with 1013 `conversation_not_running`. Once a writer wakes the conversation, the reader's next socket attaches.
+- `F02.write-log`: once issuer keys are trusted (`OH_AUTH_PUBLIC_KEYS_*`), each write that passes the role check (HTTP, or a socket frame as method `WS`) appends one line to `auth_log.jsonl` in the state folder (`OH_PERSISTENCE_DIR`): time, credential kind, token subject, the token's `name` claim (`null` without one), method, route template and path parameters, never bodies, queries or secret values; reads add nothing. When the line cannot be saved the write is refused with 503. There is no setting for its location, and a server without issuer keys keeps no such log.
 - `F02.hashed-keys-config`: a hash-only server counts as authenticated (without `--host` it binds `0.0.0.0`, and `--host 0.0.0.0` starts without `OH_AUTH_DISABLED`), while a malformed `OH_SESSION_API_KEY_HASHES_N` entry is a configuration error that stops startup.
 
 ## How to get to it (agent POV)
@@ -829,6 +841,90 @@ Preconditions:
   without a credential` exit or the `OH_AUTH_DISABLED` warning. `sha256:abc`
   fails `Config` validation (`session API key hashes must look like
   'sha256:<64 hex characters>'`) and nothing listens.
+
+- **Read and write roles (`F02.role-read-routes`, `F02.role-write-refused`, `F02.role-sockets`, `F02.role-idle`, `F02.write-log`).**
+  A second server keeps its session key (the CLI uses it to start
+  conversations) and trusts an issuer key (`qa-roles`) that may sign `api`
+  and `api:read` tokens, as a member deployment does. `W` is a writer token
+  with a display name, `R` a reader token. Needs: tmux.
+  ```sh
+  control-agent-server jwt key qa-roles --scope api --scope api:read
+  ROLES=$(control-agent-server launch --new --name f02-roles --jwt-key qa-roles --print-run)
+  trap 'control-agent-server stop --run "$ROLES" >/dev/null' EXIT
+  LOG="$ROLES/home/.openhands/auth_log.jsonl"
+  W=$(control-agent-server jwt token qa-roles --run "$ROLES" --scope api --subject qa-writer --claim 'name="QA Writer"' --print)
+  R=$(control-agent-server jwt token qa-roles --run "$ROLES" --scope api:read --subject qa-reader --print)
+  RCID=$(control-agent-server conversation start --run "$ROLES" --no-run --tools none --no-autotitle --workspace "$F02/workspace" --print-id)
+  control-agent-server api GET /api/conversations/count --run "$ROLES" --jwt "$R" --expect 200 --save F02.role-read-routes/get
+  control-agent-server api PUT /api/settings/secrets --run "$ROLES" --jwt "$W" --json '{"name":"QA_F02_ROLE","value":"qa-f02-role-value"}' --expect 2xx
+  control-agent-server api GET /api/settings/secrets --run "$ROLES" --jwt "$R" --expect 200 --save F02.role-read-routes/secret-names
+  control-agent-server api POST "/api/conversations/$RCID/events/batch" --run "$ROLES" --jwt "$R" --json '[]' --expect 200 --save F02.role-read-routes/post-that-reads
+  control-agent-server api GET "/api/conversations/$RCID/workspace/qa-f02.html" --run "$ROLES" --jwt "$R" --expect 200 --save F02.role-read-routes/workspace-bearer
+  control-agent-server api GET /api/agent-profiles --run "$ROLES" --jwt "$R" --expect 200 --save F02.role-read-routes/agent-profiles-no-seed
+  for route in "GET /api/settings/secrets/QA_F02_ROLE" "POST /api/conversations" "PATCH /api/settings" \
+    "GET /api/file/download?path=/etc/hostname" "GET /api/file/search_subdirs?path=/" "GET /api/git/diff?path=/etc/hostname" \
+    "POST /api/conversations/$RCID/events" "DELETE /api/settings/secrets/QA_F02_ROLE"; do
+    set -- $route
+    control-agent-server api "$1" "$2" --run "$ROLES" --jwt "$R" --json '{}' --expect 403 --check detail eq 'This needs write access' \
+      --save "F02.role-write-refused/$1-$(echo "$2" | tr -c 'a-z0-9' '-' | cut -c1-40)"
+  done
+  control-agent-server api GET /api/settings --run "$ROLES" --jwt "$R" --header 'X-Expose-Secrets: plaintext' --expect 403 --save F02.role-write-refused/expose-secrets
+  control-agent-server api GET /v1/models --run "$ROLES" --jwt "$R" --expect 401 --save F02.role-write-refused/openai-gateway
+  control-agent-server api POST /api/profiles/qa-hdr --run "$ROLES" --jwt "$W" --json '{"llm":{"model":"openai/gpt-4o","api_key":"sk-qa","extra_headers":{"chatgpt-account-id":"qa-f02-account"}}}' --expect 201
+  control-agent-server api POST /api/profiles/qa-hdr/activate --run "$ROLES" --jwt "$W" --expect 200
+  control-agent-server api GET /api/profiles/qa-hdr --run "$ROLES" --jwt "$W" --expect 200 | jq -e '.response.body.config.extra_headers["chatgpt-account-id"] == "qa-f02-account"'
+  control-agent-server api GET /api/profiles/qa-hdr --run "$ROLES" --jwt "$R" --expect 200 --save F02.role-read-routes/llm-headers-profile \
+    | jq -e '.response.body.config | has("extra_headers") | not'
+  control-agent-server api GET /api/settings --run "$ROLES" --jwt "$R" --expect 200 --save F02.role-read-routes/llm-headers-settings \
+    | jq -e '.response.body.agent_settings.llm | has("extra_headers") | not'
+  HCID=$(control-agent-server conversation start --run "$ROLES" --no-run --tools none --no-autotitle --print-id)
+  control-agent-server api GET "/api/conversations/$HCID" --run "$ROLES" --jwt "$R" --expect 200 --check agent.llm.extra_headers eq null --save F02.role-read-routes/llm-headers-conversation
+  control-agent-server ws listen "/sockets/events/$HCID" --run "$ROLES" --jwt "$R" --until-kind ConversationStateUpdateEvent --duration 15 \
+    --save F02.role-read-routes/llm-headers-socket > "$ROLES/fixtures/f02-socket.json"
+  if grep -q qa-f02-account "$ROLES/fixtures/f02-socket.json"; then false; fi
+  control-agent-server ws listen "/sockets/events/$RCID" --run "$ROLES" --jwt "$R" --send '{"role":"user","content":[{"type":"text","text":"qa-f02-read-refused"}]}' \
+    --until code=Forbidden --expect-kind ServerErrorEvent --expect-open --duration 10 --save F02.role-sockets/events-send
+  control-agent-server ws listen "/sockets/session/$RCID" --run "$ROLES" --jwt "$R" --query after_seq=-1 --send '{"role":"user","content":[{"type":"text","text":"qa-f02-read-refused"}]}' \
+    --until code=Forbidden --expect-kind error --expect-open --duration 10 --save F02.role-sockets/session-send
+  control-agent-server ws listen /sockets/bash-events --run "$ROLES" --jwt "$R" --send '{"command":"echo qa-f02-read-refused"}' \
+    --until code=Forbidden --expect-kind BashError --expect-no-kind BashOutput --duration 10 --save F02.role-sockets/bash-send
+  control-agent-server ws listen /sockets/bash-events --run "$ROLES" --jwt "$(control-agent-server jwt token qa-roles --run "$ROLES" --scope api:read --ttl 5 --print)" \
+    --expect-close 4001 --duration 30 --save F02.role-sockets/expiry
+  control-agent-server api GET "/api/conversations/$RCID/events/search" --run "$ROLES" --jwt "$R" --expect 200 > "$ROLES/fixtures/f02-search.json"
+  if grep -q qa-f02-read-refused "$ROLES/fixtures/f02-search.json"; then false; fi
+  jq -c . "$LOG" | tee "$ROLES/evidence/F02.write-log.txt"
+  grep '"qa-writer"' "$LOG" | tail -n 1 | jq -e '.name == "QA Writer" and .subject == "qa-writer" and .route == "/api/profiles/{name}/activate"'
+  if grep -q 'qa-f02-role-value\|qa-f02-account' "$LOG"; then false; fi
+  control-agent-server api POST "/api/conversations/$RCID/events" --run "$ROLES" --jwt "$W" --json '{"role":"user","content":[{"type":"text","text":"qa-f02-idle-history"}],"run":false}' --expect 2xx
+  control-agent-server restart --run "$ROLES"
+  W=$(control-agent-server jwt token qa-roles --run "$ROLES" --scope api --print)
+  R=$(control-agent-server jwt token qa-roles --run "$ROLES" --scope api:read --print)
+  control-agent-server api GET "/api/conversations/$RCID/events/search?limit=50" --run "$ROLES" --jwt "$R" --expect 200 --save F02.role-idle/history \
+    | jq -e 'any(.response.body.items[]; .kind == "MessageEvent")'
+  control-agent-server api GET "/api/conversations/$RCID/agent_final_response" --run "$ROLES" --jwt "$R" --expect 409 \
+    --check detail eq 'This conversation is not running. Its history can still be read.' --save F02.role-idle/runtime
+  control-agent-server ws listen "/sockets/session/$RCID" --run "$ROLES" --jwt "$R" --query after_seq=-1 --expect-close 1013 --duration 10 --save F02.role-idle/session-socket
+  control-agent-server ws listen "/sockets/events/$RCID" --run "$ROLES" --jwt "$R" --expect-close 1013 --duration 10 --save F02.role-idle/events-socket
+  control-agent-server api GET "/api/conversations/$RCID/agent_final_response" --run "$ROLES" --jwt "$W" --expect 200
+  control-agent-server ws listen "/sockets/session/$RCID" --run "$ROLES" --jwt "$R" --query after_seq=-1 --until-kind durable:MessageEvent --duration 10 --save F02.role-idle/attach-after-wake
+  control-agent-server stop --run "$ROLES"
+  unset W R RCID HCID LOG
+  ```
+  The reader lists, reads secret names, runs the read-only batch `POST`,
+  reads a workspace file and lists agent profiles; every write, and every
+  `GET` that reaches a secret value, a host path or a stored credential, is
+  403 with `This needs write access`. The profile, the settings, the
+  conversation and its state update carry the account header for the writer
+  and not for the reader. On every socket the reader's sent frame comes back
+  as a `Forbidden` error frame and nothing is sent or run, and a 5-second
+  token's socket closes with 4001. The writer's last line in the log is its
+  `activate` with `"name": "QA Writer"`; the CLI's own session-key writes
+  (starting a conversation reads `/api/settings` with `X-Expose-Secrets`)
+  are there too, with `"credential": "session_api_key"`. No secret value
+  appears in the log.
+  After the restart the conversation is idle: the reader still reads its
+  history but its runtime read is 409 and its sockets close with 1013,
+  until the writer's read loads it and the reader's socket attaches.
 
 ## Gotchas
 

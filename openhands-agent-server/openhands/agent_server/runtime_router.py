@@ -15,10 +15,12 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import FileResponse
 from fastapi.routing import APIRoute
 
+from openhands.agent_server.auth import Principal, Role
 from openhands.agent_server.bash_router import bash_router
 from openhands.agent_server.conversation_registry import ConversationRegistry
 from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.dependencies import (
+    check_api_credential,
     get_conversation_registry,
     get_conversation_service,
     get_event_service,
@@ -40,10 +42,17 @@ async def bind_local_conversation_runtime(
     request: Request,
     conversation_service: ConversationService = Depends(get_conversation_service),
     registry: ConversationRegistry = Depends(get_conversation_registry),
+    principal: Principal = Depends(check_api_credential),
 ) -> None:
-    event_service = await get_event_service(
-        runtime_conversation_id, conversation_service, registry
-    )
+    if principal.role is Role.READ:
+        # A reader never wakes an idle conversation: 409 until a writer does.
+        event_service = await conversation_service.get_event_service(
+            runtime_conversation_id, wake=False
+        )
+    else:
+        event_service = await get_event_service(
+            runtime_conversation_id, conversation_service, registry, principal
+        )
     if event_service is None:
         raise NotFound("Conversation not found")
     request.state.runtime_event_service = event_service
@@ -102,6 +111,7 @@ def create_runtime_router(route_class: type[APIRoute] = APIRoute) -> APIRouter:
     return router
 
 
+# Not @reads: the URL carries the VSCode connection token.
 async def get_runtime_vscode_url(
     request: Request,
     base_url: str | None = None,

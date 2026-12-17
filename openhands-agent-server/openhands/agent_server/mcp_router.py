@@ -1120,6 +1120,7 @@ async def start_mcp_oauth(
     )
 
 
+# Not @reads: carries the OAuth tokens and client secret the job obtained.
 @mcp_router.get(
     "/oauth/status/{job_id}",
     response_model=MCPOAuthStatusResponse,

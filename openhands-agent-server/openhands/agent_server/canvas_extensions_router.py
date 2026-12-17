@@ -14,6 +14,7 @@ from fastapi import APIRouter, Path, Query, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, ValidationError
 
+from openhands.agent_server.access import reads
 from openhands.agent_server.canvas_extensions.backend import (
     BackendLogs,
     BackendRevisionRequest,
@@ -260,6 +261,7 @@ async def install_canvas_extension_endpoint(
 @canvas_extensions_router.get(
     "/installed", response_model=InstalledCanvasExtensionsListResponse
 )
+@reads
 def list_installed_canvas_extensions_endpoint() -> (
     InstalledCanvasExtensionsListResponse
 ):
@@ -280,6 +282,7 @@ def list_installed_canvas_extensions_endpoint() -> (
     response_model=InstalledCanvasExtensionResponse,
     responses=error_responses({NotFound: "Canvas extension not installed"}),
 )
+@reads
 def get_installed_canvas_extension_endpoint(
     extension_name: CanvasExtensionNamePath,
 ) -> InstalledCanvasExtensionResponse:
@@ -389,6 +392,7 @@ async def uninstall_canvas_extension_endpoint(
     "/installed/{extension_name}/backend",
     response_model=BackendStatus,
 )
+@reads
 async def get_canvas_extension_backend_status_endpoint(
     extension_name: CanvasExtensionNamePath,
     request: Request,
@@ -449,6 +453,7 @@ async def stop_canvas_extension_backend_endpoint(
     "/installed/{extension_name}/backend/logs",
     response_model=BackendLogs,
 )
+@reads
 async def get_canvas_extension_backend_logs_endpoint(
     extension_name: CanvasExtensionNamePath,
     request: Request,
@@ -478,6 +483,7 @@ async def delete_canvas_extension_backend_data_endpoint(
     "/installed/{extension_name}/bundle",
     responses=error_responses({NotFound: "Canvas extension or bundle not found"}),
 )
+@reads
 def get_canvas_extension_bundle_endpoint(
     extension_name: CanvasExtensionNamePath,
 ) -> FileResponse:
@@ -509,6 +515,7 @@ def get_canvas_extension_bundle_endpoint(
         **error_responses({NotFound: "Canvas extension or icon not found"}),
     },
 )
+@reads
 def get_canvas_extension_icon_endpoint(
     extension_name: CanvasExtensionNamePath,
 ) -> FileResponse:
