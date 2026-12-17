@@ -371,6 +371,7 @@ jobs:
                   docker run --platform="linux/${ARCH}" -d --rm \
                       --name "$CONTAINER" \
                       -p 127.0.0.1:8000:8000 \
+                      -e OH_AUTH_DISABLED=true \
                       "$TAG_FQN" --host 0.0.0.0
 
                   cleanup() {

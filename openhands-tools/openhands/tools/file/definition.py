@@ -67,7 +67,7 @@ def _declared_file_resource(
     return DeclaredResources(keys=(f"file:{resolved}",), declared=True)
 
 
-class FlatFileReadAction(Action):
+class FileReadAction(Action):
     """Schema for reading a file or listing a directory."""
 
     path: str = Field(
@@ -94,7 +94,7 @@ class FlatFileReadAction(Action):
     )
 
 
-class FlatFileReadObservation(Observation):
+class FileReadObservation(Observation):
     """Observation from reading a file or listing a directory."""
 
     path: str | None = Field(
@@ -138,7 +138,7 @@ class FlatFileReadObservation(Observation):
         return text
 
 
-class FlatFileEditAction(Action):
+class FileEditAction(Action):
     """Schema for targeted exact string replacement inside an existing file."""
 
     path: str = Field(
@@ -165,7 +165,7 @@ class FlatFileEditAction(Action):
     )
 
 
-class FlatFileEditObservation(Observation):
+class FileEditObservation(Observation):
     """Observation from editing an existing file."""
 
     path: str | None = Field(
@@ -209,7 +209,7 @@ class FlatFileEditObservation(Observation):
         return text
 
 
-class FlatFileWriteAction(Action):
+class FileWriteAction(Action):
     """Schema for creating or overwriting a file with complete content."""
 
     path: str = Field(
@@ -221,7 +221,7 @@ class FlatFileWriteAction(Action):
     content: str = Field(description="Complete content to write to the file.")
 
 
-class FlatFileWriteObservation(Observation):
+class FileWriteObservation(Observation):
     """Observation from creating or overwriting a file."""
 
     path: str | None = Field(
@@ -291,26 +291,26 @@ WRITE_TOOL_DESCRIPTION = """Create a new file or overwrite an existing file with
 """  # noqa: E501
 
 
-class FlatFileReadTool(ToolDefinition[FlatFileReadAction, FlatFileReadObservation]):
+class FileReadTool(ToolDefinition[FileReadAction, FileReadObservation]):
     """Flat tool for reading files and listing directories."""
 
     name: ClassVar[str] = "read"
     user_selectable: ClassVar[bool] = False
 
     def declared_resources(self, action: Action) -> DeclaredResources:
-        assert isinstance(action, FlatFileReadAction)
+        assert isinstance(action, FileReadAction)
         return _declared_file_resource(self.meta, action.path)
 
     @classmethod
     def create(
         cls,
         conv_state: "ConversationState",
-    ) -> Sequence["FlatFileReadTool"]:
-        from openhands.tools.file.impl import FlatFileReadExecutor
+    ) -> Sequence["FileReadTool"]:
+        from openhands.tools.file.impl import FileReadExecutor
 
         working_dir = conv_state.workspace.working_dir
         vision_enabled = conv_state.agent.llm.vision_is_active()
-        executor = FlatFileReadExecutor(
+        executor = FileReadExecutor(
             workspace_root=working_dir,
             vision_enabled=vision_enabled,
         )
@@ -329,8 +329,8 @@ class FlatFileReadTool(ToolDefinition[FlatFileReadAction, FlatFileReadObservatio
 
         return [
             cls(
-                action_type=FlatFileReadAction,
-                observation_type=FlatFileReadObservation,
+                action_type=FileReadAction,
+                observation_type=FileReadObservation,
                 description=enhanced_description,
                 annotations=ToolAnnotations(
                     title="read",
@@ -345,25 +345,25 @@ class FlatFileReadTool(ToolDefinition[FlatFileReadAction, FlatFileReadObservatio
         ]
 
 
-class FlatFileEditTool(ToolDefinition[FlatFileEditAction, FlatFileEditObservation]):
+class FileEditTool(ToolDefinition[FileEditAction, FileEditObservation]):
     """Flat tool for targeted string replacement in an existing file."""
 
     name: ClassVar[str] = "edit"
     user_selectable: ClassVar[bool] = False
 
     def declared_resources(self, action: Action) -> DeclaredResources:
-        assert isinstance(action, FlatFileEditAction)
+        assert isinstance(action, FileEditAction)
         return _declared_file_resource(self.meta, action.path)
 
     @classmethod
     def create(
         cls,
         conv_state: "ConversationState",
-    ) -> Sequence["FlatFileEditTool"]:
-        from openhands.tools.file.impl import FlatFileEditExecutor
+    ) -> Sequence["FileEditTool"]:
+        from openhands.tools.file.impl import FileEditExecutor
 
         working_dir = conv_state.workspace.working_dir
-        executor = FlatFileEditExecutor(workspace_root=working_dir)
+        executor = FileEditExecutor(workspace_root=working_dir)
         enhanced_description = (
             f"{EDIT_TOOL_DESCRIPTION}\n"
             f"Your current working directory is: {working_dir}\n"
@@ -372,8 +372,8 @@ class FlatFileEditTool(ToolDefinition[FlatFileEditAction, FlatFileEditObservatio
 
         return [
             cls(
-                action_type=FlatFileEditAction,
-                observation_type=FlatFileEditObservation,
+                action_type=FileEditAction,
+                observation_type=FileEditObservation,
                 description=enhanced_description,
                 annotations=ToolAnnotations(
                     title="edit",
@@ -388,25 +388,25 @@ class FlatFileEditTool(ToolDefinition[FlatFileEditAction, FlatFileEditObservatio
         ]
 
 
-class FlatFileWriteTool(ToolDefinition[FlatFileWriteAction, FlatFileWriteObservation]):
+class FileWriteTool(ToolDefinition[FileWriteAction, FileWriteObservation]):
     """Flat tool for creating or overwriting complete files."""
 
     name: ClassVar[str] = "write"
     user_selectable: ClassVar[bool] = False
 
     def declared_resources(self, action: Action) -> DeclaredResources:
-        assert isinstance(action, FlatFileWriteAction)
+        assert isinstance(action, FileWriteAction)
         return _declared_file_resource(self.meta, action.path)
 
     @classmethod
     def create(
         cls,
         conv_state: "ConversationState",
-    ) -> Sequence["FlatFileWriteTool"]:
-        from openhands.tools.file.impl import FlatFileWriteExecutor
+    ) -> Sequence["FileWriteTool"]:
+        from openhands.tools.file.impl import FileWriteExecutor
 
         working_dir = conv_state.workspace.working_dir
-        executor = FlatFileWriteExecutor(workspace_root=working_dir)
+        executor = FileWriteExecutor(workspace_root=working_dir)
         enhanced_description = (
             f"{WRITE_TOOL_DESCRIPTION}\n"
             f"Your current working directory is: {working_dir}\n"
@@ -415,8 +415,8 @@ class FlatFileWriteTool(ToolDefinition[FlatFileWriteAction, FlatFileWriteObserva
 
         return [
             cls(
-                action_type=FlatFileWriteAction,
-                observation_type=FlatFileWriteObservation,
+                action_type=FileWriteAction,
+                observation_type=FileWriteObservation,
                 description=enhanced_description,
                 annotations=ToolAnnotations(
                     title="write",
@@ -431,7 +431,7 @@ class FlatFileWriteTool(ToolDefinition[FlatFileWriteAction, FlatFileWriteObserva
         ]
 
 
-class FileToolSet(ToolDefinition[FlatFileReadAction, FlatFileReadObservation]):
+class FileToolSet(ToolDefinition[FileReadAction, FileReadObservation]):
     """Flat, single-purpose file toolset.
 
     Expands to dedicated ``read``, ``edit``, and ``write`` tools (plus ``glob``
@@ -468,9 +468,9 @@ class FileToolSet(ToolDefinition[FlatFileReadAction, FlatFileReadObservation]):
             include_search: Whether to also include ``glob`` and ``grep`` tools.
         """
         tools: list[ToolDefinition] = []
-        tools.extend(FlatFileReadTool.create(conv_state))
-        tools.extend(FlatFileEditTool.create(conv_state))
-        tools.extend(FlatFileWriteTool.create(conv_state))
+        tools.extend(FileReadTool.create(conv_state))
+        tools.extend(FileEditTool.create(conv_state))
+        tools.extend(FileWriteTool.create(conv_state))
 
         if include_search:
             from openhands.tools.glob import GlobTool

@@ -172,7 +172,7 @@ Preconditions:
     --check cases.hang.prompts_sent eq 1 --check cases.hang.cancel_sent eq 1 --check cases.hang.status eq error \
     --check cases.hang.seconds lt 5
   ```
-  Known failure (reproduced 2026-11-17, [#6645](https://github.com/OpenHands/software-agent-sdk/issues/6645)): a timed-out turn is sent again. `ACPAgent._step` handles the idle timeout by emitting the timeout message and setting `execution_status = ERROR` without raising. `LocalConversation.run()` stops only on `PAUSED`, `STUCK`, `FINISHED` or an exception, so the loop calls `step()` again, which re-sends the same user message. Here the server received 3 prompts (and 2–3 `session/cancel`s) over 6 s, until the stuck detector set `stuck`: `prompts_sent` 3, `status` `stuck`. With the default `acp_prompt_timeout` of 1800 s that is 90 minutes. With stuck detection off, the loop runs until `max_iteration_per_run`.
+  Expected: one prompt, one cancel, status `error`: `run()` stops when `ACPAgent._step` sets ERROR, as `arun()` does, so the prompt is not sent again. The synchronous step sends `session/cancel` without waiting for it, so the server can receive it just after `run()` returns; the program waits up to 3 s for it.
 - **Cancel a running turn (`S21.cancel-pause`).** `arun()` runs as a task. The server starts a long tool call and waits, and the program cancels the task. Then it runs another turn.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)
@@ -327,6 +327,7 @@ Preconditions:
 - Inherited `npm_*` env vars are stripped from the subprocess env, so a parent `npm run` context does not leak into `npx`. A registry or proxy the environment sets only through `npm_config_*` is therefore not seen by a provider start; `~/.npmrc` is.
 - `npx` providers install into the SDK's own npm cache (`npm_config_cache`: `npm-cache` beside the conversation store), not `~/.npm`. Refreshing the user's cache changes nothing for a provider start, and the failing start does not say which cache it used ([#6809](https://github.com/OpenHands/software-agent-sdk/issues/6809)).
 - Always call `agent.close()` (example 40 does it in `finally`); the atexit fallback is best-effort.
+- On Windows, `close()` stops only the process the agent spawned. A server started through an npm `.cmd` shim (`npx.cmd`) runs under a `cmd.exe` wrapper, and the `node.exe`/`codex.exe` processes it started keep running until the program exits ([#7467](https://github.com/OpenHands/software-agent-sdk/issues/7467)). This is Windows-only: on Linux the `S21.cleanup` bullet reaps the server's whole process group, and this machine cannot reproduce it.
 - `ACPAgent.mcp_config` takes the server map itself (`{"files": {"command": ...}, "search": {"url": ..., "headers": {...}}}`). The `{"mcpServers": {...}}` wrapper fails validation with `Extra inputs are not permitted`. Remote servers are forwarded only when the ACP server advertises `mcpCapabilities.http`/`sse` in `initialize`.
 - `conversation.ask_agent()` before the first `run()` starts the ACP session (lazy init) and forks it. Only `ACPAgent.ask_agent()` on an agent with no session raises `RuntimeError`.
 - Any `-32000` error is classified `ACPAuthRequired` (it is ACP's auth-required code), at init and per turn. A server that uses `-32000` for other failures is reported as an auth problem.

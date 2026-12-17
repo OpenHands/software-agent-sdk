@@ -117,7 +117,7 @@ class LLMRegistry:
         ``callback`` receives the log file name, the log data, the usage ID and
         the name of the model that was called. Like
         :meth:`set_stats_update_callback`, it covers present and future
-        sessions; LLMs with ``log_completions`` off produce no logs.
+        sessions; LLMs with ``log_completions_to_file`` off produce no logs.
         """
         self._log_completions_callback = callback
         for usage_id, session in self._sessions.items():

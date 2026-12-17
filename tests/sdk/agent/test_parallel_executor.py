@@ -142,6 +142,7 @@ def test_multiple_events_per_action():
 def _make_action(name: str = "test_tool", tool_call_id: str = "call_1") -> Any:
     """Create a mock ActionEvent with required fields."""
     action = MagicMock()
+    action.id = f"action_{tool_call_id}"
     action.tool_name = name
     action.tool_call_id = tool_call_id
     return action
@@ -159,6 +160,7 @@ def test_error_returns_agent_error_event_for_single_action():
     assert len(results) == 1
     assert len(results[0]) == 1
     assert isinstance(results[0][0], AgentErrorEvent)
+    assert results[0][0].action_id == action.id
     assert "Test error" in results[0][0].error
 
 
@@ -187,6 +189,7 @@ def test_error_returns_agent_error_event_in_batch():
     assert results[0] == [success_event]
     assert len(results[1]) == 1
     assert isinstance(results[1][0], AgentErrorEvent)
+    assert results[1][0].action_id == actions[1].id
     assert "action 1 failed" in results[1][0].error
     assert results[2] == [success_event]
 
