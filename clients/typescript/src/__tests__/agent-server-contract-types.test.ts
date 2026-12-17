@@ -340,13 +340,9 @@ describe('Agent Server generated contract aliases', () => {
 
   it('keeps the sandbox permission level typed, optional and nullable on profiles and save inputs', () => {
     type ExpectedLevel = { sandbox_permission_level?: string | null };
-    assertType<Equal<Pick<OpenHandsAgentProfile, 'sandbox_permission_level'>, ExpectedLevel>>(
-      true
-    );
+    assertType<Equal<Pick<OpenHandsAgentProfile, 'sandbox_permission_level'>, ExpectedLevel>>(true);
     assertType<Equal<Pick<ACPAgentProfile, 'sandbox_permission_level'>, ExpectedLevel>>(true);
-    assertType<Equal<Pick<AgentProfileSaveInput, 'sandbox_permission_level'>, ExpectedLevel>>(
-      true
-    );
+    assertType<Equal<Pick<AgentProfileSaveInput, 'sandbox_permission_level'>, ExpectedLevel>>(true);
   });
 
   it('preserves optional nullable ACP effort in profiles and save inputs', () => {
