@@ -5,11 +5,18 @@ There is no dedicated telemetry consent endpoint. Canvas writes
 settings-update path re-resolves the telemetry decision before returning.
 """
 
+import errno
+
 import pytest
 from fastapi.testclient import TestClient
 
+import openhands.agent_server.telemetry.service as service_mod
 from openhands.agent_server.api import create_app
 from openhands.agent_server.persistence import ServerStores
+from openhands.agent_server.telemetry.factory import (
+    DiagnosticEventFactory,
+    build_runtime_properties,
+)
 from openhands.agent_server.telemetry.policy import TelemetryDecision, resolve
 
 
@@ -297,3 +304,26 @@ def test_request_failed_is_emitted_for_an_exception_group(client, monkeypatch):
 
     assert captured, "request_failed not emitted for an exception group"
     assert captured[-1].event_name == m.EventName.REQUEST_FAILED
+
+
+def test_request_failed_reports_insufficient_storage(monkeypatch):
+    sink = RecordingSink()
+    app = create_app()
+
+    @app.post("/api/_boom_full")
+    async def _boom():
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    with TestClient(app, raise_server_exceptions=False) as c:
+        monkeypatch.setattr(service_mod, "_telemetry_sink", sink)
+        monkeypatch.setattr(
+            service_mod,
+            "_event_factory",
+            DiagnosticEventFactory(
+                runtime=build_runtime_properties(deferred_init=False)
+            ),
+        )
+        assert c.post("/api/_boom_full").status_code == 507
+
+    assert sink.events, "request_failed not emitted for insufficient storage"
+    assert sink.events[-1].properties.status_code == 507

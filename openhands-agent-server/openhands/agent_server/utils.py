@@ -1,3 +1,4 @@
+import errno
 import logging
 import os
 import shutil
@@ -11,6 +12,26 @@ from pydantic import PlainSerializer
 
 
 logger = logging.getLogger(__name__)
+
+_STORAGE_FULL_ERRNOS = frozenset({errno.ENOSPC, errno.EDQUOT})
+
+
+def is_storage_full(exc: BaseException) -> bool:
+    """Whether ``exc``, or an error it was raised from, is out of disk space."""
+    pending = [exc]
+    seen: set[int] = set()
+    while pending:
+        error = pending.pop()
+        if id(error) in seen:
+            continue
+        seen.add(id(error))
+        if isinstance(error, OSError) and error.errno in _STORAGE_FULL_ERRNOS:
+            return True
+        if isinstance(error, BaseExceptionGroup):
+            pending.extend(error.exceptions)
+        if error.__cause__ is not None:
+            pending.append(error.__cause__)
+    return False
 
 
 def safe_rmtree(path: str | Path | None, description: str = "directory") -> bool:

@@ -175,11 +175,7 @@ class ConversationLease:
                 current_generation = payload["generation"]
                 expires_at = payload["expires_at"]
                 same_owner = current_owner == self._owner_instance_id
-                if (
-                    not same_owner
-                    and expires_at > now
-                    and not self._owner_is_dead(payload)
-                ):
+                if self._held_by_other(payload, now):
                     raise ConversationLeaseHeldError(
                         conversation_dir=self._conversation_dir,
                         owner_instance_id=current_owner,
@@ -207,6 +203,18 @@ class ConversationLease:
                 expires_at=now + self._ttl_seconds,
             )
             return LeaseClaim(generation=generation, takeover=takeover)
+
+    def held_by_other(self) -> bool:
+        """Whether another live instance holds the lease; read without the lock."""
+        payload = self._read_payload()
+        return payload is not None and self._held_by_other(payload, time.time())
+
+    def _held_by_other(self, payload: LeasePayload, now: float) -> bool:
+        return (
+            payload["owner_instance_id"] != self._owner_instance_id
+            and payload["expires_at"] > now
+            and not self._owner_is_dead(payload)
+        )
 
     def _owner_is_dead(self, payload: LeasePayload) -> bool:
         """Return True if the lease's recorded owner process is gone.

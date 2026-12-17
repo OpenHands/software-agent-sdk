@@ -127,6 +127,7 @@ from openhands.agent_server.telemetry.models import (
 from openhands.agent_server.telemetry.sanitizer import normalize_exception
 from openhands.agent_server.tool_preload_service import ToolPreloadService
 from openhands.agent_server.tool_router import tool_router
+from openhands.agent_server.utils import is_storage_full
 from openhands.agent_server.vscode_router import vscode_router
 from openhands.agent_server.workspaces_router import workspaces_router
 from openhands.sdk.errors import DomainError
@@ -582,7 +583,9 @@ async def api_lifespan(api: FastAPI) -> AsyncIterator[None]:
                 )
 
 
-def _emit_request_failed(request: Request, exc: Exception, error_id: str) -> None:
+def _emit_request_failed(
+    request: Request, exc: Exception, error_id: str, status_code: int
+) -> None:
     """Report an unhandled 5xx as a sanitized diagnostic event.
 
     Sends the *route template* (``/api/conversations/{conversation_id}``)
@@ -619,7 +622,7 @@ def _emit_request_failed(request: Request, exc: Exception, error_id: str) -> Non
                 RequestFailedProperties(
                     route_template=route_template,
                     method=method,  # type: ignore[arg-type]
-                    status_code=500,
+                    status_code=status_code,
                     error_class=fingerprint.error_class,
                     error_category=fingerprint.error_category,
                     error_fingerprint=fingerprint.error_fingerprint,
@@ -943,8 +946,14 @@ def _add_exception_handlers(api: FastAPI) -> None:
             error_id,
         )
 
+        storage_full = is_storage_full(exc)
+        status_code = 507 if storage_full else 500
         content = {
-            "detail": "Internal Server Error",
+            "detail": (
+                "Insufficient storage: the server has run out of disk space"
+                if storage_full
+                else "Internal Server Error"
+            ),
             "exception": str(exc),
             "error_id": error_id,
         }
@@ -972,8 +981,8 @@ def _add_exception_handlers(api: FastAPI) -> None:
                 error_id,
                 exc_info=(type(exc), exc, exc.__traceback__),
             )
-            _emit_request_failed(request, exc, error_id)
-            return JSONResponse(status_code=500, content=content)
+            _emit_request_failed(request, exc, error_id, status_code)
+            return JSONResponse(status_code=status_code, content=content)
 
         # Logs full stack trace for any unhandled error that FastAPI would
         # turn into a 500
@@ -984,8 +993,8 @@ def _add_exception_handlers(api: FastAPI) -> None:
             error_id,
             exc_info=(type(exc), exc, exc.__traceback__),
         )
-        _emit_request_failed(request, exc, error_id)
-        return JSONResponse(status_code=500, content=content)
+        _emit_request_failed(request, exc, error_id, status_code)
+        return JSONResponse(status_code=status_code, content=content)
 
     @api.exception_handler(HTTPException)
     async def _http_exception_handler(
