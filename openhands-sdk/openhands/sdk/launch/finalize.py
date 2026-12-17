@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from openhands.sdk.agent.acp_agent import ACPAgent
 from openhands.sdk.agent.agent import Agent
 from openhands.sdk.agent.base import AgentBase
+from openhands.sdk.agent.model_defaults import get_agent_defaults_for_llm
 from openhands.sdk.context.agent_context import AgentContext
 from openhands.sdk.conversation.request import AgentLaunchAdditions
 from openhands.sdk.launch.errors import AgentLaunchError
@@ -127,7 +128,9 @@ def _settings_for_runtime(
     if not isinstance(settings, OpenHandsAgentSettings):
         return settings
     tools = launch_tool_specs(
-        settings.tools, browser_available=runtime.browser_available
+        settings.tools,
+        browser_available=runtime.browser_available,
+        model_defaults=get_agent_defaults_for_llm(settings.llm),
     )
     return settings.model_copy(update={"tools": tools})
 
