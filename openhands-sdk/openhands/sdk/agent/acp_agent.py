@@ -22,10 +22,12 @@ import contextlib
 import functools
 import inspect
 import json
+import ntpath
 import os
 import re
 import shutil
 import signal
+import subprocess
 import threading
 import time
 import uuid
@@ -35,10 +37,12 @@ from collections.abc import (
     Callable,
     Collection,
     Generator,
+    Mapping,
     Sequence,
 )
 from concurrent.futures import Future
-from pathlib import Path
+from functools import cache
+from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, NamedTuple
 
 from acp.client.connection import ClientSideConnection
@@ -80,6 +84,7 @@ from acp.schema import (
 )
 from acp.transports import default_environment
 from acp.utils import request_model
+from anyio import CancelScope
 from pydantic import (
     Field,
     PrivateAttr,
@@ -147,6 +152,7 @@ from openhands.sdk.tool import Tool  # noqa: TC002
 from openhands.sdk.tool.builtins.finish import FinishAction, FinishObservation
 from openhands.sdk.trajectory.capture import record_gap
 from openhands.sdk.utils import maybe_truncate
+from openhands.sdk.utils.command import which_on_windows_path
 from openhands.sdk.utils.pydantic_secrets import SecretField
 from openhands.sdk.utils.redact import redact_text_secrets
 
@@ -182,6 +188,7 @@ _ACP_CANCEL_DRAIN_TIMEOUT: float = float(
     os.environ.get("ACP_CANCEL_DRAIN_TIMEOUT", "2.0")
 )
 _ACP_POSIX_PROCESS_GROUPS = os.name == "posix"
+_WINDOWS = os.name == "nt"
 _ACP_PROCESS_GROUP_GRACE = 0.5
 
 _ACP_AUTH_TIMEOUT: float = float(os.environ.get("ACP_AUTH_TIMEOUT", "30.0"))
@@ -523,6 +530,46 @@ def _npx_packages(command: list[str]) -> list[str]:
         if not arg.startswith("-"):
             return [arg]
     return []
+
+
+def _spawnable(program: str, env: Mapping[str, str]) -> str:
+    """Resolve a bare program name through PATHEXT, which Windows exec ignores."""
+    if not _WINDOWS or ntpath.dirname(program):
+        return program
+    executable = which_on_windows_path(program, env.get("PATH", ""))
+    if executable is None:
+        raise FileNotFoundError(f"{program!r} was not found on PATH")
+    return executable
+
+
+async def _stop_npx_cache_warm(process: asyncio.subprocess.Process) -> None:
+    with CancelScope(shield=True):
+        if _WINDOWS:
+            system_root = PureWindowsPath(os.environ.get("SystemRoot", ""))
+            try:
+                if not system_root.is_absolute():
+                    raise OSError("SystemRoot is missing or is not absolute")
+                await asyncio.to_thread(
+                    subprocess.run,
+                    [
+                        str(system_root / "System32" / "taskkill.exe"),
+                        "/F",
+                        "/T",
+                        "/PID",
+                        str(process.pid),
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=True,
+                    timeout=3,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                logger.warning("Could not stop the ACP npx cache-warm tree: %s", exc)
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+        await process.wait()
 
 
 def _with_codex_base_url(
@@ -1046,10 +1093,33 @@ def _extract_token_usage(
     return (0, 0, 0, 0, 0)
 
 
+@cache
+def _warn_unknown_acp_pricing(model: str) -> None:
+    """Warn once per model that ACP cost cannot be derived for it."""
+    logger.warning(
+        "No LiteLLM pricing for ACP model %r - cost stays 0 for this session",
+        model,
+    )
+
+
 def _estimate_cost_from_tokens(
-    model: str, input_tokens: int, output_tokens: int
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+    cache_read_tokens: int = 0,
+    cache_write_tokens: int = 0,
+    reasoning_tokens: int = 0,
 ) -> float:
     """Estimate cost from token counts using LiteLLM's pricing database.
+
+    ACP reports every bucket separately (``Usage.total_tokens`` is documented as
+    the sum of all token types), unlike litellm/OpenAI where cached reads are
+    counted inside ``prompt_tokens``. So each bucket is priced and added rather
+    than discounted out of the input total.
+
+    Cache buckets fall back to the plain input rate only when the model has no
+    cache-specific rate at all; an explicit rate of 0 means free. Thought tokens
+    are billed as output.
 
     Returns 0.0 if pricing is unavailable for the model.
     """
@@ -1060,7 +1130,19 @@ def _estimate_cost_from_tokens(
         info = cost_map.get(model, {})
         input_cost = info.get("input_cost_per_token", 0) or 0
         output_cost = info.get("output_cost_per_token", 0) or 0
-        return input_tokens * input_cost + output_tokens * output_cost
+        if not input_cost and not output_cost:
+            if input_tokens or output_tokens or cache_read_tokens or cache_write_tokens:
+                _warn_unknown_acp_pricing(model)
+            return 0.0
+        cache_read_cost = info.get("cache_read_input_token_cost", input_cost)
+        cache_write_cost = info.get("cache_creation_input_token_cost", input_cost)
+        return (
+            input_tokens * input_cost
+            + output_tokens * output_cost
+            + cache_read_tokens * cache_read_cost
+            + cache_write_tokens * cache_write_cost
+            + reasoning_tokens * output_cost
+        )
     except Exception:
         return 0.0
 
@@ -2269,21 +2351,32 @@ class ACPAgent(AgentBase):
         # -- Cost recording ---------------------------------------------------
         # claude-agent-acp, codex-acp: report cost via UsageUpdate notification
         # gemini-cli: does not send UsageUpdate (cost derived from tokens below)
-        cost_recorded = False
+        # A reported cost is the agent's word even when it did not move: a
+        # turn that cost nothing more must not get an estimate on top.
         if usage_update is not None and usage_update.cost is not None:
             last_cost = self._client._last_cost_by_session.get(session_id, 0.0)
             delta = usage_update.cost.amount - last_cost
             if delta > 0:
-                metrics.add_cost(delta)
-                cost_recorded = True
+                metrics.add_cost(delta, currency=usage_update.cost.currency)
             self._client._last_cost_by_session[session_id] = usage_update.cost.amount
             self._client._last_cost = usage_update.cost.amount
+
+        # Whether this session has *ever* reported provider cost (including an
+        # explicit 0). A turn that omits the cumulative update is still covered
+        # by the provider's ledger — an estimate there would double-count it —
+        # so only sessions that never reported provider cost derive from tokens.
+        provider_cost_seen = session_id in self._client._last_cost_by_session
 
         # -- Token usage recording --------------------------------------------
         input_tokens, output_tokens, cache_read, cache_write, reasoning = (
             _extract_token_usage(response)
         )
-        if input_tokens or output_tokens:
+        # Cache-only turns (0 input/output, cached read/write > 0) are real
+        # billed usage and must be recorded just like prompt/completion tokens.
+        has_token_usage = bool(
+            input_tokens or output_tokens or cache_read or cache_write or reasoning
+        )
+        if has_token_usage:
             metrics.add_token_usage(
                 prompt_tokens=input_tokens,
                 completion_tokens=output_tokens,
@@ -2299,15 +2392,20 @@ class ACPAgent(AgentBase):
         # -- Cost derivation from tokens --------------------------------------
         # gemini-cli: no UsageUpdate cost, so derive from token counts using
         # LiteLLM's model pricing database (same source the proxy uses).
-        # claude-agent-acp, codex-acp: skipped since cost_recorded is True.
-        if not cost_recorded and (input_tokens or output_tokens) and self.acp_model:
+        # claude-agent-acp, codex-acp: skipped since they reported a cost.
+        if not provider_cost_seen and has_token_usage and self.acp_model:
             cost = _estimate_cost_from_tokens(
-                self.acp_model, input_tokens, output_tokens
+                self.acp_model,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens=cache_read,
+                cache_write_tokens=cache_write,
+                reasoning_tokens=reasoning,
             )
             if cost > 0:
                 metrics.add_cost(cost)
 
-        if not cost_recorded and not input_tokens and not output_tokens:
+        if not provider_cost_seen and not has_token_usage:
             # gemini-cli currently returns response.usage=None and
             # response.field_meta=None (ACP SDK strips _meta during
             # serialization). Tracked in google-gemini/gemini-cli#24280.
@@ -2807,7 +2905,7 @@ class ACPAgent(AgentBase):
         )
         package_args = [arg for package in packages for arg in ("--package", package)]
         process = await asyncio.create_subprocess_exec(
-            "npx",
+            _spawnable("npx", env),
             "--yes",
             "--prefer-offline",
             *package_args,
@@ -2822,18 +2920,22 @@ class ACPAgent(AgentBase):
             stderr=asyncio.subprocess.DEVNULL,
         )
         try:
-            await asyncio.wait_for(process.wait(), timeout=_ACP_NPX_CACHE_WARM_TIMEOUT)
-        except TimeoutError as exc:
-            process.kill()
-            await process.wait()
+            returncode = await asyncio.wait_for(
+                process.wait(), timeout=_ACP_NPX_CACHE_WARM_TIMEOUT
+            )
+        except (TimeoutError, asyncio.CancelledError) as exc:
+            if process.returncode is None:
+                await _stop_npx_cache_warm(process)
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             raise RuntimeError(
                 "ACP provider cache warm timed out after "
                 f"{_ACP_NPX_CACHE_WARM_TIMEOUT:.0f}s for {provider_key}"
             ) from exc
-        if process.returncode:
+        if returncode:
             raise RuntimeError(
                 f"ACP provider cache warm failed for {provider_key} "
-                f"(exit code {process.returncode})"
+                f"(exit code {returncode})"
             )
 
     def _isolate_acp_data_dir(
@@ -2883,6 +2985,8 @@ class ACPAgent(AgentBase):
         data_dir = self._acp_file_secret_dir(state, provider.key)
         data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         env[env_var] = str(data_dir)
+        if _WINDOWS and env_var == "HOME":
+            env["USERPROFILE"] = str(data_dir)
 
     def _resolved_provider(self) -> ACPProviderInfo | None:
         """The provider this agent runs, preferring the authoritative key.
@@ -3311,7 +3415,7 @@ class ACPAgent(AgentBase):
                 {"start_new_session": True} if start_new_session else {}
             )
             process = await asyncio.create_subprocess_exec(
-                command,
+                _spawnable(command, env),
                 *args,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,

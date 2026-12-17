@@ -76,6 +76,11 @@ interface AgentProfileBase {
    * default strategy.
    */
   sandbox_grouping_strategy?: string | null;
+  /**
+   * How much of the host's API the credentials inside a new sandbox may use.
+   * The values are the host's own; `null` or absent = the host's default level.
+   */
+  sandbox_permission_level?: string | null;
 }
 
 /** `agent_kind="openhands"` variant — references an LLM profile by name. */
