@@ -1929,6 +1929,9 @@ class ACPAgent(AgentBase):
     _stdout_filter_task: Any = PrivateAttr(default=None)  # asyncio.Task
     _stderr_log_task: Any = PrivateAttr(default=None)  # asyncio.Task
     _closed: bool = PrivateAttr(default=False)
+    # Set together with ``_closed`` so a retry backoff wakes on ``close()``
+    # instead of sleeping out the full delay before noticing teardown.
+    _closed_event: threading.Event = PrivateAttr(default_factory=threading.Event)
     _working_dir: str = PrivateAttr(default="")
     _agent_name: str = PrivateAttr(
         default=""
@@ -2269,6 +2272,27 @@ class ACPAgent(AgentBase):
                 "ACP agent was closed while a prompt was in flight"
             )
         return executor
+
+    def _wait_for_retry(self, delay: float) -> bool:
+        """Wait out a retry backoff, waking early if :meth:`close` runs.
+
+        Returns ``True`` when the agent was closed during (or before) the
+        wait. Without this, a ``close()`` landing in the backoff still waits
+        the full delay before the next attempt notices ``_closed``.
+        """
+        self._closed_event.wait(delay)
+        return self._closed
+
+    async def _await_retry_delay(self, delay: float) -> bool:
+        """Async counterpart of :meth:`_wait_for_retry`.
+
+        ``close()`` is synchronous and may run on another thread, so the
+        thread event is awaited off-loop to stay wakeable from any thread.
+        Returns ``True`` when the agent was closed during (or before) the wait.
+        """
+        if self._closed_event.is_set():
+            return True
+        return await asyncio.to_thread(self._closed_event.wait, delay)
 
     def get_all_llms(self) -> Generator[LLM]:
         yield self.llm
@@ -4068,7 +4092,10 @@ class ACPAgent(AgentBase):
                             delay,
                             e,
                         )
-                        time.sleep(delay)
+                        if self._wait_for_retry(delay):
+                            raise ACPAgentClosedError(
+                                "ACP agent was closed while waiting to retry a prompt"
+                            ) from e
                         self._cancel_inflight_tool_calls()
                         if self._stream is not None:
                             self._stream.new_attempt()
@@ -4101,7 +4128,10 @@ class ACPAgent(AgentBase):
                             e.code,
                             e,
                         )
-                        time.sleep(delay)
+                        if self._wait_for_retry(delay):
+                            raise ACPAgentClosedError(
+                                "ACP agent was closed while waiting to retry a prompt"
+                            ) from e
                         self._cancel_inflight_tool_calls()
                         if self._stream is not None:
                             self._stream.new_attempt()
@@ -4261,7 +4291,10 @@ class ACPAgent(AgentBase):
                             delay,
                             e,
                         )
-                        await asyncio.sleep(delay)
+                        if await self._await_retry_delay(delay):
+                            raise ACPAgentClosedError(
+                                "ACP agent was closed while waiting to retry a prompt"
+                            ) from e
                         self._cancel_inflight_tool_calls()
                         if self._stream is not None:
                             self._stream.new_attempt()
@@ -4291,7 +4324,10 @@ class ACPAgent(AgentBase):
                             e.code,
                             e,
                         )
-                        await asyncio.sleep(delay)
+                        if await self._await_retry_delay(delay):
+                            raise ACPAgentClosedError(
+                                "ACP agent was closed while waiting to retry a prompt"
+                            ) from e
                         self._cancel_inflight_tool_calls()
                         if self._stream is not None:
                             self._stream.new_attempt()
@@ -4590,6 +4626,7 @@ class ACPAgent(AgentBase):
                 if self._closed and not self._file_credential_lifecycles:
                     return
                 self._closed = True
+                self._closed_event.set()
             failures = self._shutdown_runtime(discard_bindings=True)
             if not self._has_runtime_resources():
                 self._unregister_atexit_cleanup()
@@ -4696,6 +4733,7 @@ class ACPAgent(AgentBase):
                 self._file_credential_lifecycles = {}
                 self._file_credential_bindings = {}
                 self._closed = True
+                self._closed_event.set()
 
     def __del__(self) -> None:
         try:

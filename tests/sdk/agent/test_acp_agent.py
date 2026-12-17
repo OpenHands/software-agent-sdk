@@ -4528,7 +4528,7 @@ class TestACPCancelInflightToolCalls:
         mock_executor.run_async = _fake_run_async
         agent._executor = mock_executor
 
-        with patch("openhands.sdk.agent.acp_agent.time.sleep"):
+        with patch.object(ACPAgent, "_wait_for_retry", return_value=False):
             agent.step(conversation, on_event=events.append)
 
         assert call_count == 2
@@ -6007,7 +6007,7 @@ class TestACPPromptRetry:
         mock_executor.run_async = _fake_run_async
         agent._executor = mock_executor
 
-        with patch("openhands.sdk.agent.acp_agent.time.sleep"):
+        with patch.object(ACPAgent, "_wait_for_retry", return_value=False):
             agent.step(conversation, on_event=events.append)
 
         assert call_count == 2
@@ -6095,7 +6095,7 @@ class TestACPPromptRetry:
         mock_executor.run_async = _fake_run_async
         agent._executor = mock_executor
 
-        with patch("openhands.sdk.agent.acp_agent.time.sleep"):
+        with patch.object(ACPAgent, "_wait_for_retry", return_value=False):
             with pytest.raises(ConnectionError, match="Persistent connection failure"):
                 agent.step(conversation, on_event=events.append)
 
@@ -6129,7 +6129,7 @@ class TestACPPromptRetry:
         mock_executor.run_async = _fake_run_async
         agent._executor = mock_executor
 
-        with patch("openhands.sdk.agent.acp_agent.time.sleep"):
+        with patch.object(ACPAgent, "_wait_for_retry", return_value=False):
             agent.step(conversation, on_event=events.append)
 
         assert call_count == 2
@@ -6194,7 +6194,7 @@ class TestACPPromptRetry:
         mock_executor.run_async = _fake_run_async
         agent._executor = mock_executor
 
-        with patch("openhands.sdk.agent.acp_agent.time.sleep"):
+        with patch.object(ACPAgent, "_wait_for_retry", return_value=False):
             with pytest.raises(ACPRequestError, match="Internal Server Error"):
                 agent.step(conversation, on_event=events.append)
 
@@ -6233,12 +6233,79 @@ class TestACPPromptRetry:
         mock_executor.run_async = _fake_run_async
         agent._executor = mock_executor
 
-        with patch("openhands.sdk.agent.acp_agent.time.sleep") as mock_sleep:
+        with patch.object(ACPAgent, "_wait_for_retry") as mock_wait:
             with pytest.raises(ACPAgentClosedError):
                 agent.step(conversation, on_event=events.append)
 
         assert call_count == 1
-        mock_sleep.assert_not_called()
+        mock_wait.assert_not_called()
+        assert conversation.state.execution_status == ConversationExecutionStatus.ERROR
+        assert [e.code for e in events if isinstance(e, ConversationErrorEvent)] == [
+            "ACPAgentClosed"
+        ]
+
+    def test_close_during_retry_backoff_aborts_immediately(self, tmp_path):
+        """``close()`` during backoff wakes the wait instead of sleeping out.
+
+        With a 30 s retry delay configured, a close landing between attempts
+        must finish the turn immediately rather than waiting for the delay to
+        elapse before the next attempt notices teardown.
+        """
+        agent = _make_agent()
+        conversation = self._make_conversation_with_message(tmp_path)
+        events: list = []
+
+        mock_client = _OpenHandsACPBridge()
+        agent._client = mock_client
+        agent._conn = MagicMock()
+        agent._session_id = "test-session"
+
+        call_count = 0
+
+        def _fake_run_async(_coro, **_kwargs):
+            nonlocal call_count
+            # ``close()`` also routes conn.close through run_async; only the
+            # prompt attempts count as retry attempts.
+            if getattr(_coro, "__name__", "") == "_prompt":
+                call_count += 1
+                raise ConnectionError("Connection reset by peer")
+            return None
+
+        mock_executor = MagicMock()
+        mock_executor.run_async = _fake_run_async
+        agent._executor = mock_executor
+
+        real_wait = agent._wait_for_retry
+        in_backoff = threading.Event()
+        errors: list[BaseException] = []
+
+        def _signalling_wait(delay):
+            in_backoff.set()
+            return real_wait(delay)
+
+        def _run():
+            try:
+                agent.step(conversation, on_event=events.append)
+            except BaseException as exc:  # noqa: BLE001 - asserted below
+                errors.append(exc)
+
+        with (
+            patch.object(ACPAgent, "_wait_for_retry", side_effect=_signalling_wait),
+            patch("openhands.sdk.agent.acp_agent._ACP_PROMPT_RETRY_DELAYS", (30.0,)),
+        ):
+            worker = threading.Thread(target=_run, daemon=True)
+            worker.start()
+            assert in_backoff.wait(5.0), "prompt never reached retry backoff"
+            started = time.monotonic()
+            agent.close()
+            worker.join(timeout=5.0)
+            elapsed = time.monotonic() - started
+
+        assert not worker.is_alive()
+        assert elapsed < 5.0
+        assert call_count == 1
+        assert len(errors) == 1
+        assert isinstance(errors[0], ACPAgentClosedError)
         assert conversation.state.execution_status == ConversationExecutionStatus.ERROR
         assert [e.code for e in events if isinstance(e, ConversationErrorEvent)] == [
             "ACPAgentClosed"
@@ -6306,6 +6373,59 @@ class TestACPPromptRetry:
 
         assert call_count == 1
         assert conversation.state.execution_status == ConversationExecutionStatus.ERROR
+
+    def test_close_during_astep_retry_backoff_aborts_immediately(self, tmp_path):
+        """Async retry backoff wakes on close instead of sleeping out the delay."""
+        agent = _make_agent()
+        conversation = self._make_conversation_with_message(tmp_path)
+        events: list = []
+
+        mock_client = _OpenHandsACPBridge()
+        agent._client = mock_client
+        agent._conn = MagicMock()
+        agent._session_id = "test-session"
+
+        class _FailingPortal:
+            def start_task_soon(self, fn, *args):  # noqa: ANN001, ANN202
+                failed: Future = Future()
+                failed.set_exception(ConnectionError("Connection reset by peer"))
+                return failed
+
+        mock_executor = MagicMock()
+        mock_executor.portal = _FailingPortal()
+        agent._executor = mock_executor
+
+        real_wait = agent._await_retry_delay
+        entered: list[asyncio.Event] = []
+
+        async def _run():
+            entered.append(asyncio.Event())
+
+            async def _signalling_wait(delay):
+                entered[0].set()
+                return await real_wait(delay)
+
+            with patch.object(
+                ACPAgent, "_await_retry_delay", side_effect=_signalling_wait
+            ):
+                task = asyncio.create_task(
+                    agent.astep(conversation, on_event=events.append)
+                )
+                await asyncio.wait_for(entered[0].wait(), 5.0)
+                started = time.monotonic()
+                agent.close()
+                with pytest.raises(ACPAgentClosedError):
+                    await task
+                return time.monotonic() - started
+
+        with patch("openhands.sdk.agent.acp_agent._ACP_PROMPT_RETRY_DELAYS", (30.0,)):
+            elapsed = asyncio.run(_run())
+
+        assert elapsed < 5.0
+        assert conversation.state.execution_status == ConversationExecutionStatus.ERROR
+        assert [e.code for e in events if isinstance(e, ConversationErrorEvent)] == [
+            "ACPAgentClosed"
+        ]
 
     def test_astep_reports_closed_agent_when_teardown_lands_between_retries(
         self, tmp_path
