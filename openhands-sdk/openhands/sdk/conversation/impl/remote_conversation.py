@@ -94,6 +94,7 @@ logger = get_logger(__name__)
 
 CONVERSATIONS_PATH = "/api/conversations"
 FATAL_WS_CLOSE_CODES = frozenset({4001, 4004})
+_STORAGE_FULL_WS_CLOSE_CODE = 4507
 _WEBSOCKET_MAX_MESSAGE_SIZE: Final = 16 * 1024 * 1024
 
 
@@ -337,6 +338,15 @@ class WebSocketCallbackClient:
                         "WebSocket message too big (close code 1009) for conversation "
                         f"{self.conversation_id}; the SDK receive limit is "
                         f"{_WEBSOCKET_MAX_MESSAGE_SIZE} bytes."
+                    )
+                    logger.error(self.failure_reason)
+                    self._stop.set()
+                    break
+                if _websocket_close_code(exc) == _STORAGE_FULL_WS_CLOSE_CODE:
+                    self.failure_reason = (
+                        "Agent server storage is full (close code "
+                        f"{_STORAGE_FULL_WS_CLOSE_CODE}); cannot open conversation "
+                        f"{self.conversation_id}."
                     )
                     logger.error(self.failure_reason)
                     self._stop.set()
@@ -1523,8 +1533,9 @@ class RemoteConversation(BaseConversation):
 
         Raises:
             ConversationRunError: If the run fails, the conversation disappears,
-                or the wait times out. Transient network errors, 429s, and 5xx
-                responses are retried until timeout.
+                the server's storage is full, or the wait times out. Transient
+                network errors, 429s, and other 5xx responses are retried until
+                timeout.
         """
         start_time = time.monotonic()
         terminal_poll_count = 0
@@ -1685,6 +1696,13 @@ class RemoteConversation(BaseConversation):
                     RuntimeError(
                         "Remote conversation not found (404). "
                         "The runtime may have been deleted."
+                    ),
+                ) from exc
+            if status_code == httpx.codes.INSUFFICIENT_STORAGE:
+                raise ConversationRunError(
+                    self._id,
+                    RuntimeError(
+                        f"Agent server storage is full ({status_code} {reason})."
                     ),
                 ) from exc
             if 400 <= status_code < 500 and status_code != 429:

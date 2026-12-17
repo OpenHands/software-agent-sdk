@@ -37,12 +37,14 @@ from openhands.agent_server.session_protocol import (
     TransientFrame,
 )
 from openhands.agent_server.sockets import (
+    STORAGE_FULL_WS_CLOSE_CODE,
     _accept_authenticated_websocket,
     _close_subscribed_websocket,
     _is_auth_control_message,
     _is_websocket_connected,
     _safe_close_websocket,
 )
+from openhands.agent_server.utils import STORAGE_FULL_DETAIL, is_storage_full
 from openhands.sdk import Event, Message
 from openhands.sdk.agent.stream_context import (
     StreamAborted,
@@ -428,6 +430,14 @@ async def session_socket(
     except CredentialBindingActivationRequired:
         await _safe_close_websocket(
             websocket, code=1013, reason="credential_binding_activation_required"
+        )
+        return
+    except OSError as e:
+        if not is_storage_full(e):
+            raise
+        logger.warning("session_socket_storage_full: %s %s", conversation_id, e)
+        await _safe_close_websocket(
+            websocket, code=STORAGE_FULL_WS_CLOSE_CODE, reason=STORAGE_FULL_DETAIL
         )
         return
     if event_service is None:

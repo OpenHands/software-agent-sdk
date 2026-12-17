@@ -127,10 +127,10 @@ from openhands.agent_server.telemetry.models import (
 from openhands.agent_server.telemetry.sanitizer import normalize_exception
 from openhands.agent_server.tool_preload_service import ToolPreloadService
 from openhands.agent_server.tool_router import tool_router
-from openhands.agent_server.utils import is_storage_full
+from openhands.agent_server.utils import STORAGE_FULL_DETAIL, is_storage_full
 from openhands.agent_server.vscode_router import vscode_router
 from openhands.agent_server.workspaces_router import workspaces_router
-from openhands.sdk.errors import DomainError
+from openhands.sdk.errors import DomainError, OperationFailed
 from openhands.sdk.logger import DEBUG, get_logger
 from openhands.sdk.tool.registry import seal_tool_catalog, unseal_tool_catalog
 from openhands.sdk.utils.redact import sanitize_dict
@@ -850,7 +850,11 @@ def _sanitize_validation_errors(errors: Sequence[Any]) -> list[dict]:
 
 
 async def _domain_error_handler(request: Request, exc: DomainError) -> JSONResponse:
-    """Map a domain error to its status from ``ERROR_STATUS``, the only map."""
+    """Map a domain error to its status from ``ERROR_STATUS``; full storage is 507."""
+    if isinstance(exc, OperationFailed) and is_storage_full(exc):
+        return _error_response(
+            request, HTTPException(507, STORAGE_FULL_DETAIL), {}, show_detail=True
+        )
     headers = {"Retry-After": exc.retry_after} if exc.retry_after else {}
     if isinstance(exc, GatewayTimeout):
         headers["x-should-retry"] = "true" if exc.retry_safe else "false"
@@ -949,11 +953,7 @@ def _add_exception_handlers(api: FastAPI) -> None:
         storage_full = is_storage_full(exc)
         status_code = 507 if storage_full else 500
         content = {
-            "detail": (
-                "Insufficient storage: the server has run out of disk space"
-                if storage_full
-                else "Internal Server Error"
-            ),
+            "detail": STORAGE_FULL_DETAIL if storage_full else "Internal Server Error",
             "exception": str(exc),
             "error_id": error_id,
         }

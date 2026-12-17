@@ -14,6 +14,7 @@ from pydantic import PlainSerializer
 logger = logging.getLogger(__name__)
 
 _STORAGE_FULL_ERRNOS = frozenset({errno.ENOSPC, errno.EDQUOT})
+STORAGE_FULL_DETAIL = "Insufficient storage: the server has run out of disk space"
 
 
 def is_storage_full(exc: BaseException) -> bool:
