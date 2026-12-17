@@ -6694,6 +6694,75 @@ class TestRecordUsageDerivedCost:
             1000 * 5e-07 + 500 * 3e-06
         )
 
+    def test_missing_cost_update_after_provider_cost_does_not_derive(self):
+        """A turn that omits UsageUpdate.cost must not add a token estimate.
+
+        Provider cost is cumulative, so once a session has reported cost, an
+        omitted update is still covered by the provider's ledger. Deriving
+        from tokens on that turn and again on the next cumulative update
+        double-counts it (1.00 -> 1.0305 -> 1.2805 instead of 1.25).
+        """
+        agent = self._make_agent_with_pricing()
+        mock_cost_map = {
+            "priced-model": {
+                "input_cost_per_token": 5e-07,
+                "output_cost_per_token": 3e-06,
+            }
+        }
+        mock_litellm = MagicMock()
+        mock_litellm.model_cost = mock_cost_map
+
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            agent._record_usage(
+                self._make_response(),
+                "sess-gap",
+                usage_update=self._make_usage_update(1.0),
+            )
+            # Turn 2 omits the cumulative cost update but reports tokens.
+            agent._record_usage(
+                self._make_response(),
+                "sess-gap",
+                usage_update=None,
+            )
+            assert agent.llm.metrics.accumulated_cost == pytest.approx(1.0)
+
+            # Turn 3 resumes the cumulative ledger: only the delta is added.
+            agent._record_usage(
+                self._make_response(),
+                "sess-gap",
+                usage_update=self._make_usage_update(1.25),
+            )
+
+        assert agent.llm.metrics.accumulated_cost == pytest.approx(1.25)
+
+    def test_cache_only_response_records_tokens_and_derived_cost(self):
+        """A cache-only turn is billed usage even with 0 input/output tokens."""
+        agent = self._make_agent_with_pricing()
+        response = self._make_response(input_tokens=0, output_tokens=0)
+        response.usage.cached_read_tokens = 8000
+        response.usage.cached_write_tokens = 100
+        mock_cost_map = {
+            "priced-model": {
+                "input_cost_per_token": 5e-07,
+                "output_cost_per_token": 3e-06,
+                "cache_read_input_token_cost": 1e-07,
+                "cache_creation_input_token_cost": 6e-07,
+            }
+        }
+        mock_litellm = MagicMock()
+        mock_litellm.model_cost = mock_cost_map
+
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            agent._record_usage(response, "sess-cache", usage_update=None)
+
+        usage = agent.llm.metrics.accumulated_token_usage
+        assert usage is not None
+        assert usage.cache_read_tokens == 8000
+        assert usage.cache_write_tokens == 100
+        assert agent.llm.metrics.accumulated_cost == pytest.approx(
+            8000 * 1e-07 + 100 * 6e-07
+        )
+
     def test_derived_estimate_prices_cache_buckets(self):
         """The derived path forwards the cache/thought buckets it extracted."""
         agent = self._make_agent_with_pricing()

@@ -2353,9 +2353,7 @@ class ACPAgent(AgentBase):
         # gemini-cli: does not send UsageUpdate (cost derived from tokens below)
         # A reported cost is the agent's word even when it did not move: a
         # turn that cost nothing more must not get an estimate on top.
-        cost_recorded = False
         if usage_update is not None and usage_update.cost is not None:
-            cost_recorded = True
             last_cost = self._client._last_cost_by_session.get(session_id, 0.0)
             delta = usage_update.cost.amount - last_cost
             if delta > 0:
@@ -2363,11 +2361,22 @@ class ACPAgent(AgentBase):
             self._client._last_cost_by_session[session_id] = usage_update.cost.amount
             self._client._last_cost = usage_update.cost.amount
 
+        # Whether this session has *ever* reported provider cost (including an
+        # explicit 0). A turn that omits the cumulative update is still covered
+        # by the provider's ledger — an estimate there would double-count it —
+        # so only sessions that never reported provider cost derive from tokens.
+        provider_cost_seen = session_id in self._client._last_cost_by_session
+
         # -- Token usage recording --------------------------------------------
         input_tokens, output_tokens, cache_read, cache_write, reasoning = (
             _extract_token_usage(response)
         )
-        if input_tokens or output_tokens:
+        # Cache-only turns (0 input/output, cached read/write > 0) are real
+        # billed usage and must be recorded just like prompt/completion tokens.
+        has_token_usage = bool(
+            input_tokens or output_tokens or cache_read or cache_write or reasoning
+        )
+        if has_token_usage:
             metrics.add_token_usage(
                 prompt_tokens=input_tokens,
                 completion_tokens=output_tokens,
@@ -2384,7 +2393,7 @@ class ACPAgent(AgentBase):
         # gemini-cli: no UsageUpdate cost, so derive from token counts using
         # LiteLLM's model pricing database (same source the proxy uses).
         # claude-agent-acp, codex-acp: skipped since they reported a cost.
-        if not cost_recorded and (input_tokens or output_tokens) and self.acp_model:
+        if not provider_cost_seen and has_token_usage and self.acp_model:
             cost = _estimate_cost_from_tokens(
                 self.acp_model,
                 input_tokens,
@@ -2396,7 +2405,7 @@ class ACPAgent(AgentBase):
             if cost > 0:
                 metrics.add_cost(cost)
 
-        if not cost_recorded and not input_tokens and not output_tokens:
+        if not provider_cost_seen and not has_token_usage:
             # gemini-cli currently returns response.usage=None and
             # response.field_meta=None (ACP SDK strips _meta during
             # serialization). Tracked in google-gemini/gemini-cli#24280.
