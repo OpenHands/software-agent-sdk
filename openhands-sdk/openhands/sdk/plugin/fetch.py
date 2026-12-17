@@ -13,6 +13,7 @@ from pathlib import Path
 from openhands.sdk.extensions.fetch import (
     ExtensionFetchError,
     SourceType,
+    TransientExtensionFetchError,
     fetch_with_resolution as _ext_fetch_with_resolution,
     parse_extension_source,
 )
@@ -27,6 +28,10 @@ _FULL_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
 class PluginFetchError(Exception):
     """Raised when fetching a plugin fails."""
+
+
+class TransientPluginFetchError(PluginFetchError):
+    """A temporary failure fetching a plugin source."""
 
 
 def _cached_pinned_plugin(
@@ -142,4 +147,9 @@ def fetch_plugin_with_resolution(
     except ExtensionFetchError as exc:
         msg = re.sub(r"\bextension\b", "plugin", str(exc))
         msg = re.sub(r"\bExtension\b", "Plugin", msg)
-        raise PluginFetchError(msg) from exc
+        error_type = (
+            TransientPluginFetchError
+            if isinstance(exc, TransientExtensionFetchError)
+            else PluginFetchError
+        )
+        raise error_type(msg) from exc

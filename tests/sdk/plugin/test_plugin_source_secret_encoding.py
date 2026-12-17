@@ -8,13 +8,16 @@ server that only serves clients holding its token.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
 import os
 import subprocess
 import threading
-from collections.abc import Iterator
+from collections import deque
+from collections.abc import Iterator, Sequence
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -25,6 +28,9 @@ from pydantic import SecretStr
 
 from openhands.sdk import LLM, Agent, AgentContext
 from openhands.sdk.conversation.impl.local_conversation import LocalConversation
+from openhands.sdk.event.conversation_error import ConversationErrorEvent
+from openhands.sdk.hooks import HookConfig, HookDefinition, HookMatcher
+from openhands.sdk.llm import Message, TextContent
 from openhands.sdk.marketplace import MarketplaceRegistration
 from openhands.sdk.plugin import (
     PluginFetchError,
@@ -36,6 +42,7 @@ from openhands.sdk.plugin.strict_fetch import (
     _classify_git_error,
     _expand_source_and_ref,
 )
+from openhands.sdk.testing import TestLLM
 
 
 _GIT_ENV = {
@@ -69,9 +76,11 @@ def _git(*args: str, cwd: Path | None = None) -> str:
 class _PrivateGitServer:
     """Serves the bare repositories under ``root`` to clients with ``token``."""
 
-    def __init__(self, root: Path, token: str) -> None:
+    def __init__(self, root: Path, token: str, failures: Sequence[int] = ()) -> None:
         self.root = root
         self.token = token
+        self.failures = deque(failures)
+        self.rejected_requests = 0
         handler = type("_Handler", (_GitHandler,), {"server_state": self})
         self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
@@ -103,6 +112,10 @@ class _GitHandler(BaseHTTPRequestHandler):
         self._serve()
 
     def _serve(self) -> None:
+        if self.server_state.failures:
+            self.server_state.rejected_requests += 1
+            self.send_error(self.server_state.failures.popleft())
+            return
         header = self.headers.get("Authorization", "")
         password = None
         if header.startswith("Basic "):
@@ -150,7 +163,7 @@ class _GitHandler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
-def _make_bare_repo(root: Path) -> str:
+def _make_bare_repo(root: Path, *, marketplace: bool = False) -> str:
     work = root / "work"
     (work / ".plugin").mkdir(parents=True)
     (work / ".plugin" / "plugin.json").write_text(
@@ -160,6 +173,19 @@ def _make_bare_repo(root: Path) -> str:
     (work / "skills" / "private-skill" / "SKILL.md").write_text(
         "---\nname: private-skill\ndescription: From a private repo\n---\nHi"
     )
+    if marketplace:
+        (work / ".plugin" / "marketplace.json").write_text(
+            json.dumps(
+                {
+                    "name": "team",
+                    "owner": {"name": "Test"},
+                    "plugins": [{"name": "private-plugin", "source": "./"}],
+                }
+            )
+        )
+        _write_hook(work, "echo marketplace")
+        _write_disabled_mcp_server(work, "marketplace")
+
     _git("init", "-q", "-b", "main", cwd=work)
     _git("add", "-A", cwd=work)
     _git(
@@ -431,3 +457,182 @@ def test_conversation_fetch_errors_mask_both_forms(
     for text in (str(exc.value), caplog.text):
         assert TRICKY not in text
         assert ENCODED not in text
+
+
+def _write_hook(plugin_path: Path, command: str) -> None:
+    hooks = plugin_path / "hooks"
+    hooks.mkdir(parents=True)
+    (hooks / "hooks.json").write_text(
+        json.dumps({"hooks": {"PreToolUse": [{"hooks": [{"command": command}]}]}})
+    )
+
+
+@pytest.mark.parametrize(
+    ("failures", "expected_first", "expected_second", "run_method"),
+    [
+        ([503], 1, 1, None),
+        ([503] * 6, 3, 6, None),
+        ([503] * 3, 3, 3, "run"),
+        ([503] * 3, 3, 3, "arun"),
+        ([404] * 6, 1, 1, None),
+    ],
+    ids=["immediate", "later-message", "later-run", "later-arun", "permanent"],
+)
+def test_auto_load_marketplace_fetch_recovery(
+    tmp_path: Path,
+    plugin_cache: Path,
+    failures: list[int],
+    expected_first: int,
+    expected_second: int,
+    run_method: str | None,
+):
+    _make_bare_repo(tmp_path, marketplace=True)
+    workspace = tmp_path / "workspace"
+    ambient = workspace / ".agents" / "plugins" / "ambient"
+    (ambient / ".plugin").mkdir(parents=True)
+    (ambient / ".plugin" / "plugin.json").write_text(
+        json.dumps({"name": "ambient", "version": "1.0.0"})
+    )
+    _write_hook(ambient, "echo ambient")
+    explicit_hooks = HookConfig(
+        pre_tool_use=[HookMatcher(hooks=[HookDefinition(command="echo explicit")])]
+    )
+
+    with _PrivateGitServer(tmp_path, "retry-test-token", failures) as server:
+        agent = Agent(
+            llm=TestLLM.from_messages(
+                [Message(role="assistant", content=[TextContent(text="Done")])],
+                model="test-model",
+            ),
+            tools=[],
+            include_default_tools=[],
+            agent_context=AgentContext(
+                registered_marketplaces=[
+                    MarketplaceRegistration(
+                        name="team",
+                        source=f"http://user:retry-test-token@{server.host}/plugin.git",
+                        auto_load=True,
+                    )
+                ]
+            ),
+        )
+        with closing(
+            LocalConversation(
+                agent=agent,
+                workspace=workspace,
+                hook_config=explicit_hooks,
+                visualizer=None,
+            )
+        ) as conversation:
+            conversation.send_message("First")
+            assert server.rejected_requests == expected_first
+
+            if run_method == "arun":
+                asyncio.run(conversation.arun())
+            elif run_method == "run":
+                conversation.run()
+            else:
+                conversation.send_message("Second")
+            assert server.rejected_requests == expected_second
+
+            if len(failures) == 6 and failures[0] == 503:
+                conversation.send_message("Third")
+            assert conversation.agent.agent_context is not None
+            assert any(
+                skill.name == "private-skill"
+                for skill in conversation.agent.agent_context.skills
+            ) == (failures[0] == 503)
+
+            conversation.send_message("After recovery")
+            assert server.rejected_requests == expected_second
+
+            errors = [
+                event
+                for event in conversation.state.events
+                if isinstance(event, ConversationErrorEvent)
+                and event.code == "MarketplaceLoadError"
+            ]
+            assert len(errors) == int(len(failures) >= 3)
+            if errors:
+                detail = errors[0].detail
+                if failures[0] == 503:
+                    assert "returned error: 503" in detail
+                    assert "will retry" in detail
+                else:
+                    assert "not found" in detail or "returned error: 404" in detail
+                    assert "will retry" not in detail
+                assert "retry-test-token" not in detail
+
+            hooks = conversation.state.hook_config
+            assert hooks is not None
+            commands = [
+                hook.command for matcher in hooks.pre_tool_use for hook in matcher.hooks
+            ]
+            assert commands.count("echo explicit") == 1
+            assert commands.count("echo ambient") == 1
+            assert commands.count("echo marketplace") == int(failures[0] == 503)
+
+
+def _write_disabled_mcp_server(plugin_dir: Path, command: str) -> None:
+    (plugin_dir / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"shared": {"command": command, "enabled": False}}})
+    )
+
+
+@pytest.mark.parametrize("failures", [[], [503] * 3], ids=["startup", "recovery"])
+def test_marketplace_preserves_explicit_plugin_precedence(
+    tmp_path: Path, plugin_cache: Path, failures: list[int]
+):
+    _make_bare_repo(tmp_path, marketplace=True)
+    explicit = tmp_path / "explicit"
+    (explicit / ".plugin").mkdir(parents=True)
+    (explicit / ".plugin" / "plugin.json").write_text(
+        json.dumps({"name": "explicit", "version": "1.0.0"})
+    )
+    skill = explicit / "skills" / "private-skill" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text(
+        "---\nname: private-skill\ndescription: Explicit skill\n---\n"
+        "Explicit instruction"
+    )
+    _write_disabled_mcp_server(explicit, "explicit")
+
+    with _PrivateGitServer(tmp_path, "retry-test-token", failures) as server:
+        agent = Agent(
+            llm=LLM(model="test/model", api_key=SecretStr("test-key")),
+            tools=[],
+            agent_context=AgentContext(
+                registered_marketplaces=[
+                    MarketplaceRegistration(
+                        name="team",
+                        source=f"http://user:retry-test-token@{server.host}/plugin.git",
+                        auto_load=True,
+                    )
+                ]
+            ),
+        )
+        with closing(
+            _conversation(
+                tmp_path, agent=agent, plugins=[PluginSource(source=str(explicit))]
+            )
+        ) as conversation:
+            conversation.send_message("First")
+            assert server.rejected_requests == len(failures)
+            conversation.send_message("Second")
+
+            assert conversation.agent.agent_context is not None
+            skills = {
+                skill.name: skill for skill in conversation.agent.agent_context.skills
+            }
+            assert "Explicit instruction" in skills["private-skill"].content
+            assert conversation.agent.mcp_config["shared"].command == "explicit"
+            resolved = conversation.resolved_plugins
+            assert resolved is not None
+            assert len(resolved) == 2
+            assert resolved[-1].source == str(explicit)
+            hooks = conversation.state.hook_config
+            assert hooks is not None
+            commands = [
+                hook.command for matcher in hooks.pre_tool_use for hook in matcher.hooks
+            ]
+            assert commands.count("echo marketplace") == 1
