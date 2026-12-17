@@ -23,11 +23,16 @@ Usage: loop.py MODE
   ask-agent       a side question while and after the run
   structured-output  response_schema on terminal and finish
   context-overflow  context-window errors with and without a condenser
+  overflow-wordings  a real LLM's endpoint rejects the prompt with a
+                  provider's own "too long" text, under a condenser
+  multiline-args  native tool-call arguments with a raw newline inside a
+                  value, compact and pretty-printed
 """
 
 import asyncio
 import base64
 import io
+import json
 import sys
 import threading
 import time
@@ -884,6 +889,130 @@ elif mode == "context-overflow":
         LLMSummarizingCondenser(llm=summarizer, max_size=40, keep_first=1)
     )
     out["without_condenser"] = overflow_run(None)
+
+elif mode == "overflow-wordings":
+    # A real LLM against a local endpoint whose first answer rejects the prompt
+    # with a provider's own "too long" text; a condenser that handles requests.
+    from openhands.sdk.context.condenser import LLMSummarizingCondenser
+    from openhands.sdk.event import CondensationRequest
+
+    wordings = {
+        "openai": "This model's maximum context length is 32768 tokens. However, "
+        "your messages resulted in 35000 tokens. Please reduce the length of the "
+        "messages.",
+        "dashscope": "Range of input length should be [1, 129024]",
+        "deepinfra": "Requested input length 600010 exceeds maximum input length "
+        "131071",
+    }
+    for name, wording in wordings.items():
+        script = [{"status": 400, "message": wording}, {"finish": "fits now"}]
+        with FakeProvider(script) as server:
+            llm = LLM(
+                model="openai/gpt-4o-mini",
+                base_url=server.url,
+                api_key=SecretStr("sk-test"),
+                usage_id="agent",
+                num_retries=1,
+            )
+            summarizer = make_llm(
+                [{"text": "Summary of earlier work."}] * 3, usage_id="condenser"
+            )
+            agent = Agent(
+                llm=llm,
+                tools=[],
+                condenser=LLMSummarizingCondenser(
+                    llm=summarizer, max_size=40, keep_first=1
+                ),
+            )
+            conversation = conversation_for(agent)
+            conversation.send_message("Long task.")
+            try:
+                conversation.run()
+                raised = None
+            except Exception as exc:
+                raised = type(exc).__name__
+            out[name] = {
+                "status": conversation.state.execution_status.value,
+                "raised": raised,
+                "condensation_requests": sum(
+                    isinstance(e, CondensationRequest)
+                    for e in conversation.state.events
+                ),
+                "codes": error_codes(conversation),
+                "requests": len(server.requests),
+            }
+            conversation.close()
+
+elif mode == "multiline-args":
+    # A native tool call whose raw arguments carry a newline inside a string
+    # value, compact or pretty-printed (JSON whitespace between fields).
+    import os
+
+    from openhands.tools.file_editor import FileEditorTool
+
+    target = os.path.join(WORKSPACE, "test\n.py")
+    with open(target, "w") as f:
+        f.write("MULTILINE-PATH-CONTENT\n")
+    path_json = json.dumps(target)[1:-1].replace("\\n", "\n")  # raw newline
+    cases = {
+        "compact": '{"command": "view", "path": "' + path_json + '"}',
+        "pretty_valid": '{"command": "view",\n\t"path": ' + json.dumps(target) + "}",
+        "pretty_multiline": '{"command": "view",\n\t"path": "' + path_json + '"}',
+    }
+    for name, arguments in cases.items():
+        llm = TestLLM.from_messages(
+            [
+                Message(
+                    role="assistant",
+                    content=[TextContent(text="")],
+                    tool_calls=[
+                        MessageToolCall(
+                            id=f"call_{name}",
+                            name="file_editor",
+                            arguments=arguments,
+                            origin="completion",
+                        )
+                    ],
+                )
+            ]
+            + __import__("sdk_verify").script_messages([{"finish": "done"}]),
+            usage_id="agent",
+        )
+        conversation = conversation_for(
+            Agent(llm=llm, tools=[Tool(name=FileEditorTool.name)])
+        )
+        conversation.send_message("View the file.")
+        conversation.run()
+        events = list(conversation.state.events)
+        action = next(
+            (
+                e
+                for e in events
+                if isinstance(e, ActionEvent) and e.tool_name == "file_editor"
+            ),
+            None,
+        )
+        obs = next(
+            (
+                e
+                for e in events
+                if isinstance(e, ObservationEvent) and e.tool_name == "file_editor"
+            ),
+            None,
+        )
+        errors = [e.error for e in events if isinstance(e, AgentErrorEvent)]
+        out[name] = {
+            "status": conversation.state.execution_status.value,
+            "action_typed": bool(action and action.action is not None),
+            "path_kept": bool(
+                action and action.action is not None and action.action.path == target
+            ),
+            "saw_content": bool(
+                obs and "MULTILINE-PATH-CONTENT" in str(obs.observation.to_llm_content)
+            ),
+            "agent_errors": [e[:200] for e in errors],
+        }
+        conversation.close()
 
 else:
     raise SystemExit(f"unknown mode {mode}")

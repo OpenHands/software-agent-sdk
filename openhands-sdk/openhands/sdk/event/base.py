@@ -1,6 +1,5 @@
 import uuid
 from abc import ABC, abstractmethod
-from datetime import datetime
 from typing import TYPE_CHECKING, Annotated, ClassVar
 
 from pydantic import ConfigDict, Field, field_validator
@@ -8,6 +7,7 @@ from rich.text import Text
 
 from openhands.sdk.event.types import ROOT_PARENT_ID, EventID, SourceType
 from openhands.sdk.llm import ImageContent, Message, TextContent
+from openhands.sdk.utils.datetime import utc_now
 from openhands.sdk.utils.masking import SkipSecretMasking
 from openhands.sdk.utils.models import DiscriminatedUnionMixin
 
@@ -27,7 +27,7 @@ class Event(DiscriminatedUnionMixin, ABC):
         description="Unique event id (ULID/UUID)",
     )
     timestamp: Annotated[str, SkipSecretMasking()] = Field(
-        default_factory=lambda: datetime.now().isoformat(),
+        default_factory=lambda: utc_now().isoformat(),
         description="Event timestamp",
     )  # consistent with V1
     source: SourceType = Field(..., description="The source of this event")
@@ -126,7 +126,7 @@ class LLMConvertibleEvent(Event, ABC):
                 # This happens when function calling happens
                 batch_events: list[ActionEvent] = [event]
                 batch_errors: list[AgentErrorEvent] = []
-                response_id = event.llm_response_id
+                response_id = event.llm_batch_id
 
                 # Look ahead for related events. A call that failed validation is
                 # persisted as ActionEvent(action=None) immediately followed by its
@@ -136,14 +136,18 @@ class LLMConvertibleEvent(Event, ABC):
                     event = events[j]
                     previous = batch_events[-1]
                     if isinstance(event, ActionEvent):
-                        if event.llm_response_id != response_id:
+                        if event.llm_batch_id != response_id:
                             break
                         batch_events.append(event)
                     elif (
                         isinstance(event, AgentErrorEvent)
                         and events[j - 1] is previous
                         and previous.action is None
-                        and event.tool_call_id == previous.tool_call_id
+                        and (
+                            event.action_id == previous.id
+                            if event.action_id is not None
+                            else event.tool_call_id == previous.tool_call_id
+                        )
                     ):
                         batch_errors.append(event)
                     else:

@@ -10,7 +10,8 @@ Examples: `examples/01_standalone_sdk/36_event_json_to_openai_messages.py`
 
 ## Sub-features
 
-- `S05.event-base`: every event gets a fresh id and ISO timestamp, is frozen (assignment raises), rejects unknown fields, and rejects the reserved id `__root__`. Unit: `tests/sdk/event/test_event_immutability.py`, `tests/sdk/event/test_event_serialization.py::test_extra_fields_forbidden`, `tests/sdk/conversation/test_event_tree.py::test_event_id_cannot_equal_reserved_root_sentinel`. Example: none. Real-LLM: none.
+- `S05.event-base`: every event gets a fresh id and an ISO 8601 timestamp in UTC with an explicit offset (`...+00:00`, whatever the process time zone), is frozen (assignment raises), rejects unknown fields, and rejects the reserved id `__root__`. Unit: `tests/sdk/event/test_event_immutability.py`, `tests/sdk/event/test_event_serialization.py::test_extra_fields_forbidden`, `tests/sdk/conversation/test_event_tree.py::test_event_id_cannot_equal_reserved_root_sentinel`. Example: none. Real-LLM: none.
+- `S05.naive-stored-timestamp`: a saved event file whose `timestamp` has no UTC offset (naive, the form older event files carry) is read as the local time of the reading process and served in UTC with `+00:00`, so a reopened log holds one timestamp form; the file on disk is left as it is. Server: `F06.naive-stored-timestamp`. Unit: `tests/sdk/conversation/test_event_store.py::test_legacy_naive_timestamp_is_read_as_utc`, `::test_non_iso_timestamp_is_read_unchanged` (a timestamp that is not ISO 8601 is served unchanged). Example: none. Real-LLM: none.
 - `S05.json-roundtrip`: each event type dumps to JSON with its `kind` and `Event.model_validate_json` restores the same subclass and fields (system prompt, action, observation, message, agent error, condensation in both the current and the legacy list format, condensation request). Unit: `tests/sdk/event/test_event_serialization.py`, `tests/sdk/utils/test_discriminated_union.py`. Example: `examples/01_standalone_sdk/36_event_json_to_openai_messages.py`. Real-LLM: none.
 - `S05.to-llm-message`: each `LLMConvertibleEvent` turns into one `Message` with the right role; an `ActionEvent` whose `action` is `None` (non-executable) still round-trips and matches its observation. Unit: `tests/sdk/event/test_events_to_messages.py`, `tests/sdk/event/test_non_executable_action_event.py`. Example: `examples/01_standalone_sdk/06_interactive_terminal_w_reasoning.py`. Real-LLM: none.
 - `S05.events-to-messages`: `events_to_messages` merges `ActionEvent`s sharing an `llm_response_id` into one assistant message (keeping the first event's reasoning and Responses reasoning item), merges consecutive plain user messages (not ones with tool calls, a tool call id or a name), and merges a condensation summary into the adjacent user message. A call of the batch that failed argument validation (an `ActionEvent` with no action, followed by its `AgentErrorEvent`, between sibling actions) does not split it: the batch stays one assistant message carrying every call, and the error becomes that call's tool result next to its siblings' results, so a saved history with such a batch reopens into a request providers accept. Unit: `tests/sdk/event/test_events_to_messages.py`, `tests/cross/test_validation_error_batch_resume.py`. Example: `examples/01_standalone_sdk/36_event_json_to_openai_messages.py`. Real-LLM: `tests/integration/tests/a01_unmatched_tool_use.py` through `a08_parallel_wrong_order.py` (API compliance of the produced history).
@@ -34,7 +35,7 @@ Examples: `examples/01_standalone_sdk/36_event_json_to_openai_messages.py`
 - `from openhands.sdk.event import Event, LLMConvertibleEvent, MessageEvent, ActionEvent, ObservationEvent, SystemPromptEvent, ...`; `Event.model_validate_json(path.read_text())`: `S05.event-base`, `S05.json-roundtrip`.
 - `event.to_llm_message()` and `LLMConvertibleEvent.events_to_messages([...])`: `S05.to-llm-message`, `S05.events-to-messages`, `S05.system-prompt-blocks`.
 - `llm.format_messages_for_llm(messages)`, `llm.format_messages_for_responses(messages)`, `llm.uses_responses_api()`: `S05.openai-format`.
-- `conversation.state.events` (an `EventLog`, a `Sequence[Event]`), `Conversation(callbacks=[fn])` receiving each event, and the files `<persistence_dir>/<id.hex>/events/event-NNNNN-<event_id>.json`: `S05.event-log-*`, `S05.event-cache`, `S05.event-tree`.
+- `conversation.state.events` (an `EventLog`, a `Sequence[Event]`), `Conversation(callbacks=[fn])` receiving each event, and the files `<persistence_dir>/<id.hex>/events/event-NNNNN-<event_id>.json`: `S05.event-log-*`, `S05.event-cache`, `S05.event-tree`, `S05.naive-stored-timestamp`.
 - `ConversationState.get_unmatched_actions(events)`: `S05.unmatched-actions`.
 - `event.visualize` (a Rich `Text`), `str(event)`: `S05.visualize`.
 - `openhands.sdk.event.resume_transcript.render_resume_transcript`: `S05.resume-transcript`. `openhands.sdk.event.error_classification.classify_error`: `S05.error-classification`.
@@ -77,6 +78,18 @@ Preconditions:
     --check view_cuts_inside_batch eq 0
   ```
   One assistant message carries all three calls and is followed by their three tool messages (the validation error is one of them), and every call is answered before the next assistant turn. The view offers no condensation cut inside the batch (`S06.view-atomicity`).
+- **Timestamps in a non-UTC time zone (`S05.event-base`, `S05.naive-stored-timestamp`).** A program running with `TZ=Asia/Kolkata` (UTC+05:30, so local time and UTC differ) builds a fresh event and reads a finished conversation's saved events; it then rewrites one saved message event with the same instant as naive local wall-clock time and reopens the conversation.
+  ```sh
+  export SDK_VERIFY_RUN=$(control-sdk new --field run)
+  CID=$(control-sdk conversation new --script S05/write_and_read.json --field id)
+  control-sdk conversation send "$CID" --text "Write notes.txt" --run --check execution_status eq finished
+  control-sdk program S05/timestamps --arg "$CID" --arg Asia/Kolkata \
+    --check local_offset_hours eq 5.5 --check fresh_tz_utc eq true --check fresh_timestamp matches '[+]00:00$' \
+    --check saved_events eq 10 --check saved_all_utc eq true \
+    --check naive_written not-contains + --check naive_on_disk eq true \
+    --check served_timestamp matches '[+]00:00$' --check served_same_instant_utc eq true
+  ```
+  Expected: the fresh event and all ten saved events carry UTC timestamps ending in `+00:00` although the process is five and a half hours ahead of UTC; the event rewritten as naive Kolkata time stays naive on disk (its wall-clock time five and a half hours after the original) and is served by the reopened log as the original UTC timestamp, so the naive value was read as local time.
 - **Control-flow and telemetry events (`S05.error-classification`, `S05.streaming-delta`, `S05.completion-log-event`).** A scripted authentication failure ends the run with a classified `ConversationErrorEvent`; the other event types round-trip.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)
@@ -177,6 +190,7 @@ Preconditions:
 - Example 36 sets `LOG_JSON`, `LOG_TO_FILE`, `LOG_DIR` and `LOG_LEVEL` with `setdefault` before importing the SDK; values already in your environment win, so a stale `LOG_DIR` sends the logs elsewhere.
 - The formatted payload is logged, not printed: with `LOG_JSON=true` it lands in the JSON log under the example's log dir, so look there rather than at stdout.
 - Which branch example 36 takes depends on `llm.uses_responses_api()`: `LLM(api_mode=...)` when set, otherwise whether the model's feature table lists Responses support. Run it with two models to cover both formatters.
+- Event timestamps are UTC strings with `+00:00`; compare them as datetimes, not as strings, when one side may come from elsewhere (an old event file read with `Event.model_validate_json` directly keeps its naive value; only the `EventLog` converts it).
 - Events are frozen: code that tries to edit an event in a callback raises a pydantic validation error. Build a new event instead.
 - `events_to_messages` asserts that parallel `ActionEvent`s after the first in a batch have empty `thought`; hand-built event lists that break this raise `AssertionError` (`test_assertion_error_for_non_empty_thought_in_parallel_calls`).
 - Unknown `kind` values (an event class from a module that is not imported) fail deserialization; import custom event or tool modules before loading old event files.

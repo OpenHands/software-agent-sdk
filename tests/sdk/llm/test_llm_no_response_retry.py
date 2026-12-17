@@ -1,11 +1,17 @@
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
+import httpx
 import pytest
 from litellm.responses.streaming_iterator import (
     ResponsesAPIStreamingIterator,
     SyncResponsesAPIStreamingIterator,
 )
-from litellm.types.llms.openai import ResponsesAPIResponse
+from litellm.types.llms.openai import (
+    ResponseAPIUsage,
+    ResponseCompletedEvent,
+    ResponsesAPIResponse,
+    ResponsesAPIStreamEvents,
+)
 from litellm.types.utils import (
     Choices,
     Delta,
@@ -614,6 +620,52 @@ class _FakeAsyncStreamIterator(ResponsesAPIStreamingIterator):
         if not self._events:
             raise StopAsyncIteration
         return self._events.pop(0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(("header", "cost"), [(None, 0.23), ("nan", 0.04), ("0", 0)])
+async def test_responses_stream_cost_uses_the_successful_attempt_wire_header(
+    monkeypatch, use_async, header, cost
+):
+    llm = LLM(
+        model="gpt-4o",
+        api_key="test_key",
+        num_retries=2,
+        retry_min_wait=0,
+        retry_max_wait=0,
+        stream=True,
+    )
+    iterator = _FakeAsyncStreamIterator if use_async else _FakeSyncStreamIterator
+    failed = iterator(events=[])
+    failed.response = httpx.Response(200, headers={"x-litellm-response-cost": "0.19"})
+    response = create_mock_responses_api_response("ok")
+    response.usage = ResponseAPIUsage(
+        input_tokens=2, output_tokens=1, total_tokens=3, cost=0.04
+    )
+    response._hidden_params["additional_headers"] = {
+        "llm_provider-x-litellm-response-cost": "0.23"
+    }
+    completed = ResponseCompletedEvent(
+        type=ResponsesAPIStreamEvents.RESPONSE_COMPLETED, response=response
+    )
+    succeeded = iterator(events=[completed])
+    succeeded.response = httpx.Response(
+        200, headers={"X-LiteLLM-Response-Cost": header} if header is not None else None
+    )
+    transport = (AsyncMock if use_async else Mock)(side_effect=[failed, succeeded])
+    name = "litellm_aresponses" if use_async else "litellm_responses"
+    monkeypatch.setattr(f"openhands.sdk.llm.llm.{name}", transport)
+    messages = [Message(role="user", content=[TextContent(text="hi")])]
+    if use_async:
+        result = await llm.aresponses(messages, on_token=lambda _: None)
+    else:
+        result = llm.responses(messages, on_token=lambda _: None)
+
+    assert transport.call_count == 2
+    assert [entry.cost for entry in llm.metrics.costs] == [cost]
+    assert result.raw_response is response
+    assert response.usage.cost == 0.04
 
 
 @pytest.mark.asyncio

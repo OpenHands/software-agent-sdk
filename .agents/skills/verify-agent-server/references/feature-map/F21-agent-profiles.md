@@ -34,6 +34,8 @@ Routes: `GET /api/agent-profiles`, `GET /api/agent-profiles/{name}`,
 - `F21.seed-acp`: when the live `agent_settings` are ACP, the first list seeds an ACP `default` profile with the live backend and model, no LLM reference, and no LLM profile written.
 - `F21.save-create`: `POST /api/agent-profiles/{name}` answers 201 and stores the profile under the path name with a server-minted id (a client `id` and body `name` are ignored) at revision 0; GET, the list summary and the file agree.
 - `F21.save-overwrite`: saving an existing name replaces the whole profile (no merge), keeps its `id` and sets `revision` to the previous one plus one, ignoring a client `revision`.
+- `F21.save-case-variant`: when the profile store is on a case-insensitive filesystem (macOS and Windows defaults), saving a name that differs only in case from a stored profile (`QA-F21-CASE` next to `qa-f21-case`) is 409 ``Profile `QA-F21-CASE` collides with an existing profile whose name differs only in case``, and the stored profile keeps its id, revision and body. Same promise: `S19.profile-store-case-variant`.
+- `F21.case-distinct-names`: on a case-sensitive filesystem (Linux) names that differ only in case are separate profiles: both saves are 201 with their own ids and files, each GET serves its own body, and renaming one onto the other is 409 `already exists`. Same promise: `S19.profile-store-case-names`.
 - `F21.acp-kind`: an ACP profile (`agent_kind` `acp`, `acp_server`) saves with its ACP defaults and lists with `llm_profile_ref` null.
 - `F21.save-validation`: a missing `llm_profile_ref`, a field of the other kind or an unknown field, an invalid `acp_server` or `agent_kind`, a too-new `schema_version` and a non-object body are 422 with a reason, and nothing is stored.
 - `F21.name-rules`: names must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` on every name route and in `new_name`; 64 characters are accepted, 65, a leading dot or dash and a space are 422; activate's id is at most 128 characters (422).
@@ -43,6 +45,7 @@ Routes: `GET /api/agent-profiles`, `GET /api/agent-profiles/{name}`,
 - `F21.corrupt-settings-fail-closed`: with an unparsable `settings.json`, the list and a stored materialize answer 409 `Settings file is corrupted or encrypted with a different key` instead of building from defaults, and DELETE of a stored profile is 409 with the profile file still there; GET by name (which reads only the profile file) stays 200, and DELETE works again once the file is restored.
 - `F21.rename`: rename moves the profile to the new name with the same `id` and `revision`, keeps the active pointer, frees the old name (404), answers 200 "unchanged" for the same name and 409 when the target exists.
 - `F21.delete`: DELETE removes the profile file; deleting another profile leaves the pointer alone, deleting the active one selects the existing default, or reseeds it when absent.
+- `F21.delete-rename-race`: a DELETE whose profile is renamed away while it is in flight (after it looked the name up, before it removed the file) answers 200, deletes nothing, and leaves the active pointer on the renamed profile, which still exists with the same id.
 - `F21.delete-active-acp-reset`: deleting the active profile while `agent_settings` are ACP resets them to OpenHands defaults, keeps the server's `mcp_config`, and selects the default profile.
 - `F21.materialize-valid`: materializing a stored profile whose references resolve answers `valid` true with `llm_profile_resolved`, `llm_api_key_set`, the resolved MCP keys and skills, the secret allow-list and `resolved_settings` with the key masked (the raw key appears nowhere), and persists nothing.
 - `F21.materialize-dangling`: dangling LLM, MCP and meta-profile references and a tool the server cannot run give 200 `valid` false with every problem in `errors`, the dangling names in their fields, and no `resolved_settings`.
@@ -52,6 +55,7 @@ Routes: `GET /api/agent-profiles`, `GET /api/agent-profiles/{name}`,
 - `F21.conversation-start`: a conversation started with `agent_profile_id` runs the profile's LLM profile and tool selection (not the live settings'), records `launched_agent_profile` with the id and the revision it launched with, and its stats and events name the profile's model after a run.
 - `F21.secret-scope`: a profile's `secret_refs` keep only the allowed names of the secrets a conversation is started with, without an error, and the dropped name is not persisted with the conversation; a profile without `secret_refs` keeps them all.
 - `F21.launch-additions`: a conversation started with `agent_profile_id` and `agent_launch_additions.system_message_suffix_append` gets the text appended to the profile's `system_message_suffix` in its agent and its `SystemPromptEvent`, the additions are not stored in `meta.json`, and the stored profile keeps its revision; an unknown key or a value over 32768 characters is 422 and creates nothing.
+- `F21.llm-routes`: an OpenHands profile's `available_llm_profile_refs` (a list, stored with `llm_profile_ref` first, or `"all"`) launches a `RouterLLM` pinned to `llm_profile_ref` or to `agent_launch_additions.selected_llm_profile_ref`, which must be one of the routes (422 otherwise); dangling routes make materialize `valid` false and the start 422 with `dangling_llm_profile_refs`; route refs block deleting and follow renaming the LLM profile.
 - `F21.ts-client`: the TypeScript `AgentProfilesClient` lists the seed, saves, reads, renames, activates (by id) and deletes a profile, previews a draft and the stored profile with `materializeAgentProfile`, `AgentServerClient.agentProfiles` reads the same store, and an unknown or invalid name rejects with a 404 or 422 `HttpError`.
 - `F21.restart`: profiles, their ids and revisions, and the active pointer survive a restart.
 - `F21.acp-skill-sourcing`: materializing an ACP profile injects no skills under the default `acp_skill_sourcing` `native`, and the discovered catalog (with `qa-f21-skill`) once the server runs with `OH_ACP_SKILL_SOURCING=openhands_managed` (what the shipped image sets); an OpenHands profile gets the catalog either way.
@@ -67,7 +71,7 @@ Routes: `GET /api/agent-profiles`, `GET /api/agent-profiles/{name}`,
 ## How to get to it (agent POV)
 
 - REST: `GET /api/agent-profiles` (summaries `{id, name, agent_kind,
-  revision, llm_profile_ref, mcp_server_refs}` and
+  revision, llm_profile_ref, available_llm_profile_refs, mcp_server_refs}` and
   `active_agent_profile_id`; repairs an unset or dangling pointer by
   selecting `default`, seeding it when absent),
   `GET /api/agent-profiles/{name}` (`{name, profile}`),
@@ -87,11 +91,15 @@ Routes: `GET /api/agent-profiles`, `GET /api/agent-profiles/{name}`,
 - REST (other families, used here as second views or setup):
   `GET /api/settings` and `PATCH /api/settings` (`active_agent_profile_id`,
   `agent_settings`; F18), `POST /api/conversations` with `agent_profile_id`
-  and optional `agent_launch_additions` (F04; reached through
+  and optional `agent_launch_additions` (`system_message_suffix_append`,
+  `selected_llm_profile_ref` and its deprecated alias `llm_profile_ref`;
+  F04; reached through
   `conversation start --agent-profile NAME`, which resolves the name to the
   id with the list route, or with `api POST` and the id when the list would
   block or a 422 is expected), `GET /api/profiles` and
-  `POST /api/profiles/{name}/activate` (LLM profiles; F20), and
+  `POST /api/profiles/{name}/activate` (LLM profiles; F20),
+  `GET /api/conversations/{conversation_id}/model_router` (the routes a
+  multi-route profile launched with; F09), and
   `POST`/`DELETE /api/settings/mcp/{settings_key}` (MCP servers; F19).
 - WebSocket: profile routes emit no events; a conversation started from a
   profile streams its events on `/sockets/events/{conversation_id}` (F06),
@@ -137,7 +145,9 @@ Preconditions:
   and stop a server of their own.
 - `F21.activate-corrupt-settings` and `F21.corrupt-settings-fail-closed`
   overwrite the run's `settings.json` and put the original back (also on
-  failure). `F21.acp-skill-sourcing`
+  failure); `F21.delete-rename-race` turns it into a named pipe for a
+  moment, serves the saved copy through it, and leaves a regular file
+  (and the active pointer it found) behind. `F21.acp-skill-sourcing`
   restarts the run twice (with `OH_ACP_SKILL_SOURCING=openhands_managed`,
   then with `--reset-config`). `F21.store-busy`, `F21.launch-store-busy`
   and `F21.busy-blocks-server` hold the store lock for about 30 seconds
@@ -271,6 +281,58 @@ printf -- '---\nname: qa-f21-skill\ndescription: QA F21 user skill\n---\nQA_F21_
   ```
   The id is unchanged, the revision is 1 (not 41), and the suffix of the
   first save is gone: an overwrite replaces the whole profile.
+- **Case variant on a case-insensitive store (`F21.save-case-variant`), blocked: needs the run's profile store on a case-insensitive filesystem.**
+  The store refuses a save whose file name the filesystem would fold
+  onto another profile's file (`AgentProfileStore.save`, #7586). Linux
+  filesystems are case-sensitive; this machine also cannot mount one that
+  folds case (its kernel lacks `CONFIG_UNICODE`, so ext4 `casefold` and
+  tmpfs `casefold` mounts are refused, and it has no vfat driver or
+  `fusermount`). On macOS or Windows, or with the run's `home/.openhands`
+  on an ext4 `casefold` directory (`chattr +F`), drop the label: the first
+  two lines prove the store folds case.
+  ```sh
+  D="$AGENT_SERVER_VERIFY_RUN/home/.openhands/agent-profiles"
+  control-agent-server api GET /api/agent-profiles --expect 200 --quiet
+  touch "$D/qa-f21-probe.tmp" && test -e "$D/QA-F21-PROBE.TMP" && rm "$D/qa-f21-probe.tmp"
+  control-agent-server api POST /api/agent-profiles/qa-f21-case --json '{"llm_profile_ref": "deepseek-flash", "persona": "QA F21 lower"}' --expect 201
+  CASE_ID=$(control-agent-server api GET /api/agent-profiles/qa-f21-case --check profile.revision eq 0 --field profile.id)
+  control-agent-server api POST /api/agent-profiles/QA-F21-CASE --json '{"llm_profile_ref": "deepseek-pro"}' --expect 409 \
+    --check detail eq 'Profile `QA-F21-CASE` collides with an existing profile whose name differs only in case' \
+    --save F21.save-case-variant/conflict
+  control-agent-server api GET /api/agent-profiles/qa-f21-case --check profile.id eq "$CASE_ID" --check profile.revision eq 0 \
+    --check profile.name eq qa-f21-case --check profile.llm_profile_ref eq deepseek-flash --check profile.persona eq 'QA F21 lower'
+  control-agent-server api GET /api/agent-profiles --field profiles \
+    | jq -e 'map(.name | ascii_downcase) | map(select(. == "qa-f21-case")) | length == 1'
+  control-agent-server api DELETE /api/agent-profiles/qa-f21-case --expect 200
+  ```
+  The variant is 409 with the collision message; the stored profile keeps
+  its lower-case name, id, revision 0 and body, and the list shows one
+  profile under either spelling.
+- **Names that differ in case on Linux (`F21.case-distinct-names`).**
+  The run's store is on the run's own (case-sensitive) directory.
+  ```sh
+  D="$AGENT_SERVER_VERIFY_RUN/home/.openhands/agent-profiles"
+  control-agent-server api GET /api/agent-profiles --expect 200 --quiet
+  touch "$D/qa-f21-probe.tmp"
+  if [ -e "$D/QA-F21-PROBE.TMP" ]; then rm "$D/qa-f21-probe.tmp"; echo 'case-insensitive store: F21.save-case-variant applies' >&2; false; fi
+  rm "$D/qa-f21-probe.tmp"
+  control-agent-server api POST /api/agent-profiles/qa-f21-case --json '{"llm_profile_ref": "deepseek-flash"}' --expect 201
+  control-agent-server api POST /api/agent-profiles/QA-F21-CASE --json '{"llm_profile_ref": "deepseek-pro"}' --expect 201 \
+    --save F21.case-distinct-names/save-upper
+  LOWER_ID=$(control-agent-server api GET /api/agent-profiles/qa-f21-case --check profile.llm_profile_ref eq deepseek-flash --field profile.id)
+  control-agent-server api GET /api/agent-profiles/QA-F21-CASE --check profile.name eq QA-F21-CASE --check profile.llm_profile_ref eq deepseek-pro \
+    --check profile.id ne "$LOWER_ID" --check profile.revision eq 0 --save F21.case-distinct-names/get-upper
+  control-agent-server state ls 'home/.openhands/agent-profiles/qa-f21-case.json' --expect-count 1
+  control-agent-server state ls 'home/.openhands/agent-profiles/QA-F21-CASE.json' --expect-count 1
+  control-agent-server api POST /api/agent-profiles/qa-f21-case/rename --json '{"new_name": "QA-F21-CASE"}' --expect 409 \
+    --check detail eq "Agent profile 'QA-F21-CASE' already exists"
+  control-agent-server api DELETE /api/agent-profiles/QA-F21-CASE --expect 200
+  control-agent-server api GET /api/agent-profiles/qa-f21-case --expect 200 --check profile.id eq "$LOWER_ID"
+  control-agent-server api DELETE /api/agent-profiles/qa-f21-case --expect 200
+  ```
+  Both saves are 201 and create their own file; each name serves its own
+  LLM reference and id, the rename onto the other spelling is 409, and
+  deleting the upper-case profile leaves the lower-case one.
 - **ACP profile (`F21.acp-kind`).**
   ```sh
   control-agent-server api POST /api/agent-profiles/qa-f21-acp --expect 201 \
@@ -488,6 +550,88 @@ printf -- '---\nname: qa-f21-skill\ndescription: QA F21 user skill\n---\nQA_F21_
   active profile selects the existing default in both views, leaves
   OpenHands settings alone, and preserves the default id. The pointer
   goes back to `qa-f21-coder`.
+- **Delete racing a rename (`F21.delete-rename-race`), known bug #7588.**
+  DELETE looks the id up by name, reads `settings.json`, removes the file
+  by name, then clears the pointer if it still names that id. To land the
+  rename between the lookup and the removal every time, `settings.json` is
+  briefly a named pipe: the DELETE blocks on reading it, the rename runs,
+  and a small feeder then serves the saved settings to each read until the
+  server writes a regular file again (or the DELETE ends; a regular copy is
+  put back then). Only real routes are driven; the pipe only holds the
+  DELETE still.
+  ```sh
+  SETTINGS="$AGENT_SERVER_VERIFY_RUN/home/.openhands/settings.json"
+  KEEP="$AGENT_SERVER_VERIFY_RUN/private/qa-f21-race-settings.json"
+  FEED="$AGENT_SERVER_VERIFY_RUN/private/qa-f21-race-feed.py"
+  GO="$AGENT_SERVER_VERIFY_RUN/private/qa-f21-race-go"
+  PREV=$(control-agent-server api GET /api/agent-profiles --field active_agent_profile_id)
+  control-agent-server api POST /api/agent-profiles/qa-f21-race --json '{"llm_profile_ref": "deepseek-flash"}' --expect 201
+  RACE=$(control-agent-server api GET /api/agent-profiles/qa-f21-race --field profile.id)
+  control-agent-server api POST "/api/agent-profiles/$RACE/activate" --expect 200
+  cat > "$FEED" <<'PY'
+  import errno, os, stat, sys, time
+  fifo, src, go = sys.argv[1:4]
+  data, end, first = open(src, "rb").read(), time.time() + 60, True
+  def is_fifo():
+      try:
+          return stat.S_ISFIFO(os.stat(fifo).st_mode)
+      except FileNotFoundError:
+          return False
+  while time.time() < end and is_fifo():
+      try:
+          fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+      except OSError as e:
+          if e.errno != errno.ENXIO:
+              raise
+          time.sleep(0.01)
+          continue
+      if first:  # a reader is waiting: hold it until the go file appears
+          open(go + ".ready", "w").close()
+          while not os.path.exists(go) and time.time() < end:
+              time.sleep(0.01)
+          first = False
+      os.set_blocking(fd, True)
+      os.write(fd, data)
+      os.close(fd)
+      time.sleep(0.2)
+  PY
+  cp "$SETTINGS" "$KEEP"
+  qa_f21_race_cleanup() {
+    touch "$GO"
+    kill "$FEEDER" 2>/dev/null || true
+    if [ -p "$SETTINGS" ]; then rm -f "$SETTINGS"; cp "$KEEP" "$SETTINGS"; fi
+    rm -f "$KEEP" "$FEED" "$GO" "$GO.ready"
+    control-agent-server api DELETE /api/agent-profiles/qa-f21-raced --expect 200 >/dev/null
+    control-agent-server api DELETE /api/agent-profiles/qa-f21-race --expect 200 >/dev/null
+    control-agent-server api POST "/api/agent-profiles/$PREV/activate" --expect 200 >/dev/null
+  }
+  trap qa_f21_race_cleanup EXIT
+  rm "$SETTINGS" && mkfifo -m 600 "$SETTINGS"
+  python3 "$FEED" "$SETTINGS" "$KEEP" "$GO" &
+  FEEDER=$!
+  control-agent-server api DELETE /api/agent-profiles/qa-f21-race --expect 200 --check message eq "Agent profile 'qa-f21-race' deleted" \
+    --save F21.delete-rename-race/delete &
+  DEL=$!
+  for _ in $(seq 1 300); do [ -e "$GO.ready" ] && break; sleep 0.1; done
+  test -e "$GO.ready"
+  control-agent-server api POST /api/agent-profiles/qa-f21-race/rename --json '{"new_name": "qa-f21-raced"}' --expect 200 \
+    --save F21.delete-rename-race/rename
+  touch "$GO"
+  wait "$DEL"
+  kill "$FEEDER" 2>/dev/null || true
+  if [ -p "$SETTINGS" ]; then rm "$SETTINGS"; cp "$KEEP" "$SETTINGS"; fi
+  control-agent-server api GET /api/agent-profiles/qa-f21-raced --expect 200 --check profile.id eq "$RACE"
+  control-agent-server api GET /api/agent-profiles/qa-f21-race --expect 404
+  ACTIVE=$(control-agent-server api GET /api/agent-profiles --expect 200 --save F21.delete-rename-race/list \
+    | jq -r '.response.body as $b | [$b.profiles[] | select(.id == $b.active_agent_profile_id) | .name][0]')
+  control-agent-server assert --value "{\"active\": \"$ACTIVE\"}" --check active eq qa-f21-raced  # bug: value.active eq default
+  ```
+  The DELETE is held after its lookup; the rename answers 200; the DELETE
+  then answers 200 having removed nothing, and `qa-f21-raced` still has
+  `RACE`. The pointer should still be on `qa-f21-raced`; with #7588 the
+  DELETE compares the pointer with the id it looked up, clears it, and
+  `default` becomes active (both clients saw 200). The exit trap deletes
+  `qa-f21-raced` and points back at the profile that was active before.
 - **Active ACP reset (`F21.delete-active-acp-reset`).** Live settings on
   ACP with one MCP server, then the active profile is deleted.
 
@@ -742,6 +886,107 @@ printf -- '---\nname: qa-f21-skill\ndescription: QA F21 user skill\n---\nQA_F21_
   the text), and the stored profile is unchanged. An unknown key and a
   32769-character value (the limit is 32768) are 422, and the conversation
   count does not move.
+- **LLM routes (`F21.llm-routes`).** A profile whose default route is
+  `deepseek-pro` and which may also use `deepseek-flash` and a keyless
+  `qa-f21-route-extra` (never called); one start on the default route, one
+  with `selected_llm_profile_ref` that runs a tiny DeepSeek turn, the
+  refused selections, dangling routes, `"all"`, a one-route list, and the
+  LLM-profile delete and rename that the routes pin. Everything it creates
+  is deleted at the end.
+  ```sh
+  control-agent-server llm set --profile qa-f21-route-extra --model openai/qa-f21-route --base-url http://127.0.0.1:9/v1 \
+    --no-api-key --no-validate --no-activate --num-retries 0
+  control-agent-server api POST /api/agent-profiles/qa-f21-routes --expect 201 \
+    --json '{"llm_profile_ref": "deepseek-pro", "available_llm_profile_refs": ["deepseek-flash", "deepseek-pro", "qa-f21-route-extra"], "tools": [], "mcp_server_refs": []}'
+  RT_ID=$(control-agent-server api GET /api/agent-profiles/qa-f21-routes --check profile.available_llm_profile_refs len-eq 3 \
+    --check profile.available_llm_profile_refs.0 eq deepseek-pro --check profile.available_llm_profile_refs.1 eq deepseek-flash \
+    --check profile.available_llm_profile_refs.2 eq qa-f21-route-extra --save F21.llm-routes/get --field profile.id)
+  control-agent-server api GET /api/agent-profiles --field profiles \
+    | jq -e 'map(select(.name == "qa-f21-routes"))[0].available_llm_profile_refs == ["deepseek-pro", "deepseek-flash", "qa-f21-route-extra"]'
+  control-agent-server api POST /api/agent-profiles/qa-f21-routes/materialize --check valid eq true --check errors len-eq 0 \
+    --check llm_profile_ref eq deepseek-pro --check resolved_settings.llm.model eq router --save F21.llm-routes/materialize
+  RT_DEFAULT=$(control-agent-server conversation start --agent-profile qa-f21-routes --no-autotitle --no-run --print-id)
+  control-agent-server api GET "/api/conversations/$RT_DEFAULT/model_router" --check enabled eq true --check selection.mode eq manual \
+    --check selection.manual_route_name eq deepseek-pro --check routes len-eq 3 --check routes.0.name eq deepseek-pro \
+    --check routes.1.model eq deepseek/deepseek-flash --check routes.2.name eq qa-f21-route-extra --save F21.llm-routes/default-route
+  control-agent-server api GET "/api/conversations/$RT_DEFAULT" --quiet --check agent.llm.model eq router \
+    --check launched_agent_profile.agent_profile_id eq "$RT_ID" --check launched_agent_profile.llm_profile_ref eq null
+  RT_SELECTED=$(control-agent-server conversation start --agent-profile qa-f21-routes --no-autotitle --prompt 'Reply with exactly: ok' \
+    --body-json '{"agent_launch_additions": {"selected_llm_profile_ref": "deepseek-flash"}}' \
+    --wait --until finished,error,stuck --timeout 240 --print-id --save F21.llm-routes/selected-start)
+  control-agent-server api GET "/api/conversations/$RT_SELECTED/model_router" --check selection.manual_route_name eq deepseek-flash \
+    --check routes.0.name eq deepseek-flash --check last_route_name eq deepseek-flash --save F21.llm-routes/selected-route
+  control-agent-server api GET "/api/conversations/$RT_SELECTED" --quiet --check execution_status eq finished \
+    --check launched_agent_profile.llm_profile_ref eq deepseek-flash --save F21.llm-routes/selected-get
+  RT_W="$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f21-routes"
+  mkdir -p "$RT_W"
+  RT_N=$(control-agent-server api GET /api/conversations/count --field .)
+  control-agent-server api POST /api/conversations --expect 422 --check detail.code eq invalid_agent_launch \
+    --check detail.message eq "LLM profile 'deepseek-flash-x' is not available to agent profile 'qa-f21-routes'" --save F21.llm-routes/not-available \
+    --json "{\"workspace\": {\"working_dir\": \"$RT_W\"}, \"agent_profile_id\": \"$RT_ID\", \"agent_launch_additions\": {\"selected_llm_profile_ref\": \"deepseek-flash-x\"}}"
+  control-agent-server api POST /api/conversations --expect 422 --check detail.0.msg contains 'must match when both are set' \
+    --json "{\"workspace\": {\"working_dir\": \"$RT_W\"}, \"agent_profile_id\": \"$RT_ID\", \"agent_launch_additions\": {\"selected_llm_profile_ref\": \"deepseek-flash\", \"llm_profile_ref\": \"deepseek-pro\"}}"
+  control-agent-server api POST /api/conversations --expect 422 \
+    --json "{\"workspace\": {\"working_dir\": \"$RT_W\"}, \"agent_settings\": {}, \"agent_launch_additions\": {\"selected_llm_profile_ref\": \"deepseek-flash\"}}" \
+    --check detail.0.msg contains 'selected_llm_profile_ref` requires `agent_profile_id`'
+  control-agent-server api GET /api/conversations/count --check . eq "$RT_N"
+  control-agent-server api POST /api/agent-profiles/qa-f21-routes-dangling --expect 201 \
+    --json '{"llm_profile_ref": "deepseek-flash", "available_llm_profile_refs": ["qa-f21-gone-a", "qa-f21-gone-b"], "tools": [], "mcp_server_refs": []}'
+  control-agent-server api POST /api/agent-profiles/qa-f21-routes-dangling/materialize --check valid eq false \
+    --check errors.0 eq 'LLM profile(s) not found: qa-f21-gone-a, qa-f21-gone-b' --check dangling_llm_profile_refs len-eq 2 \
+    --check resolved_settings missing --save F21.llm-routes/dangling-materialize
+  RT_DANGLING=$(control-agent-server api GET /api/agent-profiles/qa-f21-routes-dangling --field profile.id)
+  control-agent-server api POST /api/conversations --expect 422 --check detail.code eq unresolved_profile_references \
+    --check detail.dangling_llm_profile_refs.0 eq qa-f21-gone-a --check detail.dangling_llm_profile_refs.1 eq qa-f21-gone-b \
+    --json "{\"workspace\": {\"working_dir\": \"$RT_W\"}, \"agent_profile_id\": \"$RT_DANGLING\"}" --save F21.llm-routes/dangling-start
+  control-agent-server api GET /api/conversations/count --check . eq "$RT_N"
+  control-agent-server api POST /api/agent-profiles/qa-f21-routes-bad --json '{"llm_profile_ref": "deepseek-flash", "available_llm_profile_refs": []}' \
+    --expect 422 --check detail.0.type eq too_short
+  control-agent-server api GET /api/agent-profiles/qa-f21-routes-bad --expect 404
+  RT_NLLM=$(control-agent-server api GET /api/profiles --field profiles | jq length)
+  control-agent-server api POST /api/agent-profiles/qa-f21-routes-all --expect 201 \
+    --json '{"llm_profile_ref": "deepseek-flash", "available_llm_profile_refs": "all", "tools": [], "mcp_server_refs": []}'
+  control-agent-server api GET /api/agent-profiles/qa-f21-routes-all --check profile.available_llm_profile_refs eq all
+  RT_ALL=$(control-agent-server conversation start --agent-profile qa-f21-routes-all --no-autotitle --no-run --print-id)
+  control-agent-server api GET "/api/conversations/$RT_ALL/model_router" --check enabled eq true --check selection.manual_route_name eq deepseek-flash \
+    --check routes len-eq "$RT_NLLM" --check routes.0.name eq deepseek-flash --save F21.llm-routes/all \
+    | jq -e '[.response.body.routes[].name] | contains(["deepseek-pro", "qa-f21-route-extra"])'
+  control-agent-server api POST /api/agent-profiles/qa-f21-routes-one --expect 201 \
+    --json '{"llm_profile_ref": "deepseek-flash", "available_llm_profile_refs": ["deepseek-flash"], "tools": [], "mcp_server_refs": []}'
+  RT_ONE=$(control-agent-server conversation start --agent-profile qa-f21-routes-one --no-autotitle --no-run --print-id)
+  control-agent-server api GET "/api/conversations/$RT_ONE/model_router" --check enabled eq false --check routes len-eq 0
+  control-agent-server api GET "/api/conversations/$RT_ONE" --quiet --check agent.llm.model eq deepseek/deepseek-flash
+  control-agent-server api DELETE /api/agent-profiles/qa-f21-routes-all --expect 200
+  control-agent-server api DELETE /api/profiles/qa-f21-route-extra --expect 409 \
+    --check detail eq 'LLM profile is referenced by 1 agent profile(s): qa-f21-routes' --save F21.llm-routes/delete-guarded
+  control-agent-server api POST /api/profiles/qa-f21-route-extra/rename --json '{"new_name": "qa-f21-route-renamed"}' --expect 200
+  control-agent-server api GET /api/agent-profiles/qa-f21-routes --check profile.available_llm_profile_refs.2 eq qa-f21-route-renamed \
+    --check profile.llm_profile_ref eq deepseek-pro --save F21.llm-routes/after-rename
+  for p in qa-f21-routes qa-f21-routes-dangling qa-f21-routes-one; do control-agent-server api DELETE "/api/agent-profiles/$p" --expect 200 --quiet >/dev/null; done
+  control-agent-server api DELETE /api/profiles/qa-f21-route-renamed --expect 200
+  for c in "$RT_DEFAULT" "$RT_SELECTED" "$RT_ALL" "$RT_ONE"; do control-agent-server api DELETE "/api/conversations/$c" --expect 200 --quiet >/dev/null; done
+  ```
+  The stored list is normalized with `llm_profile_ref` first and no
+  duplicates, in GET and in the list summary (`available_llm_profile_refs`;
+  `null` on a profile without routes), and an empty list is 422. A profile
+  with more than one route launches a `RouterLLM` (`agent.llm.model`
+  `router`, also in materialize's `resolved_settings`) whose routes are named
+  after the LLM profiles, selected route first, pinned in `manual` mode to
+  `llm_profile_ref`, or to `agent_launch_additions.selected_llm_profile_ref`,
+  which `launched_agent_profile.llm_profile_ref` then records (null on the
+  default route). The selected run finishes on that route
+  (`last_route_name` `deepseek-flash`). A selected ref outside the list is
+  422 `invalid_agent_launch`; disagreeing `selected_llm_profile_ref` and its
+  deprecated alias `llm_profile_ref`, or a selection without
+  `agent_profile_id`, are 422 validation errors; none creates a
+  conversation. Missing routes make materialize `valid` false with
+  `dangling_llm_profile_refs` and the start 422
+  `unresolved_profile_references` naming them all. `"all"` is stored as the
+  string and launches every saved LLM profile as a route; a one-route list
+  launches the plain LLM (`model_router` `enabled` false). An LLM profile
+  that is only a route cannot be deleted (409 naming the agent profile), and
+  renaming it rewrites the route in place. The SDK twin is
+  `S19.profile-llm-routes`.
 - **Sandbox metadata (`F21.sandbox-metadata`).** Self-contained: an LLM
   profile of its own (no key, never called), an OpenHands and an ACP
   profile with a sandbox spec, a twin without one, the refused shapes, two
@@ -1258,5 +1503,15 @@ printf -- '---\nname: qa-f21-skill\ndescription: QA F21 user skill\n---\nQA_F21_
   conversation field and the profile is not modified, so only the agent
   state (`base_state.json`, the `SystemPromptEvent`) shows the appended
   text.
+- Whether `Foo` and `foo` are one profile depends on the filesystem under
+  `OH_PERSISTENCE_DIR`: on Linux they are two (`F21.case-distinct-names`),
+  on a case-folding store the second save is 409 (`AgentProfileStore.save`
+  compares the file name with the directory listing; `F21.save-case-variant`).
+- DELETE and rename of the same profile are not serialized: a rename that
+  lands between DELETE's id lookup and its removal makes the DELETE clear
+  the pointer of a profile that still exists (#7588,
+  `F21.delete-rename-race`). Two plain concurrent requests hit the window
+  rarely (8 of 500 trials with a 0-4 ms rename delay), so the recipe holds
+  the DELETE on a named-pipe `settings.json` instead of retrying.
 - `--check` has no list projection, so recipes that look for a name in the
   list pipe `--field profiles` into `jq -e`.

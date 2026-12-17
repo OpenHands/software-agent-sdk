@@ -5,11 +5,12 @@ conversation from the saved settings, a stored Agent Profile or an inline
 agent (optionally with a client-chosen id, a parent, a git worktree,
 start-time secrets and observability headers), read one, several or a page of
 them, count them by status, rename and retag them, read the agent's final
-answer, and delete them while keeping the workspace. The catalog survives a
+answer, archive and unarchive them (history kept, hidden from the default
+listing, runtime released), and delete them while keeping the workspace. The catalog survives a
 server restart. Running, pausing and run capacity (429) live in the run family;
 the events socket and event search live in the events family.
 
-Source: `openhands-agent-server/openhands/agent_server/conversation_router.py`, `openhands-agent-server/openhands/agent_server/conversation_service.py`, `openhands-agent-server/openhands/agent_server/models.py`, `openhands-agent-server/openhands/agent_server/launch.py`, `openhands-sdk/openhands/sdk/conversation/request.py`, `openhands-sdk/openhands/sdk/conversation/response_utils.py`, `openhands-sdk/openhands/sdk/conversation/types.py`
+Source: `openhands-agent-server/openhands/agent_server/conversation_router.py`, `openhands-agent-server/openhands/agent_server/conversation_service.py`, `openhands-agent-server/openhands/agent_server/models.py`, `openhands-agent-server/openhands/agent_server/launch.py`, `openhands-sdk/openhands/sdk/conversation/request.py`, `openhands-sdk/openhands/sdk/conversation/response_utils.py`, `openhands-sdk/openhands/sdk/conversation/types.py`, `openhands-agent-server/openhands/agent_server/title_executor.py`
 
 Needs: `llm`, `git`
 
@@ -19,7 +20,9 @@ Routes: `GET /api/conversations/search`, `GET /api/conversations/count`,
 `POST /api/conversations/{conversation_id}/children`,
 `GET /api/conversations`, `POST /api/conversations`,
 `DELETE /api/conversations/{conversation_id}`,
-`PATCH /api/conversations/{conversation_id}`
+`PATCH /api/conversations/{conversation_id}`,
+`POST /api/conversations/{conversation_id}/archive`,
+`POST /api/conversations/{conversation_id}/unarchive`
 
 ## Sub-features
 
@@ -41,6 +44,9 @@ Routes: `GET /api/conversations/search`, `GET /api/conversations/count`,
 - `F04.run-real`: an initial message runs on DeepSeek flash to `finished`; the events socket replays the run, the final response is non-empty and autotitle names the conversation.
 - `F04.final-response`: `agent_final_response` is empty before the agent answers, carries the exact `finish` message afterwards, and is 404 for an unknown id.
 - `F04.title-llm-profile`: with `title_llm_profile` naming a saved LLM profile, autotitle calls that profile and not the agent's LLM; an unknown profile name falls back to the agent's LLM and never fails the create.
+- `F04.title-nonblocking`: create answers promptly while the title model hangs; the title lands when the model answers, and a manual title set meanwhile is kept.
+- `F04.title-prompt`: a create-time `prompt` replaces the default title request: `{max_length}` and `{conversation_content}` in the template expand to the length limit (50) and the first user message, and the message is placed exactly as written. Same promise: `S04.title-prompt`.
+- `F04.title-usage`: an autotitle call made on the agent's own LLM (no `title_llm_profile`) leaves the agent usage entry's context fields alone: the last `stats` state update after the first turn still carries the turn's `per_turn_token`.
 - `F04.get`: `GET /api/conversations/{id}` returns `runtime_info`, trims skills unless `include_skills=true`, accepts the 32-hex id form, and answers 404, 422 and 401.
 - `F04.batch-get`: `GET /api/conversations?ids=..` returns a list aligned with the ids, `null` for unknown ones, and 422 without or with malformed ids.
 - `F04.batch-get-limit`: 100 ids in one batch are refused with a client error, not a 500.
@@ -58,6 +64,12 @@ Routes: `GET /api/conversations/search`, `GET /api/conversations/count`,
 - `F04.delete-unknown-id`: DELETE on an unknown or already deleted id answers the 404 the OpenAPI document declares, not 400.
 - `F04.restart-persist`: after a restart the catalog, statuses, titles, tags, final responses and event replay are unchanged, and deleted conversations stay deleted.
 - `F04.read-no-hydrate`: after a restart, GET, the batch get, search and count read a cold conversation without loading it (no `owner_lease.json`), while `agent_final_response` loads it and claims the lease.
+- `F04.archive`: `POST .../archive` answers 200 with the `ConversationInfo` and a set `archived_at`, stored in `meta.json`; the conversation leaves the default search and count and is listed by `archived=true` (also combined with `status`), GET and the batch get still return it, a repeated archive keeps the first `archived_at`; an unknown id is 404, a malformed id and a non-boolean `archived` 422, no key 401.
+- `F04.archive-running`: archiving a running conversation pauses and interrupts it (an open events socket receives `PauseEvent` and `InterruptEvent`), leaves it `paused` and releases its `owner_lease.json`.
+- `F04.archived-access`: an archived conversation's history stays readable (event search and count), while its runtime is refused: sending a message, `/run`, `/pause`, PATCH and `agent_final_response` are 404, a new events socket closes with 4004, and a create reusing its id is 409 `Conversation is archived; unarchive it before using its runtime`; DELETE still removes it for good.
+- `F04.unarchive`: `POST .../unarchive` answers 200 with `archived_at` `null`, returns the conversation to the default search and count without starting anything (status and events unchanged), a repeat is 200 again and an unknown id 404; afterwards messages and runs work again.
+- `F04.archive-restart`: `archived_at` survives a restart unchanged: the conversation stays out of the default listing, is listed and counted by `archived=true`, and a create reusing its id is still 409.
+- `F04.archive-docker`: in Docker runtime mode, archive stops the conversation's container (runtime `missing`, history readable) and refuses proxied routes, reprovision and a create reusing the id with 409 until unarchived; unarchive provisions nothing (runtime stays `missing`) and a later reprovision brings the runtime back.
 
 - `F04.child-start`: `POST .../children` starts a real-model task with fresh history, inherited configuration and a parent link, using a shared directory, an isolated git worktree, or the shared fallback for a non-git workspace.
 - `F04.child-unborn`: the default child launch succeeds in a fresh workspace whose automatically initialized git repository has no commit.
@@ -71,7 +83,8 @@ Routes: `GET /api/conversations/search`, `GET /api/conversations/count`,
   exactly one of `agent_settings`, `agent_profile_id` or `agent`, and optional
   `conversation_id`, `parent_conversation_id`, `initial_message`, `worktree`,
   `secrets`, `secrets_encrypted`, `tags`, `max_iterations`, `autotitle`,
-  `title_llm_profile`, `confirmation_policy`, `plugins`, `client_tools`,
+  `title_llm_profile`, `prompt` (the title request template),
+  `confirmation_policy`, `plugins`, `client_tools`,
   `observability_span_name`, `observability_tags`, `observability_metadata`,
   `observability_parent_span_context`, ...; `initial_message` takes the
   message fields plus an optional `sender_conversation_id`; query
@@ -90,6 +103,12 @@ Routes: `GET /api/conversations/search`, `GET /api/conversations/count`,
   `GET /api/conversations/{conversation_id}/agent_final_response`.
 - REST writes: `PATCH /api/conversations/{conversation_id}` (`title`, `tags`),
   `DELETE /api/conversations/{conversation_id}`.
+- REST archive: `POST /api/conversations/{conversation_id}/archive` and
+  `/unarchive` (no body; both answer the `ConversationInfo` with
+  `runtime_info` and `archived_at`), and the `archived` query flag (boolean,
+  default `false`) on `GET /api/conversations/search` and `/count`, which
+  select disjoint partitions: a client that needs every conversation lists
+  both. `ConversationInfo.archived_at` is `null` unless archived.
 - WebSocket (owned by the events family, used here as a second view):
   `/sockets/events/{conversation_id}` replays the initial message and run,
   pushes `ConversationStateUpdateEvent` key `tags` on PATCH, closes an open
@@ -100,12 +119,15 @@ Routes: `GET /api/conversations/search`, `GET /api/conversations/count`,
   `GET /api/conversations/{id}`, `set_title()` sends the PATCH, and `close()`
   with `delete_on_close=True` sends the DELETE
   (`openhands-sdk/openhands/sdk/conversation/impl/remote_conversation.py`).
+  The SDK has no archive call or `archived` filter.
 - TypeScript client (`clients/typescript/src/client/conversation-client.ts`):
   `createConversation` (retries once with the same `conversation_id` when the
   server advertises `idempotent_conversation_create_v1`),
   `searchConversations`, `countConversations`, `getConversations`,
   `getConversation`, `getAgentFinalResponse`, `updateConversation`,
-  `deleteConversation`; `ConversationManager` wraps them
+  `deleteConversation`, `archiveConversation`, `unarchiveConversation`
+  (`countConversations` and `searchConversations` take `archived`;
+  `F34.conversation-archive`); `ConversationManager` wraps them
   (`getAllConversations` pages through search). The page type carries
   `broken_items?: BrokenConversationInfo[]`
   (`clients/typescript/src/models/conversation.ts`).
@@ -498,6 +520,101 @@ EOF
   with an unknown profile the create is still 201 and the agent's LLM writes
   the title (its stub now holds a title request). A title no stub wrote would
   mean the truncation fallback (the message text itself).
+- **A slow title does not hold up the create (`F04.title-nonblocking`).**
+  The saved profile `qa-f04-title-slow` answers every call with
+  `QA F04 slow title` after 20 seconds. Two conversations on `$STUB_AGENT`
+  (which finishes at once) name it as their `title_llm_profile`; the second
+  gets a manual title while its automatic one is still pending.
+  ```sh
+  SLOWSTUB=$(control-agent-server fixture llm-stub --name qa-f04-title-slow --step 'hang:20:QA F04 slow title' --print-path)
+  control-agent-server llm set --profile qa-f04-title-slow --model openai/qa-title --base-url "$SLOWSTUB/v1" --no-api-key --num-retries 0 --no-activate --no-validate
+  T0=$SECONDS
+  SLOW=$(control-agent-server api POST /api/conversations --expect 201 --expect-max-ms 5000 --save F04.title-nonblocking/create \
+    --json "{\"workspace\": {\"working_dir\": \"$W\"}, \"agent\": $STUB_AGENT, \"title_llm_profile\": \"qa-f04-title-slow\", \"initial_message\": {\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"Name this slow QA conversation.\"}]}}" \
+    --field id)
+  SLOW2=$(control-agent-server api POST /api/conversations --expect 201 --expect-max-ms 5000 \
+    --json "{\"workspace\": {\"working_dir\": \"$W\"}, \"agent\": $STUB_AGENT, \"title_llm_profile\": \"qa-f04-title-slow\", \"initial_message\": {\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"Name this other slow QA conversation.\"}]}}" \
+    --field id)
+  control-agent-server conversation wait "$SLOW" --until finished --timeout 15
+  control-agent-server sink read --name qa-f04-title-slow --contains 'Name this other slow QA conversation' --expect-min 1 --wait 10
+  control-agent-server api GET "/api/conversations/$SLOW" --expect-max-ms 2000 --check execution_status eq finished --check title missing --save F04.title-nonblocking/pending
+  control-agent-server api GET /api/conversations/count --expect 200 --expect-max-ms 2000
+  control-agent-server api PATCH "/api/conversations/$SLOW2" --json '{"title": "QA F04 manual title"}' --expect 200 --expect-max-ms 2000
+  test $((SECONDS - T0)) -lt 15
+  control-agent-server api GET "/api/conversations/$SLOW" --check title eq 'QA F04 slow title' --until-ok 60 --save F04.title-nonblocking/landed
+  test $((SECONDS - T0)) -ge 18
+  # The second title job returns within about a second of the first; give it time to (not) overwrite the manual title.
+  sleep 5
+  control-agent-server api GET "/api/conversations/$SLOW2" --check title eq 'QA F04 manual title' --save F04.title-nonblocking/manual-wins
+  control-agent-server sink read --name qa-f04-title-slow --expect-min 2
+  control-agent-server conversation events "$SLOW" --kinds ConversationErrorEvent --expect-count 0
+  ```
+  Both creates answer 201 within 5 seconds although each started a title
+  request that the provider holds for 20 seconds; both requests reach the
+  stub, the first conversation finishes its run, and reads, the count and a
+  PATCH answer at once meanwhile, with no title yet. The model's title lands
+  about 20 seconds after the create. The conversation renamed by hand keeps
+  its manual title when its automatic one comes back. Titles run on their
+  own worker pool (`TitleExecutor`, as many workers as the shared pool),
+  with the title model's own timeout and retries; each live conversation
+  can queue one automatic title, and closing or evicting it cancels a title
+  still waiting.
+- **Custom title prompt (`F04.title-prompt`), known bug #7598.** The agent
+  `qa-f04-prompt` stub answers `QA F04 prompt title` to every call and records
+  the requests; the create sets `prompt` to
+  `QA title {max_length}: {conversation_content}` and the first user message
+  itself contains the text `{max_length}`.
+  ```sh
+  PSTUB=$(control-agent-server fixture llm-stub --name qa-f04-prompt --step 'reply:QA F04 prompt title' --print-path)
+  PROMPT_AGENT="{\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key\", \"base_url\": \"$PSTUB/v1\", \"num_retries\": 0}, \"tools\": []}"
+  PR=$(control-agent-server api POST /api/conversations \
+    --json "{\"workspace\": {\"working_dir\": \"$W\"}, \"agent\": $PROMPT_AGENT, \"prompt\": \"QA title {max_length}: {conversation_content}\", \"initial_message\": {\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"QA F04 prompt limit={max_length} kept.\"}]}}" \
+    --expect 201 --field id)
+  control-agent-server conversation wait "$PR" --until finished --timeout 60
+  control-agent-server api GET "/api/conversations/$PR" --check title eq 'QA F04 prompt title' --until-ok 30 --save F04.title-prompt/title
+  control-agent-server sink read --name qa-f04-prompt --contains 'QA title 50: QA F04 prompt limit=' --expect-min 1 --save F04.title-prompt/request
+  control-agent-server sink read --name qa-f04-prompt --contains 'QA title 50: QA F04 prompt limit={max_length} kept.' --expect-min 1  # bug: ok eq false && requests eq 0
+  ```
+  Expected: the title request's user message is
+  `QA title 50: QA F04 prompt limit={max_length} kept.`: the template's own
+  placeholders expand and the user's text arrives unchanged. Today the
+  template expands (the title request starts `QA title 50: `), but the
+  message's own `{max_length}` is rewritten too, so the model is sent
+  `QA title 50: QA F04 prompt limit=50 kept.`: `generate_title_with_llm`
+  places the message with `{conversation_content}` first and then replaces
+  `{max_length}` across the result. The default prompt and a template
+  without `{conversation_content}` (the message is appended) keep the message
+  as written (`S04.title-prompt`).
+- **Title usage on the agent's LLM (`F04.title-usage`), known bug #7583.**
+  The agent's `qa-f04-meter` stub holds its first call (the title request,
+  the only call before the run) for 8 seconds and then answers
+  `QA F04 meter title` with the stub's default usage (10 + 5 tokens); every
+  later call answers at once with 4000 + 20 tokens. The message is posted
+  without a run, the run starts once the title request is waiting, so the
+  turn always finishes before the title.
+  ```sh
+  MSTUB=$(control-agent-server fixture llm-stub --name qa-f04-meter --step 'hang:8:QA F04 meter title' --step 'reply:QA F04 meter turn@usage=4000,20' --print-path)
+  METER_AGENT="{\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key\", \"base_url\": \"$MSTUB/v1\", \"num_retries\": 0}, \"tools\": []}"
+  MT=$(control-agent-server api POST /api/conversations --json "{\"workspace\": {\"working_dir\": \"$W\"}, \"agent\": $METER_AGENT}" --expect 201 --field id)
+  control-agent-server conversation send "$MT" --text 'Reply with one word.' --no-run
+  control-agent-server sink read --name qa-f04-meter --contains 'Generate a title' --expect-min 1 --wait 10
+  control-agent-server api POST "/api/conversations/$MT/run" --expect 200
+  control-agent-server conversation wait "$MT" --until finished --timeout 30
+  control-agent-server api GET "/api/conversations/$MT" --check title eq 'QA F04 meter title' --until-ok 30 \
+    --check stats.usage_to_metrics.default.accumulated_token_usage.per_turn_token eq 4020
+  control-agent-server conversation events "$MT" --kinds ConversationStateUpdateEvent --key stats --expect-min 1 --save F04.title-usage/stats
+  control-agent-server api GET "/api/conversations/$MT/events/search" --query kind=ConversationStateUpdateEvent --query sort_order=TIMESTAMP_DESC --query limit=1 --until-ok 5 \
+    --check items.0.key eq stats --check items.0.value.usage_to_metrics.default.accumulated_token_usage.per_turn_token eq 4020 --save F04.title-usage/last-stats  # bug: status eq 200 && checks.0.actual eq stats && checks.1.actual eq 15
+  ```
+  Expected: the last `stats` update, the one a client such as Agent Canvas
+  shows as the context meter, carries the turn's `per_turn_token` (4020), as
+  the conversation's GET does. Today the title completion is metered on the
+  agent's usage entry (`default`), so a second `stats` update arrives after
+  the turn's with `per_turn_token` 15 (the title call's 10 + 5) and stays the
+  latest until the next turn; `AutoTitleSubscriber._generate_with_profile`
+  (`conversation_service.py`) falls back to `conversation.agent.llm` when no
+  `title_llm_profile` is set. The GET still reads 4020 because the title call
+  is not autosaved into `base_state.json`.
 - **Read one conversation (`F04.get`).** Skills trimming, id forms and errors.
 
   Requires: `F04.create-parent`
@@ -953,6 +1070,196 @@ EOF
   says `open`, GET, the batch get and search already say `resolved`. The
   PATCH answers 200 once the step ends, and then both files say
   `resolved`.
+- **Archive (`F04.archive`).** A finished conversation on the `finish`
+  stub is archived; the listing, the count and both read views follow.
+  ```sh
+  mkdir -p "$W/qa-arch"
+  ARC=$(control-agent-server api POST /api/conversations \
+    --json "{\"workspace\": {\"working_dir\": \"$W/qa-arch\"}, \"agent\": $STUB_AGENT, \"autotitle\": false, \"initial_message\": {\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"Finish.\"}]}}" \
+    --expect 201 --field id)
+  control-agent-server conversation wait "$ARC" --until finished --timeout 60
+  control-agent-server api GET "/api/conversations/$ARC" --check archived_at eq null --quiet
+  NA0=$(control-agent-server api GET /api/conversations/count --field .)
+  NZ0=$(control-agent-server api GET /api/conversations/count --query archived=true --field .)
+  ARC_AT=$(control-agent-server api POST "/api/conversations/$ARC/archive" --expect 200 --check id eq "$ARC" --check archived_at ne null \
+    --check execution_status eq finished --check runtime_info.runtime_status eq available --save F04.archive/archive --field archived_at)
+  control-agent-server state cat "server/workspace/conversations/${ARC//-/}/meta.json" --max-chars 200 --check archived_at eq "$ARC_AT"
+  control-agent-server api GET "/api/conversations/$ARC" --expect 200 --check archived_at eq "$ARC_AT" --quiet --save F04.archive/get
+  control-agent-server api GET /api/conversations --query ids="$ARC" --check 0.archived_at eq "$ARC_AT" --quiet
+  control-agent-server api GET /api/conversations/count --check . eq $((NA0 - 1)) --save F04.archive/count-default
+  control-agent-server api GET /api/conversations/count --query archived=true --check . eq $((NZ0 + 1)) --save F04.archive/count-archived
+  control-agent-server api GET /api/conversations/search --query limit=100 --check items not-contains "$ARC" --quiet --save F04.archive/search-default
+  control-agent-server api GET /api/conversations/search --query archived=true --query limit=100 --check items contains "$ARC" \
+    --check items.0.archived_at ne null --quiet --save F04.archive/search-archived
+  control-agent-server api GET /api/conversations/search --query archived=true --query status=finished --check items contains "$ARC" --quiet
+  control-agent-server api GET /api/conversations/search --query archived=true --query status=idle --check items not-contains "$ARC" --quiet
+  control-agent-server api GET /api/conversations/count --query archived=true --query status=finished --check . ge 1
+  control-agent-server api POST "/api/conversations/$ARC/archive" --expect 200 --check archived_at eq "$ARC_AT" --quiet --save F04.archive/repeat
+  control-agent-server api POST "/api/conversations/$NOPE/archive" --expect 404 --check detail eq 'Conversation not found' --save F04.archive/unknown
+  control-agent-server api POST /api/conversations/not-a-uuid/archive --expect 422
+  control-agent-server api POST "/api/conversations/$ARC/archive" --auth none --expect 401
+  control-agent-server api GET /api/conversations/search --query archived=maybe --expect 422
+  control-agent-server api GET /api/conversations/count --query archived=maybe --expect 422
+  ```
+  The archive answers the `ConversationInfo` (still `finished`, runtime
+  `available` on the local runtime) with `archived_at` set, and `meta.json`
+  holds the same timestamp. The default search and count drop the
+  conversation; `archived=true` lists and counts it, also with a matching
+  `status`, while GET and the batch get still return it. A repeated archive
+  answers 200 with the first `archived_at` (it only bumps `updated_at`).
+- **Archiving a running conversation (`F04.archive-running`).** The hanging
+  stub keeps the run in flight while it is archived.
+  ```sh
+  mkdir -p "$W/qa-arch-run"
+  ARUN=$(control-agent-server api POST /api/conversations \
+    --json "{\"workspace\": {\"working_dir\": \"$W/qa-arch-run\"}, \"agent\": $HANG_AGENT, \"autotitle\": false, \"initial_message\": {\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"Wait.\"}]}}" \
+    --expect 201 --field id)
+  control-agent-server conversation wait "$ARUN" --until running --timeout 30
+  test -f "$AGENT_SERVER_VERIFY_RUN/server/workspace/conversations/${ARUN//-/}/owner_lease.json"
+  control-agent-server ws start "/sockets/events/$ARUN" --name qa-f04-archive-run --duration 60
+  control-agent-server api POST "/api/conversations/$ARUN/archive" --expect 200 --timeout 30 --check archived_at ne null \
+    --check execution_status eq paused --quiet --save F04.archive-running/archive
+  control-agent-server ws stop qa-f04-archive-run --kinds PauseEvent,InterruptEvent --expect-min 2 --wait 15 --save F04.archive-running/live
+  control-agent-server api GET "/api/conversations/$ARUN" --check execution_status eq paused --check archived_at ne null --quiet
+  test ! -e "$AGENT_SERVER_VERIFY_RUN/server/workspace/conversations/${ARUN//-/}/owner_lease.json"
+  ```
+  The archive answers once the run is stopped: the open socket receives a
+  `PauseEvent` and an `InterruptEvent`, the conversation reads `paused`, and
+  the server closed it, releasing `owner_lease.json`.
+- **What an archived conversation allows (`F04.archived-access`).** The
+  archived `$ARC` and `$ARUN` from the two bullets above.
+
+  Requires: `F04.archive`, `F04.archive-running`
+  ```sh
+  control-agent-server api GET "/api/conversations/$ARC/events/search" --query limit=100 --expect 200 --check items contains QA_F04_DONE \
+    --quiet --save F04.archived-access/history
+  NEV=$(control-agent-server api GET "/api/conversations/$ARC/events/count" --expect 200 --field .)
+  test "$NEV" -ge 3
+  control-agent-server api POST "/api/conversations/$ARC/events" --json '{"role": "user", "content": [{"type": "text", "text": "QA archived"}], "run": false}' \
+    --expect 404 --save F04.archived-access/send
+  control-agent-server api POST "/api/conversations/$ARC/run" --expect 404
+  control-agent-server api POST "/api/conversations/$ARC/pause" --expect 404
+  control-agent-server api PATCH "/api/conversations/$ARC" --json '{"title": "QA archived"}' --expect 404 --save F04.archived-access/patch
+  control-agent-server api GET "/api/conversations/$ARC/agent_final_response" --expect 404
+  control-agent-server ws listen "/sockets/events/$ARC" --expect-close 4004 --duration 5
+  control-agent-server api POST /api/conversations \
+    --json "{\"conversation_id\": \"$ARC\", \"workspace\": {\"working_dir\": \"$W/qa-arch\"}, \"agent\": $STUB_AGENT, \"autotitle\": false}" \
+    --expect 409 --check detail eq 'Conversation is archived; unarchive it before using its runtime' --save F04.archived-access/create
+  control-agent-server api GET "/api/conversations/$ARC/events/count" --check . eq "$NEV"
+  control-agent-server api GET "/api/conversations/$ARC" --check title ne 'QA archived' --check archived_at ne null --quiet
+  control-agent-server api DELETE "/api/conversations/$ARUN" --expect 200 --check success eq true --save F04.archived-access/delete
+  control-agent-server api GET "/api/conversations/$ARUN" --expect 404
+  control-agent-server api GET /api/conversations/search --query archived=true --check items not-contains "$ARUN" --quiet
+  test ! -e "$AGENT_SERVER_VERIFY_RUN/server/workspace/conversations/${ARUN//-/}"
+  test -d "$W/qa-arch-run"
+  ```
+  Event search and count still read the stored history (the `finish`
+  action with `QA_F04_DONE`). Everything that needs the runtime answers
+  404 (`Conversation not found: <id>` for a message, `Not Found` for the
+  others), a new events socket closes with 4004, and a create with the
+  archived id is 409; none of them adds an event or changes the title.
+  DELETE removes an archived conversation like any other, keeping its
+  workspace.
+- **Unarchive (`F04.unarchive`).** `$ARC` comes back without being started.
+
+  Requires: `F04.archived-access`
+  ```sh
+  NA1=$(control-agent-server api GET /api/conversations/count --field .)
+  NZ1=$(control-agent-server api GET /api/conversations/count --query archived=true --field .)
+  test ! -e "$AGENT_SERVER_VERIFY_RUN/server/workspace/conversations/${ARC//-/}/owner_lease.json"
+  control-agent-server api POST "/api/conversations/$ARC/unarchive" --expect 200 --check id eq "$ARC" --check archived_at eq null \
+    --check execution_status eq finished --quiet --save F04.unarchive/unarchive
+  control-agent-server state cat "server/workspace/conversations/${ARC//-/}/meta.json" --max-chars 200 --check archived_at eq null
+  test ! -e "$AGENT_SERVER_VERIFY_RUN/server/workspace/conversations/${ARC//-/}/owner_lease.json"
+  control-agent-server api GET /api/conversations/count --check . eq $((NA1 + 1))
+  control-agent-server api GET /api/conversations/count --query archived=true --check . eq $((NZ1 - 1))
+  control-agent-server api GET /api/conversations/search --query limit=100 --check items contains "$ARC" --quiet --save F04.unarchive/search-default
+  control-agent-server api GET "/api/conversations/$ARC/events/count" --check . eq "$NEV"
+  control-agent-server api POST "/api/conversations/$ARC/unarchive" --expect 200 --check archived_at eq null --quiet
+  control-agent-server api POST "/api/conversations/$NOPE/unarchive" --expect 404 --check detail eq 'Conversation not found'
+  control-agent-server api GET "/api/conversations/$ARC/events/count" --query kind=ActionEvent --check . eq 1
+  control-agent-server api POST "/api/conversations/$ARC/events" --json '{"role": "user", "content": [{"type": "text", "text": "QA after unarchive"}], "run": true}' \
+    --expect 200 --save F04.unarchive/send
+  control-agent-server api GET "/api/conversations/$ARC/events/count" --query kind=ActionEvent --check . eq 2 --until-ok 60
+  control-agent-server conversation wait "$ARC" --until finished --timeout 60
+  control-agent-server api GET "/api/conversations/$ARC/agent_final_response" --check response eq QA_F04_DONE --save F04.unarchive/final-response
+  ```
+  Unarchive answers `archived_at: null`, writes it to `meta.json`, and the
+  conversation is back in the default search and count with the same status
+  and events; unarchive does not load it (no `owner_lease.json`; the event
+  count that follows does). A repeat is
+  200 again. A message with `run: true` is then accepted and the stub
+  finishes a second time.
+- **Archive survives a restart (`F04.archive-restart`).** A conversation
+  that never ran, archived, then a graceful restart of the run.
+  ```sh
+  AKEEP=$(control-agent-server api POST /api/conversations \
+    --json "{\"workspace\": {\"working_dir\": \"$W\"}, \"agent\": $OFFLINE_AGENT, \"autotitle\": false}" --expect 201 --field id)
+  AKEEP_AT=$(control-agent-server api POST "/api/conversations/$AKEEP/archive" --expect 200 --check archived_at ne null --field archived_at)
+  NZ2=$(control-agent-server api GET /api/conversations/count --query archived=true --field .)
+  control-agent-server restart
+  control-agent-server api GET "/api/conversations/$AKEEP" --expect 200 --check archived_at eq "$AKEEP_AT" --quiet --save F04.archive-restart/get
+  control-agent-server api GET /api/conversations/count --query archived=true --check . eq "$NZ2"
+  control-agent-server api GET /api/conversations/search --query archived=true --query limit=100 --check items contains "$AKEEP" --quiet \
+    --save F04.archive-restart/search-archived
+  control-agent-server api GET /api/conversations/search --query limit=100 --check items not-contains "$AKEEP" --quiet
+  control-agent-server api POST /api/conversations \
+    --json "{\"conversation_id\": \"$AKEEP\", \"workspace\": {\"working_dir\": \"$W\"}, \"agent\": $OFFLINE_AGENT, \"autotitle\": false}" \
+    --expect 409 --check detail eq 'Conversation is archived; unarchive it before using its runtime' --save F04.archive-restart/create
+  control-agent-server api POST "/api/conversations/$AKEEP/unarchive" --expect 200 --check archived_at eq null --quiet
+  control-agent-server api DELETE "/api/conversations/$AKEEP" --expect 200
+  ```
+  After the restart the same `archived_at` is read back, the archived
+  partition still lists and counts it, the default one does not, and a
+  create reusing its id is still 409.
+- **Archive in Docker runtime mode (`F04.archive-docker`).**
+  Needs: `docker`
+
+  A Docker-mode server like `F12.docker-runtime` (same image and
+  `AGENT_SERVER_VERIFY_DOCKER_IMAGE` override); no LLM is called. Without
+  a daemon the Docker-mode routes still answer 404 for an unknown id
+  (`F12.docker-runtime-contract`).
+  ```sh
+  IMAGE=${AGENT_SERVER_VERIFY_DOCKER_IMAGE:-ghcr.io/openhands/agent-server:1.55.1-python-minimal}
+  docker image inspect "$IMAGE" >/dev/null
+  ADK=$(control-agent-server launch --new --name f04-archive-docker --print-run \
+    --config-json "$(jq -nc --arg image "$IMAGE" '{conversation_runtime:"docker",conversation_image:$image,enable_browser:false,conversation_container_memory:"1g"}')")
+  trap 'control-agent-server stop --run "$ADK" >/dev/null 2>&1 || true' EXIT
+  control-agent-server doctor --run "$ADK"
+  DCID=$(control-agent-server api POST /api/conversations --run "$ADK" \
+    --json '{"agent":{"llm":{"model":"openai/qa-no-call","api_key":"qa-placeholder"},"tools":[]},"autotitle":false}' \
+    --expect 201 --timeout 180 --field id --save F04.archive-docker/create)
+  control-agent-server api POST "/api/conversations/$DCID/events" --run "$ADK" --expect 200 \
+    --json '{"role":"user","content":[{"type":"text","text":"QA_F04_DOCKER_ARCHIVED"}],"run":false}'
+  control-agent-server api POST "/api/conversations/$DCID/bash/execute_bash_command" --run "$ADK" \
+    --json '{"command":"printf qa-f04-docker > /workspace/qa-f04-docker.txt"}' --expect 200 --check exit_code eq 0
+  control-agent-server api POST "/api/conversations/$DCID/archive" --run "$ADK" --expect 200 --timeout 120 \
+    --check archived_at ne null --check runtime_info.runtime_status eq missing --quiet --save F04.archive-docker/archive
+  control-agent-server api GET "/api/conversations/$DCID/runtime" --run "$ADK" --expect 200 --check runtime_status eq missing
+  control-agent-server api GET "/api/conversations/$DCID/events/search" --run "$ADK" --expect 200 \
+    --check items contains QA_F04_DOCKER_ARCHIVED --quiet --save F04.archive-docker/history
+  ARCHIVED_409='Conversation is archived; unarchive it before using its runtime'
+  control-agent-server api POST "/api/conversations/$DCID/run" --run "$ADK" --expect 409 --check detail eq "$ARCHIVED_409" --save F04.archive-docker/run
+  control-agent-server api GET "/api/conversations/$DCID/file/download" --run "$ADK" --query path=/workspace/qa-f04-docker.txt \
+    --expect 409 --check detail eq "$ARCHIVED_409"
+  control-agent-server api POST "/api/conversations/$DCID/runtime/reprovision" --run "$ADK" --expect 409 --check detail eq "$ARCHIVED_409" \
+    --save F04.archive-docker/reprovision-refused
+  control-agent-server api POST /api/conversations --run "$ADK" \
+    --json "{\"conversation_id\":\"$DCID\",\"agent\":{\"llm\":{\"model\":\"openai/qa-no-call\",\"api_key\":\"qa-placeholder\"},\"tools\":[]}}" \
+    --expect 409 --check detail eq "$ARCHIVED_409"
+  control-agent-server api POST "/api/conversations/$DCID/unarchive" --run "$ADK" --expect 200 --check archived_at eq null \
+    --check runtime_info.runtime_status eq missing --quiet --save F04.archive-docker/unarchive
+  control-agent-server api GET "/api/conversations/$DCID/runtime" --run "$ADK" --expect 200 --check runtime_status eq missing
+  control-agent-server api POST "/api/conversations/$DCID/runtime/reprovision" --run "$ADK" --expect 200 --timeout 180 \
+    --check runtime_status eq available --save F04.archive-docker/reprovision
+  control-agent-server api GET "/api/conversations/$DCID/file/download" --run "$ADK" --query path=/workspace/qa-f04-docker.txt --expect 200
+  control-agent-server api DELETE "/api/conversations/$DCID" --run "$ADK" --expect 200
+  control-agent-server stop --run "$ADK"
+  ```
+  Archive stops the container (runtime `missing`) and keeps the history and
+  the workspace; while archived, proxied routes, `/run`, reprovision and a
+  create with the same id are 409. Unarchive starts nothing (still
+  `missing`); a reprovision then brings the runtime and the file back.
 - **Search at scale (`F04.search-at-scale`).** Its own run, so the 2,000
   conversations stay out of the main catalog. A helper seeds them over
   `POST /api/conversations` (eight at a time, offline agent, no first
@@ -1135,6 +1442,14 @@ EOF
   `title_llm_profile` when that profile loads, else the agent's LLM, else the
   truncated message; an unknown profile is only a log warning. The profile is
   loaded by name when the first user message arrives, not at create time.
+- With no `title_llm_profile`, the title call runs on the agent's own LLM
+  and is metered on its usage entry, so the `stats` update it emits replaces
+  the turn's `per_turn_token` whenever the title finishes after the turn
+  ([#7583](https://github.com/OpenHands/software-agent-sdk/issues/7583),
+  `F04.title-usage`). On DeepSeek flash with a one-line prompt, the title
+  finished last in 5 of 7 first turns on 2026-12-16 (`per_turn_token` 195 to
+  225 after 3910 to 10243); `F04.title-usage` forces that order with a held
+  stub. The conversation's GET keeps the turn's value.
 - Observability headers fill in body fields the request leaves unset: a body
   `observability_span_name`, `observability_tags` or
   `observability_parent_span_context` silently wins over its header, and
@@ -1165,6 +1480,21 @@ EOF
   `ws stop --contains` fails when nothing matches, but add `--wait` so a frame
   still in flight is not missed. `api --check items contains X` matches X
   anywhere in an item's JSON, including another conversation's link fields.
+- Archive is not delete and not runtime expiration: it keeps history and
+  workspace, hides the conversation from the default search and count, and
+  releases the runtime (a running conversation is paused and interrupted).
+  Search and count with `archived=true` return only archived conversations,
+  so a client that needs all of them queries both partitions. While
+  archived, only catalog reads (GET, the batch get, search, count), event
+  reads (search, count, get), archive, unarchive and DELETE work; PATCH
+  (title and tags) is 404 too, so unarchive before renaming.
+- A create that reuses an archived conversation's id is 409, not the 200
+  of `F04.create-idempotent`; unarchive first. Unarchive starts nothing:
+  the next message or `/run` loads the conversation.
 - A create reserves one `max_concurrent_runs` slot while it initializes, so a
   full server answers 429 even for a create without a prompt (driven in the
   run family).
+- Agent Canvas does not call the archive routes or the `archived` filter: it
+  keeps its own archive state (conversation tags and local storage) and hides
+  conversations whose runtime is missing. Moving Canvas onto `archived_at`
+  is OpenHands/OpenHands#17374.

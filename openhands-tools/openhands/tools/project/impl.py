@@ -26,7 +26,7 @@ from openhands.sdk.tool.tool import ToolExecutor
 from openhands.tools.child_conversation.impl import (
     internal_server_url,
     response_detail,
-    session_api_key_headers,
+    server_auth_headers,
 )
 from openhands.tools.project.definition import (
     ARTIFACT_COPY_DIR,
@@ -113,7 +113,7 @@ class _ProjectClient:
                 response = client.request(
                     method,
                     f"{self.base_url}{path}",
-                    headers=session_api_key_headers(),
+                    headers=server_auth_headers(self.base_url),
                     **kwargs,
                 )
             response.raise_for_status()
