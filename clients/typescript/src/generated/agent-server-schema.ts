@@ -2892,7 +2892,7 @@ export type AuthPublicKey = {
   /**
    * Scopes
    *
-   * Scopes tokens signed by this key may carry. ``api`` reaches the regular ``/api*`` routes; ``init`` is for ``/api/init``. A token claiming a scope outside this list is rejected.
+   * Scopes tokens signed by this key may carry. ``api`` reaches every regular ``/api*`` route; ``api:read`` reaches only the routes that read (see ``access.py``); ``init`` is for ``/api/init``. A token claiming a scope outside this list is rejected.
    */
   scopes?: Array<string>;
 };

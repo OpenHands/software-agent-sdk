@@ -9,6 +9,7 @@ from uuid import uuid4
 import pytest
 from fastapi import WebSocketDisconnect
 
+from openhands.agent_server.auth import CredentialKind, Principal
 from openhands.agent_server.config import Config
 from openhands.agent_server.session_protocol import MAX_FRAME_BYTES, TransientFrame
 from openhands.agent_server.session_socket import (
@@ -31,6 +32,10 @@ from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.io import InMemoryFileStore
 
 
+# A session-key holder: writes, and no write log without trusted keys.
+_WRITER = Principal(kind=CredentialKind.SESSION_API_KEY)
+
+
 def _msg(text: str) -> MessageEvent:
     return MessageEvent(
         source="user",
@@ -40,6 +45,9 @@ def _msg(text: str) -> MessageEvent:
 
 class _FakeWebSocket:
     """Records what actually reached the wire, and can be made to hang."""
+
+    # What the role check reads for each inbound frame.
+    scope = {"type": "websocket"}
 
     def __init__(self) -> None:
         self.sent: list[str] = []
@@ -399,7 +407,7 @@ async def test_malformed_inbound_frame_is_reported_not_raised():
     ws.receive_json = receive_json  # type: ignore[attr-defined]
 
     await asyncio.wait_for(
-        _inbound_loop(uuid4(), ws, object(), writer),  # type: ignore[arg-type]
+        _inbound_loop(uuid4(), ws, object(), writer, Config(), _WRITER),  # type: ignore[arg-type]
         timeout=5,
     )
     await _drain(writer)
@@ -657,8 +665,8 @@ async def test_a_message_sent_while_a_step_runs_is_saved_after_the_client_leaves
     service = _LockedEventService()
     ws = _ClientSocket([_user_frame("wait, actually")])
 
-    async def accept(websocket, key, config):
-        return True
+    async def accept(websocket, key, config, **_):
+        return _WRITER
 
     monkeypatch.setattr(module, "_accept_authenticated_websocket", accept)
 
@@ -703,7 +711,7 @@ async def test_a_frame_that_arrives_with_the_close_is_still_saved():
     ws.receive_json = receive_json  # type: ignore[attr-defined]
 
     await asyncio.wait_for(
-        _inbound_loop(uuid4(), ws, _Service(), writer),  # type: ignore[arg-type]
+        _inbound_loop(uuid4(), ws, _Service(), writer, Config(), _WRITER),  # type: ignore[arg-type]
         timeout=5,
     )
     await writer.aclose()
@@ -738,8 +746,8 @@ async def test_an_error_for_a_frame_sent_while_a_step_runs_comes_after_sync(
     assistant = Message(role="assistant", content=[TextContent(text="x")])
     ws = _ClientSocket([assistant.model_dump(mode="json")])
 
-    async def accept(websocket, key, config):
-        return True
+    async def accept(websocket, key, config, **_):
+        return _WRITER
 
     monkeypatch.setattr(module, "_accept_authenticated_websocket", accept)
     task = asyncio.ensure_future(
