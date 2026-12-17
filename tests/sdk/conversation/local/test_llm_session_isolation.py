@@ -17,6 +17,7 @@ from openhands.sdk.agent import Agent
 from openhands.sdk.context.condenser import LLMSummarizingCondenser
 from openhands.sdk.conversation.impl.local_conversation import (
     ASK_AGENT_LLM_USAGE_ID,
+    TITLE_LLM_USAGE_ID,
     LocalConversation,
 )
 from openhands.sdk.llm import LLM, Message, TextContent
@@ -157,6 +158,57 @@ def test_ask_agent_usage_is_counted_after_every_switch(tmp_path):
         counted.append(_prompt_tokens(conversation, ASK_AGENT_LLM_USAGE_ID))
 
     assert counted == [PROMPT_TOKENS, 2 * PROMPT_TOKENS, 3 * PROMPT_TOKENS]
+
+
+def test_title_after_a_turn_keeps_the_agent_context_size(tmp_path):
+    """A title call on the agent's LLM must not overwrite ``per_turn_token``,
+    the agent's current context size (#7583); its usage is counted apart."""
+    conversation = _conversation(tmp_path, _llm())
+    _run(conversation)
+    agent_usage = conversation.conversation_stats.usage_to_metrics[
+        "agent"
+    ].accumulated_token_usage
+    assert agent_usage is not None
+    turn_context = agent_usage.per_turn_token
+
+    with patch(
+        "openhands.sdk.llm.llm.litellm_completion",
+        return_value=ModelResponse(
+            id="title",
+            choices=[
+                Choices(
+                    index=0,
+                    finish_reason="stop",
+                    message=LiteLLMMessage(role="assistant", content="Hi"),
+                )
+            ],
+            model="gpt-4o",
+            usage=Usage(prompt_tokens=7, completion_tokens=1, total_tokens=8),
+        ),
+    ):
+        assert conversation.generate_title() == "Hi"
+
+    agent_usage = conversation.conversation_stats.usage_to_metrics[
+        "agent"
+    ].accumulated_token_usage
+    assert agent_usage is not None
+    assert agent_usage.per_turn_token == turn_context
+    assert _prompt_tokens(conversation) == PROMPT_TOKENS
+    assert _prompt_tokens(conversation, TITLE_LLM_USAGE_ID) == 7
+
+
+def test_title_llm_follows_switch_llm(tmp_path):
+    conversation = _conversation(tmp_path, _llm())
+    conversation.send_message("hi")
+    assert conversation._title_llm().model == "gpt-4o"
+
+    conversation.switch_llm(_llm("gpt-4o-mini"))
+    conversation.generate_title()
+    conversation.generate_title()
+
+    assert conversation._title_llm().model == "gpt-4o-mini"
+    assert _prompt_tokens(conversation, TITLE_LLM_USAGE_ID) == 2 * PROMPT_TOKENS
+    assert _prompt_tokens(conversation) == 0
 
 
 def test_resumed_conversation_continues_from_its_persisted_usage(tmp_path):

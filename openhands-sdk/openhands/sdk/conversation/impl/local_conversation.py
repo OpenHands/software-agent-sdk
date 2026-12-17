@@ -12,7 +12,7 @@ from os import getenv
 from pathlib import Path, PurePath
 from typing import Any, Final, TypeGuard, cast
 
-from openhands.sdk.agent.acp_agent import ACPAgent
+from openhands.sdk.agent.acp_agent import ACP_SENTINEL_USAGE_ID, ACPAgent
 from openhands.sdk.agent.base import AgentBase
 from openhands.sdk.agent.stream_context import StreamProgressCallbackType
 from openhands.sdk.context.condenser import CondenserBase, LLMSummarizingCondenser
@@ -178,6 +178,7 @@ _INBOX_POLL_SECS = 0.05
 ACP_STOP_HOOK_FEEDBACK_PREFIX = "[Stop hook feedback]"
 
 ASK_AGENT_LLM_USAGE_ID: Final[str] = "ask-agent-llm"
+TITLE_LLM_USAGE_ID: Final[str] = "title-llm"
 
 
 @contextlib.contextmanager
@@ -2309,6 +2310,7 @@ class LocalConversation(BaseConversation):
             self._register_agent_llms(self.agent)
             self._state.agent = self.agent
             self.llm_registry.remove(ASK_AGENT_LLM_USAGE_ID)
+            self.llm_registry.remove(TITLE_LLM_USAGE_ID)
 
     def _add_model_router_route_llm(
         self,
@@ -4125,13 +4127,38 @@ class LocalConversation(BaseConversation):
         Raises:
             ValueError: If no user messages are found in the conversation.
         """
-        effective_llm = llm if llm is not None else self.agent.llm
+        effective_llm = llm if llm is not None else self._title_llm()
         return generate_conversation_title(
             events=self._state.active_branch(),
             llm=effective_llm,
             max_length=max_length,
             call_context=self._llm_call_context,
         )
+
+    def _title_llm(self) -> LLM:
+        """The agent's LLM for title calls, metered under its own usage ID.
+
+        A title call must not record on the agent's usage entry: that entry's
+        ``per_turn_token`` is the size of the conversation's context, and a
+        title call that finishes after a turn would replace it with the title
+        prompt's size. The copy is counted in the conversation's stats under
+        ``title-llm`` instead, so its cost is still accounted for. The ACP
+        placeholder LLM is returned as is: title generation recognizes it by
+        its usage ID and never calls it.
+        """
+        llm = self.agent.llm
+        if llm.usage_id == ACP_SENTINEL_USAGE_ID:
+            return llm
+        try:
+            return self.llm_registry.get(TITLE_LLM_USAGE_ID)
+        except KeyError:
+            title_llm = llm.model_copy(update={"usage_id": TITLE_LLM_USAGE_ID})
+            try:
+                self.llm_registry.add(title_llm)
+            except ValueError:
+                # Another title call registered it first.
+                return self.llm_registry.get(TITLE_LLM_USAGE_ID)
+            return title_llm
 
     @captured
     def condense(self) -> None:

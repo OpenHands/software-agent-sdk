@@ -27,6 +27,7 @@ from pydantic import SecretStr
 
 from openhands.sdk import LLM, Agent, Conversation, Message, TextContent
 from openhands.sdk.conversation.base import BaseConversation
+from openhands.sdk.conversation.impl.local_conversation import TITLE_LLM_USAGE_ID
 from openhands.sdk.event import (
     ActionEvent,
     AgentErrorEvent,
@@ -168,7 +169,9 @@ def _run_with_tool(conversation: BaseConversation) -> dict[str, Any]:
     stats = conversation.conversation_stats
     return {
         "id_is_set": conversation.id is not None,
-        "usage_ids": sorted(stats.usage_to_metrics),
+        # Only the server titles a conversation by itself; that call is metered
+        # under its own usage ID, which may or may not be there yet.
+        "usage_ids": sorted(set(stats.usage_to_metrics) - {TITLE_LLM_USAGE_ID}),
     }
 
 

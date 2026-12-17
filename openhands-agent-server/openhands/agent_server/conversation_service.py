@@ -3236,7 +3236,7 @@ def _generate_title_traced(
 class AutoTitleSubscriber(Subscriber):
     service: EventService
     # Where ``title_llm_profile`` is looked up; ``None`` leaves titling to the
-    # agent's own LLM.
+    # agent's LLM (metered under the conversation's ``title-llm`` usage ID).
     llm_profile_store: LLMProfileStore | None = None
 
     async def __call__(self, event: Event) -> None:
@@ -3271,7 +3271,10 @@ class AutoTitleSubscriber(Subscriber):
         async def _generate_with_profile() -> str | None:
             title_llm = await run_store(self._load_title_llm)
             if title_llm is None and conversation is not None:
-                title_llm = conversation.agent.llm
+                # A copy of the agent's LLM with its own usage entry: on the
+                # agent's entry, the title call would overwrite the context
+                # size (``per_turn_token``) the turn recorded.
+                title_llm = conversation._title_llm()
             title = await self.service._run_title(
                 partial(_generate, title_llm),
                 allow_queue=True,
