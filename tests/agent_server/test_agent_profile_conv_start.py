@@ -699,6 +699,7 @@ class TestConversationRouterProfileErrors:
         detail = resp.json()["detail"]
         assert detail["code"] == "unresolved_profile_references"
         assert detail["dangling_llm_profile_ref"] == "gone"
+        assert detail["dangling_llm_profile_refs"] == ["gone"]
         assert detail["dangling_mcp_server_refs"] == [
             "missing-server",
             "another-missing",

@@ -126,19 +126,39 @@ control-agent-server stop                       # stops only this run; evidence 
   it), `config` and `capabilities`, and `exec -- <program>` (an SDK or
   TypeScript-client program with `AGENT_SERVER_URL` and `SESSION_API_KEY`
   injected). `logs --grep` reads the server log with secrets redacted.
+- **Signed bearer tokens (JWT).** Never hand-write a signer or paste PEMs
+  into `--env`. `jwt key NAME` makes a key pair in the run's `private/jwt/`
+  (`--alg ES384|ES256|EdDSA`, `--issuer`, `--audience`, `--scope` per
+  allowed scope); `launch --jwt-key NAME` (a child of the exported run) or
+  `restart --jwt-key NAME` makes the server trust it, in order, as
+  `OH_AUTH_PUBLIC_KEYS_0..`; `jwt token NAME --print` mints an `api` token
+  for five minutes, and one flag changes one thing for a rejection check
+  (`--expired`, `--not-yet`, `--no-exp`, `--no-scope`, `--scope init`,
+  `--audience`, `--issuer`, `--kid`, `--ttl`, `--sign-with OTHER`,
+  `--forge none|hs256-public-key`); `jwt public NAME --format init-key
+  --print` is one `auth_public_keys` entry for `POST /api/init`. Send a
+  token with `api --jwt TOKEN` (only `Authorization: Bearer`, no session
+  key) or `ws listen|start --jwt TOKEN` (the `{"type":"auth","token":...}`
+  first frame, or the Bearer upgrade header with `--auth header`). Minted
+  tokens and private keys are redacted from later output and evidence.
 - **Arrange, don't fake.** `llm`, `fixture` and setup calls through `api` exist
   to reach preconditions (a configured profile, a git repository, a skill, a
   stdio MCP server, an HTTP sink). They never count as proof of the feature
   that consumes them; the map says which steps are proof. Never patch the
   server or mock a server response to make a live check pass. The one stand-in
   is `fixture llm-stub`: an OpenAI-compatible provider on loopback that
-  replays scripted steps (`reply`, `tool`, `status`, `hang`) through the
-  server's real LLM client. Use it only for provider behavior a real model
+  replays scripted steps (`reply`, `tool`, `status`, `hang`, which can
+  reply after the hang) through the server's real LLM client. Use it only for provider behavior a real model
   cannot produce on demand (a 401, a 500, a hang, an exact tool call such as
   `finish` or a risky command); every happy path runs on a real model.
   A status step can include a provider error body, for example
   `--step 'status:429:{"error":{"message":"Quota exceeded","type":"insufficient_quota","code":"insufficient_quota"}}'`,
   so quota exhaustion and transient rate limiting can be distinguished.
+  `fixture http-sink --trajectory` is a local receiver for trajectory
+  journal uploads that speaks the Cloud protocol (`acked_through`, 409 when
+  a batch does not start where it left off; `--refuse TEXT` adds an edge
+  WAF's 403): point `OPENHANDS_TRAJECTORY_CLOUD_URL` at it and read what
+  arrived with `sink read`.
   A recipe-local process that later bullets use (an HTTP fixture server, a
   proxy) runs under `helper start --name NAME -- CMD`, not `CMD &`: `map run`
   ends each bullet's process group when the bullet ends.

@@ -329,6 +329,15 @@ result["toolshield"] = {
         {"mcpServers": {"filesystem": {"command": "x"}, "fetch": {"command": "y"}}},
         tool_names=["file_editor"],
     ),
+    # the same servers as an agent holds them: the flat server map
+    "mcp_tools_agent": mcp_tools_from_config(
+        Agent(
+            llm=guard,
+            tools=[Tool(name="file_editor")],
+            mcp_config={"filesystem": {"command": "x"}, "fetch": {"command": "y"}},
+        ).mcp_config,
+        tool_names=["file_editor"],
+    ),
     "default_experiences": raises(default_safety_experiences),
 }
 

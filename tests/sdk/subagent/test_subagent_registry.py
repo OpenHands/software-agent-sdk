@@ -569,11 +569,10 @@ _PROFILE_API_KEY = "sk-profile-secret"
 
 def _save_encrypted_profile(profile_dir: Path, cipher: Cipher) -> None:
     """Persist profile ``enc`` with its API key encrypted at rest."""
-    LLMProfileStore(base_dir=profile_dir).save(
+    LLMProfileStore(base_dir=profile_dir, cipher=cipher).save(
         "enc",
         LLM(model="gpt-4o", api_key=SecretStr(_PROFILE_API_KEY), usage_id="enc"),
         include_secrets=True,
-        cipher=cipher,
     )
 
 
