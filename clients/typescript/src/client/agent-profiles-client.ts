@@ -1,4 +1,5 @@
 import { HttpClient } from './http-client';
+import type { ApiKeyProvider, AuthScheme } from './credentials';
 import type {
   AgentProfile,
   AgentProfileDiagnostics,
@@ -10,6 +11,8 @@ import type { ExposeSecretsMode } from '../models/api';
 export interface AgentProfilesClientOptions {
   host: string;
   apiKey?: string;
+  apiKeyProvider?: ApiKeyProvider;
+  authScheme?: AuthScheme;
   timeout?: number;
 }
 
@@ -70,6 +73,8 @@ export class AgentProfilesClient {
     this.client = new HttpClient({
       baseUrl: this.host,
       apiKey: this.apiKey,
+      apiKeyProvider: options.apiKeyProvider,
+      authScheme: options.authScheme,
       timeout: options.timeout ?? 60000,
     });
   }

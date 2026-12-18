@@ -1,5 +1,6 @@
 # state.py
 import bisect
+import itertools
 import operator
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, nullcontext
@@ -18,6 +19,7 @@ from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.event.types import ROOT_PARENT_ID
 from openhands.sdk.io import FileStore
 from openhands.sdk.logger import get_logger
+from openhands.sdk.utils.datetime import to_utc_timestamp
 from openhands.sdk.utils.path import posix_path_name
 
 
@@ -173,10 +175,29 @@ class EventLog(EventsListBase):
         ancestor whose file was lost is bridged (see ``_effective_parent_id``);
         a ``leaf_id`` missing from the log yields ``[]``.
         """
-        chain: list[Event] = []
+        chain = list(itertools.islice(self.walk_back(leaf_id), limit))
+        return chain[::-1]
+
+    def walk_back(
+        self, leaf_id: EventID | None, *, until: EventID | None = None
+    ) -> Iterator[Event]:
+        """The branch ending at ``leaf_id``, newest first, read as it goes.
+
+        A caller that stops early reads only the events it walked past, not
+        the whole branch. With ``until``, the walk ends at that event (the last
+        one yielded) or, when it is not on this branch, as soon as it is behind
+        it: an event's ancestors all come before it in the log, so the walk
+        never goes further back than ``until``. An ``until`` missing from the
+        log yields nothing. Raises ValueError on a cycle, like ``path_to_root``.
+        """
+        stop_idx: int | None = None
+        if until is not None:
+            stop_idx = self._id_to_idx.get(until)
+            if stop_idx is None:
+                return
         seen: set[EventID] = set()
         cur_id: EventID | None = leaf_id
-        while cur_id is not None and (limit is None or len(chain) < limit):
+        while cur_id is not None:
             if cur_id in seen:
                 raise ValueError(f"Cycle in event tree at {cur_id}")
             seen.add(cur_id)
@@ -184,10 +205,14 @@ class EventLog(EventsListBase):
             if idx is None:
                 # Only the leaf can be unknown: ancestors are bridged.
                 self._report_missing(cur_id)
-                break
-            chain.append(evt := self[idx])
+                return
+            if stop_idx is not None and idx < stop_idx:
+                return
+            evt = self[idx]
+            yield evt
+            if idx == stop_idx:
+                return
             cur_id = self._effective_parent_id(idx, evt)
-        return chain[::-1]
 
     @overload
     def __getitem__(self, idx: int) -> Event: ...
@@ -237,10 +262,16 @@ class EventLog(EventsListBase):
             reason = "empty"
         if txt:
             try:
-                return Event.model_validate_json(txt)
+                event = Event.model_validate_json(txt)
             except ValidationError as exc:
                 first = exc.errors()[0] if exc.errors() else {}
                 reason = f"unreadable ({first.get('msg', 'invalid event')})"
+            else:
+                # Older events carry naive local timestamps; serve them in UTC.
+                timestamp = to_utc_timestamp(event.timestamp)
+                if timestamp == event.timestamp:
+                    return event
+                return event.model_copy(update={"timestamp": timestamp})
         return self._unreadable_stand_in(i, path, reason)
 
     def _unreadable_stand_in(self, i: int, path: str, reason: str) -> Event:
@@ -335,6 +366,8 @@ class EventLog(EventsListBase):
                 # depend on the event ids.
                 disk_idx = max(idx, self._next_disk_idx)
                 with write_guard:
+                    # A rename can succeed even if the subsequent fsync fails.
+                    self._fs.delete(self._marker_path(idx))
                     self._fs.write(self._file_path(disk_idx, evt_id), payload)
                 if disk_idx != idx:
                     self._disk_idx[idx] = disk_idx
@@ -343,7 +376,7 @@ class EventLog(EventsListBase):
                 self._id_to_idx[evt_id] = idx
                 self._event_cache[idx] = event
                 self._length += 1
-                self._advance_length_marker(idx)
+                self._write_length_marker()
                 return idx
         except TimeoutError:
             logger.error(
@@ -367,14 +400,8 @@ class EventLog(EventsListBase):
             logger.warning("Error reading event count marker in %s: %s", self._dir, e)
             return False
 
-    def _advance_length_marker(self, previous_length: int) -> None:
-        """Move the marker from ``previous_length`` to the current length.
-
-        Deleting first is deliberate: an interrupted update leaves no marker
-        rather than a stale one claiming to be current.
-        """
+    def _write_length_marker(self) -> None:
         try:
-            self._fs.delete(self._marker_path(previous_length))
             self._fs.write(self._marker_path(self._length), "")
         except Exception as e:
             logger.warning("Error updating event count marker in %s: %s", self._dir, e)

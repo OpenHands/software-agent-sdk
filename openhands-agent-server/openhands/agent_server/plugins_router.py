@@ -11,9 +11,12 @@ focused on HTTP concerns. It exposes:
 
 from typing import Annotated
 
-from fastapi import APIRouter, Path
+from fastapi import APIRouter, Depends, Path
 from pydantic import BaseModel, Field
 
+from openhands.agent_server.catalog import PublicCatalogResponse
+from openhands.agent_server.config import Config
+from openhands.agent_server.dependencies import get_config
 from openhands.agent_server.errors import error_for_status, error_responses
 from openhands.agent_server.plugins_service import (
     MarketplacePluginInfo,
@@ -30,6 +33,7 @@ from openhands.agent_server.plugins_service import (
     service_plugin_contents,
     service_uninstall_plugin,
     service_update_plugin,
+    with_webhook_headers,
 )
 from openhands.sdk.errors import (
     Conflict,
@@ -43,6 +47,7 @@ from openhands.sdk.extensions.fetch import ExtensionFetchError
 from openhands.sdk.plugin import InstalledPluginInfo, Plugin, PluginFetchError
 from openhands.sdk.plugin.strict_fetch import PluginSourceError
 from openhands.sdk.secret import SecretSource
+from openhands.sdk.skills.skill import public_catalog_enabled
 
 
 type JSONValue = (
@@ -233,7 +238,7 @@ class UpdatePluginResponse(BaseModel):
     plugin: InstalledPluginResponse
 
 
-class MarketplaceCatalogResponse(BaseModel):
+class MarketplaceCatalogResponse(PublicCatalogResponse):
     """Response containing the plugins marketplace catalog."""
 
     plugins: list[MarketplacePluginInfo]
@@ -295,14 +300,21 @@ def get_plugins(request: PluginsRequest) -> PluginsResponse:
         }
     ),
 )
-def fetch_plugin_endpoint(request: FetchPluginRequest) -> FetchPluginResponse:
-    """Fetch and pin a plugin source without installing or enabling it."""
+def fetch_plugin_endpoint(
+    request: FetchPluginRequest, config: Annotated[Config, Depends(get_config)]
+) -> FetchPluginResponse:
+    """Fetch and pin a plugin source without installing or enabling it.
+
+    A ``LookupSecret`` served by one of this server's webhook URLs is redeemed
+    with that webhook's headers, so a sandbox proves itself with its own
+    credential and the caller need not hold it.
+    """
     try:
         checked = service_fetch_plugin(
             source=request.source,
             ref=request.ref,
             repo_path=request.repo_path,
-            secrets=request.secrets,
+            secrets=with_webhook_headers(request.secrets, config.webhooks),
             timeout=request.timeout,
         )
     except PluginSourceError as exc:
@@ -450,4 +462,7 @@ def get_marketplace_catalog() -> MarketplaceCatalogResponse:
     Returns:
         MarketplaceCatalogResponse containing the list of available plugins.
     """
-    return MarketplaceCatalogResponse(plugins=service_get_plugins_marketplace_catalog())
+    return MarketplaceCatalogResponse(
+        plugins=service_get_plugins_marketplace_catalog(),
+        disabled=not public_catalog_enabled(),
+    )

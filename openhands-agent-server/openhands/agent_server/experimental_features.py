@@ -23,10 +23,16 @@ import json
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from pydantic import BaseModel
 
+from openhands.sdk.event.ask_user import ASK_USER_TOOL_NAME
 from openhands.sdk.tool.spec import Tool
+
+
+if TYPE_CHECKING:
+    from openhands.agent_server.persistence import SettingsStore
 
 
 @dataclass(frozen=True)
@@ -49,17 +55,79 @@ class ExperimentalFeatureUpdate(BaseModel):
     enabled: bool
 
 
-CONVERSATION_REACTIONS = ExperimentalFeatureDefinition(
-    key="conversation_reactions",
-    label="Conversation reactions",
+ASK_USER = ExperimentalFeatureDefinition(
+    key="ask_user",
+    label="Decision cards",
     description=(
-        "The agent can put an emoji reaction on your messages, for example 👀 "
-        "when it starts on something before it answers, and you can react to "
-        "its messages. Applies to conversations started after you turn it on."
+        "When a choice is yours to make, the agent can ask you one question "
+        "with a few options and a recommendation, shown as a card you answer "
+        "in one tap or in your own words. Applies to conversations started "
+        "after you turn it on."
     ),
 )
 
-EXPERIMENTAL_FEATURES: list[ExperimentalFeatureDefinition] = [CONVERSATION_REACTIONS]
+MESSAGE_EDITS = ExperimentalFeatureDefinition(
+    key="message_edits",
+    label="Message edits",
+    description=(
+        "The agent can edit its earlier messages when they got answered or "
+        "became wrong: it strikes the outdated part and adds a short note, and "
+        "the message shows as edited. Applies to conversations started after "
+        "you turn it on."
+    ),
+)
+
+# Read by clients only: the agent server gives this feature no tools or routes.
+FACTORIES = ExperimentalFeatureDefinition(
+    key="factories",
+    label="Factories",
+    description=(
+        "Shows Factories in the sidebar: named groups of automations that "
+        "together run a software development process. Needs an automation "
+        "service that supports factories."
+    ),
+)
+
+# Read by clients only: the agent server gives this feature no tools or routes.
+FACTORY_DASHBOARDS = ExperimentalFeatureDefinition(
+    key="factory_dashboards",
+    label="Factory dashboards",
+    description=(
+        "Shows a factory's Overview: cards with the run totals of its "
+        "automations. Needs Factories to be on."
+    ),
+)
+
+PROJECTS = ExperimentalFeatureDefinition(
+    key="projects",
+    label="Projects",
+    description=(
+        "Group conversations into projects: a coordinator conversation hands "
+        "work to other conversations, hears back from them, and keeps project "
+        "files and memory. Turned off, the projects API is unavailable and project "
+        "tools refuse to run; existing projects are kept."
+    ),
+)
+
+# Read by clients only: the agent server gives this feature no tools or routes.
+MARKETPLACE = ExperimentalFeatureDefinition(
+    key="marketplace",
+    label="Marketplace",
+    description=(
+        "Shows the Marketplace under Customize: one page to browse and install "
+        "MCP servers, skills, plugins, Apps and automation templates, from the "
+        "OpenHands extensions catalog and marketplaces you add."
+    ),
+)
+
+EXPERIMENTAL_FEATURES: list[ExperimentalFeatureDefinition] = [
+    ASK_USER,
+    MESSAGE_EDITS,
+    FACTORIES,
+    FACTORY_DASHBOARDS,
+    PROJECTS,
+    MARKETPLACE,
+]
 
 
 def find_experimental_feature(key: str) -> ExperimentalFeatureDefinition | None:
@@ -86,10 +154,34 @@ def experimental_feature_flags(
 
 def experimental_feature_tools(features: Mapping[str, bool]) -> list[Tool]:
     """Tools to add to an OpenHands agent for the features that are on."""
-    if is_enabled(features, CONVERSATION_REACTIONS.key):
-        # Tool names as registered by openhands.tools.reaction.
-        return [Tool(name="react"), Tool(name="unreact")]
-    return []
+    tools: list[Tool] = []
+    if is_enabled(features, ASK_USER.key):
+        # Registered by openhands.tools.ask_user.
+        tools.append(Tool(name=ASK_USER_TOOL_NAME))
+    if is_enabled(features, MESSAGE_EDITS.key):
+        # Tool name as registered by openhands.tools.message_edit.
+        tools.append(Tool(name="edit_message"))
+    return tools
+
+
+async def feature_enabled_now(key: str, settings_store: "SettingsStore | None") -> bool:
+    """Whether the user has ``key`` on right now (host switches in a runtime).
+
+    For server behavior that follows the switch at once, such as a route or a
+    wake-up. An unreadable settings file, or no store, counts as off.
+    """
+    host_features = host_experimental_features()
+    if host_features is not None:
+        return is_enabled(host_features, key)
+    if settings_store is None:
+        return False
+    from openhands.agent_server.persistence import run_store
+
+    try:
+        features = await run_store(settings_store.experimental_features)
+    except (PermissionError, OSError):
+        return False
+    return is_enabled(features, key)
 
 
 RUNTIME_EXPERIMENTAL_FEATURES_ENV = "OH_RUNTIME_EXPERIMENTAL_FEATURES"

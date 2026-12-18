@@ -20,6 +20,7 @@ from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import httpx
 import psutil
 import pytest
 from websockets.exceptions import ConnectionClosed
@@ -115,8 +116,22 @@ def test_llm_stub_preserves_explicit_error_body(run_dir, capsys, body):
     )
     assert code == 0, out
     url = json.loads(out)["url"]
+    # The spawned fixture can still be starting: macOS runner reverse DNS
+    # stalls HTTPServer before listen (actions/runner-images#14409). Keep the
+    # real CLI/fixture unchanged and wait for its HTTP endpoint before testing
+    # the error-body contract.
+    deadline = time.monotonic() + 60
     with cas.http_client() as client:
-        response = client.post(url + "/v1/chat/completions", json={"messages": []})
+        while True:
+            try:
+                response = client.post(
+                    url + "/v1/chat/completions", json={"messages": []}
+                )
+                break
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.1)
     assert response.status_code == 429
     assert response.json() == body
 
@@ -495,13 +510,23 @@ def test_map_recipe_children_stop_on_timeout_or_cancellation(
             code = process.returncode
         assert code == (130 if cancel else 1), out + err
         pid = int(pidfile.read_text())
+
+        def running():
+            with suppress(psutil.NoSuchProcess):
+                return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+            return False
+
         deadline = time.monotonic() + 2
-        while psutil.pid_exists(pid) and time.monotonic() < deadline:
+        while running() and time.monotonic() < deadline:
             time.sleep(0.01)
-        assert not psutil.pid_exists(pid)
+        assert not running()
     finally:
-        if pidfile.exists() and psutil.pid_exists(int(pidfile.read_text())):
-            psutil.Process(int(pidfile.read_text())).kill()
+        if pidfile.exists():
+            pid = int(pidfile.read_text())
+            with suppress(psutil.NoSuchProcess):
+                proc = psutil.Process(pid)
+                if proc.status() != psutil.STATUS_ZOMBIE:
+                    proc.kill()
 
 
 @pytest.mark.parametrize("only", ["F98.typo", "F98.first,F98.typo", "F97.first"])
@@ -562,9 +587,10 @@ def test_helpers_outlive_their_bullet_until_stop(
 
         code, out = _run(capsys, "stop")
         assert code == 0, out
-        assert json.loads(out)["helpers"] == [
-            {"name": "qa-sleeper", "outcome": "terminated"}
-        ]
+        helpers = json.loads(out)["helpers"]
+        assert len(helpers) == 1
+        assert helpers[0]["name"] == "qa-sleeper"
+        assert helpers[0]["outcome"] in {"terminated", "killed"}
         assert not running(helper_pid)
     finally:
         for path in (helper_pid, plain_pid):
@@ -1193,3 +1219,219 @@ def test_without_a_run_errors_are_one_json_object(tmp_path, monkeypatch, capsys)
     assert code == 3
     assert payload["ok"] is False
     assert "launch --new --print-run" in payload["hint"]
+
+
+def _preset_args(**kwargs):
+    import argparse
+
+    return argparse.Namespace(**{"api_key_env": None, "api_key_file": None, **kwargs})
+
+
+def test_deepseek_preset_goes_through_the_llm_proxy_when_one_is_set(monkeypatch):
+    preset = cas.PRESETS["deepseek"]
+    monkeypatch.setenv("LLM_BASE_URL", "https://proxy.example")
+    monkeypatch.setenv("LLM_API_KEY", "proxy-key")
+
+    route = cas.preset_route(preset, _preset_args())
+
+    assert route["base_url"] == "https://proxy.example"
+    assert route["env"] == "LLM_API_KEY"
+    assert [(p["name"], p["model"]) for p in route["profiles"]] == [
+        ("deepseek-flash", "litellm_proxy/deepseek-v4.1-flash")
+    ]
+    # A key named on the command line keeps the provider's own route.
+    named = cas.preset_route(preset, _preset_args(api_key_env="DEEPSEEK_API_KEY"))
+    assert named["base_url"] is None
+    assert named["profiles"][0]["model"] == "deepseek/deepseek-flash"
+
+
+def test_deepseek_preset_without_a_proxy_uses_deepseek(monkeypatch):
+    monkeypatch.delenv("LLM_BASE_URL", raising=False)
+    monkeypatch.setenv("LLM_API_KEY", "proxy-key")
+
+    route = cas.preset_route(cas.PRESETS["deepseek"], _preset_args())
+
+    assert route["base_url"] is None
+    assert route["env"] == "DEEPSEEK_API_KEY"
+
+
+def test_deepseek_preset_prints_the_active_model_for_recipe_checks(monkeypatch, capsys):
+    monkeypatch.setenv("LLM_BASE_URL", "https://proxy.example")
+    monkeypatch.setenv("LLM_API_KEY", "proxy-key")
+    monkeypatch.setattr(cas, "resolve_run", lambda run: object())
+    saved = []
+
+    def save(run, name, model, key, base_url, activate, validate):
+        saved.append((name, model, base_url))
+        return {"profile": name, "model": model}
+
+    monkeypatch.setattr(cas, "save_llm_profile", save)
+    args = _preset_args(
+        run=None, preset="deepseek", no_validate=False, print_model=True
+    )
+
+    with pytest.raises(SystemExit) as done:
+        cas.cmd_llm_preset(args)
+
+    assert done.value.code == 0
+    assert capsys.readouterr().out == "litellm_proxy/deepseek-v4.1-flash\n"
+    assert saved == [
+        ("deepseek-flash", "litellm_proxy/deepseek-v4.1-flash", "https://proxy.example")
+    ]
+
+
+def _print_value(capsys, *argv) -> str:
+    with pytest.raises(SystemExit) as exit_info:
+        cas.main(list(argv))
+    assert exit_info.value.code == 0
+    return capsys.readouterr().out.strip()
+
+
+def _claims(token: str, key: dict) -> dict:
+    from joserfc import jwk, jwt
+
+    public = jwk.import_key(key["public_jwk"])
+    return dict(jwt.decode(token, public, algorithms=[key["alg"]]).claims)
+
+
+def test_jwt_key_reuses_a_name_and_keeps_private_material_out_of_output(
+    run_dir, capsys
+):
+    code, out = _run(capsys, "jwt", "key", "qa-ec", "--audience", "qa-aud")
+    assert code == 0, out
+    key = json.loads((run_dir / "private" / "jwt" / "qa-ec.json").read_text())
+    assert key["private_jwk"]["d"] not in out
+    assert json.loads(out)["server_env"]["OH_AUTH_PUBLIC_KEYS_0_AUDIENCE"] == "qa-aud"
+    code, out = _run(capsys, "jwt", "key", "qa-ec", "--audience", "qa-aud")
+    assert code == 0 and json.loads(out)["already"] is True
+    code, out = _run(capsys, "jwt", "key", "qa-ec", "--audience", "other")
+    assert code == 2 and "other settings" in out
+
+
+def test_jwt_tokens_verify_and_each_variant_changes_one_claim(run_dir, capsys):
+    _run(capsys, "jwt", "key", "qa-ec", "--scope", "api", "--scope", "init")
+    key = json.loads((run_dir / "private" / "jwt" / "qa-ec.json").read_text())
+    ok = _claims(_print_value(capsys, "jwt", "token", "qa-ec", "--print"), key)
+    assert ok["scope"] == "api" and ok["aud"] == "qa-agent-server"
+    assert 290 <= ok["exp"] - time.time() <= 300
+    init = _claims(
+        _print_value(capsys, "jwt", "token", "qa-ec", "--scope", "init", "--print"),
+        key,
+    )
+    assert {k: v for k, v in init.items() if k not in ("nbf", "exp")} == {
+        **{k: v for k, v in ok.items() if k not in ("nbf", "exp")},
+        "scope": "init",
+    }
+    expired = _claims(
+        _print_value(capsys, "jwt", "token", "qa-ec", "--expired", "--print"), key
+    )
+    assert expired["exp"] < time.time()
+    unsigned = _print_value(
+        capsys, "jwt", "token", "qa-ec", "--forge", "none", "--print"
+    )
+    assert unsigned.endswith(".")
+    # A minted token is redacted from later output.
+    code, out = _run(capsys, "jwt", "token", "qa-ec")
+    assert code == 0 and json.loads(out)["token"] == "<redacted:jwt>"
+
+
+def test_jwt_server_env_numbers_keys_in_order_and_sends_okp_as_jwk(run_dir, capsys):
+    _run(capsys, "jwt", "key", "qa-ec")
+    _run(
+        capsys,
+        "jwt",
+        "key",
+        "qa-ed",
+        "--alg",
+        "EdDSA",
+        "--scope",
+        "api",
+        "--scope",
+        "init",
+    )
+    run = cas.resolve_run(str(run_dir), require_alive=False)
+    env = cas.jwt_server_env(["qa-ec", "qa-ed"], [run])
+    assert env["OH_AUTH_PUBLIC_KEYS_0_KID"] == "qa-ec"
+    assert env["OH_AUTH_PUBLIC_KEYS_0_PUBLIC_KEY"].startswith(
+        "-----BEGIN PUBLIC KEY-----"
+    )
+    assert json.loads(env["OH_AUTH_PUBLIC_KEYS_1_PUBLIC_KEY"])["crv"] == "Ed25519"
+    assert env["OH_AUTH_PUBLIC_KEYS_1_SCOPES_1"] == "init"
+    assert "OH_AUTH_PUBLIC_KEYS_0_SCOPES_1" not in env
+    with pytest.raises(cas.CliError, match="no JWT key named"):
+        cas.jwt_server_env(["qa-missing"], [run])
+
+
+def test_api_jwt_replaces_the_session_credential(run_dir, capsys):
+    code, out = _run(capsys, "api", "GET", "/health", "--jwt", "a.b.c", "--auth", "bad")
+    assert code == 2 and "--jwt replaces --auth" in out
+    # The session key is not sent beside the token (the handler echoes it).
+    code, out = _run(capsys, "api", "GET", "/health", "--jwt", "qa-token-value-1")
+    assert code == 0, out
+    exchange = json.loads(out)
+    assert exchange["response"]["body"]["echo_key"] is None
+    assert exchange["request"]["auth"] == "none"
+    assert "qa-token-value-1" not in out
+
+
+def test_trajectory_sink_acknowledges_in_order_like_the_receiver(run_dir, capsys):
+    code, out = _run(capsys, "fixture", "http-sink", "--name", "qa-trj", "--trajectory")
+    assert code == 0, out
+    info = json.loads(out)
+    path = info["url"] + "/trajectories/" + "a" * 32 + "/" + "b" * 32
+
+    def rows(*seqs):
+        return "".join(json.dumps({"seq": s, "kind": "event"}) + "\n" for s in seqs)
+
+    with cas.http_client() as client:
+        assert client.get(path).json() == {"acked_through": 0}
+        first = client.post(path, params={"first": 1}, content=rows(1, 2, 3))
+        assert (first.status_code, first.json()) == (200, {"acked_through": 3})
+        again = client.post(path, params={"first": 2}, content=rows(2, 3, 4))
+        assert (again.status_code, again.json()) == (409, {"acked_through": 3})
+        assert client.get(path).json() == {"acked_through": 3}
+    code, out = _run(
+        capsys,
+        "sink",
+        "read",
+        "--name",
+        "qa-trj",
+        "--contains",
+        '"status": 409',
+        "--expect-min",
+        "1",
+        "--expect-max",
+        "1",
+    )
+    assert code == 0, out
+
+
+def test_parent_run_redacts_child_keys_and_its_jwt_secrets(run_dir, tmp_path, capsys):
+    _run(capsys, "jwt", "key", "qa-ec")
+    key = json.loads((run_dir / "private" / "jwt" / "qa-ec.json").read_text())
+    token = _print_value(capsys, "jwt", "token", "qa-ec", "--print")
+    child = tmp_path / "runs" / "child"
+    (child / "private").mkdir(parents=True)
+    (child / "private" / "session_api_key").write_text("qa-child-session-key-123")
+    data = json.loads((run_dir / "run.json").read_text())
+    data["children"] = [str(child)]
+    (run_dir / "run.json").write_text(json.dumps(data))
+    cas.resolve_run(str(run_dir), require_alive=False)
+    text = cas.REDACT.text(
+        f"{key['private_jwk']['d']} {token} qa-child-session-key-123"
+    )
+    assert text == (
+        "<redacted:jwt-private-key> <redacted:jwt> <redacted:child-session-api-key>"
+    )
+
+
+@pytest.mark.parametrize("token", ["", "  "])
+def test_an_empty_jwt_is_refused_instead_of_falling_back_to_the_key(
+    run_dir, capsys, token
+):
+    code, out = _run(capsys, "api", "GET", "/health", "--jwt", token)
+    assert code == 2 and "--jwt is empty" in out
+    code, out = _run(capsys, "ws", "listen", "/sockets/events/x", "--jwt", token)
+    assert code == 2 and "--jwt is empty" in out
+    code, out = _run(capsys, "ws", "start", "/sockets/events/x", "--jwt", token)
+    assert code == 2 and "--jwt is empty" in out

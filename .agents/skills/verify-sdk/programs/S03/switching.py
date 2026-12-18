@@ -7,9 +7,13 @@ model served each step. Profiles go to the run's default store
 Usage: switching.py MODE
   profile        conversation.switch_profile, persistence, stats, missing profile
   llm-object     conversation.switch_llm, registry reuse, condensers, ask_agent
+  shared-llm     one LLM object in two conversations: usage stays per conversation
+  switch-usage   condenser and ask_agent usage in the stats after switch_llm
   tool           the switch_llm tool (sync run, or `tool-async` for arun)
   route          route_task_to_model with structured classes and errors
   route-direct   route_task_to_model with a direct prompt template
+  route-router   route_task_to_model on a RouterLLM agent: pins a route
+  reasoning-effort  conversation.switch_reasoning_effort: native, profile, router, ACP
 """
 
 import asyncio
@@ -179,6 +183,107 @@ elif mode == "llm-object":
         out["independent_condenser_model"] = conversation.agent.condenser.llm.model
         conversation.close()
 
+elif mode == "shared-llm":
+    # One LLM object serves two conversations: each conversation's stats count
+    # its own calls, the LLM object counts all of them.
+    def cost_and_calls(metrics) -> dict:
+        return {
+            "cost": round(metrics.accumulated_cost, 4),
+            "calls": len(metrics.costs),
+        }
+
+    with FakeProvider([{"finish": "one"}, {"finish": "two"}, {"finish": "three"}]) as a:
+        llm = fake_llm(a, "agent", "openai/gpt-4o-mini")
+        first = Conversation(
+            agent=Agent(llm=llm, tools=[]), workspace=WORKSPACE, visualizer=None
+        )
+        second = Conversation(
+            agent=Agent(llm=llm, tools=[]), workspace=WORKSPACE, visualizer=None
+        )
+        first.send_message("First conversation.")
+        first.run()
+        after_first = cost_and_calls(llm.metrics)
+        for text in ("Second conversation.", "Second conversation again."):
+            second.send_message(text)
+            second.run()
+        out |= {
+            "requests": len(a.requests),
+            "llm_after_first": after_first,
+            "first": cost_and_calls(first.conversation_stats.usage_to_metrics["agent"]),
+            "second": cost_and_calls(
+                second.conversation_stats.usage_to_metrics["agent"]
+            ),
+            "llm": cost_and_calls(llm.metrics),
+            "first_combined_cost": round(
+                first.conversation_stats.get_combined_metrics().accumulated_cost, 4
+            ),
+            "second_combined_cost": round(
+                second.conversation_stats.get_combined_metrics().accumulated_cost, 4
+            ),
+            "statuses": [
+                first.state.execution_status.value,
+                second.state.execution_status.value,
+            ],
+        }
+        first.close()
+        second.close()
+
+elif mode == "switch-usage":
+    from openhands.sdk.context.condenser import LLMSummarizingCondenser
+
+    def stats(conversation) -> dict:
+        return {
+            usage_id: {
+                "cost": round(m.accumulated_cost, 4),
+                "calls": len(m.costs),
+                "models": sorted({c.model for c in m.costs}),
+            }
+            for usage_id, m in conversation.conversation_stats.usage_to_metrics.items()
+        }
+
+    with (
+        FakeProvider([{"finish": "from A"}, {"text": "A answers"}]) as a,
+        FakeProvider(
+            [
+                {"finish": "from B"},
+                {"text": "B answers"},
+                {"text": "Summary written by B."},
+            ]
+        ) as b,
+    ):
+        agent_llm = fake_llm(a, "agent", "openai/gpt-4o-mini")
+        condenser = LLMSummarizingCondenser(
+            llm=agent_llm.model_copy(update={"usage_id": "condenser"}),
+            max_size=80,
+            keep_first=2,
+        )
+        conversation = Conversation(
+            agent=Agent(llm=agent_llm, tools=[], condenser=condenser),
+            workspace=WORKSPACE,
+            visualizer=None,
+        )
+        conversation.send_message("First task.")
+        conversation.run()
+        conversation.ask_agent("Which model are you?")
+        before = stats(conversation)
+        conversation.switch_llm(fake_llm(b, "other", "openai/gpt-4.1-mini"))
+        conversation.send_message("Second task.")
+        conversation.run()
+        side = conversation.ask_agent("And now?")
+        conversation.condense()
+        out |= {
+            "requests": {"a": len(a.requests), "b": len(b.requests)},
+            "side_answer": side,
+            "before_switch": before,
+            "after_switch": stats(conversation),
+            "combined_cost": round(
+                conversation.conversation_stats.get_combined_metrics().accumulated_cost,
+                4,
+            ),
+            "status": conversation.state.execution_status.value,
+        }
+        conversation.close()
+
 elif mode in ("tool", "tool-async"):
     with (
         FakeProvider(
@@ -341,6 +446,210 @@ elif mode in ("route", "route-direct"):
                 observations(conversation)[0] if observations(conversation) else None
             )
             conversation.close()
+
+elif mode == "route-router":
+    # The agent LLM is a RouterLLM: the classifier picks one of the router's
+    # route names (or a unique underlying model) and the tool pins that route,
+    # keeping the router as the conversation LLM.
+    from openhands.sdk.llm import RouterLLM
+    from openhands.sdk.llm.meta_profile_store import MetaProfile, MetaProfileClass
+
+    route = {"tool": "route_task_to_model", "args": {}}
+
+    def router_run(reply: str) -> dict:
+        with (
+            FakeProvider([route, {"finish": "gave up"}]) as planner,
+            FakeProvider([{"text": reply}]) as classifier,
+            FakeProvider([{"finish": "done on strong"}]) as strong,
+        ):
+            store.save(
+                "classifier",
+                fake_llm(classifier, "classifier", "openai/gpt-4o-mini"),
+                include_secrets=True,
+            )
+            router = RouterLLM(
+                usage_id="router",
+                llms_for_routing={
+                    "planner": fake_llm(planner, "route-planner", "openai/gpt-4o-mini"),
+                    "strong": fake_llm(strong, "route-strong", "openai/gpt-4.1"),
+                },
+            )
+            meta = MetaProfile(
+                classifier_model="classifier",
+                classes=[
+                    MetaProfileClass(description="hard debugging", model="strong")
+                ],
+            )
+            agent = Agent(
+                llm=router,
+                tools=[
+                    Tool(
+                        name="ClassifyAndSwitchLLMTool",
+                        params={
+                            "active_meta_profile": "router",
+                            "meta_profile": meta.model_dump(mode="json"),
+                        },
+                    )
+                ],
+            )
+            conversation = Conversation(
+                agent=agent, workspace=WORKSPACE, visualizer=None
+            )
+            conversation.send_message("Debug this hard failure on the right route.")
+            conversation.run()
+            prompt = (
+                json.dumps(classifier.requests[0]["body"])
+                if classifier.requests
+                else ""
+            )
+            llm = conversation.agent.llm
+            row = {
+                "status": conversation.state.execution_status.value,
+                "agent_llm": type(llm).__name__,
+                "selection": llm.status().selection.model_dump(mode="json")
+                if isinstance(llm, RouterLLM)
+                else None,
+                "requests": {
+                    "planner": len(planner.requests),
+                    "classifier": len(classifier.requests),
+                    "strong": len(strong.requests),
+                },
+                "classifier_saw_routes": "- planner" in prompt and "- strong" in prompt,
+                "observation": (observations(conversation) or [None])[0],
+            }
+            conversation.close()
+            return row
+
+    out["by_route"] = router_run('{"route": "strong", "reason": "hard"}')
+    out["by_model"] = router_run('{"model": "openai/gpt-4.1"}')
+    out["unknown"] = router_run('{"route": "nonexistent"}')
+
+elif mode == "reasoning-effort":
+    # conversation.switch_reasoning_effort on a native agent (plain LLM, a
+    # profile, a router) and an ACP agent before its first session.
+    from openhands.sdk.agent import ACPAgent
+    from openhands.sdk.llm.router import RouterLLM
+
+    def refused(fn, *args) -> str | None:
+        try:
+            fn(*args)
+        except ValueError as exc:
+            return str(exc)
+        return None
+
+    def sent_effort(server: FakeProvider) -> list:
+        return [r["body"].get("reasoning_effort", "absent") for r in server.requests]
+
+    def run_turn(conversation, text: str) -> None:
+        conversation.send_message(text)
+        conversation.run()
+
+    with (
+        FakeProvider([{"finish": "one"}, {"finish": "two"}, {"finish": "three"}]) as a,
+        FakeProvider([{"finish": "p"}]) as p,
+        FakeProvider([]) as r1,
+        FakeProvider([{"finish": "routed"}]) as r2,
+    ):
+        cid = uuid.uuid4()
+        conversation = Conversation(
+            agent=Agent(llm=fake_llm(a, "agent", "openai/o4-mini"), tools=[]),
+            workspace=WORKSPACE,
+            persistence_dir=str(paths["conversations"]),
+            conversation_id=cid,
+            visualizer=None,
+        )
+        out["default_effort"] = conversation.agent.llm.reasoning_effort
+        out["available"] = list(conversation.agent.llm.available_reasoning_efforts())
+        conversation.switch_reasoning_effort("low")
+        state_file = conversation_dir(str(cid)) / "base_state.json"
+        out["after_low"] = {
+            "agent": conversation.agent.llm.reasoning_effort,
+            "state": conversation.state.agent.llm.reasoning_effort,
+            "usage_id": conversation.agent.llm.usage_id,
+            "registry": conversation.llm_registry.get("agent").reasoning_effort,
+            "persisted": json.loads(state_file.read_text())["agent"]["llm"].get(
+                "reasoning_effort"
+            ),
+        }
+        run_turn(conversation, "First task.")
+        out["invalid"] = refused(conversation.switch_reasoning_effort, "ultra")
+        out["after_invalid"] = conversation.agent.llm.reasoning_effort
+        conversation.switch_reasoning_effort(None)
+        out["after_clear"] = conversation.agent.llm.reasoning_effort
+        # The cleared effort is persisted as an explicit null, so a reload of
+        # the stored state does not fall back to the model's default.
+        stored_llm = json.loads(state_file.read_text())["agent"]["llm"]
+        out["after_clear_persisted"] = (
+            stored_llm["reasoning_effort"]
+            if "reasoning_effort" in stored_llm
+            else "absent"
+        )
+        run_turn(conversation, "Second task.")
+        conversation.switch_reasoning_effort("xhigh")
+        run_turn(conversation, "Third task.")
+        out["sent"] = sent_effort(a)
+        out["status"] = conversation.state.execution_status.value
+
+        # A saved profile: the switch changes the conversation's copy only.
+        store.save(
+            "effort-p",
+            fake_llm(p, "p", "openai/o4-mini", reasoning_effort="medium"),
+            include_secrets=True,
+        )
+        conversation.switch_profile("effort-p")
+        conversation.switch_reasoning_effort("none")
+        run_turn(conversation, "Profile task.")
+        out["profile"] = {
+            "usage_id": conversation.agent.llm.usage_id,
+            "agent": conversation.agent.llm.reasoning_effort,
+            "saved": store.load("effort-p").reasoning_effort,
+            "sent": sent_effort(p),
+        }
+
+        # A model without configurable effort refuses every value, null too.
+        conversation.switch_llm(fake_llm(a, "plain", "openai/gpt-4.1"))
+        out["unsupported"] = refused(conversation.switch_reasoning_effort, "low")
+        out["unsupported_null"] = refused(conversation.switch_reasoning_effort, None)
+        conversation.close()
+
+        # A router: refused until a route is pinned, then only that route changes.
+        router = RouterLLM(
+            usage_id="router",
+            llms_for_routing={
+                "first": fake_llm(r1, "first", "openai/o4-mini"),
+                "second": fake_llm(r2, "second", "openai/o4-mini"),
+            },
+        )
+        routed = Conversation(
+            agent=Agent(llm=router, tools=[]), workspace=WORKSPACE, visualizer=None
+        )
+        out["router_unpinned"] = refused(routed.switch_reasoning_effort, "low")
+        routed.switch_routed_llm("second")
+        routed.switch_reasoning_effort("low")
+        run_turn(routed, "Routed task.")
+        agent_llm = routed.agent.llm
+        out["router"] = {
+            "is_router": isinstance(agent_llm, RouterLLM),
+            "pinned": agent_llm.selection.manual_route_name,
+            "second": agent_llm.llms_for_routing["second"].reasoning_effort,
+            "first": agent_llm.llms_for_routing["first"].reasoning_effort,
+            "registry_second": routed.llm_registry.get("second").reasoning_effort,
+            "sent_second": sent_effort(r2),
+            "requests_first": len(r1.requests),
+        }
+        routed.close()
+
+    # ACP: the same call stores a level for the first session; null is refused.
+    acp = Conversation(
+        agent=ACPAgent(acp_command=["false"]), workspace=WORKSPACE, visualizer=None
+    )
+    out["acp_null"] = refused(acp.switch_reasoning_effort, None)
+    acp.switch_reasoning_effort("high")
+    out["acp"] = {
+        "acp_effort": acp.agent.acp_effort,
+        "hint": acp.state.agent_state.get("acp_current_effort"),
+    }
+    acp.close()
 
 else:
     raise SystemExit(f"unknown mode {mode}")

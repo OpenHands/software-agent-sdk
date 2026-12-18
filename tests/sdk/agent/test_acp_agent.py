@@ -5,12 +5,17 @@ from __future__ import annotations
 import asyncio
 import gc
 import json
+import logging
+import os
+import signal
+import sys
 import threading
 import time
 import uuid
 import weakref
 from collections.abc import Mapping
 from concurrent.futures import Future
+from contextlib import suppress
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -48,10 +53,12 @@ from openhands.sdk.agent.acp_agent import (
     _reapply_session_model_on_resume,
     _select_auth_method,
     _serialize_tool_content,
+    _spawnable,
     _split_effort_suffix,
     _stringify_acp_error_data,
     _strip_inherited_npm_env,
     _warn_auth_selection_failure,
+    _warn_unknown_acp_pricing,
     _with_codex_base_url,
 )
 from openhands.sdk.agent.acp_file_credentials import (
@@ -87,9 +94,14 @@ from openhands.sdk.settings.acp_install_catalog import (
     ACPInstallSpec,
     ACPPackagePin,
 )
-from openhands.sdk.settings.acp_providers import ACP_PROVIDERS
+from openhands.sdk.settings.acp_providers import (
+    ACP_PROVIDERS,
+    detect_acp_provider_by_command,
+)
+from openhands.sdk.settings.model import ACPAgentSettings
 from openhands.sdk.skills import KeywordTrigger, Skill
 from openhands.sdk.tool.builtins.finish import FinishAction
+from openhands.sdk.utils.async_executor import AsyncExecutor
 from openhands.sdk.utils.cipher import Cipher
 from openhands.sdk.utils.pydantic_secrets import REDACTED_SECRET_VALUE
 from openhands.sdk.workspace.local import LocalWorkspace
@@ -3910,6 +3922,7 @@ class TestACPAgentTelemetry:
                 mock_update = MagicMock()
                 mock_update.cost = MagicMock()
                 mock_update.cost.amount = cost[0]
+                mock_update.cost.currency = cost[2] if len(cost) > 2 else "USD"
                 mock_update.size = cost[1]
                 mock_client._turn_usage_updates["test-session"] = mock_update
                 mock_client._context_window_by_session["test-session"] = cost[1]
@@ -3992,6 +4005,41 @@ class TestACPAgentTelemetry:
         agent.step(conversation2, on_event=lambda _: None)
         assert agent.llm.metrics.accumulated_cost == pytest.approx(0.12)
         assert len(agent.llm.metrics.costs) == 2
+
+    def test_step_keeps_the_currency_the_agent_reports(self, tmp_path):
+        """A cost in euros stays in euros instead of reading as dollars."""
+        agent, conversation = self._make_step_fixtures(
+            tmp_path,
+            usage={"input": 100, "output": 50},
+            cost=(2.0, 128000, "EUR"),
+        )
+
+        agent.step(conversation, on_event=lambda _: None)
+
+        snapshot = agent.llm.metrics.get_snapshot()
+        assert snapshot.accumulated_cost == pytest.approx(2.0)
+        assert snapshot.currency == "EUR"
+
+    def test_step_adds_no_estimate_when_the_reported_cost_did_not_move(self, tmp_path):
+        """An unchanged cumulative cost is a zero, not a missing cost: the turn
+        gets no estimated dollars from the model's price on top of the euros."""
+        agent = _make_agent(acp_model="claude-opus-4-6")
+        for _ in range(2):
+            _, conversation = self._make_step_fixtures(
+                tmp_path,
+                agent=agent,
+                usage={"input": 100, "output": 50},
+                cost=(2.0, 128000, "EUR"),
+            )
+            with patch(
+                "openhands.sdk.agent.acp_agent._estimate_cost_from_tokens",
+                return_value=0.5,
+            ) as estimate:
+                agent.step(conversation, on_event=lambda _: None)
+            estimate.assert_not_called()
+
+        assert agent.llm.metrics.cost_by_currency == {"EUR": pytest.approx(2.0)}
+        assert len(agent.llm.metrics.costs) == 1
 
     def test_step_no_cost_when_usage_update_missing(self, tmp_path):
         """No cost is recorded when PromptResponse arrives without UsageUpdate."""
@@ -5035,6 +5083,66 @@ class TestACPAgentAskAgent:
         assert mock_client._fork_session_id is None
         assert mock_client._fork_accumulated_text == []
 
+    def test_ask_agent_records_fork_usage_update_without_waiting(self, caplog):
+        """A UsageUpdate for the fork session is billed and releases the wait."""
+        from acp.schema import AgentMessageChunk, TextContentBlock, UsageUpdate
+
+        agent = _make_agent()
+        client = _OpenHandsACPBridge()
+        client._context_window = 200000
+        agent._client = client
+        agent._conn = MagicMock()
+        agent._session_id = "main-session"
+        agent._working_dir = "/workspace"
+
+        mock_fork_response = MagicMock()
+        mock_fork_response.session_id = "fork-session-usage"
+        mock_prompt_response = MagicMock()
+        mock_prompt_response.usage = None
+
+        async def _fake_prompt(*args, **kwargs):
+            await client.session_update(
+                "fork-session-usage",
+                AgentMessageChunk(
+                    session_update="agent_message_chunk",
+                    content=TextContentBlock(type="text", text="Fork answer"),
+                ),
+            )
+            update = MagicMock(spec=UsageUpdate)
+            update.cost = MagicMock()
+            update.cost.amount = 0.05
+            update.size = 150000
+            await client.session_update("fork-session-usage", update)
+            return mock_prompt_response
+
+        def _fake_run_async(coro_fn, **_kwargs):
+            loop = asyncio.new_event_loop()
+            try:
+                _agent_conn(agent).fork_session = AsyncMock(
+                    return_value=mock_fork_response
+                )
+                _agent_conn(agent).prompt = _fake_prompt
+                return loop.run_until_complete(coro_fn())
+            finally:
+                loop.close()
+
+        mock_executor = MagicMock()
+        mock_executor.run_async = _fake_run_async
+        agent._executor = mock_executor
+
+        t0 = time.monotonic()
+        with caplog.at_level("WARNING"):
+            result = agent.ask_agent("Which files did you list?")
+        elapsed = time.monotonic() - t0
+
+        assert result == "Fork answer"
+        assert agent.llm.metrics.accumulated_cost == pytest.approx(0.05)
+        assert "UsageUpdate not received" not in caplog.text
+        assert elapsed < 1.0
+        # The fork's window does not overwrite the main session's.
+        assert client._context_window == 200000
+        assert "fork-session-usage" not in client._turn_usage_updates
+
 
 # ---------------------------------------------------------------------------
 # Client fork text routing
@@ -5803,8 +5911,8 @@ class TestReapplySessionModelOnResume:
     @pytest.mark.asyncio
     async def test_client_rejection_is_swallowed_on_resume(self):
         # A client/protocol rejection (method-not-found = server doesn't support
-        # the call, or invalid model id) must not break resume — mirrors the
-        # load_session fallback. The error is logged, not raised.
+        # the call, or invalid model id) must not break model reapplication.
+        # The error is logged, not raised.
         conn = AsyncMock()
         conn.set_config_option.side_effect = ACPRequestError(
             code=-32601, message="method not found"
@@ -5820,8 +5928,7 @@ class TestReapplySessionModelOnResume:
     @pytest.mark.asyncio
     async def test_any_request_error_is_swallowed_on_resume(self):
         # Any ACPRequestError (here a -32603 server error) is tolerated on
-        # resume — like the load_session fallback — so a flaky/stale server
-        # can't break session startup; the session keeps the server default.
+        # model reapplication; the resumed session keeps the server default.
         conn = AsyncMock()
         conn.set_session_model.side_effect = ACPRequestError(
             code=-32603, message="internal error"
@@ -6465,6 +6572,311 @@ class TestEstimateCostFromTokens:
                 _estimate_cost_from_tokens("gemini-3-flash-preview", 1000, 500) == 0.0
             )
 
+    def test_cache_and_reasoning_tokens_are_priced(self):
+        """Cache and thought buckets are additive in ACP, so they add cost.
+
+        ``Usage.total_tokens`` is documented as the sum of all token types, so
+        ``cached_read_tokens`` is not contained in ``input_tokens`` the way
+        litellm/OpenAI report it.
+        """
+        mock_cost_map = {
+            "gemini-3-flash-preview": {
+                "input_cost_per_token": 5e-07,
+                "output_cost_per_token": 3e-06,
+                "cache_read_input_token_cost": 1e-07,
+                "cache_creation_input_token_cost": 6e-07,
+            }
+        }
+        mock_litellm = MagicMock()
+        mock_litellm.model_cost = mock_cost_map
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            cost = _estimate_cost_from_tokens(
+                "gemini-3-flash-preview",
+                1000,
+                500,
+                cache_read_tokens=900,
+                cache_write_tokens=50,
+                reasoning_tokens=30,
+            )
+
+        assert cost == pytest.approx(
+            1000 * 5e-07 + 500 * 3e-06 + 900 * 1e-07 + 50 * 6e-07 + 30 * 3e-06
+        )
+
+    def test_cache_tokens_fall_back_to_input_rate(self):
+        """Models without cache-specific rates price cache tokens as input."""
+        mock_cost_map = {
+            "some-model": {
+                "input_cost_per_token": 5e-07,
+                "output_cost_per_token": 3e-06,
+            }
+        }
+        mock_litellm = MagicMock()
+        mock_litellm.model_cost = mock_cost_map
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            cost = _estimate_cost_from_tokens(
+                "some-model", 0, 0, cache_read_tokens=100, cache_write_tokens=100
+            )
+
+        assert cost == pytest.approx(200 * 5e-07)
+
+    def test_explicit_zero_cache_rate_is_free(self):
+        """A rate of 0 means free, not missing.
+
+        ``deepseek/deepseek-chat`` and 30 other entries in litellm's cost map
+        set ``cache_creation_input_token_cost`` to 0, and 17 do the same for
+        ``cache_read_input_token_cost``.
+        """
+        mock_cost_map = {
+            "free-cache-model": {
+                "input_cost_per_token": 5e-07,
+                "output_cost_per_token": 3e-06,
+                "cache_read_input_token_cost": 0.0,
+                "cache_creation_input_token_cost": 0.0,
+            }
+        }
+        mock_litellm = MagicMock()
+        mock_litellm.model_cost = mock_cost_map
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            cost = _estimate_cost_from_tokens(
+                "free-cache-model",
+                100,
+                0,
+                cache_read_tokens=1000,
+                cache_write_tokens=1000,
+            )
+
+        assert cost == pytest.approx(100 * 5e-07)
+
+    def test_unknown_model_warns(self, caplog):
+        """An unpriced model is surfaced instead of silently recording $0."""
+        _warn_unknown_acp_pricing.cache_clear()
+        with caplog.at_level(logging.WARNING):
+            assert _estimate_cost_from_tokens("unpriced-model-abc", 100, 50) == 0.0
+
+        assert any(
+            "unpriced-model-abc" in record.message for record in caplog.records
+        ), caplog.text
+
+    def test_unknown_model_warns_only_once_per_model(self, caplog):
+        """The warning does not repeat on every turn for the same model."""
+        _warn_unknown_acp_pricing.cache_clear()
+        with caplog.at_level(logging.WARNING):
+            _estimate_cost_from_tokens("unpriced-model-def", 100, 50)
+            _estimate_cost_from_tokens("unpriced-model-def", 100, 50)
+            _estimate_cost_from_tokens("unpriced-model-def", 100, 50)
+
+        matching = [r for r in caplog.records if "unpriced-model-def" in r.message]
+        assert len(matching) == 1, caplog.text
+
+    def test_zero_tokens_does_not_warn_for_unknown_model(self, caplog):
+        """A turn with no tokens is not an unpriced-model problem."""
+        _warn_unknown_acp_pricing.cache_clear()
+        with caplog.at_level(logging.WARNING):
+            assert _estimate_cost_from_tokens("unpriced-model-ghi", 0, 0) == 0.0
+
+        assert not [r for r in caplog.records if "unpriced-model-ghi" in r.message]
+
+
+# ---------------------------------------------------------------------------
+# _record_usage cost derivation
+# ---------------------------------------------------------------------------
+
+
+class TestRecordUsageDerivedCost:
+    """The token-derived estimate must not stack on top of provider cost."""
+
+    @staticmethod
+    def _make_response(input_tokens=1000, output_tokens=500):
+        response = MagicMock()
+        usage = MagicMock()
+        usage.input_tokens = input_tokens
+        usage.output_tokens = output_tokens
+        usage.cached_read_tokens = 0
+        usage.cached_write_tokens = 0
+        usage.thought_tokens = 0
+        response.usage = usage
+        return response
+
+    @staticmethod
+    def _make_usage_update(amount):
+        update = MagicMock()
+        update.cost = MagicMock()
+        update.cost.amount = amount
+        return update
+
+    def _make_agent_with_pricing(self):
+        agent = _make_agent(acp_model="priced-model")
+        agent._client = _OpenHandsACPBridge()
+        return agent
+
+    def test_derived_estimate_not_stacked_on_provider_cost(self):
+        """A repeated cumulative cost must not trigger a token-derived top-up.
+
+        The provider reports cumulative cost, so a second UsageUpdate carrying
+        the same amount yields ``delta == 0``. That must not be read as "the
+        provider never reported cost".
+        """
+        agent = self._make_agent_with_pricing()
+        mock_cost_map = {
+            "priced-model": {
+                "input_cost_per_token": 5e-07,
+                "output_cost_per_token": 3e-06,
+            }
+        }
+        mock_litellm = MagicMock()
+        mock_litellm.model_cost = mock_cost_map
+
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            agent._record_usage(
+                self._make_response(),
+                "sess-1",
+                usage_update=self._make_usage_update(10.0),
+            )
+            assert agent.llm.metrics.accumulated_cost == pytest.approx(10.0)
+
+            agent._record_usage(
+                self._make_response(),
+                "sess-1",
+                usage_update=self._make_usage_update(10.0),
+            )
+
+        assert agent.llm.metrics.accumulated_cost == pytest.approx(10.0)
+
+    def test_provider_reporting_zero_cost_blocks_the_derived_estimate(self):
+        """A first report of 0.0 still means the provider is reporting cost."""
+        agent = self._make_agent_with_pricing()
+        mock_cost_map = {
+            "priced-model": {
+                "input_cost_per_token": 5e-07,
+                "output_cost_per_token": 3e-06,
+            }
+        }
+        mock_litellm = MagicMock()
+        mock_litellm.model_cost = mock_cost_map
+
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            agent._record_usage(
+                self._make_response(),
+                "sess-zero",
+                usage_update=self._make_usage_update(0.0),
+            )
+
+        assert agent.llm.metrics.accumulated_cost == pytest.approx(0.0)
+
+    def test_derived_estimate_still_applies_without_provider_cost(self):
+        """gemini-cli style sessions keep deriving cost from tokens."""
+        agent = self._make_agent_with_pricing()
+        mock_cost_map = {
+            "priced-model": {
+                "input_cost_per_token": 5e-07,
+                "output_cost_per_token": 3e-06,
+            }
+        }
+        mock_litellm = MagicMock()
+        mock_litellm.model_cost = mock_cost_map
+
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            agent._record_usage(self._make_response(), "sess-2", usage_update=None)
+
+        assert agent.llm.metrics.accumulated_cost == pytest.approx(
+            1000 * 5e-07 + 500 * 3e-06
+        )
+
+    def test_missing_cost_update_after_provider_cost_does_not_derive(self):
+        """A turn that omits UsageUpdate.cost must not add a token estimate.
+
+        Provider cost is cumulative, so once a session has reported cost, an
+        omitted update is still covered by the provider's ledger. Deriving
+        from tokens on that turn and again on the next cumulative update
+        double-counts it (1.00 -> 1.0305 -> 1.2805 instead of 1.25).
+        """
+        agent = self._make_agent_with_pricing()
+        mock_cost_map = {
+            "priced-model": {
+                "input_cost_per_token": 5e-07,
+                "output_cost_per_token": 3e-06,
+            }
+        }
+        mock_litellm = MagicMock()
+        mock_litellm.model_cost = mock_cost_map
+
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            agent._record_usage(
+                self._make_response(),
+                "sess-gap",
+                usage_update=self._make_usage_update(1.0),
+            )
+            # Turn 2 omits the cumulative cost update but reports tokens.
+            agent._record_usage(
+                self._make_response(),
+                "sess-gap",
+                usage_update=None,
+            )
+            assert agent.llm.metrics.accumulated_cost == pytest.approx(1.0)
+
+            # Turn 3 resumes the cumulative ledger: only the delta is added.
+            agent._record_usage(
+                self._make_response(),
+                "sess-gap",
+                usage_update=self._make_usage_update(1.25),
+            )
+
+        assert agent.llm.metrics.accumulated_cost == pytest.approx(1.25)
+
+    def test_cache_only_response_records_tokens_and_derived_cost(self):
+        """A cache-only turn is billed usage even with 0 input/output tokens."""
+        agent = self._make_agent_with_pricing()
+        response = self._make_response(input_tokens=0, output_tokens=0)
+        response.usage.cached_read_tokens = 8000
+        response.usage.cached_write_tokens = 100
+        mock_cost_map = {
+            "priced-model": {
+                "input_cost_per_token": 5e-07,
+                "output_cost_per_token": 3e-06,
+                "cache_read_input_token_cost": 1e-07,
+                "cache_creation_input_token_cost": 6e-07,
+            }
+        }
+        mock_litellm = MagicMock()
+        mock_litellm.model_cost = mock_cost_map
+
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            agent._record_usage(response, "sess-cache", usage_update=None)
+
+        usage = agent.llm.metrics.accumulated_token_usage
+        assert usage is not None
+        assert usage.cache_read_tokens == 8000
+        assert usage.cache_write_tokens == 100
+        assert agent.llm.metrics.accumulated_cost == pytest.approx(
+            8000 * 1e-07 + 100 * 6e-07
+        )
+
+    def test_derived_estimate_prices_cache_buckets(self):
+        """The derived path forwards the cache/thought buckets it extracted."""
+        agent = self._make_agent_with_pricing()
+        response = self._make_response()
+        response.usage.cached_read_tokens = 900
+        response.usage.cached_write_tokens = 50
+        response.usage.thought_tokens = 30
+        mock_cost_map = {
+            "priced-model": {
+                "input_cost_per_token": 5e-07,
+                "output_cost_per_token": 3e-06,
+                "cache_read_input_token_cost": 1e-07,
+                "cache_creation_input_token_cost": 6e-07,
+            }
+        }
+        mock_litellm = MagicMock()
+        mock_litellm.model_cost = mock_cost_map
+
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            agent._record_usage(response, "sess-3", usage_update=None)
+
+        assert agent.llm.metrics.accumulated_cost == pytest.approx(
+            1000 * 5e-07 + 500 * 3e-06 + 900 * 1e-07 + 50 * 6e-07 + 30 * 3e-06
+        )
+
 
 # ---------------------------------------------------------------------------
 # _serialize_tool_content
@@ -6523,7 +6935,7 @@ class TestACPSessionIdPersistence:
         """
         from contextlib import ExitStack
 
-        mock_process = MagicMock(spec=asyncio.subprocess.Process)
+        mock_process = MagicMock(spec=asyncio.subprocess.Process, pid=None)
         mock_process.returncode = None
         mock_process.wait = AsyncMock(return_value=0)
         mock_process.stdin = MagicMock()
@@ -6736,21 +7148,31 @@ class TestACPSessionIdPersistence:
         assert state.agent_state["acp_suffix_installed"] is True
         assert agent._suffix_install_state == "installed"
 
-    def test_load_session_failure_falls_back_to_new_session(self, tmp_path):
-        """ACPRequestError on load_session → new_session is called."""
+    @pytest.mark.parametrize("code", [-32603, -32602, -32000])
+    def test_load_session_failure_preserves_session(self, tmp_path, code):
+        """A failed resume must not discard the provider's conversation history."""
         agent = _make_agent()
         state = _make_state(tmp_path)
         state.agent_state = {**state.agent_state, "acp_session_id": "stale-sess"}
         conn = self._make_conn(
             new_session_id="replacement-sess",
-            load_exc=ACPRequestError(-32602, "unknown session"),
+            load_exc=ACPRequestError(code, "provider failure for stale-sess"),
         )
 
-        self._patched_start_acp_server(agent, state, conn=conn)
+        with (
+            self._transport_patches(conn),
+            pytest.raises(
+                ACPRequestError, match="Could not resume the existing ACP session"
+            ) as exc,
+        ):
+            agent.init_state(state, on_event=lambda _: None)
 
         conn.load_session.assert_awaited_once()
-        conn.new_session.assert_awaited_once()
-        assert agent._session_id == "replacement-sess"
+        conn.new_session.assert_not_awaited()
+        assert exc.value.code == code
+        assert "stale-sess" not in str(exc.value)
+        assert state.agent_state["acp_session_id"] == "stale-sess"
+        assert state.execution_status == ConversationExecutionStatus.ERROR
 
     # ----- explicit acp_resume_session_id (the durable-mirror override) -----
 
@@ -6818,13 +7240,8 @@ class TestACPSessionIdPersistence:
         assert client.before_mask is not None
         assert client.before_mask() is None
 
-    def test_acp_resume_session_id_failure_falls_back_to_new_session(self, tmp_path):
-        """If the server can't load the explicit id, fall back to new_session.
-
-        The ACP server may have lost its own session storage (no PVC, different
-        host …); failing closed by aborting is worse than starting fresh.
-        Matches the existing ``load_session`` failure path.
-        """
+    def test_acp_resume_session_id_failure_preserves_override(self, tmp_path):
+        """An explicit resume must fail rather than silently start fresh."""
         agent = _make_agent(acp_resume_session_id="missing-sess")
         state = _make_state(tmp_path)
         conn = self._make_conn(
@@ -6832,11 +7249,13 @@ class TestACPSessionIdPersistence:
             load_exc=ACPRequestError(-32602, "unknown session"),
         )
 
-        self._patched_start_acp_server(agent, state, conn=conn)
+        with self._transport_patches(conn), pytest.raises(ACPRequestError):
+            agent.init_state(state, on_event=lambda _: None)
 
         conn.load_session.assert_awaited_once()
-        conn.new_session.assert_awaited_once()
-        assert agent._session_id == "replacement-sess"
+        conn.new_session.assert_not_awaited()
+        assert agent.acp_resume_session_id == "missing-sess"
+        assert "acp_session_id" not in state.agent_state
 
     def test_acp_resume_session_id_matches_fs_id_uses_fs_cwd(self, tmp_path):
         """When the explicit id equals the FS id, the FS cwd is reused.
@@ -6888,13 +7307,14 @@ class TestACPSessionIdPersistence:
             new_session_id="replacement",
             load_exc=ACPRequestError(-32602, "unknown session"),
         )
-        with caplog.at_level("WARNING"):
-            self._patched_start_acp_server(agent2, state2, conn=conn2)
-        fail_warnings = "\n".join(
-            rec.getMessage()
-            for rec in caplog.records
-            if "load_session" in rec.getMessage()
-        )
+        with (
+            caplog.at_level("WARNING"),
+            self._transport_patches(conn2),
+            pytest.raises(ACPRequestError),
+        ):
+            agent2.init_state(state2, on_event=lambda _: None)
+        fail_warnings = "\n".join(rec.getMessage() for rec in caplog.records)
+        assert "Could not resume" in fail_warnings
         assert sensitive_explicit not in fail_warnings
 
     def test_fingerprint_session_id_helper(self):
@@ -7271,18 +7691,8 @@ class TestACPSessionIdPersistence:
         assert agent._model_override_applied is False
         assert "acp_current_model_id" not in state.agent_state
 
-    def test_fresh_replacement_clears_stale_model_when_new_session_omits_models(
-        self, tmp_path
-    ):
-        """Fresh replacement (load_session failed → new_session) with no
-        ``models`` block in the response must clear the persisted
-        ``acp_current_model_*`` rather than carry the old session's values
-        forward.
-
-        Otherwise ``acp_session_id`` points at the replacement session while
-        the model fields still describe the dead one — ``ConversationInfo``
-        renders the wrong chip.
-        """
+    def test_failed_resume_preserves_model_and_emits_error(self, tmp_path):
+        """Failed resume retains the session metadata and surfaces a useful error."""
         from openhands.sdk.utils.async_executor import AsyncExecutor
 
         agent = _make_agent()
@@ -7296,30 +7706,31 @@ class TestACPSessionIdPersistence:
                 {"model_id": "claude-opus-4-1", "name": "Opus 4.1"}
             ],
         }
-        # load_session fails → new_session runs; its response has no .models.
-        new_session_response = MagicMock(spec=["session_id"])
-        new_session_response.session_id = "replacement-sess"
+        before = dict(state.agent_state)
         conn = self._make_conn(
-            load_exc=ACPRequestError(-32602, "unknown session"),
+            load_exc=ACPRequestError(-32603, "Internal error", {"reason": "busy"}),
         )
-        conn.new_session = AsyncMock(return_value=new_session_response)
 
         agent._executor = AsyncExecutor()
-        with self._transport_patches(conn):
-            agent.init_state(state, on_event=lambda _: None)
+        events = []
+        with self._transport_patches(conn), pytest.raises(ACPRequestError) as exc:
+            agent.init_state(state, on_event=events.append)
 
-        # Replacement id wins, and the stale model fields are gone.
-        assert state.agent_state["acp_session_id"] == "replacement-sess"
-        assert "acp_current_model_id" not in state.agent_state
-        assert "acp_available_models" not in state.agent_state
+        # Clients that only render str(exc) still see the provider's cause.
+        assert "busy" in str(exc.value)
+        assert state.agent_state == before
+        assert state.execution_status == ConversationExecutionStatus.ERROR
+        errors = [e for e in events if isinstance(e, ConversationErrorEvent)]
+        assert len(errors) == 1
+        assert errors[0].code == "ACPInitError"
+        assert "No new session was started" in errors[0].detail
+        assert "busy" in errors[0].detail
+        conn.new_session.assert_not_awaited()
 
     def test_cwd_mismatch_clears_stale_model_when_new_session_omits_models(
         self, tmp_path
     ):
-        """Same contract as the load_session-failure case, but reached via
-        the cwd-mismatch branch in ``_start_acp_server`` (which sets
-        ``prior_session_id = None`` before falling through to new_session).
-        """
+        """A changed workspace clears stale model state on a fresh session."""
         from openhands.sdk.utils.async_executor import AsyncExecutor
 
         agent = _make_agent()
@@ -7348,11 +7759,8 @@ class TestACPSessionIdPersistence:
         assert "acp_current_model_id" not in state.agent_state
         assert "acp_available_models" not in state.agent_state
 
-    def test_fallback_replacement_id_lands_in_agent_state(self, tmp_path):
-        """When load_session fails and new_session runs, init_state must
-        overwrite state.agent_state['acp_session_id'] with the new id so
-        the next restart doesn't keep trying to resume the stale one.
-        """
+    def test_failed_resume_retains_session_id_in_agent_state(self, tmp_path):
+        """A failed resume must retain the original id for another attempt."""
         from openhands.sdk.utils.async_executor import AsyncExecutor
 
         agent = _make_agent()
@@ -7368,18 +7776,16 @@ class TestACPSessionIdPersistence:
         )
 
         agent._executor = AsyncExecutor()
-        with self._transport_patches(conn):
+        with self._transport_patches(conn), pytest.raises(ACPRequestError):
             agent.init_state(state, on_event=lambda _: None)
 
         conn.load_session.assert_awaited_once()
-        conn.new_session.assert_awaited_once()
-        assert state.agent_state["acp_session_id"] == "replacement-sess"
+        conn.new_session.assert_not_awaited()
+        assert state.agent_state["acp_session_id"] == "stale-sess"
         assert state.agent_state["acp_session_cwd"] == str(tmp_path)
 
-    def test_fallback_replacement_clears_suffix_marker(self, tmp_path):
-        """If load_session fails, the replacement session has not seen any
-        suffix yet, even if the stale session had persisted the marker.
-        """
+    def test_cancel_drain_failed_resume_can_retry_original_session(self, tmp_path):
+        """Retry after a failed restart keeps the original session and suffix."""
         agent = _make_agent(
             agent_context=AgentContext(system_message_suffix="Team rules.")
         )
@@ -7395,15 +7801,23 @@ class TestACPSessionIdPersistence:
             load_exc=ACPRequestError(-32602, "unknown session"),
         )
 
-        with self._transport_patches(conn):
-            agent.init_state(state, on_event=lambda _: None)
+        with self._transport_patches(conn), pytest.raises(ACPRequestError):
+            agent._restart_session_after_drain_timeout(state, on_event=lambda _: None)
 
         conn.load_session.assert_awaited_once()
-        conn.new_session.assert_awaited_once()
-        assert state.agent_state["acp_session_id"] == "replacement-sess"
+        conn.new_session.assert_not_awaited()
+        assert state.agent_state["acp_session_id"] == "stale-sess"
         assert state.agent_state["acp_session_cwd"] == str(tmp_path)
-        assert state.agent_state.get("acp_suffix_installed") is not True
-        assert agent._suffix_install_state == "pending_first_prompt"
+        assert state.agent_state["acp_suffix_installed"] is True
+
+        recovered = self._make_conn()
+        with self._transport_patches(recovered):
+            agent._restart_session_after_drain_timeout(state, on_event=lambda _: None)
+
+        assert recovered.load_session.call_args.kwargs["session_id"] == "stale-sess"
+        recovered.new_session.assert_not_awaited()
+        assert state.agent_state["acp_session_id"] == "stale-sess"
+        assert state.agent_state["acp_suffix_installed"] is True
 
     def test_resume_path_still_applies_session_mode_and_model(self, tmp_path):
         """load_session must be followed by the same set_session_model and
@@ -7682,7 +8096,7 @@ class TestACPSecretsEnvInjection:
         captured: dict = {}
         conn = TestACPSecretsEnvInjection._make_conn()
 
-        mock_process = MagicMock(spec=asyncio.subprocess.Process)
+        mock_process = MagicMock(spec=asyncio.subprocess.Process, pid=None)
         mock_process.returncode = None
         mock_process.wait = AsyncMock(return_value=0)
         mock_process.stdin = MagicMock()
@@ -7840,7 +8254,7 @@ class TestACPSecretRegistryEnvInjection:
         captured: dict = {}
         conn = TestACPSecretsEnvInjection._make_conn()
 
-        mock_process = MagicMock(spec=asyncio.subprocess.Process)
+        mock_process = MagicMock(spec=asyncio.subprocess.Process, pid=None)
         mock_process.returncode = None
         mock_process.wait = AsyncMock(return_value=0)
         mock_process.stdin = MagicMock()
@@ -8076,7 +8490,7 @@ class TestACPEnvConflictSuppression:
         captured: dict = {}
         conn = TestACPEnvConflictSuppression._make_conn()
 
-        mock_process = MagicMock(spec=asyncio.subprocess.Process)
+        mock_process = MagicMock(spec=asyncio.subprocess.Process, pid=None)
         mock_process.returncode = None
         mock_process.wait = AsyncMock(return_value=0)
         mock_process.stdin = MagicMock()
@@ -8285,8 +8699,8 @@ class TestACPAgentCurrentModelIdProperty:
         # ``_init`` writes the resolved model into ``_current_model_id``
         # after consulting the server response + the caller override.
         agent = _make_agent()
-        agent._current_model_id = "claude-sonnet-4-5"
-        assert agent.current_model_id == "claude-sonnet-4-5"
+        agent._current_model_id = "claude-sonnet-5-5"
+        assert agent.current_model_id == "claude-sonnet-5-5"
 
     def test_acp_model_override_wins_over_server_report(self):
         """When ``acp_model`` is set, ``current_model_id`` reflects the override.
@@ -9260,7 +9674,7 @@ class TestACPFileSecretMaterialisation:
         from openhands.sdk.utils.async_executor import AsyncExecutor
 
         captured: dict[str, Any] = {}
-        mock_process = MagicMock(spec=asyncio.subprocess.Process)
+        mock_process = MagicMock(spec=asyncio.subprocess.Process, pid=None)
         mock_process.returncode = None
         mock_process.wait = AsyncMock(return_value=0)
         mock_process.stdin = MagicMock()
@@ -9977,16 +10391,25 @@ class TestACPDataDirIsolation:
         assert data_dir.is_dir()
         assert data_dir.stat().st_mode & 0o777 == 0o700
 
-    def test_gemini_sets_home_to_conversation_root(self, tmp_path):
+    @pytest.mark.parametrize("windows", [False, True])
+    def test_gemini_sets_home_to_conversation_root(self, tmp_path, windows):
         agent = self._agent(["npx", "-y", "@google/gemini-cli", "--acp"])
         state = self._H._state(tmp_path)
         persist = state.persistence_dir
         assert persist is not None
-        with patch.dict("os.environ", {}, clear=True):
+        profile = str(tmp_path / "profile")
+        with (
+            patch.dict("os.environ", {"USERPROFILE": profile}, clear=True),
+            patch.object(acp_agent_module, "_WINDOWS", windows),
+            patch.object(
+                acp_agent_module, "which_on_windows_path", return_value=WINDOWS_NPX
+            ),
+        ):
             env = self._H._run_start(
                 agent, state, conn=self._H._make_conn(agent_name="gemini-cli")
             )
         assert Path(env["HOME"]) == Path(persist) / "acp" / "gemini-cli"
+        assert env["USERPROFILE"] == (env["HOME"] if windows else profile)
 
     def test_disabled_by_default_leaves_home_shared(self, tmp_path):
         # Same codex command, isolation OFF (the default): no CODEX_HOME injected.
@@ -10581,3 +11004,244 @@ class TestUnperformableAuthMethodLogging:
 
         assert "session creation may fail" in caplog.text
         assert "GEMINI_API_KEY is unset" in caplog.text
+
+
+WINDOWS_NPX = r"C:\nodejs\npx.CMD"
+WINDOWS_CODEX_ACP = r"C:\npm\codex-acp.CMD"
+
+
+def _fake_which(found: dict[str, str]):
+    calls: list[tuple[str, str | None]] = []
+
+    def which(cmd, mode=os.F_OK | os.X_OK, path=None):
+        calls.append((cmd, path))
+        return found.get(cmd)
+
+    return which, calls
+
+
+def test_spawnable_searches_absolute_child_path_entries_in_order():
+    which, calls = _fake_which({r"C:\nodejs\npx": WINDOWS_NPX})
+    with (
+        patch.object(acp_agent_module, "_WINDOWS", True),
+        patch("shutil.which", which),
+    ):
+        path = r".;bin;\rooted;C:relative;;C:\first;C:\nodejs;C:\last"
+        assert _spawnable("npx", {"PATH": path}) == WINDOWS_NPX
+    assert calls == [(r"C:\first\npx", None), (r"C:\nodejs\npx", None)]
+
+
+def test_spawnable_keeps_explicit_paths_and_rejects_missing_bare_names():
+    which, calls = _fake_which({})
+    with (
+        patch.object(acp_agent_module, "_WINDOWS", True),
+        patch("shutil.which", which),
+    ):
+        assert _spawnable(r".\codex-acp.cmd", {}) == r".\codex-acp.cmd"
+        with pytest.raises(FileNotFoundError, match="missing-acp"):
+            _spawnable("missing-acp", {"PATH": r"C:\nodejs"})
+        with pytest.raises(FileNotFoundError, match="missing-acp"):
+            _spawnable("missing-acp", {})
+    assert calls == [(r"C:\nodejs\missing-acp", None)]
+
+
+def test_spawnable_is_a_no_op_off_windows():
+    which, calls = _fake_which({"npx": WINDOWS_NPX})
+    with (
+        patch.object(acp_agent_module, "_WINDOWS", False),
+        patch("shutil.which", which),
+    ):
+        assert _spawnable("npx", {"PATH": r"C:\nodejs"}) == "npx"
+    assert calls == []
+
+
+@pytest.mark.parametrize("pinned_binary", [False, True])
+def test_codex_preset_spawns_resolved_shim_on_windows(tmp_path, pinned_binary):
+    found = {r"C:\nodejs\npx": WINDOWS_NPX}
+    if pinned_binary:
+        found["codex-acp"] = WINDOWS_CODEX_ACP
+        found[r"C:\npm\codex-acp"] = WINDOWS_CODEX_ACP
+    which, _ = _fake_which(found)
+    process = MagicMock()
+    process.pid = 54321
+    process.returncode = 0
+    process.wait = AsyncMock(return_value=0)
+    process.communicate = AsyncMock(return_value=(b"", b""))
+    spawn = AsyncMock(return_value=process)
+    drain = AsyncMock()
+    settings = ACPAgentSettings(acp_server="codex")
+
+    with (
+        patch.object(acp_agent_module, "_WINDOWS", True),
+        patch("shutil.which", which),
+        patch.dict("os.environ", {"PATH": r"C:\nodejs;C:\npm"}),
+    ):
+        agent = settings.create_agent()
+        agent._executor = AsyncExecutor()
+        try:
+            with (
+                patch.object(asyncio, "create_subprocess_exec", spawn),
+                patch.object(
+                    acp_agent_module,
+                    "_ACPClientConnection",
+                    return_value=TestACPSessionIdPersistence._make_conn(),
+                ),
+                patch.object(acp_agent_module, "_filter_jsonrpc_lines", drain),
+                patch.object(acp_agent_module, "_log_acp_subprocess_stderr", drain),
+            ):
+                agent._start_acp_server(_make_state(tmp_path))
+        finally:
+            with patch.object(ACPAgent, "_signal_process_group", return_value=False):
+                agent.close()
+
+    assert settings.acp_server == "codex"
+    assert settings.acp_command == []
+    assert agent.acp_command[0] == ("codex-acp" if pinned_binary else "npx")
+    provider = detect_acp_provider_by_command(agent.acp_command)
+    assert provider is not None and provider.key == "codex"
+    launched = spawn.await_args_list[-1].args
+    assert launched == (
+        WINDOWS_CODEX_ACP if pinned_binary else WINDOWS_NPX,
+        *agent.acp_command[1:],
+    )
+    if not pinned_binary:
+        warm = spawn.await_args_list[0].args
+        assert warm[:3] == (WINDOWS_NPX, "--yes", "--prefer-offline")
+
+
+class TestACPProcessGroupShutdown:
+    @pytest.mark.parametrize("posix", [True, False])
+    def test_spawn_records_only_isolated_process_groups(self, tmp_path, posix):
+        agent = _make_agent()
+        agent._executor = AsyncExecutor()
+        conn = TestACPSessionIdPersistence._make_conn()
+        process = MagicMock()
+        process.pid = 54321
+        process.returncode = 0
+        process.wait = AsyncMock(return_value=0)
+        spawn = AsyncMock(return_value=process)
+        drain = AsyncMock()
+
+        try:
+            with (
+                patch.object(acp_agent_module, "_ACP_POSIX_PROCESS_GROUPS", posix),
+                patch.object(asyncio, "create_subprocess_exec", spawn),
+                patch.object(
+                    acp_agent_module, "_ACPClientConnection", return_value=conn
+                ),
+                patch.object(acp_agent_module, "_filter_jsonrpc_lines", drain),
+                patch.object(acp_agent_module, "_log_acp_subprocess_stderr", drain),
+            ):
+                agent._start_acp_server(_make_state(tmp_path))
+
+            if posix:
+                assert spawn.call_args.kwargs["start_new_session"] is True
+                assert agent._process_group_id == process.pid
+            else:
+                assert "start_new_session" not in spawn.call_args.kwargs
+                assert agent._process_group_id is None
+        finally:
+            with patch.object(ACPAgent, "_signal_process_group", return_value=False):
+                agent.close()
+
+    @pytest.mark.skipif(os.name != "posix", reason="Requires POSIX process groups")
+    @pytest.mark.parametrize(
+        ("leader_group", "own_group", "returncode"),
+        [(54322, 12345, None), (54321, 12345, 0), (54321, 54321, None)],
+    )
+    def test_never_signals_reused_or_caller_process_group(
+        self, leader_group, own_group, returncode
+    ):
+        process = MagicMock()
+        process.returncode = returncode
+
+        with (
+            patch.object(os, "getpgid", return_value=leader_group),
+            patch.object(os, "getpgrp", return_value=own_group),
+            patch.object(os, "killpg") as killpg,
+        ):
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                assert not ACPAgent._signal_process_group(process, 54321, sig)
+
+        killpg.assert_not_called()
+
+    @pytest.mark.skipif(os.name != "posix", reason="Requires POSIX process groups")
+    @pytest.mark.parametrize("leader_exited", [False, True])
+    @pytest.mark.parametrize("restart", [False, True])
+    def test_releases_descendant_writer_lock(self, tmp_path, leader_exited, restart):
+        fcntl = pytest.importorskip("fcntl")
+        worker = """
+import fcntl, signal, sys
+
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+with open(sys.argv[1], "a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    print("ready", flush=True)
+    signal.pause()
+"""
+        leader = """
+import signal, subprocess, sys
+
+child = subprocess.Popen(
+    [sys.executable, "-c", sys.argv[1], sys.argv[2]],
+    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    text=True,
+)
+assert child.stdout.readline() == "ready\\n"
+print(child.pid, flush=True)
+if sys.argv[3] == "False":
+    signal.pause()
+"""
+        lock_path = tmp_path / "writer.lock"
+        executor = AsyncExecutor()
+        agent = _make_agent()
+        agent._executor = executor
+
+        async def spawn():
+            return await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-c",
+                leader,
+                worker,
+                str(lock_path),
+                str(leader_exited),
+                stdout=asyncio.subprocess.PIPE,
+                start_new_session=True,
+            )
+
+        def assert_lock_released(*args, **kwargs):
+            with lock_path.open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        process = executor.run_async(spawn, timeout=5.0)
+        agent._process = process
+        agent._process_group_id = process.pid
+        child_pid = None
+        try:
+            assert process.stdout is not None
+            child_pid = int(executor.run_async(process.stdout.readline, timeout=5.0))
+            assert os.getpgid(child_pid) == process.pid
+            if leader_exited:
+                assert executor.run_async(process.wait, timeout=5.0) == 0
+            with pytest.raises(BlockingIOError):
+                assert_lock_released()
+
+            if restart:
+                with patch.object(
+                    ACPAgent, "init_state", side_effect=assert_lock_released
+                ) as initialize:
+                    agent._restart_session_after_drain_timeout(
+                        _make_state(tmp_path), on_event=lambda _: None
+                    )
+                initialize.assert_called_once()
+            else:
+                agent.close()
+                assert_lock_released()
+        finally:
+            agent.close()
+            if child_pid is not None:
+                try:
+                    assert_lock_released()
+                except BlockingIOError:
+                    with suppress(ProcessLookupError):
+                        os.kill(child_pid, signal.SIGKILL)
