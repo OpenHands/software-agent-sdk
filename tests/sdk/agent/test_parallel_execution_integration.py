@@ -16,7 +16,14 @@ from pydantic import Field, ValidationError
 from openhands.sdk.agent import Agent
 from openhands.sdk.conversation import Conversation
 from openhands.sdk.conversation.state import ConversationExecutionStatus
-from openhands.sdk.event import ActionEvent, AgentErrorEvent, ObservationEvent
+from openhands.sdk.event import (
+    ActionEvent,
+    AgentErrorEvent,
+    Event,
+    MessageEvent,
+    ObservationEvent,
+    UserRejectObservation,
+)
 from openhands.sdk.llm import Message, MessageToolCall, TextContent
 from openhands.sdk.testing import TestLLM
 from openhands.sdk.tool import Action, Observation, Tool, ToolExecutor, register_tool
@@ -425,3 +432,173 @@ def test_tool_concurrency_limit_rejects_invalid_values(value):
     )
     with pytest.raises(ValidationError):
         Agent(llm=llm, tools=[], tool_concurrency_limit=value)
+
+
+class FollowUpAction(Action):
+    delay: float = Field(default=0.0)
+    label: str = Field(default="")
+
+
+class FollowUpObservation(Observation):
+    label: str = Field(default="")
+
+    def follow_up_events(self) -> list[Event]:
+        return [
+            MessageEvent(
+                source="user",
+                llm_message=Message(
+                    role="user",
+                    content=[TextContent(text=f"followup-{self.label}")],
+                ),
+            )
+        ]
+
+
+class FollowUpExecutor(ToolExecutor[FollowUpAction, FollowUpObservation]):
+    def __call__(
+        self, action: FollowUpAction, conversation: "BaseConversation | None" = None
+    ) -> FollowUpObservation:
+        time.sleep(action.delay)
+        return FollowUpObservation.from_text(
+            text=f"done-{action.label}", label=action.label
+        )
+
+
+class FollowUpTool(ToolDefinition[FollowUpAction, FollowUpObservation]):
+    name = "followup_tool"
+
+    def declared_resources(self, action: Action) -> DeclaredResources:
+        return DeclaredResources(keys=(), declared=True)
+
+    @classmethod
+    def create(cls, conv_state: "ConversationState | None" = None) -> Sequence[Self]:
+        return [
+            cls(
+                description="Tool returning an observation and a follow-up event",
+                action_type=FollowUpAction,
+                observation_type=FollowUpObservation,
+                executor=FollowUpExecutor(),
+            )
+        ]
+
+
+register_tool("FollowUpTool", FollowUpTool)
+
+
+def test_parallel_batch_timestamps_match_emit_order():
+    """Fast tool finishing before a slow one must not invert timestamp order (#7346)."""
+    llm = TestLLM.from_messages(
+        [
+            Message(
+                role="assistant",
+                content=[TextContent(text="Running parallel tools")],
+                tool_calls=[
+                    _tool_call(
+                        "call_slow", "slow_tool", '{"delay": 0.3, "label": "slow"}'
+                    ),
+                    _tool_call(
+                        "call_fast", "slow_tool", '{"delay": 0.0, "label": "fast"}'
+                    ),
+                ],
+            ),
+            Message(role="assistant", content=[TextContent(text="All done")]),
+        ]
+    )
+    agent = Agent(llm=llm, tools=[Tool(name="SlowTool")], tool_concurrency_limit=2)
+
+    published: list[Event] = []
+    conversation = Conversation(
+        agent=agent, callbacks=[published.append], visualizer=None
+    )
+    try:
+        conversation.send_message(
+            Message(role="user", content=[TextContent(text="Go")])
+        )
+        conversation.run()
+
+        persisted = list(conversation.state.events)
+        timestamps = [e.timestamp for e in persisted]
+        assert timestamps == sorted(timestamps), (
+            f"Log order diverged from timestamp order: {timestamps}"
+        )
+
+        obs_events = [e for e in persisted if isinstance(e, ObservationEvent)]
+        assert [e.tool_call_id for e in obs_events] == ["call_slow", "call_fast"]
+        assert obs_events[1].timestamp >= obs_events[0].timestamp
+
+        # Published callback events match persisted events (same ids and timestamps).
+        assert [(e.id, e.timestamp) for e in published] == [
+            (e.id, e.timestamp) for e in persisted
+        ]
+    finally:
+        conversation.close()
+
+
+def test_parallel_batch_blocked_and_followup_events_preserve_timestamp_order():
+    """Hook-blocked rejections and follow_up_events keep monotonic timestamps."""
+    llm = TestLLM.from_messages(
+        [
+            Message(
+                role="assistant",
+                content=[TextContent(text="")],
+                tool_calls=[
+                    _tool_call(
+                        "call_blocked", "slow_tool", '{"delay": 0.0, "label": "blk"}'
+                    ),
+                    _tool_call(
+                        "call_slow",
+                        "followup_tool",
+                        '{"delay": 0.25, "label": "slow"}',
+                    ),
+                    _tool_call(
+                        "call_fast",
+                        "followup_tool",
+                        '{"delay": 0.0, "label": "fast"}',
+                    ),
+                ],
+            ),
+            Message(role="assistant", content=[TextContent(text="Done")]),
+        ]
+    )
+    agent = Agent(
+        llm=llm,
+        tools=[Tool(name="SlowTool"), Tool(name="FollowUpTool")],
+        tool_concurrency_limit=3,
+    )
+
+    published: list[Event] = []
+
+    def block_first_action(event: Event) -> None:
+        published.append(event)
+        if isinstance(event, ActionEvent) and event.tool_call_id == "call_blocked":
+            conversation.state.block_action(event.id, "blocked by test")
+
+    conversation = Conversation(
+        agent=agent, callbacks=[block_first_action], visualizer=None
+    )
+    try:
+        conversation.send_message(
+            Message(role="user", content=[TextContent(text="Go")])
+        )
+        conversation.run()
+
+        persisted = list(conversation.state.events)
+        timestamps = [e.timestamp for e in persisted]
+        assert timestamps == sorted(timestamps)
+
+        batch_obs = [
+            e
+            for e in persisted
+            if isinstance(e, (UserRejectObservation, ObservationEvent))
+        ]
+        assert [e.tool_call_id for e in batch_obs] == [
+            "call_blocked",
+            "call_slow",
+            "call_fast",
+        ]
+        assert isinstance(batch_obs[0], UserRejectObservation)
+        assert [(e.id, e.timestamp) for e in published] == [
+            (e.id, e.timestamp) for e in persisted
+        ]
+    finally:
+        conversation.close()

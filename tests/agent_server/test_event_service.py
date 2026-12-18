@@ -79,6 +79,16 @@ from openhands.sdk.secret import StaticSecret
 from openhands.sdk.security.confirmation_policy import NeverConfirm
 from openhands.sdk.skills import Skill
 from openhands.sdk.subagent.schema import AgentDefinition
+from openhands.sdk.testing import TestLLM
+from openhands.sdk.tool import (
+    Action,
+    Observation,
+    Tool,
+    ToolDefinition,
+    ToolExecutor,
+    register_tool,
+)
+from openhands.sdk.tool.tool import DeclaredResources
 from openhands.sdk.utils.cipher import FERNET_TOKEN_PREFIX, Cipher
 from openhands.sdk.utils.pydantic_secrets import REDACTED_SECRET_VALUE
 from openhands.sdk.workspace import LocalWorkspace
@@ -4535,3 +4545,136 @@ class TestEmitEventFromThreadFailures:
         )
         scheduled = mock_loop.call_soon_threadsafe.call_args.args
         assert scheduled[0] == finished.add_done_callback
+
+
+class _DelayAction(Action):
+    delay: float = 0.0
+    label: str = ""
+
+
+class _DelayObservation(Observation):
+    label: str = ""
+
+
+class _DelayExecutor(ToolExecutor[_DelayAction, _DelayObservation]):
+    def __call__(self, action: _DelayAction, conversation=None) -> _DelayObservation:
+        time.sleep(action.delay)
+        return _DelayObservation.from_text(
+            text=f"done-{action.label}", label=action.label
+        )
+
+
+class _DelayTool(ToolDefinition[_DelayAction, _DelayObservation]):
+    name = "parallel_delay_tool"
+
+    def declared_resources(self, action: Action) -> DeclaredResources:
+        return DeclaredResources(keys=(), declared=True)
+
+    @classmethod
+    def create(cls, conv_state=None, **params):
+        return [
+            cls(
+                description="Tool that sleeps for action.delay seconds",
+                action_type=_DelayAction,
+                observation_type=_DelayObservation,
+                executor=_DelayExecutor(),
+            )
+        ]
+
+
+register_tool("ParallelDelayTool", _DelayTool)
+
+
+@pytest.mark.asyncio
+async def test_parallel_batch_timestamp_gte_includes_fast_observation(
+    tmp_path: Path,
+) -> None:
+    """search_events(timestamp__gte=...) from a slow parallel observation must
+    include faster observations logged after it (#7346).
+    """
+    conversations_dir = tmp_path / "conversations"
+    workspace_dir = tmp_path / "workspace"
+    workspace_dir.mkdir()
+
+    llm = TestLLM.from_messages(
+        [
+            Message(
+                role="assistant",
+                content=[TextContent(text="Calling two tools")],
+                tool_calls=[
+                    MessageToolCall(
+                        id="call_slow",
+                        name="parallel_delay_tool",
+                        arguments='{"delay": 0.3, "label": "slow"}',
+                        origin="completion",
+                    ),
+                    MessageToolCall(
+                        id="call_fast",
+                        name="parallel_delay_tool",
+                        arguments='{"delay": 0.0, "label": "fast"}',
+                        origin="completion",
+                    ),
+                ],
+            ),
+            Message(role="assistant", content=[TextContent(text="Final answer")]),
+        ]
+    )
+    agent = Agent(
+        llm=llm,
+        tools=[Tool(name="ParallelDelayTool")],
+        tool_concurrency_limit=2,
+    )
+    conversation_id = uuid4()
+    conversation = Conversation(
+        agent=agent,
+        workspace=str(workspace_dir),
+        persistence_dir=str(conversations_dir),
+        conversation_id=conversation_id,
+        visualizer=None,
+        delete_on_close=False,
+    )
+    try:
+        conversation.send_message(
+            Message(role="user", content=[TextContent(text="Start")])
+        )
+        conversation.run()
+    finally:
+        conversation.close()
+
+    stored = StoredConversation(
+        id=conversation_id,
+        workspace=LocalWorkspace(working_dir=str(workspace_dir)),
+    )
+    service = EventService.for_persisted_events(stored, conversations_dir)
+
+    all_page = await service.search_events(limit=100)
+    persisted = all_page.items
+    assert [e.timestamp for e in persisted] == sorted(e.timestamp for e in persisted)
+
+    obs_events = [e for e in persisted if isinstance(e, ObservationEvent)]
+    assert [e.tool_call_id for e in obs_events] == ["call_slow", "call_fast"]
+    slow_obs, fast_obs = obs_events
+
+    for cut_obs in (slow_obs, fast_obs):
+        cut_index = next(i for i, e in enumerate(persisted) if e.id == cut_obs.id)
+        expected_ids = [e.id for e in persisted[cut_index:]]
+        cut_dt = datetime.fromisoformat(cut_obs.timestamp)
+
+        asc_page = await service.search_events(
+            timestamp__gte=cut_dt,
+            sort_order=EventSortOrder.TIMESTAMP,
+            limit=100,
+        )
+        asc_ids = [e.id for e in asc_page.items]
+        for expected_id in expected_ids:
+            assert expected_id in asc_ids
+        assert asc_ids[-len(expected_ids) :] == expected_ids
+
+        desc_page = await service.search_events(
+            timestamp__gte=cut_dt,
+            sort_order=EventSortOrder.TIMESTAMP_DESC,
+            limit=100,
+        )
+        desc_ids = [e.id for e in desc_page.items]
+        assert set(desc_ids) == set(asc_ids)
+        assert desc_ids == list(reversed(asc_ids))
