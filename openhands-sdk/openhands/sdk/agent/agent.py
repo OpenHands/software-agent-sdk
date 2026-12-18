@@ -895,7 +895,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         state = conversation.state
         # Check for pending actions (implicit confirmation)
         # and execute them before sampling new actions.
-        pending_actions = ConversationState.get_unmatched_actions(state.active_branch())
+        pending_actions = state.waiting_actions()
         if pending_actions:
             logger.info(
                 "Confirmation mode: Executing %d pending action(s)",
@@ -1120,7 +1120,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
     ) -> None:
         state = conversation.state
         # Check for pending actions (implicit confirmation)
-        pending_actions = ConversationState.get_unmatched_actions(state.active_branch())
+        pending_actions = state.waiting_actions()
         if pending_actions:
             logger.info(
                 "Confirmation mode: Executing %d pending action(s)",

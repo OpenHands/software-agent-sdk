@@ -3800,9 +3800,7 @@ class LocalConversation(BaseConversation):
         This is a non-invasive method to reject actions between run() calls.
         Also clears the agent_waiting_for_confirmation flag.
         """
-        pending_actions = ConversationState.get_unmatched_actions(
-            self._state.active_branch()
-        )
+        pending_actions = self._state.waiting_actions()
 
         with self._state:
             # Always clear the agent_waiting_for_confirmation flag
@@ -3847,7 +3845,7 @@ class LocalConversation(BaseConversation):
 
         Must be called while holding ``self._state``.
         """
-        orphans = ConversationState.get_unmatched_actions(self._state.active_branch())
+        orphans = self._state.waiting_actions()
         for ae in orphans:
             logger.info(
                 "Emitting synthetic error for orphaned action %s (%s)",
@@ -4182,12 +4180,7 @@ class LocalConversation(BaseConversation):
             view = self._state.view
             # Only condense history before the actions awaiting confirmation, cut at
             # a safe boundary, so their eventual results still follow their calls.
-            pending_ids = {
-                action.id
-                for action in ConversationState.get_unmatched_actions(
-                    self._state.active_branch()
-                )
-            }
+            pending_ids = {action.id for action in self._state.waiting_actions()}
             first_pending = next(
                 (i for i, e in enumerate(view.events) if e.id in pending_ids), None
             )

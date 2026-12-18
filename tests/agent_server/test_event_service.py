@@ -2583,8 +2583,9 @@ class TestEventServiceStartWithRunningStatus:
     """Test cases for EventService.start handling of RUNNING execution status."""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("late_result", [False, True])
     async def test_start_sets_error_status_when_running_from_disk(
-        self, event_service, tmp_path
+        self, event_service, tmp_path, late_result
     ):
         """Test that start() sets ERROR status and adds AgentErrorEvent.
 
@@ -2632,7 +2633,43 @@ class TestEventServiceStartWithRunningStatus:
             # Set up mock state with RUNNING status and the unmatched action
             mock_state.execution_status = ConversationExecutionStatus.RUNNING
             mock_state.events = EventLog(InMemoryFileStore())
+            if late_result:
+                # A long history the restart repair must not read through.
+                from openhands.sdk.event import MessageEvent
+                from openhands.sdk.llm import Message
+
+                for i in range(200):
+                    mock_state.events.append(
+                        MessageEvent(
+                            source="agent",
+                            llm_message=Message(
+                                role="assistant", content=[TextContent(text=f"{i}")]
+                            ),
+                        )
+                    )
+                # A previous attempt used the same provider call ID.
+                prior = unmatched_action.model_copy(
+                    update={"id": uuid4().hex, "llm_response_id": "prior"}
+                )
+                mock_state.events.append(prior)
+                unmatched_action = unmatched_action.model_copy(
+                    update={"parent_id": prior.id}
+                )
             mock_state.events.append(unmatched_action)
+            if late_result:
+                from openhands.sdk.event.llm_convertible import UserRejectObservation
+
+                prior = mock_state.events[-2]
+                assert isinstance(prior, ActionEvent)
+
+                mock_state.events.append(
+                    UserRejectObservation(
+                        parent_id=unmatched_action.id,
+                        action_id=prior.id,
+                        tool_name=prior.tool_name,
+                        tool_call_id=prior.tool_call_id,
+                    )
+                )
             mock_state.stats = MagicMock()
 
             # Setup mock agent
@@ -2644,11 +2681,28 @@ class TestEventServiceStartWithRunningStatus:
             mock_conv._on_event = MagicMock()
             MockConversation.return_value = mock_conv
 
-            # Call start
-            await event_service.start()
+            log = mock_state.events
+            log._event_cache.clear()
+            reads: list[int] = []
+            read = log._read_event
+
+            def counted(idx, path):
+                reads.append(idx)
+                return read(idx, path)
+
+            log._read_event = counted
+
+            # Call start. The goal-status lookup still scans back when no goal
+            # ever ran (issue #7561, kind 4); keep it out of the read count.
+            with patch.object(
+                type(event_service), "_last_goal_loop_status", return_value=None
+            ):
+                await event_service.start()
 
             # Verify execution_status was changed to ERROR
             assert mock_state.execution_status == ConversationExecutionStatus.ERROR
+            # The restart repair reads only the tail, never the whole history.
+            assert len(reads) < 20, len(reads)
 
             # Verify AgentErrorEvent was added via _on_event
             mock_conv._on_event.assert_called()
@@ -2663,6 +2717,7 @@ class TestEventServiceStartWithRunningStatus:
             error_event = error_event_calls[0][0][0]
             assert error_event.tool_name == "terminal"
             assert error_event.tool_call_id == "call_1"
+            assert error_event.action_id == unmatched_action.id
             assert "restart occurred" in error_event.error
             assert "fatal memory error" in error_event.error
 
