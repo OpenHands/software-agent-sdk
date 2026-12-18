@@ -127,6 +127,7 @@ class _Operation:
         trace_id: int,
         payloads: dict[str, Any],
         closed: bool,
+        interrupted: bool,
     ) -> ReadableSpan:
         conversation, role, identifier = key
         attrs = self.attributes(payloads)
@@ -141,6 +142,8 @@ class _Operation:
             and "body" not in self.data
         ):
             attrs["openhands.missing_response"] = True
+        if interrupted:
+            attrs["openhands.interrupted"] = True
         if not closed:
             attrs["openhands.capture_open"] = True
         status = (
@@ -179,6 +182,7 @@ def project_spans(rows: Iterable[bytes]) -> Iterator[ReadableSpan]:
     """
     payloads: dict[str, Any] = {}
     operations: dict[tuple[str, str, str], _Operation] = {}
+    interrupted: set[tuple[str, str, str]] = set()
     closed = False
     identity: tuple[str, str] | None = None
     for encoded in rows:
@@ -202,13 +206,22 @@ def project_spans(rows: Iterable[bytes]) -> Iterator[ReadableSpan]:
         if kind == "capture_end":
             closed = True
             continue
+        conversation = data.get("conversation_id", identity[0])
+        if kind == "tool_batch_interrupted":
+            interrupted.update(
+                (conversation, "TOOL", action) for action in data["pending_action_ids"]
+            )
+            continue
+        if kind == "tool_late_result":
+            interrupted.add((conversation, "TOOL", data["action_id"]))
+            continue
         if kind in _ATTEMPT_ROWS:
             role, identifier = "LLM", data["attempt_id"]
         elif kind in {"tool_start", "tool_result"}:
             role, identifier = "TOOL", data["action_id"]
         else:
             continue
-        key = (data.get("conversation_id", identity[0]), role, identifier)
+        key = (conversation, role, identifier)
         timestamp = _timestamp(row["time"])
         if key not in operations:
             operations[key] = _Operation(timestamp, timestamp)
@@ -218,4 +231,4 @@ def project_spans(rows: Iterable[bytes]) -> Iterator[ReadableSpan]:
         return
     trace_id = _stable_id(16, "trace", *identity)
     for key, op in operations.items():
-        yield op.span(identity, key, trace_id, payloads, closed)
+        yield op.span(identity, key, trace_id, payloads, closed, key in interrupted)

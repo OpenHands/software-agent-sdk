@@ -13,13 +13,13 @@ figure{margin:20px 0}.scroll,pre{overflow:auto}svg{display:block;width:100%;min-
 details{background:white;border:1px solid var(--line);border-radius:6px;margin-top:18px}summary{padding:12px;cursor:pointer}pre{padding:14px;margin:0;background:#f1f4f6;max-height:55vh;font-size:13px}pre span:target{background:#ffe1a9;scroll-margin-top:70px}li{margin:9px 0}ul{padding-left:22px}table{width:100%;border-collapse:collapse;font-size:15px}td,th{vertical-align:top;text-align:left;padding:10px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}th{background:#edf1f4}
 @media(max-width:820px){.wrap{display:block;padding:20px 16px}nav{position:static;margin-bottom:25px}nav small,nav .label{display:none}nav a{display:inline-block;margin-right:12px;font-size:13px}.pair{grid-template-columns:1fr}td,th{padding:6px}.ref{white-space:normal}}
 </style></head><body><div class="wrap"><nav aria-label="Review index"><div class="label">SDK review · 7440</div>
-<a href="#api">API &amp; compatibility</a><a href="#projection">projection.py <small>New +221</small></a><a href="#tests">test_projection.py <small>New +276</small></a><a href="#guide">README.md <small>Edit +40</small></a></nav>
+<a href="#api">API &amp; compatibility</a><a href="#projection">projection.py <small>New +234</small></a><a href="#tests">test_projection.py <small>New +317</small></a><a href="#capture-test">test_capture.py <small>Edit +9 −1</small></a><a href="#guide">README.md <small>Edit +45</small></a></nav>
 <main><header id="api"><div class="label">Trajectory v1 &nbsp; / &nbsp; <a href="https://github.com/OpenHands/software-agent-sdk/issues/7440#issuecomment-7556604516">Agreed scope #7440</a></div>
 <h1>Replay one capture as OpenTelemetry spans</h1>
 <p>Inspect every recorded LLM attempt and tool result offline. A failed attempt and its retry keep separate spans even when they share a request ID. <a class="ref" href="#t58">test_projection.py:58</a></p></header>
-<div class="callout">★ <strong>Additive Python API.</strong> The reader, journal format and live tracing stay unchanged. The first span becomes available only after the reader reaches the end of the capture. <a class="ref" href="#p172">projection.py:172</a></div>
+<div class="callout">★ <strong>Additive Python API.</strong> The reader, journal format and live tracing stay unchanged. The first span becomes available only after the reader reaches the end of the capture. <a class="ref" href="#p175">projection.py:175</a></div>
 <div class="pair"><div><span class="label">Before · existing reader</span><code>iter_rows(path: Path)<br>→ Iterator[bytes]</code><a class="ref" href="https://github.com/OpenHands/software-agent-sdk/blob/90fe79dba5b173ddc14789cbd563582169d4ef16/openhands-sdk/openhands/sdk/trajectory/journal.py#L729">journal.py:729</a></div>
-<div><span class="label">After · new consumer</span><code>project_spans(rows: Iterable[bytes])<br>→ Iterator[ReadableSpan]</code><a class="ref" href="#p172">projection.py:172</a></div></div>
+<div><span class="label">After · new consumer</span><code>project_spans(rows: Iterable[bytes])<br>→ Iterator[ReadableSpan]</code><a class="ref" href="#p175">projection.py:175</a></div></div>
 <figure><div class="scroll"><svg viewBox="0 0 780 192" role="img" aria-labelledby="title1 desc1">
 <title id="title1">Reading one journal</title><desc id="desc1">The CLI still writes NDJSON. Python callers can pass the same rows to project_spans().</desc>
 <defs><marker id="arrow1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L10 5 L0 10Z" fill="var(--orange)"/></marker></defs>
@@ -30,27 +30,28 @@ details{background:white;border:1px solid var(--line);border-radius:6px;margin-t
 <a href="https://github.com/OpenHands/software-agent-sdk/blob/90fe79dba5b173ddc14789cbd563582169d4ef16/openhands-sdk/openhands/sdk/trajectory/journal.py#L729"><rect class="old" x="18" y="61" width="220" height="66" rx="6"/><text x="128" y="88">iter_rows(path)</text><text class="small" x="128" y="109">journal.py:729</text></a>
 <a href="https://github.com/OpenHands/software-agent-sdk/blob/90fe79dba5b173ddc14789cbd563582169d4ef16/openhands-sdk/openhands/sdk/trajectory/__main__.py#L11"><rect class="old" x="280" y="15" width="220" height="66" rx="6"/><text x="390" y="42">main(argv)</text><text class="small" x="390" y="63">__main__.py:11</text></a>
 <a href="https://github.com/OpenHands/software-agent-sdk/blob/90fe79dba5b173ddc14789cbd563582169d4ef16/openhands-sdk/openhands/sdk/trajectory/__main__.py#L23"><rect class="old" x="542" y="15" width="220" height="66" rx="6"/><text x="652" y="42">NDJSON output</text><text class="small" x="652" y="63">__main__.py:23</text></a>
-<a href="#p172"><rect class="" x="280" y="109" width="220" height="66" rx="6"/><text x="390" y="136">project_spans(rows)</text><text class="small" x="390" y="157">projection.py:172</text></a>
-<a href="#p151"><rect class="" x="542" y="109" width="220" height="66" rx="6"/><text x="652" y="136">ReadableSpan</text><text class="small" x="652" y="157">projection.py:151</text></a>
+<a href="#p175"><rect class="" x="280" y="109" width="220" height="66" rx="6"/><text x="390" y="136">project_spans(rows)</text><text class="small" x="390" y="157">projection.py:175</text></a>
+<a href="#p154"><rect class="" x="542" y="109" width="220" height="66" rx="6"/><text x="652" y="136">ReadableSpan</text><text class="small" x="652" y="157">projection.py:154</text></a>
 </svg></div><figcaption>Fig. 1 · The CLI still writes NDJSON. Python callers can pass the same rows to project_spans().</figcaption></figure>
 <section id="projection"><div class="label">01 · projection.py · added</div><h2>Retries share a request, each attempt keeps its own span</h2>
-<p>Use the capture owner and capture ID to derive one trace. Group operations by the acting conversation, LLM or tool, and attempt or action ID. A child conversation can reuse its parent’s action ID without merging their results. <a class="ref" href="#p211">projection.py:211</a> · <a class="ref" href="#t147">test_projection.py:147</a></p>
+<p>Use the capture owner and capture ID to derive one trace. Group operations by the acting conversation, LLM or tool, and attempt or action ID. A child conversation can reuse its parent’s action ID without merging their results. <a class="ref" href="#p224">projection.py:224</a> · <a class="ref" href="#t147">test_projection.py:147</a></p>
 <figure><div class="scroll"><svg viewBox="0 0 780 100" role="img" aria-labelledby="title2 desc2">
 <title id="title2">Mapping a single operation</title><desc id="desc2">The operation key supplies the ID even when only a stream fragment survives.</desc>
 <defs><marker id="arrow2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L10 5 L0 10Z" fill="var(--orange)"/></marker></defs>
 
 <path class="change" marker-end="url(#arrow2)" d="M238 50 H280"/><path class="change" marker-end="url(#arrow2)" d="M500 50 H542"/>
-<a href="#p211"><rect class="" x="18" y="17" width="220" height="66" rx="6"/><text x="128" y="44">Group by key</text><text class="small" x="128" y="65">projection.py:211</text></a>
+<a href="#p224"><rect class="" x="18" y="17" width="220" height="66" rx="6"/><text x="128" y="44">Group by key</text><text class="small" x="128" y="65">projection.py:224</text></a>
 <a href="#p54"><rect class="" x="280" y="17" width="220" height="66" rx="6"/><text x="390" y="44">_Operation.record</text><text class="small" x="390" y="65">projection.py:54</text></a>
 <a href="#p123"><rect class="" x="542" y="17" width="220" height="66" rx="6"/><text x="652" y="44">_Operation.span</text><text class="small" x="652" y="65">projection.py:123</text></a>
 </svg></div><figcaption>Fig. 2 · The operation key supplies the ID even when only a stream fragment survives.</figcaption></figure>
 <table><thead><tr><th>Decision</th><th>Effect on replay</th></tr></thead><tbody>
-<tr><td>Stable identity</td><td>Hash the namespaced JSON tuple with SHA-256. Use 16 bytes for the trace and 8 for a span, replacing zero with one. The same inputs produce the same IDs. Backend deduplication remains outside this API. <a class="ref" href="#p29">projection.py:29</a> · <a class="ref" href="#p155">projection.py:155</a></td></tr>
-<tr><td>One pass over rows</td><td>Store payloads by digest and collect operations in first-seen order. Waiting until EOF lets every span reflect whether the capture closed. Memory grows with unique payloads and operation metadata. <a class="ref" href="#p180">projection.py:180</a> · <a class="ref" href="#p98">projection.py:98</a></td></tr>
-<tr><td>Partial records</td><td>Keep the recorded status when a start or response row is missing. <code>openhands.missing_payload</code> covers only references needed for span attributes. <a class="ref" href="#p98">projection.py:98</a> An operation without an end stays <code>incomplete</code>. Only <code>failed</code> sets OTel ERROR. <a class="ref" href="#p73">projection.py:73</a> · <a class="ref" href="#p138">projection.py:138</a></td></tr>
+<tr><td>Stable identity</td><td>Hash the namespaced JSON tuple with SHA-256. Use 16 bytes for the trace and 8 for a span, replacing zero with one. The same inputs produce the same IDs. Backend deduplication remains outside this API. <a class="ref" href="#p29">projection.py:29</a> · <a class="ref" href="#p158">projection.py:158</a></td></tr>
+<tr><td>One pass over rows</td><td>Store payloads by digest and collect operations in first-seen order. Waiting until EOF lets every span reflect whether the capture closed. Memory grows with unique payloads and operation metadata. <a class="ref" href="#p183">projection.py:183</a> · <a class="ref" href="#p98">projection.py:98</a></td></tr>
+<tr><td>Partial records</td><td>Keep the recorded status when a start or response row is missing. <code>openhands.missing_payload</code> covers only references needed for span attributes. <a class="ref" href="#p98">projection.py:98</a> An operation without an end stays <code>incomplete</code>. Only <code>failed</code> sets OTel ERROR. <a class="ref" href="#p73">projection.py:73</a> · <a class="ref" href="#p149">projection.py:149</a></td></tr>
+<tr><td>Interrupted tools</td><td>Match pending actions and late results by conversation and action ID. Mark the tool span with <code>openhands.interrupted</code> without changing its status or duration. A late result can be complete even though the agent discarded it. <a class="ref" href="#p210">projection.py:210</a> · <a class="ref" href="#t280">test_projection.py:280</a></td></tr>
 <tr><td>Clock and encoding</td><td>Clamp each timestamp to the operation’s previous timestamp. Escape lone surrogates at the OTLP boundary. <a class="ref" href="#p54">projection.py:54</a> · <a class="ref" href="#p34">projection.py:34</a></td></tr></tbody></table>
 <p class="callout risk">⚠ <strong>Private content.</strong> Attributes can include raw model responses, prompts and tool results. The projector builds spans locally. Callers decide whether to share them. <a class="ref" href="#p111">projection.py:111</a></p>
-<details><summary>View additions · openhands-sdk/openhands/sdk/trajectory/projection.py · +221</summary><pre><span id="p1">  1 + &quot;&quot;&quot;Project a single trajectory v1 capture into offline OpenTelemetry spans.&quot;&quot;&quot;</span>
+<details><summary>View additions · openhands-sdk/openhands/sdk/trajectory/projection.py · +234</summary><pre><span id="p1">  1 + &quot;&quot;&quot;Project a single trajectory v1 capture into offline OpenTelemetry spans.&quot;&quot;&quot;</span>
 <span id="p2">  2 + </span>
 <span id="p3">  3 + import hashlib</span>
 <span id="p4">  4 + import json</span>
@@ -179,98 +180,111 @@ details{background:white;border:1px solid var(--line);border-radius:6px;margin-t
 <span id="p127">127 +         trace_id: int,</span>
 <span id="p128">128 +         payloads: dict[str, Any],</span>
 <span id="p129">129 +         closed: bool,</span>
-<span id="p130">130 +     ) -&gt; ReadableSpan:</span>
-<span id="p131">131 +         conversation, role, identifier = key</span>
-<span id="p132">132 +         attrs = self.attributes(payloads)</span>
-<span id="p133">133 +         id_field = &quot;attempt_id&quot; if role == &quot;LLM&quot; else &quot;action_id&quot;</span>
-<span id="p134">134 +         attrs[f&quot;openhands.{id_field}&quot;] = identifier</span>
-<span id="p135">135 +         attrs[&quot;lmnr.span.type&quot;] = role</span>
-<span id="p136">136 +         attrs[&quot;openhands.capture_id&quot;] = identity[1]</span>
-<span id="p137">137 +         attrs[&quot;openhands.conversation_id&quot;] = conversation</span>
-<span id="p138">138 +         if (</span>
-<span id="p139">139 +             role == &quot;LLM&quot;</span>
-<span id="p140">140 +             and attrs[&quot;openhands.status&quot;] == &quot;completed&quot;</span>
-<span id="p141">141 +             and &quot;body&quot; not in self.data</span>
-<span id="p142">142 +         ):</span>
-<span id="p143">143 +             attrs[&quot;openhands.missing_response&quot;] = True</span>
-<span id="p144">144 +         if not closed:</span>
-<span id="p145">145 +             attrs[&quot;openhands.capture_open&quot;] = True</span>
-<span id="p146">146 +         status = (</span>
-<span id="p147">147 +             StatusCode.ERROR</span>
-<span id="p148">148 +             if attrs[&quot;openhands.status&quot;] == &quot;failed&quot;</span>
-<span id="p149">149 +             else StatusCode.UNSET</span>
-<span id="p150">150 +         )</span>
-<span id="p151">151 +         return ReadableSpan(</span>
-<span id="p152">152 +             name=_otel_text(self.data.get(&quot;tool_name&quot;, role.lower())),</span>
-<span id="p153">153 +             context=SpanContext(</span>
-<span id="p154">154 +                 trace_id=trace_id,</span>
-<span id="p155">155 +                 span_id=_stable_id(8, &quot;span&quot;, *identity, *key),</span>
-<span id="p156">156 +                 is_remote=False,</span>
-<span id="p157">157 +                 trace_flags=TraceFlags(TraceFlags.SAMPLED),</span>
-<span id="p158">158 +             ),</span>
-<span id="p159">159 +             resource=_RESOURCE,</span>
-<span id="p160">160 +             instrumentation_scope=_SCOPE,</span>
-<span id="p161">161 +             kind=SpanKind.CLIENT if role == &quot;LLM&quot; else SpanKind.INTERNAL,</span>
-<span id="p162">162 +             start_time=self.start,</span>
-<span id="p163">163 +             end_time=self.end,</span>
-<span id="p164">164 +             attributes={</span>
-<span id="p165">165 +                 k: _otel_text(v) if isinstance(v, str) else v for k, v in attrs.items()</span>
-<span id="p166">166 +             },</span>
-<span id="p167">167 +             events=self.events,</span>
-<span id="p168">168 +             status=Status(status),</span>
-<span id="p169">169 +         )</span>
-<span id="p170">170 + </span>
-<span id="p171">171 + </span>
-<span id="p172">172 + def project_spans(rows: Iterable[bytes]) -&gt; Iterator[ReadableSpan]:</span>
-<span id="p173">173 +     &quot;&quot;&quot;Read one ordered capture from iter_rows or NDJSON, without exporting it.</span>
+<span id="p130">130 +         interrupted: bool,</span>
+<span id="p131">131 +     ) -&gt; ReadableSpan:</span>
+<span id="p132">132 +         conversation, role, identifier = key</span>
+<span id="p133">133 +         attrs = self.attributes(payloads)</span>
+<span id="p134">134 +         id_field = &quot;attempt_id&quot; if role == &quot;LLM&quot; else &quot;action_id&quot;</span>
+<span id="p135">135 +         attrs[f&quot;openhands.{id_field}&quot;] = identifier</span>
+<span id="p136">136 +         attrs[&quot;lmnr.span.type&quot;] = role</span>
+<span id="p137">137 +         attrs[&quot;openhands.capture_id&quot;] = identity[1]</span>
+<span id="p138">138 +         attrs[&quot;openhands.conversation_id&quot;] = conversation</span>
+<span id="p139">139 +         if (</span>
+<span id="p140">140 +             role == &quot;LLM&quot;</span>
+<span id="p141">141 +             and attrs[&quot;openhands.status&quot;] == &quot;completed&quot;</span>
+<span id="p142">142 +             and &quot;body&quot; not in self.data</span>
+<span id="p143">143 +         ):</span>
+<span id="p144">144 +             attrs[&quot;openhands.missing_response&quot;] = True</span>
+<span id="p145">145 +         if interrupted:</span>
+<span id="p146">146 +             attrs[&quot;openhands.interrupted&quot;] = True</span>
+<span id="p147">147 +         if not closed:</span>
+<span id="p148">148 +             attrs[&quot;openhands.capture_open&quot;] = True</span>
+<span id="p149">149 +         status = (</span>
+<span id="p150">150 +             StatusCode.ERROR</span>
+<span id="p151">151 +             if attrs[&quot;openhands.status&quot;] == &quot;failed&quot;</span>
+<span id="p152">152 +             else StatusCode.UNSET</span>
+<span id="p153">153 +         )</span>
+<span id="p154">154 +         return ReadableSpan(</span>
+<span id="p155">155 +             name=_otel_text(self.data.get(&quot;tool_name&quot;, role.lower())),</span>
+<span id="p156">156 +             context=SpanContext(</span>
+<span id="p157">157 +                 trace_id=trace_id,</span>
+<span id="p158">158 +                 span_id=_stable_id(8, &quot;span&quot;, *identity, *key),</span>
+<span id="p159">159 +                 is_remote=False,</span>
+<span id="p160">160 +                 trace_flags=TraceFlags(TraceFlags.SAMPLED),</span>
+<span id="p161">161 +             ),</span>
+<span id="p162">162 +             resource=_RESOURCE,</span>
+<span id="p163">163 +             instrumentation_scope=_SCOPE,</span>
+<span id="p164">164 +             kind=SpanKind.CLIENT if role == &quot;LLM&quot; else SpanKind.INTERNAL,</span>
+<span id="p165">165 +             start_time=self.start,</span>
+<span id="p166">166 +             end_time=self.end,</span>
+<span id="p167">167 +             attributes={</span>
+<span id="p168">168 +                 k: _otel_text(v) if isinstance(v, str) else v for k, v in attrs.items()</span>
+<span id="p169">169 +             },</span>
+<span id="p170">170 +             events=self.events,</span>
+<span id="p171">171 +             status=Status(status),</span>
+<span id="p172">172 +         )</span>
+<span id="p173">173 + </span>
 <span id="p174">174 + </span>
-<span id="p175">175 +     Group by first appearance and wait for EOF to distinguish an open capture</span>
-<span id="p176">176 +     from a closed capture with missing rows. Payloads may precede their uses.</span>
-<span id="p177">177 +     A nonempty capture must begin with capture_start carrying both IDs.</span>
-<span id="p178">178 +     Raise ValueError if the capture cannot be identified unambiguously.</span>
-<span id="p179">179 +     &quot;&quot;&quot;</span>
-<span id="p180">180 +     payloads: dict[str, Any] = {}</span>
-<span id="p181">181 +     operations: dict[tuple[str, str, str], _Operation] = {}</span>
-<span id="p182">182 +     closed = False</span>
-<span id="p183">183 +     identity: tuple[str, str] | None = None</span>
-<span id="p184">184 +     for encoded in rows:</span>
-<span id="p185">185 +         row = json.loads(encoded)</span>
-<span id="p186">186 +         if row[&quot;v&quot;] != 1:</span>
-<span id="p187">187 +             raise ValueError(&quot;Expected trajectory protocol v1&quot;)</span>
-<span id="p188">188 +         kind, data = row[&quot;kind&quot;], row[&quot;data&quot;]</span>
-<span id="p189">189 +         payloads.update(row[&quot;payloads&quot;])</span>
-<span id="p190">190 +         if kind == &quot;capture_start&quot;:</span>
-<span id="p191">191 +             if identity is not None:</span>
-<span id="p192">192 +                 raise ValueError(&quot;Expected a single capture&quot;)</span>
-<span id="p193">193 +             conversation, capture = data.get(&quot;conversation_id&quot;), data.get(&quot;capture_id&quot;)</span>
-<span id="p194">194 +             if not isinstance(conversation, str) or not conversation:</span>
-<span id="p195">195 +                 raise ValueError(&quot;capture_start requires conversation_id&quot;)</span>
-<span id="p196">196 +             if not isinstance(capture, str) or not capture:</span>
-<span id="p197">197 +                 raise ValueError(&quot;capture_start requires capture_id&quot;)</span>
-<span id="p198">198 +             identity = conversation, capture</span>
-<span id="p199">199 +             continue</span>
-<span id="p200">200 +         if identity is None:</span>
-<span id="p201">201 +             raise ValueError(&quot;Expected capture_start as the first row&quot;)</span>
-<span id="p202">202 +         if kind == &quot;capture_end&quot;:</span>
-<span id="p203">203 +             closed = True</span>
-<span id="p204">204 +             continue</span>
-<span id="p205">205 +         if kind in _ATTEMPT_ROWS:</span>
-<span id="p206">206 +             role, identifier = &quot;LLM&quot;, data[&quot;attempt_id&quot;]</span>
-<span id="p207">207 +         elif kind in {&quot;tool_start&quot;, &quot;tool_result&quot;}:</span>
-<span id="p208">208 +             role, identifier = &quot;TOOL&quot;, data[&quot;action_id&quot;]</span>
-<span id="p209">209 +         else:</span>
-<span id="p210">210 +             continue</span>
-<span id="p211">211 +         key = (data.get(&quot;conversation_id&quot;, identity[0]), role, identifier)</span>
-<span id="p212">212 +         timestamp = _timestamp(row[&quot;time&quot;])</span>
-<span id="p213">213 +         if key not in operations:</span>
-<span id="p214">214 +             operations[key] = _Operation(timestamp, timestamp)</span>
-<span id="p215">215 +         operations[key].record(row, timestamp)</span>
-<span id="p216">216 + </span>
-<span id="p217">217 +     if identity is None:</span>
-<span id="p218">218 +         return</span>
-<span id="p219">219 +     trace_id = _stable_id(16, &quot;trace&quot;, *identity)</span>
-<span id="p220">220 +     for key, op in operations.items():</span>
-<span id="p221">221 +         yield op.span(identity, key, trace_id, payloads, closed)</span></pre></details></section>
+<span id="p175">175 + def project_spans(rows: Iterable[bytes]) -&gt; Iterator[ReadableSpan]:</span>
+<span id="p176">176 +     &quot;&quot;&quot;Read one ordered capture from iter_rows or NDJSON, without exporting it.</span>
+<span id="p177">177 + </span>
+<span id="p178">178 +     Group by first appearance and wait for EOF to distinguish an open capture</span>
+<span id="p179">179 +     from a closed capture with missing rows. Payloads may precede their uses.</span>
+<span id="p180">180 +     A nonempty capture must begin with capture_start carrying both IDs.</span>
+<span id="p181">181 +     Raise ValueError if the capture cannot be identified unambiguously.</span>
+<span id="p182">182 +     &quot;&quot;&quot;</span>
+<span id="p183">183 +     payloads: dict[str, Any] = {}</span>
+<span id="p184">184 +     operations: dict[tuple[str, str, str], _Operation] = {}</span>
+<span id="p185">185 +     interrupted: set[tuple[str, str, str]] = set()</span>
+<span id="p186">186 +     closed = False</span>
+<span id="p187">187 +     identity: tuple[str, str] | None = None</span>
+<span id="p188">188 +     for encoded in rows:</span>
+<span id="p189">189 +         row = json.loads(encoded)</span>
+<span id="p190">190 +         if row[&quot;v&quot;] != 1:</span>
+<span id="p191">191 +             raise ValueError(&quot;Expected trajectory protocol v1&quot;)</span>
+<span id="p192">192 +         kind, data = row[&quot;kind&quot;], row[&quot;data&quot;]</span>
+<span id="p193">193 +         payloads.update(row[&quot;payloads&quot;])</span>
+<span id="p194">194 +         if kind == &quot;capture_start&quot;:</span>
+<span id="p195">195 +             if identity is not None:</span>
+<span id="p196">196 +                 raise ValueError(&quot;Expected a single capture&quot;)</span>
+<span id="p197">197 +             conversation, capture = data.get(&quot;conversation_id&quot;), data.get(&quot;capture_id&quot;)</span>
+<span id="p198">198 +             if not isinstance(conversation, str) or not conversation:</span>
+<span id="p199">199 +                 raise ValueError(&quot;capture_start requires conversation_id&quot;)</span>
+<span id="p200">200 +             if not isinstance(capture, str) or not capture:</span>
+<span id="p201">201 +                 raise ValueError(&quot;capture_start requires capture_id&quot;)</span>
+<span id="p202">202 +             identity = conversation, capture</span>
+<span id="p203">203 +             continue</span>
+<span id="p204">204 +         if identity is None:</span>
+<span id="p205">205 +             raise ValueError(&quot;Expected capture_start as the first row&quot;)</span>
+<span id="p206">206 +         if kind == &quot;capture_end&quot;:</span>
+<span id="p207">207 +             closed = True</span>
+<span id="p208">208 +             continue</span>
+<span id="p209">209 +         conversation = data.get(&quot;conversation_id&quot;, identity[0])</span>
+<span id="p210">210 +         if kind == &quot;tool_batch_interrupted&quot;:</span>
+<span id="p211">211 +             interrupted.update(</span>
+<span id="p212">212 +                 (conversation, &quot;TOOL&quot;, action) for action in data[&quot;pending_action_ids&quot;]</span>
+<span id="p213">213 +             )</span>
+<span id="p214">214 +             continue</span>
+<span id="p215">215 +         if kind == &quot;tool_late_result&quot;:</span>
+<span id="p216">216 +             interrupted.add((conversation, &quot;TOOL&quot;, data[&quot;action_id&quot;]))</span>
+<span id="p217">217 +             continue</span>
+<span id="p218">218 +         if kind in _ATTEMPT_ROWS:</span>
+<span id="p219">219 +             role, identifier = &quot;LLM&quot;, data[&quot;attempt_id&quot;]</span>
+<span id="p220">220 +         elif kind in {&quot;tool_start&quot;, &quot;tool_result&quot;}:</span>
+<span id="p221">221 +             role, identifier = &quot;TOOL&quot;, data[&quot;action_id&quot;]</span>
+<span id="p222">222 +         else:</span>
+<span id="p223">223 +             continue</span>
+<span id="p224">224 +         key = (conversation, role, identifier)</span>
+<span id="p225">225 +         timestamp = _timestamp(row[&quot;time&quot;])</span>
+<span id="p226">226 +         if key not in operations:</span>
+<span id="p227">227 +             operations[key] = _Operation(timestamp, timestamp)</span>
+<span id="p228">228 +         operations[key].record(row, timestamp)</span>
+<span id="p229">229 + </span>
+<span id="p230">230 +     if identity is None:</span>
+<span id="p231">231 +         return</span>
+<span id="p232">232 +     trace_id = _stable_id(16, &quot;trace&quot;, *identity)</span>
+<span id="p233">233 +     for key, op in operations.items():</span>
+<span id="p234">234 +         yield op.span(identity, key, trace_id, payloads, closed, key in interrupted)</span></pre></details></section>
 <section id="tests"><div class="label">02 · test_projection.py · added</div><h2>One journal, four spans, two attempts on the last request</h2>
 <p>The <a href="https://github.com/OpenHands/software-agent-sdk/blob/90fe79dba5b173ddc14789cbd563582169d4ef16/tests/agent_server/fixtures/trajectory/capture.ndjson">capture.ndjson fixture</a> exercises the full path from bytes to the OTLP encoder. <a class="ref" href="#t58">test_projection.py:58</a></p>
 <figure><div class="scroll"><svg viewBox="0 0 780 100" role="img" aria-labelledby="title3 desc3">
@@ -286,8 +300,8 @@ details{background:white;border:1px solid var(--line);border-radius:6px;margin-t
 <li>Keep the original attempt ID and stable span ID when only a stream fragment survives. <a class="ref" href="#t108">test_projection.py:108</a></li>
 <li>Reject ambiguous capture identity and unsupported protocol versions. <a class="ref" href="#t261">test_projection.py:261</a> · <a class="ref" href="#t270">test_projection.py:270</a></li></ul>
 <pre>uv run pytest -q tests/sdk/trajectory tests/sdk/observability</pre>
-<p>Local result · 88 passed, including 16 projection cases. The tests exercise OTLP encoding locally. They do not contact Laminar.</p>
-<details><summary>View additions · tests/sdk/trajectory/test_projection.py · +276</summary><pre><span id="t1">  1 + import json</span>
+<p>Local result · 92 passed, including 20 cases in <code>test_projection.py</code> and the interruption regression in <code>test_capture.py</code>. The tests exercise OTLP encoding locally. They do not contact Laminar.</p>
+<details><summary>View additions · tests/sdk/trajectory/test_projection.py · +317</summary><pre><span id="t1">  1 + import json</span>
 <span id="t2">  2 + from contextlib import closing</span>
 <span id="t3">  3 + from pathlib import Path</span>
 <span id="t4">  4 + from uuid import uuid4</span>
@@ -562,11 +576,111 @@ details{background:white;border:1px solid var(--line);border-radius:6px;margin-t
 <span id="t273">273 +     start = json.loads(_rows()[0])</span>
 <span id="t274">274 +     start[&quot;v&quot;] = 2</span>
 <span id="t275">275 +     with pytest.raises(ValueError, match=&quot;protocol v1&quot;):</span>
-<span id="t276">276 +         list(project_spans([json.dumps(start).encode()]))</span></pre></details></section>
-<section id="guide"><div class="label">03 · README.md · updated</div><h2>Keep export and projection separate</h2>
+<span id="t276">276 +         list(project_spans([json.dumps(start).encode()]))</span>
+<span id="t277">277 + </span>
+<span id="t278">278 + </span>
+<span id="t279">279 + @pytest.mark.parametrize(&quot;markers&quot;, [&quot;both&quot;, &quot;batch&quot;, &quot;late&quot;])</span>
+<span id="t280">280 + def test_interrupted_tool_preserves_execution_result(markers):</span>
+<span id="t281">281 +     rows = [</span>
+<span id="t282">282 +         _rows()[0],</span>
+<span id="t283">283 +         _row(&quot;tool_start&quot;, 2, action_id=&quot;a&quot;, tool_name=&quot;wait&quot;),</span>
+<span id="t284">284 +         _row(&quot;tool_start&quot;, 3, action_id=&quot;a&quot;, tool_name=&quot;child&quot;, conversation_id=&quot;c&quot;),</span>
+<span id="t285">285 +     ]</span>
+<span id="t286">286 +     result = _row(&quot;tool_result&quot;, 6, action_id=&quot;a&quot;, status=&quot;completed&quot;, results=[])</span>
+<span id="t287">287 +     unmarked, _ = project_spans([*rows, result])</span>
+<span id="t288">288 +     if markers != &quot;late&quot;:</span>
+<span id="t289">289 +         rows.append(_row(&quot;tool_batch_interrupted&quot;, 4, pending_action_ids=[&quot;a&quot;, &quot;b&quot;]))</span>
+<span id="t290">290 +     rows.extend([_row(&quot;run_end&quot;, 5), result])</span>
+<span id="t291">291 +     if markers != &quot;batch&quot;:</span>
+<span id="t292">292 +         rows.append(_row(&quot;tool_late_result&quot;, 7, action_id=&quot;a&quot;))</span>
+<span id="t293">293 + </span>
+<span id="t294">294 +     wait, child = project_spans(rows)</span>
+<span id="t295">295 +     attrs = _attrs(wait)</span>
+<span id="t296">296 +     assert attrs[&quot;openhands.interrupted&quot;] is True</span>
+<span id="t297">297 +     assert attrs[&quot;openhands.status&quot;] == &quot;completed&quot;</span>
+<span id="t298">298 +     assert attrs[&quot;lmnr.span.output&quot;] == &quot;[]&quot;</span>
+<span id="t299">299 +     assert wait.status.status_code == StatusCode.UNSET</span>
+<span id="t300">300 +     assert &quot;openhands.interrupted&quot; not in _attrs(child)</span>
+<span id="t301">301 +     assert wait.end_time == unmarked.end_time</span>
+<span id="t302">302 +     assert _ids([wait]) == _ids([unmarked])</span>
+<span id="t303">303 + </span>
+<span id="t304">304 + </span>
+<span id="t305">305 + def test_batch_interruption_marks_only_pending_tools():</span>
+<span id="t306">306 +     done, pending = project_spans(</span>
+<span id="t307">307 +         [</span>
+<span id="t308">308 +             _rows()[0],</span>
+<span id="t309">309 +             _row(&quot;tool_start&quot;, 2, action_id=&quot;a&quot;),</span>
+<span id="t310">310 +             _row(&quot;tool_start&quot;, 3, action_id=&quot;b&quot;),</span>
+<span id="t311">311 +             _row(&quot;tool_result&quot;, 4, action_id=&quot;a&quot;, status=&quot;completed&quot;),</span>
+<span id="t312">312 +             _row(&quot;tool_batch_interrupted&quot;, 5, pending_action_ids=[&quot;b&quot;, &quot;c&quot;]),</span>
+<span id="t313">313 +         ]</span>
+<span id="t314">314 +     )</span>
+<span id="t315">315 +     assert &quot;openhands.interrupted&quot; not in _attrs(done)</span>
+<span id="t316">316 +     assert _attrs(pending)[&quot;openhands.interrupted&quot;] is True</span>
+<span id="t317">317 +     assert _attrs(pending)[&quot;openhands.status&quot;] == &quot;incomplete&quot;</span></pre></details></section>
+<section id="capture-test"><div class="label">03 · test_capture.py · updated</div><h2>Replay a tool result discarded after interruption</h2>
+<p>Start a local conversation with a scripted model and a blocking tool. Interrupt the run, release the tool and read the SQLite journal. Verify the row order and project the same records into spans. <a class="ref" href="#c472">test_capture.py:472</a></p>
+<p>With the new assertions on SDK revision <code>07298c39</code>, the wait span reported <code>completed</code> but lacked <code>openhands.interrupted</code>. After the fix, it keeps <code>completed</code> and sets the flag to true. <a class="ref" href="#c521">test_capture.py:521</a> · <a class="ref" href="#p145">projection.py:145</a></p>
+<pre>uv run --frozen pytest -q tests/sdk/trajectory/test_capture.py::test_interrupted_batch_records_late_results</pre>
+<details><summary>View updated test · tests/sdk/trajectory/test_capture.py · +9 −1</summary><pre><span id="c48"> 48 + from openhands.sdk.trajectory.projection import project_spans</span>
+    …
+<span id="c472">472   async def test_interrupted_batch_records_late_results(tmp_path, spool):</span>
+<span id="c473">473       call = MessageToolCall(</span>
+<span id="c474">474           id=&quot;wait&quot;,</span>
+<span id="c475">475           name=WaitTool.name,</span>
+<span id="c476">476           arguments=&#x27;{&quot;text&quot;: &quot;late&quot;}&#x27;,</span>
+<span id="c477">477           origin=&quot;completion&quot;,</span>
+<span id="c478">478       )</span>
+<span id="c479">479       conversation_id = uuid4()</span>
+<span id="c480">480       conversation = LocalConversation(</span>
+<span id="c481">481           agent=Agent(</span>
+<span id="c482">482               llm=TestLLM.from_messages(</span>
+<span id="c483">483                   [Message(role=&quot;assistant&quot;, content=[], tool_calls=[call])]</span>
+<span id="c484">484               ),</span>
+<span id="c485">485               tools=[Tool(name=WaitTool.name)],</span>
+<span id="c486">486           ),</span>
+<span id="c487">487           workspace=tmp_path / &quot;workspace&quot;,</span>
+<span id="c488">488           conversation_id=conversation_id,</span>
+<span id="c489">489           visualizer=None,</span>
+<span id="c490">490       )</span>
+<span id="c491">491       conversation.send_message(&quot;Wait.&quot;)</span>
+<span id="c492">492       executor = conversation.agent.tools_map[WaitTool.name].executor</span>
+<span id="c493">493       assert isinstance(executor, WaitExecutor)</span>
+<span id="c494">494       try:</span>
+<span id="c495">495           run = asyncio.create_task(conversation.arun())</span>
+<span id="c496">496           assert await asyncio.to_thread(executor.started.wait, 5)</span>
+<span id="c497">497           conversation.interrupt()</span>
+<span id="c498">498           await asyncio.wait_for(run, 5)</span>
+<span id="c499">499           executor.release.set()</span>
+<span id="c500">500           deadline = time.monotonic() + 5</span>
+<span id="c501">501           while time.monotonic() &lt; deadline:</span>
+<span id="c502">502               await asyncio.sleep(0.05)</span>
+<span id="c503">503               if &quot;tool_late_result&quot; in kinds(rows(journals(spool, conversation_id)[0])):</span>
+<span id="c504">504                   break</span>
+<span id="c505">505       finally:</span>
+<span id="c506">506           executor.release.set()</span>
+<span id="c507">507           conversation.close()</span>
+<span id="c508">508   </span>
+<span id="c509">509 +     (journal,) = journals(spool, conversation_id)</span>
+<span id="c510">510 +     recorded = list(iter_rows(journal))</span>
+<span id="c511">511 +     journal_rows = [json.loads(row) for row in recorded]</span>
+<span id="c512">512       kind_list = kinds(journal_rows)</span>
+<span id="c513">513       assert kind_list.index(&quot;tool_start&quot;) &lt; kind_list.index(&quot;tool_batch_interrupted&quot;)</span>
+<span id="c514">514       assert kind_list.index(&quot;run_end&quot;) &lt; kind_list.index(&quot;tool_result&quot;)</span>
+<span id="c515">515       assert kind_list.index(&quot;tool_result&quot;) &lt; kind_list.index(&quot;tool_late_result&quot;)</span>
+<span id="c516">516       (run_id,) = {row[&quot;run_id&quot;] for row in journal_rows if row[&quot;kind&quot;] == &quot;run_start&quot;}</span>
+<span id="c517">517       assert run_id is not None</span>
+<span id="c518">518       tool_rows = [row for row in journal_rows if row[&quot;kind&quot;].startswith(&quot;tool_&quot;)]</span>
+<span id="c519">519       assert {row[&quot;run_id&quot;] for row in tool_rows} == {run_id}</span>
+<span id="c520">520   </span>
+<span id="c521">521 +     (wait,) = (span for span in project_spans(recorded) if span.name == WaitTool.name)</span>
+<span id="c522">522 +     assert wait.attributes is not None</span>
+<span id="c523">523 +     assert wait.attributes[&quot;openhands.status&quot;] == &quot;completed&quot;</span>
+<span id="c524">524 +     assert wait.attributes[&quot;openhands.interrupted&quot;] is True</span></pre></details></section>
+<section id="guide"><div class="label">04 · README.md · updated</div><h2>Keep export and projection separate</h2>
 <table><tr><th>Existing guide</th><th>Added usage</th></tr><tr><td><a href="https://github.com/OpenHands/software-agent-sdk/blob/90fe79dba5b173ddc14789cbd563582169d4ef16/openhands-sdk/openhands/sdk/trajectory/README.md#L181">README.md:181</a> describes how to export the original v1 rows.</td><td><a class="ref" href="#r194">README.md:194</a> shows how to inspect the same rows as spans using Python.</td></tr></table>
-<p>Supply one ordered capture. A missing or rejected first row leaves no reliable identity and raises <code>ValueError</code> for nonempty input. Stream events carry counts and truncation flags. Gap, fork and interruption events, network export and Cloud watermarks remain outside this change. <a class="ref" href="#p184">projection.py:184</a> · <a class="ref" href="#r231">README.md:231</a></p>
-<details><summary>View additions · openhands-sdk/openhands/sdk/trajectory/README.md · +40</summary><pre><span id="r193">193 + </span>
+<p>Supply one ordered capture. A missing or rejected first row leaves no reliable identity and raises <code>ValueError</code> for nonempty input. Stream events carry counts and truncation flags. Gap and fork events, network export and Cloud watermarks remain outside this change. <a class="ref" href="#p188">projection.py:188</a> · <a class="ref" href="#r236">README.md:236</a></p>
+<details><summary>View additions · openhands-sdk/openhands/sdk/trajectory/README.md · +45</summary><pre><span id="r193">193 + </span>
 <span id="r194">194 + ### Project LLM attempts and tool results locally</span>
 <span id="r195">195 + </span>
 <span id="r196">196 + ```python</span>
@@ -600,11 +714,16 @@ details{background:white;border:1px solid var(--line);border-radius:6px;margin-t
 <span id="r224">224 + row sets `openhands.missing_response`. An open capture sets</span>
 <span id="r225">225 + `openhands.capture_open`. These flags preserve the recorded execution status.</span>
 <span id="r226">226 + </span>
-<span id="r227">227 + The projector sets `openhands.missing_payload` only when it cannot find a</span>
-<span id="r228">228 + referenced payload needed to populate a span attribute. It does not check</span>
-<span id="r229">229 + the raw stream fragments or the original cost header.</span>
-<span id="r230">230 + </span>
-<span id="r231">231 + Stream events include the fragment count and truncation flag. Other row</span>
-<span id="r232">232 + kinds, including gaps and forks, do not yet produce spans or events.</span></pre></details></section>
-<footer>Base <a href="https://github.com/OpenHands/software-agent-sdk/commit/90fe79dba5b173ddc14789cbd563582169d4ef16">90fe79dba5</a> · Source links for proposed changes open the embedded local snapshot. The three file counts exclude this review page.</footer>
+<span id="r227">227 + A tool span gets `openhands.interrupted` set to true if its action is pending</span>
+<span id="r228">228 + in `tool_batch_interrupted` or appears in `tool_late_result`. A tool can finish</span>
+<span id="r229">229 + with status `completed` even when the agent discards its late result. These</span>
+<span id="r230">230 + markers do not create spans or change execution timestamps.</span>
+<span id="r231">231 + </span>
+<span id="r232">232 + The projector sets `openhands.missing_payload` only when it cannot find a</span>
+<span id="r233">233 + referenced payload needed to populate a span attribute. It does not check</span>
+<span id="r234">234 + the raw stream fragments or the original cost header.</span>
+<span id="r235">235 + </span>
+<span id="r236">236 + Stream events include the fragment count and truncation flag. Other row</span>
+<span id="r237">237 + kinds, including gaps and forks, do not yet produce spans or events.</span></pre></details></section>
+<footer>Base <a href="https://github.com/OpenHands/software-agent-sdk/commit/90fe79dba5b173ddc14789cbd563582169d4ef16">90fe79dba5</a> · Source links for proposed changes open the embedded local snapshot. The four file counts exclude this review page.</footer>
 </main></div></body></html>

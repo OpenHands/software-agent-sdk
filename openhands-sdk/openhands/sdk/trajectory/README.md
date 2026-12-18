@@ -224,6 +224,11 @@ row sets `openhands.missing_start`. A completed LLM attempt with no response
 row sets `openhands.missing_response`. An open capture sets
 `openhands.capture_open`. These flags preserve the recorded execution status.
 
+A tool span gets `openhands.interrupted` set to true if its action is pending
+in `tool_batch_interrupted` or appears in `tool_late_result`. A tool can finish
+with status `completed` even when the agent discards its late result. These
+markers do not create spans or change execution timestamps.
+
 The projector sets `openhands.missing_payload` only when it cannot find a
 referenced payload needed to populate a span attribute. It does not check
 the raw stream fragments or the original cost header.

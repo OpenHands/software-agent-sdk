@@ -274,3 +274,44 @@ def test_only_one_v1_capture_per_projection():
     start["v"] = 2
     with pytest.raises(ValueError, match="protocol v1"):
         list(project_spans([json.dumps(start).encode()]))
+
+
+@pytest.mark.parametrize("markers", ["both", "batch", "late"])
+def test_interrupted_tool_preserves_execution_result(markers):
+    rows = [
+        _rows()[0],
+        _row("tool_start", 2, action_id="a", tool_name="wait"),
+        _row("tool_start", 3, action_id="a", tool_name="child", conversation_id="c"),
+    ]
+    result = _row("tool_result", 6, action_id="a", status="completed", results=[])
+    unmarked, _ = project_spans([*rows, result])
+    if markers != "late":
+        rows.append(_row("tool_batch_interrupted", 4, pending_action_ids=["a", "b"]))
+    rows.extend([_row("run_end", 5), result])
+    if markers != "batch":
+        rows.append(_row("tool_late_result", 7, action_id="a"))
+
+    wait, child = project_spans(rows)
+    attrs = _attrs(wait)
+    assert attrs["openhands.interrupted"] is True
+    assert attrs["openhands.status"] == "completed"
+    assert attrs["lmnr.span.output"] == "[]"
+    assert wait.status.status_code == StatusCode.UNSET
+    assert "openhands.interrupted" not in _attrs(child)
+    assert wait.end_time == unmarked.end_time
+    assert _ids([wait]) == _ids([unmarked])
+
+
+def test_batch_interruption_marks_only_pending_tools():
+    done, pending = project_spans(
+        [
+            _rows()[0],
+            _row("tool_start", 2, action_id="a"),
+            _row("tool_start", 3, action_id="b"),
+            _row("tool_result", 4, action_id="a", status="completed"),
+            _row("tool_batch_interrupted", 5, pending_action_ids=["b", "c"]),
+        ]
+    )
+    assert "openhands.interrupted" not in _attrs(done)
+    assert _attrs(pending)["openhands.interrupted"] is True
+    assert _attrs(pending)["openhands.status"] == "incomplete"
