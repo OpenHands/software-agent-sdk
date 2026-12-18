@@ -716,7 +716,7 @@ Preconditions:
     new m.RemoteWorkspace({ host, apiKey, workingDir: '/qa-f34-ignored' }), { conversationId: cid });
   await conversation.start();
   assert.equal(conversation.workspace.workingDir, `${F34}/work`);
-  await conversation.sendMessage('Use the file_editor tool to create the file qa-f34.txt in the current working directory containing exactly: hi. Then finish.');
+  await conversation.sendMessage('Use the file_editor tool to create the file qa-f34.txt in the current working directory containing exactly the two letters hi, with no punctuation. Then finish.');
   assert.equal((await conversation.state.refresh()).execution_status, 'idle');
   await conversation.run();
   const status = await waitFor(async () => {
@@ -1620,35 +1620,28 @@ Preconditions:
   credential does the same, and the next call recovers.
 - **A short-lived JWT on a bearer-only server (`F34.credential-provider-bearer`).**
   A second server (`--no-auth`, so no session key) accepts only JWTs signed
-  by a P-384 key `jwt.mjs` generates (Node's `crypto`), with no clock
-  leeway. The provider mints a 6 s token on every call (synchronously); an
+  by a P-384 key made with `jwt key`, with no clock leeway. The provider
+  signs a 6 s token on every call with that key (`jwt.mjs`, Node's
+  `crypto`, synchronously); an
   `HttpClient` holds the first token statically. No model call.
   ```sh
+  control-agent-server jwt key qa-f34 --issuer https://qa-f34-issuer.example
   cat > "$F34/jwt.mjs" <<'JS'
-  import { createPrivateKey, generateKeyPairSync, sign } from 'node:crypto';
-  import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+  // mint(keyFile, ttl): what a client's own credential provider does with its signing key.
+  import { createPrivateKey, sign } from 'node:crypto';
+  import { readFileSync } from 'node:fs';
   const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
-  export function mint(dir, ttl = 6) {
+  export function mint(keyFile, ttl = 6) {
+    const k = JSON.parse(readFileSync(keyFile, 'utf8'));
     const now = Math.floor(Date.now() / 1000);
-    const head = `${b64({ alg: 'ES384', kid: 'qa-f34', typ: 'JWT' })}.${b64({ iss: 'https://qa-f34-issuer.example',
-      aud: 'qa-agent-server', sub: 'qa-f34', scope: 'api', nbf: now - 1, exp: now + ttl })}`;
-    const key = createPrivateKey(readFileSync(`${dir}/private.pem`));
+    const head = `${b64({ alg: k.alg, kid: k.kid, typ: 'JWT' })}.${b64({ iss: k.issuer,
+      aud: k.audience, sub: 'qa-f34', scope: 'api', nbf: now - 1, exp: now + ttl })}`;
+    const key = createPrivateKey({ key: k.private_jwk, format: 'jwk' });
     return `${head}.${sign('sha384', Buffer.from(head), { key, dsaEncoding: 'ieee-p1363' }).toString('base64url')}`;
   }
-  if (process.argv[1]?.endsWith('jwt.mjs')) {
-    const [cmd, dir, ttl] = process.argv.slice(2);
-    if (cmd === 'keygen') {
-      mkdirSync(dir, { recursive: true });
-      const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'secp384r1' });
-      writeFileSync(`${dir}/private.pem`, privateKey.export({ type: 'pkcs8', format: 'pem' }));
-      writeFileSync(`${dir}/public.pem`, publicKey.export({ type: 'spki', format: 'pem' }));
-    } else console.log(mint(dir, Number(ttl || 60)));
-  }
   JS
-  node "$F34/jwt.mjs" keygen "$F34/jwt"
   JWTB=$(control-agent-server launch --new --no-auth --name f34-jwt --config-json '{"auth_token_leeway_seconds": 0}' \
-    --env OH_AUTH_PUBLIC_KEYS_0_KID=qa-f34 --env "OH_AUTH_PUBLIC_KEYS_0_PUBLIC_KEY=$(cat "$F34/jwt/public.pem")" \
-    --env OH_AUTH_PUBLIC_KEYS_0_ISSUER=https://qa-f34-issuer.example --env OH_AUTH_PUBLIC_KEYS_0_AUDIENCE=qa-agent-server --print-run)
+    --jwt-key qa-f34 --print-run)
   trap 'control-agent-server stop --run "$JWTB" >/dev/null' EXIT
   control-agent-server api GET /api/conversations/count --run "$JWTB" --auth none --expect 401
   cat > "$F34/bearer.mjs" <<'JS'
@@ -1701,12 +1694,12 @@ Preconditions:
   console.log('QA_F34_BEARER_OK');
   JS
   control-agent-server exec --timeout 120 --expect-output QA_F34_BEARER_OK --save F34.credential-provider-bearer/program \
-    -- node "$F34/bearer.mjs" "$(jq -r .url "$JWTB/run.json")" "$F34/jwt"
+    -- node "$F34/bearer.mjs" "$(jq -r .url "$JWTB/run.json")" "$AGENT_SERVER_VERIFY_RUN/private/jwt/qa-f34.json"
   cat "$F34/bearer.json"
   control-agent-server assert --json "$F34/bearer.json" --check users eq 2 --check errors len-eq 0 --check distinct ge 5
-  TOK=$(node "$F34/jwt.mjs" token "$F34/jwt" 60)
-  control-agent-server api GET "/api/conversations/$(jq -r .cid "$F34/bearer.json")/events/search" --run "$JWTB" --auth none \
-    --header "Authorization: Bearer $TOK" --query source=user --check items len-eq 2 --save F34.credential-provider-bearer/server-messages
+  TOK=$(control-agent-server jwt token qa-f34 --ttl 60 --print)
+  control-agent-server api GET "/api/conversations/$(jq -r .cid "$F34/bearer.json")/events/search" --run "$JWTB" \
+    --jwt "$TOK" --query source=user --check items len-eq 2 --save F34.credential-provider-bearer/server-messages
   unset TOK
   control-agent-server stop --run "$JWTB"
   ```

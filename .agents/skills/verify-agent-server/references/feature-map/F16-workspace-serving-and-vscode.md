@@ -321,46 +321,25 @@ Preconditions:
   looked up; the header and the cookie alone (no header) each open both
   routes, and a cookie whose value is not a session key is 401.
 - **A JWT opens the workspace and mints the cookie (`F16.jwt-cookie`).** A
-  second server gets an EC P-384 public key (`OH_AUTH_PUBLIC_KEYS_0_*`, the
-  same configuration as `F02.jwt-bearer`) beside its session key. `jwt.py`
-  (run with the checkout's Python and its `joserfc`) generates the key pair
-  and mints an ES384 `scope: api` token living the given number of seconds.
+  second server trusts an EC P-384 key made with `jwt key` (`qa-f16`, the
+  same kind of key as `F02.jwt-bearer`) beside its session key; `jwt token`
+  mints ES384 `scope: api` tokens living the given number of seconds.
   ```sh
-  mkdir -p "$F/jwt"
-  cat > "$F/jwt.py" <<'EOF'
-  # jwt.py keygen DIR | jwt.py token DIR LIFETIME_SECONDS
-  import json, sys, time
-  from pathlib import Path
-  from joserfc import jwk, jwt
-  cmd, d = sys.argv[1], Path(sys.argv[2])
-  if cmd == "keygen":
-      key = jwk.ECKey.generate_key("P-384")
-      (d / "ec.private.json").write_text(json.dumps(key.as_dict(private=True)))
-      (d / "ec.public.pem").write_bytes(key.as_pem(private=False))
-      sys.exit(0)
-  now = int(time.time())
-  claims = {"iss": "https://qa-f16-issuer.example", "aud": "qa-f16", "sub": "qa-f16-user", "scope": "api", "nbf": now - 5, "exp": now + int(sys.argv[3])}
-  key = jwk.import_key(json.loads((d / "ec.private.json").read_text()))
-  print(jwt.encode({"alg": "ES384", "kid": "qa-f16"}, claims, key, algorithms=["ES384"]))
-  EOF
-  QA_F16_PYTHON="$(jq -r .checkout "$AGENT_SERVER_VERIFY_RUN/run.json")/.venv/bin/python"
-  "$QA_F16_PYTHON" -I -W ignore "$F/jwt.py" keygen "$F/jwt"
-  JWTRUN=$(control-agent-server launch --new --name f16-jwt --env OH_AUTH_PUBLIC_KEYS_0_KID=qa-f16 \
-    --env "OH_AUTH_PUBLIC_KEYS_0_PUBLIC_KEY=$(cat "$F/jwt/ec.public.pem")" \
-    --env OH_AUTH_PUBLIC_KEYS_0_ISSUER=https://qa-f16-issuer.example --env OH_AUTH_PUBLIC_KEYS_0_AUDIENCE=qa-f16 --print-run)
+  control-agent-server jwt key qa-f16 --issuer https://qa-f16-issuer.example --audience qa-f16
+  JWTRUN=$(control-agent-server launch --new --name f16-jwt --jwt-key qa-f16 --print-run)
   trap 'control-agent-server stop --run "$JWTRUN" >/dev/null' EXIT
   JCID=$(control-agent-server conversation start --run "$JWTRUN" --no-run --tools none --no-autotitle --placeholder-agent --workspace "$F/ws" --print-id)
-  TOK=$("$QA_F16_PYTHON" -I -W ignore "$F/jwt.py" token "$F/jwt" 300)
-  control-agent-server api GET "/api/conversations/$JCID/workspace" --run "$JWTRUN" --auth none --header "Authorization: Bearer $TOK" --expect 200 \
+  TOK=$(control-agent-server jwt token qa-f16 --print)
+  control-agent-server api GET "/api/conversations/$JCID/workspace" --run "$JWTRUN" --jwt "$TOK" --expect 200 \
     --check . contains qa-f16-root --save F16.jwt-cookie/bearer-root
-  control-agent-server api GET "/api/conversations/$JCID/workspace/data.json" --run "$JWTRUN" --auth none --header "Authorization: Bearer $TOK" --expect 200 --check qa eq f16
+  control-agent-server api GET "/api/conversations/$JCID/workspace/data.json" --run "$JWTRUN" --jwt "$TOK" --expect 200 --check qa eq f16
   control-agent-server api GET "/api/conversations/$JCID/workspace/data.json" --run "$JWTRUN" --auth none --header 'Authorization: Bearer qa-f16-not-a-jwt' --expect 401
-  control-agent-server api POST /api/auth/workspace-session --run "$JWTRUN" --auth none --header "Authorization: Bearer $TOK" --jar qa-f16-jwt --expect 204 \
+  control-agent-server api POST /api/auth/workspace-session --run "$JWTRUN" --jwt "$TOK" --jar qa-f16-jwt --expect 204 \
     --save F16.jwt-cookie/mint | jq -e '.response.headers["set-cookie"] | startswith("oh_workspace_session_key=") and contains("HttpOnly")
       and (capture("Max-Age=(?<a>[0-9]+)").a | tonumber | . > 200 and . <= 300)'
   control-agent-server api GET "/api/conversations/$JCID/workspace/data.json" --run "$JWTRUN" --auth none --jar qa-f16-jwt --expect 200 --check qa eq f16 --save F16.jwt-cookie/cookie-file
-  SHORT=$("$QA_F16_PYTHON" -I -W ignore "$F/jwt.py" token "$F/jwt" 8)
-  control-agent-server api POST /api/auth/workspace-session --run "$JWTRUN" --auth none --header "Authorization: Bearer $SHORT" --jar qa-f16-jwt-short --expect 204
+  SHORT=$(control-agent-server jwt token qa-f16 --ttl 8 --print)
+  control-agent-server api POST /api/auth/workspace-session --run "$JWTRUN" --jwt "$SHORT" --jar qa-f16-jwt-short --expect 204
   SHORT_COOKIE=$(jq -r .oh_workspace_session_key.value "$JWTRUN/fixtures/jars/qa-f16-jwt-short.json")
   control-agent-server api GET "/api/conversations/$JCID/workspace/data.json" --run "$JWTRUN" --auth none --cookie "oh_workspace_session_key=$SHORT_COOKIE" --expect 200 --check qa eq f16
   sleep 12  # the token's own expiry is under test

@@ -88,6 +88,16 @@ FACTORIES = ExperimentalFeatureDefinition(
     ),
 )
 
+# Read by clients only: the agent server gives this feature no tools or routes.
+FACTORY_DASHBOARDS = ExperimentalFeatureDefinition(
+    key="factory_dashboards",
+    label="Factory dashboards",
+    description=(
+        "Shows a factory's Overview: cards with the run totals of its "
+        "automations. Needs Factories to be on."
+    ),
+)
+
 PROJECTS = ExperimentalFeatureDefinition(
     key="projects",
     label="Projects",
@@ -114,6 +124,7 @@ EXPERIMENTAL_FEATURES: list[ExperimentalFeatureDefinition] = [
     ASK_USER,
     MESSAGE_EDITS,
     FACTORIES,
+    FACTORY_DASHBOARDS,
     PROJECTS,
     MARKETPLACE,
 ]

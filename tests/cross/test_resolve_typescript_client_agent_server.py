@@ -66,7 +66,7 @@ def urlopen(monkeypatch):
     return calls, outcome
 
 
-def test_release_pr_uses_source_contract(tmp_path, urlopen, monkeypatch):
+def test_unpublished_release_uses_source_contract(tmp_path, urlopen, monkeypatch):
     monkeypatch.delenv("GITHUB_EVENT_NAME", raising=False)
     calls, outcome = urlopen
     outcome["result"] = _http_error(404)
@@ -83,18 +83,26 @@ def test_release_pr_uses_source_contract(tmp_path, urlopen, monkeypatch):
     ]
 
 
-def test_published_release_uses_release_contract_on_non_pr_events(
+def test_published_release_uses_release_contract_on_tag_push(
     tmp_path, urlopen, monkeypatch
 ):
-    monkeypatch.delenv("GITHUB_EVENT_NAME", raising=False)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
+    monkeypatch.setenv("GITHUB_REF", "refs/tags/v1.53.0")
     client, pyproject = _fixture(tmp_path, "1.53.0", "1.53.0")
 
     assert _prod.resolve(client, pyproject)["use_source_contract"] == "false"
 
 
-def test_published_release_uses_source_contract_on_prs(tmp_path, urlopen, monkeypatch):
+@pytest.mark.parametrize(
+    ("event", "ref"),
+    [("pull_request", "refs/pull/42/merge"), ("push", "refs/heads/main")],
+)
+def test_matching_pin_checks_source_before_and_after_merge(
+    tmp_path, urlopen, monkeypatch, event, ref
+):
     calls, _ = urlopen
-    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    monkeypatch.setenv("GITHUB_EVENT_NAME", event)
+    monkeypatch.setenv("GITHUB_REF", ref)
     client, pyproject = _fixture(tmp_path, "1.53.0", "1.53.0")
 
     assert _prod.resolve(client, pyproject) == {
@@ -105,7 +113,9 @@ def test_published_release_uses_source_contract_on_prs(tmp_path, urlopen, monkey
     assert calls == []
 
 
-def test_pin_behind_source_never_uses_source_contract(tmp_path, urlopen):
+def test_pin_behind_source_never_uses_source_contract(tmp_path, urlopen, monkeypatch):
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
+    monkeypatch.setenv("GITHUB_REF", "refs/heads/main")
     calls, _ = urlopen
     client, pyproject = _fixture(tmp_path, "1.52.0", "1.53.0")
 

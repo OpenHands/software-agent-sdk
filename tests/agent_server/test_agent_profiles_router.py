@@ -459,6 +459,23 @@ def test_overwrite_preserves_id_and_pointer(client, store):
     assert client.get("/api/settings").json()["active_agent_profile_id"] == pid
 
 
+def test_save_under_case_variant_does_not_replace_profile(
+    client, store, temp_agent_profiles_dir
+):
+    (temp_agent_profiles_dir / "probe.json").touch()
+    case_insensitive = (temp_agent_profiles_dir / "PROBE.json").exists()
+    (temp_agent_profiles_dir / "probe.json").unlink()
+    if not case_insensitive:
+        pytest.skip("needs a case-insensitive filesystem")
+    store.save(OpenHandsAgentProfile(name="foo", llm_profile_ref="original"))
+    before = client.get("/api/agent-profiles/foo").json()["profile"]
+
+    response = client.post("/api/agent-profiles/Foo", json={"llm_profile_ref": "x"})
+
+    assert response.status_code == 409
+    assert client.get("/api/agent-profiles/foo").json()["profile"] == before
+
+
 def test_create_mints_fresh_id_ignoring_client_id(client):
     """Creating a new name never reuses a client-supplied id (ids stay unique).
 
