@@ -852,7 +852,9 @@ class RemoteConversation(BaseConversation):
                     is a PluginSource specifying source, ref, and repo_path.
             conversation_id: Optional existing conversation id to attach to
             callbacks: Optional callbacks to receive events (not yet streamed)
-            max_iteration_per_run: Max iterations configured on server
+            max_iteration_per_run: Per-run iteration limit. Only applied when
+                    creating a new conversation; read or set the current limit
+                    via ``max_iteration_per_run``.
             max_budget_per_run: Optional hard cost ceiling (USD) enforced on
                     the server. Only applied when creating a new conversation;
                     read the current limit from ``max_budget_per_run``.
@@ -2023,7 +2025,6 @@ class RemoteConversation(BaseConversation):
             agent=fork_agent,
             workspace=self.workspace,
             conversation_id=fork_uuid,
-            max_iteration_per_run=self.max_iteration_per_run,
             delete_on_close=self.delete_on_close,
             tags=server_tags,
         )
