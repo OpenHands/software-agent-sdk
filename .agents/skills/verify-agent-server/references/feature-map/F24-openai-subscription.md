@@ -9,7 +9,9 @@ and polls until the human approves; the server then stores the OAuth tokens
 in `OH_PERSISTENCE_DIR/auth/openai_oauth.json` and never returns them. Status
 says whether a usable login is stored (refreshing an expired one over the
 network), logout deletes it and cancels pending logins, and a models route
-lists the Codex models a subscription can use.
+suggests Codex models. A subscription LLM profile may name any OpenAI model
+ID (bare or `openai/`), listed or not; OpenAI decides what the account can
+use.
 
 Source: `openhands-agent-server/openhands/agent_server/llm_router.py`, `openhands-sdk/openhands/sdk/llm/auth/openai.py`, `openhands-sdk/openhands/sdk/llm/auth/credentials.py`, `clients/typescript/src/client/llm-client.ts`
 
@@ -23,9 +25,11 @@ Routes: `GET /api/llm/subscription/openai/models`,
 
 ## Sub-features
 
-- `F24.models`: `GET /api/llm/subscription/openai/models` answers `vendor: openai` and the SDK's subscription allowlist (`OPENAI_CODEX_MODELS`), sorted.
+- `F24.models`: `GET /api/llm/subscription/openai/models` answers `vendor: openai` and the SDK's suggested subscription models (`OPENAI_CODEX_MODELS`), sorted.
 - `F24.status-disconnected`: with no stored login, status answers 200 `connected: false` with `account_email` and `expires_at` null, without network, and tightens the `auth/` directory to mode 700 without creating a credentials file.
 - `F24.status-connected`: a stored, unexpired login shows `connected: true` with its `expires_at`; neither token appears in the response and `account_email` stays null.
+- `F24.custom-model-profile`: with a login stored, an LLM profile with `auth_type: "subscription"` and a model ID the models route does not list, bare or `openai/`-prefixed, saves (201) and reads back (GET 200) as `openai/<id>`, `subscription_vendor` `openai`, no `api_key`; an empty ID is 422, and an ID with another provider's prefix or a space fails validation (`valid: false`, `ValueError`) before any call to OpenAI, while an unlisted ID passes that check. Same promise: `S03.subscription-login`.
+- `F24.subscription-profile-bad-id`: saving a subscription profile whose model is not an OpenAI model ID (another provider's prefix, or a space) is refused with 422 naming the reason, and nothing is written (known bug [#7555](https://github.com/OpenHands/software-agent-sdk/issues/7555): the save answers 201 and the stored profile then reads back as GET 400 while the list shows it).
 - `F24.auth-required`: all five routes answer 401 without a key or with a wrong key, and a refused logout leaves the stored login in place.
 - `F24.status-restart`: a stored login survives a server restart.
 - `F24.logout`: logout deletes the stored credentials file and answers `connected: false`; status agrees, and a second logout with nothing stored is still 200.
@@ -103,8 +107,9 @@ Preconditions:
   `qa-f24-refresh-token`) expiring `OFFSET_MS` from now, exactly as a
   completed device login would leave it, and prints its `expires_at`.
   `ts_subscription.mjs` is the TypeScript-client program.
-  `EXPECTED_MODELS` is the SDK's `OPENAI_CODEX_MODELS`, the allowlist the
-  models route returns and subscription profiles are checked against.
+  `EXPECTED_MODELS` is the SDK's `OPENAI_CODEX_MODELS`, the suggested
+  models the models route returns (a subscription profile is not limited
+  to them).
 - The offline bullets launch their own second run with
   `HTTPS_PROXY=https_proxy=http://127.0.0.1:9` (nothing listens there) and
   stop it when the bullet ends.
@@ -222,14 +227,14 @@ Preconditions:
   test "$EXPECTED_MODELS" != '[]'
   ```
 
-- **Subscription models (`F24.models`).** List the models a subscription
-  can use.
+- **Subscription models (`F24.models`).** List the suggested subscription
+  models.
   ```sh
   control-agent-server api GET /api/llm/subscription/openai/models --expect 200 --check vendor eq openai \
     --check models len-ge 1 --check models eq "$EXPECTED_MODELS" --save F24.models/models
   ```
-  `models` equals the sorted `OPENAI_CODEX_MODELS` (`gpt-5.5`, ...,
-  `gpt-6.1-sol` at the time of writing).
+  `models` equals `OPENAI_CODEX_MODELS` from this checkout's SDK, sorted,
+  so the expectation follows the SDK's list.
 - **Status with no login (`F24.status-disconnected`).** Loosen the `auth/`
   directory first, so the read shows the server tightening it.
   ```sh
@@ -253,6 +258,68 @@ Preconditions:
   `connected` is `true`, `expires_at` is the stored value in milliseconds,
   and neither token is in the body. No network call is made for an
   unexpired login.
+- **Unlisted model IDs in a subscription profile (`F24.custom-model-profile`).**
+  With the login from `F24.status-connected` stored, save two subscription
+  profiles whose model the models route does not list (bare and
+  `openai/`-prefixed), read them back, then try IDs that are not OpenAI
+  model IDs. The POST and GET routes are the LLM profiles family's (F20).
+
+  Requires: `F24.status-connected`
+  ```sh
+  QA_CODEX=codex-qa-f24-preview
+  jq -e --arg m "$QA_CODEX" 'index($m) == null' <<<"$EXPECTED_MODELS"
+  control-agent-server api POST /api/profiles/qa-f24-custom --json "{\"llm\": {\"model\": \"$QA_CODEX\", \"auth_type\": \"subscription\"}}" \
+    --expect 201 --save F24.custom-model-profile/save-bare
+  control-agent-server api POST /api/profiles/qa-f24-custom-prefixed --json "{\"llm\": {\"model\": \"openai/$QA_CODEX\", \"auth_type\": \"subscription\"}}" \
+    --expect 201 --quiet
+  for N in qa-f24-custom qa-f24-custom-prefixed; do
+    control-agent-server api GET "/api/profiles/$N" --expect 200 --check config.model eq "openai/$QA_CODEX" \
+      --check config.auth_type eq subscription --check config.subscription_vendor eq openai --check config.api_key eq null \
+      --check . not-contains qa-f24-access-token --save "F24.custom-model-profile/get-$N"
+  done
+  control-agent-server api POST /api/profiles/qa-f24-custom/validate --timeout 60 \
+    --json "{\"llm\": {\"model\": \"$QA_CODEX\", \"auth_type\": \"subscription\"}}" \
+    --expect 200 --check error.type ne ValueError --check error.message not-contains 'Expected a non-empty OpenAI model ID' \
+    --save F24.custom-model-profile/validate-unlisted
+  for M in anthropic/claude-qa-f24 'codex qa f24'; do
+    control-agent-server api POST /api/profiles/qa-f24-bad/validate --json "{\"llm\": {\"model\": \"$M\", \"auth_type\": \"subscription\"}}" \
+      --expect 200 --check valid eq false --check error.type eq ValueError \
+      --check error.message eq 'Expected a non-empty OpenAI model ID without spaces or slashes' --expect-max-ms 5000 --quiet
+  done
+  control-agent-server api POST /api/profiles/qa-f24-bad --json '{"llm": {"model": "", "auth_type": "subscription"}}' --expect 422 \
+    --check detail.0.msg contains 'model must be specified'
+  control-agent-server api GET /api/profiles/qa-f24-bad --expect 404
+  for N in qa-f24-custom qa-f24-custom-prefixed; do control-agent-server api DELETE "/api/profiles/$N" --expect 200 --quiet; done
+  control-agent-server api GET /api/profiles --check profiles len-eq 0 --quiet
+  ```
+  Both unlisted IDs save and read back as `openai/codex-qa-f24-preview` with
+  the subscription restored from the stored login (no key, no token in the
+  body). Validating the unlisted ID gets past the ID check and reaches the
+  Codex endpoint (with the fake token OpenAI refuses it, an
+  `LLMAuthenticationError`; any error but the ID check proves the point).
+  An `anthropic/` ID and one with spaces fail the ID check within
+  milliseconds; an empty model is refused at save. The profiles are deleted
+  afterwards.
+- **Invalid subscription model IDs are refused at save (`F24.subscription-profile-bad-id`), known bug #7555.**
+  With the login from `F24.status-connected` stored, save subscription profiles whose model is not
+  an OpenAI model ID (another provider's, or one with spaces).
+
+  Requires: `F24.status-connected`
+  ```sh
+  control-agent-server api POST /api/profiles/qa-f24-bad --json '{"llm": {"model": "anthropic/claude-qa-f24", "auth_type": "subscription"}}' \
+    --expect 422 --check detail contains 'Expected a non-empty OpenAI model ID without spaces or slashes' \
+    --save F24.subscription-profile-bad-id/save-cross-provider  # bug: status eq 201
+  control-agent-server api POST /api/profiles/qa-f24-bad-space --json '{"llm": {"model": "codex qa f24", "auth_type": "subscription"}}' \
+    --expect 422 --check detail contains 'Expected a non-empty OpenAI model ID without spaces or slashes'
+  control-agent-server api GET /api/profiles/qa-f24-bad --expect 404
+  control-agent-server api GET /api/profiles --check profiles len-eq 0 --quiet
+  ```
+  Both saves are refused with 422 naming the reason, nothing is written, and
+  the list stays empty. Known bug
+  ([#7555](https://github.com/OpenHands/software-agent-sdk/issues/7555)): the
+  save answers 201 and writes the profile, which `GET` then answers with 400
+  `Failed to load profile ...` naming the same reason, while the list shows it;
+  fix in [#7557](https://github.com/OpenHands/software-agent-sdk/pull/7557).
 - **Key required (`F24.auth-required`).** Every route without a key and with
   a wrong one, while the login from the previous bullet is stored.
 
@@ -407,7 +474,7 @@ Preconditions:
   control-agent-server api GET /api/llm/subscription/openai/status --expect 200 --check connected eq false
   control-agent-server state ls 'home/.openhands/auth/*' --expect-count 0
   ```
-  The program prints `QA_F24_TS_OK`: the models equal the allowlist, status
+  The program prints `QA_F24_TS_OK`: the models equal the SDK's list, status
   is disconnected, a started login polls as `connected: false`, logout
   answers disconnected, the logged-out token rejects with `HttpError` status
   404 and a wrong key with 401.
@@ -534,10 +601,11 @@ Preconditions:
 
 - `F24.offline-safe` starts a server whose `HTTPS_PROXY` refuses every connection, so LiteLLM's model cost-map fetch fails at import. Under load that startup can crash with an `ImportError` or `DeadlockError` in `litellm.rust_bridge.catalog` (#6749); the bullet then fails at `launch`, and a rerun on a quiet machine passes.
 - The models route returns `OPENAI_CODEX_MODELS`
-  (`openhands-sdk/openhands/sdk/llm/auth/openai.py`), not the `codex` ACP
-  provider's deprecated `available_models`. The two lists matched until #5436
-  added `gpt-6-sol`, `gpt-6-luna` and `gpt-6.1-sol` to the allowlist only;
-  derive the expectation from the allowlist, never from a pasted list.
+  (`openhands-sdk/openhands/sdk/llm/auth/openai.py`), a list of
+  suggestions: subscription LLMs accept any OpenAI model ID
+  (`F24.custom-model-profile`). It is not derived from the `codex` ACP
+  provider, whose models come from the running ACP server. Derive the
+  expectation from the SDK's list, never from a pasted list.
 - These routes call `https://auth.openai.com` from the server process:
   `device/start` and every poll of a pending token always, status only when
   the stored login expires within 60 seconds. On a machine without outbound

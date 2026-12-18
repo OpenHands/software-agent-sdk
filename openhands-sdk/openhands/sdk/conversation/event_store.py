@@ -19,6 +19,7 @@ from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.event.types import ROOT_PARENT_ID
 from openhands.sdk.io import FileStore
 from openhands.sdk.logger import get_logger
+from openhands.sdk.utils.datetime import to_utc_timestamp
 from openhands.sdk.utils.path import posix_path_name
 
 
@@ -261,10 +262,16 @@ class EventLog(EventsListBase):
             reason = "empty"
         if txt:
             try:
-                return Event.model_validate_json(txt)
+                event = Event.model_validate_json(txt)
             except ValidationError as exc:
                 first = exc.errors()[0] if exc.errors() else {}
                 reason = f"unreadable ({first.get('msg', 'invalid event')})"
+            else:
+                # Older events carry naive local timestamps; serve them in UTC.
+                timestamp = to_utc_timestamp(event.timestamp)
+                if timestamp == event.timestamp:
+                    return event
+                return event.model_copy(update={"timestamp": timestamp})
         return self._unreadable_stand_in(i, path, reason)
 
     def _unreadable_stand_in(self, i: int, path: str, reason: str) -> Event:
@@ -359,6 +366,8 @@ class EventLog(EventsListBase):
                 # depend on the event ids.
                 disk_idx = max(idx, self._next_disk_idx)
                 with write_guard:
+                    # A rename can succeed even if the subsequent fsync fails.
+                    self._fs.delete(self._marker_path(idx))
                     self._fs.write(self._file_path(disk_idx, evt_id), payload)
                 if disk_idx != idx:
                     self._disk_idx[idx] = disk_idx
@@ -367,7 +376,7 @@ class EventLog(EventsListBase):
                 self._id_to_idx[evt_id] = idx
                 self._event_cache[idx] = event
                 self._length += 1
-                self._advance_length_marker(idx)
+                self._write_length_marker()
                 return idx
         except TimeoutError:
             logger.error(
@@ -391,14 +400,8 @@ class EventLog(EventsListBase):
             logger.warning("Error reading event count marker in %s: %s", self._dir, e)
             return False
 
-    def _advance_length_marker(self, previous_length: int) -> None:
-        """Move the marker from ``previous_length`` to the current length.
-
-        Deleting first is deliberate: an interrupted update leaves no marker
-        rather than a stale one claiming to be current.
-        """
+    def _write_length_marker(self) -> None:
         try:
-            self._fs.delete(self._marker_path(previous_length))
             self._fs.write(self._marker_path(self._length), "")
         except Exception as e:
             logger.warning("Error updating event count marker in %s: %s", self._dir, e)

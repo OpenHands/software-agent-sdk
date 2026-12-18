@@ -17,11 +17,16 @@ Environment (inherited from the program through the SDK):
                           FAKE_ACP_KEY is set
   FAKE_ACP_INIT_SLEEP     seconds to stall in initialize
   FAKE_ACP_LEGACY_MODELS  report models in the UNSTABLE `models` block
+  FAKE_ACP_CHILD          start a helper child process (`sleep 300`) at
+                          startup, as a CLI that spawns workers does; the
+                          start journal entry records its pid
   FAKE_ACP_EFFORT         m1 also offers a reasoning-effort select (id
                           `effort`, category `thought_level`, levels
                           low/medium/high, default medium) that a model
                           switch resets; m2 offers none. A server named
                           codex-* always offers `reasoning_effort` this way.
+  FAKE_ACP_CURRENCY       ISO currency code of the reported cost (default USD)
+  FAKE_ACP_EXTRA_MODELS   comma-separated model ids to offer besides m1, m2
 
 What a prompt does depends on a tag in its first text block:
   (none)     thought, two tool calls (the first asks permission and streams
@@ -35,6 +40,9 @@ What a prompt does depends on a tag in its first text block:
              (internal error); the retry succeeds
   [fail]     fails with -32602 (not retriable, not an auth failure)
   [cancel]   starts a tool call and waits for session/cancel
+  [die]      the server process exits mid-turn (its stdio closes), as a CLI
+             that crashes does
+  [free]     the normal turn, but the cumulative cost reported does not move
 A forked session (ask_agent) answers "Fork answer: <question>".
 """
 
@@ -51,6 +59,8 @@ JOURNAL = os.environ.get("FAKE_ACP_JOURNAL")
 SESSIONS = os.environ.get("FAKE_ACP_SESSIONS")
 NAME = os.environ.get("FAKE_ACP_NAME", "fake-acp")
 MODELS = ["m1", "m2"] + (["premium"] if os.environ.get("FAKE_ACP_KEY") else [])
+MODELS += [m for m in (os.environ.get("FAKE_ACP_EXTRA_MODELS") or "").split(",") if m]
+CURRENCY = os.environ.get("FAKE_ACP_CURRENCY") or "USD"
 if NAME.startswith("codex"):
     MODELS += ["gpt-5.5"]
 
@@ -184,7 +194,7 @@ def finish_usage(session_id: str, cost: float = 0.25) -> dict:
             "sessionUpdate": "usage_update",
             "used": 1200,
             "size": 200000,
-            "cost": {"amount": round(costs[session_id], 6), "currency": "USD"},
+            "cost": {"amount": round(costs[session_id], 6), "currency": CURRENCY},
         },
     )
     return {
@@ -275,7 +285,7 @@ def normal_turn(session_id: str, n: int, tag: str) -> dict:
                 "content": text(f"listed 2 files. {secret}".strip()),
             },
         )
-    return finish_usage(session_id)
+    return finish_usage(session_id, cost=0.0 if tag == "[free]" else 0.25)
 
 
 def prompt(request_id, params: dict) -> None:
@@ -296,6 +306,8 @@ def prompt(request_id, params: dict) -> None:
                 "[flaky]",
                 "[fail]",
                 "[cancel]",
+                "[die]",
+                "[free]",
             )
             if t in first_text
         ),
@@ -350,6 +362,9 @@ def prompt(request_id, params: dict) -> None:
                 request_id, error={"code": -32603, "message": "Internal error (flaky)"}
             )
             return
+        elif tag == "[die]":
+            journal("dying", session=session_id)
+            os._exit(1)
         elif tag == "[fail]":
             respond(
                 request_id,
@@ -511,8 +526,15 @@ def main() -> None:
         "CLAUDE_CODE_OAUTH_TOKEN",
     )
     codex_home = os.environ.get("CODEX_HOME")
+    child = None
+    if os.environ.get("FAKE_ACP_CHILD"):
+        import subprocess
+
+        child = subprocess.Popen(["sleep", "300"], stdin=subprocess.DEVNULL)
     journal(
         "start",
+        pgid=os.getpgid(0),
+        child_pid=child.pid if child else None,
         argv=sys.argv[1:],
         cwd=os.getcwd(),
         env={k: os.environ[k] for k in watched if k in os.environ},

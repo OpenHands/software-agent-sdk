@@ -70,7 +70,7 @@ elif mode == "secrets":
     store.save("masked", llm())
     store.save("plain", llm(), include_secrets=True)
     cipher = Cipher("a-secret-key-for-the-verify-program")
-    store.save("encrypted", llm(), include_secrets=True, cipher=cipher)
+    store.with_cipher(cipher).save("encrypted", llm(), include_secrets=True)
     text = {
         n: (base / f"{n}.json").read_text() for n in ("masked", "plain", "encrypted")
     }
@@ -88,7 +88,7 @@ elif mode == "secrets":
         "plain_has_secret": "sk-profile-secret" in text["plain"],
         "plain_loaded_key": key_of(store.load("plain")),
         "encrypted_has_secret": "sk-profile-secret" in text["encrypted"],
-        "encrypted_loaded_key": key_of(store.load("encrypted", cipher=cipher)),
+        "encrypted_loaded_key": key_of(store.with_cipher(cipher).load("encrypted")),
         "summaries": {s["name"]: s.get("api_key_set") for s in store.list_summaries()},
         "summaries_expose_secret": "sk-profile-secret"
         in json.dumps(store.list_summaries()),
