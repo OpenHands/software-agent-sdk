@@ -2602,12 +2602,7 @@ class EventService:
         )
 
     async def set_max_iterations(self, max_iterations: int) -> None:
-        """Set the per-run iteration limit, taking effect from the next iteration.
-
-        meta.json (``stored.max_iterations``) owns the value across restarts;
-        this updates the live conversation's limit and the state field that
-        conversation info reports.
-        """
+        """Set the live per-run iteration limit; meta.json persists it."""
         conversation = self._conversation
         if conversation is None:
             raise ServiceInactive()

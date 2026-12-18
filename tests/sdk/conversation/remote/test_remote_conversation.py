@@ -107,6 +107,9 @@ class TestRemoteConversation:
         # Mock the request method to return appropriate responses
         def request_side_effect(method, url, **kwargs):
             if method == "POST" and url == "/api/conversations":
+                # The server echoes the requested limit in ConversationInfo.
+                info = mock_conv_response.json.return_value
+                info["max_iterations"] = kwargs["json"]["max_iterations"]
                 return mock_conv_response
             elif method == "GET" and "/api/conversations/" in url and "/events" in url:
                 return mock_events_response

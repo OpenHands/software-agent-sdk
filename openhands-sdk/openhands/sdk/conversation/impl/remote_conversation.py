@@ -761,6 +761,11 @@ class RemoteState(ConversationStateProtocol):
         return self._get_conversation_info().get("max_budget_per_run")
 
     @property
+    def max_iterations(self) -> int:
+        """The server's per-run iteration limit."""
+        return self._get_conversation_info()["max_iterations"]
+
+    @property
     def hook_config(self) -> HookConfig | None:
         """Get hook configuration (fetched from remote)."""
         info = self._get_conversation_info()
@@ -802,7 +807,6 @@ class RemoteConversation(BaseConversation):
     _ws_client: "WebSocketCallbackClient | None"
     agent: AgentBase
     _callbacks: list[ConversationCallbackType]
-    _max_iteration_per_run: int
     workspace: RemoteWorkspace
     _client: httpx.Client
     _cleanup_initiated: bool
@@ -1025,7 +1029,6 @@ class RemoteConversation(BaseConversation):
             conversation_id=conversation_id,
             callbacks=callbacks,
             token_callbacks=token_callbacks,
-            max_iteration_per_run=max_iteration_per_run,
             initial_state=initial_state,
             client_tools=[*(client_tools or []), *attached_client_tools],
             visualizer=visualizer,
@@ -1145,7 +1148,6 @@ class RemoteConversation(BaseConversation):
             workspace=workspace,
             conversation_id=uuid.UUID(info["id"]),
             callbacks=callbacks,
-            max_iteration_per_run=info["max_iterations"],
             initial_state=info,
             client_tools=[
                 ClientToolSpec.model_validate(spec)
@@ -1162,7 +1164,6 @@ class RemoteConversation(BaseConversation):
         workspace: RemoteWorkspace,
         conversation_id: ConversationID,
         callbacks: list[ConversationCallbackType] | None,
-        max_iteration_per_run: int,
         client_tools: list[ClientToolSpec],
         initial_state: dict | None = None,
         visualizer: (
@@ -1175,7 +1176,6 @@ class RemoteConversation(BaseConversation):
         self._callbacks = callbacks or []
         if token_callbacks:
             self._callbacks.append(_token_delta_callback(token_callbacks))
-        self._max_iteration_per_run = max_iteration_per_run
         self.workspace = workspace
         self._client = workspace.client
         self._cleanup_initiated = False
@@ -1407,15 +1407,12 @@ class RemoteConversation(BaseConversation):
 
     @property
     def max_iteration_per_run(self) -> int:
-        """The per-run iteration limit this conversation was given."""
-        return self._max_iteration_per_run
+        """The server's per-run iteration limit."""
+        return self._state.max_iterations
 
     @max_iteration_per_run.setter
     def max_iteration_per_run(self, value: int) -> None:
-        """Change the server's per-run iteration limit.
-
-        The server applies it from the running conversation's next iteration.
-        """
+        """Change the server's limit; it applies from the next iteration."""
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise ValueError("max_iteration_per_run must be an integer >= 1")
         _send_request(
@@ -1424,7 +1421,9 @@ class RemoteConversation(BaseConversation):
             f"{CONVERSATIONS_PATH}/{self._id}",
             json={"max_iterations": value},
         )
-        self._max_iteration_per_run = value
+        self._state.update_state_from_event(
+            ConversationStateUpdateEvent(key="max_iterations", value=value)
+        )
 
     @property
     def conversation_stats(self):

@@ -4269,7 +4269,7 @@ def test_secret_masked_timestamp_cursor_with_live_server(
 def test_max_budget_per_run_set_updated_and_cleared_over_live_server(
     server_env, monkeypatch: pytest.MonkeyPatch
 ):
-    """The budget set at creation and changed via PATCH governs the live run."""
+    """The budget and iteration limits, set at creation and changed, govern runs."""
     from openhands.sdk.conversation.exceptions import ConversationRunError
     from openhands.sdk.llm.llm_response import LLMResponse
 
@@ -4348,6 +4348,7 @@ def test_max_budget_per_run_set_updated_and_cleared_over_live_server(
             for invalid in (0, -1):
                 resp = client.patch(url, json={"max_budget_per_run": invalid})
                 assert resp.status_code == 422
+            assert client.patch(url, json={"max_iterations": 0}).status_code == 422
 
             # Omitting the field leaves the budget untouched.
             assert client.patch(url, json={"title": "renamed"}).status_code == 200
@@ -4362,84 +4363,11 @@ def test_max_budget_per_run_set_updated_and_cleared_over_live_server(
             resp = client.patch(url, json={"max_budget_per_run": None})
             assert resp.status_code == 200
             assert client.get(url).json()["max_budget_per_run"] is None
-            assert run_and_get_error_code() == "MaxIterationsReached"
-            assert llm_calls == 18
-    finally:
-        conv.close()
-
-
-def test_max_iteration_per_run_set_on_remote_conversation_governs_live_run(
-    server_env, monkeypatch: pytest.MonkeyPatch
-):
-    """Setting max_iteration_per_run on a RemoteConversation reaches the server."""
-    from openhands.sdk.conversation.exceptions import ConversationRunError
-    from openhands.sdk.llm.llm_response import LLMResponse
-
-    agent_steps = 0
-
-    def fake_think_completion(self, messages, tools=None, **kwargs):  # type: ignore[no-untyped-def]
-        nonlocal agent_steps
-        # Auto-titling also calls the LLM, without tools; count agent steps.
-        agent_steps += bool(tools)
-        # A think call never finishes the run, so only a limit can stop it.
-        litellm_msg = LiteLLMMessage.model_validate(
-            {
-                "role": "assistant",
-                "content": None,
-                "tool_calls": [
-                    {
-                        "id": f"call_think_{agent_steps}",
-                        "type": "function",
-                        "function": {
-                            "name": "think",
-                            "arguments": '{"thought": "still working"}',
-                        },
-                    }
-                ],
-            }
-        )
-        return LLMResponse(
-            message=Message.from_llm_chat_message(litellm_msg),
-            metrics=self.metrics.get_snapshot(),
-            raw_response=ModelResponse(
-                id=f"resp-{agent_steps}",
-                created=int(time.time()),
-                model="test-model",
-                choices=[Choices(index=0, finish_reason="stop", message=litellm_msg)],
-            ),
-        )
-
-    async def fake_acompletion(self, messages, tools=None, **kwargs):  # type: ignore[no-untyped-def]
-        return fake_think_completion(self, messages, tools, **kwargs)
-
-    monkeypatch.setattr(LLM, "completion", fake_think_completion, raising=True)
-    monkeypatch.setattr(LLM, "acompletion", fake_acompletion, raising=True)
-
-    agent = Agent(llm=LLM(model="gpt-4o-mini", api_key=SecretStr("test")), tools=[])
-    workspace = RemoteWorkspace(
-        host=server_env["host"], working_dir="/tmp/workspace/project"
-    )
-    conv: RemoteConversation = Conversation(
-        agent=agent,
-        workspace=workspace,
-        max_iteration_per_run=12,
-        stuck_detection=False,
-    )
-    url = f"{server_env['host']}/api/conversations/{conv.id}"
-    try:
-        with httpx.Client(timeout=10) as client:
-            assert client.patch(url, json={"max_iterations": 0}).status_code == 422
-            assert client.get(url).json()["max_iterations"] == 12
-
             conv.max_iteration_per_run = 2
             assert client.get(url).json()["max_iterations"] == 2
-
-            conv.send_message("keep going")
-            with pytest.raises(ConversationRunError) as exc_info:
-                conv.run(poll_interval=0.1, timeout=60)
-            assert exc_info.value.conversation_error is not None
-            assert exc_info.value.conversation_error.code == "MaxIterationsReached"
-            assert agent_steps == 2
+            assert conv.max_iteration_per_run == 2
+            assert run_and_get_error_code() == "MaxIterationsReached"
+            assert llm_calls == 8
     finally:
         conv.close()
 

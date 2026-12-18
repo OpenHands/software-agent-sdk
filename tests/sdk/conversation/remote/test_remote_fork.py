@@ -44,6 +44,7 @@ def _setup_workspace_with_mock_client(
             response.json.return_value = {
                 "id": conversation_id,
                 "conversation_id": conversation_id,
+                "max_iterations": 500,
             }
         elif method == "POST" and url.endswith("/fork"):
             response.status_code = 201
