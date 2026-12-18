@@ -498,6 +498,35 @@ class TestRemoteConversation:
             expected_method
         ]
 
+    @patch(
+        "openhands.sdk.conversation.impl.remote_conversation.WebSocketCallbackClient"
+    )
+    def test_setting_max_iteration_per_run_updates_the_server(self, mock_ws_client):
+        conversation_id = str(uuid.uuid4())
+        client = self.setup_mock_client(conversation_id=conversation_id)
+        conversation = RemoteConversation(
+            agent=self.agent,
+            workspace=self.workspace,
+            max_iteration_per_run=100,
+            visualizer=None,
+        )
+        client.request.reset_mock()
+
+        conversation.max_iteration_per_run = 1
+
+        assert [c.args for c in client.request.call_args_list] == [
+            ("PATCH", f"/api/conversations/{conversation_id}")
+        ]
+        assert client.request.call_args.kwargs["json"] == {"max_iterations": 1}
+        assert conversation.max_iteration_per_run == 1
+
+        client.request.reset_mock()
+        with pytest.raises(ValueError):
+            conversation.max_iteration_per_run = 0
+        client.request.assert_not_called()
+        assert conversation.max_iteration_per_run == 1
+        conversation.close()
+
     @pytest.mark.parametrize(
         "budget_response",
         [

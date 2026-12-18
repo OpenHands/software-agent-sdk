@@ -802,7 +802,7 @@ class RemoteConversation(BaseConversation):
     _ws_client: "WebSocketCallbackClient | None"
     agent: AgentBase
     _callbacks: list[ConversationCallbackType]
-    max_iteration_per_run: int
+    _max_iteration_per_run: int
     workspace: RemoteWorkspace
     _client: httpx.Client
     _cleanup_initiated: bool
@@ -1175,7 +1175,7 @@ class RemoteConversation(BaseConversation):
         self._callbacks = callbacks or []
         if token_callbacks:
             self._callbacks.append(_token_delta_callback(token_callbacks))
-        self.max_iteration_per_run = max_iteration_per_run
+        self._max_iteration_per_run = max_iteration_per_run
         self.workspace = workspace
         self._client = workspace.client
         self._cleanup_initiated = False
@@ -1404,6 +1404,27 @@ class RemoteConversation(BaseConversation):
     def max_budget_per_run(self) -> float | None:
         """The server's limit on accumulated conversation LLM cost."""
         return self._state.max_budget_per_run
+
+    @property
+    def max_iteration_per_run(self) -> int:
+        """The per-run iteration limit this conversation was given."""
+        return self._max_iteration_per_run
+
+    @max_iteration_per_run.setter
+    def max_iteration_per_run(self, value: int) -> None:
+        """Change the server's per-run iteration limit.
+
+        The server applies it from the running conversation's next iteration.
+        """
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError("max_iteration_per_run must be an integer >= 1")
+        _send_request(
+            self._client,
+            "PATCH",
+            f"{CONVERSATIONS_PATH}/{self._id}",
+            json={"max_iterations": value},
+        )
+        self._max_iteration_per_run = value
 
     @property
     def conversation_stats(self):

@@ -2243,6 +2243,9 @@ class ConversationService:
             update["title"] = request.title.strip()
         if request.tags is not None:
             update["tags"] = request.tags
+        if request.max_iterations is not None:
+            # meta.json owns max_iterations; resume rebuilds the run from it.
+            update["max_iterations"] = request.max_iterations
         # Membership, not None: an explicit null removes the budget limit.
         budget_updated = "max_budget_per_run" in request.model_fields_set
         # Persist first: a refused write (e.g. lost lease ownership) must leave
@@ -2258,6 +2261,8 @@ class ConversationService:
             # base_state.json owns the budget; the event service is loaded
             # above, so this writes the live state under its lock.
             await event_service.set_max_budget_per_run(request.max_budget_per_run)
+        if request.max_iterations is not None:
+            await event_service.set_max_iterations(request.max_iterations)
         record = self._conversation_records.get(conversation_id)
         if record is not None:
             record.stored = event_service.stored
@@ -2278,6 +2283,8 @@ class ConversationService:
             updated_fields.append("tags")
         if budget_updated:
             updated_fields.append("max_budget_per_run")
+        if request.max_iterations is not None:
+            updated_fields.append("max_iterations")
         logger.info(
             "Successfully updated conversation %s (%s)",
             conversation_id,
