@@ -1818,20 +1818,19 @@ class EventService:
             # yields its permit and a competitor claims it. Only the first run
             # of a chain acquires capacity; the permit is returned once the
             # whole chain (plus any pin, e.g. a live /goal loop) is done.
-            owner = self._run_session_slot
-            new_owner = owner is None
-            if owner is None:
-                owner = (
-                    run_slot.share()
-                    if run_slot is not None
-                    else await RunSlot.acquire(
-                        self._run_semaphore, wait=wait_for_capacity
-                    )
-                )
+            session = self._run_session_slot
+            if session is not None:
+                held = session.share()
+                if run_slot is not None:
+                    # A reservation offered on top of an already-held session
+                    # is redundant; return it so it is not leaked.
+                    run_slot.release()
             elif run_slot is not None:
-                # A reservation offered on top of an already-held session is
-                # redundant; return it so it is not leaked.
-                run_slot.release()
+                held = run_slot.share()
+            else:
+                held = await RunSlot.acquire(
+                    self._run_semaphore, wait=wait_for_capacity
+                )
 
             def stopped() -> bool:
                 return (
@@ -1839,24 +1838,19 @@ class EventService:
                     or self._explicit_interrupt_generation != request_generation
                 )
 
-            if stopped():
-                if new_owner:
-                    owner.release()
-                return
-            if approve_pending_actions:
-                try:
-                    await self.run_state_op(conversation.decide_pending_actions, True)
-                except BaseException:
-                    if new_owner:
-                        owner.release()
-                    raise
+            # ``held`` keeps the permit alive until the run below takes its own
+            # handles, even if the session permit is returned while the
+            # approval is being recorded, and is returned on every exit.
+            with held:
                 if stopped():
-                    if new_owner:
-                        owner.release()
                     return
-            if new_owner:
-                self._run_session_slot = owner
-            slot = owner.share()
+                if approve_pending_actions:
+                    await self.run_state_op(conversation.decide_pending_actions, True)
+                    if stopped():
+                        return
+                if self._run_session_slot is None:
+                    self._run_session_slot = held.share()
+                slot = held.share()
 
             worker: asyncio.Future | None = None
             heartbeat_stop: asyncio.Event | None = None

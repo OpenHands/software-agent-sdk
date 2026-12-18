@@ -1,4 +1,4 @@
-from typing import Literal
+from enum import StrEnum
 
 from pydantic import Field
 from rich.text import Text
@@ -7,7 +7,11 @@ from openhands.sdk.event.base import Event
 from openhands.sdk.event.types import EventID, SourceType
 
 
-ConfirmationDecision = Literal["approved", "rejected"]
+class ConfirmationDecision(StrEnum):
+    """A caller's answer to the tool calls waiting for confirmation."""
+
+    APPROVED = "approved"
+    REJECTED = "rejected"
 
 
 class ConfirmationDecisionEvent(Event):

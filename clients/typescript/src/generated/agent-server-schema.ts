@@ -4825,59 +4825,6 @@ export type ConfirmRiskyOutput = {
   threshold?: SecurityRisk;
 };
 
-/**
- * ConfirmationDecisionEvent
- *
- * A caller's explicit decision on the tool calls waiting for confirmation.
- *
- * Recorded once per accepted decision, in the conversation's history, so a
- * client can show which tool calls an approval or rejection covered. It says
- * what the caller allowed, not what ran: each call's ``ObservationEvent``,
- * ``AgentErrorEvent`` or ``UserRejectObservation`` shows that, and an
- * approved call may never run, for example when the run is stopped first.
- * It is informational: execution and rejection work as they do without it,
- * and a rejection's reason reaches the agent through
- * ``UserRejectObservation``. The LLM never sees this event.
- */
-export type ConfirmationDecisionEvent = {
-  /**
-   * Action Ids
-   *
-   * The ActionEvent ids the decision covered, in order.
-   */
-  action_ids: Array<string>;
-  /**
-   * Decision
-   */
-  decision: 'approved' | 'rejected';
-  /**
-   * Id
-   *
-   * Unique event id (ULID/UUID)
-   */
-  id?: string;
-  /**
-   * Kind
-   */
-  kind: 'ConfirmationDecisionEvent';
-  /**
-   * Parent Id
-   *
-   * Parent event id in the conversation tree. None for the root, or for legacy events predating the tree (see EventLog's effective-parent rule). Events sharing a parent_id are sibling branches.
-   */
-  parent_id?: string | null;
-  /**
-   * Source
-   */
-  source?: 'agent' | 'user' | 'environment' | 'hook';
-  /**
-   * Timestamp
-   *
-   * Event timestamp
-   */
-  timestamp?: string;
-};
-
 export type ConfirmationPolicyBaseInput =
   | ({
       kind: 'openhands__sdk__security__confirmation_policy__AlwaysConfirm-Input__1';
@@ -6004,9 +5951,6 @@ export type Event =
   | ({
       kind: 'openhands__sdk__event__condenser__CondensationSummaryEvent-Output__1';
     } & CondensationSummaryEvent)
-  | ({
-      kind: 'openhands__sdk__event__confirmation__ConfirmationDecisionEvent-Output__1';
-    } & ConfirmationDecisionEvent)
   | ({
       kind: 'openhands__sdk__event__conversation_error__ConversationErrorEvent-Output__1';
     } & ConversationErrorEvent)
@@ -20897,9 +20841,6 @@ export type EventWritable =
   | ({
       kind: 'openhands__sdk__event__condenser__CondensationSummaryEvent-Output__1';
     } & CondensationSummaryEvent)
-  | ({
-      kind: 'openhands__sdk__event__confirmation__ConfirmationDecisionEvent-Output__1';
-    } & ConfirmationDecisionEvent)
   | ({
       kind: 'openhands__sdk__event__conversation_error__ConversationErrorEvent-Output__1';
     } & ConversationErrorEvent)

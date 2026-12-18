@@ -52,6 +52,7 @@ from openhands.sdk.event import (
     AgentErrorEvent,
     Condensation,
     CondensationRequest,
+    ConfirmationDecision,
     ConfirmationDecisionEvent,
     Event,
     EventID,
@@ -3857,7 +3858,11 @@ class LocalConversation(BaseConversation):
                 and not (approve and self._approval_recorded(pending))
             ):
                 event = ConfirmationDecisionEvent(
-                    decision="approved" if approve else "rejected",
+                    decision=(
+                        ConfirmationDecision.APPROVED
+                        if approve
+                        else ConfirmationDecision.REJECTED
+                    ),
                     action_ids=[action.id for action in pending],
                 )
                 event = cast(
@@ -3877,7 +3882,7 @@ class LocalConversation(BaseConversation):
         for event in self._state.walk_back():
             if (
                 isinstance(event, ConfirmationDecisionEvent)
-                and event.decision == "approved"
+                and event.decision == ConfirmationDecision.APPROVED
                 and event.action_ids == action_ids
             ):
                 return True

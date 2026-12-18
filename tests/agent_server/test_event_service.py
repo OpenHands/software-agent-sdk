@@ -4667,3 +4667,53 @@ async def test_confirmation_accept_stopped_before_its_run_runs_nothing(
         conversation.state.execution_status
         == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
     )
+
+
+@pytest.mark.asyncio
+async def test_confirmation_accept_runs_when_the_session_permit_ends_while_recording(
+    event_service, tmp_path, monkeypatch
+):
+    conversation = LocalConversation(
+        agent=make_agent(), workspace=str(tmp_path), visualizer=None
+    )
+    [call] = park_batch(conversation, finish_call("call_a"))
+    event_service._conversation = conversation
+    event_service._run_semaphore = asyncio.Semaphore(1)
+    # A session permit held only by a pin, as a /goal loop holds it between
+    # rounds.
+    event_service._run_session_slot = await RunSlot.acquire(
+        event_service._run_semaphore
+    )
+    event_service._pin_run_session()
+    run_state_op = event_service.run_state_op
+
+    async def record_then_end_session(fn, *args):
+        result = await run_state_op(fn, *args)
+        if fn == conversation.decide_pending_actions:
+            # The session's owner lets go while the approval is recorded.
+            event_service._unpin_run_session()
+            assert event_service._run_session_slot is None
+        return result
+
+    monkeypatch.setattr(event_service, "run_state_op", record_then_end_session)
+
+    await event_service.respond_to_confirmation(
+        ConfirmationResponseRequest(accept=True)
+    )
+
+    # The run was scheduled under a fresh session handle to the same permit.
+    assert event_service._run_task is not None
+    assert event_service._run_session_slot is not None
+    assert event_service._run_semaphore.locked()
+    await asyncio.wait_for(event_service._run_task, timeout=30)
+
+    assert [(d.decision, d.action_ids) for d in decisions(conversation)] == [
+        ("approved", [call.id])
+    ]
+    assert [
+        e.action_id
+        for e in conversation.state.events
+        if isinstance(e, ObservationEvent)
+    ] == [call.id]
+    assert event_service._run_session_slot is None
+    assert not event_service._run_semaphore.locked()
