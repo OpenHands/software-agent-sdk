@@ -35,6 +35,7 @@ Routes: `POST /api/conversations/{conversation_id}/events/respond_to_confirmatio
 - `F08.analyzer-set-clear`: `POST .../security_analyzer` sets `PatternSecurityAnalyzer` or `LLMSecurityAnalyzer` and clears it with `null`; GET, `base_state.json` and the socket reflect each change.
 - `F08.analyzer-errors`: a missing `security_analyzer` field and an unknown kind are 422; an unknown conversation is 404; no key is 401; the stored analyzer is unchanged.
 - `F08.confirm-risky`: under `ConfirmRisky` with `PatternSecurityAnalyzer`, a low-risk command runs unasked and `rm -rf` waits for confirmation; once the analyzer is cleared, an unrated command waits too.
+- `F08.schema-opt-out`: an agent created with `include_security_risk_prediction: false` and `include_action_summary: false` keeps both flags (GET, `base_state.json`), and its model requests carry tool schemas without the injected `security_risk` and `summary` parameters and a system prompt without the risk-assessment guidance; its terminal action still runs, rated `UNKNOWN`. Same promise: `S17.schema-opt-out`.
 - `F08.secrets-update`: `POST .../secrets` accepts plain strings, `{"value": ...}` and `StaticSecret` objects (200); once the state is saved, GET lists the names with masked values and `base_state.json` holds them encrypted, never in plaintext.
 - `F08.secrets-visible`: a secret posted at runtime is listed by GET right away, without waiting for another state change.
 - `F08.secrets-errors`: a missing or non-object `secrets`, an unknown secret kind and a `LookupSecret` without `url` are 422; an unknown conversation is 404; no key is 401; nothing is stored.
@@ -126,7 +127,10 @@ Preconditions:
   (write `$QA_F08_ROT` to a file, finish), `$LOOKUP_AGENT` (write
   `$QA_F08_LOOKUP` to a file and echo it, finish) and `$SELF_AGENT` (write
   `$QA_F08_HOSTLESS`, `$QA_F08_ABSOLUTE` and `$QA_F08_ABSENT` to three files
-  and echo the first, finish). The
+  and echo the first, finish), then `$SCHEMA_ON_AGENT` and
+  `$SCHEMA_OFF_AGENT` (both `echo` into `qa-f08-schema.txt`, finish; the
+  second with `include_security_risk_prediction` and
+  `include_action_summary` false). The
   no-cipher bullet makes its own stub on its own server. Last, it creates
   `$KID`, an idle conversation on the offline agent that the knob, error and
   secret-form bullets share.
@@ -140,7 +144,7 @@ control-agent-server llm preset deepseek
 W="$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f08"
 mkdir -p "$W/knobs" "$W/accept" "$W/reject/qa-f08-victim" "$W/risky/qa-f08-victim" "$W/secret" "$W/rotate" \
   "$W/lookup" "$W/self" "$W/scoped" "$W/nocipher" "$W/real" "$W/gitprov" \
-  "$W/delegate" "$W/message"
+  "$W/delegate" "$W/message" "$W/schema-on" "$W/schema-off"
 NOPE=$(python3 -c 'import uuid; print(uuid.uuid4())')
 OFFLINE_AGENT='{"llm": {"model": "openai/qa-offline", "api_key": "qa-offline-key", "base_url": "http://127.0.0.1:9/v1", "num_retries": 0}, "tools": []}'
 MSG='{"role": "user", "content": [{"type": "text", "text": "Run the command."}]}'
@@ -169,6 +173,10 @@ LOOKUP_STEP='tool:terminal:{"command":"printf %s \"$QA_F08_LOOKUP\" > qa-f08-loo
 LOOKUP_AGENT=$(stub_agent qa-f08-lookup --step "$LOOKUP_STEP" --step "$FINISH")
 SELF_STEP='tool:terminal:{"command":"printf %s \"$QA_F08_HOSTLESS\" > qa-f08-hostless.txt; printf %s \"$QA_F08_ABSOLUTE\" > qa-f08-absolute.txt; printf %s \"$QA_F08_ABSENT\" > qa-f08-absent.txt; echo \"self=$QA_F08_HOSTLESS\""}'
 SELF_AGENT=$(stub_agent qa-f08-self --step "$SELF_STEP" --step "$FINISH")
+SCHEMA_STEP='tool:terminal:{"command":"echo qa-f08-schema > qa-f08-schema.txt"}'
+SCHEMA_ON_AGENT=$(stub_agent qa-f08-schema-on --step "$SCHEMA_STEP" --step "$FINISH")
+SCHEMA_OFF_AGENT=$(stub_agent qa-f08-schema-off --step "$SCHEMA_STEP" --step "$FINISH" \
+  | jq -c '. + {include_security_risk_prediction: false, include_action_summary: false}')
 REJECT_KIND=openhands.sdk.event.llm_convertible.observation.UserRejectObservation
 OBSERVATION_KIND=openhands.sdk.event.llm_convertible.observation.ObservationEvent
 KID=$(control-agent-server api POST /api/conversations \
@@ -422,6 +430,47 @@ KID=$(control-agent-server api POST /api/conversations \
   pattern analyzer) waited and was rejected, so the victim folder survives.
   With the analyzer cleared, the next `echo` is unrated (`UNKNOWN`) and
   `confirm_unknown` makes it wait; accepting it lets the agent finish.
+- **Tool schemas without risk and summary (`F08.schema-opt-out`).** Two
+  stub conversations make the same terminal call and finish: `$SCHEMA_ON`
+  uses the agent defaults, `$SCHEMA_OFF` turns both injected fields off in
+  the create request's `agent` (`$SCHEMA_OFF_AGENT`). The stubs record each
+  model request.
+  ```sh
+  SCHEMA_ON=$(control-agent-server api POST /api/conversations \
+    --json "{\"workspace\": {\"working_dir\": \"$W/schema-on\"}, \"agent\": $SCHEMA_ON_AGENT, \"autotitle\": false}" --expect 201 --field id)
+  SCHEMA_OFF=$(control-agent-server api POST /api/conversations \
+    --json "{\"workspace\": {\"working_dir\": \"$W/schema-off\"}, \"agent\": $SCHEMA_OFF_AGENT, \"autotitle\": false}" --expect 201 --field id)
+  control-agent-server api GET "/api/conversations/$SCHEMA_ON" --check agent.include_security_risk_prediction eq true \
+    --check agent.include_action_summary eq true
+  control-agent-server api GET "/api/conversations/$SCHEMA_OFF" --check agent.include_security_risk_prediction eq false \
+    --check agent.include_action_summary eq false --save F08.schema-opt-out/get
+  control-agent-server conversation send "$SCHEMA_ON" --text 'Run the command.' --wait --until finished --timeout 120
+  control-agent-server conversation send "$SCHEMA_OFF" --text 'Run the command.' --wait --until finished --timeout 120
+  test "$(cat "$W/schema-off/qa-f08-schema.txt")" = qa-f08-schema
+  control-agent-server sink read --name qa-f08-schema-on --contains '"security_risk"' --expect-min 2
+  control-agent-server sink read --name qa-f08-schema-on --contains '"summary"' --expect-min 2
+  control-agent-server sink read --name qa-f08-schema-off --expect-min 2 --save F08.schema-opt-out/model-requests
+  control-agent-server sink read --name qa-f08-schema-off --contains security_risk --expect-max 0
+  control-agent-server sink read --name qa-f08-schema-off --contains '"summary"' --expect-max 0
+  control-agent-server sink read --name qa-f08-schema-off --contains '"is_input"' --expect-min 2
+  control-agent-server state cat "server/workspace/conversations/${SCHEMA_OFF//-/}/base_state.json" --max-chars 200 \
+    --check agent.include_security_risk_prediction eq false --check agent.include_action_summary eq false
+  control-agent-server api GET "/api/conversations/$SCHEMA_OFF/events/search" --query kind=ActionEvent \
+    --check items len-eq 2 --check items.0.tool_name eq terminal --check items.0.security_risk eq UNKNOWN \
+    --save F08.schema-opt-out/actions
+  ```
+  Both GETs and the stored state carry the flags as sent. Every request of
+  the default agent offers `security_risk` and `summary` (the terminal
+  tool's properties are `command`, `is_input`, `reset`, `security_risk`,
+  `summary`, `timeout`; `finish` has `message`, `summary`), and its system
+  prompt holds the security-risk guidance. Every request of `$SCHEMA_OFF`
+  still offers the terminal tool (`is_input` is the positive control) but
+  names neither field anywhere: `terminal` has `command`, `is_input`,
+  `reset`, `timeout`, `finish` only `message`, and the system prompt has no
+  risk-assessment section (`include_security_risk_prediction` also sets the
+  `llm_security_analyzer` prompt flag unless `system_prompt_kwargs` say
+  otherwise). The terminal call still runs; its `ActionEvent` is rated
+  `UNKNOWN`, and `summary` is filled from the tool name and arguments.
 - **Update secrets (`F08.secrets-update`).** The three accepted value forms,
   on the idle conversation `$KID`. A tags PATCH forces a state save first
   (see the next bullet for why).

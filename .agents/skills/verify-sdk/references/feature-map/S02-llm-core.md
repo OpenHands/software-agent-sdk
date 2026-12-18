@@ -19,7 +19,8 @@ Examples: `examples/01_standalone_sdk/13_get_llm_metrics.py`, `examples/01_stand
 - `S02.responses-reasoning`: on the Responses path `reasoning_effort`, `reasoning_summary` and `enable_encrypted_reasoning` (default on) are sent only to reasoning models; output items, reasoning summaries and encrypted reasoning are parsed into the `Message` and replayed on the next turn; streamed Responses events are reconstructed with or without a callback. Unit: `tests/sdk/llm/test_responses_parsing_and_kwargs.py`, `tests/sdk/llm/test_responses_serialization.py`, `tests/sdk/llm/test_llm.py::test_enable_encrypted_reasoning_respects_flag_and_defaults_true`. Example: `examples/01_standalone_sdk/23_responses_reasoning.py`. Real-LLM: none.
 - `S02.anthropic-thinking`: Anthropic thinking and redacted-thinking blocks (with or without signature) are kept on assistant messages and shown on `MessageEvent`/`ActionEvent`; the blocks of a tool-call reply are sent back unchanged, signature included, on the next request; `extended_thinking_budget` is clamped below `max_tokens`. Unit: `tests/sdk/llm/test_thinking_blocks.py`, `tests/sdk/llm/test_chat_options.py::test_extended_thinking_budget_clamped_below_max_tokens`, `tests/sdk/llm/test_joint_budget_clamp.py`. Example: `examples/01_standalone_sdk/22_anthropic_thinking.py`. Real-LLM: `tests/integration/tests/c01_thinking_block_condenser.py`.
 - `S02.thinking-text-reply`: a reply without tool calls (text, or thinking only) keeps its thinking blocks on the `MessageEvent` with the provider's signature when no registered secret was masked in them, and they are sent back unchanged on the next request; a block whose text was masked has no signature (`S13.mask-thinking`). Unit: `tests/sdk/agent/test_response_dispatch.py::test_thinking_blocks_mask_registered_secret`, `tests/sdk/agent/test_response_dispatch.py::test_thinking_block_untouched_by_masking_keeps_signature`, `tests/sdk/agent/test_response_dispatch.py::test_only_the_thinking_block_holding_a_secret_loses_its_signature`. Example: none. Real-LLM: none.
-- `S02.reasoning-content`: chat-path `reasoning_content` (DeepSeek-style) is captured on the `Message` and carried on the `ActionEvent`. Unit: `tests/sdk/llm/test_reasoning_content.py`. Example: `examples/01_standalone_sdk/29_llm_streaming.py` (prints streamed reasoning). Real-LLM: none.
+- `S02.reasoning-content`: chat-path `reasoning_content` (DeepSeek-style) is captured on the `Message` and carried on the `ActionEvent`; when it is sent back is `S02.chat-replay-route`. Unit: `tests/sdk/llm/test_reasoning_content.py`. Example: `examples/01_standalone_sdk/29_llm_streaming.py` (prints streamed reasoning). Real-LLM: none.
+- `S02.chat-replay-route`: a chat-path reply with reasoning stores, on the `Message` and the first `ActionEvent` of its turn, a `chat_replay` (`ChatReplay`: a fingerprint of provider, model and base URL as `route`, plus OpenRouter's `reasoning_details` blocks when the route is OpenRouter, merged by block index when streamed); it is part of the event's dump. When the turn goes back to the model, reasoning is replayed only on the route that produced it: on an OpenRouter route the `reasoning_details` blocks are echoed as they came (in place of `reasoning_content`); on other routes the scalar `reasoning_content` is sent when the model's `send_reasoning_content` capability is on (DeepSeek reasoner and V4, Kimi thinking, gpt-oss and others); after `conversation.switch_llm(...)` to another model or base URL neither is sent, and switching back sends them again. `capability_overrides={"send_reasoning_content": False}` turns off both the scalar and the OpenRouter replay. Unit: `tests/sdk/llm/test_chat_replay.py`. Example: none. Real-LLM: none.
 - `S02.reasoning-options`: per model family the chat options send `reasoning_effort` or adaptive thinking and strip `temperature`/`top_p` where the model rejects them (GPT-5, Claude Opus 4.5 and Sonnet 4.6+, Kimi), keep them for non-reasoning models, rename Azure `max_completion_tokens`, and add `prompt_cache_key` and OpenRouter headers where supported. Unit: `tests/sdk/llm/test_chat_options.py`. Example: none. Real-LLM: none.
 - `S02.model-features`: the feature table answers per model whether it supports reasoning effort, extended or adaptive thinking, sampling params, prompt cache (and key, retention), stop words, Responses API, vision and inline images, and whether to force string content; proxy prefixes are stripped before lookup. Each capability is decided by the first source that states it: the caller's `capability_overrides`, then what the endpoint's model info declares, then the SDK's own table, then discovery (LiteLLM's registry and name heuristics, which never outrank the SDK's table); `ModelFeatures.sources` names the source per capability (`caller`, `endpoint`, `sdk`, `litellm`, `discovery`). Unit: `tests/sdk/llm/test_model_features.py`, `tests/sdk/llm/test_model_info_proxy_lookup.py`, `tests/sdk/llm/test_model_canonical_name_resolution.py`. Example: none. Real-LLM: none.
 - `S02.native-tool-calling`: `native_tool_calling` defaults to true and tools are sent as provider tool definitions; setting it false switches to the prompted path. Unit: `tests/sdk/llm/test_llm.py::test_llm_function_calling_enabled_by_default`, `::test_llm_function_calling_can_be_disabled`, `tests/sdk/llm/test_llm_completion.py::test_llm_completion_with_tools`. Example: none. Real-LLM: none.
@@ -102,6 +103,40 @@ The scripted bullets point a real `LLM` (`openai/...`, `anthropic/...`) at `prog
     --check sync_callback.tool_arguments.0 eq '{"q": 1}'
   ```
   Content, reasoning and tool-call deltas reach the callback and the final message is reassembled (tool arguments and cache-read tokens included); `stream=True` without a callback sends a plain request and returns the full reply.
+- **Chat reasoning replay stays on its route (`S02.chat-replay-route`, `S02.reasoning-content`).** `programs/S02/chat_replay.py` runs an agent against two local endpoints, A and B. On A the first reply carries reasoning with a terminal call and the second calls `finish`; the program then `switch_llm`s the conversation to the same model on B, back to A, and to A with `capability_overrides={"send_reasoning_content": False}`, sending one message each time, and reports the replayed assistant turn (the terminal call) in each request. Three modes: `openrouter` (`openrouter/openai/gpt-oss-120b`; the reply carries an encrypted and a text `reasoning_details` block), `openrouter-stream` (the same, streamed one block per delta with OpenRouter's `reasoning` text) and `reasoning-content` (`openai/deepseek-reasoner`, scalar `reasoning_content`).
+  ```sh
+  export SDK_VERIFY_RUN=$(control-sdk new --field run)
+  control-sdk program S02/chat_replay --arg openrouter \
+    --check execution_status eq finished --check requests_a eq 4 --check requests_b eq 1 \
+    --check action_tool eq terminal --check action_chat_replay.route_len eq 64 \
+    --check action_chat_replay.reasoning_details eq 2 --check action_chat_replay.details_data.0 eq ENC-OR-1 \
+    --check dumped_has_chat_replay eq true \
+    --check same_route.reasoning_details eq 2 --check same_route.details_data.0 eq ENC-OR-1 \
+    --check same_route.reasoning_content missing \
+    --check other_route.found eq true --check other_route.reasoning_details missing --check other_route.reasoning_content missing \
+    --check back_on_a.reasoning_details eq 2 \
+    --check capability_off.found eq true --check capability_off.reasoning_details missing \
+    --check capability_off.reasoning_content missing
+  control-sdk program S02/chat_replay --arg openrouter-stream \
+    --check execution_status eq finished --check requests_a eq 4 --check requests_b eq 1 \
+    --check action_tool eq terminal --check action_chat_replay.route_len eq 64 \
+    --check action_chat_replay.reasoning_details eq 2 --check action_chat_replay.details_data.0 eq ENC-OR-1 \
+    --check dumped_has_chat_replay eq true \
+    --check same_route.reasoning_details eq 2 --check same_route.details_data.0 eq ENC-OR-1 \
+    --check same_route.reasoning_content missing \
+    --check other_route.found eq true --check other_route.reasoning_details missing --check other_route.reasoning_content missing \
+    --check back_on_a.reasoning_details eq 2 \
+    --check capability_off.found eq true --check capability_off.reasoning_details missing \
+    --check capability_off.reasoning_content missing
+  control-sdk program S02/chat_replay --arg reasoning-content \
+    --check execution_status eq finished --check action_reasoning_content eq "think about echo" \
+    --check action_chat_replay.route_len eq 64 --check action_chat_replay.reasoning_details eq 0 \
+    --check same_route.reasoning_content eq "think about echo" --check same_route.reasoning_details missing \
+    --check other_route.found eq true --check other_route.reasoning_content missing \
+    --check back_on_a.reasoning_content eq "think about echo" \
+    --check capability_off.found eq true --check capability_off.reasoning_content missing
+  ```
+  Expected: the `ActionEvent` keeps the route fingerprint and, on OpenRouter, both detail blocks (the encrypted `ENC-OR-1` included), also in its dump; the next request to A echoes the blocks without `reasoning_content` (or, on DeepSeek, the scalar reasoning); the request to B carries neither; back on A they are echoed again; with the capability turned off neither is sent.
 - **A synchronous stream through `acompletion` (`S02.stream-sync-iterable`).** `programs/S02/sync_stream.py` stands in for LiteLLM's `acompletion` (as the issue's reproduction does; LiteLLM itself returns an async stream) with a transport that yields three real `ModelResponseStream` chunks (`Hello`, ` world`, `!`), once as an async iterable and once as a synchronous generator, and records each chunk it yields and each `on_token` call in order. Three scenarios per kind: the full stream; the provider raising right after the first chunk; the callback raising on the first chunk.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)
@@ -378,7 +413,7 @@ The scripted bullets point a real `LLM` (`openai/...`, `anthropic/...`) at `prog
     --check older_store.cost eq 0.42 --check older_store.cost_by_currency.USD eq 0.42 --check older_store.currency eq USD \
     --check metrics.usd_currency eq USD --check metrics.eur_currency eq EUR \
     --check metrics.merged_cost_by_currency.USD eq 0.1 --check metrics.merged_cost_by_currency.EUR eq 2 \
-    --check metrics.merged_currency eq null --check metrics.merged_get.EUR eq 2 \
+    --check metrics.merged_currency missing --check metrics.merged_get.EUR eq 2 \
     --check metrics.diff_cost_by_currency.EUR eq 0.5 --check metrics.diff_cost_by_currency len-eq 1 --check metrics.diff_currency eq EUR
   ```
   The SDK's own prices are dollars, so a priced conversation's split is `{"USD": ...}` beside the same `accumulated_cost`, also in `get()` and snapshots; it is saved in `base_state.json` and comes back on reopen; a store without the field reads as dollars. Costs in two currencies stay apart (`accumulated_cost` 2.1 has no unit then, and `currency` is `None`). A conversation mixing an ACP agent's euros with dollars is `S21.usage-cost`.
@@ -437,6 +472,7 @@ The scripted bullets point a real `LLM` (`openai/...`, `anthropic/...`) at `prog
 - `num_retries=5` with `retry_min_wait=8` and `retry_max_wait=64` means a dead endpoint can block for minutes before raising; lower them in tests.
 - `LLM.load_from_env` has no general unit test; the only test covers the subscription rehydration case.
 - Cost is 0 and LiteLLM warns `Cost calculation failed` for models it has no pricing for (seen in test output); set `input_cost_per_token`/`output_cost_per_token` for proxies.
+- A streamed OpenRouter `reasoning_details` delta survives LiteLLM's stream parsing only beside OpenRouter's `reasoning` key, as OpenRouter sends it; a delta carrying `reasoning_details` alone (or with only `role`/`content`) is dropped before the SDK merges blocks, so a local endpoint must send both (`S02.chat-replay-route`). The route fingerprint covers provider, model and base URL only: `capability_overrides` and other fields do not change it.
 - `openrouter_site_url`/`openrouter_app_name` have defaults, so `HTTP-Referer` and `X-Title` headers go to every provider, not only OpenRouter.
 - `num_retries` is the total number of attempts, not extra retries; the temperature bump on an empty response applies only when the temperature is exactly 0.
 - LiteLLM picks the exception class from the error body's `type`, not only the HTTP status: a 503 or 401 whose body says `invalid_request_error` surfaces as a bad-request error. Fake servers must set a type that matches the status.

@@ -16,6 +16,10 @@ Environment (inherited from the program through the SDK):
   FAKE_ACP_REQUIRE_KEY    session/new fails "Authentication required" unless
                           FAKE_ACP_KEY is set
   FAKE_ACP_INIT_SLEEP     seconds to stall in initialize
+  FAKE_ACP_INIT_STALL_ONCE  a marker path: with it set, only the first launch
+                          (the one that creates the marker) stalls in
+                          initialize for FAKE_ACP_INIT_SLEEP; later launches
+                          answer at once
   FAKE_ACP_LEGACY_MODELS  report models in the UNSTABLE `models` block
   FAKE_ACP_CHILD          start a helper child process (`sleep 300`) at
                           startup, as a CLI that spawns workers does; the
@@ -43,6 +47,9 @@ What a prompt does depends on a tag in its first text block:
   [die]      the server process exits mid-turn (its stdio closes), as a CLI
              that crashes does
   [free]     the normal turn, but the cumulative cost reported does not move
+  [nocost]   the normal turn, but its usage_update carries no cost (as
+             gemini-cli reports) and its usage has every token bucket: 100
+             input, 50 output, 1000 cached read, 200 cached write, 30 thought
 A forked session (ask_agent) answers "Fork answer: <question>".
 """
 
@@ -186,7 +193,23 @@ def session_models(session_id: str) -> dict:
     return {"configOptions": model_options(session_id)}
 
 
-def finish_usage(session_id: str, cost: float = 0.25) -> dict:
+def finish_usage(session_id: str, cost: float | None = 0.25) -> dict:
+    if cost is None:  # a server that reports tokens but never a cost
+        notify(
+            session_id,
+            {"sessionUpdate": "usage_update", "used": 1200, "size": 200000},
+        )
+        return {
+            "stopReason": "end_turn",
+            "usage": {
+                "totalTokens": 1380,
+                "inputTokens": 100,
+                "outputTokens": 50,
+                "cachedReadTokens": 1000,
+                "cachedWriteTokens": 200,
+                "thoughtTokens": 30,
+            },
+        }
     costs[session_id] = costs.get(session_id, 0.0) + cost
     notify(
         session_id,
@@ -285,6 +308,8 @@ def normal_turn(session_id: str, n: int, tag: str) -> dict:
                 "content": text(f"listed 2 files. {secret}".strip()),
             },
         )
+    if tag == "[nocost]":
+        return finish_usage(session_id, cost=None)
     return finish_usage(session_id, cost=0.0 if tag == "[free]" else 0.25)
 
 
@@ -308,6 +333,7 @@ def prompt(request_id, params: dict) -> None:
                 "[cancel]",
                 "[die]",
                 "[free]",
+                "[nocost]",
             )
             if t in first_text
         ),
@@ -402,6 +428,12 @@ def handle(message: dict) -> None:
     request_id = message.get("id")
     if method == "initialize":
         stall = float(os.environ.get("FAKE_ACP_INIT_SLEEP") or 0)
+        marker = os.environ.get("FAKE_ACP_INIT_STALL_ONCE")
+        if marker:
+            try:
+                os.close(os.open(marker, os.O_CREAT | os.O_EXCL))
+            except FileExistsError:
+                stall = 0
         journal("initialize", params=params, stall=stall)
         time.sleep(stall)
         methods = [
