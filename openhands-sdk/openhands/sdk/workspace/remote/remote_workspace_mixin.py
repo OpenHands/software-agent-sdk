@@ -2,15 +2,25 @@ import logging
 import time
 from collections.abc import Generator
 from pathlib import Path, PureWindowsPath
-from typing import Any
+from typing import Annotated, Any
 from uuid import UUID
 
 import httpx
-from pydantic import BaseModel, Field, TypeAdapter
+from pydantic import BaseModel, BeforeValidator, Field, TypeAdapter
+from pydantic.json_schema import SkipJsonSchema
 
 from openhands.sdk.git.models import GitChange, GitDiff
+from openhands.sdk.observability.laminar import observability_headers_from_env
 from openhands.sdk.utils.path import to_posix_path
+from openhands.sdk.workspace.base import _convert_path_to_str
 from openhands.sdk.workspace.models import CommandResult, FileOperationResult
+from openhands.sdk.workspace.remote.credentials import (
+    AuthScheme,
+    CredentialAuth,
+    CredentialProvider,
+    credential_headers,
+    resolve_credential,
+)
 
 
 _logger = logging.getLogger(__name__)
@@ -40,8 +50,29 @@ class RemoteWorkspaceMixin(BaseModel):
     api_key: str | None = Field(
         default=None, description="API key for authenticating with the remote host."
     )
-    working_dir: str = Field(
-        description="The working directory for agent operations and tool execution."
+    api_key_provider: SkipJsonSchema[CredentialProvider | None] = Field(
+        default=None,
+        exclude=True,
+        repr=False,
+        description=(
+            "Callable returning the credential to present, called for every "
+            "request and WebSocket (re)connect so short-lived tokens such as "
+            "JWTs stay fresh. Takes precedence over api_key. Not serialized."
+        ),
+    )
+    auth_scheme: AuthScheme = Field(
+        default="session_api_key",
+        description=(
+            "How the credential is sent: 'session_api_key' sends "
+            "X-Session-API-Key, 'bearer' sends Authorization: Bearer."
+        ),
+    )
+    working_dir: Annotated[str, BeforeValidator(_convert_path_to_str)] = Field(
+        description=(
+            "The working directory for agent operations and tool execution. "
+            "Accepts both string paths and Path objects. "
+            "Path objects are automatically converted to strings."
+        )
     )
     read_timeout: float = Field(
         default=600.0,
@@ -71,12 +102,35 @@ class RemoteWorkspaceMixin(BaseModel):
         self.host = self.host.rstrip("/")
         return super().model_post_init(context)
 
+    def current_credential(self) -> str | None:
+        """The credential to present now, refreshed when a provider is set.
+
+        Raises:
+            CredentialProviderError: If the provider fails or returns nothing.
+        """
+        return resolve_credential(self.api_key, self.api_key_provider)
+
     @property
     def _headers(self):
-        headers = {}
-        if self.api_key:
-            headers["X-Session-API-Key"] = self.api_key
+        headers = observability_headers_from_env()
+        headers.update(credential_headers(self.current_credential(), self.auth_scheme))
         return headers
+
+    @property
+    def _client_options(self) -> dict[str, Any]:
+        """``headers``/``auth`` for the HTTP client.
+
+        A provider's credential is resolved per request by ``auth`` rather than
+        frozen into the client's default headers.
+        """
+        if self.api_key_provider is None:
+            return {"headers": self._headers}
+        return {
+            "headers": observability_headers_from_env(),
+            "auth": CredentialAuth(
+                lambda: credential_headers(self.current_credential(), self.auth_scheme)
+            ),
+        }
 
     def _start_command_generator(
         self,
@@ -132,6 +186,21 @@ class RemoteWorkspaceMixin(BaseModel):
     ) -> Generator[dict[str, Any], httpx.Response, dict[str, Any] | None]:
         page = yield from self._search_command_output_generator(command_id)
         return next(iter(page.get("items", [])), None)
+
+    def _stop_command_generator(
+        self,
+        command_id: str,
+    ) -> Generator[dict[str, Any], httpx.Response]:
+        response = yield {
+            "method": "POST",
+            "url": f"{self.host}{self.api_prefix}/bash/bash_commands/{command_id}/stop",
+            "headers": self._headers,
+            "timeout": 60,
+        }
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        return None
 
     def _runtime_lifecycle_generator(
         self,

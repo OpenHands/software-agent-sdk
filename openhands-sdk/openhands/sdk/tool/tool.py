@@ -383,6 +383,23 @@ class ToolDefinition[ActionT, ObservationT](DiscriminatedUnionMixin, ABC):
     # Automatic tool naming - set by __init_subclass__
     name: ClassVar[str] = ""
 
+    user_selectable: ClassVar[bool] = True
+    """Whether a user may pick this tool when configuring an agent's toolset."""
+
+    catalog_description: ClassVar[str] = ""
+    """User-facing catalog blurb; ``description`` is what the LLM reads."""
+
+    conversation_local: ClassVar[bool] = False
+    """Whether the tool only reads and writes its own conversation's state."""
+
+    ends_turn: ClassVar[bool] = False
+    """Whether a successful call ends the agent's turn, as ``finish`` does.
+
+    The agent's other calls in the same response still run; then the
+    conversation is ``finished`` and waits for the next message. A call whose
+    observation is an error does not end the turn.
+    """
+
     def __init_subclass__(cls, **kwargs):
         """Automatically set name from class name when subclass is created."""
         super().__init_subclass__(**kwargs)
@@ -400,6 +417,13 @@ class ToolDefinition[ActionT, ObservationT](DiscriminatedUnionMixin, ABC):
     # runtime-only; always hidden on dumps
     executor: SkipJsonSchema[ToolExecutor | None] = Field(
         default=None, repr=False, exclude=True
+    )
+
+    prompt_guidance: SkipJsonSchema[str | None] = Field(
+        default=None,
+        repr=False,
+        exclude=True,
+        description="System-prompt guidance for this tool; deduplicated by text.",
     )
 
     response_schema: SkipJsonSchema[ResponseSchema | None] = Field(
@@ -698,6 +722,7 @@ class ToolDefinition[ActionT, ObservationT](DiscriminatedUnionMixin, ABC):
         self,
         add_security_risk_prediction: bool = False,
         action_type: type[Schema] | None = None,
+        add_summary: bool = True,
     ) -> dict[str, Any]:
         action_type = action_type or self.action_type
 
@@ -708,8 +733,8 @@ class ToolDefinition[ActionT, ObservationT](DiscriminatedUnionMixin, ABC):
         if add_security_risk_prediction:
             action_type = create_action_type_with_risk(action_type)
 
-        # Always add summary field for transparency and explainability
-        action_type = _create_action_type_with_summary(action_type)
+        if add_summary:
+            action_type = _create_action_type_with_summary(action_type)
 
         schema = self._merge_response_schema(action_type.to_mcp_schema())
         _prioritize_schema_fields(
@@ -745,6 +770,7 @@ class ToolDefinition[ActionT, ObservationT](DiscriminatedUnionMixin, ABC):
         self,
         add_security_risk_prediction: bool = False,
         action_type: type[Schema] | None = None,
+        add_summary: bool = True,
     ) -> ChatCompletionToolParam:
         """Convert a Tool to an OpenAI tool.
 
@@ -756,10 +782,7 @@ class ToolDefinition[ActionT, ObservationT](DiscriminatedUnionMixin, ABC):
             action_type: Optionally override the action_type to use for the schema.
                 This is useful for MCPTool to use a dynamically created action type
                 based on the tool's input schema.
-
-        Note:
-            Summary field is always added to the schema for transparency and
-            explainability of agent actions.
+            add_summary: Whether to add the SDK `summary` field to the schema.
         """
         return ChatCompletionToolParam(
             type="function",
@@ -769,6 +792,7 @@ class ToolDefinition[ActionT, ObservationT](DiscriminatedUnionMixin, ABC):
                 parameters=self._get_tool_schema(
                     add_security_risk_prediction,
                     action_type,
+                    add_summary=add_summary,
                 ),
             ),
         )
@@ -777,6 +801,7 @@ class ToolDefinition[ActionT, ObservationT](DiscriminatedUnionMixin, ABC):
         self,
         add_security_risk_prediction: bool = False,
         action_type: type[Schema] | None = None,
+        add_summary: bool = True,
     ) -> FunctionToolParam:
         """Convert a Tool to a Responses API function tool (LiteLLM typed).
 
@@ -786,10 +811,7 @@ class ToolDefinition[ActionT, ObservationT](DiscriminatedUnionMixin, ABC):
         Args:
             add_security_risk_prediction: Whether to add a `security_risk` field
             action_type: Optional override for the action type
-
-        Note:
-            Summary field is always added to the schema for transparency and
-            explainability of agent actions.
+            add_summary: Whether to add the SDK `summary` field to the schema
         """
 
         return {
@@ -799,6 +821,7 @@ class ToolDefinition[ActionT, ObservationT](DiscriminatedUnionMixin, ABC):
             "parameters": self._get_tool_schema(
                 add_security_risk_prediction,
                 action_type,
+                add_summary=add_summary,
             ),
             "strict": False,
         }

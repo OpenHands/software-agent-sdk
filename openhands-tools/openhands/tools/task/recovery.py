@@ -13,8 +13,7 @@ from openhands.sdk.conversation.event_store import EventLog
 from openhands.sdk.conversation.persistence_const import BASE_STATE
 from openhands.sdk.conversation.response_utils import get_agent_final_response
 from openhands.sdk.conversation.state import ConversationState
-from openhands.sdk.event import ActionEvent, Event, MessageEvent, ObservationBaseEvent
-from openhands.sdk.event.base import LLMConvertibleEvent
+from openhands.sdk.event import ActionEvent, ConversationStateUpdateEvent, MessageEvent
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.event.llm_convertible.observation import ObservationEvent
 from openhands.sdk.io import FileStore, LocalFileStore
@@ -190,7 +189,7 @@ def recover_persisted_tasks(
         return TaskRecoveryResult()
     return _recover_directory(
         Path(parent_state.persistence_dir),
-        list(parent_state.events),
+        parent_state.events,
         task_store,
         write_guard,
     )
@@ -198,7 +197,7 @@ def recover_persisted_tasks(
 
 def _recover_directory(
     parent_dir: Path,
-    events: list[Event],
+    events: EventLog,
     task_store: TaskStore,
     write_guard: Callable[[], AbstractContextManager[None]],
 ) -> TaskRecoveryResult:
@@ -261,7 +260,7 @@ def _recover_child(
     if (child_dir / "subagents").exists():
         nested = _recover_directory(
             child_dir,
-            list(events),
+            events,
             TaskStore(
                 LocalFileStore(str(child_dir / "subagents")),
                 parent_conversation_id=child_id,
@@ -315,36 +314,34 @@ def _recover_child(
 
 
 def _pending_observations(
-    records: list[PersistedTask], events: list[Event]
+    records: list[PersistedTask], events: EventLog
 ) -> list[ObservationEvent]:
     by_action = {
         record.invocation.action_id: record
         for record in records
         if record.invocation is not None
     }
-    observed = {
-        event.tool_call_id
-        for event in events
-        if isinstance(event, ObservationBaseEvent)
-    }
+    if not by_action:
+        return []
     # Anchor the whole recovered batch to its durable tail, then chain results.
     # Anchoring every result to its own action would fork concurrent calls.
     parent_id = next(
         (
             event.id
             for event in reversed(events)
-            if isinstance(event, LLMConvertibleEvent)
+            if not isinstance(
+                event, (ConversationStateUpdateEvent, ConversationErrorEvent)
+            )
         ),
         None,
     )
+    branch = events.path_to_root(parent_id)
     observations = []
-    for event in events:
-        if not isinstance(event, ActionEvent) or not isinstance(
-            event.action, TaskAction
-        ):
+    for event in ConversationState.get_unmatched_actions(branch):
+        if not isinstance(event.action, TaskAction):
             continue
         record = by_action.get(event.id)
-        if record is None or event.tool_call_id in observed:
+        if record is None:
             continue
         assert record.invocation is not None
         if record.invocation.tool_call_id != event.tool_call_id:
@@ -363,6 +360,5 @@ def _pending_observations(
             ),
         )
         observations.append(observation)
-        observed.add(event.tool_call_id)
         parent_id = observation.id
     return observations

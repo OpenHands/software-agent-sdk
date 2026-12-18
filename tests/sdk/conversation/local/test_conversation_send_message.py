@@ -1,5 +1,5 @@
 import asyncio
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 from pydantic import SecretStr
@@ -20,9 +20,12 @@ from openhands.sdk.conversation.types import (
     ConversationCallbackType,
     ConversationTokenCallbackType,
 )
+from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.event.llm_convertible import MessageEvent, SystemPromptEvent
+from openhands.sdk.hooks.config import HookConfig
 from openhands.sdk.llm import LLM, Message, TextContent
 from openhands.sdk.skills import KeywordTrigger, Skill
+from tests.command_utils import python_command
 
 
 class SendMessageDummyAgent(AgentBase):
@@ -516,18 +519,32 @@ async def test_acp_arun_recovers_when_persisted_cursor_is_missing(tmp_path):
 async def test_acp_arun_sends_stop_hook_feedback_to_acp(tmp_path):
     """ACP stop-hook feedback should be queued as the next prompt."""
 
+    stop_calls = tmp_path / "stop_calls"
+    stop_calls.write_text("0")
+    deny_first = python_command(
+        "import json, sys; from pathlib import Path; "
+        f"p = Path({str(stop_calls)!r}); n = int(p.read_text()); "
+        "p.write_text(str(n + 1)); "
+        "print(json.dumps({'decision': 'deny', "
+        "'additionalContext': 'please continue'} if n == 0 "
+        "else {'decision': 'allow'})); "
+        "sys.exit(2 if n == 0 else 0)"
+    )
     agent = ACPAgent(acp_command=["echo", "test"])
     conversation = LocalConversation(
         agent=agent,
         workspace=str(tmp_path),
         max_iteration_per_run=3,
         stuck_detection=False,
+        hook_config=HookConfig.from_dict(
+            {
+                "hooks": {
+                    "Stop": [{"hooks": [{"type": "command", "command": deny_first}]}]
+                }
+            }
+        ),
     )
     conversation.send_message("initial request")
-
-    hook = MagicMock()
-    hook.run_stop.side_effect = [(False, "please continue"), (True, None)]
-    conversation._hook_processor = hook
     prompts_seen: list[str] = []
 
     def user_text(event: MessageEvent | None) -> str:
@@ -552,7 +569,7 @@ async def test_acp_arun_sends_stop_hook_feedback_to_acp(tmp_path):
     ):
         await asyncio.wait_for(conversation.arun(), timeout=1.0)
 
-    assert hook.run_stop.call_count == 2
+    assert stop_calls.read_text() == "2"
     assert prompts_seen == [
         "initial request",
         "[Stop hook feedback] please continue",
@@ -1007,3 +1024,37 @@ def test_send_message_user_message_suffix_without_skill_match():
         "Always cite your sources."
     ]
     assert conversation.state.activated_knowledge_skills == []
+
+
+def test_user_message_reaches_callbacks_before_its_state_update(tmp_path):
+    """Callbacks see a user message before the last_user_message_id update.
+
+    The agent server wires on_state_change to the conversation's own callback
+    chain, so the update is appended (and published) as an event too. Callbacks
+    must observe events in the order they were persisted.
+    """
+    seen: list = []
+    conversation = LocalConversation(
+        agent=SendMessageDummyAgent(),
+        workspace=str(tmp_path),
+        persistence_dir=str(tmp_path / "conv"),
+        callbacks=[seen.append],
+        visualizer=None,
+    )
+    conversation._state.set_on_state_change(conversation._on_event)
+    seen.clear()
+
+    conversation.send_message("hello")
+
+    persisted_ids = [e.id for e in conversation.state.events]
+    seen_ids = [e.id for e in seen]
+    assert seen_ids == persisted_ids[-len(seen_ids) :]
+    kinds = [
+        (type(e).__name__, getattr(e, "key", None))
+        for e in seen
+        if isinstance(e, (MessageEvent, ConversationStateUpdateEvent))
+    ]
+    assert kinds[:2] == [
+        ("MessageEvent", None),
+        ("ConversationStateUpdateEvent", "last_user_message_id"),
+    ]

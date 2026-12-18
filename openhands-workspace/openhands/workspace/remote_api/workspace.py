@@ -23,7 +23,7 @@ class APIRemoteWorkspace(RemoteWorkspace):
 
     Example:
         workspace = APIRemoteWorkspace(
-            runtime_api_url="https://runtime.eval.all-hands.dev",
+            runtime_api_url="https://runtime.example.com",
             runtime_api_key="your-api-key",
             server_image="ghcr.io/openhands/agent-server:lastest-python",
         )
@@ -102,7 +102,7 @@ class APIRemoteWorkspace(RemoteWorkspace):
                 pool=10.0,
             )
             client = httpx.Client(
-                base_url=self.host, timeout=timeout, headers=self._headers
+                base_url=self.host, timeout=timeout, **self._client_options
             )
             self._client = client
         return client
@@ -311,7 +311,7 @@ class APIRemoteWorkspace(RemoteWorkspace):
             headers=self._api_headers,
         )
         data = resp.json()
-        pod_status = data.get("pod_status", "").lower()
+        pod_status = (data.get("pod_status") or "").lower()
         logger.info(f"Pod status: {pod_status}")
 
         # Log additional details for debugging

@@ -6,6 +6,7 @@ from typing import Protocol, TypeGuard
 from litellm import ChatCompletionToolParam, Message as LiteLLMMessage
 from litellm.types.utils import Choices, ModelResponse, StreamingChoices
 
+from openhands.sdk.llm._message_normalization import NonNativeMessageMetadata
 from openhands.sdk.llm.exceptions import LLMNoResponseError
 from openhands.sdk.llm.mixins.fn_call_converter import (
     STOP_WORDS,
@@ -43,6 +44,7 @@ class NonNativeToolCallingMixin:
         tools: list[ChatCompletionToolParam],
         kwargs: dict,
         include_security_params: bool = False,
+        include_summary_param: bool = True,
     ) -> tuple[list[dict], dict]:
         """Convert to non-fncall prompting when native tool-calling is off."""
         # Skip in-context learning examples for models that understand the format
@@ -55,6 +57,7 @@ class NonNativeToolCallingMixin:
             tools,
             add_in_context_learning_example=add_iclex,
             include_security_params=include_security_params,
+            include_summary_param=include_summary_param,
         )
         if self._model_features().supports_stop_words and not self.disable_stop_word:
             kwargs = dict(kwargs)
@@ -70,6 +73,7 @@ class NonNativeToolCallingMixin:
         nonfncall_msgs: list[dict],
         tools: list[ChatCompletionToolParam],
         include_security_params: bool = False,
+        include_summary_param: bool = True,
     ) -> ModelResponse:
         if len(resp.choices) < 1:
             raise LLMNoResponseError(
@@ -94,14 +98,15 @@ class NonNativeToolCallingMixin:
             nonfncall_msgs + [non_fn_message],
             tools,
             include_security_params=include_security_params,
+            include_summary_param=include_summary_param,
         )
         last: dict = fn_msgs[-1]
 
-        for name in ("reasoning_content", "provider_specific_fields"):
-            val = getattr(orig_msg, name, None)
-            if not val:
-                continue
-            last[name] = val
+        metadata = NonNativeMessageMetadata.model_validate(orig_msg)
+        if metadata.reasoning_content:
+            last["reasoning_content"] = metadata.reasoning_content
+        if metadata.provider_specific_fields:
+            last["provider_specific_fields"] = metadata.provider_specific_fields
 
         resp.choices[0].message = LiteLLMMessage.model_validate(last)
         return resp

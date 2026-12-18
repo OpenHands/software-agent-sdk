@@ -395,6 +395,19 @@ def test_metrics_diff_method():
     assert diff.accumulated_token_usage.completion_tokens == 150  # 250 - 100
 
 
+def test_metrics_diff_keeps_cost_recorded_at_baseline_timestamp():
+    metrics = Metrics(model_name="m")
+    metrics.add_cost(1.0)
+    baseline = metrics.deep_copy()
+    metrics.add_cost(2.0)
+    metrics.costs[-1].timestamp = metrics.costs[0].timestamp
+
+    diff = metrics.diff(baseline)
+
+    assert diff.accumulated_cost == 2.0
+    assert [c.cost for c in diff.costs] == [2.0]
+
+
 def test_metrics_diff_with_none_token_usage():
     """Test diff method when one metrics has None token usage."""
     metrics1 = Metrics()
@@ -629,3 +642,161 @@ def test_cache_hit_rate_is_not_serialized():
     snapshot = Metrics().get_snapshot()
     assert "cache_hit_rate" not in snapshot.model_dump()
     assert "cache_hit_rate" not in MetricsSnapshot.model_json_schema()["properties"]
+
+
+def test_metrics_roll_up_into_records_in_both_ledgers():
+    """What a ledger records after it is attached is also added to its target."""
+    total = Metrics(model_name="gpt-4o")
+    total.add_cost(1.0)
+    ledger = Metrics(model_name="gpt-4o")
+    ledger.add_cost(0.5)  # recorded before attaching: stays local
+
+    ledger.roll_up_into(total)
+    ledger.add_cost(2.0)
+    ledger.add_token_usage(100, 50, 10, 5, 4096, "resp-1")
+    ledger.add_response_latency(1.5, "resp-1")
+    other = Metrics(model_name="gpt-4o")
+    other.add_cost(4.0)
+    ledger.merge(other)
+
+    assert ledger.rolls_up_into is total
+    assert ledger.accumulated_cost == 6.5
+    assert total.accumulated_cost == 7.0
+    assert total.accumulated_token_usage is not None
+    assert total.accumulated_token_usage.prompt_tokens == 100
+    assert [latency.response_id for latency in total.response_latencies] == ["resp-1"]
+
+    # One direction only, and it can be detached again.
+    total.add_cost(1.0)
+    assert ledger.accumulated_cost == 6.5
+    ledger.roll_up_into(None)
+    ledger.add_cost(1.0)
+    assert total.accumulated_cost == 8.0
+
+
+def test_metrics_roll_up_target_is_wiring_not_data():
+    """The target is not serialized, compared or carried over to copies."""
+    total = Metrics(model_name="gpt-4o")
+    ledger = Metrics(model_name="gpt-4o")
+    ledger.roll_up_into(total)
+    ledger.add_cost(1.0)
+
+    same_data = Metrics.model_validate(ledger.model_dump())
+    assert same_data.rolls_up_into is None
+    assert ledger == same_data
+
+    for copied in (ledger.deep_copy(), ledger.model_copy()):
+        assert copied.rolls_up_into is None
+        copied.add_cost(5.0)
+    assert total.accumulated_cost == 1.0
+
+    with pytest.raises(ValueError, match="roll up into itself"):
+        ledger.roll_up_into(ledger)
+
+
+def test_costs_are_in_dollars_unless_said_otherwise():
+    metrics = Metrics(model_name="m")
+    metrics.add_cost(0.5)
+
+    assert metrics.cost_by_currency == {"USD": 0.5}
+    assert metrics.get_snapshot().currency == "USD"
+
+
+def test_merge_adds_up_each_currency_on_its_own():
+    euros = Metrics(model_name="acp")
+    euros.add_cost(2.0, currency="EUR")
+    more_euros = Metrics(model_name="acp")
+    more_euros.add_cost(1.0, currency="EUR")
+    dollars = Metrics(model_name="llm")
+    dollars.add_cost(1.0)
+    unused = Metrics(model_name="idle")
+
+    total = Metrics()
+    for metrics in (euros, unused, more_euros):
+        total.merge(metrics)
+    assert total.cost_by_currency == {"EUR": 3.0}
+    assert total.currency == "EUR"
+
+    total.merge(dollars)
+    assert total.cost_by_currency == {"EUR": 3.0, "USD": 1.0}
+    assert total.currency is None
+
+
+def test_one_ledger_keeps_every_currency_it_was_charged_in():
+    metrics = Metrics(model_name="acp")
+    metrics.add_cost(2.0, currency="EUR")
+    metrics.add_cost(3.0, currency="XCR")
+
+    assert metrics.cost_by_currency == {"EUR": 2.0, "XCR": 3.0}
+    assert metrics.currency is None
+
+
+def test_currencies_survive_a_save_and_restore():
+    metrics = Metrics(model_name="acp")
+    metrics.add_cost(2.0, currency="EUR")
+    metrics.add_cost(3.0, currency="XCR")
+
+    saved = metrics.model_dump_json(exclude_none=True)
+    restored = Metrics.model_validate_json(saved)
+
+    assert restored.cost_by_currency == {"EUR": 2.0, "XCR": 3.0}
+    assert restored.currency is None
+    snapshot = MetricsSnapshot.model_validate_json(
+        metrics.get_snapshot().model_dump_json(exclude_none=True)
+    )
+    assert snapshot.cost_by_currency == {"EUR": 2.0, "XCR": 3.0}
+
+
+def test_diff_keeps_the_currencies_of_what_was_added():
+    metrics = Metrics(model_name="acp")
+    metrics.add_cost(1.0)
+    baseline = metrics.deep_copy()
+    metrics.add_cost(2.0, currency="EUR")
+
+    assert metrics.diff(baseline).cost_by_currency == {"EUR": 2.0}
+
+
+def test_metrics_saved_before_currency_read_as_dollars():
+    restored = Metrics.model_validate({"model_name": "m", "accumulated_cost": 1.0})
+
+    assert restored.cost_by_currency == {"USD": 1.0}
+
+
+def test_conversation_ledgers_saved_before_currency_read_as_dollars():
+    from openhands.sdk.conversation.conversation_stats import ConversationStats
+
+    stats = ConversationStats.model_validate(
+        {
+            "usage_to_metrics": {
+                "acp-managed": {"model_name": "claude", "accumulated_cost": 2.0},
+                "condenser": {"model_name": "m", "accumulated_cost": 1.0},
+            }
+        }
+    )
+
+    assert stats.usage_to_metrics["acp-managed"].cost_by_currency == {"USD": 2.0}
+    assert stats.usage_to_metrics["condenser"].cost_by_currency == {"USD": 1.0}
+    assert stats.get_combined_metrics().cost_by_currency == {"USD": 3.0}
+
+
+def test_new_acp_costs_keep_their_unit_after_a_reload():
+    from openhands.sdk.conversation.conversation_stats import ConversationStats
+
+    acp = Metrics(model_name="claude")
+    acp.add_cost(2.0, currency="EUR")
+    stats = ConversationStats(usage_to_metrics={"acp-managed": acp})
+
+    restored = ConversationStats.model_validate_json(
+        stats.model_dump_json(exclude_none=True)
+    )
+
+    assert restored.usage_to_metrics["acp-managed"].cost_by_currency == {"EUR": 2.0}
+
+
+def test_tiny_known_cost_keeps_its_currency_when_merged():
+    worker = Metrics()
+    worker.add_cost(5e-13, currency="EUR")
+    combined = Metrics()
+    combined.merge(worker)
+    assert combined.get_snapshot().cost_by_currency == {"EUR": 5e-13}
+    assert worker.diff(Metrics()).cost_by_currency == {"EUR": 5e-13}

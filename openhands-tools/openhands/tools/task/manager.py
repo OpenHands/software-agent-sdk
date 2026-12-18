@@ -40,10 +40,16 @@ from openhands.sdk.logger import get_logger
 from openhands.sdk.observability.laminar import detached_delegate_context
 from openhands.sdk.security import ConfirmationPolicyBase
 from openhands.sdk.subagent.registry import AgentFactory, get_agent_factory
+from openhands.sdk.subagent.scope import (
+    SubAgentScope,
+    inherit_mcp_config,
+    scope_delegation_tools,
+)
 from openhands.sdk.tool.execution_context import (
     ToolInvocation,
     get_current_tool_invocation,
 )
+from openhands.sdk.utils.pydantic_secrets import client_context
 from openhands.tools.task.definition import TaskAction
 from openhands.tools.task.recovery import PersistedTask, TaskStore
 
@@ -106,11 +112,13 @@ class TaskManager:
     def __init__(
         self,
         confirmation_handler: ConfirmationHandler | None = None,
+        sub_agent_scope: SubAgentScope | None = None,
         *,
         parent_state: ConversationState | None = None,
     ):
         self._parent_conversation: LocalConversation | None = None
         self._confirmation_handler = confirmation_handler
+        self._sub_agent_scope = sub_agent_scope or SubAgentScope()
 
         self._tasks: dict[str, Task] = {}
         self._tasks_lock = threading.Lock()
@@ -292,18 +300,30 @@ class TaskManager:
                     expected_revision=record.revision,
                 )
 
+            parent = self.parent_conversation
             try:
                 with self._write_guard(), detached_delegate_context() as link:
                     conversation = LocalConversation(
                         agent=worker_agent,
-                        workspace=self.parent_conversation.state.workspace.working_dir,
+                        secrets=parent.state.secret_registry.secret_sources,
+                        workspace=parent.state.workspace.working_dir,
                         persistence_dir=self._persistence_dir,
                         conversation_id=conversation_id,
-                        hook_config=factory.definition.hooks,
-                        _parent_llm_call_context=(
-                            self.parent_conversation.get_llm_call_context()
+                        max_iteration_per_run=(
+                            factory.definition.max_iteration_per_run
+                            or parent.max_iteration_per_run
                         ),
+                        max_budget_per_run=(
+                            factory.definition.max_budget_per_run
+                            or parent.max_budget_per_run
+                        ),
+                        hook_config=factory.definition.hooks,
+                        _enable_turn_pickup=False,
+                        _parent_llm_call_context=parent.get_llm_call_context(),
+                        mcp_tool_provider=parent._mcp_tool_provider,
+                        _mcp_config_from_parent=True,
                         delete_on_close=True,
+                        prompt_cache_key=str(parent.state.id),
                         observability_metadata=self._delegate_observability_metadata(
                             task_id=resume, subagent_type=subagent_type, link=link
                         ),
@@ -430,6 +450,7 @@ class TaskManager:
         with self._write_guard(), detached_delegate_context() as link:
             conversation = LocalConversation(
                 agent=worker_agent,
+                secrets=parent.state.secret_registry.secret_sources,
                 workspace=parent.state.workspace.working_dir,
                 visualizer=visualizer,
                 persistence_dir=self._persistence_dir,
@@ -437,7 +458,10 @@ class TaskManager:
                 max_iteration_per_run=max_iteration_per_run,
                 max_budget_per_run=max_budget_per_run,
                 hook_config=hook_config,
+                _enable_turn_pickup=False,
                 _parent_llm_call_context=parent.get_llm_call_context(),
+                mcp_tool_provider=parent._mcp_tool_provider,
+                _mcp_config_from_parent=True,
                 delete_on_close=True,
                 prompt_cache_key=str(parent.state.id),
                 observability_metadata=self._delegate_observability_metadata(
@@ -490,9 +514,24 @@ class TaskManager:
 
         sub_agent = factory.factory_func(sub_agent_llm)
 
+        if self._sub_agent_scope.restricts and not isinstance(sub_agent, Agent):
+            raise ValueError(
+                f"Agent '{factory.definition.name}' runs as "
+                f"{type(sub_agent).__name__}, whose tools cannot be checked."
+            )
+        missing = self._sub_agent_scope.missing_from(parent.agent, sub_agent)
+        if missing:
+            raise ValueError(
+                f"Agent '{factory.definition.name}' uses {', '.join(missing)}, "
+                "which this agent does not have."
+            )
+
         # ensuring that the sub-agent LLM has stream deactivated
-        sub_agent = sub_agent.model_copy(
-            update={"llm": sub_agent.llm.model_copy(update={"stream": False})}
+        sub_agent = inherit_mcp_config(parent.agent, sub_agent).model_copy(
+            update={
+                "llm": sub_agent.llm.model_copy(update={"stream": False}),
+                "tools": scope_delegation_tools(sub_agent.tools, self._sub_agent_scope),
+            }
         )
         return sub_agent
 
@@ -508,10 +547,17 @@ class TaskManager:
 
         try:
             task.conversation.send_message(prompt, sender=parent_name)
-            self._run_until_finished(task.id, task.conversation)
+            rejected = self._run_until_finished(task.id, task.conversation)
             status = task.conversation.state.execution_status
             if status == ConversationExecutionStatus.FINISHED:
                 result = get_agent_final_response(task.conversation.state.events)
+                if rejected:
+                    # Say so: the sub-agent's own summary may not.
+                    note = (
+                        f"Note: {rejected} sub-agent action(s) needed "
+                        "confirmation and were rejected without running."
+                    )
+                    result = f"{result}\n\n{note}" if result else note
                 task.set_result(result)
                 logger.info(f"Task '{task.id}' completed.")
             else:
@@ -564,10 +610,12 @@ class TaskManager:
         partial = get_agent_final_response(conversation.state.events)
         return f"{reason}\nPartial result:\n{partial}" if partial else reason
 
-    def _run_until_finished(
-        self, task_id: str, conversation: LocalConversation
-    ) -> None:
-        """Run a sub-agent conversation to completion, handling confirmations."""
+    def _run_until_finished(self, task_id: str, conversation: LocalConversation) -> int:
+        """Run a sub-agent conversation to completion, handling confirmations.
+
+        Returns how many actions failed closed (no confirmation handler).
+        """
+        fail_closed = 0
         conversation.run()
         while (
             conversation.state.execution_status
@@ -577,13 +625,19 @@ class TaskManager:
             if not pending:
                 break
 
-            if self._confirmation_handler is None or self._confirmation_handler(
-                task_id, pending
-            ):
+            if self._confirmation_handler is None:
+                fail_closed += len(pending)
+                conversation.reject_pending_actions(
+                    "Action requires interactive confirmation, which is "
+                    "unavailable during sub-agent delegation."
+                )
+                conversation.run()
+            elif self._confirmation_handler(task_id, pending):
                 conversation.run()
             else:
                 conversation.reject_pending_actions("User rejected the actions")
                 conversation.run()
+        return fail_closed
 
     def _set_confirmation_policy(
         self,
@@ -592,8 +646,17 @@ class TaskManager:
     ) -> None:
         """
         Apply permission_mode: explicit mode from definition
-        or inherit the parent's policy when None.
+        or inherit the parent's policy when None, plus inherit security_analyzer.
         """
+        # A fresh copy, not the parent's instance: analyzers keep
+        # per-conversation state (ToolShield's action history), and sub-agents
+        # may run in parallel threads.
+        analyzer = self.parent_conversation.state.security_analyzer
+        if analyzer is not None:
+            analyzer = type(analyzer).model_validate(
+                analyzer.model_dump(context=client_context("plaintext"))
+            )
+        conversation.set_security_analyzer(analyzer)
         if confirmation_policy is None:
             conversation.set_confirmation_policy(
                 self.parent_conversation.state.confirmation_policy

@@ -9,7 +9,7 @@ from uuid import uuid4
 
 import pytest
 
-from openhands.sdk import Agent, LocalConversation
+from openhands.sdk import LLM, Agent, LocalConversation
 from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.event import ActionEvent, ObservationEvent
 from openhands.sdk.io import LocalFileStore
@@ -135,7 +135,9 @@ def test_parallel_recovery_preserves_both_results_on_active_branch(
     for record in records:
         with _child(parent, record) as child:
             with child.state:
-                child.state.execution_status = ConversationExecutionStatus.RUNNING
+                child.state.transition(
+                    ConversationExecutionStatus.RUNNING, "run parallel child"
+                )
     # A crash can leave HEAD behind the already-written action files.
     with parent.state:
         assert records[0].invocation is not None
@@ -160,6 +162,30 @@ def test_parallel_recovery_preserves_both_results_on_active_branch(
             json.loads((path / "base_state.json").read_text())["execution_status"]
             == "error"
         )
+
+
+def test_recovery_matches_reused_call_ids_by_action(tmp_path: Path) -> None:
+    with closing(
+        LocalConversation(
+            agent=Agent(llm=LLM(model="openai/gpt-4o"), tools=[]),
+            workspace=tmp_path,
+            persistence_dir=tmp_path / "conversations",
+            visualizer=None,
+        )
+    ) as parent:
+        call_id = uuid4().hex
+        first = _reserve(parent, call_id)
+        second = _reserve(parent, call_id)
+        assert first.invocation is not None and second.invocation is not None
+        results = _recover(parent).observations
+        assert [event.action_id for event in results] == [
+            first.invocation.action_id,
+            second.invocation.action_id,
+        ]
+        with parent.state:
+            parent._on_event(results[0])
+        retry = _recover(parent).observations
+        assert [event.action_id for event in retry] == [second.invocation.action_id]
 
 
 def test_reserved_but_uninitialized_child_is_interrupted(
@@ -267,7 +293,9 @@ def test_legacy_child_is_interrupted_without_inventing_parent_result(
     )
     with _child(parent, orphan) as child:
         with child.state:
-            child.state.execution_status = ConversationExecutionStatus.RUNNING
+            child.state.transition(
+                ConversationExecutionStatus.RUNNING, "run legacy child"
+            )
     assert _recover(parent).observations == []
     store = _store(parent)
     ids = [
@@ -283,9 +311,13 @@ def test_nested_children_are_reconciled(parent: LocalConversation) -> None:
         inner = _reserve(child, "inner")
         with _child(child, inner) as grandchild:
             with grandchild.state:
-                grandchild.state.execution_status = ConversationExecutionStatus.RUNNING
+                grandchild.state.transition(
+                    ConversationExecutionStatus.RUNNING, "run nested task"
+                )
         with child.state:
-            child.state.execution_status = ConversationExecutionStatus.RUNNING
+            child.state.transition(
+                ConversationExecutionStatus.RUNNING, "run parent task"
+            )
     assert _recover(parent).records[0].status == "error"
     assert parent.state.persistence_dir is not None
     child_path = (
