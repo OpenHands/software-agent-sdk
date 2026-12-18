@@ -1803,3 +1803,11 @@ Preconditions:
 - Placeholder conversations (`conversation start --placeholder-agent`) point
   at `http://127.0.0.1:9/v1`, so a run that finishes after a switch proves
   the switched model ran.
+- One ACP startup failure is one `ConversationErrorEvent` with the typed
+  code (`F09.acp-startup-failure`). Agent Canvas shows the banner of the
+  latest error, so its **Update credentials** action for `ACPAuthRequired`
+  works against this server and not against 1.72.0 or older, where a
+  generic `RequestError` followed
+  ([OpenHands/OpenHands#20357](https://github.com/OpenHands/OpenHands/issues/20357)).
+  Canvas's own readiness check before a conversation starts is
+  [OpenHands/OpenHands#18581](https://github.com/OpenHands/OpenHands/issues/18581).

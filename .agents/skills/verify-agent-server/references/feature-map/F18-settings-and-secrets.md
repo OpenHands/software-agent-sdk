@@ -1287,3 +1287,10 @@ Preconditions:
   and drops it on its next save, so restarting on such a release
   (`restart --checkout`), saving any setting there and coming back turns
   every feature off again (v1.62.0 is such a release).
+- `factory_dashboards` is a switch with no server behavior: Agent Canvas
+  lists it on Settings > Experimental (it renders every feature the server
+  returns), but the factory Overview it gates is still unmerged in Canvas
+  ([OpenHands/OpenHands#20798](https://github.com/OpenHands/OpenHands/pull/20798),
+  gated by [#20853](https://github.com/OpenHands/OpenHands/pull/20853)), so
+  turning it on changes nothing a user sees yet. The server does not enforce
+  "Needs Factories": it saves on its own.
