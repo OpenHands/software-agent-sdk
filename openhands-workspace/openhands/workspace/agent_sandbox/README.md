@@ -77,6 +77,11 @@ Most knobs belong in Kubernetes, not on the Python constructor:
 
 - CPU, memory, image, `runtimeClass` and the security context belong in
   `SandboxTemplate.spec.podTemplate`.
+  The sample template sets `runAsNonRoot`, `seccompProfile: RuntimeDefault`,
+  `allowPrivilegeEscalation: false` and drops all capabilities, so `sudo` does not
+  work in the pod: put the system packages your agents need in the image, or remove
+  the container's `securityContext` block if they need `sudo`. A template change
+  applies to pods created after it, so recreate the warm pool to pick it up.
 - Pre-warming and pool size belong in `SandboxWarmPool.spec.replicas`.
 - Network egress allow-listing belongs in the template's `NetworkPolicy`.
 - Persistent volumes belong in the template's `volumeClaimTemplates`.

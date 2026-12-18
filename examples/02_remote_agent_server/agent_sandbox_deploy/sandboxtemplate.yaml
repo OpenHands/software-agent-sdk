@@ -22,6 +22,10 @@ spec:
                 runAsUser: 10001
                 runAsGroup: 10001
                 fsGroup: 10001
+                runAsNonRoot: true
+                # Without this the pod has no seccomp filter unless the kubelet sets seccompDefault.
+                seccompProfile:
+                    type: RuntimeDefault
             containers:
                 - name: agent-server
                   image: ghcr.io/openhands/agent-server:1.42.1-python
@@ -46,3 +50,9 @@ spec:
                   volumeMounts:
                       - name: workspace-volume
                         mountPath: /workspace
+                  # The image grants passwordless sudo. These settings turn it off (no new privileges,
+                  # no capabilities); remove this block if your agents need sudo.
+                  securityContext:
+                      allowPrivilegeEscalation: false
+                      capabilities:
+                          drop: [ALL]
