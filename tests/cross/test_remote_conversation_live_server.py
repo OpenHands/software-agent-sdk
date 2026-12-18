@@ -4266,7 +4266,7 @@ def test_secret_masked_timestamp_cursor_with_live_server(
         assert restored.timestamp == cursor
 
 
-def test_max_budget_per_run_set_updated_and_cleared_over_live_server(
+def test_run_limits_set_updated_and_cleared_over_live_server(
     server_env, monkeypatch: pytest.MonkeyPatch
 ):
     """The budget and iteration limits, set at creation and changed, govern runs."""
