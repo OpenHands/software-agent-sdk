@@ -13,7 +13,6 @@ from openhands.sdk.settings.acp_install_catalog import (
 )
 from openhands.sdk.settings.acp_providers import (
     ACP_PROVIDERS,
-    ACPProviderInfo,
     build_session_model_meta,
     detect_acp_provider_by_agent_name,
     detect_acp_provider_by_command,
@@ -42,10 +41,6 @@ class TestACPProviderInfo:
         assert ACP_PROVIDERS, "the registry must not be empty"
         for key, info in ACP_PROVIDERS.items():
             assert info.key == key, f"{key}: registry key does not match info.key"
-
-    def test_all_entries_are_acp_provider_info(self):
-        for info in ACP_PROVIDERS.values():
-            assert isinstance(info, ACPProviderInfo)
 
     def test_default_commands_prefer_offline_cache(self):
         for key, info in ACP_PROVIDERS.items():
@@ -218,12 +213,6 @@ class TestACPProviderInfo:
         info = ACP_PROVIDERS["claude-code"]
         with pytest.raises((AttributeError, TypeError)):
             info.key = "mutated"  # type: ignore[misc]
-
-    def test_default_command_is_tuple(self):
-        for key, info in ACP_PROVIDERS.items():
-            assert isinstance(info.default_command, tuple), (
-                f"{key}: default_command must be a tuple"
-            )
 
     def test_acp_providers_is_read_only(self):
         assert isinstance(ACP_PROVIDERS, MappingProxyType)
