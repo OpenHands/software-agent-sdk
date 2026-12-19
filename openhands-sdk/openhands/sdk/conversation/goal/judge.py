@@ -41,6 +41,10 @@ class GoalVerdict(BaseModel):
         default="",
         description="Concise description of what remains, or empty if complete.",
     )
+    outstanding: list[str] = Field(
+        default_factory=list,
+        description="Unmet requirements, one per item; empty if complete.",
+    )
 
 
 def judge_goal(judge_llm: LLM, objective: str, events: Sequence[Event]) -> GoalVerdict:
@@ -123,8 +127,18 @@ def _parse_verdict(message: Message) -> GoalVerdict:
         score = 0.0
     score = max(0.0, min(1.0, score))
 
+    raw_items = data.get("outstanding")
+    outstanding = (
+        [text for item in raw_items if (text := str(item).strip())]
+        if isinstance(raw_items, list)
+        else []
+    )
+    missing = str(data.get("missing") or "").strip()
+    if not outstanding and missing:
+        outstanding = [missing]  # a reply in the older, `missing`-only shape
     return GoalVerdict(
         score=score,
         complete=bool(data.get("complete", score >= 1.0)),
-        missing=str(data.get("missing") or ""),
+        missing=missing or "; ".join(outstanding),
+        outstanding=outstanding,
     )

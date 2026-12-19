@@ -16,6 +16,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from openhands.sdk.conversation.goal.controller import (
+    DEFAULT_STALL_ROUNDS,
     GoalAsked,
     GoalController,
     GoalDone,
@@ -37,22 +38,32 @@ def run_goal(
     judge_llm: LLM,
     *,
     max_iterations: int = 10,
+    stall_rounds: int | None = DEFAULT_STALL_ROUNDS,
 ) -> GoalOutcome | GoalAsked:
     """Drive ``conversation`` toward ``objective``, judging completion each round.
 
     Sends the objective, runs the agent to a finish, and lets a
     :class:`GoalController` decide whether to re-prompt with the judge's feedback
-    or stop. Returns a :class:`GoalOutcome` whose ``status`` is ``"complete"`` or
-    ``"capped"``, or :class:`GoalAsked` when the agent asked the user a
-    question (``ask_user``): answer it, then call ``run_goal`` again.
+    or stop. Returns a :class:`GoalOutcome` whose ``status`` is
+    ``"complete"``, ``"stalled"`` or ``"capped"``, or :class:`GoalAsked` when
+    the agent asked the user a question (``ask_user``): answer it, then call
+    ``run_goal`` again.
 
     Args:
         conversation: The conversation to drive (any agent/critic config).
         objective: The goal to pursue and audit against.
         judge_llm: The second LLM that grades completion.
         max_iterations: Hard cap on audit rounds before giving up.
+        stall_rounds: Stop as ``"stalled"`` once this many consecutive audits
+            report the same outstanding requirements without a higher score
+            (see :class:`GoalController`); ``None`` disables it.
     """
-    controller = GoalController(objective, judge_llm, max_iterations=max_iterations)
+    controller = GoalController(
+        objective,
+        judge_llm,
+        max_iterations=max_iterations,
+        stall_rounds=stall_rounds,
+    )
     pending = find_pending_ask(conversation.state.events)
     if pending is not None:
         return GoalAsked(ask_id=pending.ask_id, question=pending.question)

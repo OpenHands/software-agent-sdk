@@ -80,6 +80,33 @@ def test_judge_goal_parses_verdict(response, score, complete, missing):
     assert verdict.missing == missing
 
 
+@pytest.mark.parametrize(
+    ("response", "outstanding", "missing"),
+    [
+        # the list shape: items kept, blanks dropped, missing derived
+        (
+            '{"score": 0.3, "complete": false, "outstanding": ["tests", " ", "docs"]}',
+            ["tests", "docs"],
+            "tests; docs",
+        ),
+        # an explicit missing is kept alongside the list
+        (
+            '{"score": 0.3, "complete": false, "outstanding": ["tests"], '
+            '"missing": "run the tests"}',
+            ["tests"],
+            "run the tests",
+        ),
+        # the older missing-only shape becomes a one-item list
+        ('{"score": 0.3, "complete": false, "missing": "tests"}', ["tests"], "tests"),
+    ],
+    ids=["list", "list-and-missing", "missing-only"],
+)
+def test_judge_goal_parses_outstanding(response, outstanding, missing):
+    verdict = judge_goal(_judge(response), "build it", [])
+    assert verdict.outstanding == outstanding
+    assert verdict.missing == missing
+
+
 def test_judge_goal_disables_streaming_on_judge_llm():
     """A stream=True judge LLM must not trip completion()'s on_token guard."""
     llm = _StreamGuardLLM.from_messages(
@@ -138,6 +165,7 @@ def test_judge_goal_sends_system_then_user():
     user_text = llm.captured_messages[1].content[0].text
     assert "STRICT JSON" in system_text
     assert '"score"' in system_text
+    assert '"outstanding"' in system_text
     assert "{{" not in system_text
     assert "<objective>" in user_text
     assert "build it" in user_text
