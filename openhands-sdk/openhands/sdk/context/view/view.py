@@ -11,6 +11,7 @@ from openhands.sdk.context.view.properties import ALL_PROPERTIES
 from openhands.sdk.event import (
     Condensation,
     CondensationRequest,
+    EventID,
     LLMConvertibleEvent,
     ReactionEvent,
 )
@@ -32,6 +33,13 @@ class View(BaseModel):
 
     unhandled_condensation_request: bool = False
     """Whether there is an unhandled condensation request in the view."""
+
+    prefix_modified_event_ids: set[EventID] = Field(default_factory=set)
+    """IDs of events currently in the view whose preceding event sequence was
+    modified by a condensation or property enforcement. Used to drop
+    prefix-bound provider thinking blocks whose signature no longer matches
+    the condensed history.
+    """
 
     def __len__(self) -> int:
         return len(self.events)
@@ -72,6 +80,34 @@ class View(BaseModel):
         else:
             raise ValueError(f"Invalid key type: {type(key)}")
 
+    def _record_prefix_modifications(
+        self,
+        previous_events: list[LLMConvertibleEvent],
+        *,
+        removed_ids: set[EventID],
+        summary_offset: int | None = None,
+    ) -> None:
+        """Mark surviving events whose preceding event sequence changed."""
+        first_removed_idx = next(
+            (i for i, event in enumerate(previous_events) if event.id in removed_ids),
+            None,
+        )
+        kept_ids: set[EventID] = set()
+        kept_idx = 0
+        for orig_idx, prev_event in enumerate(previous_events):
+            if prev_event.id in removed_ids:
+                continue
+            kept_ids.add(prev_event.id)
+            removed_before = (
+                first_removed_idx is not None and orig_idx > first_removed_idx
+            )
+            inserted_before = summary_offset is not None and kept_idx >= summary_offset
+            if removed_before or inserted_before:
+                self.prefix_modified_event_ids.add(prev_event.id)
+            kept_idx += 1
+
+        self.prefix_modified_event_ids &= kept_ids
+
     def enforce_properties(
         self,
         all_events: Sequence[Event],
@@ -95,6 +131,10 @@ class View(BaseModel):
                     f"{len(events_to_forget)} events dropped."
                 )
 
+                self._record_prefix_modifications(
+                    self.events,
+                    removed_ids=events_to_forget,
+                )
                 self.events = [
                     event for event in self.events if event.id not in events_to_forget
                 ]
@@ -120,6 +160,13 @@ class View(BaseModel):
             # already reflect the events seen by the agent up to that point. We can
             # therefore apply the condensation semantics directly to the stored events.
             case Condensation():
+                self._record_prefix_modifications(
+                    self.events,
+                    removed_ids=event.forgotten_event_ids,
+                    summary_offset=(
+                        event.summary_offset if event.has_summary_metadata else None
+                    ),
+                )
                 self.events = event.apply(self.events)
                 self.unhandled_condensation_request = False
 
