@@ -809,11 +809,11 @@ Preconditions:
   Requires: `F36.flag-off`
   ```sh
   control-agent-server restart --env 'OH_RUNTIME_EXPERIMENTAL_FEATURES={"projects": false}'
-  control-agent-server api GET /api/settings/experimental --check 3.key eq projects --check 3.enabled eq true
+  control-agent-server api GET /api/settings/experimental --check 4.key eq projects --check 4.enabled eq true
   control-agent-server api GET /api/projects --expect 404 --check detail eq 'Projects are turned off' --save F36.runtime-env/host-off
   control-agent-server api PATCH /api/settings/experimental/projects --json '{"enabled": false}' --expect 200
   control-agent-server restart --reset-config --env 'OH_RUNTIME_EXPERIMENTAL_FEATURES={"projects": true}'
-  control-agent-server api GET /api/settings/experimental --check 3.key eq projects --check 3.enabled eq false
+  control-agent-server api GET /api/settings/experimental --check 4.key eq projects --check 4.enabled eq false
   control-agent-server api GET /api/projects --expect 200 --check projects len-eq 2 --save F36.runtime-env/host-on
   control-agent-server restart --reset-config --env 'OH_RUNTIME_EXPERIMENTAL_FEATURES=qa-not-json'
   control-agent-server api PATCH /api/settings/experimental/projects --json '{"enabled": true}' --expect 200

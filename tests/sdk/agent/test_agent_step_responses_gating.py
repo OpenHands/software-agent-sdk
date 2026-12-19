@@ -82,6 +82,7 @@ def test_agent_step_routes_to_responses_or_completion(force_responses, expected)
     assert llm._call_kwargs == [
         {
             "add_security_risk_prediction": True,
+            "add_summary": True,
             "on_token": None,
             "call_context": convo.get_llm_call_context(),
             **({"include": None, "store": False} if force_responses else {}),

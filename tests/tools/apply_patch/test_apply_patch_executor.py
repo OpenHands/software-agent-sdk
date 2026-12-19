@@ -328,3 +328,21 @@ def test_update_preserves_crlf_line_endings(tmp_ws: Path):
 
     assert not obs.is_error
     assert fp.read_bytes() == b"a\r\nB\r\n"
+
+
+def test_apply_patch_tool_responses_schema_accepts_add_summary(tmp_ws: Path):
+    import uuid
+
+    from openhands.sdk import LLM, Agent
+    from openhands.sdk.conversation.state import ConversationState
+    from openhands.sdk.workspace import LocalWorkspace
+    from openhands.tools.apply_patch.definition import ApplyPatchTool
+
+    state = ConversationState.create(
+        id=uuid.uuid4(),
+        agent=Agent(llm=LLM(model="test-model", usage_id="test"), tools=[]),
+        workspace=LocalWorkspace(working_dir=str(tmp_ws)),
+    )
+    tool = ApplyPatchTool.create(state)[0]
+    spec = tool.to_responses_tool(add_security_risk_prediction=False, add_summary=False)
+    assert spec["name"] == ApplyPatchTool.name
