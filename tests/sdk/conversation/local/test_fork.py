@@ -5,6 +5,7 @@ import tempfile
 import threading
 import uuid
 from collections.abc import Sequence
+from contextlib import closing
 from pathlib import Path
 from typing import Self
 
@@ -93,6 +94,27 @@ def test_fork_with_explicit_id():
         fork = src.fork(conversation_id=custom_id)
 
         assert fork.id == custom_id
+
+
+@pytest.mark.parametrize("source_key", [None, "parent-affinity"])
+@pytest.mark.parametrize("fork_key", [None, "", "shared-affinity"])
+def test_fork_with_prompt_cache_key(tmp_path, source_key, fork_key):
+    with closing(
+        LocalConversation(
+            agent=_agent(),
+            workspace=tmp_path,
+            persistence_dir=tmp_path,
+            prompt_cache_key=source_key,
+        )
+    ) as source:
+        source_context = source.get_llm_call_context()
+        with closing(source.fork(prompt_cache_key=fork_key)) as fork:
+            fork_context = fork.get_llm_call_context()
+            assert fork_context.prompt_cache_key == (fork_key or str(fork.id))
+            assert fork_context.session_id == str(fork.id)
+            assert fork_context.sessions is not source_context.sessions
+            assert source.get_llm_call_context() == source_context
+            assert source_context.prompt_cache_key == (source_key or str(source.id))
 
 
 def test_fork_copies_events():
