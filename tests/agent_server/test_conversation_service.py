@@ -18,7 +18,7 @@ import pytest
 from fastapi import FastAPI
 from litellm.exceptions import APIConnectionError
 from litellm.types.utils import ChatCompletionMessageToolCall, Function
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
 
 from openhands.agent_server.conversation_lease import (
     LEASE_FILE_NAME,
@@ -237,6 +237,49 @@ async def test_max_budget_per_run_update_survives_restart_and_fork(tmp_path):
         assert cleared is not None
         assert cleared.max_budget_per_run is None
         assert event_service.get_conversation().max_budget_per_run is None
+
+
+@pytest.mark.asyncio
+async def test_max_iterations_update_reaches_live_run_and_survives_restart(tmp_path):
+    conversations_dir = tmp_path / "conversations"
+    workspace_dir = tmp_path / "workspace"
+    workspace_dir.mkdir()
+    request = StartConversationRequest(
+        agent=_sample_agent(),
+        workspace=LocalWorkspace(working_dir=str(workspace_dir)),
+        max_iterations=50,
+    )
+    async with ConversationService(conversations_dir=conversations_dir) as service:
+        info, _ = await service.start_conversation(request)
+        assert info.max_iterations == 50
+        assert await service.update_conversation(
+            info.id, UpdateConversationRequest(max_iterations=1)
+        )
+        event_service = await service.get_event_service(info.id)
+        assert event_service is not None
+        assert event_service.get_conversation().max_iteration_per_run == 1
+        updated = await service.get_conversation(info.id)
+        assert updated is not None
+        assert updated.max_iterations == 1
+        conv_id = info.id
+
+    async with ConversationService(conversations_dir=conversations_dir) as service2:
+        reloaded = await service2.get_conversation(conv_id)
+        assert reloaded is not None
+        assert reloaded.max_iterations == 1
+        event_service = await service2.get_event_service(conv_id)
+        assert event_service is not None
+        assert event_service.get_conversation().max_iteration_per_run == 1
+
+        fork = await service2.fork_conversation(conv_id)
+        assert fork is not None
+        assert fork.max_iterations == 1
+
+
+def test_update_request_rejects_max_iterations_below_one():
+    with pytest.raises(ValidationError):
+        UpdateConversationRequest(max_iterations=0)
+    assert "max_iterations" not in UpdateConversationRequest().model_fields_set
 
 
 @pytest.mark.asyncio
