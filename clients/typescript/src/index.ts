@@ -80,6 +80,7 @@ export type {
   BaseEvent,
   ErrorClassification,
   MessageEvent,
+  SenderKind,
   ActionEvent,
   ObservationEvent,
   AgentErrorEvent,

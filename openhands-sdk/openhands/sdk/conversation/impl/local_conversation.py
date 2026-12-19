@@ -62,6 +62,7 @@ from openhands.sdk.event import (
     ObservationEvent,
     PauseEvent,
     ReactionEvent,
+    SenderKind,
     UserRejectObservation,
 )
 from openhands.sdk.event.ask_user import (
@@ -442,7 +443,7 @@ class LocalConversation(BaseConversation):
         self._pause_requests = 0
         self._step_holds_state_lock = False
         # Messages sent while a step holds the state lock, saved when it ends.
-        self._inbox: list[tuple[Message, str | None]] = []
+        self._inbox: list[tuple[Message, str | None, SenderKind | None]] = []
         self._inbox_lock = threading.Lock()
         self._pause_pending = False
 
@@ -2651,7 +2652,13 @@ class LocalConversation(BaseConversation):
 
     @observe(name="conversation.send_message")
     @captured
-    def send_message(self, message: str | Message, sender: str | None = None) -> None:
+    def send_message(
+        self,
+        message: str | Message,
+        sender: str | None = None,
+        *,
+        sender_kind: SenderKind | None = None,
+    ) -> None:
         """Send a message to the agent.
 
         Returns without waiting for a running step. A message sent while a
@@ -2664,6 +2671,8 @@ class LocalConversation(BaseConversation):
                    message origin in multi-agent scenarios. For example, when
                    one agent delegates to another, the sender can be set to
                    identify which agent is sending the message.
+            sender_kind: Set by a server for a message another conversation
+                   sent; see :data:`~openhands.sdk.event.SenderKind`.
         """
         # ACPAgent startup can take much longer than a normal send_message()
         # round-trip because it launches and initializes a subprocess-backed
@@ -2679,13 +2688,13 @@ class LocalConversation(BaseConversation):
             "Only user messages are allowed to be sent to the agent."
         )
         if self._park_or_lock_state(
-            lambda: self._inbox.append((message, sender)),
+            lambda: self._inbox.append((message, sender, sender_kind)),
         ):
             return
         try:
             if not self._step_holds_state_lock:
                 self._drain_inbox()
-            self._append_user_message(message, sender)
+            self._append_user_message(message, sender, sender_kind)
         finally:
             self._state.release()
 
@@ -2711,8 +2720,8 @@ class LocalConversation(BaseConversation):
             with self._inbox_lock:
                 if not self._inbox:
                     return
-                message, sender = self._inbox.pop(0)
-            self._append_user_message(message, sender)
+                message, sender, sender_kind = self._inbox.pop(0)
+            self._append_user_message(message, sender, sender_kind)
 
     def _apply_pending_pause(self) -> None:
         """Pause now if a pause was requested while the step held the lock."""
@@ -2738,7 +2747,12 @@ class LocalConversation(BaseConversation):
         """Whether a pause is waiting for the running step to end."""
         return self._pause_pending
 
-    def _append_user_message(self, message: Message, sender: str | None) -> None:
+    def _append_user_message(
+        self,
+        message: Message,
+        sender: str | None,
+        sender_kind: SenderKind | None,
+    ) -> None:
         with self._state:
             if self._state.execution_status in (
                 ConversationExecutionStatus.FINISHED,
@@ -2777,6 +2791,7 @@ class LocalConversation(BaseConversation):
                 activated_skills=activated_skill_names,
                 extended_content=extended_content,
                 sender=sender,
+                sender_kind=sender_kind,
             )
             self._on_event(user_msg_event)
 
