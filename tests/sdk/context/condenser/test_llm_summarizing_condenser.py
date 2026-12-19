@@ -20,15 +20,25 @@ from openhands.sdk.context.condenser.llm_summarizing_condenser import (
 )
 from openhands.sdk.context.view import View
 from openhands.sdk.event.base import Event, LLMConvertibleEvent
-from openhands.sdk.event.condenser import Condensation, CondensationRequest
-from openhands.sdk.event.llm_convertible import MessageEvent, SystemPromptEvent
+from openhands.sdk.event.condenser import (
+    Condensation,
+    CondensationRequest,
+    CondensationSummaryEvent,
+)
+from openhands.sdk.event.llm_convertible import (
+    ActionEvent,
+    MessageEvent,
+    SystemPromptEvent,
+)
 from openhands.sdk.llm import (
     LLM,
     LLMResponse,
     Message,
+    MessageToolCall,
     MetricsSnapshot,
     TextContent,
 )
+from openhands.sdk.tool.builtins.finish import FinishAction
 
 
 def message_event(content: str) -> MessageEvent:
@@ -1234,3 +1244,122 @@ def test_llm_summarizing_condenser_requires_llm() -> None:
     """LLMSummarizingCondenser raises ValidationError when llm is missing."""
     with pytest.raises(ValidationError):
         LLMSummarizingCondenser()  # type: ignore[call-arg]
+
+
+@pytest.mark.asyncio
+async def test_condensation_preserves_full_prior_summary_and_action_arguments(
+    mock_llm: LLM,
+) -> None:
+    """Summarizer input must keep full prior summaries and action tool arguments.
+
+    Regression for #7489: display ``__str__`` stays unchanged, while
+    condensation input uses ``to_condensation_text()`` so neither prior
+    summaries nor tool call arguments are dropped.
+    """
+    condenser = LLMSummarizingCondenser(llm=mock_llm, max_size=10, keep_first=2)
+
+    long_summary = ("Prior findings: " + ("x" * 1200)) + " TAIL_MARKER_END_OF_SUMMARY"
+    summary_event = CondensationSummaryEvent(summary=long_summary)
+    assert "TAIL_MARKER_END_OF_SUMMARY" not in str(summary_event)
+
+    action_args = '{"command": "view", "path": "/repo/src/module_a.py"}'
+    action_event = ActionEvent(
+        thought=[],
+        action=FinishAction(message="done"),
+        tool_name="file_editor",
+        tool_call_id="call_1",
+        tool_call=MessageToolCall(
+            id="call_1",
+            name="file_editor",
+            arguments=action_args,
+            origin="completion",
+        ),
+        llm_response_id="resp_1",
+    )
+    assert "/repo/src/module_a.py" not in str(action_event)
+
+    unexecuted_args = '{"pattern": "condense", "path": "/repo/docs"}'
+    unexecuted_action = ActionEvent(
+        thought=[],
+        action=None,
+        tool_name="grep_search",
+        tool_call_id="call_2",
+        tool_call=MessageToolCall(
+            id="call_2",
+            name="grep_search",
+            arguments=unexecuted_args,
+            origin="completion",
+        ),
+        llm_response_id="resp_2",
+    )
+    assert "/repo/docs" not in str(unexecuted_action)
+
+    forgotten = [summary_event, action_event, unexecuted_action]
+
+    condenser._generate_condensation(forgotten_events=forgotten, summary_offset=0)
+    sync_messages = cast(Any, mock_llm).generate.call_args.kwargs["messages"]
+    sync_prompt = sync_messages[1].content[0].text
+    assert "TAIL_MARKER_END_OF_SUMMARY" in sync_prompt
+    assert "file_editor" in sync_prompt
+    assert "/repo/src/module_a.py" in sync_prompt
+    assert "grep_search" in sync_prompt
+    assert "/repo/docs" in sync_prompt
+
+    await condenser._agenerate_condensation(
+        forgotten_events=forgotten, summary_offset=0
+    )
+    async_messages = cast(Any, mock_llm).agenerate.call_args.kwargs["messages"]
+    async_prompt = async_messages[1].content[0].text
+    assert "TAIL_MARKER_END_OF_SUMMARY" in async_prompt
+    assert "/repo/src/module_a.py" in async_prompt
+    assert "/repo/docs" in async_prompt
+
+
+def test_condensation_budget_and_hard_reset_retry_scale_from_condensation_text(
+    mock_llm: LLM,
+) -> None:
+    """Explicit max_event_str_length truncates; hard reset scales from full text."""
+    condenser = LLMSummarizingCondenser(
+        llm=mock_llm,
+        max_size=10,
+        keep_first=2,
+        hard_context_reset_context_scaling=0.8,
+    )
+
+    long_summary = ("A" * 1000) + " MIDDLE_MARKER " + ("B" * 1000)
+    summary_event = CondensationSummaryEvent(summary=long_summary)
+
+    # Explicit budget truncates condensation text (maybe_truncate drops the middle).
+    condenser._generate_condensation(
+        forgotten_events=[summary_event],
+        summary_offset=0,
+        max_event_str_length=200,
+    )
+    truncated_prompt = (
+        cast(Any, mock_llm).generate.call_args.kwargs["messages"][1].content[0].text
+    )
+    assert "MIDDLE_MARKER" not in truncated_prompt
+
+    # Hard context reset computes initial retry cap from to_condensation_text()
+    # (> 2000), not from the 500-char str() preview.
+    ok_response = cast(Any, mock_llm).generate.return_value
+    captured_lengths: list[int] = []
+
+    def flaky_generate(*, messages: list[Message], store: bool = False) -> LLMResponse:
+        del store
+        first = messages[1].content[0]
+        assert isinstance(first, TextContent)
+        captured_lengths.append(len(first.text))
+        if len(captured_lengths) == 1:
+            raise RuntimeError("context length exceeded")
+        return ok_response
+
+    cast(Any, mock_llm).generate.side_effect = flaky_generate
+    view = View.from_events([summary_event, message_event("hello")])
+
+    result = condenser.hard_context_reset(view)
+    assert isinstance(result, Condensation)
+    assert len(captured_lengths) == 2
+    assert captured_lengths[1] < captured_lengths[0]
+    # 0.8 * ~2035 is ~1628, well above the 500-char display preview cap.
+    assert captured_lengths[1] > 1200
