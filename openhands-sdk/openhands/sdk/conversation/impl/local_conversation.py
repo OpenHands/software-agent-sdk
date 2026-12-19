@@ -1243,6 +1243,9 @@ class LocalConversation(BaseConversation):
                     },
                 }
             )
+            fork_conv._state.secret_registry.track_masked_values(
+                self._state.secret_registry.get_masked_values()
+            )
 
             # Reset or copy metrics
             if not reset_metrics:
