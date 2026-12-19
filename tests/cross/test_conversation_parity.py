@@ -30,6 +30,7 @@ from openhands.sdk.conversation.base import BaseConversation
 from openhands.sdk.event import (
     ActionEvent,
     AgentErrorEvent,
+    ConfirmationDecisionEvent,
     ConversationStateUpdateEvent,
     Event,
     MessageEvent,
@@ -226,8 +227,27 @@ def _confirm_then_reject(conversation: BaseConversation) -> dict[str, Any]:
     conversation.send_message("Plan, then answer.")
     conversation.run()
     waiting = conversation.state.execution_status.value
-    conversation.reject_pending_actions("Not now")
+    conversation.respond_to_confirmation(False, "Not now")
     return {"confirmation_active": active, "status_while_waiting": waiting}
+
+
+def _confirm_then_approve(conversation: BaseConversation) -> dict[str, Any]:
+    conversation.set_confirmation_policy(AlwaysConfirm())
+    conversation.send_message("Plan, then answer.")
+    conversation.run()
+    waiting = conversation.state.execution_status.value
+    returned = conversation.respond_to_confirmation(True)
+    return {"status_while_waiting": waiting, "returned": returned}
+
+
+def _confirm_then_reject_pending_actions(
+    conversation: BaseConversation,
+) -> dict[str, Any]:
+    conversation.set_confirmation_policy(AlwaysConfirm())
+    conversation.send_message("Plan, then answer.")
+    conversation.run()
+    conversation.reject_pending_actions("Not now")
+    return {}
 
 
 def _ask_and_title(conversation: BaseConversation) -> dict[str, Any]:
@@ -399,9 +419,19 @@ SCENARIOS: dict[str, Scenario] = {
                 "set_confirmation_policy",
                 "confirmation_policy_active",
                 "is_confirmation_mode_active",
-                "reject_pending_actions",
+                "respond_to_confirmation",
             }
         ),
+    ),
+    "confirm_then_approve": Scenario(
+        drive=_confirm_then_approve,
+        script=[_echo_call("call_1"), _reply("Done.")],
+        covers=frozenset({"respond_to_confirmation"}),
+    ),
+    "confirm_then_reject_pending_actions": Scenario(
+        drive=_confirm_then_reject_pending_actions,
+        script=[_echo_call("call_1")],
+        covers=frozenset({"reject_pending_actions"}),
     ),
     "ask_agent_and_generate_title": Scenario(
         drive=_ask_and_title,
@@ -530,6 +560,12 @@ KNOWN_DIVERGENCES: dict[str, str] = {
     "execute_tool_directly": (
         "RemoteConversation.execute_tool raises NotImplementedError by design."
     ),
+    "confirm_then_reject_pending_actions": (
+        "RemoteConversation.reject_pending_actions reaches the server only "
+        "through respond_to_confirmation, which records the caller's "
+        "rejection; LocalConversation.reject_pending_actions also serves "
+        "automatic rejections and records none."
+    ),
 }
 
 # Differences that BaseConversation documents, checked exactly: scenario ->
@@ -578,6 +614,8 @@ def _normalize(events: Sequence[Event]) -> list[tuple[Any, ...]]:
             detail = (event.tool_name, event.tool_call_id, event.rejection_reason)
         elif isinstance(event, ConversationErrorEvent):
             detail = (event.code, event.detail)
+        elif isinstance(event, ConfirmationDecisionEvent):
+            detail = (event.decision, [position.get(i) for i in event.action_ids])
         else:
             detail = None
         parent = position.get(event.parent_id) if event.parent_id else None
