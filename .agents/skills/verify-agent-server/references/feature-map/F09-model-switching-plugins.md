@@ -58,7 +58,7 @@ Routes: `POST /api/conversations/{conversation_id}/switch_profile`,
 - `F09.acp-model-live-timeout`: a live switch whose `session/set_model` round-trip outlasts `acp_prompt_timeout` is 504 with `detail` `Internal Server Error` and leaves the model unchanged.
 - `F09.reasoning-effort-native`: on a regular conversation whose model has configurable effort (DeepSeek), `GET` reports `current_effort` (the LLM's `reasoning_effort`, `high` by default) and `available_efforts` `none`, `low`, `medium`, `high`, `xhigh`; `switch_reasoning_effort` to one of them answers 200 and changes only the effort of the installed LLM (same model and `usage_id`; `GET`, `agent.llm.reasoning_effort` and `base_state.json` follow), never the saved profile it came from, also after a `switch_profile`, and the next turn runs and finishes. Same promise: `S03.switch-reasoning-effort`.
 - `F09.reasoning-effort-request`: the next model request carries the switched level (`reasoning_effort` on an `openai/o4-mini` request), and after `{"effort": null}` it carries no effort at all.
-- `F09.reasoning-effort-clear-persisted`: after `{"effort": null}` on a regular conversation, `GET` reports the effort the next request uses (none), and so does the conversation after a restart (known bug [#7572](https://github.com/OpenHands/software-agent-sdk/issues/7572): `GET` keeps reporting `high`, and after a restart the requests carry `high` again).
+- `F09.reasoning-effort-clear-persisted`: after `{"effort": null}` on a regular conversation, `GET` reports the effort the next request uses (none), and so does the conversation after a restart: the cleared value is persisted, so it does not fall back to the model's default (`high`). Same promise: `S03.switch-reasoning-effort`.
 - `F09.reasoning-effort-errors`: a level the model does not offer is 400 `Reasoning effort '<x>' is not supported for the current model. Available efforts: none, low, medium, high, xhigh` and a non-string `effort` 422, both leaving the effort unchanged; on a model without configurable effort (`current_effort` null, `available_efforts` empty) every value, `null` included, is 400 `The current model does not support configurable reasoning effort.`; an unknown conversation is 404.
 - `F09.reasoning-effort-router`: on a model-router conversation in `auto` mode `current_effort` is null, `available_efforts` empty and a switch is 400 `Pin a model route before switching reasoning effort.`; once a route is pinned they report that route's LLM, and a switch changes only the pinned route's `reasoning_effort` (the router, its other routes and the saved profile stay as they were).
 - `F09.acp-effort-native`: `switch_acp_effort` on a regular (non-ACP) conversation is 400 `switch_acp_effort is only supported for ACP conversations.`; a missing `effort` is 422 and an unknown conversation 404.
@@ -93,7 +93,8 @@ Routes: `POST /api/conversations/{conversation_id}/switch_profile`,
 - `F09.model-router-before-first-run`: a route added and pinned before the conversation's first message serves the first run, and that run's tokens are recorded under the route's `usage_id` `profile:deepseek-flash`.
 - `F09.model-router-restart`: after a restart the routes and the pinned selection are still in place and the selection can be changed again; conversations whose router a switch replaced stay plain.
 - `F09.acp-delete-teardown`: deleting an ACP conversation whose session is live ends the ACP server subprocess and every process it spawned (its whole process group), not only the process the server launched.
-- `F09.acp-resume-failure`: after a restart, when the ACP server refuses `session/load` for the saved session, the run ends in `error` with an `ACPInitError` `ConversationErrorEvent` saying `No new session was started`, `agent_state.acp_session_id` keeps the saved id and no `session/new` is sent; once the provider loads it again, the next run resumes that same session.
+- `F09.acp-resume-failure`: after a restart, when the ACP server refuses `session/load` for the saved session, the run ends in `error` with exactly one `ConversationErrorEvent`, `ACPInitError` saying `No new session was started`, `agent_state.acp_session_id` keeps the saved id and no `session/new` is sent; once the provider loads it again, the next run resumes that same session.
+- `F09.acp-startup-failure`: an ACP command that cannot be spawned ends the run in `error` with exactly one `ConversationErrorEvent`, `ACPSpawnError`; an ACP server that never answers `initialize` is relaunched once with a fresh subprocess, and after twice `acp_startup_timeout` the run ends in `error` with exactly one `ACPStartupTimeout` event whose detail names the stage and server (`ACP startup timed out after 3s during initialize (server: custom)`). Same promise: `S21.init-state` (the SDK emits one classified event; the server adds no generic one).
 
 ## How to get to it (agent POV)
 
@@ -669,25 +670,6 @@ Preconditions:
   ```
   Three requests: the first carries `reasoning_effort: low`, the one after
   the clear carries no `reasoning_effort`, the last `xhigh`.
-- **A cleared effort is what GET and a restart see (`F09.reasoning-effort-clear-persisted`), known bug #7572.**
-  An `llm-stub` conversation (no model call is needed) clears its effort,
-  then reads it back before and after a restart.
-  ```sh
-  RCS=$(control-agent-server fixture llm-stub --name qa-f09-effort-clear --step 'tool:finish:{"message":"QA_F09_CLEAR"}' --print-path)
-  RCA="{\"llm\": {\"model\": \"openai/o4-mini\", \"api_key\": \"qa-stub-key\", \"base_url\": \"$RCS/v1\", \"num_retries\": 0}, \"tools\": []}"
-  RCID=$(control-agent-server conversation start --no-autotitle --body-json "{\"agent\": $RCA}" --print-id)
-  control-agent-server api POST "/api/conversations/$RCID/switch_reasoning_effort" --json '{"effort": null}' --expect 200
-  control-agent-server api GET "/api/conversations/$RCID" --quiet --check current_effort eq null \
-    --save F09.reasoning-effort-clear-persisted/get-after-clear  # bug: checks.0.actual eq high
-  control-agent-server restart
-  control-agent-server api GET "/api/conversations/$RCID" --quiet --check current_effort eq null --save F09.reasoning-effort-clear-persisted/get-after-restart
-  ```
-  `current_effort` is null after the clear and stays null after the
-  restart, matching the request after the clear, which carries no
-  `reasoning_effort` (`F09.reasoning-effort-request`). Known bug
-  ([#7572](https://github.com/OpenHands/software-agent-sdk/issues/7572)):
-  `GET` reports `high` right after the clear, because the cleared value is
-  not persisted, and the conversation sends `high` again after a restart.
 - **Reasoning effort errors (`F09.reasoning-effort-errors`).** `EFID` (now
   on `medium`), a conversation on a model without configurable effort, and
   an unknown id.
@@ -1156,6 +1138,29 @@ Preconditions:
   All four conversations come back as switched, and the first turn after
   the restart runs on `deepseek-pro` again (its token count grows past
   `PRO1`).
+- **A cleared effort is what GET and a restart see (`F09.reasoning-effort-clear-persisted`).**
+  An `llm-stub` conversation (no model call is needed) clears its effort,
+  then reads it back before and after a restart. It runs after
+  `F09.restart-persist` because its restart unloads every conversation:
+  earlier, it would end the live ACP session of `TOID` that
+  `F09.acp-effort-live-timeout` and `F09.reasoning-effort-acp` still need
+  (a reloaded conversation stores the level for its next session and
+  answers 200 instead of timing out).
+  ```sh
+  RCS=$(control-agent-server fixture llm-stub --name qa-f09-effort-clear --step 'tool:finish:{"message":"QA_F09_CLEAR"}' --print-path)
+  RCA="{\"llm\": {\"model\": \"openai/o4-mini\", \"api_key\": \"qa-stub-key\", \"base_url\": \"$RCS/v1\", \"num_retries\": 0}, \"tools\": []}"
+  RCID=$(control-agent-server conversation start --no-autotitle --body-json "{\"agent\": $RCA}" --print-id)
+  control-agent-server api POST "/api/conversations/$RCID/switch_reasoning_effort" --json '{"effort": null}' --expect 200
+  control-agent-server api GET "/api/conversations/$RCID" --quiet --check current_effort eq null \
+    --save F09.reasoning-effort-clear-persisted/get-after-clear
+  control-agent-server restart
+  control-agent-server api GET "/api/conversations/$RCID" --quiet --check current_effort eq null --save F09.reasoning-effort-clear-persisted/get-after-restart
+  ```
+  `current_effort` is null after the clear and stays null after the
+  restart, matching the request after the clear, which carries no
+  `reasoning_effort` (`F09.reasoning-effort-request`): the persisted LLM
+  keeps an explicit `reasoning_effort: null`, so the model's default
+  (`high`) does not come back on reload.
 - **Model-router status (`F09.model-router-status`).** Save two dummy
   profiles, `qa-f09-route-a` and `qa-f09-route-b` (unreachable endpoints:
   nothing in the router bullets before `F09.model-router-run` calls a model),
@@ -1623,7 +1628,8 @@ Preconditions:
     --check agent_state.acp_session_id eq sess-1 --save F09.acp-resume-failure/refused
   control-agent-server conversation events "$RS" --kinds ConversationErrorEvent --contains 'No new session was started' \
     --expect-kind ConversationErrorEvent --full --save F09.acp-resume-failure/error-events
-  control-agent-server conversation events "$RS" --kinds ConversationErrorEvent --contains ACPInitError --expect-min 1
+  control-agent-server conversation events "$RS" --kinds ConversationErrorEvent --expect-count 1
+  control-agent-server conversation events "$RS" --kinds ConversationErrorEvent --contains ACPInitError --expect-count 1
   test "$(grep -c '^session/load$' "$FA/rs/calls")" = 1
   test "$(grep -c '^session/new$' "$FA/rs/calls")" = 1
   rm "$FA/rs/fail-load"
@@ -1635,9 +1641,10 @@ Preconditions:
   control-agent-server conversation events "$RS" --kinds MessageEvent --contains sess-2 --expect-count 0
   ```
   The restart ends the first ACP server and its child. The refused load
-  ends the run in `error` with two
-  `ConversationErrorEvent`s (`ACPInitError` from the agent and the run's
-  `RequestError`), whose detail reads `Could not resume the existing ACP
+  ends the run in `error` with one
+  `ConversationErrorEvent`, `ACPInitError` from the agent (the run adds no
+  generic backstop error when the agent already reported one), whose detail
+  reads `Could not resume the existing ACP
   session, so the agent would not see the earlier conversation. No new
   session was started. ... Provider error: [-32603] Internal error:
   {"reason": "session store locked"}` (the session id, if a provider echoes
@@ -1645,6 +1652,49 @@ Preconditions:
   the provider saw one `session/load` and no new `session/new`. The next
   message after the provider recovers loads `sess-1` again and the run
   finishes there; no `sess-2` is ever created.
+- **ACP startup failures report once (`F09.acp-startup-failure`).** Two
+  ACP conversations that never get a session: `SP` names a command that
+  does not exist; `ST` runs a stand-in that records every request and
+  answers none, with `acp_startup_timeout` 3.
+  ```sh
+  FS="$AGENT_SERVER_VERIFY_RUN/qa-f09-acp-stall"; mkdir -p "$FS"
+  cat > "$FS/stall.py" <<'PY'
+  import json, sys
+  from pathlib import Path
+  calls = Path(sys.argv[1])
+  for line in sys.stdin:
+      with calls.open("a") as f: f.write(json.loads(line).get("method", "") + "\n")
+  PY
+  SBODY=$(jq -cn '{agent_settings: {agent_kind: "acp", acp_server: "custom", acp_command: ["/nonexistent/qa-f09-acp"]}}')
+  SP=$(control-agent-server conversation start --no-autotitle --body-json "$SBODY" --prompt 'hello' --wait --until finished,error --timeout 120 --print-id)
+  control-agent-server api GET "/api/conversations/$SP" --quiet --check execution_status eq error
+  control-agent-server api GET "/api/conversations/$SP/events/search" --query kind=ConversationErrorEvent \
+    --check items len-eq 1 --check items.0.code eq ACPSpawnError --check items.0.detail contains /nonexistent/qa-f09-acp \
+    --save F09.acp-startup-failure/spawn
+  STBODY=$(jq -cn --arg s "$FS/stall.py" --arg c "$FS/calls" '{agent_settings: {agent_kind: "acp", acp_server: "custom", acp_command: ["python3", $s, $c], acp_startup_timeout: 3}}')
+  T0=$SECONDS
+  ST=$(control-agent-server conversation start --no-autotitle --body-json "$STBODY" --prompt 'hello' --wait --until finished,error --timeout 120 --print-id)
+  ELAPSED=$((SECONDS - T0)); test "$ELAPSED" -ge 6; test "$ELAPSED" -le 60
+  control-agent-server api GET "/api/conversations/$ST" --quiet --check execution_status eq error
+  control-agent-server api GET "/api/conversations/$ST/events/search" --query kind=ConversationErrorEvent \
+    --check items len-eq 1 --check items.0.code eq ACPStartupTimeout \
+    --check items.0.detail contains 'ACP startup timed out after 3s during initialize (server: custom)' \
+    --save F09.acp-startup-failure/timeout
+  test "$(grep -c '^initialize$' "$FS/calls")" = 2
+  test "$(grep -c '^session/new$' "$FS/calls" || true)" = 0
+  ```
+  The missing binary is one `ACPSpawnError` (`[Errno 2] No such file or
+  directory: '/nonexistent/qa-f09-acp'`). The silent server got two
+  `initialize` requests, one per subprocess: the first attempt timed out
+  during `initialize`, the server was relaunched once, and the second
+  attempt timed out too, so the run ended after about 6 s (twice the
+  timeout) with one `ACPStartupTimeout` whose detail reads `ACP startup
+  timed out after 3s during initialize (server: custom) waiting for the ACP
+  server to spawn, authenticate, and create/load a session`. A failure at a
+  later stage (`authenticate`, `session/new`, `session/load`) is not
+  retried. In both cases the agent's own error is the only
+  `ConversationErrorEvent`: the run's generic backstop error is added only
+  when the failed run reported nothing.
 
 ## Gotchas
 
@@ -1753,3 +1803,11 @@ Preconditions:
 - Placeholder conversations (`conversation start --placeholder-agent`) point
   at `http://127.0.0.1:9/v1`, so a run that finishes after a switch proves
   the switched model ran.
+- One ACP startup failure is one `ConversationErrorEvent` with the typed
+  code (`F09.acp-startup-failure`). Agent Canvas shows the banner of the
+  latest error, so its **Update credentials** action for `ACPAuthRequired`
+  works against this server and not against 1.72.0 or older, where a
+  generic `RequestError` followed
+  ([OpenHands/OpenHands#20357](https://github.com/OpenHands/OpenHands/issues/20357)).
+  Canvas's own readiness check before a conversation starts is
+  [OpenHands/OpenHands#18581](https://github.com/OpenHands/OpenHands/issues/18581).
