@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -110,10 +109,16 @@ class ApplyPatchExecutor(ToolExecutor[ApplyPatchAction, ApplyPatchObservation]):
 
         def write_file(path: str, content: str) -> None:
             newline = "\r\n" if path in crlf_paths else None
-            pending.append(partial(write, self._resolve_path(path), content, newline))
+            self._resolve_path(path)
+            # Resolve again when writing: a link this patch deletes first must
+            # not redirect the write to the file it pointed to.
+            pending.append(lambda: write(self._resolve_path(path), content, newline))
 
         def remove_file(path: str) -> None:
-            pending.append(self._resolve_path(path).unlink)
+            self._resolve_path(path)
+            entry = self.workspace_root / path
+            parent = self._resolve_path(str(entry.parent))
+            pending.append((parent / entry.name).unlink)
 
         try:
             msg, fuzz, commit = process_patch(
