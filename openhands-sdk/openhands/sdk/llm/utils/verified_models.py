@@ -47,9 +47,10 @@ VERIFIED_MISTRAL_MODELS = [
     "devstral-medium-2512",
 ]
 
-# Gemini 4: Argon, Carbon, Hydrogen and Neon. Pro: 3.1. Flash: 3.8 and 3.7.
-# Flash-lite: 3.5 and 3.1.
+# Gemini: Helium and 4 (Argon, Carbon, Hydrogen and Neon). Pro: 3.1.
+# Flash: 3.8 and 3.7. Flash-lite: 3.5 and 3.1.
 VERIFIED_GEMINI_MODELS = [
+    "gemini-helium",
     "gemini-4-argon",
     "gemini-4-carbon",
     "gemini-4-hydrogen",
@@ -147,6 +148,8 @@ VERIFIED_OPENROUTER_MODELS = [
     "deepseek/deepseek-chat",
     "deepseek/deepseek-v4-pro",
     "deepseek/deepseek-v4-flash",
+    "deepseek/deepseek-v4.1-flash-1214",
+    "google/gemini-helium",
     "google/gemini-4-argon",
     "google/gemini-4-carbon",
     "google/gemini-4-hydrogen",
