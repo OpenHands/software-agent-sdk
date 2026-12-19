@@ -1,26 +1,29 @@
 """Tests for MCP tool functionality with new simplified implementation."""
 
+import asyncio
 from typing import Any
-from unittest.mock import MagicMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
+import anyio
 import mcp.types
+import pytest
+from fastmcp import FastMCP
+from mcp.shared.exceptions import MCPError as McpProtocolError
 
 from openhands.sdk.llm import ImageContent, TextContent
 from openhands.sdk.mcp.client import MCPClient
 from openhands.sdk.mcp.definition import MCPToolObservation
-from openhands.sdk.mcp.tool import MCPToolDefinition, MCPToolExecutor
+from openhands.sdk.mcp.tool import (
+    MCPToolDefinition,
+    MCPToolExecutor,
+    _is_session_lost,
+)
 from openhands.sdk.tool import ToolAnnotations
-from openhands.sdk.utils.async_executor import AsyncExecutor
 
 
 class MockMCPClient(MCPClient):
-    """Mock MCPClient for testing that bypasses the complex constructor."""
-
     def __init__(self):
-        # Initialize only the fields needed for sync execution (no transport)
-        self._executor = AsyncExecutor()
-        self._closed = False
-        self._tools = []
+        super().__init__(FastMCP("test"))
 
 
 class TestMCPToolObservation:
@@ -522,3 +525,94 @@ def test_action_type_cache_serializes_get_and_evict(monkeypatch):
         t.join(5.0)
 
     assert not errors
+
+
+@pytest.mark.parametrize(
+    ("exc", "lost"),
+    [
+        (McpProtocolError(code=-32000, message="Connection closed"), True),
+        (McpProtocolError(code=-32600, message="Session not found"), False),
+        (McpProtocolError(code=-32600, message="Session terminated"), False),
+        (McpProtocolError(code=-32600, message="Invalid arguments"), False),
+        # A JSON-RPC error without its HTTP status is ambiguous.
+        (McpProtocolError(code=-32001, message="Session not found"), False),
+        (McpProtocolError(code=-32000, message="Bad Request: Session expired"), False),
+        (McpProtocolError(code=-32602, message="Invalid session id: abc"), False),
+        # -32000 is not enough on its own: the client also uses it for an SSE
+        # stream that ended without a response, and servers for plain errors.
+        (
+            McpProtocolError(
+                code=-32000, message="SSE stream ended without a response"
+            ),
+            False,
+        ),
+        (McpProtocolError(code=-32000, message="Rate limit exceeded"), False),
+        (
+            McpProtocolError(code=-32603, message="Server returned an error response"),
+            False,
+        ),
+        (anyio.ClosedResourceError(), True),
+        (ValueError("tool failed"), False),
+    ],
+)
+def test_is_session_lost(exc: Exception, lost: bool):
+    assert _is_session_lost(exc) is lost
+    wrapped = RuntimeError("wrapped")
+    wrapped.__cause__ = exc
+    assert _is_session_lost(wrapped) is lost
+
+
+@pytest.mark.asyncio
+async def test_call_tool_drops_only_the_session_that_failed(monkeypatch):
+    client = MockMCPClient()
+    async with client:
+        failed_session = client._session_state.session_task
+        send = AsyncMock(side_effect=anyio.BrokenResourceError("pipe closed"))
+        drop = AsyncMock()
+        monkeypatch.setattr(client, "call_tool_mcp", send)
+        monkeypatch.setattr(client, "_drop_failed_session", drop)
+
+        observation = await MCPToolExecutor("sample", client).call_tool(MagicMock())
+
+        assert observation.is_error
+        assert "pipe closed" in observation.text
+        send.assert_awaited_once()
+        drop.assert_awaited_once_with(failed_session)
+
+
+@pytest.mark.asyncio
+async def test_transport_error_after_dispatch_does_not_resend(monkeypatch):
+    client = MockMCPClient()
+    async with client:
+        send = AsyncMock(side_effect=RuntimeError("Client is not connected"))
+        monkeypatch.setattr(client, "call_tool_mcp", send)
+        observation = await MCPToolExecutor("sample", client).call_tool(MagicMock())
+        assert observation.is_error
+        send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_late_session_cleanup_preserves_replacement():
+    client = MockMCPClient()
+    async with client:
+        previous = client._session_state.session_task
+        assert previous is not None
+        await client._drop_failed_session(previous)
+        assert not client.is_connected()
+    async with client:
+        replacement = client._session_state.session_task
+        assert replacement is not previous
+        await client._drop_failed_session(previous)
+        assert client._session_state.session_task is replacement
+        assert await client.list_tools() == []
+
+
+@pytest.mark.asyncio
+async def test_clone_connects_while_original_is_recovering():
+    client = MockMCPClient()
+    clone = client.new()
+    async with client._recovery_lock, client._tools_refresh_lock:
+        async with asyncio.timeout(5), clone:
+            assert await clone.list_tools() == []
+            async with clone._tools_refresh_lock:
+                assert await clone._ready_for_tool_call()

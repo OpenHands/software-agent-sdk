@@ -12,8 +12,10 @@ from typing import TYPE_CHECKING, Any, Final
 if TYPE_CHECKING:
     from openhands.sdk.conversation import LocalConversation
 
+import anyio
 import mcp.types
 from litellm import ChatCompletionToolParam
+from mcp.shared.exceptions import MCPError as MCPProtocolError
 from openai.types.responses import FunctionToolParam
 from pydantic import (
     Field,
@@ -97,6 +99,37 @@ def to_camel_case(s: str) -> str:
     return "".join(word.capitalize() for word in parts if word)
 
 
+# What the MCP client reports when its transport is gone (a stdio server that
+# exited). Only this message: the same code also covers an SSE stream that
+# ended without a response, and some servers use it for ordinary errors.
+_MCP_CONNECTION_CLOSED: Final[int] = -32000
+_MCP_CONNECTION_CLOSED_MESSAGE: Final[str] = "Connection closed"
+
+
+def _is_session_lost(exc: BaseException) -> bool:
+    """Whether ``exc`` means the MCP session or its transport is gone for good.
+
+    An HTTP server that restarts forgets its sessions, and a stdio server that
+    exits closes its pipes. ``client.is_connected()`` stays true in both
+    cases, so the caller has to drop the session to get a new one.
+    """
+    seen: set[int] = set()  # a cause chain can loop back on itself
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, (anyio.ClosedResourceError, anyio.BrokenResourceError)):
+            return True
+        if isinstance(current, MCPProtocolError):
+            message = current.error.message
+            if (
+                current.code == _MCP_CONNECTION_CLOSED
+                and message == _MCP_CONNECTION_CLOSED_MESSAGE
+            ):
+                return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
 class MCPToolExecutor(ToolExecutor):
     """Executor for MCP tools."""
 
@@ -119,16 +152,27 @@ class MCPToolExecutor(ToolExecutor):
         # a server prefix.
         self.server_tool_name = server_tool_name or tool_name
 
+    async def _reconnect(self) -> None:
+        """Connect again and re-list the tools.
+
+        A new session (an HTTP server that restarted, a stdio server started
+        again) may offer different tools; the agent learns about them the same
+        way as after ``notifications/tools/list_changed``.
+        """
+        await self.client.connect()
+        from openhands.sdk.mcp.utils import _refresh_tools_on_change
+
+        try:
+            await _refresh_tools_on_change(self.client)
+        except Exception:
+            logger.warning(
+                "Failed to re-list MCP tools after reconnecting", exc_info=True
+            )
+
     @observe(name="MCPToolExecutor.call_tool", span_type="TOOL")
     async def call_tool(self, action: MCPToolAction) -> MCPToolObservation:
-        """Execute the MCP tool call using the already-connected client.
-
-        If the client's session has been lost (e.g., due to a transient
-        server error such as HTTP 503), attempt to reconnect once before
-        failing. This prevents a single transient error from permanently
-        disabling all MCP tools for the remainder of the conversation.
-        """
-        if not self.client.is_connected():
+        """Reconnect before dispatch when necessary and send the tool call once."""
+        if not await self.client._ready_for_tool_call():
             if self.client._closed:
                 return MCPToolObservation.from_text(
                     text=(
@@ -143,7 +187,7 @@ class MCPToolExecutor(ToolExecutor):
                 "attempting reconnection before failing."
             )
             try:
-                await self.client.connect()
+                await self._reconnect()
             except Exception as exc:
                 return MCPToolObservation.from_text(
                     text=(
@@ -153,11 +197,12 @@ class MCPToolExecutor(ToolExecutor):
                     is_error=True,
                     tool_name=self.tool_name,
                 )
+        session_task = self.client._session_state.session_task
         try:
             logger.debug(
                 f"Calling MCP tool {self.tool_name} with args: {action.model_dump()}"
             )
-            result: mcp.types.CallToolResult = await self.client.call_tool_mcp(
+            result = await self.client.call_tool_mcp(
                 name=self.server_tool_name, arguments=action.to_mcp_arguments()
             )
             return MCPToolObservation.from_call_tool_result(
@@ -166,6 +211,18 @@ class MCPToolExecutor(ToolExecutor):
         except Exception as e:
             error_msg = f"Error calling MCP tool {self.tool_name}: {str(e)}"
             logger.error(error_msg, exc_info=True)
+            if _is_session_lost(e) or (
+                session_task is not None
+                and session_task in self.client._expired_http_sessions
+            ):
+                # Don't retry here: the call may have run before the session
+                # was lost. Dropping the session makes the next call connect
+                # again (a new HTTP session or a new stdio process).
+                logger.info(
+                    f"MCP session for tool '{self.tool_name}' is gone; "
+                    "the next call will reconnect."
+                )
+                await self.client._drop_failed_session(session_task)
             return MCPToolObservation.from_text(
                 text=error_msg,
                 is_error=True,
