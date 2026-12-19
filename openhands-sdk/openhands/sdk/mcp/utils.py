@@ -11,11 +11,11 @@ import mcp.types
 from fastmcp.client.auth import OAuth
 from fastmcp.client.logging import LogMessage
 from fastmcp.client.messages import MessageHandler
-from fastmcp.client.transports import StreamableHttpTransport
+from fastmcp.client.transports import SSETransport, StreamableHttpTransport
 from fastmcp.mcp_config import MCPConfig as FastMCPConfig, RemoteMCPServer
 from key_value.aio.protocols import AsyncKeyValue
 from mcp.shared._httpx_utils import create_mcp_http_client
-from pydantic import ValidationError
+from pydantic import PrivateAttr, ValidationError
 
 from openhands.sdk.logger import get_logger
 from openhands.sdk.mcp.client import MCPClient, ToolsReconciledCallback
@@ -41,6 +41,10 @@ MCPOAuthFactory = Callable[
 
 # Backward-compatible callback that reports only newly added tools.
 ToolsChangedCallback = Callable[[Sequence[MCPToolDefinition]], None]
+
+# Reports an HTTP error status (400 or above) that a remote MCP server answered
+# with, as ``(server_name, status_code)``. Runs on the client's event-loop thread.
+HTTPErrorCallback = Callable[[str, int], None]
 
 
 class MCPToolProvider(Protocol):
@@ -166,12 +170,81 @@ def _origin(url: httpx2.URL) -> tuple[str, str, int | None]:
     return url.scheme, url.host, url.port or default_port
 
 
+class _ObservedRemoteMCPServer(_PackageRemoteMCPServer):
+    """A remote server whose HTTP error statuses are reported to a callback.
+
+    The MCP client does not always keep the HTTP status of a failed request:
+    on streamable HTTP a 401 or 403 reaches the caller only as a JSON-RPC
+    "Server returned an error response". A caller that needs the status, for
+    example to tell a rejected credential from an unreachable server, gets it
+    from the HTTP client instead. Headers stay bound to the configured origin
+    when the server came in as a package server.
+    """
+
+    _server_name: str = PrivateAttr(default="")
+    _on_http_error: HTTPErrorCallback | None = PrivateAttr(default=None)
+    _bind_headers_to_origin: bool = PrivateAttr(default=False)
+
+    def to_transport(self):  # type: ignore[override]
+        if self._bind_headers_to_origin:
+            transport = super().to_transport()
+        else:
+            transport = RemoteMCPServer.to_transport(self)
+        if self._on_http_error is not None and isinstance(
+            transport, (StreamableHttpTransport, SSETransport)
+        ):
+            transport.httpx_client_factory = _error_reporting_client_factory(
+                transport.httpx_client_factory,
+                self._server_name,
+                self._on_http_error,
+            )
+        return transport
+
+
+def _error_reporting_client_factory(
+    base: Callable[..., httpx2.AsyncClient] | None,
+    server_name: str,
+    on_http_error: HTTPErrorCallback,
+):
+    async def report_error_status(response: httpx2.Response) -> None:
+        if response.status_code < 400:
+            return
+        try:
+            on_http_error(server_name, response.status_code)
+        except Exception:
+            logger.warning(
+                "on_http_error callback failed for MCP server %s",
+                server_name,
+                exc_info=True,
+            )
+
+    def factory(
+        headers: dict[str, str] | None = None,
+        timeout: httpx2.Timeout | None = None,
+        auth: httpx2.Auth | None = None,
+        **kwargs: Any,
+    ) -> httpx2.AsyncClient:
+        if base is not None:
+            client = base(headers=headers, timeout=timeout, auth=auth, **kwargs)
+        else:
+            client = create_mcp_http_client(headers=headers, timeout=timeout, auth=auth)
+        hooks = client.event_hooks
+        client.event_hooks = {
+            "request": list(hooks.get("request", [])),
+            "response": [*hooks.get("response", []), report_error_status],
+        }
+        return client
+
+    return factory
+
+
 def _prepare_mcp_config(
     mcp_config: dict[str, MCPServer],
     *,
     mcp_oauth_token_storage: AsyncKeyValue | None = None,
     mcp_oauth_factory: MCPOAuthFactory | None = None,
     mcp_oauth_class: type[MCPOAuth] = MCPOAuth,
+    on_http_error: HTTPErrorCallback | None = None,
 ) -> FastMCPConfig:
     """Validate MCP config and apply explicit OpenHands runtime auth metadata.
 
@@ -201,6 +274,18 @@ def _prepare_mcp_config(
             prepared.mcpServers[server_name] = _PackageRemoteMCPServer.model_validate(
                 server.model_dump()
             )
+
+    if on_http_error is not None:
+        for server_name, server in list(prepared.mcpServers.items()):
+            if not isinstance(server, RemoteMCPServer):
+                continue
+            observed = _ObservedRemoteMCPServer.model_validate(server.model_dump())
+            observed._server_name = server_name
+            observed._on_http_error = on_http_error
+            observed._bind_headers_to_origin = isinstance(
+                server, _PackageRemoteMCPServer
+            )
+            prepared.mcpServers[server_name] = observed
 
     for server_name, server_spec in mcp_config.items():
         auth = server_spec.auth
@@ -401,6 +486,7 @@ def create_mcp_tools(
     mcp_oauth_token_storage: AsyncKeyValue | None = None,
     mcp_oauth_factory: MCPOAuthFactory | None = None,
     mcp_oauth_class: type[MCPOAuth] = MCPOAuth,
+    on_http_error: HTTPErrorCallback | None = None,
 ) -> MCPClient:
     """Create MCP tools from OpenHands-native MCP server settings.
 
@@ -418,6 +504,10 @@ def create_mcp_tools(
     ``on_tools_reconciled`` is provided, it receives the client and complete
     current tool snapshot after additions, updates, or removals. Callbacks run
     on the client's background event-loop thread and must be thread-safe.
+
+    ``on_http_error`` receives ``(server_name, status_code)`` for every HTTP
+    response of 400 or above from a remote server, also when the MCP client
+    reports the failure without its status.
     """
     mcp_config = _require_native_mcp_config(mcp_config)
     requested = mcp_config
@@ -433,6 +523,7 @@ def create_mcp_tools(
         mcp_oauth_token_storage=mcp_oauth_token_storage,
         mcp_oauth_factory=mcp_oauth_factory,
         mcp_oauth_class=mcp_oauth_class,
+        on_http_error=on_http_error,
     )
     handler = _ToolListChangedHandler(
         client=None,  # type: ignore[arg-type]
