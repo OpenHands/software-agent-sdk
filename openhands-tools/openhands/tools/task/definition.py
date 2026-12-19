@@ -280,7 +280,9 @@ class TaskToolSet(ToolDefinition[TaskAction, TaskObservation]):
         )
 
         manager = TaskManager(
-            confirmation_handler=confirmation_handler, sub_agent_scope=scope
+            confirmation_handler=confirmation_handler,
+            sub_agent_scope=scope,
+            parent_state=conv_state,
         )
         task_executor = TaskExecutor(manager=manager)
 
