@@ -9,7 +9,9 @@ from subprocess import CompletedProcess
 import pytest
 
 from openhands.tools.glob import GlobAction
+from openhands.tools.glob.definition import GlobObservation
 from openhands.tools.glob.impl import GlobExecutor, _expand_braces
+from openhands.tools.utils import _check_ripgrep_available
 
 
 def test_glob_executor_initialization():
@@ -172,6 +174,64 @@ def test_glob_executor_truncation():
         assert observation.truncated is True
 
 
+@pytest.mark.parametrize("ripgrep", [False, True], ids=["python", "ripgrep"])
+def test_continue_glob_through_final_page(tmp_path, ripgrep):
+    if ripgrep and not _check_ripgrep_available():
+        pytest.skip("ripgrep not installed")
+
+    root = tmp_path / "target"
+    for directory in ("a", "b"):
+        (root / directory).mkdir(parents=True)
+    expected = set()
+    for i in range(205):
+        filename = f"file-{i:03}.txt"
+        if i == 0 and os.name == "posix":
+            filename = "file-with\nnewline.txt"
+        path = root / ("a", "b")[i % 2] / filename
+        path.touch()
+        # Equal timestamps span both page boundaries.
+        timestamp = 1_700_000_000 + i // 150
+        os.utime(path, (timestamp, timestamp))
+        expected.add(str(path))
+    (tmp_path / "outside.txt").touch()
+
+    executor = GlobExecutor(str(tmp_path))
+    executor._ripgrep_available = ripgrep
+    action = GlobAction(pattern="*.txt", path=str(root))
+    seen = []
+    for size, next_offset in [(100, 100), (100, 200), (5, None)]:
+        page = executor(action)
+        assert not page.is_error
+        assert len(page.files) == size
+        assert page.next_offset == next_offset
+        assert page.truncated == (next_offset is not None)
+        seen.extend(page.files)
+        if page.next_offset is not None:
+            assert f"offset={page.next_offset}" in page.text
+            action = GlobAction(
+                pattern="*.txt", path=str(root), offset=page.next_offset
+            )
+        else:
+            assert "No more matching files" in page.text
+
+    assert set(seen) == expected
+    mtimes = [os.path.getmtime(path) for path in seen]
+    assert mtimes == sorted(mtimes, reverse=True)
+
+
+def test_untruncated_glob_preserves_legacy_observation(tmp_path):
+    path = tmp_path / "single.txt"
+    path.touch()
+    action = GlobAction.model_validate({"pattern": "*.txt"})
+    page = GlobExecutor(str(tmp_path))(action)
+    assert page.text == (
+        f"Found 1 file(s) matching pattern '*.txt' in '{tmp_path}':\n{path}"
+    )
+    assert page.next_offset is None
+    legacy = page.model_dump(exclude={"next_offset"})
+    assert GlobObservation.model_validate(legacy).next_offset is None
+
+
 def test_execute_with_ripgrep_exactly_100_matches_not_truncated(monkeypatch):
     """The ripgrep backend itself must not flag exactly 100 matches as truncated.
 
@@ -180,10 +240,10 @@ def test_execute_with_ripgrep_exactly_100_matches_not_truncated(monkeypatch):
     """
     with tempfile.TemporaryDirectory() as temp_dir:
         executor = GlobExecutor(working_dir=temp_dir)
-        stdout = (
-            "\n".join(str(Path(temp_dir) / f"file_{i:03d}.txt") for i in range(100))
-            + "\n"
-        )
+        paths = [Path(temp_dir) / f"file_{i:03d}.txt" for i in range(100)]
+        for path in paths:
+            path.touch()
+        stdout = b"\0".join(os.fsencode(path) for path in paths) + b"\0"
 
         def fake_run(*args, **kwargs):
             return CompletedProcess(args=args, returncode=0, stdout=stdout, stderr="")
@@ -199,10 +259,10 @@ def test_execute_with_ripgrep_101_matches_truncated(monkeypatch):
     """One more than the limit must still be truncated through the ripgrep path."""
     with tempfile.TemporaryDirectory() as temp_dir:
         executor = GlobExecutor(working_dir=temp_dir)
-        stdout = (
-            "\n".join(str(Path(temp_dir) / f"file_{i:03d}.txt") for i in range(101))
-            + "\n"
-        )
+        paths = [Path(temp_dir) / f"file_{i:03d}.txt" for i in range(101)]
+        for path in paths:
+            path.touch()
+        stdout = b"\0".join(os.fsencode(path) for path in paths) + b"\0"
 
         def fake_run(*args, **kwargs):
             return CompletedProcess(args=args, returncode=0, stdout=stdout, stderr="")

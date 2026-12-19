@@ -3,7 +3,9 @@
 # Use absolute import to avoid conflict with our local glob module
 import glob as glob_module
 import os
+import stat
 import subprocess
+from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -18,6 +20,24 @@ from openhands.tools.utils import (
     _check_ripgrep_available,
     _log_ripgrep_fallback_warning,
 )
+
+
+_PAGE_SIZE = 100
+
+
+def _page_files(paths: Iterable[str], offset: int) -> tuple[list[str], bool]:
+    # Break mtime ties by path so re-running a search returns the same pages.
+    ordered: list[tuple[int, str]] = []
+    for path in paths:
+        try:
+            info = os.stat(path)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(info.st_mode):
+            ordered.append((-info.st_mtime_ns, path))
+    ordered.sort()
+    end = offset + _PAGE_SIZE
+    return [path for _, path in ordered[offset:end]], len(ordered) > end
 
 
 def _expand_braces(pattern: str) -> list[str]:
@@ -114,12 +134,23 @@ class GlobExecutor(ToolExecutor[GlobAction, GlobObservation]):
                 )
 
             if self._ripgrep_available:
-                files, truncated = self._execute_with_ripgrep(pattern, search_path)
+                files, truncated = self._execute_with_ripgrep(
+                    pattern, search_path, action.offset
+                )
             else:
-                files, truncated = self._execute_with_glob(pattern, search_path)
+                files, truncated = self._execute_with_glob(
+                    pattern, search_path, action.offset
+                )
+
+            next_offset = action.offset + len(files) if truncated else None
 
             # Format content message
-            if not files:
+            if not files and action.offset:
+                content = (
+                    f"No more matching files for pattern '{original_pattern}' "
+                    f"in directory '{search_path}'"
+                )
+            elif not files:
                 content = (
                     f"No files found matching pattern '{original_pattern}' "
                     f"in directory '{search_path}'"
@@ -130,11 +161,13 @@ class GlobExecutor(ToolExecutor[GlobAction, GlobObservation]):
                     f"Found {len(files)} file(s) matching pattern "
                     f"'{original_pattern}' in '{search_path}':\n{file_list}"
                 )
-                if truncated:
-                    content += (
-                        "\n\n[Results truncated to first 100 files. "
-                        "Consider using a more specific pattern.]"
-                    )
+            if next_offset is not None:
+                content += (
+                    f"\n\n[More matches available. Repeat with offset={next_offset} "
+                    "and the same pattern and path.]"
+                )
+            elif action.offset and files:
+                content += "\n\n[No more matching files.]"
 
             return GlobObservation.from_text(
                 text=content,
@@ -142,6 +175,7 @@ class GlobExecutor(ToolExecutor[GlobAction, GlobObservation]):
                 pattern=original_pattern,
                 search_path=str(search_path),
                 truncated=truncated,
+                next_offset=next_offset,
             )
 
         except Exception as e:
@@ -163,64 +197,37 @@ class GlobExecutor(ToolExecutor[GlobAction, GlobObservation]):
             )
 
     def _execute_with_ripgrep(
-        self, pattern: str, search_path: Path
+        self, pattern: str, search_path: Path, offset: int = 0
     ) -> tuple[list[str], bool]:
-        """Execute glob pattern matching using ripgrep.
-
-        Args:
-            pattern: The glob pattern to match
-            search_path: The directory to search in
-
-        Returns:
-            Tuple of (file_paths, truncated) where file_paths is a list of matching files
-            and truncated is True if results were limited to 100 files
-        """  # noqa: E501
+        """Use ripgrep to discover files and return the page starting at offset."""
         search_path = search_path.resolve()
 
-        # Build ripgrep command: rg --files {path} -g {pattern} --sortr=modified
         cmd = [
             "rg",
             "--files",
+            "--null",
             str(search_path),
             "-g",
             pattern,
-            "--sortr=modified",
         ]
 
         # Execute ripgrep
         result = subprocess.run(
             cmd,
             capture_output=True,
-            text=True,
             timeout=30,
             check=False,
             env=sanitized_env(),
         )
 
-        # Parse output into file paths (ripgrep already sorted by --sortr=modified)
-        lines = []
-        if result.stdout:
-            lines = [line for line in result.stdout.strip().split("\n") if line]
-
-        # Limit to the first 100 files; truncated only if matches were actually dropped
-        truncated = len(lines) > 100
-        file_paths = [str(Path(line).resolve()) for line in lines[:100]]
-
-        return file_paths, truncated
+        names = (os.fsdecode(name) for name in result.stdout.split(b"\0") if name)
+        paths, truncated = _page_files(names, offset)
+        return [str(Path(path).resolve()) for path in paths], truncated
 
     def _execute_with_glob(
-        self, pattern: str, search_path: Path
+        self, pattern: str, search_path: Path, offset: int = 0
     ) -> tuple[list[str], bool]:
-        """Execute glob pattern matching using Python's glob module.
-
-        Args:
-            pattern: The glob pattern to match
-            search_path: The directory to search in
-
-        Returns:
-            Tuple of (file_paths, truncated) where file_paths is a list of matching files
-            and truncated is True if results were limited to 100 files
-        """  # noqa: E501
+        """Use Python glob to discover files and return the page starting at offset."""
         search_path = search_path.resolve()
 
         # Change to search directory for glob to work correctly
@@ -244,19 +251,10 @@ class GlobExecutor(ToolExecutor[GlobAction, GlobObservation]):
 
             # Convert to absolute paths without resolving symlinks and sort by
             # modification time.
-            file_paths = []
-            for match in matches:
-                abs_path = str((search_path / match).absolute())
-                if os.path.isfile(abs_path):
-                    file_paths.append((abs_path, os.path.getmtime(abs_path)))
-
-            # Sort by modification time (newest first) and extract paths
-            file_paths.sort(key=lambda x: x[1], reverse=True)
-            sorted_files = [path for path, _ in file_paths[:100]]
-
-            truncated = len(file_paths) > 100
-
-            return sorted_files, truncated
+            return _page_files(
+                (str((search_path / match).absolute()) for match in matches),
+                offset,
+            )
         finally:
             os.chdir(original_cwd)
 
