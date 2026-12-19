@@ -2498,6 +2498,7 @@ class ConversationService:
                 "id": fork_conv_id,
                 "workspace": fork_workspace,
                 "title": title,
+                "autotitle": title is None,
                 "tags": tags or {},
                 "created_at": utc_now(),
                 "updated_at": utc_now(),
