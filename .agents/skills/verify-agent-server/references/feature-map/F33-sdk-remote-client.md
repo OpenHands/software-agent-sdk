@@ -40,6 +40,7 @@ Routes: none
 - `F33.conversation-stats`: `conversation_stats` and `state.execution_status` read back the server's numbers (accumulated cost and prompt tokens of the agent's LLM).
 - `F33.conversation-stop-hook`: with a `Stop` hook that refuses the first stop (exit 2), a blocking `run()` returns only after the extra agent turn the hook forced: the server is `finished` when `run()` returns, and `state.events` already holds both stop `HookExecutionEvent`s (blocked, then allowed) and the hook's feedback, matching the server kind by kind.
 - `F33.client-tools`: `Conversation(client_tools=[ClientToolSpec(...)])` delivers the model's call to the callbacks as a typed `ClientAction_<name>` `ActionEvent`, the server acknowledges it with a `ClientToolObservation` and finishes, and a second program that attaches without `client_tools` replays those events.
+- `F33.agent-schema-metadata`: a `RemoteConversation` whose `Agent` sets `include_security_risk_prediction=False` and `include_action_summary=False` keeps both flags on the server, and the server's model requests then carry no `security_risk` or `summary` parameter in the tool schemas (built-in and client tools) and no risk-assessment section in the system prompt, while a default agent's requests carry all three.
 - `F33.conversation-streaming`: with a `stream=True` agent LLM, callbacks receive the run's `StreamingDeltaEvent` frames live and the server stores none of them.
 - `F33.conversation-token-callbacks`: `Conversation(token_callbacks=[...])` on a remote workspace calls the token callbacks with the run's streamed deltas.
 - `F33.conversation-streaming-state`: streamed deltas stay out of `state.events`, which keeps matching the server's stored events.
@@ -52,7 +53,8 @@ Routes: none
 - `F33.conversation-fork-branch`: `fork(from_event_id=..., reset_metrics=False)` returns a fork whose history ends at that event (its HEAD) with the source's stats, and `navigate_to(None)` and `navigate_to(event_id)` move the fork's HEAD without changing its events.
 - `F33.http-error-reason`: an HTTP error a `RemoteConversation` call raises stays an `httpx.HTTPStatusError` (with `.response`) and names the server's reason in `str(exc)`: the `detail` of a 404 from `fork(from_event_id=<unknown>)` and of a 422 from `set_title("")`. Known bug #7479: the message has only the status and URL.
 - `F33.conversation-plugins-tag`: `Conversation(plugins=[PluginSource(...)])` with inline URL credentials stores the `plugins` tag with the credentials masked, and the token reaches no server state.
-- `F33.conversation-confirmation`: `set_confirmation_policy(AlwaysConfirm())` makes `run()` return at `waiting_for_confirmation`; `reject_pending_actions()` records a `UserRejectObservation`, never runs the action and leaves the conversation `idle`.
+- `F33.conversation-confirmation`: `set_confirmation_policy(AlwaysConfirm())` makes `run()` return at `waiting_for_confirmation`; `reject_pending_actions()` records a `UserRejectObservation` and a `rejected` `ConfirmationDecisionEvent` naming the action, never runs the action and leaves the conversation `idle`.
+- `F33.conversation-confirm-decisions`: through `RemoteConversation`, `respond_to_confirmation(True)` records one `approved` `ConfirmationDecisionEvent` naming exactly the waiting calls, runs them and returns at `finished` with the event already in `state.events`; `respond_to_confirmation(False, reason)` records one `rejected` decision ahead of a `UserRejectObservation` per call with the reason; answers with nothing pending, an approval by plain `run()` and an ordinary run record none; `RemoteConversation.attach` reloads both decisions unchanged. The model never receives the decision. Same promise: `S13.confirm-decision-approve`, `S13.confirm-decision-reject`, `S13.confirm-decision-none`, `S13.confirm-decision-reload` (except that `RemoteConversation.reject_pending_actions` records a rejection, which `LocalConversation`'s does not).
 - `F33.conversation-pause`: `pause()` from another thread during a blocking `run()` lets the tool step in flight finish, makes `run()` return with `paused` and a `PauseEvent`, and a later `run()` resumes to `finished`.
 - `F33.conversation-interrupt`: `interrupt()` from another thread while a blocking `run()` waits on a model call makes `run()` return at once without raising, at `paused` with one `InterruptEvent` and no `PauseEvent`, and a later `run()` reaches `finished`.
 - `F33.conversation-run-timeout`: `run(timeout=...)` raises `ConversationRunError` wrapping a `TimeoutError` on time while the server keeps running, and a second `run()` joins the run in flight (the server's 409 is not an error) and returns at `finished`.
@@ -98,7 +100,7 @@ Routes: none
   `tags`, `max_iteration_per_run`; then `send_message`,
   `run(blocking=..., timeout=...)`, `pause`, `interrupt`,
   `set_confirmation_policy`, `set_security_analyzer`,
-  `reject_pending_actions`, `update_secrets`, `ask_agent`, `generate_title`,
+  `respond_to_confirmation`, `reject_pending_actions`, `update_secrets`, `ask_agent`, `generate_title`,
   `set_title`, `fork(title, tags, from_event_id, reset_metrics)`,
   `navigate_to`, `close`, and the read side `state` (`execution_status`,
   `events`, `confirmation_policy`, `security_analyzer`, `hook_config`,
@@ -928,6 +930,69 @@ Preconditions:
   the run finishes. A fresh process that never declared the tool replays the
   same action, typed, through both attach paths (the SDK registers the specs
   the server persisted before syncing events).
+- **Tool-schema metadata opt-out (`F33.agent-schema-metadata`).** Two
+  conversations, each with the same client tool, on two `llm-stub`
+  providers that answer `finish` at once: one agent with the defaults, one
+  with `Agent(include_security_risk_prediction=False, include_action_summary=False)`.
+  The stubs' request logs show the tool schemas and system prompt the server
+  sent to the model.
+  ```sh
+  META_ON=$(control-agent-server fixture llm-stub --name qa-f33-meta-on --step 'tool:finish:{"message":"qa-f33 meta on"}' --print-path)
+  META_OFF=$(control-agent-server fixture llm-stub --name qa-f33-meta-off --step 'tool:finish:{"message":"qa-f33 meta off"}' --print-path)
+  control-agent-server exec --env PYTHONPATH="$F33" --env META_ON="$META_ON" --env META_OFF="$META_OFF" \
+    --save F33.agent-schema-metadata/probe -- .venv/bin/python - <<'PY'
+  import os
+  import f33
+  from pydantic import SecretStr
+  from openhands.sdk import LLM, Agent, Conversation, Tool
+  from openhands.sdk.tool.client_tool import ClientToolSpec
+  from openhands.tools.terminal import TerminalTool
+
+  spec = ClientToolSpec(name="qa_f33_meta", description="Show a notification (qa-f33 meta client tool).",
+                        parameters={"type": "object", "properties": {"message": {"type": "string"}}, "required": ["message"]})
+
+  def drive(name, stub, **flags):
+      llm = LLM(usage_id="qa-f33", model="openai/qa-stub", base_url=os.environ[stub] + "/v1",
+                api_key=SecretStr("qa-stub"), num_retries=0)
+      agent = Agent(llm=llm, tools=[Tool(name=TerminalTool.name)], **flags)
+      conv = Conversation(agent=agent, workspace=f33.workspace(name), visualizer=None, delete_on_close=False,
+                          client_tools=[spec])
+      conv.set_title(name)
+      conv.send_message("qa-f33 meta: call finish")
+      conv.run(timeout=120)
+      assert conv.state.execution_status.value == "finished", conv.state.execution_status
+      seen = conv.state.agent
+      return str(conv.id), seen.include_security_risk_prediction, seen.include_action_summary
+
+  on = drive("meta-on", "META_ON")
+  off = drive("meta-off", "META_OFF", include_security_risk_prediction=False, include_action_summary=False)
+  assert on[1:] == (True, True) and off[1:] == (False, False), (on, off)
+  f33.emit("meta", on=on[0], off=off[0])
+  PY
+  ON=$(jq -r .on "$F33/meta.json")
+  OFF=$(jq -r .off "$F33/meta.json")
+  control-agent-server api GET "/api/conversations/$OFF" --max-chars 300 --check agent.include_security_risk_prediction eq false \
+    --check agent.include_action_summary eq false --save F33.agent-schema-metadata/off
+  control-agent-server api GET "/api/conversations/$ON" --max-chars 300 --check agent.include_security_risk_prediction eq true \
+    --check agent.include_action_summary eq true --save F33.agent-schema-metadata/on
+  SCHEMA='[.body.tools[] | select(.function.name == "terminal") | .function.parameters.properties | has("security_risk"), has("summary")]
+    + [.body.tools[] | select(.function.name == "qa_f33_meta") | .function.parameters.properties | has("message"), has("summary")]
+    + [.body.messages[0].content | tostring | contains("<SECURITY_RISK_ASSESSMENT>")]'
+  test "$(head -n 1 "$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f33-meta-on.jsonl" | jq -c "$SCHEMA")" = '[true,true,true,true,true]'
+  test "$(head -n 1 "$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f33-meta-off.jsonl" | jq -c "$SCHEMA")" = '[false,false,true,false,false]'
+  control-agent-server conversation events "$ON" --kinds SystemPromptEvent --contains SECURITY_RISK_ASSESSMENT --expect-count 1
+  control-agent-server conversation events "$OFF" --kinds SystemPromptEvent --contains SECURITY_RISK_ASSESSMENT --expect-count 0
+  control-agent-server conversation events "$OFF" --kinds SystemPromptEvent --expect-count 1
+  ```
+  Both runs finish and `state.agent` (and the server's `GET`) keep the
+  flags. The default agent's first model request gives `terminal` the
+  `security_risk` and `summary` parameters, the client tool `summary` beside
+  its own `message`, and carries the `<SECURITY_RISK_ASSESSMENT>`
+  system-prompt section; the opted-out agent's request has neither
+  parameter on `terminal`, only `message` on the client tool and no such
+  section, and its stored
+  `SystemPromptEvent` has none either. `F08.schema-opt-out` drives the
+  same flags through REST.
 - **Streamed tokens (`F33.conversation-streaming`).** An agent LLM with
   `stream=True`, a token callback, and an event callback that keeps
   `StreamingDeltaEvent` frames. The token and `state.events` outcomes are
@@ -1394,11 +1459,74 @@ Preconditions:
   control-agent-server conversation events "$CONF" --kinds UserRejectObservation --contains 'qa-f33 rejected' --expect-count 1 \
     --save F33.conversation-confirmation/reject
   control-agent-server conversation events "$CONF" --kinds ObservationEvent --expect-count 0
+  control-agent-server conversation events "$CONF" --kinds ConfirmationDecisionEvent --contains '"rejected"' --expect-count 1 \
+    --save F33.conversation-confirmation/decision
   test ! -e "$F33/confirm/qa-f33-confirm.txt"
   ```
   `run()` returns at `waiting_for_confirmation` with the action pending; the
-  rejection is recorded with its reason, nothing executed, and the
+  rejection is recorded with its reason and as one `rejected`
+  `ConfirmationDecisionEvent` (the SDK's `reject_pending_actions` posts
+  to the server's `respond_to_confirmation` route), nothing executed, and the
   conversation is `idle`.
+- **Recorded confirmation decisions (`F33.conversation-confirm-decisions`).**
+  The verify-sdk program `S13/confirmation_decisions.py` in `remote` mode
+  drives the scenarios of `S13.confirm-decision-*` through
+  `RemoteConversation` on this server, one `llm-stub` per scenario with the
+  same steps as its local script: two parallel calls approved with
+  `respond_to_confirmation(True)` (then an accept and a reject with nothing
+  pending), two calls rejected with a reason (then a second reject and
+  `run()`), an ordinary run, an approval by plain `run()`,
+  `reject_pending_actions`, and `attach` to the first two.
+  ```sh
+  DFIN='tool:finish:{"message":"qa-f33 decisions"}'
+  D1=$(control-agent-server fixture llm-stub --name qa-f33-dec-approve --print-path \
+    --step 'tools:[{"tool":"terminal","args":{"command":"echo a > a.txt"}},{"tool":"terminal","args":{"command":"echo b > b.txt"}}]' --step "$DFIN")
+  D2=$(control-agent-server fixture llm-stub --name qa-f33-dec-reject --print-path \
+    --step 'tools:[{"tool":"terminal","args":{"command":"rm -rf victim"}},{"tool":"terminal","args":{"command":"echo r > r.txt"}}]' --step "$DFIN")
+  D3=$(control-agent-server fixture llm-stub --name qa-f33-dec-plain --print-path \
+    --step 'tool:terminal:{"command":"echo plain > plain.txt"}' --step "$DFIN")
+  D4=$(control-agent-server fixture llm-stub --name qa-f33-dec-run --print-path \
+    --step 'tool:terminal:{"command":"echo ran > ran.txt"}' --step "$DFIN")
+  D5=$(control-agent-server fixture llm-stub --name qa-f33-dec-rp --print-path \
+    --step 'tool:terminal:{"command":"echo rp > rp.txt"}' --step "$DFIN")
+  control-agent-server exec --timeout 600 --tail-chars 30000 --env OPENHANDS_SUPPRESS_BANNER=1 --env QA_DECISIONS_DIR="$F33/decisions" \
+    --env PYTHONPATH=.agents/skills/verify-sdk/programs --save F33.conversation-confirm-decisions/program \
+    -- .venv/bin/python .agents/skills/verify-sdk/programs/S13/confirmation_decisions.py remote "$D1" "$D2" "$D3" "$D4" "$D5" \
+    | jq -r .stdout_tail | grep '^{"ok"' | tail -n 1 > "$F33/decisions.json"
+  control-agent-server assert --json "$F33/decisions.json" \
+    --check approve.status_waiting eq waiting_for_confirmation --check approve.pending eq 2 \
+    --check approve.decisions len-eq 1 --check approve.decisions.0.decision eq approved --check approve.decisions.0.source eq user \
+    --check approve.decisions.0.covers_pending eq true --check approve.decision_before_observations eq true \
+    --check approve.ran eq true --check approve.files len-eq 2 --check approve.status eq finished \
+    --check approve.nothing_pending_new_decisions eq 0 --check approve.nothing_pending_rejections eq 0 \
+    --check reject.status eq idle --check reject.decisions len-eq 1 --check reject.decisions.0.decision eq rejected \
+    --check reject.decisions.0.covers_pending eq true --check reject.decision_before_rejections eq true \
+    --check reject.rejections len-eq 2 --check reject.rejections.0.reason eq "QA_S13 not safe" \
+    --check reject.rejections_cover_pending eq true --check reject.duplicate_new_decisions eq 0 \
+    --check reject.duplicate_new_rejections eq 0 --check reject.final eq finished --check reject.victim_kept eq true \
+    --check none.plain.status eq finished --check none.plain.decisions eq 0 --check none.run_approve.ran eq true \
+    --check none.run_approve.decisions eq 0 --check none.reject_pending.status eq idle \
+    --check none.reject_pending.decisions len-eq 1 --check none.reject_pending.decisions.0.decision eq rejected \
+    --check none.reject_pending.decisions.0.covers_pending eq true --check none.reject_pending.ran eq false \
+    --check reload.approve.same eq true --check reload.reject.same eq true
+  DA=$(jq -r .approve.cid "$F33/decisions.json")
+  DR=$(jq -r .reject.cid "$F33/decisions.json")
+  control-agent-server api GET "/api/conversations/$DA/events/search" --query kind=ConfirmationDecisionEvent \
+    --check items len-eq 1 --check items.0.decision eq approved --check items.0.action_ids len-eq 2 \
+    --save F33.conversation-confirm-decisions/approved
+  control-agent-server api GET "/api/conversations/$DR/events/search" --query kind=ConfirmationDecisionEvent \
+    --check items len-eq 1 --check items.0.decision eq rejected --check items.0.action_ids len-eq 2 \
+    --save F33.conversation-confirm-decisions/rejected
+  tail -n 1 "$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f33-dec-approve.jsonl" \
+    | jq -c '{roles: [.body.messages[].role]}' | control-agent-server assert --check roles len-eq 5 --check roles.4 eq tool
+  ```
+  Every field matches the local run of `S13.confirm-decision-*` except
+  `reject_pending_actions`, which here records one `rejected` decision
+  covering the waiting call (it is a `respond_to_confirmation` request to
+  the server). The server's own history holds the same approval and
+  rejection, each naming both calls, and the approve stub's second request
+  (`system`, `user`, `assistant`, `tool`, `tool`) carries nothing for the
+  decision.
 - **Pause a blocking run (`F33.conversation-pause`).** `run()` blocks in a
   thread; the main thread pauses once the agent's first action arrives.
   ```sh
