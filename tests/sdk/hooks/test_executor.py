@@ -126,6 +126,18 @@ class TestHookExecutor:
         assert result.blocked
         assert result.reason is None
 
+    def test_null_additional_context_is_not_stringified(self, executor, sample_event):
+        hook = HookDefinition(
+            command=python_command(
+                "import json; print(json.dumps({'additionalContext': None}))"
+            )
+        )
+
+        result = executor.execute(hook, sample_event)
+
+        assert result.success
+        assert result.additional_context is None
+
     def test_execute_environment_variables(self, executor, sample_event, tmp_path):
         """Test that environment variables are set correctly."""
         hook = HookDefinition(
