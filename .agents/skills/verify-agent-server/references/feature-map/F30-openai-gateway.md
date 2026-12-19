@@ -10,7 +10,8 @@ the agent runs in its conversation container. The gateway waits for the run
 to finish and returns the agent's
 final answer as an OpenAI object. Model ids are `openhands_<llm-profile-name>`,
 one per saved profile. The session key works as `X-Session-API-Key` or as
-`Authorization: Bearer`. The `X-OpenHands-ServerConversation-ID` response
+`Authorization: Bearer`, and so does a signed `api`-scope JWT when public
+keys are configured (F02). The `X-OpenHands-ServerConversation-ID` response
 header names the conversation behind each answer, and sending it back on a
 chat completion continues that conversation.
 
@@ -24,6 +25,7 @@ Routes: `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/responses`, `PO
 
 - `F30.models-list`: `GET /v1/models` lists one `{"id": "openhands_<profile>", "object": "model", "created": 0, "owned_by": "openhands"}` per saved LLM profile, sorted by id, and follows renames and deletes of profiles at once.
 - `F30.auth-bearer-or-header`: with session keys configured, all three routes accept the key as `Authorization: Bearer` or as `X-Session-API-Key`, and answer 401 `Unauthorized` to a missing or wrong key before the body is validated, while `/api/*` still refuses Bearer.
+- `F30.auth-jwt`: on a server with public keys configured (`OH_AUTH_PUBLIC_KEYS_N_*`), all three routes accept a signed `api`-scope JWT as `Authorization: Bearer`, beside the session key; an expired token, a wrong audience or an `init`-scope token gets 401 `Unauthorized` on all three, before the body is validated.
 - `F30.auth-open-without-keys`: a server with no session keys serves `/v1` without any credential and with any Bearer value.
 - `F30.chat-basic`: `POST /v1/chat/completions` on a real model returns a `chat.completion` whose single choice carries the agent's final answer with `finish_reason` `stop`, echoes the model, reports usage, and names a new finished conversation in `X-OpenHands-ServerConversation-ID`.
 - `F30.inner-gateway-run`: the inner gateway route runs a new user turn on an existing conversation and returns its final text and token use.
@@ -42,13 +44,18 @@ Routes: `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/responses`, `PO
 - `F30.chat-reuse-paused`: a chat completion that continues a conversation resting in `paused` (after an interrupt) answers 200 with its own turn's answer and the conversation header, and the turn's user message is stored once.
 - `F30.chat-agent-tools`: the agent runs its own tools in the server workspace (a file appears there), the answer carries no `tool_calls`, and the client's `tools`/`tool_choice` are ignored.
 - `F30.chat-input-errors`: bad chat input fails before any conversation exists: 400 without a user message or with a bad content part, 404 for a model without the `openhands_` prefix or an unknown profile, 400 for an invalid profile name, 422 for schema errors.
+- `F30.corrupt-settings-409`: with an unparsable `settings.json`, a new chat completion and a responses call answer 409 `Settings file is corrupted or encrypted with a different key` instead of building a conversation from default settings, and no conversation is created; `GET /v1/models` still lists the profiles, and the same call succeeds once the file is restored.
 - `F30.observability-headers`: `X-OpenHands-Observability-*` headers are stored on the new conversation (chat and responses); invalid values are 422 before anything runs.
 - `F30.chat-run-error-500`: a run that ends in `error` answers 500 with the rewritten body (`exception` `500: Agent run ended with status: error`), without the conversation header, and leaves the conversation in `error`.
 - `F30.chat-confirmation-409`: with confirmation mode saved in the settings, a new conversation that stops `waiting_for_confirmation` answers 409 at once.
+- `F30.chat-settings-budget`: a new gateway conversation gets the saved `conversation_settings.max_budget_per_run` as its `max_budget_per_run` (no limit while the setting is `null`). Same promise: `S19.conversation-budget`.
 - `F30.chat-reuse-confirmation`: a continued conversation that stops `waiting_for_confirmation` also answers 409 within seconds, like a new one.
 - `F30.chat-run-limit-429`: when `max_concurrent_runs` is full a new gateway conversation is refused with 429 and nothing is created; the same request succeeds once a slot is free.
 - `F30.chat-reuse-run-limit-429`: on a continued conversation a 429 also leaves nothing behind, so a client retry is safe.
 - `F30.chat-timeout-504`: a run longer than the fixed 120 s answers 504 `Agent run timed out`, and the run keeps going server-side.
+- `F30.chat-timeout-no-retry`: the official OpenAI Python client with its default retries sends a run that outlives the gateway's 120 s exactly once: the post-send 504 carries `X-Should-Retry: false` and the conversation id, the client raises `InternalServerError` (504) after one HTTP request, and the conversation holds one user message and one model call.
+- `F30.inner-gateway-presend-504`: an inner gateway turn that cannot start before its 120 s deadline (the conversation's direct run is still going) answers 504 `Agent run timed out` with `X-Should-Retry: true` and no conversation header, and saves no message.
+- `F30.inner-gateway-no-sender`: the inner gateway route refuses a body with `sender_conversation_id` with 422 `A gateway turn is not sent by another conversation` before running anything.
 - `F30.responses-basic`: `POST /v1/responses` on a real model returns a completed `response` with one `output_text` message equal to the agent's final answer, echoes `instructions` and `metadata`, and puts the instructions in the system suffix.
 - `F30.responses-stateless-replay`: every responses call is a new conversation (the conversation header is ignored); replayed items become one user message wrapped in `<message role="...">` markers, and developer items go to the system suffix.
 - `F30.responses-errors`: `stream`, `store: true` and `previous_response_id` are 400 before anything else is checked, bad input is 400 or 422, an unknown model 404, and nothing is created.
@@ -59,7 +66,7 @@ Routes: `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/responses`, `PO
 - REST: `GET /v1/models`, `POST /v1/chat/completions` (JSON, or simulated
   SSE with `stream: true`) and `POST /v1/responses`, mounted outside `/api`
   with their own auth dependency (`check_openai_api_key` in
-  `openai/router.py`). Request headers: `Authorization: Bearer <key>` or
+  `openai/router.py`). Request headers: `Authorization: Bearer <key or api-scope JWT>` or
   `X-Session-API-Key`, `X-OpenHands-ServerConversation-ID` (chat only),
   `X-OpenHands-Observability-Span-Name`, `-Tags`, `-Metadata` and
   `-Parent-Span-Context`. Response header: `X-OpenHands-ServerConversation-ID`
@@ -192,6 +199,46 @@ control-agent-server api GET /api/settings --check conversation_settings.confirm
   Every call gets past auth (the chat and responses calls reach the profile
   lookup and 404); the new server has no profiles, so the list is empty. The
   trap stops the second server even when a check fails.
+- **Signed bearer tokens (`F30.auth-jwt`).** A second server launched
+  trusting one EC P-384 key made with `jwt key` (`qa-f30`, the same kind of
+  key as `F02.jwt-bearer`); `jwt token` mints an ES384 token with
+  `scope: api` and a five-minute lifetime, and variants that change one
+  claim.
+  ```sh
+  control-agent-server jwt key qa-f30
+  J=$(control-agent-server launch --new --name f30-jwt --jwt-key qa-f30 --print-run)
+  trap 'control-agent-server stop --run "$J" >/dev/null || true' EXIT
+  TOK=$(control-agent-server jwt token qa-f30 --print)
+  control-agent-server api GET /v1/models --run "$J" --jwt "$TOK" --expect 200 \
+    --check object eq list --check data len-eq 0 --save F30.auth-jwt/models
+  control-agent-server api POST /v1/chat/completions --run "$J" --jwt "$TOK" \
+    --json '{"model": "openhands_qa-f30-missing", "messages": [{"role": "user", "content": "x"}]}' \
+    --expect 404 --check detail eq "Profile 'qa-f30-missing' not found" --save F30.auth-jwt/chat
+  control-agent-server api POST /v1/responses --run "$J" --jwt "$TOK" \
+    --json '{"model": "openhands_qa-f30-missing", "input": "x"}' --expect 404
+  BAD=$(control-agent-server jwt token qa-f30 --expired --print)
+  control-agent-server api GET /v1/models --run "$J" --jwt "$BAD" --expect 401 --check detail eq Unauthorized --save F30.auth-jwt/expired
+  control-agent-server api POST /v1/chat/completions --run "$J" --jwt "$BAD" --json '{}' --expect 401 --check detail eq Unauthorized
+  control-agent-server api POST /v1/responses --run "$J" --jwt "$BAD" --json '{}' --expect 401 --check detail eq Unauthorized
+  BAD=$(control-agent-server jwt token qa-f30 --audience qa-other-audience --print)
+  control-agent-server api GET /v1/models --run "$J" --jwt "$BAD" --expect 401 --check detail eq Unauthorized --save F30.auth-jwt/wrong-aud
+  control-agent-server api POST /v1/chat/completions --run "$J" --jwt "$BAD" --json '{}' --expect 401 --check detail eq Unauthorized
+  control-agent-server api POST /v1/responses --run "$J" --jwt "$BAD" --json '{}' --expect 401 --check detail eq Unauthorized
+  BAD=$(control-agent-server jwt token qa-f30 --scope init --print)
+  control-agent-server api GET /v1/models --run "$J" --jwt "$BAD" --expect 401 --check detail eq Unauthorized --save F30.auth-jwt/init-scope
+  control-agent-server api POST /v1/chat/completions --run "$J" --jwt "$BAD" --json '{}' --expect 401 --check detail eq Unauthorized
+  control-agent-server api POST /v1/responses --run "$J" --jwt "$BAD" --json '{}' --expect 401 --check detail eq Unauthorized
+  control-agent-server api GET /v1/models --run "$J" --auth bearer --expect 200
+  control-agent-server api GET /v1/models --run "$J" --auth none --expect 401
+  control-agent-server stop --run "$J"
+  unset TOK BAD
+  ```
+  The `api`-scope token gets past auth on every route (the model list is
+  empty because the new server has no profiles; chat and responses reach
+  the profile lookup and 404), and the session key keeps working as Bearer
+  beside it. An expired token, a token for another audience and an
+  `init`-scope token are 401 `{"detail": "Unauthorized"}` on all three
+  routes, before the body is validated (an empty body is not a 422).
 - **Chat completion (`F30.chat-basic`).** One real-model call carrying a
   system and a developer message, an old exchange and a new user turn, plus
   OpenAI fields the gateway ignores. `CID` names its conversation for the
@@ -725,6 +772,36 @@ control-agent-server api GET /api/settings --check conversation_settings.confirm
   400, not 404), content parts are checked in system messages too, a model
   without the prefix or with an unknown profile is 404, a name the profile
   store refuses is 400, and schema errors are 422. The count is unchanged.
+- **Unreadable settings (`F30.corrupt-settings-409`).** Replace
+  `settings.json` with text that is not JSON, call both routes with a real
+  model, then put the file back and repeat the chat call. An `EXIT` trap
+  restores the file if a step breaks.
+  ```sh
+  S="$AGENT_SERVER_VERIFY_RUN/home/.openhands/settings.json"
+  cp -p "$S" "$F30/settings.json.bak"
+  trap 'cp -p "$F30/settings.json.bak" "$S"' EXIT
+  N0=$(control-agent-server api GET /api/conversations/count --field .)
+  printf '{not json' > "$S"
+  control-agent-server api GET /v1/models --auth bearer --expect 200 --check data.0.id eq openhands_deepseek-flash --quiet
+  control-agent-server api POST /v1/chat/completions --auth bearer \
+    --json '{"model": "openhands_deepseek-flash", "messages": [{"role": "user", "content": "Reply with the single word ok and use no tools."}]}' \
+    --expect 409 --check detail eq 'Settings file is corrupted or encrypted with a different key' --save F30.corrupt-settings-409/chat
+  control-agent-server api POST /v1/responses --auth bearer \
+    --json '{"model": "openhands_deepseek-flash", "input": "Reply with the single word ok and use no tools."}' \
+    --expect 409 --check detail eq 'Settings file is corrupted or encrypted with a different key' --save F30.corrupt-settings-409/responses
+  control-agent-server api GET /api/conversations/count --check . eq "$N0" --quiet
+  test "$(cat "$S")" = '{not json'
+  cp -p "$F30/settings.json.bak" "$S"
+  control-agent-server api POST /v1/chat/completions --auth bearer --timeout 180 \
+    --json '{"model": "openhands_deepseek-flash", "messages": [{"role": "user", "content": "Reply with the single word ok and use no tools."}]}' \
+    --expect 200 --check object eq chat.completion --check choices.0.finish_reason eq stop --save F30.corrupt-settings-409/restored
+  control-agent-server api GET /api/conversations/count --check . eq "$((N0 + 1))" --quiet
+  ```
+  Both routes refuse with 409 before any conversation exists (the count
+  is unchanged), so a broken settings file never yields a conversation
+  without the saved confirmation and security settings. The model list
+  reads only the LLM profiles and still answers. With the file restored
+  the same chat call runs a real turn and adds one conversation.
 - **Observability headers (`F30.observability-headers`).** Valid headers on
   a chat and a responses call, then invalid ones.
   ```sh
@@ -800,6 +877,36 @@ control-agent-server api GET /api/settings --check conversation_settings.confirm
   The gateway answers 409 within seconds; the conversation inherited
   `AlwaysConfirm` from the saved settings and waits with the command not run.
   The settings are restored at the end.
+- **Saved budget on new conversations (`F30.chat-settings-budget`).**
+  Save a default budget, start a gateway conversation on a stub, clear the
+  budget (restored by a trap even when the bullet fails) and start another.
+  ```sh
+  trap 'control-agent-server api PATCH /api/settings --json "{\"conversation_settings_diff\": {\"max_budget_per_run\": null}}" >/dev/null || true' EXIT
+  BUDGET=$(control-agent-server fixture llm-stub --name qa-f30-budget --step 'reply:QA_F30_BUDGET' --print-path)
+  control-agent-server llm set --profile qa-f30-budget --model openai/qa-stub --base-url "$BUDGET/v1" \
+    --no-api-key --no-validate --no-activate --num-retries 0
+  control-agent-server api PATCH /api/settings --json '{"conversation_settings_diff": {"max_budget_per_run": 0.75}}' \
+    --expect 200 --check conversation_settings.max_budget_per_run eq 0.75
+  BCID=$(control-agent-server api POST /v1/chat/completions --auth bearer --timeout 180 \
+    --json '{"model": "openhands_qa-f30-budget", "messages": [{"role": "user", "content": "QA_F30_BUDGET_1"}]}' \
+    --check choices.0.message.content eq QA_F30_BUDGET --print-header X-OpenHands-ServerConversation-ID)
+  control-agent-server api GET "/api/conversations/$BCID" --check max_budget_per_run eq 0.75 --check execution_status eq finished \
+    --quiet --save F30.chat-settings-budget/with-budget
+  control-agent-server state cat base_state.json --conversation "$BCID" --check max_budget_per_run eq 0.75 --max-chars 200
+  control-agent-server api PATCH /api/settings --json '{"conversation_settings_diff": {"max_budget_per_run": null}}' \
+    --expect 200 --check conversation_settings.max_budget_per_run eq null
+  NCID=$(control-agent-server api POST /v1/chat/completions --auth bearer --timeout 180 \
+    --json '{"model": "openhands_qa-f30-budget", "messages": [{"role": "user", "content": "QA_F30_BUDGET_2"}]}' \
+    --check choices.0.message.content eq QA_F30_BUDGET --print-header X-OpenHands-ServerConversation-ID)
+  control-agent-server api GET "/api/conversations/$NCID" --check max_budget_per_run eq null --quiet \
+    --save F30.chat-settings-budget/without-budget
+  control-agent-server api GET "/api/conversations/$BCID" --check max_budget_per_run eq 0.75 --quiet
+  ```
+  The first conversation carries the saved `0.75` in its info and its
+  persisted state; after the setting is cleared, the next one has no limit
+  while the first keeps its own: the gateway builds each request with
+  `ConversationSettings.create_request()` from the settings saved at that
+  moment.
 - **Confirmation on a continued conversation (`F30.chat-reuse-confirmation`).**
   The same settings (restored by a trap even when the bullet fails); the
   stub answers the first turn with text and the second with a command.
@@ -923,6 +1030,99 @@ control-agent-server api GET /api/settings --check conversation_settings.confirm
   The 504 arrives after 115 to 140 s with the reason in `detail`. The run
   is not cancelled: right after the 504 the conversation is still `running`
   on its single model call, so the bullet deletes it.
+- **The default OpenAI client sends a timed-out turn once (`F30.chat-timeout-no-retry`).**
+  The same hanging stub as the timeout bullet, behind its own profile, and
+  a program using `openai` with its default `max_retries` (2); an `httpx`
+  request hook counts the HTTP requests the client really sends. Two
+  minutes: the server's own timer is under test.
+  ```sh
+  SLOW_SDK=$(control-agent-server fixture llm-stub --name qa-f30-slow-sdk --step hang:170 --print-path)
+  control-agent-server llm set --profile qa-f30-slow-sdk --model openai/qa-stub --base-url "$SLOW_SDK/v1" \
+    --no-api-key --no-validate --no-activate --num-retries 0 --llm-timeout 300
+  NR_ID=$(python3 -c 'import uuid; print(uuid.uuid4())')
+  control-agent-server exec --openai --timeout 600 --expect-output QA_F30_NO_RETRY_OK --save F30.chat-timeout-no-retry/program -- \
+    .venv/bin/python - "$NR_ID" <<'PY'
+  import sys
+  import time
+
+  import openai
+  from openai import DefaultHttpxClient, OpenAI
+
+  sent = []
+  client = OpenAI(timeout=300, http_client=DefaultHttpxClient(event_hooks={"request": [sent.append]}))
+  assert client.max_retries == 2, client.max_retries
+  started = time.monotonic()
+  try:
+      client.chat.completions.create(
+          model="openhands_qa-f30-slow-sdk",
+          messages=[{"role": "user", "content": "QA_F30_NO_RETRY"}],
+          extra_headers={"X-OpenHands-ServerConversation-ID": sys.argv[1]},
+      )
+      raise SystemExit("expected a 504")
+  except openai.InternalServerError as exc:
+      headers = exc.response.headers
+      print(exc.status_code, headers.get("x-should-retry"), headers.get("x-openhands-serverconversation-id"), len(sent), round(time.monotonic() - started))
+      assert exc.status_code == 504, exc.status_code
+      assert headers.get("x-should-retry") == "false", dict(headers)
+      assert headers.get("x-openhands-serverconversation-id") == sys.argv[1], dict(headers)
+      assert len(sent) == 1, len(sent)
+  print("QA_F30_NO_RETRY_OK")
+  PY
+  control-agent-server api GET "/api/conversations/$NR_ID/events/search" --query source=user --check items len-eq 1 \
+    --check items.0.llm_message.content.0.text eq QA_F30_NO_RETRY --save F30.chat-timeout-no-retry/user-messages
+  control-agent-server api GET "/api/conversations/$NR_ID" --check execution_status eq running --quiet
+  control-agent-server sink read --name qa-f30-slow-sdk --expect-min 1 --expect-max 1
+  control-agent-server api DELETE "/api/conversations/$NR_ID" --expect 200
+  control-agent-server api DELETE /api/profiles/qa-f30-slow-sdk --expect 200
+  ```
+  The client raises `InternalServerError` with status 504,
+  `X-Should-Retry: false` and the id it chose, after one HTTP request,
+  although its default would retry a 5xx twice. The conversation holds the
+  one user message, the stub saw one model call, and the run is still
+  going, so the bullet deletes it.
+- **A turn that cannot start in time is retryable (`F30.inner-gateway-presend-504`).**
+  A conversation whose direct run hangs in its model call; the inner
+  gateway turn on it waits for that run to end and gives up at its
+  deadline without saving its message. Two minutes.
+  ```sh
+  PRE_SLOW=$(control-agent-server fixture llm-stub --name qa-f30-presend --step hang:170 --print-path)
+  PRE_AGENT="{\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key\", \"base_url\": \"$PRE_SLOW/v1\", \"num_retries\": 0, \"timeout\": 300}, \"tools\": []}"
+  PRE=$(control-agent-server conversation start --body-json "{\"agent\": $PRE_AGENT}" --no-autotitle --print-id)
+  control-agent-server api POST "/api/conversations/$PRE/events" \
+    --json '{"role":"user","content":[{"type":"text","text":"QA_F30_DIRECT"}],"run":true}' --expect 200
+  control-agent-server conversation wait "$PRE" --until running --timeout 30
+  control-agent-server sink read --name qa-f30-presend --expect-min 1
+  T0=$SECONDS
+  control-agent-server api POST "/api/conversations/$PRE/events/_gateway/run" --timeout 200 \
+    --json '{"role":"user","content":[{"type":"text","text":"QA_F30_PRESEND"}],"run":true}' \
+    --expect 504 --check detail eq 'Agent run timed out' --check-header x-should-retry eq true \
+    --check-header x-openhands-serverconversation-id missing --expect-max-ms 140000 --save F30.inner-gateway-presend-504/timeout
+  test $((SECONDS - T0)) -ge 115
+  control-agent-server api GET "/api/conversations/$PRE/events/count" --query body=QA_F30_PRESEND --check . eq 0 \
+    --save F30.inner-gateway-presend-504/no-message
+  control-agent-server api GET "/api/conversations/$PRE/events/count" --query source=user --check . eq 1
+  control-agent-server sink read --name qa-f30-presend --expect-min 1 --expect-max 1
+  control-agent-server api DELETE "/api/conversations/$PRE" --expect 200
+  ```
+  The 504 arrives after 115 to 140 s with `X-Should-Retry: true` and
+  without a conversation header; the gateway's message was never saved
+  (only the direct run's user message is in the log) and no second model
+  call was made, so a client retry is safe.
+- **No sender on a gateway turn (`F30.inner-gateway-no-sender`).** The
+  field that marks a message from another conversation, on the inner
+  route.
+  ```sh
+  NS_FROM=$(control-agent-server conversation start --no-autotitle --tools none --print-id)
+  NS_TO=$(control-agent-server conversation start --no-autotitle --tools none --print-id)
+  control-agent-server api POST "/api/conversations/$NS_TO/events/_gateway/run" \
+    --json "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"QA_F30_NS\"}],\"run\":true,\"sender_conversation_id\":\"$NS_FROM\"}" \
+    --expect 422 --check detail eq 'A gateway turn is not sent by another conversation' --save F30.inner-gateway-no-sender/refused
+  control-agent-server api GET "/api/conversations/$NS_TO/events/count" --check . eq 0
+  control-agent-server api GET "/api/conversations/$NS_TO" --check execution_status eq idle --quiet
+  control-agent-server api DELETE "/api/conversations/$NS_TO" --expect 200
+  control-agent-server api DELETE "/api/conversations/$NS_FROM" --expect 200
+  ```
+  422 at once; the target's log is still empty and it never ran.
 - **Responses (`F30.responses-basic`).** One real-model call with
   instructions, metadata and an ignored client tool. `RID` names its
   conversation.

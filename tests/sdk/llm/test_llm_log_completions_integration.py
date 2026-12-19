@@ -32,7 +32,7 @@ def test_llm_log_completions_integration_no_warnings():
             model="gpt-4o",
             api_key=SecretStr("test-key"),
             usage_id="test-log-completions-llm",
-            log_completions=True,
+            log_completions_to_file=True,
             log_completions_folder=temp_dir,
             num_retries=0,
         )
@@ -113,7 +113,7 @@ def test_llm_log_completions_with_tool_calls():
             model="gpt-4o",
             api_key=SecretStr("test-key"),
             usage_id="test-tool-calls-llm",
-            log_completions=True,
+            log_completions_to_file=True,
             log_completions_folder=temp_dir,
             num_retries=0,
         )
@@ -216,7 +216,7 @@ def _completion_with_provider_auth_header(
         model="gpt-4o",
         api_key=SecretStr("test-key"),
         usage_id="test-log-completions-headers",
-        log_completions=True,
+        log_completions_to_file=True,
         log_completions_folder=log_dir,
         extra_headers=extra_headers,
         num_retries=0,

@@ -3,14 +3,14 @@ import contextvars
 import threading
 import time
 import traceback
-from collections.abc import Callable, Mapping
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Awaitable, Callable, Iterator, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import partial
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 from uuid import UUID, uuid4
 
 from pydantic import ValidationError
@@ -23,8 +23,10 @@ from openhands.agent_server.conversation_lease import (
 )
 from openhands.agent_server.exceptions import (
     CondensationUnavailable,
+    ConversationAlreadyRunning,
     ConversationRunLimitExceeded,
     CredentialBindingActivationTooLate,
+    GoalAlreadyRunning,
     ServiceInactive,
 )
 from openhands.agent_server.managed_llm_key import register_managed_llm_key_refresh
@@ -36,6 +38,8 @@ from openhands.agent_server.models import (
 )
 from openhands.agent_server.pub_sub import PubSub, Subscriber
 from openhands.agent_server.server_details_router import update_last_execution_time
+from openhands.agent_server.title_executor import TitleExecutor
+from openhands.agent_server.utils import utc_now
 from openhands.sdk import LLM, AgentBase, Event, Message, TextContent, get_logger
 from openhands.sdk.agent import ACPAgent
 from openhands.sdk.agent.acp_agent import ACTIVITY_SIGNAL_INTERVAL
@@ -74,7 +78,11 @@ from openhands.sdk.conversation.state import (
     ConversationExecutionStatus,
     ConversationState,
 )
-from openhands.sdk.conversation.types import ConversationCallbackType
+from openhands.sdk.conversation.title_utils import generate_conversation_title
+from openhands.sdk.conversation.types import (
+    GOAL_LOOP_SENDER,
+    ConversationCallbackType,
+)
 from openhands.sdk.credential import (
     CredentialBindingError,
     CredentialNeedsReauthentication,
@@ -82,12 +90,18 @@ from openhands.sdk.credential import (
     VersionedCredentialBinding,
 )
 from openhands.sdk.event import (
+    ActionEvent,
     AgentErrorEvent,
-    ObservationBaseEvent,
+    ObservationEvent,
     ReactionEvent,
     StreamingDeltaEvent,
+    UserRejectObservation,
 )
-from openhands.sdk.event.ask_user import AskUserAnswerEvent, find_pending_ask_back
+from openhands.sdk.event.ask_user import (
+    AskUserAnswerEvent,
+    PendingAsk,
+    find_pending_ask_back,
+)
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.event.conversation_state import (
     FULL_STATE_KEY,
@@ -103,6 +117,8 @@ from openhands.sdk.mcp.config import MCPServer
 from openhands.sdk.mcp.utils import MCPToolProvider
 from openhands.sdk.security.analyzer import SecurityAnalyzerBase
 from openhands.sdk.security.confirmation_policy import ConfirmationPolicyBase
+from openhands.sdk.tool.registry import is_tool_available
+from openhands.sdk.trajectory.capture import bind_capture
 from openhands.sdk.utils.async_utils import AsyncCallbackWrapper
 from openhands.sdk.utils.cipher import Cipher
 from openhands.sdk.utils.files import atomic_write_text
@@ -117,9 +133,12 @@ INITIAL_STATE_PUSH_TIMEOUT_SECONDS = 0.5
 # How long a conversation start waits for MCP servers; slower servers' tools
 # join the agent once they are ready.
 MCP_STARTUP_BUDGET_SECONDS = 1.0
+_TITLE_CLOSE_GRACE_SECONDS = 1.0
 
 
 logger = get_logger(__name__)
+
+_T = TypeVar("_T")
 _GIT_INIT_LOCK = threading.Lock()
 
 
@@ -219,6 +238,20 @@ class RunSlot:
         self.release()
 
 
+async def _pulse_execution_activity(stop: asyncio.Event) -> None:
+    """Refresh the runtime idle timer every ``ACTIVITY_SIGNAL_INTERVAL`` while a
+    run is in flight, same throttle as the ACP/stream activity signals below.
+
+    Caller must set ``stop`` once the real work is done, not merely once an
+    ``await`` on it returns (a shielded thread-pool worker can outlive that).
+    """
+    while not stop.is_set():
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=ACTIVITY_SIGNAL_INTERVAL)
+        except TimeoutError:
+            update_last_execution_time()
+
+
 def _log_emit_failure(event_kind: str, future: "asyncio.Future[None]") -> None:
     """Log an event emission that failed inside the executor thread."""
     if future.cancelled():
@@ -295,11 +328,17 @@ class EventService:
     _gateway_run_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
     _active_gateway_runs: int = field(default=0, init=False)
     _callback_wrapper: AsyncCallbackWrapper | None = field(default=None, init=False)
+    _error_events_emitted: int = field(default=0, init=False)
     _lease: ConversationLease | None = field(default=None, init=False)
     _lease_generation: int | None = field(default=None, init=False)
     _lease_task: asyncio.Task | None = field(default=None, init=False)
     _external_lease_renewal: bool = field(default=False, init=False)
     _run_executor: ThreadPoolExecutor | None = field(default=None, init=False)
+    _title_executor: TitleExecutor | None = field(default=None, init=False)
+    _auto_title_task: asyncio.Task[None] | None = field(default=None, init=False)
+    _title_jobs: dict[asyncio.Future[Any], Future[Any]] = field(
+        default_factory=dict, init=False
+    )
     # Runs calls that may block on this conversation's state lock, which a run
     # holds across whole tool steps. On the shared default executor those
     # waiters starve lock-free work server-wide (other conversations' event
@@ -324,6 +363,9 @@ class EventService:
     _last_active_monotonic: float = field(default_factory=time.monotonic, init=False)
     # Monotonic clock of the last throttled streaming heartbeat.
     _last_stream_activity_signal: float = field(default=float("-inf"), init=False)
+    # Keeps the in-flight run's idle-timer heartbeat task (_pulse_execution_
+    # activity) referenced so asyncio cannot garbage-collect it mid-run.
+    _run_heartbeat_task: asyncio.Task | None = field(default=None, init=False)
     # Subscribers attached at startup; later ones (e.g. websockets) are external.
     _internal_subscriber_ids: set[UUID] = field(default_factory=set, init=False)
 
@@ -733,6 +775,32 @@ class EventService:
 
         return EventPage(items=items, next_page_id=next_page_id)
 
+    def _scan_sync(
+        self, take: Callable[[Iterator[Event]], _T], newest_first: bool
+    ) -> _T:
+        events = self._events_for_read()
+        total = len(events)
+        indices = range(total - 1, -1, -1) if newest_first else range(total)
+        return take(
+            event
+            for i in indices
+            if (event := self._get_searchable_event(events, i)) is not None
+        )
+
+    async def scan_events(
+        self,
+        take: Callable[[Iterator[Event]], _T],
+        *,
+        newest_first: bool = True,
+    ) -> _T:
+        """``take`` applied to the event log, read lazily in log order.
+
+        Unlike :meth:`search_events`, whose page keeps reading until it has
+        ``limit + 1`` matches, the read ends when ``take`` stops iterating, so
+        a caller that wants the latest match reads only back to it.
+        """
+        return await asyncio.to_thread(self._scan_sync, take, newest_first)
+
     async def search_events(
         self,
         page_id: str | None = None,
@@ -842,11 +910,19 @@ class EventService:
         """
         if not self._conversation:
             return
-        with self._conversation._state as state:
-            if state.execution_status != ConversationExecutionStatus.ERROR:
-                state.transition(
-                    ConversationExecutionStatus.ERROR, "run failed outside the run loop"
-                )
+        try:
+            with self._conversation._state as state:
+                if state.execution_status != ConversationExecutionStatus.ERROR:
+                    state.transition(
+                        ConversationExecutionStatus.ERROR,
+                        "run failed outside the run loop",
+                    )
+        except Exception:
+            logger.exception("Failed to mark the conversation as ERROR")
+
+    def _count_error_event(self, event: Event) -> None:
+        if isinstance(event, ConversationErrorEvent):
+            self._error_events_emitted += 1
 
     def _publish_error_event_sync(self, exc: BaseException) -> None:
         """Emit a ConversationErrorEvent so the UI sees the failure detail.
@@ -945,21 +1021,25 @@ class EventService:
         *,
         run_slot: RunSlot | None = None,
         sender: str | None = None,
+        keep_goal_loop: bool = False,
     ):
         """Append a message and, with ``run``, start a run to handle it.
 
         ``sender`` is recorded on the saved event; see
         :data:`openhands.sdk.conversation.types.CONVERSATION_SENDER_PREFIX`.
+
+        ``keep_goal_loop`` leaves an active ``/goal`` loop running, for
+        messages the server delivers rather than the user writes.
         """
         if not self._conversation:
             raise ServiceInactive()
         # A normal user message supersedes any active /goal loop in this
         # conversation. The goal loop's own messages pass _from_goal_loop=True.
-        if not _from_goal_loop:
+        if not (_from_goal_loop or keep_goal_loop):
             await self.stop_goal_loop()
         explicit_interrupt_generation = self._explicit_interrupt_generation
         if _from_goal_loop and sender is None:
-            sender = "goal"
+            sender = GOAL_LOOP_SENDER
         send_message = (
             partial(self._conversation.send_message, sender=sender)
             if sender is not None
@@ -994,21 +1074,21 @@ class EventService:
                         run_slot=run_slot,
                     )
                     self._acp_internal_rerun_requested = False
-                except ValueError as e:
-                    # run() refused. If a run is still wrapping up (its
-                    # wait_for_pending tail), the message we just appended won't
-                    # be picked up by it, so record explicit run intent for
+                except ConversationAlreadyRunning:
+                    # If a run is still wrapping up (its wait_for_pending
+                    # tail), the message we just appended won't be picked up
+                    # by it, so record explicit run intent for
                     # _run_and_publish to honor once that task clears. Tracking
                     # the request — rather than inferring it later from an IDLE
                     # status — is what keeps a deliberate run=False append, or an
                     # IDLE reached via another path, from triggering an unwanted
-                    # run. ServiceInactive is terminal and must not re-arm.
-                    if (
-                        str(e) == "conversation_already_running"
-                        and not active_acp_prompt_has_latest_message
-                    ):
+                    # run.
+                    if not active_acp_prompt_has_latest_message:
                         self._rerun_requested = True
                         self._acp_internal_rerun_requested = True
+                except ValueError:
+                    # ServiceInactive is terminal and must not re-arm.
+                    pass
                 finally:
                     self._unpin_run_session()
             else:
@@ -1027,12 +1107,28 @@ class EventService:
                         "reached. Retry POST /api/conversations/"
                         f"{self.stored.id}/run without resending the message."
                     ) from exc
-                except ValueError as e:
-                    if (
-                        str(e) == "conversation_already_running"
-                        and not active_acp_prompt_has_latest_message
-                    ):
+                except ConversationAlreadyRunning:
+                    if not active_acp_prompt_has_latest_message:
                         self._rerun_requested = True
+                except ValueError:
+                    pass
+
+    async def run_saved_message_when_free(self) -> None:
+        """Run for a message already saved, waiting for a free run slot.
+
+        For server deliveries that :meth:`send_message` saved but could not run
+        because every slot was taken (``ConversationRunLimitExceeded``): the
+        sender was told nothing and nobody would retry, so this waits for
+        capacity instead. A run that started meanwhile takes the message or is
+        re-armed for it.
+        """
+        if not self._conversation:
+            raise ServiceInactive()
+        with await RunSlot.acquire(self._run_semaphore, wait=True) as run_slot:
+            try:
+                await self.run(run_slot=run_slot)
+            except ConversationAlreadyRunning:
+                self._rerun_requested = True
 
     def _mark_running_acp_prompt_superseded_sync(self) -> tuple[bool, bool]:
         """Mark the currently running ACP prompt superseded if needed.
@@ -1145,9 +1241,7 @@ class EventService:
             def locked_on_event():
                 with conversation._state:
                     conversation._on_event(
-                        event.model_copy(
-                            update={"timestamp": datetime.now().isoformat()}
-                        )
+                        event.model_copy(update={"timestamp": utc_now().isoformat()})
                     )
 
             # Run the locked callback in an executor to ensure the event is
@@ -1165,6 +1259,37 @@ class EventService:
                 future.add_done_callback,
                 partial(_log_emit_failure, type(event).__name__),
             )
+
+    def _drop_unimportable_module_tools(self, conversation: LocalConversation) -> None:
+        """Drop resumed-agent tools whose ``tool_module_qualnames`` module is gone.
+
+        On resume the server only warns when such a module fails to import
+        ("Tool will not be available"); left in the agent, the tool would make
+        every message fail with ``KeyError`` when the agent is built (#6746).
+        """
+        module_tools = self.stored.tool_module_qualnames
+        agent = conversation.agent
+        missing = {
+            tool.name
+            for tool in agent.tools
+            if tool.name in module_tools
+            and not is_tool_available(tool.name, check_usable=False)
+        }
+        if not missing:
+            return
+        logger.warning(
+            "Conversation %s continues without tools whose modules could not "
+            "be imported: %s",
+            self.stored.id,
+            ", ".join(f"'{name}' ({module_tools[name]})" for name in sorted(missing)),
+        )
+        agent = agent.model_copy(
+            update={"tools": [t for t in agent.tools if t.name not in missing]}
+        )
+        # Keep the live and persisted agent the same object, as the SDK does.
+        with conversation._state:
+            conversation._state.agent = agent
+            conversation.agent = agent
 
     def _setup_llm_log_streaming(self, conversation: LocalConversation) -> None:
         """Configure LLM log callbacks to stream logs via events.
@@ -1438,7 +1563,7 @@ class EventService:
             plugins=self.stored.plugins,
             persistence_dir=str(self.conversations_dir),
             conversation_id=self.stored.id,
-            callbacks=[self._callback_wrapper],
+            callbacks=[self._count_error_event, self._callback_wrapper],
             token_callbacks=([_token_streaming_callback] if streaming_enabled else []),
             stream_callbacks=[_publish_stream_progress],
             max_iteration_per_run=self.stored.max_iterations,
@@ -1460,6 +1585,8 @@ class EventService:
 
         conversation.set_confirmation_policy(self.stored.confirmation_policy)
         conversation.set_security_analyzer(self.stored.security_analyzer)
+        if agent is None:
+            self._drop_unimportable_module_tools(conversation)
         # On resume the agent was unknown at construction time (loaded from
         # base_state.json), so decide token streaming now and disable it when the
         # resolved agent can't emit token callbacks.
@@ -1504,53 +1631,7 @@ class EventService:
         # the pod during long conn.prompt() calls.
         self._setup_acp_activity_heartbeat(self._conversation.agent)
 
-        # Any conversation loaded from disk with RUNNING status is stale. Active
-        # split-brain resumes are prevented earlier by the lease claim itself, so if
-        # we made it this far there is no live owner and the interrupted tool call
-        # should be surfaced back to the agent.
-        state = self._conversation.state
-        if state.execution_status == ConversationExecutionStatus.RUNNING:
-            state.transition(
-                ConversationExecutionStatus.ERROR, "stale running status on load"
-            )
-            # Crash recovery scans the full log, not the active branch: the
-            # process may have died between writing an event file and persisting
-            # the advanced HEAD, so the leaf can lag the on-disk events. (Remote
-            # branching is unsupported — #3749 — so there are no abandoned
-            # branches to exclude here anyway.)
-            unmatched_actions = ConversationState.get_unmatched_actions(state.events)
-            if unmatched_actions:
-                first_action = unmatched_actions[0]
-                # Skip if any observation-like event already exists for this
-                # tool_call_id, to avoid duplicate observations when an
-                # observation matches by tool_call_id but not action_id.
-                already_observed = any(
-                    isinstance(e, ObservationBaseEvent)
-                    and e.tool_call_id == first_action.tool_call_id
-                    for e in state.events
-                )
-                if not already_observed:
-                    # The persisted HEAD can lag this action when the process
-                    # dies after writing the event file but before autosaving
-                    # leaf_event_id. Parent the recovery result to the action
-                    # explicitly; otherwise normal tree stamping attaches it to
-                    # the stale HEAD, making the action and result siblings and
-                    # leaving an orphan tool result on the active branch.
-                    error_event = AgentErrorEvent(
-                        parent_id=first_action.id,
-                        tool_name=first_action.tool_name,
-                        tool_call_id=first_action.tool_call_id,
-                        error=(
-                            "A restart occurred while this tool was in progress. "
-                            "This may indicate a fatal memory error or system crash. "
-                            "The tool execution was interrupted and did not complete."
-                        ),
-                        classification=ErrorClassification(
-                            kind=FailureKind.INTERNAL, retryable=False
-                        ),
-                        recovery_reason="server_restart",
-                    )
-                    self._conversation._on_event(error_event)
+        await self.run_state_op(self._recover_stale_running_status)
 
         # Likewise, no goal loop survives a reload: a last goal status that is
         # still active was left by a shutdown or crash mid-loop (close() skips
@@ -1560,6 +1641,67 @@ class EventService:
 
         # Publish initial state update
         await self._publish_state_update()
+
+    def _recover_stale_running_status(self) -> None:
+        conversation = self.get_conversation()
+        state = conversation.state
+        with state:
+            if state.execution_status != ConversationExecutionStatus.RUNNING:
+                return
+
+            # HEAD may lag the latest action or sibling result after a crash.
+            parent_id = next(
+                (
+                    event.id
+                    for event in reversed(state.events)
+                    if not isinstance(
+                        event, (ConversationStateUpdateEvent, ConversationErrorEvent)
+                    )
+                ),
+                None,
+            )
+            branch = state.events.path_to_root(parent_id) if parent_id else []
+            actions = [event for event in branch if isinstance(event, ActionEvent)]
+            if actions:
+                batch_id = actions[-1].llm_batch_id
+                action_ids = {action.id for action in actions}
+                # Replayed observations can reference a replaced action ID.
+                dangling_calls = {
+                    (event.tool_call_id, event.tool_name)
+                    for event in branch
+                    if isinstance(event, (ObservationEvent, UserRejectObservation))
+                    and event.action_id not in action_ids
+                }
+                interrupted = [
+                    action
+                    for action in ConversationState.get_unmatched_actions(branch)
+                    if action.llm_batch_id == batch_id
+                    and (action.tool_call_id, action.tool_name) not in dangling_calls
+                ]
+                for action in interrupted:
+                    error_event = AgentErrorEvent(
+                        parent_id=parent_id,
+                        action_id=action.id,
+                        tool_name=action.tool_name,
+                        tool_call_id=action.tool_call_id,
+                        error=(
+                            "A restart occurred before the tool result was recorded. "
+                            "This may indicate a fatal memory error or system crash."
+                        ),
+                        classification=ErrorClassification(
+                            kind=FailureKind.INTERNAL, retryable=False
+                        ),
+                        recovery_reason="server_restart",
+                    )
+                    conversation._on_event(error_event)
+                    parent_id = error_event.id
+                if interrupted:
+                    # Each repaired pair must enter the view together.
+                    state.rebuild_view()
+
+            state.transition(
+                ConversationExecutionStatus.ERROR, "stale running status on load"
+            )
 
     def _pin_run_session(self) -> None:
         """Keep the session permit alive across a run-free continuation.
@@ -1613,6 +1755,7 @@ class EventService:
         *,
         run_slot: RunSlot | None = None,
         wait_for_capacity: bool = False,
+        approve_pending_actions: bool = False,
     ):
         """Run the conversation asynchronously in the background.
 
@@ -1623,6 +1766,13 @@ class EventService:
         subclasses) or whose agent only implements sync ``step()`` (no
         ``astep()`` override), the synchronous ``run()`` is executed
         in the thread pool as before.
+
+        With ``approve_pending_actions``, the caller's approval of the tool calls
+        waiting for confirmation is recorded once the run has a slot, so a run
+        refused as already running, for capacity, or by a pause, interrupt or
+        close that landed first records nothing. A stop that lands while the
+        approval is being recorded still wins: nothing runs, though the
+        approval, decided before that stop, stays in the history.
 
         Raises:
             ServiceInactive: If the service is inactive.
@@ -1650,7 +1800,7 @@ class EventService:
                 await self._get_execution_status()
                 == ConversationExecutionStatus.RUNNING
             ):
-                raise ValueError("conversation_already_running")
+                raise ConversationAlreadyRunning()
             if self._closing:
                 raise ServiceInactive()
             # Re-check: the status read above can yield to a late stop too.
@@ -1673,32 +1823,42 @@ class EventService:
             # yields its permit and a competitor claims it. Only the first run
             # of a chain acquires capacity; the permit is returned once the
             # whole chain (plus any pin, e.g. a live /goal loop) is done.
-            owner = self._run_session_slot
-            new_owner = owner is None
-            if owner is None:
-                owner = (
-                    run_slot.share()
-                    if run_slot is not None
-                    else await RunSlot.acquire(
-                        self._run_semaphore, wait=wait_for_capacity
-                    )
-                )
+            session = self._run_session_slot
+            if session is not None:
+                held = session.share()
+                if run_slot is not None:
+                    # A reservation offered on top of an already-held session
+                    # is redundant; return it so it is not leaked.
+                    run_slot.release()
             elif run_slot is not None:
-                # A reservation offered on top of an already-held session is
-                # redundant; return it so it is not leaked.
-                run_slot.release()
-            if (
-                self._closing
-                or self._explicit_interrupt_generation != request_generation
-            ):
-                if new_owner:
-                    owner.release()
-                return
-            if new_owner:
-                self._run_session_slot = owner
-            slot = owner.share()
+                held = run_slot.share()
+            else:
+                held = await RunSlot.acquire(
+                    self._run_semaphore, wait=wait_for_capacity
+                )
+
+            def stopped() -> bool:
+                return (
+                    self._closing
+                    or self._explicit_interrupt_generation != request_generation
+                )
+
+            # ``held`` keeps the permit alive until the run below takes its own
+            # handles, even if the session permit is returned while the
+            # approval is being recorded, and is returned on every exit.
+            with held:
+                if stopped():
+                    return
+                if approve_pending_actions:
+                    await self.run_state_op(conversation.decide_pending_actions, True)
+                    if stopped():
+                        return
+                if self._run_session_slot is None:
+                    self._run_session_slot = held.share()
+                slot = held.share()
 
             worker: asyncio.Future | None = None
+            heartbeat_stop: asyncio.Event | None = None
 
             def settle(done: asyncio.Future | None = None) -> None:
                 # Cancellation of the asyncio waiter does not stop a sync thread.
@@ -1715,7 +1875,8 @@ class EventService:
             run_generation = self._explicit_interrupt_generation
 
             async def _run_and_publish():
-                nonlocal worker
+                nonlocal worker, heartbeat_stop
+                error_events_before = self._error_events_emitted
                 try:
                     # Prefer the native async path when available so the event
                     # loop is free during LLM I/O.  Fall back to thread-pool
@@ -1741,13 +1902,42 @@ class EventService:
                     )
                     if self._explicit_interrupt_generation != run_generation:
                         return
+
+                    # A Task/Delegate dispatch blocks on a child conversation
+                    # without emitting a durable event or touching this
+                    # process's HTTP endpoints, so idle_time would otherwise
+                    # climb for the whole wait (#5384). Pulse it instead for
+                    # the life of the run.
+                    heartbeat_stop = asyncio.Event()
+                    self._run_heartbeat_task = asyncio.create_task(
+                        _pulse_execution_activity(heartbeat_stop)
+                    )
                     if has_native_arun:
-                        await conversation.arun()
+                        try:
+                            await conversation.arun()
+                        finally:
+                            # CAVEAT: on interrupt(), the CancelledError that
+                            # stops arun() stops the heartbeat here too, but
+                            # Task/Delegate have no real interrupt() (default
+                            # is a no-op), so their dispatch thread can keep
+                            # running after this. Fixing that needs a real
+                            # Task/Delegate interrupt() -- out of scope here.
+                            # On normal completion this is exact: every
+                            # dispatched tool call has already finished.
+                            heartbeat_stop.set()
                     else:
                         worker = loop.run_in_executor(
                             self._run_executor, conversation.run
                         )
                         worker.add_done_callback(settle)
+                        # Tied to the worker future itself (not the shielded
+                        # await below) so a cancellation of this coroutine
+                        # can't stop the heartbeat while the worker is still
+                        # running, mirroring settle() above. Bound to a local
+                        # so the closure can't observe heartbeat_stop being
+                        # reset to None elsewhere.
+                        stop = heartbeat_stop
+                        worker.add_done_callback(lambda _f: stop.set())
                         await asyncio.shield(worker)
                 except Exception as exc:
                     # Log the traceback as plain text, not via exc_info: the
@@ -1765,13 +1955,36 @@ class EventService:
                     # _publish_state_update() surfaces the failure instead of a
                     # misleading non-error state.
                     #
-                    # Also surface the detail to the UI (issue #16686). A
-                    # ConversationRunError means run()/arun() already emitted its
-                    # own event, so skip it there to avoid duplicating the error.
-                    if not isinstance(exc, ConversationRunError):
+                    # Also surface the detail to the UI (issue #16686), unless
+                    # the run already emitted its own ConversationErrorEvent:
+                    # run()/arun() do so before raising ConversationRunError, and
+                    # ACPAgent.init_state does so before re-raising.
+                    if (
+                        not isinstance(exc, ConversationRunError)
+                        and self._error_events_emitted == error_events_before
+                    ):
                         await self.run_state_op(self._publish_error_event_sync, exc)
+                    elif (
+                        isinstance(exc, ConversationRunError)
+                        and exc.conversation_error is None
+                    ):
+                        # run() could not record its error (e.g. the disk is
+                        # full). Notify subscribers without persisting it.
+                        await self._pub_sub(
+                            ConversationErrorEvent(
+                                source="environment",
+                                code=type(exc.original_exception).__name__,
+                                detail=str(exc.original_exception),
+                            )
+                        )
                     await self.run_state_op(self._mark_error_status_sync)
                 finally:
+                    # Backstop for exit paths that skip both branches above
+                    # (e.g. an exception before dispatch). Only force it when
+                    # no thread-pool worker is still actually running -- the
+                    # branches' own stop-setting already covers the rest.
+                    if heartbeat_stop is not None and (worker is None or worker.done()):
+                        heartbeat_stop.set()
                     settle()
                     # Wait for all pending events to be published via
                     # AsyncCallbackWrapper before publishing the final state update.
@@ -1789,8 +2002,8 @@ class EventService:
 
                     # Re-arm a run for input stranded while this task was
                     # wrapping up. A send_message(run=True) that arrived during
-                    # the wait_for_pending() tail above had its run() rejected as
-                    # "conversation_already_running" and suppressed, setting
+                    # the wait_for_pending() tail above had its run() rejected
+                    # with ConversationAlreadyRunning and suppressed, setting
                     # _rerun_requested. Honor it while the conversation is IDLE
                     # (pending input) or internally ACP-interrupted PAUSED (the
                     # old task finished its interrupt before the replacement run
@@ -1840,14 +2053,11 @@ class EventService:
                                     # token beats a 429 that would strand it.
                                     wait_for_capacity=True,
                                 )
-                            except ValueError as e:
-                                if str(e) == "conversation_already_running":
-                                    self._rerun_requested = True
-                                    self._acp_internal_rerun_requested = (
-                                        acp_internal_rerun_requested
-                                    )
-                                else:
-                                    raise
+                            except ConversationAlreadyRunning:
+                                self._rerun_requested = True
+                                self._acp_internal_rerun_requested = (
+                                    acp_internal_rerun_requested
+                                )
 
             # Create task but don't await it - runs in background
             self._run_task = asyncio.create_task(_run_and_publish())
@@ -1907,14 +2117,14 @@ class EventService:
             if self._closing:
                 raise ServiceInactive()
             if self._goal_loop_task is not None and not self._goal_loop_task.done():
-                raise ValueError("goal_already_running")
+                raise GoalAlreadyRunning()
             # _run_task first: a live run holds the state lock across its step,
             # so reading execution status would block behind it.
             if (self._run_task is not None and not self._run_task.done()) or (
                 await self._get_execution_status()
                 == ConversationExecutionStatus.RUNNING
             ):
-                raise ValueError("conversation_already_running")
+                raise ConversationAlreadyRunning()
             # Re-check after the await above: close() runs without _run_lock, so
             # it may have begun teardown meanwhile (mirrors run()'s post-status
             # _closing re-check) -- avoid spawning a task close() won't cancel.
@@ -1968,14 +2178,14 @@ class EventService:
         conversation = self._conversation
         if conversation is None:
             return
-        loop = asyncio.get_running_loop()
 
         def _snapshot_and_judge() -> GoalStep:
             # Snapshot events under the conversation lock, then judge (an LLM
             # call) with the lock released -- both on this worker thread.
             with conversation._state:
                 events = list(conversation._state.events)
-            return controller.on_run_finished(events)
+            with bind_capture(conversation):
+                return controller.on_run_finished(events)
 
         def _user(text: str) -> Message:
             return Message(role="user", content=[TextContent(text=text)])
@@ -2005,7 +2215,7 @@ class EventService:
                 with conversation._state:
                     conversation._on_event(event)
 
-            await loop.run_in_executor(None, _persist)
+            await self.run_state_op(_persist)
 
         try:
             await _emit_status(active=True, status="running")
@@ -2014,9 +2224,8 @@ class EventService:
             while True:
                 try:
                     await self.run()
-                except ValueError as e:
-                    if str(e) != "conversation_already_running":
-                        raise
+                except ConversationAlreadyRunning:
+                    pass
                 run_task = self._run_task
                 if run_task is not None:
                     await asyncio.wait({run_task})
@@ -2038,7 +2247,7 @@ class EventService:
                     # that breaks the agent out of any genuine loop). Only
                     # PAUSED/ERROR (real stop signals) terminate the goal.
                     logger.info("Goal loop continuing past stuck run")
-                step = await loop.run_in_executor(None, _snapshot_and_judge)
+                step = await self.run_state_op(_snapshot_and_judge)
                 if isinstance(step, GoalAsked):
                     # The agent asked the user (ask_user). A followup would
                     # land over the question, so stop here, resumable; the
@@ -2185,12 +2394,12 @@ class EventService:
             if self._closing:
                 raise ServiceInactive()
             if self._goal_loop_task is not None and not self._goal_loop_task.done():
-                raise ValueError("goal_already_running")
+                raise GoalAlreadyRunning()
             if (self._run_task is not None and not self._run_task.done()) or (
                 await self._get_execution_status()
                 == ConversationExecutionStatus.RUNNING
             ):
-                raise ValueError("conversation_already_running")
+                raise ConversationAlreadyRunning()
             if self._closing:  # see start_goal_loop: close() may have begun teardown
                 raise ServiceInactive()
             self._goal_loop_outcome = None
@@ -2199,15 +2408,10 @@ class EventService:
     async def respond_to_confirmation(self, request: ConfirmationResponseRequest):
         if request.accept:
             try:
-                await self.run()
-            except ValueError as e:
-                # Treat "already running" as a no-op success
-                if str(e) == "conversation_already_running":
-                    logger.debug(
-                        "Confirmation accepted but conversation already running"
-                    )
-                else:
-                    raise
+                await self.run(approve_pending_actions=True)
+            except ConversationAlreadyRunning:
+                # A no-op success.
+                logger.debug("Confirmation accepted but conversation already running")
         else:
             await self.reject_pending_actions(request.reason)
 
@@ -2235,8 +2439,15 @@ class EventService:
         ask_id: str,
         option_index: int | None = None,
         text: str | None = None,
+        *,
+        sender: str | None = None,
     ) -> AskUserAnswerEvent:
         """Record the user's answer to a pending ``ask_user`` question and run.
+
+        ``sender`` is recorded on the message that carries the answer: a
+        project's coordinator, when the user answered there, on its card
+        (see :func:`~openhands.agent_server.project_wake.pass_on_answer`).
+        The answer is the user's either way.
 
         Raises:
             ValueError: The question is not pending, or the answer is invalid.
@@ -2246,14 +2457,41 @@ class EventService:
         answer, message = await self.run_state_op(
             self._conversation.answer_ask, ask_id, option_index, text
         )
-        await self.send_message(message, run=True)
+        await self.send_message(
+            message,
+            run=True,
+            sender=sender,
+            keep_goal_loop=sender is not None,
+        )
         return answer
 
-    async def reject_pending_actions(self, reason: str):
-        """Reject all pending actions and publish updated state."""
+    def pending_ask(self, before: str | None = None) -> PendingAsk | None:
+        """The agent's unanswered ``ask_user`` question, from the event log.
+
+        With ``before``, the question that was pending just before that event
+        (the user's message or answer that closed it). Reads the log back
+        from the end only as far as the question or the user's latest message,
+        without the state lock, as :meth:`_get_agent_final_response_sync` does.
+        """
         if not self._conversation:
             raise ServiceInactive()
-        await self.run_state_op(self._conversation.reject_pending_actions, reason)
+        state = self._conversation._state
+        if before is None:
+            return find_pending_ask_back(state.walk_back())
+        walk = state.walk_back(until=before)
+        if not any(event.id == before for event in walk):
+            return None  # not on the active branch
+        events = state.events.walk_back(before)
+        next(events)  # ``before`` itself
+        return find_pending_ask_back(events)
+
+    async def reject_pending_actions(self, reason: str):
+        """Record the caller's rejection and reject all pending actions."""
+        if not self._conversation:
+            raise ServiceInactive()
+        await self.run_state_op(
+            self._conversation.decide_pending_actions, False, reason
+        )
 
     async def pause(self):
         if self._conversation:
@@ -2261,8 +2499,9 @@ class EventService:
             self._rerun_requested = False
             self._acp_internal_rerun_requested = False
             await self.run_state_op(self._conversation.pause)
-            # Publish state update after pause to ensure stats are updated
-            await self._publish_state_update()
+            # A pending pause changes no state yet; publishing would wait for the step.
+            if not self._conversation.pause_pending:
+                await self._publish_state_update()
 
     async def interrupt(self, *, internal_acp_rerun: bool = False):
         """Immediately cancel an in-flight async LLM call.
@@ -2325,17 +2564,31 @@ class EventService:
         """Update secrets in the conversation."""
         if not self._conversation:
             raise ServiceInactive()
-        profile = self.stored.launched_agent_profile
-        if profile is not None:
-            secrets = {
-                name: value
-                for name, value in secrets.items()
-                if profile.allows_secret(name)
-            }
         if CODEX_AUTH_SECRET_NAME in self.credential_bindings:
             secrets = dict(secrets)
             secrets.pop(CODEX_AUTH_SECRET_NAME, None)
+
+        stored = self.stored
+        profile = stored.launched_agent_profile
+        if profile is not None and profile.secret_refs is not None and secrets:
+            next_secret_refs = list(profile.secret_refs)
+            known_secret_refs = set(next_secret_refs)
+            for name in secrets:
+                if name not in known_secret_refs:
+                    next_secret_refs.append(name)
+                    known_secret_refs.add(name)
+            if next_secret_refs != profile.secret_refs:
+                stored = stored.model_copy(
+                    update={
+                        "launched_agent_profile": profile.model_copy(
+                            update={"secret_refs": next_secret_refs}
+                        )
+                    }
+                )
+
         await self.run_state_op(self._conversation.update_secrets, secrets)
+        if stored is not self.stored:
+            await self.save_meta(stored)
 
     async def set_confirmation_policy(self, policy: ConfirmationPolicyBase):
         """Set the confirmation policy for the conversation."""
@@ -2373,6 +2626,12 @@ class EventService:
             raise ServiceInactive()
         await self.run_state_op(self._conversation.load_plugin, plugin_ref)
 
+    async def switch_reasoning_effort(self, effort: str | None) -> None:
+        """Switch reasoning effort on a native OpenHands or ACP conversation."""
+        if self._conversation is None:
+            raise ServiceInactive()
+        await self.run_state_op(self._conversation.switch_reasoning_effort, effort)
+
     async def switch_acp_model(self, model: str) -> None:
         """Switch the model on an ACP conversation.
 
@@ -2409,9 +2668,14 @@ class EventService:
         await self._pub_sub.close_connections(code, reason)
 
     async def close(self):
+        self._closing = True
+        if self._auto_title_task is not None:
+            self._auto_title_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._auto_title_task
+            self._auto_title_task = None
         if self.bash_event_service is not None:
             await self.bash_event_service.close()
-        self._closing = True
         self._explicit_interrupt_generation += 1
         self._rerun_requested = False
         self._acp_internal_rerun_requested = False
@@ -2465,6 +2729,7 @@ class EventService:
 
         await self._pub_sub.close()
         await self._stream_pub_sub.close()
+        await self._drain_title_jobs()
         if self._conversation:
             await self.run_state_op(self._conversation.close)
             self._conversation = None
@@ -2487,22 +2752,105 @@ class EventService:
         present, registering it if needed. Then delegates to LocalConversation in an
         executor to avoid blocking the event loop.
         """
-        if not self._conversation:
+        conversation = self._conversation
+        if conversation is None:
             raise ServiceInactive()
 
         resolved_llm = llm
         if llm is not None:
             usage_id = llm.usage_id
             try:
-                resolved_llm = self._conversation.llm_registry.get(usage_id)
+                resolved_llm = conversation.llm_registry.get(usage_id)
             except KeyError:
-                self._conversation.llm_registry.add(llm)
+                conversation.llm_registry.add(llm)
                 resolved_llm = llm
 
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            None, self._conversation.generate_title, resolved_llm, max_length
+        title = await self._run_title(
+            partial(conversation.generate_title, resolved_llm, max_length),
         )
+        if title is not None:
+            return title
+
+        def fallback() -> str:
+            with conversation._state:
+                return generate_conversation_title(
+                    conversation._state.active_branch(), max_length=max_length
+                )
+
+        return await self.run_state_op(fallback)
+
+    def schedule_auto_title(
+        self, generate: Callable[[], Awaitable[str | None]]
+    ) -> None:
+        if (
+            self._closing
+            or self.stored.title is not None
+            or self._auto_title_task is not None
+        ):
+            return
+
+        async def generate_and_save() -> None:
+            try:
+                title = await generate()
+                if title and not self._closing and self.stored.title is None:
+                    await self.save_meta(
+                        self.stored.model_copy(
+                            update={"title": title, "updated_at": utc_now()}
+                        )
+                    )
+            except Exception:
+                logger.warning(
+                    "Auto-title generation failed for conversation %s",
+                    self.stored.id,
+                    exc_info=True,
+                )
+            finally:
+                self._auto_title_task = None
+
+        self._auto_title_task = asyncio.create_task(generate_and_save())
+
+    async def _run_title[R](
+        self,
+        generate: Callable[[], R],
+        *,
+        allow_queue: bool = False,
+    ) -> R | None:
+        if self._closing:
+            raise ServiceInactive()
+        if self._title_executor is None:
+            return await asyncio.get_running_loop().run_in_executor(None, generate)
+
+        def run() -> R:
+            if self._closing:
+                raise ServiceInactive()
+            return generate()
+
+        worker = await self._title_executor.try_submit(run, allow_queue=allow_queue)
+        if worker is None:
+            return None
+        future = asyncio.wrap_future(worker)
+        self._title_jobs[future] = worker
+
+        def forget(result: asyncio.Future[R]) -> None:
+            self._title_jobs.pop(result, None)
+            if not result.cancelled():
+                result.exception()
+
+        future.add_done_callback(forget)
+        try:
+            return await asyncio.shield(future)
+        except asyncio.CancelledError:
+            worker.cancel()
+            raise
+
+    async def _drain_title_jobs(self) -> None:
+        running = [
+            future for future, worker in self._title_jobs.items() if not worker.cancel()
+        ]
+        if running:
+            _, pending = await asyncio.wait(running, timeout=_TITLE_CLOSE_GRACE_SECONDS)
+            for future in pending:
+                future.cancel()
 
     async def ask_agent(self, question: str) -> str:
         """Ask the agent a simple question without affecting conversation state.
@@ -2643,6 +2991,13 @@ class EventService:
         """Seconds since the last recorded activity."""
         return time.monotonic() - self._last_active_monotonic
 
+    async def subscribe_internal(self, subscriber: Subscriber[Event]) -> UUID:
+        """:meth:`subscribe_to_events` for the server's own subscriber, which
+        does not keep the conversation from idle eviction."""
+        subscriber_id = await self.subscribe_to_events(subscriber)
+        self._internal_subscriber_ids.add(subscriber_id)
+        return subscriber_id
+
     def mark_subscription_baseline(self) -> None:
         """Snapshot the current (internal) subscribers; later ones are external."""
         self._internal_subscriber_ids = self._pub_sub.subscriber_ids()
@@ -2652,7 +3007,10 @@ class EventService:
         return bool(self._pub_sub.subscriber_ids() - self._internal_subscriber_ids)
 
     def is_idle_evictable(self) -> bool:
-        """Safe to evict only with no in-flight work and no external subscriber."""
+        """Safe to evict only with no in-flight work and no external subscriber.
+
+        In-flight work includes running conversation-scoped bash commands.
+        """
         run_active = self._run_task is not None and not self._run_task.done()
         goal_active = (
             self._goal_loop_task is not None and not self._goal_loop_task.done()
@@ -2664,6 +3022,12 @@ class EventService:
             or self._rerun_requested
             or self._acp_internal_rerun_requested
             or self.has_external_subscribers()
+            # Eviction closes the scoped bash service, which kills running
+            # commands before their final output is written.
+            or (
+                self.bash_event_service is not None
+                and self.bash_event_service.has_running_commands()
+            )
         ):
             return False
         return True

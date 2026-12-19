@@ -29,11 +29,10 @@ def test_file_agents_decrypt_profiles_with_the_conversation_cipher(
     """A workspace agent naming an encrypted profile gets the decrypted key."""
     cipher = Cipher("conversation-profile-key")
     profiles = tmp_path / "profiles"
-    LLMProfileStore(base_dir=profiles).save(
+    LLMProfileStore(base_dir=profiles, cipher=cipher).save(
         "enc",
         LLM(model="gpt-4o", api_key=SecretStr("sk-profile-secret"), usage_id="enc"),
         include_secrets=True,
-        cipher=cipher,
     )
     workspace = tmp_path / "workspace"
     agents_dir = workspace / ".agents" / "agents"

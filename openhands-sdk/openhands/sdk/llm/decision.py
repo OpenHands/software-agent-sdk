@@ -26,6 +26,7 @@ from pydantic import (
     Field,
     PrivateAttr,
     SecretStr,
+    field_validator,
     model_validator,
 )
 
@@ -40,8 +41,16 @@ from openhands.sdk.llm.exceptions import (
 )
 from openhands.sdk.llm.llm import LLM_RETRY_EXCEPTIONS
 from openhands.sdk.llm.utils.metrics import Metrics, MetricsSnapshot
+from openhands.sdk.llm.utils.provider_usage import reported_cost
 from openhands.sdk.llm.utils.retry_mixin import RetryMixin, transient_error_condition
+from openhands.sdk.llm.utils.telemetry import UsageSnapshot
 from openhands.sdk.logger import get_logger
+from openhands.sdk.trajectory.capture import (
+    capture_attempt,
+    record_request,
+    record_response,
+    record_usage,
+)
 from openhands.sdk.utils.pydantic_secrets import SecretField
 
 
@@ -159,6 +168,13 @@ class DecisionUsage(BaseModel):
     cache_read_tokens: int = 0
     cache_write_tokens: int = 0
 
+    @field_validator(
+        "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"
+    )
+    @classmethod
+    def _nonnegative_count(cls, value: int) -> int:
+        return max(0, value)
+
 
 class DecisionReply(BaseModel):
     """One provider reply in SDK types, as returned by ``DecisionModel.send``.
@@ -270,6 +286,7 @@ class DecisionModel(BaseModel, RetryMixin):
         """
 
         @self._retry_decorator()
+        @capture_attempt(self.model)
         def _one_attempt() -> DecisionResult:
             with self._observed_call(questions) as finish:
                 started = time.time()
@@ -290,6 +307,7 @@ class DecisionModel(BaseModel, RetryMixin):
         """Async :meth:`decide`."""
 
         @self._retry_decorator()
+        @capture_attempt(self.model)
         async def _one_attempt() -> DecisionResult:
             with self._observed_call(questions) as finish:
                 started = time.time()
@@ -311,14 +329,20 @@ class DecisionModel(BaseModel, RetryMixin):
         provider. Raise ``LLMRateLimitError``, ``LLMTimeoutError`` or
         ``LLMServiceUnavailableError`` for failures worth retrying.
         """
-        response = litellm_systemone(**self._litellm_kwargs(state, questions))
+        response = litellm_systemone(
+            **record_request(self._litellm_kwargs(state, questions), "decision")
+        )
+        record_response(response)
         return _reply_from_litellm(response)
 
     async def asend(
         self, state: Any, questions: Mapping[str, Question]
     ) -> DecisionReply:
         """Async :meth:`send`, used by :meth:`adecide`."""
-        response = await litellm_asystemone(**self._litellm_kwargs(state, questions))
+        response = await litellm_asystemone(
+            **record_request(self._litellm_kwargs(state, questions), "decision")
+        )
+        record_response(response)
         return _reply_from_litellm(response)
 
     def _litellm_kwargs(
@@ -406,10 +430,28 @@ class DecisionModel(BaseModel, RetryMixin):
     ) -> DecisionResult:
         response_id = uuid.uuid4().hex
         self._metrics.add_response_latency(latency, response_id)
-        cost = reply.cost if reply.cost is not None and reply.cost > 0 else None
+        charge = reported_cost(reply.cost)
+        cost = charge if charge is not None and charge > 0 else None
+        basis = (
+            "litellm_response_cost"
+            if isinstance(reply.raw_response, DecisionsResponse)
+            else "decision_reply"
+        )
         if cost is not None:
-            self._metrics.add_cost(cost)
+            self._metrics.add_cost(cost, source=basis)
         usage = reply.usage
+        record_usage(
+            UsageSnapshot(
+                prompt_tokens=usage.input_tokens,
+                completion_tokens=usage.output_tokens,
+                cache_read_tokens=usage.cache_read_tokens,
+                cache_write_tokens=usage.cache_write_tokens,
+            )
+            if usage is not None
+            else None,
+            cost,
+            cost_basis=basis if cost is not None else None,
+        )
         if usage is not None:
             self._metrics.add_token_usage(
                 prompt_tokens=usage.input_tokens,
@@ -515,7 +557,7 @@ def _reply_from_litellm(response: DecisionsResponse) -> DecisionReply:
             cache_read_tokens=usage.cached_tokens,
             cache_write_tokens=usage.cache_write_tokens,
         ),
-        cost=float(cost) if isinstance(cost, int | float) else None,
+        cost=reported_cost(cost),
         raw_response=response,
     )
 

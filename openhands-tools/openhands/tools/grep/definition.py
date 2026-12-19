@@ -27,7 +27,8 @@ class GrepAction(Action):
     path: str | None = Field(
         default=None,
         description=(
-            "The directory (absolute path) to search in. "
+            "Absolute path to a file or directory to search. "
+            "A file path limits the search to that file. "
             "Defaults to the current working directory."
         ),
     )
@@ -45,7 +46,7 @@ class GrepObservation(Observation):
 
     matches: list[str] = Field(description="List of file paths containing the pattern")
     pattern: str = Field(description="The regex pattern that was used")
-    search_path: str = Field(description="The directory that was searched")
+    search_path: str = Field(description="The file or directory that was searched")
     include_pattern: str | None = Field(
         default=None, description="The file pattern filter that was used"
     )
@@ -57,6 +58,7 @@ class GrepObservation(Observation):
 TOOL_DESCRIPTION = """Fast content search tool.
 * Searches file contents using regular expressions
 * Supports full regex syntax (eg. "log.*Error", "function\\s+\\w+", etc.)
+* Set path to a file to search only that file, or to a directory to search recursively.
 * Filter files by pattern with the include parameter (eg. "*.js", "*.{ts,tsx}")
 * Returns matching file paths sorted by modification time.
 * Only the first 100 results are returned. Consider narrowing your search with stricter regex patterns or provide path parameter if you need more results.
@@ -108,7 +110,7 @@ class GrepTool(ToolDefinition[GrepAction, GrepObservation]):
         enhanced_description = (
             f"{TOOL_DESCRIPTION}\n\n"
             f"Your current working directory is: {working_dir}\n"
-            f"When searching for content, searches are performed in this directory."
+            "Searches default to this directory when path is omitted."
         )
 
         # Initialize the parent ToolDefinition with the executor
