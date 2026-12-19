@@ -44,11 +44,16 @@ dev = [
     "pytest-forked>=1.7.5",
     "pytest-xdist>=3.6.0",
     "tabulate>=0.10.0",
-    "pyinstaller>=6.22.3",
+    { include-group = "build" },
     "streamlit>=1.68.0",
     "pytest-timeout>=2.4.0",
     "griffe[pypi]>=2.4.1",
     "sail>=0.24.0",
+]
+# Everything the agent-server image build needs beyond the runtime
+# dependencies; the image installs this group instead of dev.
+build = [
+    "pyinstaller>=6.22.3",
 ]
 
 # Ruff configuration
