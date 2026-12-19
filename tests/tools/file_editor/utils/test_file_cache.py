@@ -189,7 +189,7 @@ def test_special_characters_in_key(file_cache):
 
 def test_size_limit_with_empty_key():
     with tempfile.TemporaryDirectory() as temp_dir:
-      # JSON entries are 74 bytes (""), 88 bytes (key2), and 68 bytes (key3).
+        # JSON entries are 74 bytes (""), 88 bytes (key2), and 68 bytes (key3).
         cache = FileCache(temp_dir, size_limit=160)
         cache.set("", "x" * 50)
         cache.set("key2", "y" * 60)
