@@ -2326,6 +2326,8 @@ class LocalConversation(BaseConversation):
             self._register_agent_llms(self.agent)
             self._state.agent = self.agent
             self.llm_registry.remove(ASK_AGENT_LLM_USAGE_ID)
+            # GET reads the saved agent, even while a tool still holds the step open.
+            self._state._flush_deferred_save(force=True)
 
     def _add_model_router_route_llm(
         self,

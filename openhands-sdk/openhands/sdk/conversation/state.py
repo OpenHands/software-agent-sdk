@@ -337,6 +337,9 @@ class ConversationState(OpenHandsModel):
         default_factory=FIFOLock
     )  # FIFO lock for thread safety
     _save_depth: int = PrivateAttr(default=0)  # context-manager nesting depth
+    _base_write_lock: threading.Lock = PrivateAttr(default_factory=threading.Lock)
+    _snapshot_id: int = PrivateAttr(default=0)
+    _written_snapshot_id: int = PrivateAttr(default=0)
     _dirty: bool = PrivateAttr(default=False)  # pending unsaved field changes
     # The pending changes already failed to save and that error was raised once.
     _save_failure_raised: bool = PrivateAttr(default=False)
@@ -606,12 +609,22 @@ class ConversationState(OpenHandsModel):
                 "redacted and lost on restore. Consider providing a cipher to "
                 "preserve secrets."
             )
+        # A tool can switch the LLM on a worker while arun holds the state lock.
+        # Order snapshots before serialization, but let an interrupt or a later
+        # switch commit while a slow worker is still serializing.
+        with self._base_write_lock:
+            self._snapshot_id += 1
+            snapshot_id = self._snapshot_id
         payload = self.model_dump_json(exclude_none=True, context=context)
-        if self._write_guard is None:
-            fs.write(BASE_STATE, payload)
-        else:
-            with self._write_guard():
+        with self._base_write_lock:
+            if snapshot_id < self._written_snapshot_id:
+                return
+            if self._write_guard is None:
                 fs.write(BASE_STATE, payload)
+            else:
+                with self._write_guard():
+                    fs.write(BASE_STATE, payload)
+            self._written_snapshot_id = snapshot_id
 
     # ===== Factory: open-or-create (no load/save methods needed) =====
     @classmethod
@@ -946,8 +959,10 @@ class ConversationState(OpenHandsModel):
         finally:
             self._lock.release()
 
-    def _flush_deferred_save(self) -> None:
-        if self._save_depth > 0 or not self._dirty:
+    def _flush_deferred_save(self, *, force: bool = False) -> None:
+        # A worker may already have cleared _dirty but not written its snapshot.
+        # Even a switch to the same profile must be on disk before it returns.
+        if not force and (self._save_depth > 0 or not self._dirty):
             return
         # Cleared before the save: a change that save_soon() marks from another
         # thread while this one serializes stays pending for the next flush.
@@ -960,7 +975,7 @@ class ConversationState(OpenHandsModel):
                 self._dirty = True
                 # Raise once per batch of unsaved changes; later blocks that add
                 # nothing just retry, so a full disk cannot wedge read-only users.
-                if self._save_failure_raised:
+                if self._save_failure_raised and not force:
                     logger.warning(
                         "Conversation state is still unsaved; will retry",
                         exc_info=True,
