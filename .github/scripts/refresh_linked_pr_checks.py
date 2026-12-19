@@ -88,7 +88,7 @@ def _rerun_pr_description_check(repo: str, head_sha: str) -> bool:
             "per_page=100",
             "--jq",
             r'.workflow_runs[] | select(.name=="PR Description Check") | '
-            r'select(.event=="pull_request_target") | "\(.id) \(.created_at)"',
+            r'select(.event=="pull_request") | "\(.id) \(.created_at)"',
         ]
     )
     if runs_result.returncode != 0:
