@@ -133,6 +133,7 @@ from openhands.sdk.event import (
     SystemPromptEvent,
 )
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
+from openhands.sdk.event.error_origin import error_origin_fields
 from openhands.sdk.llm import LLM, ImageContent, Message, MessageToolCall, TextContent
 from openhands.sdk.logger import get_logger
 from openhands.sdk.mcp.config import MCPOAuthAuthCredential, MCPServer
@@ -2683,6 +2684,7 @@ class ACPAgent(AgentBase):
                     ConversationErrorEvent(
                         source="agent",
                         code=_classify_acp_init_error(e),
+                        **error_origin_fields(e),
                         detail=_acp_error_detail(e, state.secret_registry),
                     )
                 )
@@ -4394,6 +4396,7 @@ class ACPAgent(AgentBase):
             ConversationErrorEvent(
                 source="agent",
                 code=_classify_acp_turn_error(effective_exc),
+                **error_origin_fields(effective_exc),
                 detail=error_detail,
             )
         )
