@@ -6,6 +6,7 @@ from litellm.exceptions import (
     InternalServerError,
     RateLimitError,
 )
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
 
 from openhands.sdk.llm.exceptions import (
     is_context_window_exceeded,
@@ -245,3 +246,50 @@ def test_is_quota_exhaustion_error(
 ):
     error = RateLimitError(message=message, llm_provider=llm_provider, model=model)
     assert is_quota_exhaustion_error(error) is expected
+
+
+def _raw_provider_error(message: str, body: dict | None = None) -> Exception:
+    """The raw HTTP error LiteLLM chains under a mapped 429.
+
+    LiteLLM 1.109+ maps a Responses API 429 from it, so the chain carries the
+    provider body only here, not on an ``openai.APIError``.
+    """
+    return BaseLLMException(status_code=429, message=message, body=body)
+
+
+def _mapped_rate_limit(cause: Exception) -> RateLimitError:
+    try:
+        raise RateLimitError(
+            message="RateLimitError: OpenAIException - rejected",
+            llm_provider="openai",
+            model="gpt-4o",
+        ) from cause
+    except RateLimitError as error:
+        return error
+
+
+@pytest.mark.parametrize(
+    ("cause", "expected"),
+    [
+        pytest.param(
+            _raw_provider_error(
+                '{"error": {"type": "insufficient_quota", "code": "429"}}'
+            ),
+            True,
+            id="json-text-type",
+        ),
+        pytest.param(
+            _raw_provider_error("raw", body={"error": {"code": "usage_limit_reached"}}),
+            True,
+            id="parsed-body-code",
+        ),
+        pytest.param(
+            _raw_provider_error('{"error": {"code": "rate_limit_exceeded"}}'),
+            False,
+            id="transient-code",
+        ),
+        pytest.param(_raw_provider_error("not json"), False, id="no-body"),
+    ],
+)
+def test_quota_code_in_a_chained_provider_body(cause: Exception, expected: bool):
+    assert is_quota_exhaustion_error(_mapped_rate_limit(cause)) is expected

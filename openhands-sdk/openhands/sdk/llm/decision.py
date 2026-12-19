@@ -549,7 +549,9 @@ def _reply_from_litellm(response: DecisionsResponse) -> DecisionReply:
     return DecisionReply(
         answers={name: _answer_from_litellm(a) for name, a in response.answers.items()},
         model=response.model,
-        usage=None
+        # LiteLLM 1.109+ leaves ``usage`` unset when the provider reported
+        # none; earlier releases filled in zeros. Keep recording zero tokens.
+        usage=DecisionUsage()
         if usage is None
         else DecisionUsage(
             input_tokens=usage.input_tokens,
