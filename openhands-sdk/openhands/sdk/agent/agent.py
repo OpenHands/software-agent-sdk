@@ -1064,7 +1064,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             raise e
 
         # LLMResponse already contains the converted message and metrics snapshot
-        message: Message = llm_response.message
+        message: Message = conversation.outward_message(llm_response.message)
         response_type = classify_response(message)
 
         match response_type:
@@ -1290,7 +1290,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             self._log_context_window_exceeded_warning()
             raise e
 
-        message: Message = llm_response.message
+        message: Message = await conversation.aoutward_message(llm_response.message)
         response_type = classify_response(message)
         if (
             response_type is not LLMResponseType.TOOL_CALLS

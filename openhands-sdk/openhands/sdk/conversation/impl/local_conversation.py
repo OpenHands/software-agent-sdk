@@ -23,6 +23,10 @@ from openhands.sdk.conversation.base import BaseConversation
 from openhands.sdk.conversation.cancellation import CancellationToken
 from openhands.sdk.conversation.event_store import ROOT_PARENT_ID, EventLog
 from openhands.sdk.conversation.exceptions import ConversationRunError
+from openhands.sdk.conversation.outward_text import (
+    OutwardTextFilter,
+    filter_outward_message,
+)
 from openhands.sdk.conversation.secret_registry import SecretRegistry, SecretValue
 from openhands.sdk.conversation.state import (
     ConversationExecutionStatus,
@@ -150,6 +154,7 @@ from openhands.sdk.subagent import (
 )
 from openhands.sdk.tool import ToolDefinition
 from openhands.sdk.tool.builtins import InvokeSkillTool
+from openhands.sdk.tool.builtins.finish import FinishAction
 from openhands.sdk.tool.client_tool import ClientToolSpec
 from openhands.sdk.tool.schema import Action, Observation
 from openhands.sdk.trajectory.capture import (
@@ -677,6 +682,7 @@ class LocalConversation(BaseConversation):
         self._turn_signals = _enable_turn_pickup and bool(os.environ.get(SOCKET_ENV))
         self._picked_up: set[EventID] = set()
         self._pickup_checked: int | None = None
+        self._outward_text_filter: OutwardTextFilter | None = None
         self._on_event = self._tree_stamping(self._rules_injecting(base_callback))
         self._on_token = (
             BaseConversation.compose_callbacks(token_callbacks)
@@ -787,6 +793,38 @@ class LocalConversation(BaseConversation):
             )
 
         return cast(ConversationCallbackType, wrapped)
+
+    def set_outward_text_filter(self, text_filter: OutwardTextFilter | None) -> None:
+        """Pass the agent's terminal messages (its plain answers and the
+        ``finish`` message) through ``text_filter`` before they are stored;
+        ``None`` turns it off. See :mod:`openhands.sdk.conversation.outward_text`.
+        """
+        self._outward_text_filter = text_filter
+
+    def outward_message(self, message: Message) -> Message:
+        """``message`` (the LLM's reply) with the agent's terminal text passed
+        through the outward text filter, when one is set. May block on the
+        filter: in ``arun`` use :meth:`aoutward_message`."""
+        text_filter = self._outward_text_filter
+        if text_filter is None:
+            return message
+        tools = self.agent.tools_map
+        return filter_outward_message(
+            message,
+            text_filter,
+            lambda name: (
+                name in tools and issubclass(tools[name].action_type, FinishAction)
+            ),
+        )
+
+    async def aoutward_message(self, message: Message) -> Message:
+        """:meth:`outward_message` on a worker thread, with the state lock
+        released, so a slow filter holds up neither the event loop nor
+        ``send_message()``."""
+        if self._outward_text_filter is None:
+            return message
+        async with self._released_state_lock_during_io():
+            return await asyncio.to_thread(self.outward_message, message)
 
     def _rules_injecting(
         self, inner: ConversationCallbackType
