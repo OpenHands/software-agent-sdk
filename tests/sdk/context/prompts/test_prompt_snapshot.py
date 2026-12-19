@@ -151,12 +151,11 @@ PLATFORM_CELL: Final[Cell] = Cell(
 
 
 def test_prompt_snapshot_windows(monkeypatch: pytest.MonkeyPatch) -> None:
-    # refine() (context/prompts/prompt.py) swaps bash -> powershell and
-    # terminal -> execute_powershell on win32, reading sys.platform at render time.
+    # Keep a Windows snapshot even though the compact default prompt no longer has
+    # platform-specific wording; dynamic context can still vary by platform later.
     monkeypatch.setattr(sys, "platform", "win32")
     content = _rendered(PLATFORM_CELL)
     _check_snapshot(f"{PLATFORM_CELL.id}__win32", content)
-    assert "powershell" in content  # the substitution actually fired
 
 
 def test_dynamic_context_with_secret_registry(tmp_path: Path) -> None:
