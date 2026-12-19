@@ -28,6 +28,7 @@ export interface HookDefinition {
   command: string;
   timeout?: number;
   async?: boolean;
+  on_failure?: 'continue' | 'block';
 }
 
 /**

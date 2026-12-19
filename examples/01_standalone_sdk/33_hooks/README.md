@@ -53,4 +53,28 @@ hook contract):
 
 > **Note:** Only exit code `2` blocks. Exit code `1` (the conventional Unix
 > failure code) is treated as a non-blocking error. A hook that is meant to
-> enforce a policy must exit with `2`.
+> enforce a policy must exit with `2`, or set `"onFailure": "block"` (below).
+
+On exit `0`, a hook may also answer with Claude Code's
+`hookSpecificOutput.permissionDecision` (`"deny"` or `"allow"`) or the
+deprecated `decision` values `"block"` and `"approve"`. The most restrictive
+answer wins; `"ask"` and `"defer"` are logged and make no decision.
+
+## Failing Closed: `onFailure`
+
+A policy hook that must not fail open can set `"onFailure": "block"` (default
+`"continue"`):
+
+```json
+{"type": "command", "command": "./guard.sh", "onFailure": "block"}
+```
+
+Then a failure blocks the operation as exit `2` does: another exit code, a
+timeout, a command that cannot start, JSON output that cannot be parsed or has
+the wrong shape, a `permissionDecision` other than `"allow"` or `"deny"`, or a
+prompt or agent hook that cannot reach a verdict. Plain-text output is still a
+success. An `async` hook, or one behind a matcher that is not a valid
+regex, cannot set `"onFailure": "block"`: the hooks file fails to load.
+
+`"onFailure": "block"` acts as exit `2` for the hook's event, so a failed `Stop`
+hook keeps the agent running.

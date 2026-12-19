@@ -8,7 +8,7 @@ import signal
 import subprocess
 import time
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel
 
@@ -34,13 +34,15 @@ class HookResult(BaseModel):
     Exit-code semantics (matching Claude Code's hook contract):
 
     - **Exit 0**: success. ``stdout`` is parsed as JSON for structured output
-      (``decision``, ``reason``, ``additionalContext``, ``continue``).
+      (``decision``, ``reason``, ``additionalContext``, ``continue``,
+      ``hookSpecificOutput``).
     - **Exit 2**: blocking error. The operation is denied / the agent is
       prevented from stopping. ``stderr`` should explain why.
     - **Any other non-zero exit code**: non-blocking error. ``success`` is set
       to ``False`` and the error is logged, but the operation still proceeds.
       In particular, exit code ``1`` does **not** block — only ``2`` does.
-      Hooks intended to enforce a policy must exit with ``2``.
+      Hooks intended to enforce a policy must exit with ``2`` or set
+      ``on_failure="block"``, which makes any failure block.
 
     For agent / prompt hooks, ``success=True`` means the hook produced a
     deliberate verdict (parsed ``allow`` or ``deny``). Fall-open paths set
@@ -70,6 +72,24 @@ class HookResult(BaseModel):
 
 
 logger = logging.getLogger(__name__)
+
+
+def _normalize_answer(data: dict[str, Any]) -> None:
+    """Fold Claude Code's answer formats into ``decision`` and ``reason``."""
+    specific = data.get("hookSpecificOutput")
+    if not isinstance(specific, dict):
+        specific = {} if specific is None else {"permissionDecision": "invalid"}
+    aliases = {"approve": "allow", "block": "deny"}
+    stated = [
+        aliases.get(str(value).lower(), str(value).lower())
+        for value in (data.get("decision"), specific.get("permissionDecision"))
+        if value is not None
+    ]
+    # The most restrictive answer wins; one we cannot honour outranks "allow".
+    stated.sort(key=lambda value: (value != "deny", value == "allow"))
+    data["decision"] = stated[0] if stated else None
+    if data.get("reason") is None:
+        data["reason"] = specific.get("permissionDecisionReason")
 
 
 class AsyncProcessManager:
@@ -473,6 +493,26 @@ class HookExecutor:
         env: dict[str, str] | None = None,
     ) -> HookResult:
         """Execute a single hook."""
+        result = self._execute(hook, event, env)
+        if hook.on_failure == "block" and not (result.success or result.blocked):
+            detail = (
+                result.error or result.stderr.strip() or f"exit code {result.exit_code}"
+            )
+            return result.model_copy(
+                update={
+                    "blocked": True,
+                    "decision": None,
+                    "reason": f"Hook failed and on_failure is 'block': {detail}",
+                }
+            )
+        return result
+
+    def _execute(
+        self,
+        hook: HookDefinition,
+        event: HookEvent,
+        env: dict[str, str] | None,
+    ) -> HookResult:
         if hook.type == HookType.AGENT:
             return self._execute_agent_hook(hook, event)
         if hook.type == HookType.PROMPT:
@@ -589,9 +629,18 @@ class HookExecutor:
 
             # Try to parse JSON from stdout
             if result.stdout.strip():
+                malformed = False
                 try:
                     output_data = json.loads(result.stdout)
+                    malformed = isinstance(output_data, list)
                     if isinstance(output_data, dict):
+                        if hook_result.success:
+                            _normalize_answer(output_data)
+                            malformed = output_data["decision"] not in (
+                                None,
+                                "allow",
+                                "deny",
+                            )
                         # Non-string values represent no decision.
                         decision_value = output_data.get("decision")
                         if isinstance(decision_value, str):
@@ -617,8 +666,16 @@ class HookExecutor:
                                 hook_result.blocked = True
 
                 except json.JSONDecodeError:
-                    # Not JSON, that's okay - just use stdout as-is
-                    pass
+                    # Plain text is okay - just use stdout as-is
+                    malformed = result.stdout.lstrip().startswith("{")
+                if malformed and hook_result.success:
+                    logger.warning(
+                        f"Hook '{hook.display_command}' gave an unsupported answer:"
+                        f" {result.stdout.strip()[:200]!r}"
+                    )
+                    if hook.on_failure == "block":
+                        hook_result.success = False
+                        hook_result.error = "unsupported hook answer"
 
             return hook_result
 
