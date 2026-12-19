@@ -37,4 +37,4 @@ class HookDecision(str, Enum):
 
     ALLOW = "allow"
     DENY = "deny"
-    # ASK = "ask"  # Future: prompt user for confirmation before proceeding
+    ASK = "ask"
