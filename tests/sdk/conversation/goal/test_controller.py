@@ -1,5 +1,7 @@
 """Tests for GoalController (the transport-agnostic /goal decision logic)."""
 
+import json
+
 import pytest
 
 from openhands.sdk.conversation.goal import (
@@ -81,10 +83,74 @@ def test_failed_judge_call_does_not_count_a_round():
 
 
 @pytest.mark.parametrize(
-    ("objective", "max_iterations"),
-    [("   ", 10), ("build x", 0)],
-    ids=["empty-objective", "bad-max-iterations"],
+    ("objective", "max_iterations", "stall_rounds"),
+    [("   ", 10, 3), ("build x", 0, 3), ("build x", 10, 1)],
+    ids=["empty-objective", "bad-max-iterations", "bad-stall-rounds"],
 )
-def test_validates_inputs(objective, max_iterations):
+def test_validates_inputs(objective, max_iterations, stall_rounds):
     with pytest.raises(ValueError):
-        GoalController(objective, _judge("{}"), max_iterations=max_iterations)
+        GoalController(
+            objective,
+            _judge("{}"),
+            max_iterations=max_iterations,
+            stall_rounds=stall_rounds,
+        )
+
+
+def _verdict(*items: str, score: float = 0.2) -> str:
+    return json.dumps({"score": score, "complete": False, "outstanding": list(items)})
+
+
+def _run(controller: GoalController, rounds: int) -> list:
+    return [controller.on_run_finished([]) for _ in range(rounds)]
+
+
+def test_stalls_when_outstanding_set_repeats():
+    # Same findings three rounds running (whitespace, case, order and trailing
+    # punctuation aside): stop as stalled rather than looping to the cap.
+    controller = GoalController(
+        "build x",
+        _judge(
+            _verdict("tests fail", "no README"),
+            _verdict("No README.", "Tests  fail"),
+            _verdict("tests fail", "no readme"),
+        ),
+    )
+    first, second, third = _run(controller, 3)
+    assert isinstance(first, GoalContinue)
+    assert isinstance(second, GoalContinue)
+    assert isinstance(third, GoalDone)
+    assert third.outcome.status == "stalled"
+    assert third.outcome.iterations == 3
+    assert third.outcome.verdict.outstanding == ["tests fail", "no readme"]
+
+
+@pytest.mark.parametrize(
+    ("verdicts", "stall_rounds"),
+    [
+        # the outstanding set changes every round
+        ((_verdict("a", "b"), _verdict("b"), _verdict("b", "c"), _verdict("c")), 3),
+        # same set, but the score keeps rising: the agent is making progress
+        (tuple(_verdict("a", score=s) for s in (0.2, 0.4, 0.6, 0.8)), 3),
+        # repeated parse failures are a judge problem, not an agent stall
+        (("not json",) * 4, 3),
+        # the same set every round, with detection turned off
+        ((_verdict("a"),) * 4, None),
+    ],
+    ids=["findings-change", "score-rises", "unparseable", "disabled"],
+)
+def test_no_stall_while_progressing(verdicts, stall_rounds):
+    controller = GoalController(
+        "build x", _judge(*verdicts), max_iterations=4, stall_rounds=stall_rounds
+    )
+    steps = _run(controller, 4)
+    assert all(isinstance(s, GoalContinue) for s in steps[:3])
+    assert isinstance(steps[3], GoalDone)
+    assert steps[3].outcome.status == "capped"
+
+
+def test_followup_lists_outstanding_items():
+    controller = GoalController("build x", _judge(_verdict("tests fail", "no README")))
+    step = controller.on_run_finished([])
+    assert isinstance(step, GoalContinue)
+    assert "\n- tests fail\n- no README" in step.followup

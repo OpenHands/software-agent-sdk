@@ -23,19 +23,24 @@ from openhands.sdk.logger import get_logger
 logger = get_logger(__name__)
 
 
+DEFAULT_STALL_ROUNDS = 3
+"""Default for ``GoalController(stall_rounds=...)``: stop once the judge reports
+the same outstanding requirements in this many consecutive rounds."""
+
+
 class GoalOutcome(BaseModel):
     """Result of a ``/goal`` loop.
 
-    ``status`` distinguishes genuine completion from hitting the iteration cap,
-    so a driver never has to guess whether a silent finish meant success.
+    ``status`` distinguishes genuine completion from a stall or the iteration
+    cap, so a driver never has to guess whether a silent finish meant success.
     """
 
-    status: Literal["complete", "capped"]
+    status: Literal["complete", "capped", "stalled"]
     iterations: int = Field(ge=1, description="Number of audit rounds performed.")
     verdict: GoalVerdict
 
 
-GoalStatusName = Literal["running", "complete", "capped", "interrupted"]
+GoalStatusName = Literal["running", "complete", "capped", "stalled", "interrupted"]
 """Lifecycle state of a ``/goal`` loop."""
 
 
@@ -96,19 +101,37 @@ class GoalController:
     calls :meth:`on_run_finished` after every agent run to get the next
     decision. The controller owns the iteration count and the ``max_iterations``
     cap, so drivers stay trivial.
+
+    Stall rule: the loop stops as ``"stalled"`` when ``stall_rounds``
+    consecutive verdicts report the same non-empty outstanding set (items
+    compared case- and whitespace-insensitively, ignoring order and trailing
+    ``.``, ``;`` and ``:`` characters) and the score never rises between them.
+    A changed set or a higher score restarts the count. ``stall_rounds=None``
+    disables the rule.
     """
 
     def __init__(
-        self, objective: str, judge_llm: LLM, *, max_iterations: int = 10
+        self,
+        objective: str,
+        judge_llm: LLM,
+        *,
+        max_iterations: int = 10,
+        stall_rounds: int | None = DEFAULT_STALL_ROUNDS,
     ) -> None:
         if not objective.strip():
             raise ValueError("Goal objective must not be empty.")
         if max_iterations < 1:
             raise ValueError("max_iterations must be >= 1.")
+        if stall_rounds is not None and stall_rounds < 2:
+            raise ValueError("stall_rounds must be >= 2, or None to disable.")
         self.objective = objective
         self.judge_llm = judge_llm
         self.max_iterations = max_iterations
+        self.stall_rounds = stall_rounds
         self.iteration = 0
+        self._repeat_key: frozenset[str] = frozenset()
+        self._repeat_score = 0.0
+        self._repeat_count = 0
 
     def start(self) -> str:
         """Return the first message a driver should send (the objective)."""
@@ -148,6 +171,32 @@ class GoalController:
                     status="capped", iterations=self.iteration, verdict=verdict
                 )
             )
-        missing = verdict.missing or "Some requirements are not yet verified."
+        if self._is_stalled(verdict):
+            return GoalDone(
+                outcome=GoalOutcome(
+                    status="stalled", iterations=self.iteration, verdict=verdict
+                )
+            )
+        missing = (
+            "\n".join(f"- {item}" for item in verdict.outstanding)
+            or verdict.missing
+            or "Some requirements are not yet verified."
+        )
         followup = FOLLOWUP_PROMPT.format(iteration=self.iteration, missing=missing)
         return GoalContinue(followup=followup, verdict=verdict)
+
+    def _is_stalled(self, verdict: GoalVerdict) -> bool:
+        """Ko detector: count rounds repeating one outstanding set; see class doc."""
+        if self.stall_rounds is None:
+            return False
+        key = frozenset(
+            norm
+            for item in verdict.outstanding
+            if (norm := " ".join(item.casefold().split()).rstrip(" .;:"))
+        )
+        if key and key == self._repeat_key and verdict.score <= self._repeat_score:
+            self._repeat_count += 1
+        else:
+            self._repeat_key, self._repeat_count = key, 1
+        self._repeat_score = verdict.score
+        return self._repeat_count >= self.stall_rounds

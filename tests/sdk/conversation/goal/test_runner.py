@@ -36,13 +36,19 @@ _NOT_DONE = '{"score": 0.2, "complete": false, "missing": "tests"}'
         (("turn 1", "turn 2"), (_NOT_DONE, _DONE), 5, "complete", 2),
         # never done -> capped at max_iterations
         (("turn 1", "turn 2"), (_NOT_DONE, _NOT_DONE), 2, "capped", 2),
+        # the same findings twice below the cap -> stalled (stall_rounds=2)
+        (("turn 1", "turn 2"), (_NOT_DONE, _NOT_DONE), 5, "stalled", 2),
     ],
-    ids=["complete-first-audit", "loops-until-complete", "caps-at-max"],
+    ids=["complete-first-audit", "loops-until-complete", "caps-at-max", "stalls"],
 )
 def test_run_goal_outcomes(agent_turns, verdicts, max_iterations, status, iterations):
     conversation = _conversation(*agent_turns)
     outcome = run_goal(
-        conversation, "build x", _text_llm(*verdicts), max_iterations=max_iterations
+        conversation,
+        "build x",
+        _text_llm(*verdicts),
+        max_iterations=max_iterations,
+        stall_rounds=2,
     )
     assert isinstance(outcome, GoalOutcome)
     assert outcome.status == status

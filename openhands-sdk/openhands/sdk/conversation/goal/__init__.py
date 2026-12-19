@@ -2,7 +2,7 @@
 
 A conversation-level command (not a critic) that drives the agent toward an
 objective: it sends the objective, runs the agent, judges completion with a
-second LLM, and re-prompts until the goal is done or a cap is reached.
+second LLM, and re-prompts until the goal is done, stalls, or a cap is reached.
 
 The decision logic lives in :class:`GoalController` (transport-agnostic, no
 I/O); :func:`run_goal` is a thin synchronous driver over it. An async
