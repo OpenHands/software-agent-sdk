@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from openhands.sdk.mcp.config import MCPServer
 from openhands.sdk.tool.spec import Tool
+from openhands.sdk.utils.pydantic_secrets import client_context
 
 
 if TYPE_CHECKING:
@@ -28,7 +29,7 @@ class SubagentCapabilityError(ValueError):
 
 def _fingerprint(config: BaseModel) -> str:
     """Compare actual configuration without persisting or logging credentials."""
-    payload = config.model_dump(mode="json", context={"expose_secrets": "plaintext"})
+    payload = config.model_dump(mode="json", context=client_context("plaintext"))
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
@@ -113,11 +114,19 @@ class SubagentCapabilityLimits(BaseModel):
 
     def check_child(self, *, parent: AgentBase, child: AgentBase) -> None:
         """Reject wider names, parameters, MCP credentials, or tool filters."""
-        self.check_agent(child)
+        from openhands.sdk.subagent.scope import _conversation_local
+
+        self.check_agent(parent)
         if self.tool_names is not None:
             parent_tools = {tool.name: _fingerprint(tool) for tool in parent.tools}
             for tool in child.tools:
-                if parent_tools.get(tool.name) != _fingerprint(tool):
+                if tool.name not in parent_tools:
+                    # Match SubAgentScope: conversation-local tools (such as
+                    # task_tracker) cannot reach outside this child.
+                    if _conversation_local(tool.name):
+                        continue
+                    raise SubagentCapabilityError(f"Tool '{tool.name}' is not allowed")
+                if parent_tools[tool.name] != _fingerprint(tool):
                     raise SubagentCapabilityError(
                         f"Tool '{tool.name}' is outside the parent configuration"
                     )
@@ -137,7 +146,7 @@ class SubagentCapabilityLimits(BaseModel):
                         f"MCP server '{name}' is outside the parent configuration"
                     )
         if (self.tool_names is not None or self.mcp_server_names is not None) and (
-            parent.filter_tools_regex is not None
+            (self.enforce_tool_filter or parent.filter_tools_regex is not None)
             and child.filter_tools_regex != parent.filter_tools_regex
         ):
             raise SubagentCapabilityError("Child must preserve the parent tool filter")
@@ -157,7 +166,6 @@ def prepare_subagent(
     own_limits = child.subagent_capability_limits
     if limits is None:
         return child
-    limits.check_agent(parent)
     limits.check_child(parent=parent, child=child)
     if own_limits is not None:
         own_limits.check_agent(child)

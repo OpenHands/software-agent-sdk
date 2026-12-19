@@ -1,4 +1,4 @@
-"""Exercise both delegation entrypoints with real conversations and TestLLM.
+"""Exercise capability inheritance through the task manager.
 
 Run the credential-free demo with:
     uv run python tests/tools/task/test_delegation_capabilities.py
@@ -14,15 +14,18 @@ import pytest
 from openhands.sdk import LLM, Agent
 from openhands.sdk.conversation.impl.local_conversation import LocalConversation
 from openhands.sdk.llm import Message, TextContent
+from openhands.sdk.mcp.config import MCPServer
+from openhands.sdk.settings.model import OpenHandsAgentSettings
 from openhands.sdk.subagent.capabilities import SubagentCapabilityLimits
 from openhands.sdk.subagent.registry import _reset_registry_for_tests, register_agent
+from openhands.sdk.subagent.scope import SubAgentScope, scope_delegation_tools
 from openhands.sdk.testing import TestLLM
 from openhands.sdk.tool import Tool
-from openhands.tools.delegate.definition import DelegateAction
-from openhands.tools.delegate.impl import DelegateExecutor
+from openhands.tools.task import TaskToolSet
 from openhands.tools.task.definition import TaskAction
 from openhands.tools.task.impl import TaskExecutor
 from openhands.tools.task.manager import TaskManager
+from openhands.tools.task_tracker import TaskTrackerTool
 
 
 def _worker(llm: LLM) -> Agent:
@@ -101,30 +104,38 @@ def test_task_reports_denial_and_still_runs_allowed_worker(tmp_path: Path) -> No
                 nested.close()
 
 
-def test_delegate_reports_denial_and_persists_inherited_limits(tmp_path: Path) -> None:
-    with closing(_parent(tmp_path)) as parent, closing(DelegateExecutor()) as execute:
-        denied = execute(
-            DelegateAction(command="spawn", ids=["bad"], agent_types=["blocked"]),
-            parent,
-        )
-        assert denied.is_error and "forbidden_write" in denied.text
-        assert execute._sub_agents == {}
-        spawned = execute(
-            DelegateAction(command="spawn", ids=["ok"], agent_types=["allowed"]), parent
-        )
-        assert not spawned.is_error
-        child = execute._sub_agents["ok"]
-        assert child.agent.subagent_capability_limits is not None
-        result = execute(
-            DelegateAction(command="delegate", tasks={"ok": "read"}), parent
-        )
-        assert not result.is_error and "Allowed task done" in result.text
-        with closing(DelegateExecutor()) as nested:
-            denied_nested = nested(
-                DelegateAction(command="spawn", ids=["bad"], agent_types=["blocked"]),
-                child,
+def test_task_seals_inherited_mcp_and_scoped_delegation_tools(tmp_path: Path) -> None:
+    scope = SubAgentScope(tools=True)
+    delegation = Tool(name=TaskToolSet.name)
+    settings = OpenHandsAgentSettings(
+        llm=LLM(model="gpt-4o", usage_id="agent"),
+        tools=scope_delegation_tools([delegation], scope),
+        mcp_config={
+            "fetch": MCPServer(command="uvx", args=["mcp-server-fetch"], enabled=False)
+        },
+        mcp_server_refs=["fetch"],
+    )
+
+    def planner(llm: LLM) -> Agent:
+        return Agent(llm=llm, tools=[delegation, Tool(name=TaskTrackerTool.name)])
+
+    register_agent("planner", planner, "Plan and delegate tasks")
+    with (
+        closing(
+            LocalConversation(
+                agent=settings.create_agent(), workspace=tmp_path, visualizer=None
             )
-            assert denied_nested.is_error
+        ) as parent,
+        closing(TaskManager(sub_agent_scope=scope)) as manager,
+    ):
+        manager.attach_parent(parent)
+        child = manager._get_sub_agent("planner")
+        assert child.mcp_config == parent.agent.mcp_config
+        assert child.tools == [*parent.agent.tools, Tool(name=TaskTrackerTool.name)]
+        limits = child.subagent_capability_limits
+        assert limits is not None
+        assert limits.mcp_server_names == ("fetch",)
+        limits.check_agent(child)
 
 
 def demo() -> None:

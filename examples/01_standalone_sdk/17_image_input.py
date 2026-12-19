@@ -1,7 +1,8 @@
 """OpenHands Agent SDK — Image Input Example.
 
-This script mirrors the basic setup from ``examples/01_hello_world.py`` but adds
-vision support by sending an image to the agent alongside text instructions.
+This script mirrors the basic setup from
+``examples/01_standalone_sdk/01_hello_world.py`` but adds vision support by
+sending an image to the agent alongside text instructions.
 
 It also demonstrates multi-image input with base64-encoded images that exercise
 the Anthropic many-image resizing path (>20 images are automatically downscaled
@@ -83,7 +84,10 @@ conversation = Conversation(
 )
 
 # ── Part 1: single URL image ──────────────────────────────────────────────
-IMAGE_URL = "https://www.python.org/static/opengraph-icon-200x200.png"
+IMAGE_URL = (
+    "https://raw.githubusercontent.com/OpenHands/OpenHands/"
+    "f20b38343062d4b8c6237109483537f5b12b6f1a/public/android-chrome-512x512.png"
+)
 
 conversation.send_message(
     Message(

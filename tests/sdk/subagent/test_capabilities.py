@@ -129,8 +129,11 @@ def test_child_cannot_add_builtins_or_remove_parent_filter() -> None:
     root = _agent(limits=limits).model_copy(
         update={"include_default_tools": ["FinishTool"]}
     )
+    child = _agent().model_copy(
+        update={"include_default_tools": ["FinishTool", "ThinkTool"]}
+    )
     with pytest.raises(SubagentCapabilityError, match="ThinkTool"):
-        prepare_subagent(parent=root, child=_agent(), limits=limits)
+        prepare_subagent(parent=root, child=child, limits=limits)
     root = _agent(limits=limits).model_copy(update={"filter_tools_regex": "^read$"})
     with pytest.raises(SubagentCapabilityError, match="filter"):
         prepare_subagent(parent=root, child=_agent(), limits=limits)

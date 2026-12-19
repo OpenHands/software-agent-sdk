@@ -49,6 +49,7 @@ def expand_variable_references(
     check_env: bool = False,
     expand_defaults: bool = True,
     support_unbraced: bool = False,
+    on_unresolved: Callable[[str], None] | None = None,
 ) -> Any:
     """Expand variable references in data structures.
 
@@ -73,6 +74,8 @@ def expand_variable_references(
         check_env: If True, check os.environ for unresolved variables.
         expand_defaults: If True, apply default values for unresolved variables.
         support_unbraced: If True, support $VAR syntax in addition to ${VAR}.
+        on_unresolved: Called with the name of each reference that has no
+            default and that no source resolved; the reference is kept as is.
 
     Returns:
         Data with variable references expanded.
@@ -108,6 +111,8 @@ def expand_variable_references(
             return default_value
 
         # Return original if not found (preserves placeholder)
+        if on_unresolved is not None and default_value is None:
+            on_unresolved(var_name)
         return match.group(0)
 
     def expand_value(value: Any) -> Any:
@@ -179,6 +184,8 @@ def expand_mcp_variables(
     get_secret: SecretLookup | None = None,
     *,  # keyword-only after this (PEP 3102)
     expand_defaults: bool = True,
+    expand_env: bool = True,
+    on_unresolved: Callable[[str], None] | None = None,
 ) -> dict:
     """Expand variables in MCP configuration.
 
@@ -201,20 +208,25 @@ def expand_mcp_variables(
         expand_defaults: If True, apply default values for unresolved variables.
             If False, preserve ${VAR:-default} as-is for later expansion.
             This allows deferred expansion when secrets are not yet available.
+        expand_env: If True, resolve variables from the process environment.
+            If False, leave them for a later pass that has the secrets, so a
+            host variable cannot pre-empt a conversation secret of that name.
+        on_unresolved: See ``expand_variable_references``.
 
     Returns:
         Configuration with variables expanded.
     """
     # Use the shared expansion function with MCP config settings:
-    # - check_env=True (check environment variables)
+    # - check_env (environment variables, unless deferred)
     # - support_unbraced=False (only ${VAR} syntax for config files)
     expanded_config = expand_variable_references(
         config,
         variables=variables,
         get_secret=get_secret,
-        check_env=True,
+        check_env=expand_env,
         expand_defaults=expand_defaults,
         support_unbraced=False,
+        on_unresolved=on_unresolved,
     )
 
     if not isinstance(expanded_config, dict):
@@ -225,8 +237,14 @@ def expand_mcp_variables(
 def expand_mcp_servers(
     servers: Mapping[str, MCPServer],
     get_secret: SecretLookup | None = None,
+    *,
+    expand_defaults: bool = True,
+    on_unresolved: Callable[[str], None] | None = None,
 ) -> dict[str, MCPServer]:
     """Expand ``${VAR}`` placeholders in MCP servers, applying defaults.
+
+    With ``expand_defaults=False``, ``${VAR:-default}`` stays as it is when
+    nothing resolves it, for a later pass that has the conversation's secrets.
 
     Servers with ``literal_values`` are returned untouched: they come from an
     Agent Plugins package, whose loader has already expanded the only two
@@ -243,7 +261,8 @@ def expand_mcp_servers(
         {"mcpServers": dump_mcp_config(expandable)},
         {},
         get_secret=get_secret,
-        expand_defaults=True,
+        expand_defaults=expand_defaults,
+        on_unresolved=on_unresolved,
     )
     return {**servers, **coerce_mcp_config(expanded["mcpServers"])}
 
@@ -254,6 +273,7 @@ def load_mcp_config(
     get_secret: SecretLookup | None = None,
     *,  # keyword-only after this (PEP 3102)
     expand_defaults: bool = True,
+    expand_env: bool = True,
 ) -> dict:
     """Load and parse .mcp.json with variable expansion.
 
@@ -265,6 +285,8 @@ def load_mcp_config(
         expand_defaults: If True, apply default values for unresolved variables.
             If False, preserve ${VAR:-default} as-is for later expansion.
             Use False during plugin loading to defer until secrets are available.
+        expand_env: If False, leave environment variables unexpanded too, for
+            the same reason: secrets take precedence over the host environment.
 
     Returns:
         Parsed MCP configuration dictionary.
@@ -277,7 +299,9 @@ def load_mcp_config(
             config = json.load(f)
     except json.JSONDecodeError as e:
         raise SkillValidationError(f"Invalid JSON in {mcp_json_path}: {e}") from e
-    except OSError as e:
+    except (UnicodeDecodeError, OSError) as e:
+        # Bytes that are not UTF-8 are as unreadable as a missing file, and
+        # callers handle a skill validation failure rather than a raw error.
         raise SkillValidationError(f"Cannot read {mcp_json_path}: {e}") from e
 
     if not isinstance(config, dict):
@@ -292,7 +316,11 @@ def load_mcp_config(
 
     # Expand variables (includes secrets if provided)
     config = expand_mcp_variables(
-        config, variables, get_secret=get_secret, expand_defaults=expand_defaults
+        config,
+        variables,
+        get_secret=get_secret,
+        expand_defaults=expand_defaults,
+        expand_env=expand_env,
     )
 
     # Validate the external .mcp.json shape using FastMCP's config model.
@@ -523,7 +551,7 @@ def find_regular_md_files(
             and (root is None or resolves_within(f, root))
         ]
     for f in sorted(skill_dir.rglob("*.md")):
-        is_readme = f.name == "README.md"
+        is_readme = f.name.lower() == "readme.md"
         is_skill_md = f.name.lower() == "skill.md"
         is_in_excluded_dir = any(f.is_relative_to(d) for d in exclude_dirs)
         if not is_readme and not is_skill_md and not is_in_excluded_dir:
@@ -591,36 +619,40 @@ def update_skills_repository(
     repo_url: str,
     ref: str,
     cache_dir: Path,
+    strict: bool = False,
 ) -> Path | None:
     """Clone or update the local skills repository.
 
-    Uses the shared git caching infrastructure from openhands.sdk.git.cached_repo.
-    When updating, performs: fetch -> checkout ref -> reset --hard to origin/ref.
+    The shared Git cache resolves ``ref`` to a commit and uses a detached
+    checkout.
 
     Args:
         repo_url: URL of the skills repository.
         ref: Branch name, tag, or full commit SHA to checkout.
         cache_dir: Directory where the repository should be cached.
+        strict: If True, return None when an existing clone cannot be updated
+            (e.g. the fetch fails offline) instead of the stale clone.
 
     Returns:
         Path to the local repository if successful, None otherwise.
     """
     repo_path = cache_dir / "public-skills"
-    return try_cached_clone_or_update(repo_url, repo_path, ref=ref, update=True)
+    return try_cached_clone_or_update(
+        repo_url, repo_path, ref=ref, update=True, strict=strict
+    )
 
 
-def is_skills_repo_pinned(repo_path: Path) -> bool:
-    """Return True if the local skills repo is pinned to a fixed ref.
+def is_skills_repo_pinned(repo_path: Path, ref: str | None = None) -> bool:
+    """Return whether ``ref`` is a cached tag or object ID.
 
-    A pinned ref is one that cannot change over time — a tag or a specific
-    commit SHA. After checking out such a ref the repository is left in
-    detached HEAD state, which is the signal used here.
-
-    Returns False on any git error so callers can safely treat the result
-    as ``False`` (i.e., keep polling) when the state cannot be determined.
+    Public skills treat tags and object IDs as pinned. Branches and other named
+    refs stay refreshable. Without ``ref``, use the legacy detached-HEAD check.
+    Returns False when the ref cannot be classified.
     """
     try:
-        return GitHelper().get_current_branch(repo_path) is None
+        if ref is None:
+            return GitHelper().get_current_branch(repo_path) is None
+        return GitHelper().requested_ref_is_pinned(repo_path, ref)
     except Exception:
         return False
 
@@ -642,15 +674,18 @@ def discover_skill_resources(skill_dir: Path) -> SkillResources:
     # Import here to avoid circular dependency
     from openhands.sdk.skills.skill import SkillResources
 
-    resources = SkillResources(skill_root=to_posix_path(skill_dir.resolve()))
-
+    collected: dict[str, list[str]] = {}
     for resource_type in RESOURCE_DIRECTORIES:
         resource_dir = skill_dir / resource_type
         if resource_dir.is_dir():
-            files = _list_resource_files(resource_dir, resource_type)
-            setattr(resources, resource_type, files)
+            collected[resource_type] = _list_resource_files(resource_dir, resource_type)
 
-    return resources
+    return SkillResources(
+        skill_root=to_posix_path(skill_dir.resolve()),
+        scripts=collected.get("scripts", []),
+        references=collected.get("references", []),
+        assets=collected.get("assets", []),
+    )
 
 
 def _list_resource_files(
