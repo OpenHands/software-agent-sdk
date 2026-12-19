@@ -17,6 +17,7 @@ from pydantic import (
     Field,
     PrivateAttr,
     SerializeAsAny,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -27,7 +28,7 @@ from openhands.sdk.context.prompts.presets import PromptPreset, create_registry
 from openhands.sdk.context.prompts.prompt import render_template
 from openhands.sdk.context.prompts.section import Platform, PromptContext, SecretInfo
 from openhands.sdk.critic.base import CriticBase
-from openhands.sdk.llm import LLM
+from openhands.sdk.llm import LLM, RouterLLM
 from openhands.sdk.llm.utils.model_prompt_spec import get_model_prompt_spec
 from openhands.sdk.llm.utils.openhands_provider import (
     OPENHANDS_SYSTEM_IDENTITY,
@@ -103,6 +104,37 @@ def _load_soul_md() -> str:
     except Exception as exc:
         logger.debug("Could not read SOUL.md from %s: %s", _SOUL_PATH, exc)
     return _DEFAULT_SOUL
+
+
+def _restore_routed_condenser_llm(data: dict[str, Any], llm: Any) -> None:
+    """Reattach the agent's routing table to a condenser LLM that lost it.
+
+    Older persisted conversations stored the condenser LLM as a bare
+    ``model: router`` (the routing table was dropped on serialization), which
+    LiteLLM cannot resolve. Rebuild that condenser LLM from the agent LLM,
+    keeping the condenser's usage id and streaming choice.
+    """
+    if not isinstance(llm, RouterLLM):
+        return
+    condenser = data.get("condenser")
+    if not isinstance(condenser, dict):
+        return
+    condenser_llm = condenser.get("llm")
+    if (
+        not isinstance(condenser_llm, dict)
+        or "llms_for_routing" in condenser_llm
+        or condenser_llm.get("model") != llm.model
+    ):
+        return
+    data["condenser"] = {
+        **condenser,
+        "llm": llm.model_copy(
+            update={
+                "usage_id": condenser_llm.get("usage_id", llm.usage_id),
+                "stream": condenser_llm.get("stream", False),
+            }
+        ),
+    }
 
 
 class AgentBase(DiscriminatedUnionMixin, ABC):
@@ -252,7 +284,7 @@ class AgentBase(DiscriminatedUnionMixin, ABC):
 
     @model_validator(mode="before")
     @classmethod
-    def _validate_system_prompt_fields(cls, data: Any) -> Any:
+    def _validate_system_prompt_fields(cls, data: Any, info: ValidationInfo) -> Any:
         if not isinstance(data, dict):
             return data
         if (
@@ -262,9 +294,9 @@ class AgentBase(DiscriminatedUnionMixin, ABC):
             data["security_policy_filename"] = ""
         llm = data.get("llm")
         if isinstance(llm, dict) and "llms_for_routing" in llm:
-            from openhands.sdk.llm.router import RouterLLM
-
-            data["llm"] = RouterLLM.model_validate_router(llm)
+            llm = RouterLLM.model_validate_router(llm, context=info.context)
+            data["llm"] = llm
+        _restore_routed_condenser_llm(data, llm)
         has_inline = data.get("system_prompt") is not None
         has_custom_filename = (
             "system_prompt_filename" in data
