@@ -291,12 +291,10 @@ def _normalize_arguments(arguments: dict[str, Any]) -> dict[str, Any]:
 
 
 def parse_tool_call_arguments(raw_arguments: str) -> dict[str, Any]:
-    """Parse tool call arguments, sanitizing raw control chars only on fallback."""
-    try:
-        parsed = json.loads(raw_arguments)
-    except json.JSONDecodeError:
-        sanitized_args = sanitize_json_control_chars(raw_arguments)
-        parsed = json.loads(sanitized_args)
+    """Parse tool arguments, allowing raw control characters inside strings."""
+    # Escaping every control character also escapes legal JSON whitespace
+    # between tokens when the model pretty-prints a multiline argument.
+    parsed = json.loads(raw_arguments, strict=False)
 
     result = parsed if isinstance(parsed, dict) else {}
     return _normalize_arguments(result)
