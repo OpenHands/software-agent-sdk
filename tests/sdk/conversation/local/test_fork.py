@@ -17,8 +17,20 @@ from openhands.sdk.conversation.state import (
     ConversationExecutionStatus,
     ConversationState,
 )
-from openhands.sdk.event.llm_convertible import MessageEvent, SystemPromptEvent
-from openhands.sdk.llm import LLM, Message, TextContent
+from openhands.sdk.event import (
+    ActionEvent,
+    ConfirmationDecision,
+    ConfirmationDecisionEvent,
+    Event,
+)
+from openhands.sdk.event.llm_convertible import (
+    AgentErrorEvent,
+    MessageEvent,
+    ObservationEvent,
+    SystemPromptEvent,
+    UserRejectObservation,
+)
+from openhands.sdk.llm import LLM, Message, MessageToolCall, TextContent
 from openhands.sdk.tool import Action, Observation, ToolDefinition, ToolExecutor
 from openhands.sdk.utils.cipher import Cipher
 
@@ -434,3 +446,173 @@ def test_fork_preserves_max_budget_per_run():
 
         assert isinstance(fork, LocalConversation)
         assert fork.max_budget_per_run == 2.0
+
+
+# --- Forking at a tool call (#7577) ---------------------------------------
+
+
+def _emit[E: Event](conv: LocalConversation, event: E) -> E:
+    """Append through the conversation's own pipeline (parent stamping, HEAD)."""
+    with conv._state:
+        conv._on_event(event)
+    return event
+
+
+def _tool_call(call_id: str, *, parsed: bool = True) -> ActionEvent:
+    """A tool call; ``parsed=False`` is one the agent could not parse (no action)."""
+    return ActionEvent(
+        source="agent",
+        thought=[TextContent(text="t")],
+        action=ForkCopyMockAction() if parsed else None,
+        tool_name="test_tool",
+        tool_call_id=call_id,
+        tool_call=MessageToolCall(
+            id=call_id, name="test_tool", arguments="{}", origin="completion"
+        ),
+        llm_response_id="resp-1",
+    )
+
+
+def _observation(call: ActionEvent) -> ObservationEvent:
+    return ObservationEvent(
+        observation=ForkCopyMockObservation.from_text("ok"),
+        action_id=call.id,
+        tool_name=call.tool_name,
+        tool_call_id=call.tool_call_id,
+    )
+
+
+def _rejection(call: ActionEvent) -> UserRejectObservation:
+    return UserRejectObservation(
+        action_id=call.id,
+        tool_name=call.tool_name,
+        tool_call_id=call.tool_call_id,
+        rejection_reason="no",
+    )
+
+
+def _error(call: ActionEvent, *, linked: bool = False) -> AgentErrorEvent:
+    """A tool error; unlinked (no action_id) as the agent records a call it
+    could not parse, linked as recovery records a stand-in result."""
+    return AgentErrorEvent(
+        error="Tool 'test_tool' not found.",
+        tool_name=call.tool_name,
+        tool_call_id=call.tool_call_id,
+        action_id=call.id if linked else None,
+    )
+
+
+def _open_calls(conv: LocalConversation) -> list[str]:
+    return [
+        a.id
+        for a in ConversationState.get_unmatched_actions(conv.state.active_branch())
+    ]
+
+
+@pytest.mark.parametrize(
+    ("parsed", "result_of"),
+    [(True, _observation), (True, _rejection), (False, _error)],
+    ids=["observation", "user-rejection", "agent-error"],
+)
+def test_fork_at_a_tool_call_keeps_its_tool_result(parsed, result_of):
+    """Forking at a tool call must carry its recorded result, or the fork's next
+    run executes the call again instead of answering the user (#7577).
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        src = Conversation(agent=_agent(), persistence_dir=tmpdir, workspace=tmpdir)
+        assert isinstance(src, LocalConversation)
+        first = _emit(src, _msg("m-0"))
+        call = _emit(src, _tool_call("call_1", parsed=parsed))
+        result = _emit(src, result_of(call))
+
+        fork = src.fork(from_event_id=call.id)
+
+        assert [e.id for e in fork.state.events] == [first.id, call.id, result.id]
+        assert fork.state.leaf_event_id == result.id
+        assert _open_calls(fork) == []
+
+
+@pytest.mark.parametrize(
+    ("decision", "result_of"),
+    [
+        (ConfirmationDecision.APPROVED, _observation),
+        (ConfirmationDecision.REJECTED, _rejection),
+    ],
+    ids=["approved", "rejected"],
+)
+def test_fork_at_a_confirmed_tool_call_keeps_its_tool_result(decision, result_of):
+    """Under confirmation mode the user's decision is recorded between the call
+    and its result; the fork must still carry the result."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        src = Conversation(agent=_agent(), persistence_dir=tmpdir, workspace=tmpdir)
+        assert isinstance(src, LocalConversation)
+        first = _emit(src, _msg("m-0"))
+        call = _emit(src, _tool_call("call_1"))
+        recorded = _emit(
+            src, ConfirmationDecisionEvent(decision=decision, action_ids=[call.id])
+        )
+        result = _emit(src, result_of(call))
+
+        fork = src.fork(from_event_id=call.id)
+
+        assert [e.id for e in fork.state.events] == [
+            first.id,
+            call.id,
+            recorded.id,
+            result.id,
+        ]
+        assert fork.state.leaf_event_id == result.id
+        assert _open_calls(fork) == []
+
+
+@pytest.mark.parametrize("branch_at", [0, 1], ids=["first-call", "last-call"])
+def test_fork_inside_a_batch_of_tool_calls_keeps_every_tool_result(branch_at):
+    """One response can hold several tool calls; their results follow all of
+    them, so a fork at any call of the batch carries the whole batch.
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        src = Conversation(agent=_agent(), persistence_dir=tmpdir, workspace=tmpdir)
+        assert isinstance(src, LocalConversation)
+        first = _emit(src, _msg("m-0"))
+        calls = [_emit(src, _tool_call("call_1")), _emit(src, _tool_call("call_2"))]
+        results = [_emit(src, _observation(c)) for c in calls]
+
+        fork = src.fork(from_event_id=calls[branch_at].id)
+
+        assert [e.id for e in fork.state.events] == [
+            first.id,
+            *(c.id for c in calls),
+            *(r.id for r in results),
+        ]
+        assert fork.state.leaf_event_id == results[-1].id
+        assert _open_calls(fork) == []
+
+
+@pytest.mark.parametrize(
+    "after_call",
+    [[], ["user message", "result"], ["result", "second result"]],
+    ids=["no-result-yet", "result-after-a-user-message", "two-results"],
+)
+def test_fork_at_a_tool_call_it_cannot_close_stays_at_that_call(after_call):
+    """A tool call the fork cannot pair with exactly one result directly after
+    it (none yet, one recorded after a later user message, or two results) is
+    copied as it is and stays pending.
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        src = Conversation(agent=_agent(), persistence_dir=tmpdir, workspace=tmpdir)
+        assert isinstance(src, LocalConversation)
+        first = _emit(src, _msg("m-0"))
+        call = _emit(src, _tool_call("call_1"))
+        make = {
+            "user message": lambda: _msg("m-1"),
+            "result": lambda: _observation(call),
+            "second result": lambda: _error(call, linked=True),
+        }
+        for kind in after_call:
+            _emit(src, make[kind]())
+
+        fork = src.fork(from_event_id=call.id)
+
+        assert [e.id for e in fork.state.events] == [first.id, call.id]
+        assert fork.state.leaf_event_id == call.id
+        assert _open_calls(fork) == [call.id]
