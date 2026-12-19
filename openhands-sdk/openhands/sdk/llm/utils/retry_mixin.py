@@ -17,6 +17,7 @@ from tenacity.stop import stop_base
 
 from openhands.sdk.llm.exceptions import LLMNoResponseError
 from openhands.sdk.llm.exceptions.classifier import (
+    is_mid_stream_content_policy_violation,
     is_quota_exhaustion_error,
     is_transient_http_error,
 )
@@ -50,11 +51,16 @@ class _HasStatusCode(Protocol):
 def transient_error_condition(
     exception_types: tuple[type[BaseException], ...],
 ) -> retry_base:
-    """Retry ``exception_types`` and transient HTTP errors, never quota exhaustion."""
+    """Retry given types and transient HTTP errors, except deterministic denials."""
     return (
         retry_if_exception_type(exception_types)
         | retry_if_exception(is_transient_http_error)
-    ) & retry_if_exception(lambda e: not is_quota_exhaustion_error(e))
+    ) & retry_if_exception(
+        lambda error: (
+            not is_mid_stream_content_policy_violation(error)
+            and not is_quota_exhaustion_error(error)
+        )
+    )
 
 
 class _StopBeforeLongWait(stop_base):
