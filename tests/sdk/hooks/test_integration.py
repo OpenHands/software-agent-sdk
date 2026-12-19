@@ -539,6 +539,57 @@ class TestLocalConversationHookCallbackWiring:
 
         conversation.close()
 
+    def test_deny_with_additional_context_stops_agent_step(self, tmp_path):
+        """A denied prompt stays blocked when another hook adds context."""
+        from pydantic import SecretStr
+
+        from openhands.sdk.agent import Agent
+        from openhands.sdk.conversation import LocalConversation
+        from openhands.sdk.conversation.state import ConversationExecutionStatus
+        from openhands.sdk.llm import LLM
+
+        context_command = _json_command({"additionalContext": "QA_CTX note"})
+        deny_command = _json_command({"decision": "deny", "reason": "QA_HOOK"}, 2)
+        hook_config = HookConfig.from_dict(
+            {
+                "hooks": {
+                    "UserPromptSubmit": [
+                        {
+                            "hooks": [
+                                {"type": "command", "command": context_command},
+                                {"type": "command", "command": deny_command},
+                            ]
+                        }
+                    ]
+                }
+            }
+        )
+
+        llm = LLM(model="test-model", api_key=SecretStr("test-key"))
+        agent = Agent(llm=llm, tools=[])
+        conversation = LocalConversation(
+            agent=agent,
+            workspace=str(tmp_path),
+            hook_config=hook_config,
+            visualizer=None,
+        )
+
+        conversation.send_message("Hello")
+        message = [e for e in conversation.state.events if isinstance(e, MessageEvent)][
+            -1
+        ]
+        assert conversation.state.last_user_message_id == message.id
+        assert message.id in conversation.state.blocked_messages
+
+        # The step must stop at the block instead of calling the (fake) LLM.
+        agent.step(conversation, on_event=conversation._on_event)
+
+        assert (
+            conversation.state.execution_status == ConversationExecutionStatus.FINISHED
+        )
+        assert conversation.state.blocked_messages == {}
+        conversation.close()
+
 
 class TestAdditionalContextInjection:
     """Tests for additional_context injection into LLM messages."""
@@ -613,6 +664,55 @@ class TestAdditionalContextInjection:
         # The extended_content should contain the hook's additional context
         assert len(processed_event.extended_content) == 1
         assert processed_event.extended_content[0].text == "Important context from hook"
+
+    def test_additional_context_keeps_message_identity_and_block(
+        self, tmp_path, mock_conversation_state
+    ):
+        """A deny next to additionalContext still blocks the message it sees."""
+        context_command = _json_command({"additionalContext": "QA_CTX note"})
+        deny_command = _json_command({"decision": "deny", "reason": "QA_HOOK"}, 2)
+
+        config = HookConfig.from_dict(
+            {
+                "hooks": {
+                    "UserPromptSubmit": [
+                        {
+                            "hooks": [
+                                {"type": "command", "command": context_command},
+                                {"type": "command", "command": deny_command},
+                            ]
+                        }
+                    ]
+                }
+            }
+        )
+
+        manager = HookManager(config=config, working_dir=str(tmp_path))
+        processed_events = []
+        processor = HookEventProcessor(
+            hook_manager=manager, original_callback=processed_events.append
+        )
+        processor.set_conversation_state(mock_conversation_state)
+
+        original_event = MessageEvent(
+            source="user",
+            llm_message=Message(role="user", content=[TextContent(text="Hello")]),
+            sender="qa-sender",
+        )
+
+        processor.on_event(original_event)
+
+        message_events = [e for e in processed_events if isinstance(e, MessageEvent)]
+        assert len(message_events) == 1
+        processed_event = message_events[0]
+        assert processed_event.extended_content[-1].text == "QA_CTX note"
+        assert processed_event.id == original_event.id
+        assert processed_event.timestamp == original_event.timestamp
+        assert processed_event.sender == "qa-sender"
+        assert processor.is_message_blocked(processed_event.id)
+        hook_events = [e for e in processed_events if isinstance(e, HookExecutionEvent)]
+        assert len(hook_events) == 2
+        assert all(e.timestamp >= processed_event.timestamp for e in hook_events)
 
     def test_additional_context_appears_in_llm_message(
         self, tmp_path, mock_conversation_state
