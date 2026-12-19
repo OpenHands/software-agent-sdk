@@ -1,0 +1,10 @@
+{
+  "message": {
+    "role": "assistant",
+    "content": [
+      {
+        "text": "Release notes, v2.4\n\n- Exports run in the background now.\n- Fixed a crash when a project name had an emoji."
+      }
+    ]
+  }
+}
