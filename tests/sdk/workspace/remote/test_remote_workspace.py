@@ -2,10 +2,12 @@
 
 from datetime import UTC
 from pathlib import Path
+from typing import Any, cast
 from unittest.mock import MagicMock, Mock, patch
 
 import httpx
 import pytest
+import tenacity
 
 from openhands.sdk.context import AgentContext
 from openhands.sdk.mcp.config import dump_mcp_config
@@ -683,6 +685,28 @@ def test_get_llm_with_missing_profile_raises(monkeypatch):
 
     with pytest.raises(FileNotFoundError, match="missing"):
         workspace.get_llm(profile_name="missing")
+
+
+@pytest.mark.parametrize(
+    ("status", "attempts"),
+    [pytest.param(500, 3, id="server_error"), pytest.param(507, 1, id="storage_full")],
+)
+def test_get_llm_does_not_retry_when_storage_is_full(monkeypatch, status, attempts):
+    retrying = cast(Any, RemoteWorkspace.get_llm).retry
+    monkeypatch.setattr(retrying, "wait", tenacity.wait_none())
+    workspace = RemoteWorkspace(
+        host="http://localhost:8000", working_dir="/tmp", api_key="test-key"
+    )
+    request = httpx.Request("GET", "http://localhost:8000/api/settings")
+    mock_client = MagicMock()
+    mock_client.get.return_value = httpx.Response(status, request=request)
+    workspace._client = mock_client
+
+    with pytest.raises(httpx.HTTPStatusError) as exc_info:
+        workspace.get_llm()
+
+    assert exc_info.value.response.status_code == status
+    assert mock_client.get.call_count == attempts
 
 
 def test_get_llm_raises_on_undefined_host():

@@ -77,9 +77,9 @@ async def list_workspaces(
 
     try:
         persisted, corrupted = await run_store(read)
-    except (OSError, PermissionError):
+    except (OSError, PermissionError) as e:
         logger.error("Workspaces list failed - file I/O error")
-        raise OperationFailed("Failed to read workspaces")
+        raise OperationFailed("Failed to read workspaces") from e
     if persisted is None:
         if corrupted:
             raise Conflict("Workspaces file is corrupted")
@@ -120,9 +120,9 @@ async def add_workspaces(
     except RuntimeError as e:
         logger.error(f"Workspaces add blocked: {e}")
         raise Conflict("Workspaces file is corrupted")
-    except (OSError, PermissionError):
+    except (OSError, PermissionError) as e:
         logger.error("Workspaces add failed - file I/O error")
-        raise OperationFailed("Failed to save workspaces")
+        raise OperationFailed("Failed to save workspaces") from e
 
     return _to_response(updated)
 
@@ -149,9 +149,9 @@ async def delete_workspace(
     except RuntimeError as e:
         logger.error(f"Workspaces delete blocked: {e}")
         raise Conflict("Workspaces file is corrupted")
-    except (OSError, PermissionError):
+    except (OSError, PermissionError) as e:
         logger.error("Workspaces delete failed - file I/O error")
-        raise OperationFailed("Failed to update workspaces")
+        raise OperationFailed("Failed to update workspaces") from e
 
     if not removed:
         raise NotFound("Workspace not found")
@@ -192,9 +192,9 @@ async def add_workspace_parents(
     except RuntimeError as e:
         logger.error(f"Workspace parents add blocked: {e}")
         raise Conflict("Workspaces file is corrupted")
-    except (OSError, PermissionError):
+    except (OSError, PermissionError) as e:
         logger.error("Workspace parents add failed - file I/O error")
-        raise OperationFailed("Failed to save workspaces")
+        raise OperationFailed("Failed to save workspaces") from e
 
     return _to_response(updated)
 
@@ -221,9 +221,9 @@ async def delete_workspace_parent(
     except RuntimeError as e:
         logger.error(f"Workspace parents delete blocked: {e}")
         raise Conflict("Workspaces file is corrupted")
-    except (OSError, PermissionError):
+    except (OSError, PermissionError) as e:
         logger.error("Workspace parents delete failed - file I/O error")
-        raise OperationFailed("Failed to update workspaces")
+        raise OperationFailed("Failed to update workspaces") from e
 
     if not removed:
         raise NotFound("Workspace parent not found")

@@ -1,4 +1,5 @@
 import asyncio
+import errno
 import json
 import socket
 import sys
@@ -22,6 +23,7 @@ from pydantic import SecretStr
 
 from openhands.agent_server.conversation_lease import (
     LEASE_FILE_NAME,
+    ConversationLease,
     ConversationOwnershipLostError,
 )
 from openhands.agent_server.conversation_router import conversation_router
@@ -4256,6 +4258,99 @@ class TestConversationServiceDeleteConversation:
 
             # Verify removal was attempted
             assert mock_rmtree.call_count == 1
+
+
+def _no_space(*_args, **_kwargs):
+    raise OSError(errno.ENOSPC, "No space left on device")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "write",
+    [(ConversationLease, "_write_payload"), (EventService, "save_meta")],
+    ids=["lease", "meta"],
+)
+async def test_delete_unloaded_conversation_when_storage_is_full(
+    persisted_conversation, tmp_path, monkeypatch, write
+):
+    conversations_dir, conversation_id = persisted_conversation
+    async with ConversationService(conversations_dir=conversations_dir) as service:
+        monkeypatch.setattr(*write, _no_space)
+        notify = AsyncMock()
+        monkeypatch.setattr(service, "_notify_conversation_webhooks", notify)
+
+        assert await service.delete_conversation(conversation_id) is True
+
+        assert await service.get_conversation(conversation_id) is None
+        (info,) = notify.call_args.args
+        assert info.id == conversation_id
+        assert info.execution_status == ConversationExecutionStatus.DELETING
+    assert not (conversations_dir / conversation_id.hex).exists()
+    assert (tmp_path / "workspace").is_dir()
+
+
+@pytest.mark.asyncio
+async def test_delete_loaded_conversation_when_storage_is_full(
+    persisted_conversation, monkeypatch
+):
+    conversations_dir, conversation_id = persisted_conversation
+    close = EventService.close
+
+    async def close_then_fail(self):
+        await close(self)
+        _no_space()
+
+    async with ConversationService(conversations_dir=conversations_dir) as service:
+        assert await service.get_event_service(conversation_id) is not None
+        monkeypatch.setattr(ConversationLease, "_write_payload", _no_space)
+        monkeypatch.setattr(EventService, "save_meta", _no_space)
+        monkeypatch.setattr(EventService, "close", close_then_fail)
+        monkeypatch.setattr(
+            service, "_notify_conversation_webhooks", AsyncMock(side_effect=_no_space)
+        )
+
+        assert await service.delete_conversation(conversation_id) is True
+
+        assert await service.get_conversation(conversation_id) is None
+    assert not (conversations_dir / conversation_id.hex).exists()
+
+
+@pytest.mark.asyncio
+async def test_full_storage_delete_keeps_conversation_leased_by_another_instance(
+    persisted_conversation, monkeypatch
+):
+    conversations_dir, conversation_id = persisted_conversation
+    conversation_dir = conversations_dir / conversation_id.hex
+    ConversationLease(
+        conversation_dir=conversation_dir, owner_instance_id="other-instance"
+    ).claim()
+
+    async with ConversationService(conversations_dir=conversations_dir) as service:
+        monkeypatch.setattr(ConversationLease, "claim", _no_space)
+
+        assert await service.delete_conversation(conversation_id) is False
+
+        assert await service.get_conversation(conversation_id) is not None
+    assert conversation_dir.is_dir()
+
+
+@pytest.mark.asyncio
+async def test_delete_does_not_skip_loading_on_other_os_errors(
+    persisted_conversation, monkeypatch
+):
+    conversations_dir, conversation_id = persisted_conversation
+
+    def io_error(*_args, **_kwargs):
+        raise OSError(errno.EIO, "Input/output error")
+
+    async with ConversationService(conversations_dir=conversations_dir) as service:
+        monkeypatch.setattr(ConversationLease, "_write_payload", io_error)
+
+        with pytest.raises(OSError) as raised:
+            await service.delete_conversation(conversation_id)
+
+        assert raised.value.errno == errno.EIO
+    assert (conversations_dir / conversation_id.hex).is_dir()
 
 
 class TestSafeRmtree:

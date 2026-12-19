@@ -261,9 +261,9 @@ def activate_meta_profile(
 
     try:
         settings_store.update(apply_active)
-    except (OSError, PermissionError):
+    except (OSError, PermissionError) as e:
         logger.error("Failed to activate meta-profile - file I/O error")
-        raise OperationFailed("Failed to activate meta-profile")
+        raise OperationFailed("Failed to activate meta-profile") from e
     except RuntimeError as e:
         logger.error(f"Failed to activate meta-profile: {e}")
         raise Conflict("Settings file is corrupted or encrypted with a different key")
