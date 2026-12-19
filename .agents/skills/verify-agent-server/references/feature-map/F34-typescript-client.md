@@ -44,7 +44,7 @@ Routes: none
 - `F34.event-stream`: `ConversationEventStream` on Node's global `WebSocket` authenticates with the first frame, replays the stored events with `resend_mode: 'all'`, sends a user message that runs the agent to `finished` on the same socket, and reports a wrong key as a 4001 close.
 - `F34.ws-callback-client`: `RemoteConversation.startWebSocketClient()` in Node delivers the conversation's events to the conversation callback without errors.
 - `F34.conversation-controls`: `setTitle` and `setConfirmationPolicy` change the server's title and policy.
-- `F34.conversation-confirm`: under `AlwaysConfirm`, `sendConfirmationResponse(false, reason)` records one `UserRejectObservation` with that reason and leaves the command unrun, `sendConfirmationResponse(true)` runs the pending command, and `updateSecrets` (a string and a function value) puts both values into that command's shell without any event containing them.
+- `F34.conversation-confirm`: under `AlwaysConfirm`, `sendConfirmationResponse(false, reason)` records one `UserRejectObservation` with that reason and leaves the command unrun, `sendConfirmationResponse(true)` runs the pending command, each answer that found a pending batch is in the history as one `ConfirmationDecisionEvent` (`approved` per accept, one `rejected` naming the rejected call) that the exported `isConfirmationDecisionEvent` guard recognizes, and `updateSecrets` (a string and a function value) puts both values into that command's shell without any event containing them.
 - `F34.conversation-branching`: `fork({title})` returns a `RemoteConversation` bound to the fork (its id, the fork's workspace and agent, the copied events), `navigateTo` refreshes the cached state to the new `leaf_event_id`, and `askAgent` answers without adding a message or action to the source: the one event it adds (just after the call resolves) is a `stats` `ConversationStateUpdateEvent` that reports the call's usage under `ask-agent-llm`.
 - `F34.manager`: `ConversationManager` searches with paging, counts by status, batch-gets (unknown ids are `null`), lists all, loads a conversation with its server working directory, creates and deletes one, and an unknown id rejects with 404.
 - `F34.manager-update-result`: `ConversationManager.updateConversation` stores the new title and resolves with the updated `ConversationInfo` it is typed to return.
@@ -87,7 +87,10 @@ Routes: none
   `GET /api/conversations/{id}` when constructed with `conversationId`),
   `sendMessage` (`POST .../events` with `run: false`), `run`, `pause`,
   `setTitle` (`PATCH`), `setConfirmationPolicy`, `sendConfirmationResponse`
-  (`POST .../events/respond_to_confirmation`), `updateSecrets` (`POST
+  (`POST .../events/respond_to_confirmation`; the answer shows up in the
+  history as a `ConfirmationDecisionEvent`, typed in `src/events/types.ts`
+  with the `isConfirmationDecisionEvent` guard, both exported from the
+  package root), `updateSecrets` (`POST
   .../secrets`, every value wrapped as a `StaticSecret`, a function value
   called first), `fork` (`POST .../fork`, returns a new `RemoteConversation`
   bound to the fork), `navigateTo` (`POST .../navigate`, then refreshes the
@@ -1424,6 +1427,13 @@ Preconditions:
   const rejected = await conversation.state.events.search({ kind: REJECT });
   assert.deepEqual(rejected.items.map((e) => e.rejection_reason), ['qa-f34 rejected']);
   assert.equal(await observations(), before);
+  const decisions = (await conversation.state.events.search({ kind: 'ConfirmationDecisionEvent' })).items;
+  assert.equal(typeof m.isConfirmationDecisionEvent, 'function');
+  assert.ok(decisions.every((e) => m.isConfirmationDecisionEvent(e) && e.source === 'user'));
+  assert.equal(decisions.filter((e) => e.decision === 'approved').length, accepted);
+  const rejectedDecisions = decisions.filter((e) => e.decision === 'rejected');
+  assert.equal(rejectedDecisions.length, 1);
+  assert.deepEqual(rejectedDecisions[0].action_ids, rejected.items.map((e) => e.action_id));
   console.log('QA_F34_CONFIRM_OK');
   JS
   control-agent-server exec --timeout 600 --env QA_F34_SECRET="$QA_F34_SECRET" --expect-output QA_F34_CONFIRM_OK \
@@ -1435,6 +1445,8 @@ Preconditions:
     --query kind=openhands.sdk.event.llm_convertible.observation.UserRejectObservation \
     --check items len-eq 1 --check items.0.rejection_reason eq 'qa-f34 rejected' --check items.0.tool_name eq terminal \
     --save F34.conversation-confirm/rejected
+  control-agent-server conversation events "$CFID" --kinds ConfirmationDecisionEvent --contains '"rejected"' --expect-count 1 \
+    --save F34.conversation-confirm/decision
   control-agent-server conversation events "$CFID" --kinds ActionEvent --contains qa-f34-rejected.txt --expect-min 1
   test ! -e "$F34/confirm/qa-f34-rejected.txt"
   test "$(wc -l < "$F34/confirm/qa-f34-confirm.txt")" -eq 2
@@ -1452,7 +1464,11 @@ Preconditions:
   contains the value. The second task's proposal waits for confirmation;
   the reject records one `UserRejectObservation` with `qa-f34 rejected`
   (REST agrees: terminal tool), runs nothing (no new observation, no
-  `qa-f34-rejected.txt`) and leaves the conversation `idle`.
+  `qa-f34-rejected.txt`) and leaves the conversation `idle`. The history
+  holds one `approved` `ConfirmationDecisionEvent` per accept and one
+  `rejected` one naming exactly the rejected call, each recognized by
+  `isConfirmationDecisionEvent` from the package root (REST agrees: one
+  rejected decision).
 - **Hooks (`F34.hooks-client`).** Project hooks through `HooksClient` and
   `RemoteConversation.loadHooks`.
 
