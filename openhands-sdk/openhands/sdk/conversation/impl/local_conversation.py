@@ -257,7 +257,9 @@ def _close_open_tool_calls(log: EventLog, branch_point: EventID) -> EventID:
     for event in log:
         if event.parent_id:
             children.setdefault(event.parent_id, []).append(event)
-    steps = {e.id for e in log if isinstance(e, (ActionEvent, ObservationBaseEvent))}
+    # A confirmation decision is recorded between a call and its result.
+    step_kinds = (ActionEvent, ObservationBaseEvent, ConfirmationDecisionEvent)
+    steps = {e.id for e in log if isinstance(e, step_kinds)}
     leaf = branch_point
     while True:
         branch = {event.id for event in log.path_to_root(leaf)}

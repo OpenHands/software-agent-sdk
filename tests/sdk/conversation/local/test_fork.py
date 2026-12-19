@@ -17,7 +17,12 @@ from openhands.sdk.conversation.state import (
     ConversationExecutionStatus,
     ConversationState,
 )
-from openhands.sdk.event import ActionEvent, Event
+from openhands.sdk.event import (
+    ActionEvent,
+    ConfirmationDecision,
+    ConfirmationDecisionEvent,
+    Event,
+)
 from openhands.sdk.event.llm_convertible import (
     AgentErrorEvent,
     MessageEvent,
@@ -523,6 +528,39 @@ def test_fork_at_a_tool_call_keeps_its_tool_result(parsed, result_of):
         fork = src.fork(from_event_id=call.id)
 
         assert [e.id for e in fork.state.events] == [first.id, call.id, result.id]
+        assert fork.state.leaf_event_id == result.id
+        assert _open_calls(fork) == []
+
+
+@pytest.mark.parametrize(
+    ("decision", "result_of"),
+    [
+        (ConfirmationDecision.APPROVED, _observation),
+        (ConfirmationDecision.REJECTED, _rejection),
+    ],
+    ids=["approved", "rejected"],
+)
+def test_fork_at_a_confirmed_tool_call_keeps_its_tool_result(decision, result_of):
+    """Under confirmation mode the user's decision is recorded between the call
+    and its result; the fork must still carry the result."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        src = Conversation(agent=_agent(), persistence_dir=tmpdir, workspace=tmpdir)
+        assert isinstance(src, LocalConversation)
+        first = _emit(src, _msg("m-0"))
+        call = _emit(src, _tool_call("call_1"))
+        recorded = _emit(
+            src, ConfirmationDecisionEvent(decision=decision, action_ids=[call.id])
+        )
+        result = _emit(src, result_of(call))
+
+        fork = src.fork(from_event_id=call.id)
+
+        assert [e.id for e in fork.state.events] == [
+            first.id,
+            call.id,
+            recorded.id,
+            result.id,
+        ]
         assert fork.state.leaf_event_id == result.id
         assert _open_calls(fork) == []
 
