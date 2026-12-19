@@ -17,6 +17,9 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     if not args.journal.is_file():
         parser.error(f"No journal at {args.journal}")
+    # iter_rows opens the journal lazily, after opening the output would truncate it.
+    if args.output and args.output.exists() and args.output.samefile(args.journal):
+        parser.error("Journal and output must not be the same file")
     output = args.output.open("wb") if args.output else sys.stdout.buffer
     try:
         for row in iter_rows(args.journal):

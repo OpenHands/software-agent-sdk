@@ -43,3 +43,22 @@ def test_export_rejects_a_missing_journal(tmp_path):
     with pytest.raises(SystemExit) as exit_info:
         main(["export", str(tmp_path / "missing.sqlite3")])
     assert exit_info.value.code == 2
+
+
+@pytest.mark.parametrize("alias", ["direct", "symlink", "hardlink"])
+def test_export_rejects_the_input_as_output(journal, tmp_path, alias, capsys):
+    output = tmp_path / "rows.ndjson"
+    if alias == "direct":
+        output = journal
+    elif alias == "symlink":
+        output.symlink_to(journal)
+    else:
+        output.hardlink_to(journal)
+    original = journal.read_bytes()
+
+    with pytest.raises(SystemExit) as exit_info:
+        main(["export", str(journal), "-o", str(output)])
+
+    assert exit_info.value.code == 2
+    assert journal.read_bytes() == original
+    assert "same file" in capsys.readouterr().err
