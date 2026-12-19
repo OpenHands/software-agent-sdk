@@ -542,6 +542,34 @@ def test_root_span_sets_trace_metadata_and_tags():
         )
 
 
+def test_root_span_logs_context_failure_and_remains_endable(caplog):
+    from openhands.sdk.observability import laminar
+
+    failure = RuntimeError("helper failed")
+    with (
+        patch("lmnr.Laminar") as backend,
+        caplog.at_level("DEBUG", logger=laminar.logger.name),
+    ):
+        backend.set_trace_metadata.side_effect = failure
+        root = laminar.RootSpan(
+            "conversation",
+            session_id="private-session",
+            user_id="private-user",
+            metadata={"key": "private-metadata"},
+            tags=["private-tag"],
+        )
+        root.end()
+
+    backend.set_span_tags.assert_called_once_with(["private-tag"])
+    backend.start_span.return_value.end.assert_called_once_with()
+    records = [r for r in caplog.records if r.name == laminar.logger.name]
+    assert len(records) == 1
+    record = records[0]
+    assert record.levelname == "DEBUG"
+    assert record.exc_info and record.exc_info[1] is failure and record.exc_info[2]
+    assert "private-" not in record.getMessage()
+
+
 def test_detached_delegate_context_severs_ambient_span_and_links_parent():
     """A span created inside the context manager must not join whatever span
     is currently active — and the yielded link must identify the severed
