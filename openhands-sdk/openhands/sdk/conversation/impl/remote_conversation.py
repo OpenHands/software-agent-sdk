@@ -18,6 +18,7 @@ from websockets.exceptions import ConnectionClosed
 
 from openhands.sdk.agent.base import AgentBase
 from openhands.sdk.conversation.base import BaseConversation, ConversationStateProtocol
+from openhands.sdk.utils.http import _raise_for_status_with_server_reason
 from openhands.sdk.utils.pydantic_secrets import client_context
 
 
@@ -168,7 +169,7 @@ def _send_request(
         response = client.request(method, url, **kwargs)
         if acceptable_status_codes and response.status_code in acceptable_status_codes:
             return response
-        response.raise_for_status()
+        _raise_for_status_with_server_reason(response)
         return response
     except httpx.HTTPStatusError as e:
         content = http_error_log_content(e.response)
@@ -179,7 +180,7 @@ def _send_request(
             content,
             exc_info=True,
         )
-        raise e
+        raise
     except httpx.RequestError as e:
         logger.error(f"Request failed: {e}", exc_info=DEBUG)
         raise e
