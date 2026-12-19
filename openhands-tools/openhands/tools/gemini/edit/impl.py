@@ -60,8 +60,8 @@ class EditExecutor(ToolExecutor[EditAction, EditObservation]):
                 # Create parent directories if needed
                 resolved_path.parent.mkdir(parents=True, exist_ok=True)
 
-                # Write the file
-                with open(resolved_path, "w", encoding="utf-8") as f:
+                # Write the file verbatim without host line-ending translation
+                with open(resolved_path, "w", encoding="utf-8", newline="") as f:
                     f.write(new_string)
 
                 return EditObservation.from_text(
@@ -101,9 +101,10 @@ class EditExecutor(ToolExecutor[EditAction, EditObservation]):
             )
 
         try:
-            # Read current content
+            # Read current content and detect CRLF line endings
             with open(resolved_path, encoding="utf-8", errors="replace") as f:
                 old_content = f.read()
+                newline = "\r\n" if f.newlines == "\r\n" else "\n"
 
             # Check for no-op
             if old_string == new_string:
@@ -156,9 +157,12 @@ class EditExecutor(ToolExecutor[EditAction, EditObservation]):
                     file_path=str(resolved_path),
                 )
 
-            # Write the file
-            with open(resolved_path, "w", encoding="utf-8") as f:
-                f.write(new_content)
+            # Write the file preserving detected line endings independent of os.linesep
+            content_to_write = (
+                new_content.replace("\r\n", "\n") if newline == "\r\n" else new_content
+            )
+            with open(resolved_path, "w", encoding="utf-8", newline=newline) as f:
+                f.write(content_to_write)
 
             msg = f"Successfully edited {resolved_path} ({occurrences} replacement(s))"
             return EditObservation.from_text(
