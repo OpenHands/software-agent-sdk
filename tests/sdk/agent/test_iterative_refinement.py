@@ -352,3 +352,55 @@ class TestShouldEvaluateWithCritic:
 
         assert mixin._should_evaluate_with_critic(None) is False
         assert mixin._should_evaluate_with_critic(FinishAction(message="done")) is True
+
+
+def test_critic_sees_the_agents_context_not_condensed_away_events(tmp_path):
+    """The critic judges what the agent sees, never the whole log."""
+    import uuid
+
+    from openhands.sdk import LLM, Agent
+    from openhands.sdk.conversation.state import ConversationState
+    from openhands.sdk.event import MessageEvent
+    from openhands.sdk.event.condenser import Condensation
+    from openhands.sdk.llm import Message
+    from openhands.sdk.workspace import LocalWorkspace
+
+    seen: list = []
+
+    class RecordingCritic(CriticBase):
+        def evaluate(self, events, git_patch=None):
+            seen.extend(events)
+            return CriticResult(score=1.0, message="ok")
+
+    state = ConversationState.create(
+        id=uuid.uuid4(),
+        agent=Agent(llm=LLM(model="m", usage_id="m"), tools=[]),
+        workspace=LocalWorkspace(working_dir=str(tmp_path)),
+    )
+
+    def user(text: str) -> MessageEvent:
+        return MessageEvent(
+            source="user",
+            llm_message=Message(role="user", content=[TextContent(text=text)]),
+        )
+
+    old, new = user("old"), user("new")
+    state.append_event(old)
+    state.append_event(
+        Condensation(
+            forgotten_event_ids={old.id}, summary="summary", llm_response_id="r"
+        )
+    )
+    state.append_event(new)
+    conversation = MagicMock()
+    conversation.state = state
+    finish = create_finish_action_event()
+
+    MockCriticMixin(critic=RecordingCritic())._evaluate_with_critic(
+        conversation, finish
+    )
+
+    ids = [e.id for e in seen]
+    assert old.id not in ids
+    assert new.id in ids
+    assert ids[-1] == finish.id

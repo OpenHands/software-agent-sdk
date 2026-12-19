@@ -1,14 +1,16 @@
 """Executor for Tom consultation tool."""
 
 import json
+from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from openhands.sdk.conversation.event_store import EventLog
-from openhands.sdk.conversation.events_list_base import EventsListBase
+from openhands.sdk.conversation.state import ConversationState
 from openhands.sdk.event import (
     ActionEvent,
+    Event,
     LLMConvertibleEvent,
     ObservationEvent,
 )
@@ -29,6 +31,14 @@ if TYPE_CHECKING:
     from openhands.sdk.conversation.base import BaseConversation
 
 logger = get_logger(__name__)
+
+
+def _llm_context_events(conversation: "BaseConversation") -> Sequence[Event]:
+    """The agent's own LLM context: the condensed view, never the whole log."""
+    state = conversation.state
+    if isinstance(state, ConversationState):
+        return state.view.events
+    return state.events
 
 
 class TomConsultExecutor(
@@ -109,7 +119,7 @@ class TomConsultExecutor(
 
     def _format_events(
         self,
-        event_log: EventLog | EventsListBase,
+        event_log: Sequence[Event],
         conversation: "BaseConversation | None" = None,
     ) -> list[dict[str, Any]]:
         """Format events into messages for Tom agent.
@@ -194,7 +204,7 @@ class TomConsultExecutor(
             formatted_messages = []
             if conversation is not None:
                 formatted_messages = self._format_events(
-                    conversation.state.events, conversation
+                    _llm_context_events(conversation), conversation
                 )
 
                 # Get last user message for query text

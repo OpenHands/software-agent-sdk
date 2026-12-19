@@ -454,3 +454,64 @@ def test_vision_executor_resolves_tool_observation_image(monkeypatch):
     assert result.answer == "It shows a cat."
     assert vision.call_count == 1
     conversation.close()
+
+
+def test_vision_executor_numbers_only_images_the_agent_still_sees(monkeypatch):
+    """A condensed-away image is not in the agent's context, so it has no index."""
+    from openhands.sdk.event.condenser import Condensation
+    from openhands.sdk.tool.builtins.vision_inspect import (
+        VisionInspectAction,
+        VisionInspectExecutor,
+    )
+
+    monkeypatch.setattr(
+        "openhands.sdk.tool.builtins.vision_inspect._candidate_vision_profiles",
+        lambda: ["vision-profile"],
+    )
+    vision = TestLLM.from_messages(
+        [Message(role="assistant", content=[TextContent(text="A new image.")])],
+        model="gpt-4o",
+        base_url="https://vision.example.test/",
+    )
+    parent = TestLLM.from_messages([], model="text-only-model", disable_vision=True)
+    conversation = Conversation(agent=Agent(llm=parent, tools=[]))
+    conversation._ensure_agent_ready()
+    monkeypatch.setattr(
+        LocalConversation,
+        "get_or_create_profile_llm",
+        lambda self, profile_name, usage_id: vision,
+    )
+
+    def image_message(url: str) -> MessageEvent:
+        return MessageEvent(
+            source="user",
+            llm_message=Message(
+                role="user",
+                content=[TextContent(text="look"), ImageContent(image_urls=[url])],
+            ),
+        )
+
+    old = image_message("https://example.com/old.png")
+    conversation.state.append_event(old)
+    conversation.state.append_event(
+        Condensation(
+            forgotten_event_ids={old.id}, summary="An old image.", llm_response_id="r"
+        )
+    )
+    conversation.state.append_event(image_message("https://example.com/new.png"))
+    executor = VisionInspectExecutor(["vision-profile"])
+
+    # The agent numbers only the image it still sees: index 0, the new one.
+    beyond = executor(
+        VisionInspectAction(image_index=1, question="What is shown?"),
+        conversation=cast(LocalConversation, conversation),
+    )
+    current = executor(
+        VisionInspectAction(image_index=0, question="What is shown?"),
+        conversation=cast(LocalConversation, conversation),
+    )
+
+    assert beyond.is_error
+    assert not current.is_error
+    assert current.answer == "A new image."
+    conversation.close()
