@@ -46,17 +46,22 @@ Apply the agent-server `SandboxTemplate` and `SandboxWarmPool` (from
 [`../deploy/`](../deploy/)):
 
 ```bash
+export AGENT_SANDBOX_SESSION_API_KEY="$(openssl rand -hex 32)"
+kubectl create secret generic openhands-agent-server \
+  --from-literal=session-api-key="$AGENT_SANDBOX_SESSION_API_KEY"
 kubectl apply -f ../deploy/sandboxtemplate.yaml
 kubectl apply -f ../deploy/sandboxwarmpool.yaml
 kubectl get pods -w    # wait for the warm pool pods to become Ready
 ```
 
+The testing scripts below read `AGENT_SANDBOX_SESSION_API_KEY`, so keep it exported.
+
 The first pull of `ghcr.io/openhands/agent-server` can take a minute. On kind you can
 pre-load it to avoid an in-cluster pull:
 
 ```bash
-docker pull ghcr.io/openhands/agent-server:1.42.1-python
-kind load docker-image ghcr.io/openhands/agent-server:1.42.1-python --name <cluster>
+docker pull ghcr.io/openhands/agent-server:1.69.0-python
+kind load docker-image ghcr.io/openhands/agent-server:1.69.0-python --name <cluster>
 ```
 
 ## 3. Keyless workspace smoke test (no LLM)
@@ -142,13 +147,17 @@ Any `RemoteWorkspace`-style usage works; construct the workspace and hand it to 
 `Conversation`:
 
 ```python
+import os
+
 from pydantic import SecretStr
 from openhands.sdk import LLM, Conversation
 from openhands.tools.preset.default import get_default_agent
 from openhands.workspace import AgentSandboxWorkspace
 
 llm = LLM(usage_id="agent", model="<model>", api_key=SecretStr("<key>"))
-with AgentSandboxWorkspace(warmpool="openhands-pool") as ws:
+with AgentSandboxWorkspace(
+    warmpool="openhands-pool", api_key=os.environ["AGENT_SANDBOX_SESSION_API_KEY"]
+) as ws:
     conv = Conversation(agent=get_default_agent(llm=llm), workspace=ws)
     conv.send_message("Write 3 facts about this repo into FACTS.txt.")
     conv.run()

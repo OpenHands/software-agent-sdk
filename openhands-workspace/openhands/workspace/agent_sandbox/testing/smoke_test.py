@@ -24,11 +24,14 @@ from openhands.workspace import AgentSandboxWorkspace
 
 WARMPOOL = os.environ.get("AGENT_SANDBOX_WARMPOOL", "openhands-pool")
 NAMESPACE = os.environ.get("AGENT_SANDBOX_NAMESPACE", "default")
+SESSION_API_KEY = os.environ["AGENT_SANDBOX_SESSION_API_KEY"]
 
 
 def main() -> None:
     t0 = time.time()
-    with AgentSandboxWorkspace(warmpool=WARMPOOL, namespace=NAMESPACE) as ws:
+    with AgentSandboxWorkspace(
+        warmpool=WARMPOOL, namespace=NAMESPACE, api_key=SESSION_API_KEY
+    ) as ws:
         print(f"claimed + connected in {time.time() - t0:.1f}s at {ws.host}")
 
         result = ws.execute_command("echo hello-from-pod && whoami && pwd && uname -m")

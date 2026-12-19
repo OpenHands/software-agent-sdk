@@ -11,12 +11,21 @@ metadata:
     name: openhands-agent-server
     namespace: default
 spec:
-    # The controller-managed NetworkPolicy (the default) allows public egress but
-    # blocks private ranges, so a sandbox cannot reach an in-cluster or on-host LLM.
-    # Rather than switching the template to `networkPolicyManagement: Unmanaged`,
-    # keep it Managed and allow just what the agent needs, e.g.:
+    # The controller-managed NetworkPolicy (the default) admits ingress only from the
+    # sandbox-router and allows public egress but blocks private ranges, so a sandbox
+    # cannot reach an in-cluster or on-host LLM, and an `in_cluster` caller cannot
+    # reach the sandbox. port-forward is unaffected. Rather than switching the
+    # template to `networkPolicyManagement: Unmanaged`, keep it Managed and allow
+    # just what the agent needs. Custom rules replace the default in both
+    # directions, so list egress and ingress together, e.g.:
     #
     # networkPolicy:
+    #     ingress:
+    #         # The in_cluster caller (adjust selector/namespace to your deployment)
+    #         - from:
+    #               - podSelector:
+    #                     matchLabels: {app: my-orchestrator}
+    #           ports: [{protocol: TCP, port: 8000}]
     #     egress:
     #         # DNS
     #         - to:
@@ -51,8 +60,18 @@ spec:
                 fsGroup: 10001
             containers:
                 - name: agent-server
-                  image: ghcr.io/openhands/agent-server:1.42.1-python
+                  image: ghcr.io/openhands/agent-server:1.69.0-python
                   args: [--host, 0.0.0.0, --port, '8000']
+                  # The server refuses to bind 0.0.0.0 without a credential. Create it with
+                  #   kubectl create secret generic openhands-agent-server \
+                  #     --from-literal=session-api-key="$(openssl rand -hex 32)"
+                  # and pass the same value as AgentSandboxWorkspace(api_key=...).
+                  env:
+                      - name: OH_SESSION_API_KEYS_0
+                        valueFrom:
+                            secretKeyRef:
+                                name: openhands-agent-server
+                                key: session-api-key
                   workingDir: /workspace
                   ports:
                       - containerPort: 8000
