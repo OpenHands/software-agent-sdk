@@ -62,8 +62,10 @@ class FileCache:
                         )
                         self._evict_oldest(file_path)
             else:
+                # For a new key, file_path is not on disk yet, so evicting down to
+                # zero entries is safe and keeps the cache within size_limit.
                 while (
-                    self.current_size + content_size > self.size_limit and len(self) > 1
+                    self.current_size + content_size > self.size_limit and len(self) > 0
                 ):
                     logger.debug(
                         f"Evicting oldest (new file case): "
