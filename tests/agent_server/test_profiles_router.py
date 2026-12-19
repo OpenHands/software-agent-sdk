@@ -614,6 +614,23 @@ def test_custom_subscription_profile_round_trip(client):
     assert config["api_key"] is None
 
 
+@pytest.mark.parametrize("model", ["anthropic/claude-x", "codex preview"])
+def test_save_subscription_profile_rejects_non_openai_model(client, store, model):
+    """A subscription profile the load path would refuse is not saved."""
+    response = client.post(
+        "/api/profiles/bad-subscription",
+        json={"llm": {"model": model, "auth_type": "subscription"}},
+    )
+
+    assert response.status_code == 422
+    assert response.json()["detail"] == (
+        "Cannot save profile `bad-subscription`: "
+        "Expected a non-empty OpenAI model ID without spaces or slashes"
+    )
+    assert client.get("/api/profiles").json()["profiles"] == []
+    assert client.get("/api/profiles/bad-subscription").status_code == 404
+
+
 def test_save_profile_overwrites_existing(client, store):
     """POST /api/profiles/{name} overwrites existing profile."""
     # Save initial profile

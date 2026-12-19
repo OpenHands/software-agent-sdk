@@ -784,11 +784,7 @@ class OpenAISubscriptionAuth:
         """
         from openhands.sdk.llm.llm import LLM
 
-        model = model.strip().removeprefix("openai/")
-        if not model or "/" in model or any(c.isspace() for c in model):
-            raise ValueError(
-                "Expected a non-empty OpenAI model ID without spaces or slashes"
-            )
+        model = normalize_openai_subscription_model(model)
 
         creds = credentials or self.get_credentials()
         if creds is None:
@@ -907,6 +903,23 @@ async def subscription_login_async(
     # Perform login
     creds = await auth.login(open_browser=open_browser, auth_method=auth_method)
     return auth.create_llm(model=model, credentials=creds, **llm_kwargs)
+
+
+def normalize_openai_subscription_model(model: str) -> str:
+    """Return the bare OpenAI model ID a subscription LLM requests.
+
+    Accepts a bare ID or one prefixed with ``openai/``.
+
+    Raises:
+        ValueError: If the ID is empty or contains spaces or slashes, so it
+            cannot be an OpenAI model ID.
+    """
+    model = model.strip().removeprefix("openai/")
+    if not model or "/" in model or any(c.isspace() for c in model):
+        raise ValueError(
+            "Expected a non-empty OpenAI model ID without spaces or slashes"
+        )
+    return model
 
 
 def create_subscription_llm_from_config(llm: LLM) -> LLM:

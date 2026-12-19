@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from pydantic import SecretStr
 
+from openhands.sdk.errors import Unprocessable
 from openhands.sdk.llm import LLM, LLM_PROFILE_SCHEMA_VERSION
 from openhands.sdk.llm.llm_profile_store import (
     LLMProfileStore,
@@ -40,6 +41,18 @@ def sample_llm_with_secrets() -> LLM:
         temperature=0.5,
         api_key=SecretStr("secret-api-key-12345"),
     )
+
+
+@pytest.mark.parametrize("model", ["anthropic/claude-x", "codex preview"])
+def test_save_rejects_subscription_llm_load_would_refuse(
+    profile_store: LLMProfileStore, model: str
+) -> None:
+    llm = LLM(usage_id="sub", model=model, auth_type="subscription")
+
+    with pytest.raises(Unprocessable, match="OpenAI model ID"):
+        profile_store.save("bad-sub", llm)
+
+    assert profile_store.list() == []
 
 
 def test_init_creates_directory(tmp_path: Path) -> None:
