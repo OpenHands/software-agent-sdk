@@ -715,7 +715,9 @@ async def switch_conversation_profile(
         raise NotFound()
     conversation = event_service.get_conversation()
     try:
-        conversation.switch_profile(profile_name)
+        # The profile store's file-lock wait (up to 30 s) must stay off the
+        # event loop, or /alive stops answering while another process holds it.
+        await run_store(conversation.switch_profile, profile_name)
     except FileNotFoundError:
         raise NotFound(f"Profile '{profile_name}' not found")
     except ValueError as e:
