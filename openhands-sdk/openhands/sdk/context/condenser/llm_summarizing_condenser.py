@@ -17,7 +17,7 @@ from openhands.sdk.context.condenser.utils import (
 from openhands.sdk.context.prompts import render_template
 from openhands.sdk.context.view import View
 from openhands.sdk.event.base import LLMConvertibleEvent
-from openhands.sdk.event.condenser import Condensation
+from openhands.sdk.event.condenser import Condensation, CondensationSummaryEvent
 from openhands.sdk.event.llm_convertible import SystemPromptEvent
 from openhands.sdk.llm import LLM, Message, TextContent
 from openhands.sdk.logger import get_logger
@@ -112,6 +112,10 @@ class LLMSummarizingCondenser(RollingCondenser):
     def handles_condensation_requests(self) -> bool:
         return True
 
+    def get_llm(self) -> LLM | None:
+        """The LLM used by the condenser, if any."""
+        return self.llm
+
     def _effective_max_tokens(self, agent_llm: LLM | None) -> int | None:
         """Return the effective token cap that triggers token-based condensation.
 
@@ -202,6 +206,25 @@ class LLMSummarizingCondenser(RollingCondenser):
         if Reason.REQUEST in reasons:
             return CondensationRequirement.HARD
 
+    def _build_summary_messages(self, event_strings: Sequence[str]) -> list[Message]:
+        """Build the messages sent to the summarization LLM.
+
+        The summarization instructions are sent as a ``system`` message and the
+        events to summarize as a ``user`` message. Splitting roles keeps the
+        steering instructions in the provider's ``instructions``/``system`` slot
+        and the event payload in the ``input``/``user`` slot, which is the
+        canonical shape for both the Chat Completions and Responses APIs.
+        """
+        prompt_dir = os.path.join(os.path.dirname(__file__), "prompts")
+        system_prompt = render_template(prompt_dir, "summarizing_system.j2")
+        events_prompt = render_template(
+            prompt_dir, "summarizing_events.j2", events=event_strings
+        )
+        return [
+            Message(role="system", content=[TextContent(text=system_prompt)]),
+            Message(role="user", content=[TextContent(text=events_prompt)]),
+        ]
+
     def _generate_condensation(
         self,
         forgotten_events: Sequence[LLMConvertibleEvent],
@@ -231,13 +254,7 @@ class LLMSummarizingCondenser(RollingCondenser):
             for forgotten_event in forgotten_events
         ]
 
-        prompt = render_template(
-            os.path.join(os.path.dirname(__file__), "prompts"),
-            "summarizing_prompt.j2",
-            events=event_strings,
-        )
-
-        messages = [Message(role="user", content=[TextContent(text=prompt)])]
+        messages = self._build_summary_messages(event_strings)
 
         # Do not pass extra_body explicitly. The LLM handles forwarding
         # litellm_extra_body only when it is non-empty.
@@ -260,6 +277,7 @@ class LLMSummarizingCondenser(RollingCondenser):
             summary=summary,
             summary_offset=summary_offset,
             llm_response_id=llm_response.id,
+            llm_attempt_id=llm_response.attempt_id,
         )
 
     def _get_forgotten_events(
@@ -277,6 +295,10 @@ class LLMSummarizingCondenser(RollingCondenser):
 
         Returns:
             A tuple of (events to forget, summary_offset).
+
+        Raises:
+            NoCondensationAvailableException: If the range to forget holds only
+                previous summaries.
         """
         reasons = self.get_condensation_reasons(view, agent_llm=agent_llm)
         assert reasons != set(), "No condensation reasons found."
@@ -335,6 +357,17 @@ class LLMSummarizingCondenser(RollingCondenser):
         # Extract events to forget using boundary-aware indices
         forgotten_events = view[forgetting_start:forgetting_end]
 
+        # Replacing a summary with a new summary frees no room, so under token
+        # pressure the same range would be selected again on every step. Report
+        # that nothing can be condensed and let the caller fall back to a hard
+        # context reset.
+        if forgotten_events and all(
+            isinstance(event, CondensationSummaryEvent) for event in forgotten_events
+        ):
+            raise NoCondensationAvailableException(
+                "The selected range contains only previous summaries."
+            )
+
         # Summary offset is the same as forgetting_start
         return forgotten_events, forgetting_start
 
@@ -350,14 +383,22 @@ class LLMSummarizingCondenser(RollingCondenser):
         the view is too large for the summarizing LLM to handle). In that case, we keep
         trimming down the contents until a summary can be generated.
         """
+        # Preserve the leading SystemPromptEvent: it must stay at the head of the
+        # view so the request still opens with a system message. Summarize the
+        # events *after* it and insert the summary right behind it.
+        system_idx = _leading_system_prompt_index(view.events)
+        preserve = (system_idx + 1) if system_idx is not None else 0
+        forgotten_events = view.events[preserve:]
+        summary_offset = preserve
+
         max_event_str_length: int | None = None
         attempts_remaining: int = self.hard_context_reset_max_retries
 
         while attempts_remaining > 0:
             try:
                 return self._generate_condensation(
-                    forgotten_events=view.events,
-                    summary_offset=0,
+                    forgotten_events=forgotten_events,
+                    summary_offset=summary_offset,
                     max_event_str_length=max_event_str_length,
                 )
             except Exception as e:
@@ -435,13 +476,7 @@ class LLMSummarizingCondenser(RollingCondenser):
             for fe in forgotten_events
         ]
 
-        prompt = render_template(
-            os.path.join(os.path.dirname(__file__), "prompts"),
-            "summarizing_prompt.j2",
-            events=event_strings,
-        )
-
-        messages = [Message(role="user", content=[TextContent(text=prompt)])]
+        messages = self._build_summary_messages(event_strings)
 
         try:
             llm_response = await self.llm.agenerate(messages=messages, store=False)
@@ -461,6 +496,7 @@ class LLMSummarizingCondenser(RollingCondenser):
             summary=summary,
             summary_offset=summary_offset,
             llm_response_id=llm_response.id,
+            llm_attempt_id=llm_response.attempt_id,
         )
 
     async def aget_condensation(
@@ -501,14 +537,20 @@ class LLMSummarizingCondenser(RollingCondenser):
         agent_llm: LLM | None = None,  # noqa: ARG002
     ) -> Condensation | None:
         """Async variant of :meth:`hard_context_reset`."""
+        # Preserve the leading SystemPromptEvent (see hard_context_reset).
+        system_idx = _leading_system_prompt_index(view.events)
+        preserve = (system_idx + 1) if system_idx is not None else 0
+        forgotten_events = view.events[preserve:]
+        summary_offset = preserve
+
         max_event_str_length: int | None = None
         attempts_remaining: int = self.hard_context_reset_max_retries
 
         while attempts_remaining > 0:
             try:
                 return await self._agenerate_condensation(
-                    forgotten_events=view.events,
-                    summary_offset=0,
+                    forgotten_events=forgotten_events,
+                    summary_offset=summary_offset,
                     max_event_str_length=max_event_str_length,
                 )
             except Exception as e:
@@ -530,7 +572,7 @@ class LLMSummarizingCondenser(RollingCondenser):
 
 # Sizing for the standard summarizing condenser. Kept here so the default agent and
 # spawned sub-agents stay in sync.
-_DEFAULT_MAX_SIZE: Final[int] = 80
+_DEFAULT_MAX_SIZE: Final[int] = 240
 _DEFAULT_KEEP_FIRST: Final[int] = 4
 
 

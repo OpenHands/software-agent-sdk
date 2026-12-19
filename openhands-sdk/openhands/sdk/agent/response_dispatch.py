@@ -14,7 +14,13 @@ from typing import TYPE_CHECKING, Any
 from openhands.sdk.agent.stream_context import StreamContext
 from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.event import MessageEvent
-from openhands.sdk.llm import LLMResponse, Message, TextContent
+from openhands.sdk.llm import (
+    LLMResponse,
+    Message,
+    RedactedThinkingBlock,
+    TextContent,
+    ThinkingBlock,
+)
 from openhands.sdk.logger import get_logger
 
 
@@ -26,12 +32,8 @@ if TYPE_CHECKING:
     )
     from openhands.sdk.critic.base import CriticBase, CriticResult
     from openhands.sdk.event import ActionEvent
-    from openhands.sdk.llm import (
-        MessageToolCall,
-        ReasoningItemModel,
-        RedactedThinkingBlock,
-        ThinkingBlock,
-    )
+    from openhands.sdk.llm import MessageToolCall, ReasoningItemModel
+    from openhands.sdk.llm.chat_replay import ChatReplay
     from openhands.sdk.security.analyzer import SecurityAnalyzerBase
 
 logger = get_logger(__name__)
@@ -70,6 +72,10 @@ def classify_response(message: Message) -> LLMResponseType:
 
     if (
         message.responses_reasoning_item is not None
+        or (
+            message.chat_replay is not None
+            and bool(message.chat_replay.reasoning_details)
+        )
         or message.reasoning_content is not None
         or message.thinking_blocks
     ):
@@ -102,6 +108,7 @@ class ResponseDispatchMixin:
             on_event: ConversationCallbackType,
             security_analyzer: SecurityAnalyzerBase | None = None,
             thought: list[TextContent] | None = None,
+            chat_replay: ChatReplay | None = None,
             reasoning_content: str | None = None,
             thinking_blocks: (
                 list[ThinkingBlock | RedactedThinkingBlock] | None
@@ -128,6 +135,15 @@ class ResponseDispatchMixin:
             self,
             state: ConversationState,
             action_events: list[ActionEvent],
+            on_event: ConversationCallbackType | None = None,
+        ) -> bool: ...
+
+        async def _arequires_user_confirmation(
+            self,
+            conversation: LocalConversation,
+            state: ConversationState,
+            action_events: list[ActionEvent],
+            on_event: ConversationCallbackType,
         ) -> bool: ...
 
         def _maybe_emit_vllm_tokens(
@@ -164,12 +180,13 @@ class ResponseDispatchMixin:
         assert message.tool_calls, "classify_response guarantees tool_calls"
         for i, tool_call in enumerate(message.tool_calls):
             action_event = self._get_action_event(
-                tool_call,
+                tool_call.model_copy(update={"attempt_id": llm_response.attempt_id}),
                 conversation=conversation,
                 llm_response_id=llm_response.id,
                 on_event=on_event,
                 security_analyzer=state.security_analyzer,
                 thought=thought_content if i == 0 else [],
+                chat_replay=message.chat_replay if i == 0 else None,
                 reasoning_content=(message.reasoning_content if i == 0 else None),
                 thinking_blocks=(list(message.thinking_blocks) if i == 0 else []),
                 responses_reasoning_item=(
@@ -183,7 +200,7 @@ class ResponseDispatchMixin:
                 continue
             action_events.append(action_event)
 
-        if self._requires_user_confirmation(state, action_events):
+        if self._requires_user_confirmation(state, action_events, on_event):
             return
 
         if action_events:
@@ -218,12 +235,13 @@ class ResponseDispatchMixin:
         assert message.tool_calls, "classify_response guarantees tool_calls"
         for i, tool_call in enumerate(message.tool_calls):
             action_event = self._get_action_event(
-                tool_call,
+                tool_call.model_copy(update={"attempt_id": llm_response.attempt_id}),
                 conversation=conversation,
                 llm_response_id=llm_response.id,
                 on_event=on_event,
                 security_analyzer=state.security_analyzer,
                 thought=thought_content if i == 0 else [],
+                chat_replay=message.chat_replay if i == 0 else None,
                 reasoning_content=(message.reasoning_content if i == 0 else None),
                 thinking_blocks=(list(message.thinking_blocks) if i == 0 else []),
                 responses_reasoning_item=(
@@ -237,7 +255,9 @@ class ResponseDispatchMixin:
                 continue
             action_events.append(action_event)
 
-        if self._requires_user_confirmation(state, action_events):
+        if await self._arequires_user_confirmation(
+            conversation, state, action_events, on_event
+        ):
             return
 
         if action_events:
@@ -253,12 +273,25 @@ class ResponseDispatchMixin:
         state: ConversationState,
         on_event: ConversationCallbackType,
         stream: StreamContext | None = None,
+        *,
+        mask_secrets: bool = True,
     ) -> None:
-        """Handle LLM response with text content — finishes conversation."""
-        self._emit_message_event(message, llm_response, conversation, on_event, stream)
+        """Emit text and finish unless the provider explicitly continues the turn."""
+        self._emit_message_event(
+            message,
+            llm_response,
+            conversation,
+            on_event,
+            stream,
+            mask_secrets=mask_secrets,
+        )
         self._maybe_emit_vllm_tokens(llm_response, on_event)
+        if llm_response.continues_turn:
+            return
         logger.debug("LLM produced a message response - awaits user input")
-        state.execution_status = ConversationExecutionStatus.FINISHED
+        state.transition(
+            ConversationExecutionStatus.FINISHED, "agent replied with a message"
+        )
 
     def _handle_no_content_response(
         self,
@@ -270,6 +303,7 @@ class ResponseDispatchMixin:
         stream: StreamContext | None = None,
         *,
         response_type: LLMResponseType,
+        mask_secrets: bool = True,
     ) -> None:
         """Handle LLM response with no user-facing content.
 
@@ -279,7 +313,14 @@ class ResponseDispatchMixin:
         """
         if response_type is LLMResponseType.EMPTY:
             logger.warning("LLM produced empty response - continuing agent loop")
-        self._emit_message_event(message, llm_response, conversation, on_event, stream)
+        self._emit_message_event(
+            message,
+            llm_response,
+            conversation,
+            on_event,
+            stream,
+            mask_secrets=mask_secrets,
+        )
         self._maybe_emit_vllm_tokens(llm_response, on_event)
         self._send_corrective_nudge(on_event)
 
@@ -290,6 +331,8 @@ class ResponseDispatchMixin:
         conversation: LocalConversation,
         on_event: ConversationCallbackType,
         stream: StreamContext | None = None,
+        *,
+        mask_secrets: bool = True,
     ) -> MessageEvent:
         """Create and emit a MessageEvent, running critic if configured.
 
@@ -299,10 +342,14 @@ class ResponseDispatchMixin:
         minted: dict[str, Any] = {}
         if stream is not None and (item_id := stream.claim()):
             minted["id"] = item_id
+        if mask_secrets:
+            message = self._mask_secrets(message, conversation)
         msg_event = MessageEvent(
             **minted,
             source="agent",
-            llm_message=self._mask_secrets(message, conversation),
+            llm_message=message.model_copy(
+                update={"attempt_id": llm_response.attempt_id}
+            ),
             llm_response_id=llm_response.id,
         )
         if self.critic is not None and self.critic.mode == "finish_and_message":
@@ -322,12 +369,28 @@ class ResponseDispatchMixin:
     def _mask_secrets(message: Message, conversation: LocalConversation) -> Message:
         """Return ``message`` with registered secret values masked in its text.
 
-        ``thinking_blocks`` and ``responses_reasoning_item`` are left alone:
-        they are signed provider payloads, and rewriting them invalidates the
-        signature replayed on the next request.
+        ``responses_reasoning_item`` is left alone: it is a signed provider
+        payload, and rewriting it invalidates the signature replayed on the
+        next request. ``thinking_blocks`` are masked because they are persisted
+        and rendered. A block whose text masking changed loses its signature,
+        so the provider does not reject a mismatched replay; an unchanged block
+        keeps it and is replayed as the provider signed it.
         """
         mask = conversation.state.secret_registry.mask_secrets_in_output
         reasoning = message.reasoning_content
+        masked_thinking_blocks: list[ThinkingBlock | RedactedThinkingBlock] = []
+        for tb in message.thinking_blocks:
+            if isinstance(tb, ThinkingBlock):
+                masked = mask(tb.thinking)
+                if masked != tb.thinking:
+                    tb = tb.model_copy(update={"thinking": masked, "signature": None})
+            masked_thinking_blocks.append(tb)
+        replay = message.chat_replay
+        if replay and replay.reasoning_details:
+            masked = conversation.state.secret_registry.mask_secrets_in_model(replay)
+            if masked != replay:
+                # Never persist the secret or replay a modified signed block.
+                replay = replay.model_copy(update={"reasoning_details": []})
         return message.model_copy(
             update={
                 "content": [
@@ -336,7 +399,9 @@ class ResponseDispatchMixin:
                     else part
                     for part in message.content
                 ],
+                "chat_replay": replay,
                 "reasoning_content": mask(reasoning) if reasoning else reasoning,
+                "thinking_blocks": masked_thinking_blocks,
             }
         )
 

@@ -10,11 +10,32 @@ from openhands.sdk.conversation.exceptions import ConversationRunError
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.git.models import GitChange, GitDiff
 from openhands.sdk.logger import get_logger
+from openhands.sdk.observability.laminar import observability_headers_from_env
 from openhands.sdk.utils.models import DiscriminatedUnionMixin
 from openhands.sdk.workspace.models import CommandResult, FileOperationResult
 
 
 logger = get_logger(__name__)
+
+
+def _completion_callback_error(exc_val: BaseException) -> ConversationErrorEvent:
+    error = (
+        exc_val.conversation_error
+        if isinstance(exc_val, ConversationRunError)
+        else None
+    )
+    if error is not None:
+        return error
+    cause = (
+        exc_val.original_exception
+        if isinstance(exc_val, ConversationRunError)
+        else exc_val
+    )
+    return ConversationErrorEvent(
+        source="environment",
+        code=type(cause).__name__,
+        detail=str(cause),
+    )
 
 
 def _convert_path_to_str(v: str | Path) -> str:
@@ -118,23 +139,9 @@ class BaseWorkspace(DiscriminatedUnionMixin, ABC):
         if run_id:
             payload["run_id"] = run_id
         if exc_val is not None:
-            error = (
-                exc_val.conversation_error
-                if isinstance(exc_val, ConversationRunError)
-                else None
+            payload["error"] = _completion_callback_error(exc_val).model_dump(
+                mode="json"
             )
-            if error is None:
-                cause = (
-                    exc_val.original_exception
-                    if isinstance(exc_val, ConversationRunError)
-                    else exc_val
-                )
-                error = ConversationErrorEvent(
-                    source="environment",
-                    code=type(cause).__name__,
-                    detail=str(cause),
-                )
-            payload["error"] = error.model_dump(mode="json")
 
         # Include conversation_id if one was registered
         if self._conversation_id is not None:
@@ -145,7 +152,7 @@ class BaseWorkspace(DiscriminatedUnionMixin, ABC):
             payload["cost"] = self._accumulated_cost
 
         try:
-            headers: dict[str, str] = {}
+            headers = observability_headers_from_env()
             if callback_api_key:
                 headers["Authorization"] = f"Bearer {callback_api_key}"
             with httpx.Client(timeout=10.0) as cb_client:

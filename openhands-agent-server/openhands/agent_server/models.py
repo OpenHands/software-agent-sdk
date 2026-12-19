@@ -3,30 +3,35 @@ from __future__ import annotations
 from abc import ABC
 from datetime import datetime
 from enum import Enum, StrEnum
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field, field_validator
 
-from openhands.sdk.agent.acp_models import ACPModelInfo
+from openhands.sdk.agent.acp_models import ACPEffortOption, ACPModelInfo
 from openhands.sdk.agent.base import AgentBase
 from openhands.sdk.conversation.conversation_stats import ConversationStats
 from openhands.sdk.conversation.request import (  # re-export for backward compat
     ACPEnabledAgent as ACPEnabledAgent,
     ConversationConfig as ConversationConfig,
     SendMessageRequest as SendMessageRequest,
+    StartChildConversationRequest as StartChildConversationRequest,
+    StartChildConversationResponse as StartChildConversationResponse,
     StartConversationRequest as StartConversationRequest,
 )
 from openhands.sdk.conversation.secret_registry import SecretRegistry
 from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.conversation.types import ConversationTags
 from openhands.sdk.event.base import Event
+from openhands.sdk.event.reaction import ReactionEmoji
+from openhands.sdk.event.types import EventID
 from openhands.sdk.hooks import HookConfig
 from openhands.sdk.llm.message import (  # re-export
     ImageContent as ImageContent,
     TextContent as TextContent,
 )
 from openhands.sdk.llm.utils.metrics import MetricsSnapshot
+from openhands.sdk.mcp.config import MCPServer
 from openhands.sdk.profiles.agent_profile import (
     LaunchedAgentProfile as LaunchedAgentProfile,
 )
@@ -107,7 +112,8 @@ class StoredConversation(ConversationConfig):
     single source of truth for the agent / runtime state is
     ``ConversationState`` persisted to ``base_state.json``. Because
     ``StoredConversation`` is not a ``StartConversationRequest``, the agent
-    cannot silently re-appear in ``meta.json``.
+    cannot silently re-appear in ``meta.json``. The same holds for the
+    conversation budget (``max_budget_per_run``).
     """
 
     required_runtime_credential_bindings: set[str] = Field(default_factory=set)
@@ -119,6 +125,10 @@ class StoredConversation(ConversationConfig):
     metrics: MetricsSnapshot | None = None
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
+    archived_at: datetime | None = Field(
+        default=None,
+        description="When this conversation was archived by the control plane.",
+    )
     forked_from_conversation_id: OpenHandsUUID | None = Field(
         default=None,
         description=(
@@ -166,6 +176,13 @@ class _ConversationInfoBase(BaseModel):
         gt=0,
         description=(
             "Maximum number of iterations the agent can perform in a single run."
+        ),
+    )
+    max_budget_per_run: float | None = Field(
+        default=None,
+        description=(
+            "Hard cost ceiling in USD for the conversation's accumulated LLM "
+            "cost. `None` means no budget limit."
         ),
     )
     stuck_detection: bool = Field(
@@ -245,6 +262,10 @@ class _ConversationInfoBase(BaseModel):
     metrics: MetricsSnapshot | None = None
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
+    archived_at: datetime | None = Field(
+        default=None,
+        description="UTC datetime the conversation was archived, if applicable.",
+    )
     # Plain ``UUID`` (not ``OpenHandsUUID``) so it JSON-serializes dashed, exactly
     # like the ``id`` field above — clients must be able to correlate the two.
     forked_from_conversation_id: UUID | None = Field(
@@ -318,6 +339,26 @@ class _ConversationInfoBase(BaseModel):
             '``"Opus 4.7 with 1M context · ..."``).'
         ),
     )
+    current_effort: str | None = Field(
+        default=None,
+        description=(
+            "Reasoning effort currently applied to the conversation. For ACP "
+            "agents this is reported by the ACP session. For native OpenHands "
+            "agents this is the conversation LLM's ``reasoning_effort`` when "
+            "the SDK reports that the active model supports configurable "
+            "effort. ``None`` when the current model offers no effort setting "
+            "or the server does not report one."
+        ),
+    )
+    available_efforts: list[ACPEffortOption] = Field(
+        default_factory=list,
+        description=(
+            "Reasoning-effort levels the current conversation model offers. "
+            "For ACP agents these come from the ACP server; for native "
+            "OpenHands agents the SDK reports them. Pass a ``value`` to "
+            "``switch_reasoning_effort``. Empty when the model offers none."
+        ),
+    )
     supports_runtime_model_switch: bool = Field(
         default=False,
         description=(
@@ -360,6 +401,14 @@ class ConversationInfo(_ConversationInfoBase):
             "persisted events, avoiding 'Unknown kind' deserialization errors."
         ),
     )
+    tool_module_qualnames: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Tool names mapped to importable module qualnames. SDK clients use "
+            "this metadata to restore the registrations needed to deserialize "
+            "the conversation's tool events when attaching."
+        ),
+    )
     runtime_info: ConversationRuntimeInfo | None = Field(
         default=None,
         description=(
@@ -369,9 +418,22 @@ class ConversationInfo(_ConversationInfoBase):
     )
 
 
+class BrokenConversationInfo(BaseModel):
+    id: UUID
+    title: str | None = None
+    created_at: datetime
+    updated_at: datetime
+    tags: dict[str, str] = Field(default_factory=dict)
+    reason: Literal["metadata", "state"]
+
+
 class ConversationPage(BaseModel):
     items: list[ConversationInfo]
     next_page_id: str | None = None
+    broken_items: list[BrokenConversationInfo] = Field(
+        default_factory=list,
+        description="Unreadable conversations in this page of unfiltered results.",
+    )
 
 
 INCLUDE_SKILLS_PARAM_TITLE = (
@@ -425,6 +487,33 @@ def trim_conversation_response_skills(info: ConversationInfo) -> ConversationInf
     return info.model_copy(update={"agent": trimmed_agent})
 
 
+class ReactionRequest(BaseModel):
+    """Payload to add or remove the user's emoji reaction on a message."""
+
+    emoji: ReactionEmoji = Field(description="The emoji, as a shortcode.")
+    target_event_id: EventID | None = Field(
+        default=None,
+        description="The message to react to; the agent's latest when left out.",
+    )
+    removed: bool = Field(default=False, description="True to remove the reaction.")
+
+
+class AskUserAnswerRequest(BaseModel):
+    """The user's answer to the agent's pending ``ask_user`` question."""
+
+    ask_id: EventID = Field(
+        description="Id of the agent's `ask_user` call (its ActionEvent) answered."
+    )
+    option_index: int | None = Field(
+        default=None, ge=0, description="The option picked, counted from 0."
+    )
+    text: str | None = Field(
+        default=None,
+        max_length=10_000,
+        description="The user's own words, instead of an option or with one.",
+    )
+
+
 class ConfirmationResponseRequest(BaseModel):
     """Payload to accept or reject a pending action."""
 
@@ -436,9 +525,41 @@ class Success(BaseModel):
     success: bool = True
 
 
+class FileUploadResult(Success):
+    file_size: int = Field(description="Number of bytes written to the destination")
+
+
 class EventPage(OpenHandsModel):
     items: list[Event]
     next_page_id: str | None = None
+
+
+class AddModelRouterRouteRequest(BaseModel):
+    """Payload to add a saved LLM profile as a model-router route."""
+
+    profile_name: str = Field(description="Saved LLM profile to install as a route.")
+    route_name: str | None = Field(
+        default=None,
+        description=(
+            "Optional route name to add to the model router. Defaults to profile_name."
+        ),
+    )
+    base_route_name: str = Field(
+        default="default",
+        description=(
+            "Route name assigned to the conversation's current LLM when it must be "
+            "wrapped in a model router."
+        ),
+    )
+
+
+class AddMCPServersRequest(BaseModel):
+    """Payload to add modern MCP servers to a running conversation."""
+
+    mcp_servers: dict[str, MCPServer] = Field(
+        default_factory=dict,
+        description="MCP servers to add to this conversation by server name.",
+    )
 
 
 class UpdateSecretsRequest(BaseModel):
@@ -517,6 +638,25 @@ class UpdateConversationRequest(BaseModel):
             "Replaces all existing tags when provided."
         ),
     )
+    max_budget_per_run: float | None = Field(
+        default=None,
+        gt=0,
+        allow_inf_nan=False,
+        description=(
+            "New hard cost ceiling in USD. Applies to the running conversation "
+            "from its next step. Omit to leave unchanged; send `null` to remove "
+            "the limit."
+        ),
+    )
+
+    @field_validator("title")
+    @classmethod
+    def _reject_blank_title(cls, v: str | None) -> str | None:
+        # The service stores title.strip(); a whitespace-only title would
+        # erase the stored title to "" instead of failing like "" does.
+        if v is not None and not v.strip():
+            raise ValueError("title must not be blank")
+        return v
 
 
 class ForkConversationRequest(BaseModel):
@@ -565,6 +705,28 @@ class NavigateConversationRequest(BaseModel):
             "runs on. All branches stay on disk; this creates no new "
             "conversation. ``None`` selects the empty tree."
         ),
+    )
+
+
+class UnloadConversationsRequest(BaseModel):
+    """Payload to unload every loaded conversation before the server stops."""
+
+    timeout_seconds: float = Field(
+        default=10.0,
+        gt=0,
+        le=60,
+        description="Deadline, from the request, for trajectory journals to "
+        "upload. Closing conversations always finishes first.",
+    )
+
+
+class UnloadConversationsResponse(BaseModel):
+    """What an unload closed and what it could not deliver in time."""
+
+    unloaded: int = Field(description="Conversations that were closed")
+    trajectories_pending: int = Field(
+        description="Trajectory journals that still hold rows Cloud has not "
+        "acknowledged"
     )
 
 

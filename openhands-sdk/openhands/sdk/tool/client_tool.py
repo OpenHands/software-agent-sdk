@@ -12,7 +12,7 @@ This eliminates the need for Python tool code in JavaScript repos and the comple
 import copy
 import threading
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, ClassVar, Self
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -184,6 +184,8 @@ class ClientTool(ToolDefinition[Action, ClientToolObservation]):
     over WebSocket for the client to handle.
     """
 
+    user_selectable: ClassVar[bool] = False
+
     client_tool_name: str = Field(
         description="Per-instance tool name from the ClientToolSpec.",
     )
@@ -265,6 +267,7 @@ class ClientTool(ToolDefinition[Action, ClientToolObservation]):
         self,
         add_security_risk_prediction: bool = False,
         action_type: type[Schema] | None = None,
+        add_summary: bool = True,
     ) -> dict[str, Any]:
         """Build the provider-facing schema from the original client schema.
 
@@ -284,6 +287,7 @@ class ClientTool(ToolDefinition[Action, ClientToolObservation]):
         # base implementation would, then lift just those properties over.
         sdk_schema = super()._get_tool_schema(
             add_security_risk_prediction=add_security_risk_prediction,
+            add_summary=add_summary,
         )
         sdk_props: dict[str, Any] = sdk_schema.get("properties", {})
         sdk_required: list[str] = sdk_schema.get("required", []) or []
