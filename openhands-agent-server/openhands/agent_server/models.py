@@ -26,6 +26,7 @@ from openhands.sdk.event.base import Event
 from openhands.sdk.event.reaction import ReactionEmoji
 from openhands.sdk.event.types import EventID
 from openhands.sdk.hooks import HookConfig
+from openhands.sdk.llm import LLM
 from openhands.sdk.llm.message import (  # re-export
     ImageContent as ImageContent,
     TextContent as TextContent,
@@ -485,6 +486,35 @@ def trim_conversation_response_skills(info: ConversationInfo) -> ConversationInf
         update={"agent_context": trimmed_agent_context}
     )
     return info.model_copy(update={"agent": trimmed_agent})
+
+
+def _without_llm_headers(obj: Any) -> Any:
+    """``obj`` with ``extra_headers`` cleared on every LLM inside it. Models
+    holding one are copied; everything else is shared, as in the skill trim."""
+    if isinstance(obj, BaseModel):
+        update = {
+            name: new
+            for name in type(obj).model_fields
+            if (new := _without_llm_headers(old := obj.__dict__.get(name))) is not old
+        }
+        if isinstance(obj, LLM) and obj.extra_headers:
+            update["extra_headers"] = None
+        return obj.model_copy(update=update) if update else obj
+    if isinstance(obj, list | tuple):
+        new = [_without_llm_headers(item) for item in obj]
+        changed = any(a is not b for a, b in zip(new, obj))
+        return type(obj)(new) if changed else obj
+    if isinstance(obj, dict):
+        new = {k: _without_llm_headers(v) for k, v in obj.items()}
+        return new if any(new[k] is not v for k, v in obj.items()) else obj
+    return obj
+
+
+def hide_llm_headers(info: ConversationInfo) -> ConversationInfo:
+    """``info`` for a reader: its LLMs without ``extra_headers``, which can
+    carry account ids (e.g. ``chatgpt-account-id``), in the agent, its router
+    routes and the security analyzer. The running conversation is untouched."""
+    return _without_llm_headers(info)
 
 
 class ReactionRequest(BaseModel):

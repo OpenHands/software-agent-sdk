@@ -18,12 +18,15 @@ from pydantic import TypeAdapter, ValidationError
 from openhands.agent_server._secrets_exposure import (
     decrypt_incoming_llm_secrets,
 )
+from openhands.agent_server.access import reads
+from openhands.agent_server.auth import Principal, Role
 from openhands.agent_server.conversation_registry import ConversationRegistry
 from openhands.agent_server.conversation_service import (
     ConversationArchivedError,
     ConversationService,
 )
 from openhands.agent_server.dependencies import (
+    check_api_credential,
     get_cipher,
     get_conversation_registry,
     get_conversation_service,
@@ -63,6 +66,7 @@ from openhands.agent_server.models import (
     UnloadConversationsResponse,
     UpdateConversationRequest,
     UpdateSecretsRequest,
+    hide_llm_headers,
     trim_conversation_response_skills,
 )
 from openhands.agent_server.persistence import run_store
@@ -193,6 +197,7 @@ async def _refuse_project_member(
 
 @conversation_catalog_router.get("/search", include_in_schema=False)
 @conversation_router.get("/search")
+@reads
 async def search_conversations(
     page_id: Annotated[
         str | None,
@@ -216,6 +221,7 @@ async def search_conversations(
     include_skills: Annotated[bool, Query(title=INCLUDE_SKILLS_PARAM_TITLE)] = False,
     conversation_service: ConversationService = Depends(get_conversation_service),
     registry: ConversationRegistry = Depends(get_conversation_registry),
+    principal: Principal = Depends(check_api_credential),
 ) -> ConversationPage:
     """Search / List conversations"""
     page = await conversation_service.search_conversations(
@@ -233,6 +239,10 @@ async def search_conversations(
                 ]
             }
         )
+    if principal.role is Role.READ:
+        page = page.model_copy(
+            update={"items": [hide_llm_headers(item) for item in page.items]}
+        )
     page = page.model_copy(
         update={"items": [_with_runtime_info(registry, item) for item in page.items]}
     )
@@ -241,6 +251,7 @@ async def search_conversations(
 
 @conversation_catalog_router.get("/count", include_in_schema=False)
 @conversation_router.get("/count")
+@reads
 async def count_conversations(
     status: Annotated[
         ConversationExecutionStatus | None,
@@ -259,11 +270,13 @@ async def count_conversations(
 @conversation_router.get(
     "/{conversation_id}", responses=error_responses({NotFound: "Item not found"})
 )
+@reads
 async def get_conversation(
     conversation_id: UUID,
     include_skills: Annotated[bool, Query(title=INCLUDE_SKILLS_PARAM_TITLE)] = False,
     conversation_service: ConversationService = Depends(get_conversation_service),
     registry: ConversationRegistry = Depends(get_conversation_registry),
+    principal: Principal = Depends(check_api_credential),
 ) -> ConversationInfo:
     """Given an id, get a conversation"""
     conversation = await conversation_service.get_conversation(conversation_id)
@@ -271,10 +284,13 @@ async def get_conversation(
         raise NotFound()
     if not include_skills:
         conversation = trim_conversation_response_skills(conversation)
+    if principal.role is Role.READ:
+        conversation = hide_llm_headers(conversation)
     return _with_runtime_info(registry, conversation)
 
 
 @conversation_router.get("/{conversation_id}/runtime")
+@reads
 async def get_local_conversation_runtime(
     conversation_id: UUID,
     conversation_service: ConversationService = Depends(get_conversation_service),
@@ -332,9 +348,11 @@ async def unarchive_conversation(
     "/{conversation_id}/agent_final_response",
     responses=error_responses({NotFound: "Conversation not found"}),
 )
+@reads
 async def get_conversation_agent_final_response(
     conversation_id: UUID,
     conversation_service: ConversationService = Depends(get_conversation_service),
+    principal: Principal = Depends(check_api_credential),
 ) -> AgentResponseResult:
     """Get the agent's final response for a conversation.
 
@@ -342,7 +360,9 @@ async def get_conversation_agent_final_response(
     the last agent text response (MessageEvent). Returns an empty string
     if the agent has not produced a final response yet.
     """
-    event_service = await conversation_service.get_event_service(conversation_id)
+    event_service = await conversation_service.get_event_service(
+        conversation_id, wake=principal.role is Role.WRITE
+    )
     if event_service is None:
         raise NotFound()
     response = await event_service.get_agent_final_response()
@@ -350,15 +370,19 @@ async def get_conversation_agent_final_response(
 
 
 @conversation_router.get("")
+@reads
 async def batch_get_conversations(
     ids: Annotated[list[UUID], Query(max_length=99)],
     include_skills: Annotated[bool, Query(title=INCLUDE_SKILLS_PARAM_TITLE)] = False,
     conversation_service: ConversationService = Depends(get_conversation_service),
     registry: ConversationRegistry = Depends(get_conversation_registry),
+    principal: Principal = Depends(check_api_credential),
 ) -> list[ConversationInfo | None]:
     """Get a batch of up to 99 conversations given their ids, returning null
     for any missing item"""
     conversations = await conversation_service.batch_get_conversations(ids)
+    if principal.role is Role.READ:
+        conversations = [c and hide_llm_headers(c) for c in conversations]
     conversations = [
         _with_runtime_info(registry, conversation) if conversation is not None else None
         for conversation in conversations
@@ -778,12 +802,16 @@ def _model_router_status(llm: LLM) -> ModelRouterStatus:
     response_model=ModelRouterStatus,
     responses=error_responses({NotFound: "Conversation not found"}),
 )
+@reads
 async def get_conversation_model_router(
     conversation_id: UUID,
     conversation_service: ConversationService = Depends(get_conversation_service),
+    principal: Principal = Depends(check_api_credential),
 ) -> ModelRouterStatus:
     """Return model-router state for the conversation's active LLM."""
-    event_service = await conversation_service.get_event_service(conversation_id)
+    event_service = await conversation_service.get_event_service(
+        conversation_id, wake=principal.role is Role.WRITE
+    )
     if event_service is None:
         raise NotFound()
     return _model_router_status(event_service.get_conversation().agent.llm)

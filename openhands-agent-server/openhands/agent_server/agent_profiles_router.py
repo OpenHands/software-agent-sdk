@@ -18,8 +18,11 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, Path, status
 from pydantic import BaseModel, ConfigDict, Field, PlainValidator, ValidationError
 
+from openhands.agent_server.access import reads
+from openhands.agent_server.auth import Principal, Role
 from openhands.agent_server.config import Config
 from openhands.agent_server.dependencies import (
+    check_api_credential,
     get_agent_profile_store,
     get_cipher,
     get_config,
@@ -339,21 +342,25 @@ def _summary_id_for_name(store: AgentProfileStore, name: str) -> str | None:
     response_model=AgentProfileListResponse,
     responses={409: {"description": "settings.json exists but cannot be read"}},
 )
+@reads
 def list_agent_profiles(
     stores: ServerStores = Depends(get_stores),
     cipher: Cipher | None = Depends(get_cipher),
+    principal: Principal = Depends(check_api_credential),
 ) -> AgentProfileListResponse:
     """List all stored agent profiles and the active pointer.
 
-    Some profile is always active: with no valid pointer, ``default`` is
-    activated, and seeded from the current ``agent_settings`` when absent.
+    For a writer some profile is always active: with no valid pointer,
+    ``default`` is activated, and seeded from the current ``agent_settings``
+    when absent. A reader changes nothing and sees the pointer as stored.
     """
     settings_store = stores.settings
     settings = settings_store.load_existing() or PersistedSettings()
 
     store = stores.agent_profiles
-    _ensure_active_profile(stores, cipher)
-    settings = settings_store.load_existing() or settings
+    if principal.role is Role.WRITE:
+        _ensure_active_profile(stores, cipher)
+        settings = settings_store.load_existing() or settings
 
     summaries = store.list_summaries()
 
@@ -364,6 +371,7 @@ def list_agent_profiles(
 
 
 @agent_profiles_router.get("/{name}", response_model=AgentProfileDetailResponse)
+@reads
 def get_agent_profile(
     name: ProfileName,
     store: AgentProfileStore = Depends(get_agent_profile_store),

@@ -43,8 +43,11 @@ from fastapi import (
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, field_validator
 
+from openhands.agent_server.access import reads
+from openhands.agent_server.auth import Principal, Role
 from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.dependencies import (
+    check_api_credential,
     get_conversation_service,
     get_settings_store,
     get_stores,
@@ -540,12 +543,14 @@ def _conversation(
 
 
 @projects_router.get("", response_model=ProjectsListResponse)
+@reads
 async def list_projects(stores: _Stores) -> ProjectsListResponse:
     """List all projects, oldest first."""
     return ProjectsListResponse(projects=list((await _load(_store(stores))).projects))
 
 
 @projects_router.get("/summaries", response_model=ProjectSummariesResponse)
+@reads
 async def list_project_summaries(
     stores: _Stores,
     service: ConversationService = Depends(get_conversation_service),
@@ -699,6 +704,7 @@ async def _require_agent_profile(stores: ServerStores, profile_id: UUID) -> None
     response_model=ProjectItem,
     responses={404: {"description": "Project not found"}},
 )
+@reads
 async def get_project(project_id: UUID, stores: _Stores) -> ProjectItem:
     """Get one project."""
     return _find(await _load(_store(stores)), project_id)
@@ -778,6 +784,7 @@ async def delete_project(
     response_model=ProjectConversationsResponse,
     responses={404: {"description": "Project not found"}},
 )
+@reads
 async def list_project_conversations(
     project_id: UUID,
     stores: _Stores,
@@ -815,6 +822,7 @@ async def list_project_conversations(
     response_model=ProjectUsage,
     responses={404: {"description": "Project not found"}},
 )
+@reads
 async def get_project_usage(
     project_id: UUID,
     stores: _Stores,
@@ -1011,12 +1019,14 @@ def _transcript(
     "/{project_id}/conversations/{conversation_id}/messages",
     responses={404: {"description": "Project or conversation not found"}},
 )
+@reads
 async def read_project_conversation(
     project_id: UUID,
     conversation_id: UUID,
     stores: _Stores,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     service: ConversationService = Depends(get_conversation_service),
+    principal: Principal = Depends(check_api_credential),
 ) -> ProjectTranscriptResponse:
     """The latest messages of a project member, without its tool calls.
 
@@ -1025,7 +1035,9 @@ async def read_project_conversation(
     catch up on a conversation without reading every event.
     """
     _find(await _load(_store(stores)), project_id)
-    event_service = await service.get_event_service(conversation_id)
+    event_service = await service.get_event_service(
+        conversation_id, wake=principal.role is Role.WRITE
+    )
     if (
         event_service is None
         or event_service.stored.tags.get(PROJECT_TAG) != project_id.hex
@@ -1108,6 +1120,7 @@ async def _save_artifact(
     response_model=ProjectArtifactsResponse,
     responses={404: {"description": "Project not found"}},
 )
+@reads
 async def list_project_artifacts(
     project_id: UUID, stores: _Stores
 ) -> ProjectArtifactsResponse:
@@ -1204,6 +1217,7 @@ async def save_conversation_artifact(
         404: {"description": "Project or artifact not found"},
     },
 )
+@reads
 async def download_project_artifact(
     project_id: UUID, name: str, stores: _Stores
 ) -> FileResponse:
@@ -1295,6 +1309,7 @@ def _memory_conflict(exc: MemoryConflict) -> Conflict:
     response_model=ProjectMemoryResponse,
     responses={404: {"description": "Project not found"}},
 )
+@reads
 async def list_project_memory(
     project_id: UUID, stores: _Stores
 ) -> ProjectMemoryResponse:
@@ -1310,6 +1325,7 @@ async def list_project_memory(
     response_model=MemoryFileContent,
     responses={404: {"description": "Project or memory file not found"}},
 )
+@reads
 async def read_project_memory(
     project_id: UUID, name: str, stores: _Stores
 ) -> MemoryFileContent:

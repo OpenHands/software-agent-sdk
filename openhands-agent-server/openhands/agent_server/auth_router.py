@@ -25,6 +25,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request, Response, status
 
+from openhands.agent_server.access import reads
 from openhands.agent_server.auth import CredentialKind, Principal
 from openhands.agent_server.dependencies import (
     WORKSPACE_SESSION_COOKIE_NAME,
@@ -162,6 +163,7 @@ def _append_partitioned_to_last_set_cookie(
         **error_responses({Unauthenticated: "Missing or invalid credential"}),
     },
 )
+@reads
 async def create_workspace_session(
     request: Request,
     response: Response,
@@ -171,7 +173,8 @@ async def create_workspace_session(
     """Mint a workspace-scoped session cookie.
 
     Caller must already be authenticated by the parent router's dependency
-    (``X-Session-API-Key`` or an ``api``-scope bearer JWT). The cookie value
+    (``X-Session-API-Key`` or an ``api`` or ``api:read`` bearer JWT). The
+    cookie carries the caller's role: a reader's cookie only reads. The cookie value
     is a random token, not the caller's credential. It does not expire for a
     session-key caller, whose key does not either, and never outlives the JWT
     for a JWT caller. It is only honored by the workspace routes and is
@@ -187,7 +190,7 @@ async def create_workspace_session(
             raise Unauthenticated()
     _set_workspace_cookie(
         response,
-        value=sessions.create(lifetime),
+        value=sessions.create(lifetime, principal),
         path=_cookie_path(request),
         secure=_request_is_secure_context(request),
         max_age=max_age,
@@ -201,6 +204,7 @@ async def create_workspace_session(
     status_code=status.HTTP_204_NO_CONTENT,
     responses={204: {"description": "Cookie cleared"}},
 )
+@reads
 async def delete_workspace_session(request: Request, response: Response) -> Response:
     """Clear the workspace session cookie.
 

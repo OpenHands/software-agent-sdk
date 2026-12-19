@@ -14,6 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from openhands.agent_server.api import create_app
+from openhands.agent_server.auth import CredentialKind, Principal
 from openhands.agent_server.config import Config
 from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.dependencies import (
@@ -544,11 +545,12 @@ def test_jwt_within_clock_leeway_of_expiry_cannot_mint_a_cookie(client_factory, 
 def test_session_store_evicts_the_oldest_non_expiring_session():
     store = WorkspaceSessionStore()
 
-    tokens = [store.create(None) for _ in range(MAX_WORKSPACE_SESSIONS + 1)]
+    principal = Principal(CredentialKind.SESSION_API_KEY)
+    tokens = [store.create(None, principal) for _ in range(MAX_WORKSPACE_SESSIONS + 1)]
 
-    assert not store.is_valid(tokens[0])
-    assert store.is_valid(tokens[1])
-    assert store.is_valid(tokens[-1])
+    assert store.lookup(tokens[0]) is None
+    assert store.lookup(tokens[1]) == principal
+    assert store.lookup(tokens[-1]) == principal
 
 
 def test_hashed_session_key_mints_a_random_cookie_that_opens_workspace_files(

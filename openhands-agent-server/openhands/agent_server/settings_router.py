@@ -11,14 +11,18 @@ from openhands.agent_server._secrets_exposure import (
     profile_key_mismatch,
     translate_missing_cipher,
 )
+from openhands.agent_server.access import reads
+from openhands.agent_server.auth import Principal, Role
 from openhands.agent_server.config import Config
 from openhands.agent_server.dependencies import (
+    check_api_credential,
     get_agent_profile_store,
     get_config,
     get_secrets_store,
     get_settings_store,
     get_stores,
 )
+from openhands.agent_server.event_service import without_llm_headers
 from openhands.agent_server.persistence import (
     SECRET_NAME_PATTERN,
     FileSecretsStore,
@@ -99,12 +103,14 @@ def _get_conversation_settings_schema() -> SettingsSchema:
 
 
 @settings_router.get("/agent-schema", response_model=SettingsSchema)
+@reads
 async def get_agent_settings_schema() -> SettingsSchema:
     """Return the schema used to render AgentSettings-based settings forms."""
     return _get_agent_settings_schema()
 
 
 @settings_router.get("/conversation-schema", response_model=SettingsSchema)
+@reads
 async def get_conversation_settings_schema() -> SettingsSchema:
     """Return the schema used to render ConversationSettings-based forms."""
     return _get_conversation_settings_schema()
@@ -137,8 +143,10 @@ def _validate_secret_name(name: str) -> None:
     response_model=SettingsResponse,
     responses={409: {"description": "settings.json exists but cannot be read"}},
 )
+@reads
 async def get_settings(
     request: Request,
+    principal: Principal = Depends(check_api_credential),
     config: Config = Depends(get_config),
     store: FileSettingsStore = Depends(get_settings_store),
 ) -> SettingsResponse:
@@ -157,10 +165,10 @@ async def get_settings(
         under ``/api`` (including this one) require the ``X-Session-API-Key``
         header. When no session API keys are configured, endpoints are open.
 
-        **Trust model:** All authenticated clients are treated as equally
-        trusted. There is no role-based authorization for ``X-Expose-Secrets``
-        modes—any authenticated client can request ``plaintext`` or
-        ``encrypted`` exposure. This design assumes:
+        **Trust model:** All writers are treated as equally trusted: any of
+        them can request ``plaintext`` or ``encrypted`` exposure. A reader (an
+        ``api:read`` token) gets 403 for any ``X-Expose-Secrets`` request and
+        never sees LLM ``extra_headers``. This design assumes:
 
         - All clients sharing session API keys operate in the same trust domain
         - Network-level controls (firewalls, VPCs) restrict access to trusted
@@ -190,7 +198,7 @@ async def get_settings(
 
     context = build_expose_context(expose_mode, config.cipher)
     with translate_missing_cipher():
-        return SettingsResponse(
+        response = SettingsResponse(
             agent_settings=settings.agent_settings.model_dump(
                 mode="json", context=context
             ),
@@ -203,6 +211,10 @@ async def get_settings(
             active_meta_profile=settings.active_meta_profile,
             misc_settings=settings.misc_settings,
         )
+    if principal.role is Role.READ:
+        # Headers can carry account ids (e.g. chatgpt-account-id).
+        response.agent_settings = without_llm_headers(response.agent_settings)
+    return response
 
 
 @settings_router.patch(SETTINGS_PATH, response_model=SettingsResponse)
@@ -521,6 +533,7 @@ async def delete_mcp_server(
 
 
 @settings_router.get(SECRETS_PATH, response_model=SecretsListResponse)
+@reads
 def list_secrets(
     request: Request,
     agent_profile_id: str | None = None,
@@ -560,6 +573,7 @@ def list_secrets(
     )
 
 
+# Not @reads: returns a plaintext secret value.
 @settings_router.get(SECRET_VALUE_PATH)
 async def get_secret_value(
     request: Request,

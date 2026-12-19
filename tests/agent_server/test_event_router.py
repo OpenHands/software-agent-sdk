@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 
 from openhands.agent_server import event_router as event_router_module
 from openhands.agent_server.api import add_domain_error_handler
+from openhands.agent_server.auth import CredentialKind, Principal
 from openhands.agent_server.config import Config
 from openhands.agent_server.conversation_registry import ConversationRegistry
 from openhands.agent_server.conversation_service import ConversationService
@@ -1050,6 +1051,9 @@ def test_timestamp_filters_preserve_dst_fold(
         time.tzset()
 
 
+_WRITER = Principal(CredentialKind.SESSION_API_KEY)
+
+
 class TestReadEventServiceSeam:
     """The read seam must serve archived history without handing out a runtime.
 
@@ -1074,7 +1078,9 @@ class TestReadEventServiceSeam:
                 Config(), ServerStores.from_config(Config())
             )
             request = Request({"type": "http", "app": app})
-            resolved = await get_read_event_service(info.id, request, service)
+            resolved = await get_read_event_service(
+                info.id, request, service, principal=_WRITER
+            )
             assert resolved is await service.get_event_service(info.id)
 
     @pytest.mark.asyncio
@@ -1088,7 +1094,9 @@ class TestReadEventServiceSeam:
         request = MagicMock()
         request.app.state = MagicMock(spec=[])
 
-        resolved = await get_read_event_service(conversation_id, request, service)
+        resolved = await get_read_event_service(
+            conversation_id, request, service, principal=_WRITER
+        )
 
         assert resolved is persisted
         service.get_persisted_event_service.assert_awaited_once_with(conversation_id)
@@ -1102,7 +1110,9 @@ class TestReadEventServiceSeam:
         request = MagicMock()
         request.app.state = MagicMock(spec=[])
 
-        resolved = await get_read_event_service(conversation_id, request, service)
+        resolved = await get_read_event_service(
+            conversation_id, request, service, principal=_WRITER
+        )
 
         assert resolved is live
         service.get_persisted_event_service.assert_not_awaited()
@@ -1116,7 +1126,7 @@ class TestReadEventServiceSeam:
         request.app.state = MagicMock(spec=[])
 
         with pytest.raises(NotFound):
-            await get_read_event_service(uuid4(), request, service)
+            await get_read_event_service(uuid4(), request, service, principal=_WRITER)
 
 
 def test_browser_batch_reads_archived_history(client, sample_conversation_id):
