@@ -488,7 +488,7 @@ class TestProfileLaunch:
     async def test_a_profile_launch_inherits_the_memory_preference(
         self, tmp_path, agent_kind
     ):
-        """Persistent memory is a global preference the profile cannot carry."""
+        """An existing profile inherits the global memory preference."""
         profile = (
             _make_acp_profile() if agent_kind == "acp" else _make_openhands_profile()
         )
@@ -502,6 +502,25 @@ class TestProfileLaunch:
 
         assert launched.agent.agent_context is not None
         assert launched.agent.agent_context.load_memory is True
+
+    @pytest.mark.parametrize("enabled", [False, True])
+    @pytest.mark.parametrize("agent_kind", ["openhands", "acp"])
+    @pytest.mark.asyncio
+    async def test_profile_memory_overrides_the_opposite_global_preference(
+        self, tmp_path, enabled, agent_kind
+    ):
+        make_profile = (
+            _make_acp_profile if agent_kind == "acp" else _make_openhands_profile
+        )
+        profile = make_profile(load_memory=enabled)
+        _, launched = await _start(
+            tmp_path,
+            _profile_request(tmp_path, profile),
+            stores=fakes.stores(profile),
+            persisted=PersistedSettings() if enabled else _memory_on(),
+        )
+        assert launched.agent.agent_context is not None
+        assert launched.agent.agent_context.load_memory is enabled
 
     @pytest.mark.parametrize("persisted", _MEMORY_OFF)
     @pytest.mark.asyncio
