@@ -64,6 +64,8 @@ class TerminalInterface(ABC):
     the same high-level session controller logic.
     """
 
+    # POSIX signal delivered by a successful interrupt(), if the backend sends one.
+    interrupt_signal: str | None = None
     work_dir: str
     username: str | None
     _initialized: bool

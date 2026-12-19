@@ -188,6 +188,8 @@ class TerminalObservation(Observation):
             ret += f"\n[Python interpreter: {self.metadata.py_interpreter_path}]"
         if self.metadata.exit_code != -1:
             ret += f"\n[Command finished with exit code {self.metadata.exit_code}]"
+        if self.metadata.executor_signal_sent:
+            ret += f"\n[Executor sent {self.metadata.executor_signal_sent}]"
 
         # Use enhanced truncation with file saving if working directory is available
         truncated_text = maybe_truncate(
