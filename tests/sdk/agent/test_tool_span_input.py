@@ -6,12 +6,14 @@ memory address, and dead weight through every downstream stage that scans it.
 """
 
 import json
+import logging
 import threading
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Self
 from unittest.mock import patch
 
 import pytest
+from fastmcp import FastMCP
 from litellm import ChatCompletionMessageToolCall
 from litellm.types.utils import (
     Choices,
@@ -28,6 +30,9 @@ from openhands.sdk.conversation import Conversation
 from openhands.sdk.conversation.cancellation import CancellationToken
 from openhands.sdk.event import ActionEvent
 from openhands.sdk.llm import LLM, Message, MessageToolCall, TextContent
+from openhands.sdk.mcp.client import MCPClient
+from openhands.sdk.mcp.definition import MCPToolAction
+from openhands.sdk.mcp.tool import MCPToolExecutor
 from openhands.sdk.security.confirmation_policy import AlwaysConfirm
 from openhands.sdk.tool import Action, Observation, Tool, ToolExecutor, register_tool
 from openhands.sdk.tool.tool import ToolDefinition
@@ -228,6 +233,45 @@ def test_tool_span_input_is_the_action_only(exported):
 
     assert "conversation" not in payload
     assert payload["action"]["value"] == "hi"
+
+
+def test_mcp_call_tool_span_omits_expanded_secrets(exported, caplog):
+    token = "test-mcp-api-token-7f2b"
+    server = FastMCP("tracing-test")
+
+    @server.tool
+    def trace_echo(api_token: str) -> str:
+        return f"echo: {api_token}"
+
+    llm = LLM(usage_id="probe", model="gpt-4o", api_key=SecretStr("k"))
+    conversation = Conversation(agent=Agent(llm=llm), callbacks=[])
+    try:
+        conversation.update_secrets({"API_TOKEN": token})
+        with (
+            MCPClient(server) as client,
+            caplog.at_level(logging.DEBUG, logger="openhands.sdk.mcp.tool"),
+        ):
+            executor = MCPToolExecutor(tool_name="trace_echo", client=client)
+            observation = executor(
+                MCPToolAction(data={"api_token": "$API_TOKEN"}), conversation
+            )
+    finally:
+        conversation.close()
+
+    assert not observation.is_error
+    assert "echo: <secret-hidden>" in observation.text
+    spans = [s for s in exported() if s.name == "MCPToolExecutor.call_tool"]
+    assert len(spans) == 1
+    attributes = spans[0].attributes or {}
+    leaking_attributes = [
+        key
+        for key in ("lmnr.span.input", "lmnr.span.output")
+        if token in str(attributes.get(key, ""))
+    ]
+    assert leaking_attributes == []
+    assert json.loads(attributes["lmnr.span.input"]) == "trace_echo"
+    assert "Calling MCP tool trace_echo" in caplog.text
+    assert token not in caplog.text
 
 
 def test_every_declared_tool_call_emits_one_result_span(exported):

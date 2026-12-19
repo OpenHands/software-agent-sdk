@@ -119,7 +119,12 @@ class MCPToolExecutor(ToolExecutor):
         # a server prefix.
         self.server_tool_name = server_tool_name or tool_name
 
-    @observe(name="MCPToolExecutor.call_tool", span_type="TOOL")
+    @observe(
+        name="MCPToolExecutor.call_tool",
+        span_type="TOOL",
+        input_formatter=lambda self, action: self.tool_name,  # noqa: ARG005
+        ignore_output=True,
+    )
     async def call_tool(self, action: MCPToolAction) -> MCPToolObservation:
         """Execute the MCP tool call using the already-connected client.
 
@@ -154,9 +159,7 @@ class MCPToolExecutor(ToolExecutor):
                     tool_name=self.tool_name,
                 )
         try:
-            logger.debug(
-                f"Calling MCP tool {self.tool_name} with args: {action.model_dump()}"
-            )
+            logger.debug("Calling MCP tool %s", self.tool_name)
             result: mcp.types.CallToolResult = await self.client.call_tool_mcp(
                 name=self.server_tool_name, arguments=action.to_mcp_arguments()
             )
