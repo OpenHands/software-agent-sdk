@@ -16,10 +16,11 @@ from pydantic import SecretStr
 from openhands.sdk import LLM, Agent, AgentContext, Conversation
 from openhands.sdk.conversation.impl.local_conversation import LocalConversation
 from openhands.sdk.conversation.state import ConversationExecutionStatus
-from openhands.sdk.event import MessageEvent
+from openhands.sdk.event import MessageEvent, SystemPromptEvent
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.hooks import HookConfig
 from openhands.sdk.hooks.config import HookDefinition, HookMatcher
+from openhands.sdk.llm import Message, TextContent
 from openhands.sdk.marketplace import MarketplaceRegistration
 from openhands.sdk.mcp.client import MCPClient
 from openhands.sdk.mcp.config import MCPServer, dump_mcp_config
@@ -34,6 +35,7 @@ from openhands.sdk.plugin import (
 )
 from openhands.sdk.skills import Skill
 from openhands.sdk.skills.skill import DEFAULT_MARKETPLACE_PATH
+from openhands.sdk.testing import TestLLM
 from openhands.sdk.tool.builtins import ThinkTool
 
 
@@ -1872,6 +1874,92 @@ class TestPluginSourceSecretExpansion:
         assert captured["ref"] == "v1.2.3"
 
         conversation.close()
+
+
+@pytest.mark.parametrize("ambient", [False, True], ids=["explicit", "ambient"])
+@pytest.mark.parametrize(
+    ("load_project_skills", "has_project_skill", "disabled_skills", "selected_visible"),
+    [
+        pytest.param(True, False, ["selected-skill"], False, id="empty-project"),
+        pytest.param(False, True, ["selected-skill"], False, id="project-loading-off"),
+        pytest.param(True, True, ["selected-skill"], False, id="with-project-skill"),
+        pytest.param(True, False, ["absent-skill"], True, id="unmatched-disabled-name"),
+        pytest.param(True, False, [], True, id="empty-disabled-list"),
+    ],
+)
+def test_plugin_skills_honor_disabled_skills_at_startup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ambient: bool,
+    load_project_skills: bool,
+    has_project_skill: bool,
+    disabled_skills: list[str],
+    selected_visible: bool,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    if has_project_skill:
+        (workspace / "AGENTS.md").write_text("Project guidance", encoding="utf-8")
+
+    plugin_dir = create_test_plugin(tmp_path / "plugin")
+    for name in ("selected-skill", "kept-skill"):
+        skill_file = plugin_dir / "skills" / name / "SKILL.md"
+        skill_file.parent.mkdir(parents=True)
+        skill_file.write_text(
+            f"---\nname: {name}\ndescription: Test skill\n---\nSkill guidance",
+            encoding="utf-8",
+        )
+
+    install_store = tmp_path / "installed-store"
+    monkeypatch.setattr(discovery, "USER_PLUGINS_DIRS", [])
+    monkeypatch.setattr(installed, "DEFAULT_INSTALLED_PLUGINS_DIR", install_store)
+    plugins = []
+    if ambient:
+        install_plugin(str(plugin_dir), installed_dir=install_store)
+    else:
+        plugins.append(PluginSource(source=str(plugin_dir)))
+
+    agent = Agent(
+        llm=TestLLM.from_messages(
+            [Message(role="assistant", content=[TextContent(text="Done")])]
+        ),
+        tools=[],
+        include_default_tools=[],
+        agent_context=AgentContext(
+            load_project_skills=load_project_skills,
+            disabled_skills=disabled_skills,
+        ),
+    )
+    with closing(
+        LocalConversation(
+            agent=agent, workspace=workspace, plugins=plugins, visualizer=None
+        )
+    ) as conversation:
+        conversation.send_message("Start")
+        conversation.run()
+
+        assert (
+            conversation.state.execution_status is ConversationExecutionStatus.FINISHED
+        )
+        context = conversation.agent.agent_context
+        assert context is not None
+        expected_names = {"kept-skill"}
+        if selected_visible:
+            expected_names.add("selected-skill")
+        if load_project_skills and has_project_skill:
+            expected_names.add("agents")
+        assert {skill.name for skill in context.skills} == expected_names
+
+        prompt = next(
+            event
+            for event in conversation.state.events
+            if isinstance(event, SystemPromptEvent)
+        )
+        assert prompt.dynamic_context is not None
+        assert "<name>kept-skill</name>" in prompt.dynamic_context.text
+        assert (
+            "<name>selected-skill</name>" in prompt.dynamic_context.text
+        ) == selected_visible
 
 
 class TestAmbientPluginAutoLoad:
