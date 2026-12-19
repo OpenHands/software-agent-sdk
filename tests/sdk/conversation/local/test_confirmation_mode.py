@@ -29,6 +29,7 @@ from openhands.sdk.conversation.state import (
 )
 from openhands.sdk.event import (
     ActionEvent,
+    ConfirmationDecisionEvent,
     HookExecutionEvent,
     MessageEvent,
     ObservationEvent,
@@ -174,7 +175,7 @@ class TestConfirmationMode:
             )
         )
 
-    @pytest.mark.parametrize("outcome", ["approve", "reject", "deny"])
+    @pytest.mark.parametrize("outcome", ["approve", "respond", "reject", "deny"])
     def test_hook_ask(self, tmp_path, outcome):
         commands = [
             python_command("""print('{"decision":"ask","reason":"Review this"}')""")
@@ -206,8 +207,10 @@ class TestConfirmationMode:
                     )
                     assert [a.tool_call_id for a in pending] == ["call_1"]
                     if outcome == "reject":
-                        conv.reject_pending_actions("not now")
+                        conv.respond_to_confirmation(False, "not now")
                         conv.run()
+                    elif outcome == "respond":
+                        conv.respond_to_confirmation(True)
                     else:
                         conv.run(hook_approvals=[pending[0].id])
             events = list(conv.state.events)
@@ -224,7 +227,15 @@ class TestConfirmationMode:
             )
             executed = [e for e in events if isinstance(e, ObservationEvent)]
             rejected = [e for e in events if isinstance(e, UserRejectObservation)]
-            if outcome == "approve":
+            decisions = [e for e in events if isinstance(e, ConfirmationDecisionEvent)]
+            if outcome == "deny":
+                assert decisions == []
+            else:
+                expected = "rejected" if outcome == "reject" else "approved"
+                assert [(e.decision, e.action_ids) for e in decisions] == [
+                    (expected, [asks[0].action_id])
+                ]
+            if outcome in ("approve", "respond"):
                 assert len(executed) == 1 and not rejected
             else:
                 assert len(rejected) == 1 and not executed
@@ -297,6 +308,8 @@ class TestConfirmationMode:
                 conv.state.execution_status
                 == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
             )
+            # A decision recorded before shutdown is not an execution grant.
+            assert conv.decide_pending_actions(approve=True) is not None
 
         with closing(
             Conversation(
@@ -312,6 +325,11 @@ class TestConfirmationMode:
             )
             assert [action.tool_call_id for action in pending] == ["call_1"]
             assert "Check input" in pending[0].visualize.plain
+            assert [
+                e.action_ids
+                for e in restored.state.events
+                if isinstance(e, ConfirmationDecisionEvent)
+            ] == [[pending[0].id]]
             # A background retry or a stale approval must not consume the request.
             with patch(
                 "openhands.sdk.llm.llm.litellm_completion", side_effect=AssertionError
@@ -438,6 +456,11 @@ class TestConfirmationMode:
                     release.set()
                     await first
                 assert [
+                    e.action_ids
+                    for e in conv.state.events
+                    if isinstance(e, ConfirmationDecisionEvent)
+                ] == [[action.id]]
+                assert [
                     e.tool_call_id
                     for e in conv.state.events
                     if isinstance(e, ObservationEvent)
@@ -475,9 +498,15 @@ class TestConfirmationMode:
                 run(ids[:1])
                 run([*ids, "stale"])
                 assert not any(
-                    isinstance(e, ObservationEvent) for e in conv.state.events
+                    isinstance(e, (ObservationEvent, ConfirmationDecisionEvent))
+                    for e in conv.state.events
                 )
                 run(ids)
+                assert [
+                    e.action_ids
+                    for e in conv.state.events
+                    if isinstance(e, ConfirmationDecisionEvent)
+                ] == [ids]
                 assert [
                     e.tool_call_id
                     for e in conv.state.events

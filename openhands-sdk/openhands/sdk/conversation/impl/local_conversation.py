@@ -1022,6 +1022,19 @@ class LocalConversation(BaseConversation):
         ):
             self._stuck_detector.mark_resumed()
 
+    def _pending_hook_ids(self) -> set[EventID] | None:
+        """Return the whole waiting batch if any call needs hook confirmation."""
+        if (
+            self._state.execution_status
+            == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+        ):
+            pending = ConversationState.get_unmatched_actions(
+                self._state.active_branch()
+            )
+            if any(action.hook_confirmation_reason for action in pending):
+                return {action.id for action in pending}
+        return None
+
     def _start_running(self, pause_requests_at_call: int) -> bool:
         """Move the conversation to RUNNING as :meth:`run`/:meth:`arun` starts.
 
@@ -1040,13 +1053,9 @@ class LocalConversation(BaseConversation):
             return False
         # Replaying an old approval must not start a later user turn.
         if approvals := self._state.hook_approvals:
-            pending = ConversationState.get_unmatched_actions(
-                self._state.active_branch()
-            )
-            if approvals != {action.id for action in pending} or not any(
-                action.hook_confirmation_reason for action in pending
-            ):
+            if approvals != self._pending_hook_ids():
                 return False
+            self.decide_pending_actions(approve=True)
         self._resume_if_stuck()
         status = self._state.execution_status
         if status in [
@@ -2987,7 +2996,9 @@ class LocalConversation(BaseConversation):
         For PreToolUse hook requests, omit hook_approvals to deny new requests
         unattended. Interactive callers pass an empty collection to wait and
         then all displayed pending ActionEvent IDs to approve that batch.
-        A retry without the matching IDs leaves existing requests pending.
+        Local callers can also answer the current batch with
+        :meth:`respond_to_confirmation`. A recorded decision alone does not
+        authorize a retry or a restarted conversation.
 
         For policy-only confirmation:
         - First call: creates actions but doesn't execute them, stops and waits
@@ -3844,8 +3855,15 @@ class LocalConversation(BaseConversation):
         ``UserRejectObservation`` with ``reason`` and leaves the conversation
         idle, without running it.
         """
-        self.decide_pending_actions(accept, reason)
-        if accept:
+        # Bind the response to the displayed batch before releasing the lock.
+        # The persisted decision is history, never a grant for a later run.
+        with self._state:
+            ids = self._pending_hook_ids() if accept else None
+            if not ids:
+                self.decide_pending_actions(accept, reason)
+        if ids:
+            self.run(hook_approvals=ids)
+        elif accept:
             self.run()
 
     def decide_pending_actions(
