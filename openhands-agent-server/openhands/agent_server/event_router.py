@@ -260,6 +260,7 @@ async def batch_get_conversation_events_via_post(
     responses=error_responses(
         {
             Conflict: "Gateway run in progress; message not saved",
+            Unprocessable: "Invalid message role or sender",
             RateLimited: "Message saved but server run capacity is full",
         }
     ),
@@ -270,7 +271,7 @@ async def send_message(
     event_service: EventService = Depends(get_event_service),
     context: ServerContext = Depends(get_server_context),
 ) -> Success:
-    """Send a message to a conversation.
+    """Send a user message to a conversation. Other roles return 422.
 
     A 409 response means a gateway run is active and the message was not saved.
     If starting the run returns 429, the message is already saved. Retry the
@@ -283,6 +284,9 @@ async def send_message(
     and a sender in a project may only message its own project's
     conversations (422 otherwise).
     """
+    if request.role != "user":
+        raise Unprocessable("Only user messages are allowed to be sent to the agent.")
+
     content = list(request.content)
     sender: str | None = None
     if request.sender_conversation_id is not None:
