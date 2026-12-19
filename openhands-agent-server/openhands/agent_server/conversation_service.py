@@ -680,6 +680,10 @@ class ConversationService:
     _conversation_webhook_subscribers: list["ConversationWebhookSubscriber"] = field(
         default_factory=list, init=False
     )
+    # Strong references to fire-and-forget notifications. Without them the task
+    # can be collected mid-flight, and shutdown has nothing to drain before the
+    # event loop goes away: the webhook POST silently never fires.
+    _background_tasks: set[asyncio.Task] = field(default_factory=set, init=False)
     _lease_renewal_task: asyncio.Task | None = field(default=None, init=False)
     _eviction_task: asyncio.Task | None = field(default=None, init=False)
     _trajectory_uploader: TrajectoryUploader | None = field(default=None, init=False)
@@ -1543,8 +1547,11 @@ class ConversationService:
                         exc_info=result,
                     )
 
-        # Create task to run in background without awaiting
-        asyncio.create_task(_notify_and_log_errors())
+        # Run in the background, but keep a reference: a bare create_task() is
+        # collectable mid-flight and leaves shutdown nothing to drain.
+        task = asyncio.create_task(_notify_and_log_errors())
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
 
     # Write Methods
 
@@ -2875,6 +2882,13 @@ class ConversationService:
             with suppress(asyncio.CancelledError):
                 await self._lease_renewal_task
             self._lease_renewal_task = None
+
+        # Drain in-flight conversation webhook notifications. Retaining the task
+        # only keeps it alive; without this await a short-lived process exits
+        # before the POST happens and the subscriber never hears about it.
+        if self._background_tasks:
+            await asyncio.gather(*self._background_tasks, return_exceptions=True)
+            self._background_tasks.clear()
 
         async with self._exclusive_lifecycle():
             event_services = self._event_services
