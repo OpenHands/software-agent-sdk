@@ -47,6 +47,7 @@ from openhands.sdk.trajectory.journal import (
     lock,
     spool_bytes,
 )
+from openhands.sdk.trajectory.projection import project_spans
 from tests.sdk.trajectory.support import (
     Provider,
     WaitExecutor,
@@ -936,7 +937,9 @@ async def test_interrupted_batch_records_late_results(tmp_path, spool):
         executor.release.set()
         conversation.close()
 
-    journal_rows = rows(journals(spool, conversation_id)[0])
+    (journal,) = journals(spool, conversation_id)
+    recorded = list(iter_rows(journal))
+    journal_rows = [json.loads(row) for row in recorded]
     kind_list = kinds(journal_rows)
     assert kind_list.index("tool_start") < kind_list.index("tool_batch_interrupted")
     assert kind_list.index("run_end") < kind_list.index("tool_result")
@@ -945,6 +948,11 @@ async def test_interrupted_batch_records_late_results(tmp_path, spool):
     assert run_id is not None
     tool_rows = [row for row in journal_rows if row["kind"].startswith("tool_")]
     assert {row["run_id"] for row in tool_rows} == {run_id}
+
+    (wait,) = (span for span in project_spans(recorded) if span.name == WaitTool.name)
+    assert wait.attributes is not None
+    assert wait.attributes["openhands.status"] == "completed"
+    assert wait.attributes["openhands.interrupted"] is True
 
 
 def test_unset_spool_opens_nothing(tmp_path, monkeypatch):
