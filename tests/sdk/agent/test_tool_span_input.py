@@ -237,12 +237,16 @@ def test_every_declared_tool_call_emits_one_result_span(exported):
         tools=[Tool(name="SpanInputEchoTool")],
         tool_concurrency_limit=2,
     )
-    conversation = Conversation(agent=agent, callbacks=[])
 
     def on_event(event: Any) -> None:
         if isinstance(event, ActionEvent) and event.tool_call_id == "call_blocked":
             conversation.state.block_action(event.id, "blocked by policy")
 
+    conversation = Conversation(
+        agent=agent,
+        callbacks=[on_event],
+        max_iteration_per_run=1,
+    )
     with patch(
         "openhands.sdk.llm.llm.litellm_completion",
         side_effect=_mixed_result_response,
@@ -250,7 +254,7 @@ def test_every_declared_tool_call_emits_one_result_span(exported):
         conversation.send_message(
             Message(role="user", content=[TextContent(text="hi")])
         )
-        agent.step(conversation, on_event=on_event)
+        conversation.run()
     conversation.close()
 
     tool_spans = [
@@ -290,14 +294,18 @@ def test_every_declared_tool_call_emits_one_result_span(exported):
 def test_rejected_pending_tool_call_emits_one_result_span(exported):
     llm = LLM(usage_id="probe", model="gpt-4o", api_key=SecretStr("k"))
     agent = Agent(llm=llm, tools=[Tool(name="SpanInputEchoTool")])
-    conversation = Conversation(agent=agent, callbacks=[])
+    conversation = Conversation(
+        agent=agent,
+        callbacks=[],
+        max_iteration_per_run=1,
+    )
     conversation.set_confirmation_policy(AlwaysConfirm())
 
     with patch("openhands.sdk.llm.llm.litellm_completion", side_effect=_responses()):
         conversation.send_message(
             Message(role="user", content=[TextContent(text="hi")])
         )
-        agent.step(conversation, on_event=conversation._on_event)
+        conversation.run()
     conversation.reject_pending_actions("not approved")
     conversation.close()
 
