@@ -160,6 +160,8 @@ class TestLLM(LLM):
         add_security_risk_prediction: bool = False,  # noqa: ARG002
         on_token: TokenCallbackType | None = None,  # noqa: ARG002
         call_context: LLMCallContext | None = None,  # noqa: ARG002
+        *,
+        add_summary: bool = True,  # noqa: ARG002
         **kwargs: Any,  # noqa: ARG002
     ) -> LLMResponse:
         """Return the next scripted response.
@@ -209,6 +211,8 @@ class TestLLM(LLM):
         add_security_risk_prediction: bool = False,
         on_token: AnyTokenCallbackType | None = None,  # noqa: ARG002
         call_context: LLMCallContext | None = None,  # noqa: ARG002
+        *,
+        add_summary: bool = True,
         **kwargs: Any,
     ) -> LLMResponse:
         """Async variant that delegates to the synchronous :meth:`completion`.
@@ -231,6 +235,7 @@ class TestLLM(LLM):
                 messages=messages,
                 tools=tools,
                 add_security_risk_prediction=add_security_risk_prediction,
+                add_summary=add_summary,
                 **kwargs,
             ),
         )
@@ -244,6 +249,8 @@ class TestLLM(LLM):
         add_security_risk_prediction: bool = False,
         on_token: TokenCallbackType | None = None,
         call_context: LLMCallContext | None = None,  # noqa: ARG002
+        *,
+        add_summary: bool = True,
         **kwargs: Any,
     ) -> LLMResponse:
         """Return the next scripted response (delegates to completion).
@@ -256,6 +263,7 @@ class TestLLM(LLM):
             tools=tools,
             add_security_risk_prediction=add_security_risk_prediction,
             on_token=on_token,
+            add_summary=add_summary,
             **kwargs,
         )
 
