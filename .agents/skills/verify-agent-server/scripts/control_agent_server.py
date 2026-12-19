@@ -31,6 +31,7 @@ import sys
 import tarfile
 import threading
 import time
+import warnings
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -243,6 +244,21 @@ class Run:
             path = self.private / name
             if path.exists():
                 REDACT.add(path.read_text().strip(), name.replace("_", "-"))
+        register_jwt_secrets(self.private)
+        # A recipe drives child runs (`launch --new`) with --run while the
+        # parent stays exported: the parent's JWT keys and tokens, and the
+        # children's session keys (seen by the parent's sinks), are secrets
+        # in either process.
+        parent = os.environ.get(RUN_ENV)
+        if parent and Path(parent) != self.dir:
+            register_jwt_secrets(Path(parent) / "private")
+        for child in self.data.get("children", []):
+            for name in ("session_api_key", "secret_key"):
+                path = Path(child) / "private" / name
+                with contextlib.suppress(OSError):
+                    REDACT.add(
+                        path.read_text().strip(), "child-" + name.replace("_", "-")
+                    )
 
     def alive(self) -> bool:
         if self.mode == "attach":
@@ -258,6 +274,28 @@ class Run:
 
     def processes(self) -> list[dict[str, Any]]:
         return list(self.data.setdefault("processes", []))
+
+
+def require_jwt_value(token: str) -> None:
+    """An empty --jwt (a failed `$(jwt token ...)`) must not fall back to the key."""
+    if not token.strip():
+        usage_error(
+            "--jwt is empty: the command that should have minted the token failed",
+            example=f'TOK=$({CLI} jwt token NAME --print) && {CLI} api GET /api/conversations/count --jwt "$TOK"',
+        )
+
+
+def register_jwt_secrets(private: Path) -> None:
+    """Minted tokens and private key material made by `jwt` under PRIVATE."""
+    folder = private / "jwt"
+    with contextlib.suppress(OSError):
+        for token in (folder / "minted.txt").read_text().split():
+            REDACT.add(token, "jwt")
+    for key_file in folder.glob("*.json"):
+        with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+            REDACT.add(
+                json.loads(key_file.read_text())["private_jwk"]["d"], "jwt-private-key"
+            )
 
 
 def load_run(path: Path) -> Run:
@@ -701,7 +739,10 @@ def cmd_launch(args: argparse.Namespace) -> dict[str, Any]:
         "checkout": str(checkout),
         "checkout_sha": git("rev-parse", "HEAD", cwd=checkout),
         "checkout_ref": git("rev-parse", "--abbrev-ref", "HEAD", cwd=checkout),
-        "extra_env": parse_kv(args.env, "--env"),
+        "extra_env": {
+            **jwt_server_env(args.jwt_key or [], [parent_run()]),
+            **parse_kv(args.env, "--env"),
+        },
         "pass_env": list(args.pass_env or []),
         "created_at": now_iso(),
         "processes": [],
@@ -711,6 +752,11 @@ def cmd_launch(args: argparse.Namespace) -> dict[str, Any]:
     if not args.no_secret_key:
         (run.private / "secret_key").write_text(secrets.token_urlsafe(32))
     run.register_secrets()
+    parent = parent_run()
+    if parent is not None and parent.dir != run.dir:
+        # The parent's sinks see this run's key; its output must redact it.
+        parent.data.setdefault("children", []).append(str(run.dir))
+        parent.save()
     write_git_identity(run.dir / "home")
     overrides = json.loads(args.config_json) if args.config_json else {}
     if args.share_conversations_from:
@@ -913,6 +959,11 @@ def cmd_restart(args: argparse.Namespace) -> dict[str, Any]:
     if args.reset_config:
         run.data["config_overrides"] = {}
         run.data["extra_env"] = {}
+    if args.jwt_key:
+        extra = run.data.setdefault("extra_env", {})
+        for name in [k for k in extra if k.startswith("OH_AUTH_PUBLIC_KEYS_")]:
+            del extra[name]
+        extra.update(jwt_server_env(args.jwt_key, [run, parent_run()]))
     if args.env:
         run.data.setdefault("extra_env", {}).update(parse_kv(args.env, "--env"))
     if args.config_json:
@@ -1324,6 +1375,15 @@ def cmd_api(args: argparse.Namespace) -> dict[str, Any]:
             usage_error("--header must look like 'Name: value'")
         key, value = item.split(":", 1)
         headers[key.strip()] = value.strip()
+    if args.jwt is not None:
+        require_jwt_value(args.jwt)
+        if args.auth != "header":
+            usage_error("--jwt replaces --auth; drop one of them")
+        if "Authorization" in headers:
+            usage_error("--jwt sets Authorization; drop the --header")
+        REDACT.add(args.jwt, "jwt")
+        headers["Authorization"] = f"Bearer {args.jwt}"
+        args.auth = "none"
     jar = CookieJar(run, args.jar) if args.jar else None
     if jar:
         jar_cookie = jar.header_for(args.path)
@@ -1547,10 +1607,21 @@ def ws_session(
     sink: Callable[[dict[str, Any]], None],
     extra_headers: dict[str, str] | None = None,
     explicit_key: str | None = None,
+    jwt_token: str | None = None,
 ) -> dict[str, Any]:
     params = dict(query)
     headers: dict[str, str] = dict(extra_headers or {})
     key = run.session_key
+    if jwt_token is not None:
+        require_jwt_value(jwt_token)
+        if auth not in ("first-frame", "header"):
+            usage_error(
+                "--jwt works with --auth first-frame (default) or --auth header"
+            )
+        REDACT.add(jwt_token, "jwt")
+        if auth == "header":
+            headers["Authorization"] = f"Bearer {jwt_token}"
+        auth = "jwt-first-frame" if auth == "first-frame" else "none"
     if auth == "previous":
         key = auth_headers(run, "previous")[SESSION_HEADER]
         auth = "first-frame"
@@ -1582,7 +1653,9 @@ def ws_session(
         ) as ws:
             opened = True
             sink({"direction": "opened", "at": now_iso()})
-            if auth == "first-frame" and (key or explicit_key is not None):
+            if auth == "jwt-first-frame":
+                ws.send(json.dumps({"type": "auth", "token": jwt_token}))
+            elif auth == "first-frame" and (key or explicit_key is not None):
                 ws.send(json.dumps({"type": "auth", "session_api_key": key}))
             elif auth == "bad":
                 ws.send(json.dumps({"type": "auth", "session_api_key": "qa-wrong-key"}))
@@ -1671,6 +1744,7 @@ def cmd_ws_listen(args: argparse.Namespace) -> dict[str, Any]:
             sink=sink,
             extra_headers=parse_headers(args.header),
             explicit_key=args.key,
+            jwt_token=args.jwt,
         )
         sink(
             {
@@ -1766,6 +1840,9 @@ def cmd_ws_start(args: argparse.Namespace) -> dict[str, Any]:
         command += ["--header", header]
     if args.key is not None:
         command += ["--key", args.key]
+    if args.jwt is not None:
+        require_jwt_value(args.jwt)
+        command += ["--jwt", args.jwt]
     log = (run.dir / "captures" / f"{name}.log").open("ab")
     process = subprocess.Popen(
         command,
@@ -3390,6 +3467,234 @@ def cmd_fixture(args: argparse.Namespace) -> dict[str, Any]:
         print(info["path"])
         raise SystemExit(0)
     return {"ok": True, "kind": args.kind, **info}
+
+
+# --------------------------------------------------------------------------
+# jwt (signing keys and tokens for the server's public-key bearer auth)
+# --------------------------------------------------------------------------
+
+JWT_ALGS = {
+    "ES384": ("EC", "P-384"),
+    "ES256": ("EC", "P-256"),
+    "EdDSA": ("OKP", "Ed25519"),
+}
+JWT_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+
+
+def jwt_key_dir(run: Run) -> Path:
+    return run.private / "jwt"
+
+
+def find_jwt_key(name: str, *runs: Run | None) -> dict[str, Any]:
+    """A key made by `jwt key NAME` in one of these runs (first match)."""
+    if not JWT_NAME.match(name):
+        usage_error(f"bad key name {name!r}", example=f"{CLI} jwt key qa-ec")
+    for run in runs:
+        if run is None:
+            continue
+        path = jwt_key_dir(run) / f"{name}.json"
+        if path.exists():
+            key = json.loads(path.read_text())
+            REDACT.add(key["private_jwk"]["d"], "jwt-private-key")
+            return key
+    searched = ", ".join(str(r.dir) for r in runs if r is not None) or "no run"
+    usage_error(
+        f"no JWT key named {name!r} (searched {searched})",
+        example=f"{CLI} jwt key {name}",
+    )
+
+
+def parent_run() -> Run | None:
+    """The run exported in $AGENT_SERVER_VERIFY_RUN, if any (keys live there)."""
+    chosen = os.environ.get(RUN_ENV)
+    if not chosen:
+        return None
+    with contextlib.suppress(CliError, OSError, ValueError):
+        return resolve_run(chosen, require_alive=False)
+    return None
+
+
+def jwt_public_key(key: dict[str, Any]) -> str:
+    """The value a server is configured with: PEM for EC keys, JWK for OKP."""
+    if key["kty"] == "OKP":
+        return json.dumps(key["public_jwk"])
+    return key["public_pem"]
+
+
+def jwt_server_env(names: Sequence[str], runs: Sequence[Run | None]) -> dict[str, str]:
+    """OH_AUTH_PUBLIC_KEYS_<i>_* for each named key, in order from index 0."""
+    env: dict[str, str] = {}
+    for index, name in enumerate(names):
+        key = find_jwt_key(name, *runs)
+        prefix = f"OH_AUTH_PUBLIC_KEYS_{index}_"
+        env[prefix + "KID"] = key["kid"]
+        env[prefix + "PUBLIC_KEY"] = jwt_public_key(key)
+        env[prefix + "ISSUER"] = key["issuer"]
+        env[prefix + "AUDIENCE"] = key["audience"]
+        for i, scope in enumerate(key["scopes"]):
+            env[f"{prefix}SCOPES_{i}"] = scope
+    return env
+
+
+def cmd_jwt_key(args: argparse.Namespace) -> dict[str, Any]:
+    from joserfc import jwk
+
+    run = resolve_run(args.run, require_alive=False)
+    if not JWT_NAME.match(args.name):
+        usage_error(f"bad key name {args.name!r}: letters, digits, '.', '_', '-'")
+    kty, curve = JWT_ALGS[args.alg]
+    folder = jwt_key_dir(run)
+    folder.mkdir(parents=True, exist_ok=True)
+    folder.chmod(0o700)
+    path = folder / f"{args.name}.json"
+    wanted = {
+        "kid": args.kid or args.name,
+        "alg": args.alg,
+        "issuer": args.issuer,
+        "audience": args.audience,
+        "scopes": args.scope or ["api"],
+    }
+    if path.exists():
+        key = json.loads(path.read_text())
+        if {k: key[k] for k in wanted} != wanted and not args.replace:
+            usage_error(
+                f"JWT key {args.name!r} exists with other settings",
+                example=f"{CLI} jwt key {args.name} --replace ...",
+            )
+        if not args.replace:
+            return {"ok": True, "already": True, **jwt_key_summary(key, path)}
+    material = (
+        jwk.ECKey.generate_key(curve) if kty == "EC" else jwk.OKPKey.generate_key(curve)
+    )
+    key = {
+        "name": args.name,
+        **wanted,
+        "kty": kty,
+        "private_jwk": material.as_dict(private=True),
+        "public_jwk": material.as_dict(private=False),
+        "public_pem": material.as_pem(private=False).decode(),
+        "created_at": now_iso(),
+    }
+    path.write_text(json.dumps(key, indent=2) + "\n")
+    path.chmod(0o600)
+    REDACT.add(key["private_jwk"]["d"], "jwt-private-key")
+    return {"ok": True, **jwt_key_summary(key, path)}
+
+
+def jwt_key_summary(key: dict[str, Any], path: Path) -> dict[str, Any]:
+    return {
+        "name": key["name"],
+        "kid": key["kid"],
+        "alg": key["alg"],
+        "issuer": key["issuer"],
+        "audience": key["audience"],
+        "scopes": key["scopes"],
+        "path": str(path),
+        "server_env": jwt_server_env_preview(key),
+    }
+
+
+def jwt_server_env_preview(key: dict[str, Any]) -> dict[str, str]:
+    return {
+        "OH_AUTH_PUBLIC_KEYS_0_KID": key["kid"],
+        "OH_AUTH_PUBLIC_KEYS_0_PUBLIC_KEY": "<public key>",
+        "OH_AUTH_PUBLIC_KEYS_0_ISSUER": key["issuer"],
+        "OH_AUTH_PUBLIC_KEYS_0_AUDIENCE": key["audience"],
+        **{f"OH_AUTH_PUBLIC_KEYS_0_SCOPES_{i}": s for i, s in enumerate(key["scopes"])},
+    }
+
+
+def b64url(data: bytes) -> str:
+    import base64
+
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def cmd_jwt_token(args: argparse.Namespace) -> dict[str, Any]:
+    from joserfc import jwk, jwt
+
+    run = resolve_run(args.run, require_alive=False)
+    key = find_jwt_key(args.name, run, parent_run())
+    signer = find_jwt_key(args.sign_with, run, parent_run()) if args.sign_with else key
+    now = int(time.time())
+    claims: dict[str, Any] = {
+        "iss": args.issuer or key["issuer"],
+        "aud": args.audience or key["audience"],
+        "sub": args.subject,
+        "scope": " ".join(args.scope) if args.scope else key["scopes"][0],
+        "nbf": now - 5,
+        "exp": now + args.ttl,
+    }
+    if args.expired:
+        claims.update(nbf=now - 600, exp=now - 300)
+    if args.not_yet:
+        claims.update(nbf=now + 600, exp=now + 900)
+    if args.no_scope:
+        del claims["scope"]
+    if args.no_exp:
+        del claims["exp"]
+    for item in args.claim or []:
+        name, _, value = item.partition("=")
+        claims[name] = maybe_json(value)
+    kid = args.kid or key["kid"]
+    if args.forge == "none":
+        header = {"alg": "none", "kid": kid}
+        token = f"{b64url(json.dumps(header).encode())}.{b64url(json.dumps(claims).encode())}."
+    elif args.forge == "hs256-public-key":
+        import hmac
+
+        header = {"alg": "HS256", "kid": kid, "typ": "JWT"}
+        signing = f"{b64url(json.dumps(header).encode())}.{b64url(json.dumps(claims).encode())}"
+        secret = jwt_public_key(key).encode()
+        mac = hmac.new(secret, signing.encode(), hashlib.sha256).digest()
+        token = f"{signing}.{b64url(mac)}"
+    else:
+        header = {"alg": signer["alg"], "kid": kid}
+        material = jwk.import_key(signer["private_jwk"])
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # joserfc flags EdDSA (RFC 9864)
+            token = jwt.encode(header, claims, material, algorithms=[signer["alg"]])
+    minted = jwt_key_dir(run) / "minted.txt"
+    minted.parent.mkdir(parents=True, exist_ok=True)
+    with minted.open("a") as handle:
+        handle.write(token + "\n")
+    if args.print:
+        print(token)
+        raise SystemExit(0)
+    REDACT.add(token, "jwt")
+    return {
+        "ok": True,
+        "key": key["name"],
+        "header": header,
+        "claims": claims,
+        "token": token,
+    }
+
+
+def cmd_jwt_public(args: argparse.Namespace) -> dict[str, Any]:
+    run = resolve_run(args.run, require_alive=False)
+    key = find_jwt_key(args.name, run, parent_run())
+    if args.format == "pem":
+        value: Any = key["public_pem"] if key["kty"] == "EC" else jwt_public_key(key)
+    elif args.format == "jwk":
+        value = key["public_jwk"]
+    else:
+        public = (
+            json.dumps(key["private_jwk"])
+            if args.format == "init-key-with-private-material"
+            else jwt_public_key(key)
+        )
+        value = {
+            "kid": args.kid or key["kid"],
+            "public_key": public,
+            "issuer": key["issuer"],
+            "audience": key["audience"],
+            "scopes": key["scopes"],
+        }
+    if args.print:
+        print(value if isinstance(value, str) else json.dumps(value))
+        raise SystemExit(0)
+    return {"ok": True, "name": key["name"], "format": args.format, "value": value}
 
 
 # --------------------------------------------------------------------------
@@ -5582,6 +5887,13 @@ secret key all private to the run. Without --new, an already-live run
         "--env", action="append", metavar="K=V", help="extra server env (repeatable)"
     )
     p.add_argument(
+        "--jwt-key",
+        action="append",
+        metavar="NAME",
+        help="trust a key made by `jwt key NAME` (in $AGENT_SERVER_VERIFY_RUN); "
+        "repeatable, configured as OH_AUTH_PUBLIC_KEYS_0.., in order",
+    )
+    p.add_argument(
         "--pass-env",
         action="append",
         metavar="NAME",
@@ -5665,6 +5977,13 @@ secret key all private to the run. Without --new, an already-live run
         "over the same settings and conversations)",
     )
     p.add_argument("--env", action="append", metavar="K=V")
+    p.add_argument(
+        "--jwt-key",
+        action="append",
+        metavar="NAME",
+        help="trust exactly these `jwt key` keys from now on (replaces earlier "
+        "OH_AUTH_PUBLIC_KEYS_* settings; this run's keys, then $AGENT_SERVER_VERIFY_RUN's)",
+    )
     p.add_argument("--config-json")
     p.add_argument("--timeout", type=float, default=180)
 
@@ -5751,6 +6070,12 @@ under <run>/evidence/FEATURE/NAME.json.""",
         "--auth",
         choices=["header", "none", "bad", "previous", "bearer", "bearer-bad", "init"],
         default="header",
+    )
+    p.add_argument(
+        "--jwt",
+        metavar="TOKEN",
+        help="send only `Authorization: Bearer TOKEN` (implies --auth none); "
+        f"mint one with `{CLI} jwt token NAME --print`",
     )
     p.add_argument("--expect", help="expected status: 200, 2xx, 404,422")
     p.add_argument(
@@ -5869,6 +6194,12 @@ under <run>/evidence/FEATURE/NAME.json.""",
     )
     wl.add_argument("--key", help="with --auth key: authenticate with this exact key")
     wl.add_argument(
+        "--jwt",
+        metavar="TOKEN",
+        help="authenticate with this JWT instead of the session key: "
+        '{"type":"auth","token":...} with --auth first-frame, Bearer with --auth header',
+    )
+    wl.add_argument(
         "--expect-kind",
         action="append",
         metavar="KIND",
@@ -5922,6 +6253,7 @@ under <run>/evidence/FEATURE/NAME.json.""",
     wst.add_argument("--send", action="append", metavar="JSON")
     wst.add_argument("--header", action="append", metavar="'Name: value'")
     wst.add_argument("--key", help="with --auth key: authenticate with this exact key")
+    wst.add_argument("--jwt", metavar="TOKEN", help="as for ws listen")
     wst.add_argument("--duration", type=float, default=600)
     wst.add_argument(
         "--settle", type=float, default=1.0, help="seconds to wait after connecting"
@@ -5978,6 +6310,110 @@ under <run>/evidence/FEATURE/NAME.json.""",
         )
         wr.add_argument("--show", type=int, default=5)
         wr.add_argument("--save", metavar="FEATURE/NAME")
+
+    jw = commands.add_parser(
+        "jwt",
+        help="signing keys and tokens for public-key (JWT) bearer auth",
+        description="JWT keys and tokens: key | token | public. A key lives in the "
+        "run's private/jwt/ directory; the server is told only its public half "
+        "(`launch --jwt-key NAME`, `restart --jwt-key NAME`, or `jwt public` in an "
+        "init body). Every minted token is redacted from later output and evidence.",
+        formatter_class=Formatter,
+        epilog=f"""Examples:
+  {CLI} jwt key qa-ec --issuer https://qa-issuer.example --audience qa-agent-server
+  {CLI} jwt key qa-ed --alg EdDSA --issuer https://qa-issuer.example --audience qa-agent-server
+  {CLI} jwt key qa-pool --audience qa-pool --scope api --scope init
+  {CLI} restart --jwt-key qa-ec --jwt-key qa-ed           # trusted as OH_AUTH_PUBLIC_KEYS_0 and _1
+  POD=$({CLI} launch --new --no-auth --deferred-init --jwt-key qa-pool --print-run)
+  TOK=$({CLI} jwt token qa-ec --print)                     # api scope, 300 s
+  {CLI} api GET /api/conversations/count --jwt "$TOK" --expect 200
+  {CLI} ws listen /sockets/events/$CID --jwt "$TOK" --until-kind ConversationStateUpdateEvent
+  {CLI} jwt token qa-ec --expired --print                  # also: --not-yet --no-exp --no-scope --ttl 8
+  {CLI} jwt token qa-ec --scope init --print               # --audience / --issuer / --kid override one claim
+  {CLI} jwt token qa-ec --sign-with qa-other --print       # valid signature from a key the server lacks
+  {CLI} jwt token qa-ec --forge none --print               # also: --forge hs256-public-key
+  {CLI} jwt public qa-srv --format init-key --print        # one auth_public_keys entry for POST /api/init""",
+    )
+    add_run_flag(jw)
+    jw_sub = jw.add_subparsers(dest="jwt_command", metavar="<key|token|public>")
+    jk = jw_sub.add_parser(
+        "key",
+        help="generate (or reuse) a named signing key",
+        formatter_class=Formatter,
+        epilog=f"Examples:\n  {CLI} jwt key qa-ec --issuer https://qa-issuer.example --audience qa-agent-server",
+    )
+    add_run_flag(jk)
+    jk.set_defaults(func=cmd_jwt_key)
+    jk.add_argument("name")
+    jk.add_argument("--alg", choices=sorted(JWT_ALGS), default="ES384")
+    jk.add_argument("--kid", help="key id (default: NAME)")
+    jk.add_argument("--issuer", default="https://qa-issuer.example")
+    jk.add_argument("--audience", default="qa-agent-server")
+    jk.add_argument(
+        "--scope",
+        action="append",
+        metavar="SCOPE",
+        help="scopes the server allows this key (repeatable; default api)",
+    )
+    jk.add_argument(
+        "--replace", action="store_true", help="regenerate a key that already exists"
+    )
+    jt = jw_sub.add_parser(
+        "token",
+        help="mint a token signed by a named key",
+        formatter_class=Formatter,
+        epilog=f"Examples:\n  TOK=$({CLI} jwt token qa-ec --print)\n  {CLI} jwt token qa-ec --expired --print",
+    )
+    add_run_flag(jt)
+    jt.set_defaults(func=cmd_jwt_token)
+    jt.add_argument("name")
+    jt.add_argument(
+        "--scope",
+        action="append",
+        metavar="SCOPE",
+        help="scope claim (repeat for a space-separated list; default: the key's first scope)",
+    )
+    jt.add_argument("--audience")
+    jt.add_argument("--issuer")
+    jt.add_argument("--kid", help="header kid (default: the key's)")
+    jt.add_argument("--subject", default="qa-user")
+    jt.add_argument("--ttl", type=int, default=300, help="seconds until exp")
+    jt.add_argument("--expired", action="store_true", help="nbf and exp in the past")
+    jt.add_argument("--not-yet", action="store_true", help="nbf and exp in the future")
+    jt.add_argument("--no-exp", action="store_true")
+    jt.add_argument("--no-scope", action="store_true")
+    jt.add_argument(
+        "--claim", action="append", metavar="NAME=JSON", help="set any other claim"
+    )
+    jt.add_argument(
+        "--sign-with",
+        metavar="NAME",
+        help="sign with another key (header kid unchanged)",
+    )
+    jt.add_argument(
+        "--forge",
+        choices=["none", "hs256-public-key"],
+        help="an unsigned token, or HS256 keyed with the server's own public key",
+    )
+    jt.add_argument("--print", action="store_true", help="print only the token")
+    jp = jw_sub.add_parser(
+        "public",
+        help="a key's public half, as the server or an init body takes it",
+        formatter_class=Formatter,
+        epilog=f"Examples:\n  {CLI} jwt public qa-ec --format pem --print\n  {CLI} jwt public qa-srv --format init-key --print",
+    )
+    add_run_flag(jp)
+    jp.set_defaults(func=cmd_jwt_public)
+    jp.add_argument("name")
+    jp.add_argument(
+        "--format",
+        choices=["pem", "jwk", "init-key", "init-key-with-private-material"],
+        default="init-key",
+        help="init-key: {kid, public_key, issuer, audience, scopes} for POST /api/init; "
+        "init-key-with-private-material puts the private JWK in public_key (a rejection test)",
+    )
+    jp.add_argument("--kid", help="init-key: override the kid")
+    jp.add_argument("--print", action="store_true", help="print only the value")
 
     llm = commands.add_parser(
         "llm",

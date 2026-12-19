@@ -53,6 +53,7 @@ Routes: none
 - `F34.manager-create-options`: `ConversationManager.createConversation(agent, {maxIterations, stuckDetection})` creates the conversation with those settings.
 - `F34.manager-batch-over-limit`: `getConversations` on `ConversationManager`, `ConversationClient` and the ACP namespace splits a list of more than 99 ids into requests the server accepts (it refuses 100 with 422) and returns every entry in input order, `null` for unknown ids.
 - `F34.manager-acp`: `ConversationManager.acp` creates a conversation for an inline ACP agent (with its `maxIterations`) and gets, batch-gets, lists and counts it with its ACP agent fields.
+- `F34.agent-profile-permission-level`: `ConversationManager.agentProfiles` saves and reads back `sandbox_permission_level` on both profile kinds (`null` clears it, an empty string is a 422 `HttpError` that saves nothing), and the exported `AgentProfileSaveInput`, `OpenHandsAgentProfile` and `ACPAgentProfile` type it, like the generated contract, as an optional `string | null`.
 - `F34.hooks-client`: `HooksClient.loadHooks` and `RemoteConversation.loadHooks` read a project's `.openhands/hooks.json` as a snake_case `HookConfig` the client's hook helpers understand, and `null` for a directory without hooks.
 - `F34.mcp-client`: `MCPClient.testServer` lists a stdio MCP server's tools and runs one tool call, reports a server that fails to start as `{ok: false}` with an `error_kind`, and an empty command rejects with 422.
 - `F34.events-batch-post`: `ConversationClient.batchGetEvents` posts to `POST .../events/batch` and returns the events in input order with `null` for an unknown id, exactly what the canonical GET batch returns, and rejects an unknown conversation (404) and a missing key (401) with an `HttpError`.
@@ -716,7 +717,7 @@ Preconditions:
     new m.RemoteWorkspace({ host, apiKey, workingDir: '/qa-f34-ignored' }), { conversationId: cid });
   await conversation.start();
   assert.equal(conversation.workspace.workingDir, `${F34}/work`);
-  await conversation.sendMessage('Use the file_editor tool to create the file qa-f34.txt in the current working directory containing exactly: hi. Then finish.');
+  await conversation.sendMessage('Use the file_editor tool to create the file qa-f34.txt in the current working directory containing exactly the two letters hi, with no punctuation. Then finish.');
   assert.equal((await conversation.state.refresh()).execution_status, 'idle');
   await conversation.run();
   const status = await waitFor(async () => {
@@ -1242,6 +1243,71 @@ Preconditions:
   and the get, batch get (`null` for the unknown id), list, count and search
   all return it with its ACP fields; REST agrees, and the delete puts the
   count back.
+- **Sandbox permission level on agent profiles (`F34.agent-profile-permission-level`).**
+  `ConversationManager.agentProfiles` saves one profile of each kind with a
+  `sandbox_permission_level`, reads them back, clears one with `null` and is
+  refused an empty string; the program then writes the values it read into
+  tiny `.mts` files that the client's own `tsc` type-checks against the
+  exported `AgentProfileSaveInput`, `OpenHandsAgentProfile` and
+  `ACPAgentProfile` and against the generated contract, and a number in the
+  field must fail the same check (negative control). The REST behavior
+  of the field and the read-side key check are
+  `F21.sandbox-permission-level` and `F21.ts-payload-types`; this bullet
+  covers the `ConversationManager` entry point and the save-side type.
+  ```sh
+  cat > "$F34/permission-level.mjs" <<'JS'
+  import { writeFileSync } from 'node:fs';
+  import { m, host, apiKey, F34, assert } from './lib.mjs';
+  const manager = new m.ConversationManager({ host, apiKey });
+  const profiles = manager.agentProfiles;
+  const oh = { agent_kind: 'openhands', llm_profile_ref: 'deepseek-flash', tools: [], mcp_server_refs: [], sandbox_permission_level: 'qa-read-only' };
+  const acp = { agent_kind: 'acp', acp_server: 'codex', mcp_server_refs: [], sandbox_permission_level: 'qa-full' };
+  await profiles.saveAgentProfile('qa-f34-perm', oh);
+  await profiles.saveAgentProfile('qa-f34-perm-acp', acp);
+  const ohRead = (await profiles.getAgentProfile('qa-f34-perm')).profile;
+  const acpRead = (await profiles.getAgentProfile('qa-f34-perm-acp')).profile;
+  assert.deepEqual([ohRead.agent_kind, ohRead.sandbox_permission_level], ['openhands', 'qa-read-only']);
+  assert.deepEqual([acpRead.agent_kind, acpRead.sandbox_permission_level], ['acp', 'qa-full']);
+  await assert.rejects(profiles.saveAgentProfile('qa-f34-perm', { ...oh, sandbox_permission_level: '' }),
+    (err) => err.name === 'HttpError' && err.status === 422);
+  assert.equal((await profiles.getAgentProfile('qa-f34-perm')).profile.sandbox_permission_level, 'qa-read-only');
+  await profiles.saveAgentProfile('qa-f34-perm', { ...oh, sandbox_permission_level: null });
+  const cleared = (await profiles.getAgentProfile('qa-f34-perm')).profile.sandbox_permission_level;
+  assert.equal(cleared, null);
+  const dist = process.cwd() + '/clients/typescript/dist';
+  const read = JSON.stringify(ohRead.sandbox_permission_level);
+  writeFileSync(`${F34}/perm-types.mts`, `import type { AgentProfileSaveInput, OpenHandsAgentProfile, ACPAgentProfile } from '${dist}/index.js';\n` +
+    `export const save: AgentProfileSaveInput = { agent_kind: 'openhands', sandbox_permission_level: ${read} };\n` +
+    `export const cleared: OpenHandsAgentProfile['sandbox_permission_level'] = ${JSON.stringify(cleared)};\n` +
+    `export const acp: ACPAgentProfile['sandbox_permission_level'] = ${JSON.stringify(acpRead.sandbox_permission_level)};\n`);
+  writeFileSync(`${F34}/perm-contract.mts`, `import type { OpenHandsAgentProfile, AcpAgentProfile } from '${dist}/generated/agent-server-schema.js';\n` +
+    `export const oh: OpenHandsAgentProfile['sandbox_permission_level'] = ${read};\n` +
+    `export const acp: AcpAgentProfile['sandbox_permission_level'] = ${JSON.stringify(acpRead.sandbox_permission_level)};\n`);
+  writeFileSync(`${F34}/perm-bad.mts`, `import type { AgentProfileSaveInput } from '${dist}/index.js';\n` +
+    `export const save: AgentProfileSaveInput = { agent_kind: 'openhands', sandbox_permission_level: 3 };\n`);
+  manager.close();
+  console.log('QA_F34_PERMISSION_LEVEL_OK');
+  JS
+  control-agent-server exec --timeout 60 --expect-output QA_F34_PERMISSION_LEVEL_OK --save F34.agent-profile-permission-level/program \
+    -- node "$F34/permission-level.mjs"
+  control-agent-server api GET /api/agent-profiles/qa-f34-perm-acp --check profile.sandbox_permission_level eq qa-full \
+    --save F34.agent-profile-permission-level/acp
+  control-agent-server api GET /api/agent-profiles/qa-f34-perm --check profile.sandbox_permission_level eq null \
+    --save F34.agent-profile-permission-level/openhands
+  TSC="node clients/typescript/node_modules/typescript/bin/tsc --noEmit --strict --skipLibCheck --module nodenext --moduleResolution nodenext --target es2022"
+  $TSC "$F34/perm-types.mts"
+  $TSC "$F34/perm-contract.mts"
+  if $TSC "$F34/perm-bad.mts" > "$F34/perm-bad.tsc" 2>&1; then false; fi
+  grep -q "perm-bad.mts(2,.*error TS2322: Type 'number' is not assignable to type 'string'" "$F34/perm-bad.tsc"
+  control-agent-server api DELETE /api/agent-profiles/qa-f34-perm --expect 200
+  control-agent-server api DELETE /api/agent-profiles/qa-f34-perm-acp --expect 200
+  ```
+  The program prints `QA_F34_PERMISSION_LEVEL_OK`: both kinds read back the
+  level they were saved with, an empty string is a 422 `HttpError` that
+  leaves `qa-read-only` stored, and saving `null` clears it; REST agrees.
+  The values type-check as the exported types and the generated contract
+  (`string | null`, optional), and a number in the field is the one `tsc`
+  error (`TS2322`, `number` is not assignable to `string`).
 - **Fork, navigate and ask (`F34.conversation-branching`).** On `CID`, the
   finished DeepSeek conversation; the fork is deleted at the end.
 
@@ -1620,35 +1686,28 @@ Preconditions:
   credential does the same, and the next call recovers.
 - **A short-lived JWT on a bearer-only server (`F34.credential-provider-bearer`).**
   A second server (`--no-auth`, so no session key) accepts only JWTs signed
-  by a P-384 key `jwt.mjs` generates (Node's `crypto`), with no clock
-  leeway. The provider mints a 6 s token on every call (synchronously); an
+  by a P-384 key made with `jwt key`, with no clock leeway. The provider
+  signs a 6 s token on every call with that key (`jwt.mjs`, Node's
+  `crypto`, synchronously); an
   `HttpClient` holds the first token statically. No model call.
   ```sh
+  control-agent-server jwt key qa-f34 --issuer https://qa-f34-issuer.example
   cat > "$F34/jwt.mjs" <<'JS'
-  import { createPrivateKey, generateKeyPairSync, sign } from 'node:crypto';
-  import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+  // mint(keyFile, ttl): what a client's own credential provider does with its signing key.
+  import { createPrivateKey, sign } from 'node:crypto';
+  import { readFileSync } from 'node:fs';
   const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
-  export function mint(dir, ttl = 6) {
+  export function mint(keyFile, ttl = 6) {
+    const k = JSON.parse(readFileSync(keyFile, 'utf8'));
     const now = Math.floor(Date.now() / 1000);
-    const head = `${b64({ alg: 'ES384', kid: 'qa-f34', typ: 'JWT' })}.${b64({ iss: 'https://qa-f34-issuer.example',
-      aud: 'qa-agent-server', sub: 'qa-f34', scope: 'api', nbf: now - 1, exp: now + ttl })}`;
-    const key = createPrivateKey(readFileSync(`${dir}/private.pem`));
+    const head = `${b64({ alg: k.alg, kid: k.kid, typ: 'JWT' })}.${b64({ iss: k.issuer,
+      aud: k.audience, sub: 'qa-f34', scope: 'api', nbf: now - 1, exp: now + ttl })}`;
+    const key = createPrivateKey({ key: k.private_jwk, format: 'jwk' });
     return `${head}.${sign('sha384', Buffer.from(head), { key, dsaEncoding: 'ieee-p1363' }).toString('base64url')}`;
   }
-  if (process.argv[1]?.endsWith('jwt.mjs')) {
-    const [cmd, dir, ttl] = process.argv.slice(2);
-    if (cmd === 'keygen') {
-      mkdirSync(dir, { recursive: true });
-      const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'secp384r1' });
-      writeFileSync(`${dir}/private.pem`, privateKey.export({ type: 'pkcs8', format: 'pem' }));
-      writeFileSync(`${dir}/public.pem`, publicKey.export({ type: 'spki', format: 'pem' }));
-    } else console.log(mint(dir, Number(ttl || 60)));
-  }
   JS
-  node "$F34/jwt.mjs" keygen "$F34/jwt"
   JWTB=$(control-agent-server launch --new --no-auth --name f34-jwt --config-json '{"auth_token_leeway_seconds": 0}' \
-    --env OH_AUTH_PUBLIC_KEYS_0_KID=qa-f34 --env "OH_AUTH_PUBLIC_KEYS_0_PUBLIC_KEY=$(cat "$F34/jwt/public.pem")" \
-    --env OH_AUTH_PUBLIC_KEYS_0_ISSUER=https://qa-f34-issuer.example --env OH_AUTH_PUBLIC_KEYS_0_AUDIENCE=qa-agent-server --print-run)
+    --jwt-key qa-f34 --print-run)
   trap 'control-agent-server stop --run "$JWTB" >/dev/null' EXIT
   control-agent-server api GET /api/conversations/count --run "$JWTB" --auth none --expect 401
   cat > "$F34/bearer.mjs" <<'JS'
@@ -1701,12 +1760,12 @@ Preconditions:
   console.log('QA_F34_BEARER_OK');
   JS
   control-agent-server exec --timeout 120 --expect-output QA_F34_BEARER_OK --save F34.credential-provider-bearer/program \
-    -- node "$F34/bearer.mjs" "$(jq -r .url "$JWTB/run.json")" "$F34/jwt"
+    -- node "$F34/bearer.mjs" "$(jq -r .url "$JWTB/run.json")" "$AGENT_SERVER_VERIFY_RUN/private/jwt/qa-f34.json"
   cat "$F34/bearer.json"
   control-agent-server assert --json "$F34/bearer.json" --check users eq 2 --check errors len-eq 0 --check distinct ge 5
-  TOK=$(node "$F34/jwt.mjs" token "$F34/jwt" 60)
-  control-agent-server api GET "/api/conversations/$(jq -r .cid "$F34/bearer.json")/events/search" --run "$JWTB" --auth none \
-    --header "Authorization: Bearer $TOK" --query source=user --check items len-eq 2 --save F34.credential-provider-bearer/server-messages
+  TOK=$(control-agent-server jwt token qa-f34 --ttl 60 --print)
+  control-agent-server api GET "/api/conversations/$(jq -r .cid "$F34/bearer.json")/events/search" --run "$JWTB" \
+    --jwt "$TOK" --query source=user --check items len-eq 2 --save F34.credential-provider-bearer/server-messages
   unset TOK
   control-agent-server stop --run "$JWTB"
   ```
