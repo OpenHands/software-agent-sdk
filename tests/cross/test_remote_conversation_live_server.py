@@ -3540,6 +3540,117 @@ def test_agent_final_response_endpoint(server_env, monkeypatch: pytest.MonkeyPat
     conv.close()
 
 
+def test_fork_at_finish_call_answers_the_next_message_over_http(
+    server_env, monkeypatch: pytest.MonkeyPatch
+):
+    """A fork made at the agent's ``finish`` call answers the next message (#7577).
+
+    The fork must carry the call's FinishObservation. Without it the fork ends
+    on an open tool call, its next run executes ``finish`` again, and the new
+    user message never reaches the model.
+    """
+    agent_calls: list[int] = []
+
+    def fake_completion(self, messages, tools, **kwargs):  # type: ignore[no-untyped-def]
+        from openhands.sdk.llm.llm_response import LLMResponse
+        from openhands.sdk.llm.utils.metrics import MetricsSnapshot
+
+        if not tools:  # auto-title
+            reply: dict = {"role": "assistant", "content": "Title"}
+        else:
+            agent_calls.append(len(agent_calls))
+            reply = (
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_finish",
+                            "type": "function",
+                            "function": {
+                                "name": "finish",
+                                "arguments": '{"message": "Created hello.txt"}',
+                            },
+                        }
+                    ],
+                }
+                if len(agent_calls) == 1
+                else {"role": "assistant", "content": "Reply after the branch"}
+            )
+        litellm_msg = LiteLLMMessage.model_validate(reply)
+        return LLMResponse(
+            message=Message.from_llm_chat_message(litellm_msg),
+            metrics=MetricsSnapshot(
+                model_name="test-model",
+                accumulated_cost=0.0,
+                max_budget_per_task=None,
+                accumulated_token_usage=None,
+            ),
+            raw_response=ModelResponse(
+                id=f"resp-{len(agent_calls)}",
+                created=int(time.time()),
+                model="test-model",
+                choices=[Choices(index=0, finish_reason="stop", message=litellm_msg)],
+            ),
+        )
+
+    async def fake_acompletion(self, messages, tools=None, **kwargs):  # type: ignore[no-untyped-def]
+        return fake_completion(self, messages, tools, **kwargs)
+
+    monkeypatch.setattr(LLM, "completion", fake_completion, raising=True)
+    monkeypatch.setattr(LLM, "acompletion", fake_acompletion, raising=True)
+
+    def events(client: httpx.Client, conversation_id) -> list[dict]:
+        response = client.get(
+            f"/api/conversations/{conversation_id}/events/search",
+            params={"limit": 100},
+        )
+        response.raise_for_status()
+        return [
+            e
+            for e in response.json()["items"]
+            if e["kind"] != "ConversationStateUpdateEvent"
+        ]
+
+    def finish_events(items: list[dict], kind: str) -> list[dict]:
+        return [e for e in items if e["kind"] == kind and e["tool_name"] == "finish"]
+
+    agent = Agent(llm=LLM(model="gpt-4o-mini", api_key=SecretStr("test")), tools=[])
+    workspace = RemoteWorkspace(
+        host=server_env["host"], working_dir=str(server_env["workspace_path"])
+    )
+    source = Conversation(agent=agent, workspace=workspace)
+    assert isinstance(source, RemoteConversation)
+    with httpx.Client(base_url=server_env["host"], timeout=10.0) as client:
+        source.send_message("Create hello.txt")
+        source.run()
+        [finish_call] = finish_events(events(client, source.id), "ActionEvent")
+        [finish_result] = finish_events(events(client, source.id), "ObservationEvent")
+
+        fork = source.fork(from_event_id=finish_call["id"])
+        try:
+            info = client.get(f"/api/conversations/{fork.id}").json()
+            assert info["leaf_event_id"] == finish_result["id"]
+            assert info["forked_from_event_id"] == finish_call["id"]
+
+            fork.send_message("Now also create bye.txt")
+            fork.run()
+
+            fork_events = events(client, fork.id)
+            assert len(agent_calls) == 2
+            assert len(finish_events(fork_events, "ActionEvent")) == 1
+            assert len(finish_events(fork_events, "ObservationEvent")) == 1
+            *_, new_message, reply = fork_events
+            assert new_message["source"] == "user"
+            assert reply["kind"] == "MessageEvent"
+            assert (
+                reply["llm_message"]["content"][0]["text"] == "Reply after the branch"
+            )
+        finally:
+            fork.close()
+    source.close()
+
+
 def test_server_info_exposes_usable_tools(server_env):
     with httpx.Client(base_url=server_env["host"]) as client:
         response = client.get("/server_info", timeout=10.0)
