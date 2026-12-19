@@ -189,6 +189,106 @@ def create_test_marketplace_with_standalone_skills(
     return marketplace_dir
 
 
+@pytest.fixture
+def prompt_hook_marketplace(tmp_path: Path) -> Path:
+    return create_test_marketplace(
+        tmp_path / "marketplace",
+        plugins=[
+            {
+                "name": "hook-plugin",
+                "hooks": {
+                    "hooks": {
+                        "UserPromptSubmit": [
+                            {"hooks": [{"command": "touch plugin-marker"}]}
+                        ]
+                    }
+                },
+            }
+        ],
+    )
+
+
+@pytest.fixture
+def persisted_hook_conversation(
+    tmp_path: Path, basic_agent: Agent, prompt_hook_marketplace: Path
+) -> tuple[uuid.UUID, HookConfig]:
+    agent = basic_agent.model_copy(
+        update={
+            "agent_context": AgentContext(
+                registered_marketplaces=[
+                    MarketplaceRegistration(
+                        name="manual", source=str(prompt_hook_marketplace)
+                    )
+                ]
+            )
+        }
+    )
+    hook_config = HookConfig(
+        user_prompt_submit=[
+            HookMatcher(hooks=[HookDefinition(command="touch explicit-marker")])
+        ]
+    )
+    with closing(
+        LocalConversation(
+            agent=agent,
+            workspace=tmp_path,
+            persistence_dir=tmp_path / "conversations",
+            hook_config=hook_config,
+            visualizer=None,
+            delete_on_close=False,
+        )
+    ) as conversation:
+        conversation.send_message("Run the original hook")
+        (tmp_path / "explicit-marker").unlink()
+        return conversation.id, hook_config
+
+
+@pytest.mark.parametrize("keep_hook", [False, True], ids=["drop-hook", "keep-hook"])
+def test_load_plugin_after_resume(
+    tmp_path: Path,
+    persisted_hook_conversation: tuple[uuid.UUID, HookConfig],
+    keep_hook: bool,
+):
+    conversation_id, hook_config = persisted_hook_conversation
+    explicit_marker = tmp_path / "explicit-marker"
+    with closing(
+        LocalConversation(
+            agent=None,
+            workspace=tmp_path,
+            persistence_dir=tmp_path / "conversations",
+            conversation_id=conversation_id,
+            hook_config=hook_config if keep_hook else None,
+            visualizer=None,
+        )
+    ) as conversation:
+        conversation.send_message("Before loading the plugin")
+        assert explicit_marker.exists() is keep_hook
+        explicit_marker.unlink(missing_ok=True)
+
+        conversation.load_plugin("hook-plugin")
+        conversation.send_message("After loading the plugin")
+
+        assert (tmp_path / "plugin-marker").is_file()
+        assert explicit_marker.exists() is keep_hook
+
+
+def test_resume_without_hooks_clears_state_hook_config(
+    tmp_path: Path, persisted_hook_conversation: tuple[uuid.UUID, HookConfig]
+):
+    conversation_id, _ = persisted_hook_conversation
+    with closing(
+        LocalConversation(
+            agent=None,
+            workspace=tmp_path,
+            persistence_dir=tmp_path / "conversations",
+            conversation_id=conversation_id,
+            visualizer=None,
+        )
+    ) as conversation:
+        conversation.send_message("Resume without hooks")
+        assert conversation.state.hook_config is None
+
+
 class TestLocalConversationPlugins:
     """Tests for plugin loading in LocalConversation.
 
