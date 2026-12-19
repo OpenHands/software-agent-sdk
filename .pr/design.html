@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Record and replay multi-agent LLM runs</title>
+<style>
+  body { font: 15px/1.55 -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; color: #1f2328; max-width: 920px; margin: 2rem auto; padding: 0 1.25rem; }
+  h1 { font-size: 1.6rem; margin-bottom: .2rem; }
+  h2 { font-size: 1.2rem; margin-top: 2rem; border-bottom: 1px solid #d0d7de; padding-bottom: .25rem; }
+  .lede { color: #59636e; margin-top: 0; }
+  code, pre { font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  code { background: #eff2f5; padding: .1em .3em; border-radius: 4px; }
+  pre { background: #f6f8fa; border: 1px solid #d0d7de; border-radius: 6px; padding: .8rem 1rem; overflow-x: auto; }
+  pre code { background: none; padding: 0; }
+  table { border-collapse: collapse; width: 100%; font-size: 14px; }
+  th, td { border: 1px solid #d0d7de; padding: .4rem .6rem; text-align: left; vertical-align: top; }
+  th { background: #f6f8fa; }
+  .tag { display: inline-block; font-size: 12px; font-weight: 600; padding: .1rem .5rem; border-radius: 999px; background: #dafbe1; color: #1a7f37; }
+</style>
+</head>
+<body>
+
+<h1>Record and replay multi-agent LLM runs</h1>
+<p class="lede"><code>openhands.sdk.testing.LLMRecording</code>: record a run once, then develop one agent at a time with every other agent replayed. <span class="tag">Additive</span> New public names only; <code>TestLLM</code> behaves as before.</p>
+
+<h2>Problem</h2>
+<p>A lead agent delegates to a researcher and a reviewer through <code>TaskToolSet</code>. To tune the reviewer's prompt, a developer reruns the whole run: the lead and the researcher call a real model each time, so every iteration costs money and minutes, and their replies drift, so a change in the reviewer's output cannot be told apart from noise upstream. <code>TestLLM</code> helps only in unit tests, where a developer scripts every reply by hand.</p>
+
+<h2>Use</h2>
+<pre><code>rec = LLMRecording.record("runs/review")                      # once
+rec = LLMRecording.replay("runs/review", live={"reviewer"})   # then
+lead = Agent(llm=rec.wrap(lead_llm), ...)
+reviewer = Agent(llm=rec.wrap(reviewer_llm), ...)</code></pre>
+
+<h2>Interface</h2>
+<pre><code># openhands/sdk/testing/recording.py  (exported from openhands.sdk.testing)
+class LLMRecording:
+    @classmethod
+    def record(cls, path: str | Path) -&gt; LLMRecording
+    @classmethod
+    def replay(cls, path: str | Path, *,
+               live: Collection[str] = ()) -&gt; LLMRecording
+    def wrap(self, llm: LLM) -&gt; RecordReplayLLM
+
+class RecordReplayLLM(LLM):              # made by wrap(); like RouterLLM, wraps an LLM
+    wrapped: SerializeAsAny[LLM]          # live calls go here
+
+class LLMReplayError(Exception)           # no recording, or no recorded turn</code></pre>
+
+<h3>Recording format: one file per agent turn</h3>
+<pre><code>runs/review/
+  lead/001.json  lead/002.json
+  researcher/001.json
+  reviewer/001.json
+
+{
+  "end_turn": false,                    // only when the turn continues
+  "message": {"role": "assistant", "content": [{"text": "…"}],
+              "tool_calls": [{"id": "…", "name": "task", "arguments": "{…}", …}]}
+}</code></pre>
+<p>A developer can write or edit a turn by hand to try an edge case.</p>
+
+<h2>Decisions</h2>
+<table>
+<tr><th>Question</th><th>Choice</th><th>Why</th></tr>
+<tr><td>Where it hooks in</td><td>In process: an <code>LLM</code> subclass whose <code>completion</code>, <code>acompletion</code>, <code>responses</code>, <code>aresponses</code> share one turn helper</td><td>Same seam as <code>TestLLM</code> and <code>RouterLLM</code>; no proxy, port or provider-specific wire format; the agent loop, tools and events run unchanged.</td></tr>
+<tr><td>Agent key</td><td>The LLM's <code>usage_id</code>; later conversations sharing one get <code>-2</code>, <code>-3</code> in order of first call</td><td><code>usage_id</code> already names the role. Task-tool sub-agents inherit the parent's LLM, so a factory that sets its own <code>usage_id</code> names its recording; run in sequence, the order still keeps them apart. Parallel siblings (<code>tool_concurrency_limit &gt; 1</code>) need distinct <code>usage_id</code>s. A name taken by another <code>usage_id</code> (<code>a/b</code> and <code>a_b</code>; a real <code>writer-2</code>) raises.</td></tr>
+<tr><td>Turn index</td><td>Per agent, counted from 1; a failed call does not advance it</td><td>Stable across runs and readable in a file listing.</td></tr>
+<tr><td>Divergence</td><td>Replay by turn whatever is asked</td><td>The point of mixed mode is that live agents change what replayed agents see. A strict check that fails when a replayed agent's request changed (for regression tests) is a planned follow-up PR.</td></tr>
+<tr><td>Not telemetry's <code>log_completions</code></td><td>A recording of its own</td><td>Completion logs have no agent or turn key and store raw provider responses, so they cannot be replayed per agent.</td></tr>
+<tr><td>Reuse</td><td>A replayed turn is a one-message <code>TestLLM</code>'s reply</td><td>No second copy of the fake <code>ModelResponse</code> code; <code>TestLLM</code> is unchanged.</td></tr>
+<tr><td>Copies</td><td><code>model_copy</code> keeps the recording and forwards config updates (<code>stream</code>, <code>usage_id</code>) to <code>wrapped</code></td><td>The task tool copies the parent LLM per sub-agent; the copy must record into the same folder and call the same model.</td></tr>
+</table>
+
+<h2>Limits</h2>
+<ul>
+<li>Local conversations only: the turn counters live in memory, so a remote agent server, a conversation resumed in a new process and a forked conversation (which gets a plain LLM) are not covered.</li>
+<li>Replayed replies carry zero cost metrics.</li>
+<li>Streaming callbacks are not replayed token by token: a replayed turn returns its whole message.</li>
+<li>Failed calls are not recorded.</li>
+<li>A replayed agent's changed request is not detected yet (follow-up).</li>
+</ul>
+
+<h2>Tests</h2>
+<p><code>tests/sdk/testing/test_llm_recording.py</code> runs offline with <code>TestLLM</code> as the real model, including a <code>TaskToolSet</code> sub-agent. The example <code>examples/01_standalone_sdk/63_record_replay_agents/</code> replays a committed recording offline.</p>
+
+</body>
+</html>
