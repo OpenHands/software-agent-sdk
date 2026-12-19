@@ -84,9 +84,35 @@ VERIFIED_MOONSHOT_MODELS = [
 # M3 (incl. flash) and M2.7.
 VERIFIED_MINIMAX_MODELS = [
     "minimax-m3.1-flash",
+    "minimax-deepseek-flash",
     "minimax-m3",
     "minimax-m2.7",
 ]
+
+# Normalized catalog id -> id the MiniMax API expects.
+MINIMAX_API_MODEL_IDS = {
+    "minimax-deepseek-flash": "DeepSeek-Flash",
+}
+
+MINIMAX_DEEPSEEK_FLASH_CONTEXT_WINDOW = 1_000_000
+MINIMAX_DEEPSEEK_FLASH_MAX_OUTPUT_TOKENS = 393_216
+MINIMAX_DEEPSEEK_FLASH_REASONING_EFFORTS = (
+    "none",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+)
+MINIMAX_DEEPSEEK_FLASH_DEFAULT_REASONING_EFFORT = "max"
+
+
+def is_minimax_deepseek_flash_model(model: str | None) -> bool:
+    """Whether ``model`` is MiniMax DeepSeek-Flash, including provider-prefixed forms."""
+    if not model:
+        return False
+    bare = model.strip().lower().rsplit("/", 1)[-1]
+    return bare in {"minimax-deepseek-flash", "deepseek-flash"}
 
 # GLM 5.4, 5.3 and 5.2.
 VERIFIED_GLM_MODELS = [
@@ -206,6 +232,7 @@ VERIFIED_OPENHANDS_MODELS = [
     "gpt-5.3-codex",
     "gpt-5.2-codex",
     "minimax-m3.1-flash",
+    "minimax-deepseek-flash",
     "minimax-m3",
     "minimax-m2.7",
     "gemini-3.1-pro",
