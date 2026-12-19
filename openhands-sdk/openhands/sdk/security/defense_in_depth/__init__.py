@@ -3,7 +3,11 @@
 Two analyzers, each owning one job:
 
 - ``PatternSecurityAnalyzer`` -- regex signatures with two-corpus scanning
-- ``PolicyRailSecurityAnalyzer`` -- composed-condition rules (fetch-to-exec, etc.)
+  (covering POSIX, PowerShell, and cmd destructive/download-exec/encoded
+  command patterns)
+- ``PolicyRailSecurityAnalyzer`` -- composed-condition rules (fetch-to-exec,
+  raw-disk-op, catastrophic-delete, encoded-exec across POSIX, PowerShell, and
+  cmd)
 
 Wire them into a conversation alongside ``EnsembleSecurityAnalyzer`` and
 ``ConfirmRisky`` to classify agent actions before execution. No network
