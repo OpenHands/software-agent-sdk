@@ -271,7 +271,7 @@ def resolve_command(command: ShellCommand) -> CommandSemantics:
 
 def has_recursive_force_flags(command: CommandSemantics) -> bool:
     """Return whether a resolved command has recursive and force flags."""
-    flags = _collect_literal_flags(command.arguments)
+    flags = _collect_literal_flags(command)
     return ("r" in flags or "R" in flags) and "f" in flags
 
 
@@ -743,7 +743,7 @@ def _program_signal(program: ShellProgram, depth: int) -> SignalOutput:
     return SignalOutput(matched=False, uncertain=uncertain)
 
 
-def _collect_literal_flags(arguments: tuple[str | None, ...]) -> set[str]:
+def _collect_literal_flags(command: CommandSemantics) -> set[str]:
     """Collect short-flag chars and recognised long flags.
 
     Option words are resolved through the same quote-removal path as the
@@ -761,15 +761,23 @@ def _collect_literal_flags(arguments: tuple[str | None, ...]) -> set[str]:
     against the de-quoted literal too -- after ``rm "--"`` the shell really
     does treat a following ``-rf`` as a filename. Long flags are mapped onto
     their short-flag character so ordering and mixing work.
+    GNU rm's getopt_long accepts unambiguous prefixes of long option names.
     """
     flags: set[str] = set()
-    for literal in arguments:
+    is_rm = (command.basename or "").casefold() == _RM_BASENAME
+    for literal in command.arguments:
         if literal is None:
             continue
         if literal == _END_OF_OPTIONS:
             break
         flags |= ast_view.split_short_flags(literal)
-        if ast_view.is_long_flag(literal, _LONG_RECURSIVE):
+        if is_rm and literal.startswith("--"):
+            prefix = literal[2:]
+            if _LONG_RECURSIVE.startswith(prefix):
+                flags.add("r")
+            elif _LONG_FORCE.startswith(prefix):
+                flags.add("f")
+        elif ast_view.is_long_flag(literal, _LONG_RECURSIVE):
             flags.add("r")
         elif ast_view.is_long_flag(literal, _LONG_FORCE):
             flags.add("f")
@@ -777,7 +785,7 @@ def _collect_literal_flags(arguments: tuple[str | None, ...]) -> set[str]:
 
 
 def _has_uncertain_recursive_force_flags(command: CommandSemantics) -> bool:
-    flags = _collect_literal_flags(command.arguments)
+    flags = _collect_literal_flags(command)
     for literal, word in zip(
         command.arguments,
         command.argument_words,
