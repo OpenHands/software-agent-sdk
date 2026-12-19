@@ -118,6 +118,14 @@ def finalize(
         agent = _with_client_tools(agent, client_tools)
     if experimental_feature_tools and not isinstance(agent, ACPAgent):
         agent = _with_client_tools(agent, experimental_feature_tools)
+    if isinstance(source, ResolvedLaunch) and isinstance(
+        source.settings, OpenHandsAgentSettings
+    ):
+        # Runtime defaults must not turn an omitted tool selection into an
+        # explicit limit. Use the actual tool set after browser/client choices.
+        limits = source.settings.delegation_limits(agent.tools)
+        if limits != agent.subagent_capability_limits:
+            agent = agent.model_copy(update={"subagent_capability_limits": limits})
     return LaunchedAgent(agent=agent, profile=profile, _token=_FINALIZE_TOKEN)
 
 

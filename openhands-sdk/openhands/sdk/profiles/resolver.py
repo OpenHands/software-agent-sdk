@@ -284,6 +284,7 @@ def _build_openhands_settings(
         "agent": profile.agent,
         "llm": llm,
         "mcp_config": mcp_config,
+        "mcp_server_refs": profile.mcp_server_refs,
         "tools": _scope_sub_agents(
             profile,
             profile.tools
