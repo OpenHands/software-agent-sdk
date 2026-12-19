@@ -21,6 +21,8 @@ from .types import (
     LLMMalformedConversationHistoryError,
     LLMNoActionError,
     LLMNoResponseError,
+    LLMNotFoundError,
+    LLMProviderError,
     LLMRateLimitError,
     LLMResponseError,
     LLMServiceUnavailableError,
@@ -49,6 +51,8 @@ __all__ = [
     "LLMTimeoutError",
     "LLMServiceUnavailableError",
     "LLMBadRequestError",
+    "LLMNotFoundError",
+    "LLMProviderError",
     "UserCancelledError",
     "OperationCancelled",
     # Helpers
