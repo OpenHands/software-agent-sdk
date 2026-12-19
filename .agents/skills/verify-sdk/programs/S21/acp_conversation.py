@@ -519,6 +519,10 @@ elif mode == "errors":
         conversation = Conversation(
             agent=agent, workspace=str(workspace), visualizer=None
         )
+        starts_before = len(journal("start"))
+        inits_before = len(journal("initialize"))
+        prompts_before = len(journal("prompt"))
+        warnings_before = len(warnings_seen)
         t0 = time.monotonic()
         error = run_turn(conversation, "hello")
         cases[name] = {
@@ -526,6 +530,13 @@ elif mode == "errors":
             "errors": errors_of(conversation),
             "seconds": round(time.monotonic() - t0, 1),
             "status": conversation.state.execution_status.value,
+            "server_starts": len(journal("start")) - starts_before,
+            "initializes": len(journal("initialize")) - inits_before,
+            "prompts_sent": len(journal("prompt")) - prompts_before,
+            "finishes": len(finishes(conversation)),
+            "startup_retries": sum(
+                "retrying once" in w for w in warnings_seen[warnings_before:]
+            ),
         }
         for k, v in saved.items():
             if v is None:
@@ -556,6 +567,14 @@ elif mode == "errors":
         "startup_timeout",
         ACPAgent(acp_command=FAKE, acp_startup_timeout=2.0),
         {"FAKE_ACP_INIT_SLEEP": "20"},
+    )
+    init_case(
+        "startup_stall_once",
+        ACPAgent(acp_command=FAKE, acp_startup_timeout=2.0),
+        {
+            "FAKE_ACP_INIT_SLEEP": "20",
+            "FAKE_ACP_INIT_STALL_ONCE": str(work / "init-stalled-once"),
+        },
     )
     from openhands.sdk import Tool
 
