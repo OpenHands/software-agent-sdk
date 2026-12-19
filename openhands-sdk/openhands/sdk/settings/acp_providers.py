@@ -582,6 +582,40 @@ ACP_PROVIDERS: Mapping[str, ACPProviderInfo] = MappingProxyType(
             # Relocating HOME is the only single lever that moves all of them.
             data_dir_env_var="HOME",
         ),
+        "hermes": ACPProviderInfo(
+            key="hermes",
+            display_name="Hermes Agent",
+            # Hermes ships its own ACP server as a subcommand of its native
+            # CLI; nothing is published to npm, so there is no ``npx`` form.
+            default_command=("hermes", "acp"),
+            # Auth comes from Hermes' own config (or its ACP ``authMethods``:
+            # ``openrouter`` runtime credentials, ``hermes-setup`` terminal
+            # flow), not from an env var this process can set for it.
+            api_key_env_var=None,
+            base_url_env_var=None,
+            # ``initialize`` carries no ACP ``modes`` block; ``session/new``
+            # advertises ``default`` / ``accept_edits`` / ``dont_ask`` for the
+            # edit policy. The bridge auto-approves permission requests, so no
+            # mode is forced here and the session keeps Hermes' own ``default``.
+            default_session_mode=None,
+            # ``hermes acp`` reports ``agentInfo.name = "hermes-agent"``.
+            agent_name_patterns=("hermes",),
+            # The model is a ``configOptions`` entry whose ids are namespaced by
+            # provider (``openrouter:anthropic/claude-opus-5.5``), so the call
+            # that applies it is ``set_config_option``. ``supports_set_session_model``
+            # gates the *session-creation* application regardless of mechanism
+            # (``_maybe_set_session_model`` returns early when it is false), so it
+            # must be ``True`` here or the model chosen at session creation is
+            # silently dropped and the session keeps the server default.
+            supports_set_session_model=True,
+            supports_runtime_model_switch=True,
+            session_meta_key=None,
+            binary_name="hermes",
+            # ``HERMES_HOME`` relocates the whole state root (config, memories,
+            # cron, logs) — verified: an isolated HOME gets its own populated
+            # tree on first launch.
+            data_dir_env_var="HERMES_HOME",
+        ),
     }
 )
 """Read-only registry of built-in ACP providers keyed by ``acp_server`` value."""
